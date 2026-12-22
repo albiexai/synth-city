@@ -11,7 +11,7 @@ import pwd
 import shlex
 import stat
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -86,6 +86,7 @@ class FakeTmux:
                 "#{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag}": "0 1 2 1",
                 "#{pane_in_mode}": str(self.pane.pane_in_mode),
                 "#{pane_pid}": str(self.pane.pane_pid),
+                "#{pane_pid} #{pane_pipe}": f"{self.pane.pane_pid} {int(self.piped)}",
             }[cmd[4]]
             return 0, result.encode() + b"\n"
         else:
@@ -162,6 +163,9 @@ async def test_one_output_pipe_and_snapshot_first_for_three_subscribers(harness,
 async def test_dedicated_stream_uses_the_controller_and_shared_group(harness, layout):
     group = os.getegid()
     dedicated = layout.model_copy(update={"mode": "dedicated", "shared_group": grp.getgrgid(group).gr_name})
+    # #2568: the agent user's tmux must reach the folder, so it lives in the shared work root.
+    assert dedicated.supervisor_stream_dir == dedicated.work_root / ".supervisor-streams"
+    await pane_hub.cleanup_startup(dedicated, [], tmux=harness.tmux, probe=harness.probe)
     stream = pane_hub._Stream.open(dedicated, harness.record.id)
     try:
         for directory in (stream.path.parent, dedicated.supervisor_stream_dir):
@@ -177,7 +181,7 @@ async def test_other_account_cannot_create_dedicated_stream_root(layout, monkeyp
     dedicated = layout.model_copy(update={"mode": "dedicated", "shared_group": grp.getgrgid(os.getegid()).gr_name})
     monkeypatch.setattr(pane_hub.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=os.geteuid() + 1))
     with pytest.raises(OSError):
-        pane_hub._stream_root(dedicated, create=True)
+        pane_hub._open_stream_root(dedicated, create=True)
     assert not dedicated.supervisor_stream_dir.exists()
 
 
@@ -210,14 +214,20 @@ async def test_each_pane_condition_is_required_in_the_fake_table(harness, field,
         assert not allows_write(original.replace(check, "1"), observed)
 
 
-async def test_startup_removes_stale_directories_and_turns_off_matching_pipes(harness, layout):
-    directory = layout.supervisor_stream_dir / "session-old"
+async def test_startup_removes_stale_directories_and_turns_off_matching_pipes(harness, layout, tmp_path):
+    directory = layout.supervisor_stream_dir / "session-17-0123456789abcdef"
     layout.supervisor_stream_dir.mkdir(mode=0o700)
     directory.mkdir(mode=0o700)
     os.mkfifo(directory / "output")
+    outside = tmp_path / "controller-data"
+    outside.mkdir()
+    (outside / "keep").write_bytes(b"fixture")
+    (layout.supervisor_stream_dir / "session-link").symlink_to(outside, target_is_directory=True)
     harness.tmux.piped = True
     await pane_hub.cleanup_startup(layout, [harness.record], tmux=harness.tmux, probe=harness.probe)
     assert not directory.exists() and not harness.tmux.piped
+    # Cleanup never follows a link out of the stream folder (#2568).
+    assert (outside / "keep").read_bytes() == b"fixture"
     assert len(harness.tmux.calls) == 1
     assert harness.tmux.calls[0][0][5] == "pipe-pane -t %4"
 
@@ -248,7 +258,7 @@ async def test_reconciler_runs_stream_cleanup_at_startup(env, isolated_superviso
     monkeypatch.setattr(pane_hub, "SupervisorTmux", lambda: tmux)
     root = isolated_supervisor_stream_layout().layout.supervisor_stream_dir
     root.mkdir(mode=0o700)
-    stale = root / "session-old"
+    stale = root / "session-17-0123456789abcdef"
     stale.mkdir(mode=0o700)
     os.mkfifo(stale / "output")
     async with reconcile.reconcile_supervisor_sessions(env.sessions):
@@ -258,19 +268,24 @@ async def test_reconciler_runs_stream_cleanup_at_startup(env, isolated_superviso
 
 
 @pytest.mark.parametrize("kind", ["symlink", "regular", "wrong-owner"])
-async def test_open_refuses_bad_fifo_before_any_read(tmp_path, monkeypatch, kind):
+async def test_open_refuses_bad_fifo_before_any_read(tmp_path, kind):
     name = tmp_path / "output"
+    owner = os.geteuid()
     if kind == "symlink":
         fifo = tmp_path / "fixture-fifo"
         os.mkfifo(fifo)
         name.symlink_to(fifo)
     elif kind == "wrong-owner":
         os.mkfifo(name)
-        monkeypatch.setattr(pane_hub.os, "geteuid", lambda: name.lstat().st_uid + 1)
+        owner += 1
     else:
         name.write_bytes(b"fixture")
-    with pytest.raises(OSError):
-        pane_hub._open_fifo(name)
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(OSError):
+            pane_hub._open_fifo("output", directory, owner)
+    finally:
+        os.close(directory)
 
 
 @pytest.mark.parametrize("mismatch", ["boot", "start", "id", "pid", "dead", "refusal", "exit-code"])
@@ -423,7 +438,8 @@ async def test_reconciler_closes_a_lost_hub_after_releasing_writer(env, layout, 
 async def test_dedicated_layout_checks_controller_owned_stream_root(layout, monkeypatch):
     layout = layout.model_copy(update={"mode": "dedicated", "shared_group": grp.getgrgid(os.getegid()).gr_name})
     layout.work_root.chmod(0o2750)
-    monkeypatch.setattr(layout_checks.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=os.geteuid()))
+    account = SimpleNamespace(pw_uid=os.geteuid(), pw_gid=os.getegid(), pw_name=layout.agent_user)
+    monkeypatch.setattr(layout_checks.pwd, "getpwnam", lambda _: account)
     ctx = SimpleNamespace(layout=SimpleNamespace(layout=layout))
     assert (await layout_checks._work_root(ctx)).state == "fail"
     stream_root = layout.supervisor_stream_dir
@@ -434,13 +450,42 @@ async def test_dedicated_layout_checks_controller_owned_stream_root(layout, monk
     assert (await layout_checks._work_root(ctx)).state == "pass"
 
 
+class _RootFstat:
+    """pane_hub's own ``os`` name, with one field of the stream root's fstat changed."""
+
+    def __init__(self, root, field):
+        self._inode, self._field = root.stat().st_ino, field
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def fstat(self, fd):
+        info = os.fstat(fd)
+        if not (stat.S_ISDIR(info.st_mode) and info.st_ino == self._inode):
+            return info
+        values = {name: getattr(info, name) for name in ("st_mode", "st_uid", "st_gid")}
+        values[self._field] = (stat.S_IFDIR | 0o2770) if self._field == "st_mode" else values[self._field] + 1
+        return SimpleNamespace(**values)
+
+
 @pytest.mark.parametrize("field", ["st_mode", "st_uid", "st_gid"])
-async def test_existing_stream_root_requires_each_layout_property(layout, monkeypatch, field):
+async def test_existing_stream_root_requires_each_layout_property(layout, monkeypatch, caplog, field):
     layout = layout.model_copy(update={"mode": "dedicated", "shared_group": grp.getgrgid(os.getegid()).gr_name})
     layout.work_root.chmod(0o2750)
     root = layout.supervisor_stream_dir
     root.mkdir(mode=0o750)
     root.chmod(0o2750)
+    # The check is made on the opened fd, so a swap after the check cannot change what is used (#2568).
+    monkeypatch.setattr(pane_hub, "os", _RootFstat(root, field))
+    cause = {"st_mode": "has the wrong mode", "st_uid": "has the wrong owner", "st_gid": "has the wrong group"}[field]
+    with caplog.at_level("WARNING", logger=pane_hub.logger.name), pytest.raises(OSError, match=cause):
+        pane_hub._Stream.open(layout, 17)
+    # Supervisor decision on V2 1311: the controller log names the folder and the cause.
+    assert f"live output is unavailable for {root}: Supervisor stream directory {cause}" in caplog.text
+    monkeypatch.undo()
+    # #2568 (d): a folder that does not match is refused and left exactly as it was.
+    info = root.stat()
+    assert (stat.S_IMODE(info.st_mode), info.st_gid, list(root.iterdir())) == (0o2750, os.getegid(), [])
     lstat = Path.lstat
 
     def fixture_lstat(path):
@@ -452,10 +497,303 @@ async def test_existing_stream_root_requires_each_layout_property(layout, monkey
         return SimpleNamespace(**values)
 
     monkeypatch.setattr(Path, "lstat", fixture_lstat)
-    mkdtemp = Mock(side_effect=AssertionError("Untrusted stream root was used"))
-    monkeypatch.setattr(pane_hub.tempfile, "mkdtemp", mkdtemp)
-    with pytest.raises(OSError, match="permissions"):
-        pane_hub._Stream.open(layout, 17)
-    mkdtemp.assert_not_called()
     ctx = SimpleNamespace(layout=SimpleNamespace(layout=layout))
     assert (await layout_checks._work_root(ctx)).state == "fail"
+
+
+async def test_stream_root_refuses_a_symlink_to_a_valid_folder(layout):
+    layout = layout.model_copy(update={"mode": "dedicated", "shared_group": grp.getgrgid(os.getegid()).gr_name})
+    elsewhere = layout.work_root / "controller-folder"
+    elsewhere.mkdir(mode=0o750)
+    elsewhere.chmod(0o2750)
+    layout.supervisor_stream_dir.symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises(OSError):
+        pane_hub._Stream.open(layout, 17)
+    assert list(elsewhere.iterdir()) == []
+
+
+async def test_swapped_stream_root_only_denies_output(layout, monkeypatch):
+    """#2568: the agent may rename the root in the group-writable work root; controller writes stay in the original."""
+    layout = layout.model_copy(update={"mode": "dedicated", "shared_group": grp.getgrgid(os.getegid()).gr_name})
+    await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+    root = layout.supervisor_stream_dir
+    moved = root.with_name("moved-by-agent")
+    token_hex = pane_hub.secrets.token_hex
+
+    def swap_then_name(size):
+        root.rename(moved)
+        root.mkdir(mode=0o750)
+        root.chmod(0o2750)
+        return token_hex(size)
+
+    monkeypatch.setattr(pane_hub.secrets, "token_hex", swap_then_name)
+    stream = pane_hub._Stream.open(layout, 17)
+    try:
+        assert [entry.name for entry in moved.iterdir()] == [stream.name]
+        assert stat.S_ISFIFO((moved / stream.name / "output").lstat().st_mode)
+        assert list(root.iterdir()) == []
+    finally:
+        stream.close()
+    assert list(moved.iterdir()) == []
+
+
+def _dedicated(layout):
+    return layout.model_copy(update={"mode": "dedicated", "shared_group": grp.getgrgid(os.getegid()).gr_name})
+
+
+def _tree(folder):
+    """Mode, owner, group and bytes of every entry under a folder, keyed by relative path."""
+    entries = {}
+    for current, folders, files in os.walk(folder):
+        for name in ("", *folders, *files):
+            path = Path(current, name)
+            info = path.lstat()
+            data = path.read_bytes() if stat.S_ISREG(info.st_mode) else None
+            entries[str(path.relative_to(folder))] = (stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, data)
+    return entries
+
+
+async def test_swapped_in_folder_with_contents_is_never_changed(layout):
+    """#2568 (V1 1309, V2 1310): a controller-owned folder renamed onto the stream root keeps everything it has."""
+    layout = _dedicated(layout)
+    root = layout.supervisor_stream_dir
+    root.mkdir(mode=0o750)
+    root.chmod(0o2750)
+    (root / "keep").write_bytes(b"fixture")
+    (root / "data").mkdir()
+    (root / "data" / "inner").write_bytes(b"inner")
+    before = _tree(root)
+    await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+    with pytest.raises(OSError, match="unexpected entries"):
+        pane_hub._Stream.open(layout, 17)
+    assert _tree(root) == before
+
+
+class _SwapDuringCreation:
+    """pane_hub's own ``os`` name, moving a controller-owned folder in while the root is created."""
+
+    def __init__(self, moment):
+        self._moment = moment
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def mkdir(self, path, mode=0o777, *, dir_fd=None):
+        os.mkdir(path, mode, dir_fd=dir_fd)
+        if not str(path).startswith(".supervisor-streams-new-"):
+            return
+        if self._moment == "before-open":
+            os.rename(path, "moved-by-agent", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.rename("controller-folder", path, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        else:
+            os.rename("controller-folder", ".supervisor-streams", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+
+@pytest.mark.parametrize("moment", ["after-creation", "before-open", "before-rename"])
+async def test_folder_swapped_in_during_creation_keeps_its_mode(layout, monkeypatch, moment):
+    """#2568: permissions change only on the folder this call created; anything swapped in is refused unchanged."""
+    layout = _dedicated(layout)
+    work, root = layout.work_root, layout.supervisor_stream_dir
+    foreign = work / "controller-folder"
+    foreign.mkdir()
+    foreign.chmod(0o755)
+    original = foreign.stat()
+    if moment == "after-creation":
+        await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+        root.rename(work / "moved-by-agent")
+        foreign.rename(root)
+    else:
+        monkeypatch.setattr(pane_hub, "os", _SwapDuringCreation(moment))
+    with pytest.raises(OSError):
+        await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+    monkeypatch.undo()
+    [found] = [entry.stat() for entry in work.iterdir() if entry.stat().st_ino == original.st_ino]
+    assert (found.st_mode, found.st_uid, found.st_gid) == (original.st_mode, original.st_uid, original.st_gid)
+
+
+async def test_empty_0700_folder_swapped_in_during_creation_becomes_the_root(layout, monkeypatch):
+    """Accepted residual (Supervisor decision on V2 1311): only an empty controller-owned 0700 folder can pass the
+    creation check. It becomes the stream root; nothing is read or deleted, and this call's own folder is untouched."""
+    layout = _dedicated(layout)
+    work, root = layout.work_root, layout.supervisor_stream_dir
+    foreign = work / "controller-folder"
+    foreign.mkdir()
+    foreign.chmod(0o700)
+    inode = foreign.stat().st_ino
+    monkeypatch.setattr(pane_hub, "os", _SwapDuringCreation("before-open"))
+    await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+    monkeypatch.undo()
+    info = root.stat()
+    assert (info.st_ino, stat.S_IMODE(info.st_mode), info.st_gid, list(root.iterdir())) == (
+        inode, 0o2750, os.getegid(), [])
+    own = (work / "moved-by-agent").stat()
+    assert (stat.S_IMODE(own.st_mode), list((work / "moved-by-agent").iterdir())) == (0o700, [])
+
+
+async def test_cleanup_removes_only_verified_session_folders(layout, tmp_path):
+    root = layout.supervisor_stream_dir
+    root.mkdir(mode=0o700)
+    session = root / "session-17-0123456789abcdef"
+    session.mkdir()
+    os.mkfifo(session / "output")
+    other = root / "not-a-session"
+    other.mkdir()
+    os.mkfifo(other / "output")
+    empty_other = root / "also-not-a-session"
+    empty_other.mkdir()
+    extra = root / "session-18-0123456789abcdef"
+    extra.mkdir()
+    os.mkfifo(extra / "output")
+    (extra / "note").write_bytes(b"fixture")
+    regular = root / "session-19-0123456789abcdef"
+    regular.mkdir()
+    (regular / "output").write_bytes(b"fixture")
+    outside = tmp_path / "outside-session"
+    outside.mkdir()
+    os.mkfifo(outside / "output")
+    link = root / "session-20-0123456789abcdef"
+    link.symlink_to(outside, target_is_directory=True)
+    await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+    assert sorted(entry.name for entry in root.iterdir()) == sorted(
+        [other.name, empty_other.name, extra.name, regular.name, link.name])
+    assert (extra / "note").read_bytes() == b"fixture" and (regular / "output").read_bytes() == b"fixture"
+    assert link.is_symlink() and stat.S_ISFIFO((outside / "output").lstat().st_mode)
+
+
+async def test_cleanup_upgrades_from_4_6_0_session_folders(layout):
+    """#2568 (V2 1311): a stale 4.6.0 session (mkdtemp name) must not block the terminal after an upgrade."""
+    root = layout.supervisor_stream_dir
+    root.mkdir(mode=0o700)
+    legacy = root / "session-17-k3j_x8ab"
+    legacy.mkdir()
+    os.mkfifo(legacy / "output", 0o620)
+    await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+    assert list(root.iterdir()) == []
+    pane_hub._Stream.open(layout, 17).close()
+
+
+async def test_refused_stream_folder_keeps_the_attach_and_says_why(harness, layout, caplog):
+    """Supervisor decision on V2 1311: a refused folder denies live output only, never the attach."""
+    layout.supervisor_stream_dir.mkdir(mode=0o700)
+    layout.supervisor_stream_dir.chmod(0o755)
+    with caplog.at_level("WARNING", logger=pane_hub.logger.name):
+        watcher = await harness.hub.subscribe("watcher")
+    assert b"fixture screen" in await receive(watcher)
+    assert await receive(watcher) == {"type": "output_unavailable", "reason": "stream_folder_refused"}
+    assert "has the wrong mode" in caplog.text and harness.tmux.attachments == 0
+    # With no stream there is no pipe, so the heartbeat must not add a pipe_closed frame.
+    await harness.hub._heartbeat()
+    assert await receive(watcher) == {"type": "ping"}
+
+
+async def test_closed_output_pipe_tells_subscribers_once(harness):
+    first = await harness.hub.subscribe("first")
+    assert b"fixture screen" in await receive(first)
+    await harness.hub._heartbeat()
+    assert await receive(first) == {"type": "ping"}
+    # tmux closes the pipe when its process exits, for example when the agent user cannot reach the FIFO.
+    harness.tmux.piped = False
+    await harness.hub._heartbeat()
+    assert await receive(first) == {"type": "output_unavailable", "reason": "pipe_closed"}
+    assert await receive(first) == {"type": "ping"}
+    await harness.hub._heartbeat()
+    assert await receive(first) == {"type": "ping"}
+    second = await harness.hub.subscribe("second")
+    assert b"fixture screen" in await receive(second)
+    assert await receive(second) == {"type": "output_unavailable", "reason": "pipe_closed"}
+
+
+@pytest.mark.parametrize(("case", "state"), [
+    ("reachable", "pass"),
+    ("0700-parent", "fail"),
+    ("unreadable", "unknown"),
+    ("symlinked-reachable", "pass"),
+    ("symlinked-0700-parent", "fail"),
+    ("symlinked-0700-target-parent", "fail"),
+    ("symlinked-chain-reachable", "pass"),
+    ("symlinked-chain-blocked", "fail"),
+    ("symlinked-parent-traversal-reachable", "pass"),
+    ("symlinked-parent-traversal-blocked", "fail"),
+    ("symlinked-readlink-error", "unknown"),
+    ("symlinked-readlink-loop", "unknown"),
+])
+async def test_layout_check_requires_agent_reach_to_the_stream_root(tmp_path, layout, monkeypatch, case, state):
+    home = tmp_path / "controller-home"
+    home.mkdir(mode=0o700)
+    home.chmod(0o700 if case in {"0700-parent", "symlinked-0700-parent"} else 0o710)
+    work = home / "work"
+    if case.startswith("symlinked-"):
+        target_parent = tmp_path / "target-home"
+        target_parent.mkdir()
+        target_parent.chmod(0o700 if case == "symlinked-0700-target-parent" else 0o710)
+        target = target_parent / "shared-work"
+        target.mkdir()
+        target.chmod(0o2770)
+        if case.startswith(("symlinked-chain-", "symlinked-parent-traversal-")):
+            intermediate = tmp_path / "intermediate"
+            intermediate.mkdir()
+            intermediate.chmod(0o700 if case.endswith("-blocked") else 0o710)
+            if case.startswith("symlinked-chain-"):
+                link = intermediate / "link"
+                link.symlink_to(target, target_is_directory=True)
+                work.symlink_to(link, target_is_directory=True)
+            else:
+                work.symlink_to(Path("..") / intermediate.name / ".." / target_parent.name / target.name,
+                                target_is_directory=True)
+        else:
+            work.symlink_to(target, target_is_directory=True)
+    else:
+        work.mkdir()
+        work.chmod(0o2770)
+    tmp_path.chmod(0o710)
+    layout = layout.model_copy(update={
+        "mode": "dedicated", "shared_group": grp.getgrgid(os.getegid()).gr_name, "work_root": work,
+        "agent_user": "fixture-agent",
+    })
+    await pane_hub.cleanup_startup(layout, [], tmux=FakeTmux(), probe=FakeProbe())
+    controller = pwd.getpwuid(os.geteuid())
+    agent = SimpleNamespace(pw_name="fixture-agent", pw_uid=os.geteuid() + 1, pw_gid=os.getegid())
+    monkeypatch.setattr(layout_checks.pwd, "getpwnam", lambda name: agent if name == "fixture-agent" else controller)
+    monkeypatch.setattr(layout_checks.os, "getgrouplist", lambda name, gid: [gid])
+    inside = tmp_path.resolve()
+
+    def folder_stat(folder):
+        if case == "unreadable" and folder == inside.parent:
+            raise PermissionError("fixture")
+        if folder.is_relative_to(tmp_path.absolute()) or folder.is_relative_to(inside):
+            return os.stat(folder)
+        return SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFDIR | 0o755)
+
+    monkeypatch.setattr(layout_checks, "_folder_stat", folder_stat)
+    if case in {"symlinked-readlink-error", "symlinked-readlink-loop"}:
+        readlink = Path.readlink
+        fixture_link = home.resolve() / work.name
+
+        def fixture_readlink(folder):
+            if folder == fixture_link:
+                if case == "symlinked-readlink-error":
+                    raise PermissionError("fixture")
+                return Path(work.name)
+            return readlink(folder)
+
+        monkeypatch.setattr(Path, "readlink", fixture_readlink)
+    reading = await layout_checks._work_root(SimpleNamespace(layout=SimpleNamespace(layout=layout)))
+    assert reading.state == state, f"Expected layout state {state}, got {reading.state}"
+    if case in {"0700-parent", "symlinked-0700-parent"}:
+        assert reading.evidence["blocked_folder"] == str(home.absolute())
+    elif case == "symlinked-0700-target-parent":
+        assert reading.evidence["blocked_folder"] == str(target_parent.resolve())
+    elif case in {"symlinked-chain-blocked", "symlinked-parent-traversal-blocked"}:
+        assert reading.evidence["blocked_folder"] == str(intermediate.resolve())
+
+
+@pytest.mark.removal_probe
+async def test_layout_reach_probe_requires_the_lexical_prefixes(tmp_path, layout, monkeypatch):
+    original = layout_checks._first_blocked_folder
+    # Resolving the input up front removes the lexical prefixes, as the old
+    # check did. The fixture has a reachable target and a blocked lexical parent.
+    monkeypatch.setattr(layout_checks, "_first_blocked_folder", lambda path, agent: original(path.resolve(strict=True), agent))
+    with pytest.raises(AssertionError, match="Expected layout state fail, got pass"):
+        await test_layout_check_requires_agent_reach_to_the_stream_root(
+            tmp_path, layout, monkeypatch, "symlinked-0700-parent", "fail",
+        )

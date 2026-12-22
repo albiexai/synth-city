@@ -114,6 +114,14 @@ async def _socket(ctx: CheckContext) -> Reading:
         return Reading("pass", "The existing tmux server is reachable")
     status = (await read_supervisor_tmux(ctx, "--probe-socket-state") or "").strip()
     if status == "absent":
+        if ctx.layout.layout.mode == "dedicated":
+            return Reading(
+                "fail", "The dedicated Supervisor tmux server is not running",
+                fix=Fix(kind="info", text=(
+                    "Install and start the independent Supervisor tmux service. "
+                    "Follow the dedicated Supervisor setup in the Installation guide."
+                )),
+            )
         return Reading("pass", "The Supervisor tmux server is configured to start on launch")
     if status == "present" and await read_supervisor_tmux(ctx, "list-sessions", "-F", "#{session_id}") is not None:
         return Reading("pass", "The ordinary and Supervisor tmux servers are reachable")

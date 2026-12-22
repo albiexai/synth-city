@@ -151,6 +151,14 @@ func (p *FactoryPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Finish the confirmed removal before accepting another command.
 			break
 		}
+		if p.mode == "quit" {
+			// y and Enter quit, and so does Ctrl-C. Any other key closes the question and does nothing else.
+			if key == "ctrl+c" || key == "y" || key == "enter" {
+				return p, tea.Quit
+			}
+			p.mode = ""
+			break
+		}
 		if p.mode == "warning" && (key == "esc" || key == "enter") {
 			p.mode = ""
 			break
@@ -200,10 +208,12 @@ func (p *FactoryPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		case "":
+			if key == "q" {
+				p.mode = "quit" // ask first; Ctrl-C quits at once. The note stays: nothing behind the question changes.
+				break
+			}
 			p.note = ""
 			switch key {
-			case "q":
-				return p, tea.Quit
 			case "a":
 				p.mode = "input"
 			case "j", "down":
@@ -282,6 +292,9 @@ func (p *FactoryPicker) view() string {
 	}
 	_, noColor := os.LookupEnv("NO_COLOR")
 	paint := ink(!noColor)
+	if p.mode == "quit" {
+		return renderQuit(p.width, p.height, paint)
+	}
 	lines := []string{screenTitle(paint, "Factories", p.width), ""}
 	switch p.mode {
 	case "removing":
@@ -327,7 +340,7 @@ func (p *FactoryPicker) view() string {
 			}
 			lines = append(lines, title, "  "+row.Origin)
 		}
-		lines = append(lines, commandBar(paint, "↑/↓ select  Enter open  a add  r remove  q quit", p.width))
+		lines = append(lines, commandBar(paint, "↑/↓ select  Enter open  a add  r remove  q quit (asks)", p.width))
 	}
 	if p.note != "" {
 		lines = append(lines, p.note)

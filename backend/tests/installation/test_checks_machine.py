@@ -350,23 +350,42 @@ async def test_check_commands_do_not_inherit_secret_variables(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,expected", [("present", "pass"), ("absent", "pass"), (None, "unknown")])
-async def test_tmux_permissions_checks_the_signin_supervisor_socket(machine, monkeypatch, status, expected):
+@pytest.mark.parametrize("mode,signin,status,sessions,expected", [
+    ("dedicated", True, "present", "$1\n", "pass"),
+    ("dedicated", True, "present", "", "pass"),
+    ("dedicated", True, "present", None, "unknown"),
+    ("dedicated", True, "absent", None, "fail"),
+    ("dedicated", True, None, None, "unknown"),
+    ("dedicated", True, "unrecognized", None, "unknown"),
+    ("dedicated", False, "absent", None, "pass"),
+    ("quick_start", True, "present", "", "pass"),
+    ("quick_start", True, "absent", None, "pass"),
+    ("quick_start", True, None, None, "unknown"),
+    ("quick_start", False, "absent", None, "pass"),
+])
+async def test_tmux_permissions_checks_the_signin_supervisor_socket(
+    machine, monkeypatch, mode, signin, status, sessions, expected,
+):
+    machine.layout.layout.mode = mode
     wrapper = str(machine.layout.layout.install_root / "bin/tmux")
     monkeypatch.setattr(checks.shutil, "which", lambda binary: wrapper)
-    monkeypatch.setattr(permissions, "missing_signin_settings", lambda config: ())
+    monkeypatch.setattr(permissions, "missing_signin_settings", lambda config: () if signin else ("fixture",))
     calls = []
 
     async def read(*argv):
         calls.append(argv)
         if argv[-1] == "--probe-socket-state":
             return status
+        if "--supervisor-server" in argv:
+            return sessions
         return "$1\n"
 
     monkeypatch.setattr(checks, "read_command", read)
     row = await check(machine, "permissions.tmux_socket_reachable")
     assert row.state == expected
-    assert calls[:2] == [(wrapper, "list-sessions", "-F", "#{session_id}"),
-                         (wrapper, "--supervisor-server", "--probe-socket-state")]
-    assert calls[2:] == ([(wrapper, "--supervisor-server", "list-sessions", "-F", "#{session_id}")]
-                         if status == "present" else [])
+    expected_calls = [(wrapper, "list-sessions", "-F", "#{session_id}")]
+    if signin:
+        expected_calls.append((wrapper, "--supervisor-server", "--probe-socket-state"))
+        if status == "present":
+            expected_calls.append((wrapper, "--supervisor-server", "list-sessions", "-F", "#{session_id}"))
+    assert calls == expected_calls

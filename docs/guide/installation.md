@@ -157,6 +157,22 @@ The header shows the backend host's short name by default. Set `SYNTH_CITY_INSTA
 
 If the controller and the agents run as different operating-system users, the operator must set up one `sudoers` rule for the cross-user terminal attach: turn `use_pty` off for the agent `tmux` command only. Synth City does not change `sudoers`. See [What you must set up: a command-scoped `!use_pty`](/features/agent-bridge#what-you-must-set-up-a-command-scoped-use-pty) and, for the rest of this layout, [Deployment with separate controller and agent users](/features/agent-teams#deployment-with-separate-controller-and-agent-users).
 
+### Keep managed Supervisors running across controller restarts
+
+For a dedicated factory with sign-in enabled, run the managed Supervisor tmux server as its own systemd service. This keeps its panes in a separate service cgroup when systemd stops the controller. The ordinary agent tmux server remains separate. Quick start and factories with sign-in off need no Supervisor service for their existing workflows.
+
+The reference dedicated factory ships `scripts/product-factory/albiex-synth-city-product-supervisor-tmux.service` alongside its agent service. For another dedicated installation, adapt the unit to the existing agent tmux service's account, group, working directory and paths. Keep the former Supervisor server's non-secret locale and local Mail environment defaults and a restrictive file-creation mask; the reference unit uses `UMask=0027`. Use the exact Supervisor socket selected by the installation's wrapper, normally `tmux-supervisor.sock` alongside the ordinary `tmux.sock`. Run tmux in the foreground with `-D` so the server stays up even when it has no sessions. Enable the service independently of the controller. Set `Before=` to the actual controller unit name, and use `Wants=` and `After=` for the separate server in the controller unit when installing it. A controller restart must not propagate a stop to the Supervisor service through `PartOf=` or another stop dependency. Keep the existing command-scoped sudo rule and socket directory permissions.
+
+For an existing dedicated upgrade, plan a quiet maintenance point. Stop any managed Supervisors through the normal Supervisor page and allow the previous lazily started server to exit before starting the independent unit. If the socket still has a server, resolve its ownership during the maintenance window before proceeding. Prepare the new unit in an administrator-controlled directory using the reviewed release template and the installation's existing names and paths. For example, with a reviewed `synth-city-supervisor-tmux.service` in that directory, the administrator can install, enable, start and check it in one command:
+
+```bash
+sudo sh -c 'install -o root -g root -m 0644 synth-city-supervisor-tmux.service /etc/systemd/system/synth-city-supervisor-tmux.service && systemctl daemon-reload && systemctl enable --now synth-city-supervisor-tmux.service && systemctl is-active --quiet synth-city-supervisor-tmux.service'
+```
+
+Use the actual unit name throughout the command for your installation. The `is-active` result is an immediate status observation. Check that the independent service stays active after startup, then check **Installation → Checks** with sign-in enabled. `permissions.tmux_socket_reachable` must report that both servers are reachable. A missing dedicated Supervisor server fails this check, and unreadable evidence remains unknown. Reachability alone cannot establish that the server is owned by its independent service. If the service is absent or fails, a later launch can still start a server under the controller; repair the service before relying on restart survival.
+
+On an isolated dedicated review installation, launch a test Supervisor and identify its running session. At a controlled maintenance point, restart only the controller. Confirm that the independent service stays active, the same Supervisor session and pane remain running, and the Supervisor page reconnects to that session after the controller returns. Run this trial after deploying the unit and before relying on it in production.
+
 ### Which user the Harnesses pages show as "global"
 
 A Harnesses page for Claude Code shows two scopes: the global scope (the `~/.claude` folder of one user) and, when you choose one, a project. On a one-user install the global scope is the controller's own home, and nothing needs setting.

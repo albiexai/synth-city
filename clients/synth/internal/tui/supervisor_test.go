@@ -323,8 +323,8 @@ func TestSupervisorWatchAndTypeDialTheOwnConsole(t *testing.T) {
 			t.Fatalf("%s dialled %+v", key, got)
 		}
 	}
-	if !strings.Contains(render(m.screen(epoch)), "w watch  t type") {
-		t.Fatal("help line lacks the new keys")
+	if !strings.Contains(render(m.screen(epoch)), "w watch  t type  Ctrl-] returns") {
+		t.Fatal("help line lacks the new keys or the way back")
 	}
 }
 
@@ -335,7 +335,7 @@ func TestSupervisorWatcherCannotType(t *testing.T) {
 		t.Fatal("a watcher's t opened a terminal")
 	}
 	view := render(m.screen(epoch))
-	if !strings.Contains(view, "Watch only · only the Supervisor's owner can type") || strings.Contains(view, "t type") || !strings.Contains(view, "w watch") {
+	if !strings.Contains(view, "Watch only · only the Supervisor's owner can type") || strings.Contains(view, "t type") || !strings.Contains(view, "w watch  Ctrl-] returns") {
 		t.Fatal(view)
 	}
 	assertGolden(t, "supervisor_watch_only", view)
@@ -401,9 +401,9 @@ func TestSupervisorTerminalEndingsSayWhy(t *testing.T) {
 		want string // empty: the screen says nothing
 	}{
 		{"detached with Ctrl-]", nil, ""},
-		{"ended normally", io.EOF, ""},
+		{"ended without being asked", io.EOF, "The Supervisor terminal ended unexpectedly."},
 		{"writer busy", factory.ErrWriterBusy, "Someone else is typing (another window or a paste)"},
-		{"writer lost", factory.ErrWriterLost, "Someone else took over typing"},
+		{"writer lost", factory.ErrWriterLost, "Someone else took over typing · press t to type again"},
 		{"signed out while typing", factory.ErrSignInNeeded, "Sign in needed"},
 		{"console gone", factory.ErrPaneGone, "The Supervisor terminal has ended"},
 		{"not allowed", factory.ErrNotAllowed, "Not allowed"},
@@ -439,6 +439,24 @@ func TestSupervisorTerminalEndingsSayWhy(t *testing.T) {
 	}
 }
 
+// Another connection takes over typing: the terminal stayed open as a watcher, so Ctrl-] is not
+// silent, and nothing opens a typing terminal again by itself.
+func TestSupervisorLostTypingIsExplainedAndNeverReconnects(t *testing.T) {
+	if terminalEnd(nil, false) != nil || terminalEnd(nil, true) != factory.ErrWriterLost {
+		t.Fatal("Ctrl-] is silent only when typing was not taken over")
+	}
+	m, r := consoleModel(t, console(7, "type"))
+	m.supervisorKey("t")
+	m.supervisor.dial(t.Context())
+	m.receiveSupervisor(supervisorResult{panel: m.supervisor, detached: true, err: terminalEnd(nil, true)}, epoch)
+	if view := render(m.screen(epoch)); !strings.Contains(view, "Someone else took over typing · press t to type again") {
+		t.Fatalf("the screen does not say typing was taken over:\n%s", view)
+	}
+	if len(r.opened) != 1 || r.opened[0] != (openedTerminal{7, true}) {
+		t.Fatalf("a terminal opened by itself: %+v", r.opened)
+	}
+}
+
 func TestSupervisorConsolesAreClearedWhenTheReadFails(t *testing.T) {
 	m, r := consoleModel(t, console(7, "type"))
 	r.listErr = fmt.Errorf("%w: expired", factory.ErrSignInNeeded)
@@ -471,6 +489,7 @@ type actionScript struct {
 	failures []error
 	repos    []factory.SupervisorRepository
 	reposErr error
+	team     *factory.SupervisorOptions // what a controller that knows the team's settings gives for claude-code
 }
 
 func (r *actionScript) fail() error {
@@ -501,7 +520,10 @@ func (r *actionScript) SupervisorRepositories(context.Context, int64) ([]factory
 	return r.repos, r.reposErr
 }
 
-func (r *actionScript) SupervisorLaunchOptions(_ context.Context, harness string) (factory.SupervisorOptions, error) {
+func (r *actionScript) SupervisorLaunchOptions(_ context.Context, _ int64, harness string) (factory.SupervisorOptions, error) {
+	if r.team != nil && harness == "claude-code" {
+		return *r.team, nil
+	}
 	if harness == "codex-cli" {
 		return factory.SupervisorOptions{
 			Models:  []factory.SupervisorChoice{{Value: "gpt-x", Label: "GPT X"}},
@@ -580,6 +602,34 @@ func TestSupervisorLaunchFormSendsOneLaunch(t *testing.T) {
 	m.supervisorKey("x")
 	if strings.Contains(render(m.screen(epoch)), "launched") {
 		t.Fatal("the result stayed after a key")
+	}
+}
+
+// A controller that knows the team's settings: the first model choice says what it resolves to,
+// the team's models are listed with their slot names, and the fixed examples are not offered.
+func TestSupervisorLaunchFormShowsTheTeamDefaultAndModels(t *testing.T) {
+	m, r := actionModel(t)
+	r.team = &factory.SupervisorOptions{
+		Models:       []factory.SupervisorChoice{{Value: "gpt-6.1-terra", Label: "gpt-6.1-terra (CL1, CB2)"}},
+		DefaultModel: "gpt-6.1-terra", DefaultEffort: "high",
+	}
+	press(m, "L")
+	press(m, "down")
+	press(m, "down") // the Model field
+	if view := render(m.screen(epoch)); !strings.Contains(view, "Team default: gpt-6.1-terra (high)") {
+		t.Fatalf("the default is not named:\n%s", view)
+	}
+	if view := render(m.screen(epoch)); !strings.Contains(view, "Effort") || !strings.Contains(view, "‹ Team default: high ›") {
+		t.Fatalf("the effort default is not named:\n%s", view)
+	}
+	press(m, "right")
+	view := render(m.screen(epoch))
+	if !strings.Contains(view, "gpt-6.1-terra (CL1, CB2)") || strings.Contains(view, "Sonnet") {
+		t.Fatalf("the team's models are not the choices:\n%s", view)
+	}
+	m.receiveSupervisor(m.supervisorKey("enter")().(supervisorResult), epoch)
+	if want := (factory.SupervisorLaunch{PresetID: 3, ScopeID: 5, Provider: "claude-code", Model: "gpt-6.1-terra"}); len(r.launches) != 1 || r.launches[0] != want {
+		t.Fatalf("launches: %+v", r.launches)
 	}
 }
 
@@ -779,9 +829,12 @@ func TestSupervisorReconnectOpensTheSameConsoleInTheSameMode(t *testing.T) {
 	if len(r.opened) != 2 || r.opened[0] != (openedTerminal{7, true}) || r.opened[1] != r.opened[0] {
 		t.Fatalf("opened: %+v", r.opened)
 	}
-	if !strings.Contains(render(m.screen(epoch)), "c reconnect") {
-		t.Fatal("no reconnect hint")
+	// At 80 columns every action key stays whole; only the end of the detach hint is cut.
+	m.width = 80
+	if !strings.Contains(render(m.screen(epoch)), "X stop  R restart  c reconnect  Ctrl-]") {
+		t.Fatal("the action keys are cut at 80 columns")
 	}
+	m.width = 100
 	r.sessions = []factory.SupervisorSession{} // the list answers, and the console is gone
 	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
 	if m.supervisorKey("c") != nil || !strings.Contains(render(m.screen(epoch)), "That console has ended") || strings.Contains(render(m.screen(epoch)), "c reconnect") {

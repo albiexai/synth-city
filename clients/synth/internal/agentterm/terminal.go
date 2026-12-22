@@ -85,11 +85,8 @@ func (t *Terminal) Run() (err error) {
 		return err
 	}
 	defer reader.Close()
-	mode := "read-only"
-	if t.interactive {
-		mode = "interactive"
-	}
-	fmt.Fprintf(t.stderr, "Connecting to agent terminal (%s). Ctrl-] detaches.\n", mode)
+	preamble(t.stderr, t.interactive)
+	shown := time.Now()
 	stream, err := t.dial(t.ctx)
 	if err != nil {
 		return err
@@ -106,6 +103,12 @@ func (t *Terminal) Run() (err error) {
 		_, resetErr := io.WriteString(t.out, "\x18\x1b[0m\x1b(B\x1b>\x1b[?1;1000;1002;1003;1004;1006;2004l\x1b[?1049l\x1b[?25h")
 		err = errors.Join(err, resetErr, term.Restore(fd, state))
 	}()
+
+	select {
+	case <-time.After(hintTime - time.Since(shown)):
+	case <-t.ctx.Done():
+		return errors.Join(t.ctx.Err(), stream.Close())
+	}
 
 	// Sampling the local tty also works where SIGWINCH isn't available. Only
 	// changed dimensions go on the wire, starting with the actual current size.
@@ -171,6 +174,22 @@ func (t *Terminal) relay(reader cancelreader.CancelReader, stream Stream, size f
 }
 
 const detach = 0x1d // Ctrl-]
+
+// DetachHint tells the reader how to leave a terminal. Every screen that opens one uses these words.
+const DetachHint = "Ctrl-] returns"
+
+// hintTime is how long the hint stays alone on screen. The pane's first frame redraws the whole
+// screen and covers it, so the reader needs the time before that.
+const hintTime = time.Second
+
+// preamble clears the screen and says how to leave, before the first frame.
+func preamble(w io.Writer, interactive bool) {
+	mode := "read-only"
+	if interactive {
+		mode = "interactive"
+	}
+	fmt.Fprintf(w, "\x1b[2J\x1b[H%s. Connecting to agent terminal (%s).\n", DetachHint, mode)
+}
 
 func copyInput(r io.Reader, interactive bool, send func([]byte) error) error {
 	var buf [4096]byte

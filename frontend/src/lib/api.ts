@@ -160,6 +160,8 @@ interface StructuredApiErrorDetail {
 export interface ApiError {
   message?: string
   detail?: string | StructuredApiErrorDetail | Array<{ msg?: string }>
+  /** The failed Supervisor launch step (#2564), next to the `detail` code older pages read. */
+  failure_code?: string
 }
 
 const operatorErrorMessages: Record<string, string> = {
@@ -180,6 +182,7 @@ const operatorErrorMessages: Record<string, string> = {
   user_session_not_found: 'That session could not be found.',
   user_session_revoke_forbidden: 'You can only end your own sessions.',
   supervisor_pane_fenced: 'This target is unavailable through the legacy terminal.',
+  supervisor_model_incompatible: 'That model uses a different launch configuration.',
   supervisor_actor_not_bound: 'This Supervisor is not bound to the target team.',
   supervisor_actor_unowned: 'Assign this Supervisor to a user before binding it.',
   supervisor_owner_not_team_director: 'The Supervisor’s owner must be a Director of this team.',
@@ -226,10 +229,11 @@ export class ApiHttpError extends Error {
   /** A plain string `detail`, such as `not_admitted`: the refusal code itself, before it becomes a message. */
   readonly detailCode?: string
   readonly detail?: ApiError['detail']
+  readonly failureCode?: string
 
   constructor(
     message: string, status: number, blockCode?: string, code?: string, provenNonWrite?: boolean,
-    detailCode?: string, detail?: ApiError['detail'],
+    detailCode?: string, detail?: ApiError['detail'], failureCode?: string,
   ) {
     super(message)
     this.name = 'ApiHttpError'
@@ -239,6 +243,7 @@ export class ApiHttpError extends Error {
     this.provenNonWrite = provenNonWrite
     this.detailCode = detailCode
     this.detail = detail
+    this.failureCode = failureCode
   }
 }
 
@@ -258,6 +263,7 @@ function httpError(response: Response, body: ApiError): ApiHttpError {
   return new ApiHttpError(
     apiErrorMessage(body), response.status, structured?.block_code, structured?.code, structured?.proven_non_write,
     typeof detail === 'string' ? detail : undefined, detail,
+    typeof body.failure_code === 'string' ? body.failure_code : undefined,
   )
 }
 

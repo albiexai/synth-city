@@ -30,11 +30,25 @@ async def test_install_keeps_existing_servers_and_hooks_and_creates_a_versioned_
     doc = json.loads(settings_file.read_text())
     assert doc["schema_version"] == 1 and doc["tui"] == {"theme": "dark"}
     assert doc["mcpServers"]["mine"] == {"transport": "stdio", "command": "x"}
-    assert doc["mcpServers"]["albiex-synth-city-mail"]["transport"] == "stdio"
+    mail = doc["mcpServers"]["albiex-synth-city-mail"]
+    assert mail["transport"] == "stdio"
+    expected_env = {
+        "SYNTH_CITY_URL": svc.synth_city_base_url(),
+        "SYNTH_CITY_PROVIDER": "muse-cli",
+        "SYNTH_CITY_TEAM_PRESET_ID": "${SYNTH_CITY_MAIL_TEAM_PRESET_ID:-}",
+        "SYNTH_CITY_TEAM_SLOT_ID": "${SYNTH_CITY_MAIL_TEAM_SLOT_ID:-}",
+    }
+    assert mail["env"] == expected_env
     assert other_hook in doc["hooks"]["SessionStart"]
     assert svc.muse_mcp_installed() and sorted(svc.installed_muse_hooks()) == ["SessionStart", "UserPromptSubmit"]
-    await svc.apply_muse_install(None)  # idempotent: no duplicate groups
+    # A previous installation had no team references. Reapplying setup updates
+    # that entry, keeping the other settings and leaving unrelated hooks alone.
+    mail["env"].pop("SYNTH_CITY_TEAM_PRESET_ID")
+    mail["env"].pop("SYNTH_CITY_TEAM_SLOT_ID")
+    settings_file.write_text(json.dumps(doc))
+    await svc.apply_muse_install(None)
     doc = json.loads(settings_file.read_text())
+    assert doc["mcpServers"]["albiex-synth-city-mail"]["env"] == expected_env
     assert len(doc["hooks"]["SessionStart"]) == 2
     await svc.uninstall_muse(None)
     doc = json.loads(settings_file.read_text())

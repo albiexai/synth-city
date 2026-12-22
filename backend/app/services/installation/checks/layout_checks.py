@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import errno
 import grp
 import os
 import pwd
 import re
 import stat
 import sys
+from pathlib import Path
 
 from app.services.installation.engine import CheckContext, Fix
 from app.services.installation.layout import supervisor_stream_directory_matches
@@ -69,7 +72,67 @@ def _inspect_work_root(ctx: CheckContext) -> Reading:
         assert group is not None
         if not supervisor_stream_directory_matches(stream, owner.pw_uid, group.gr_gid):
             return Reading("fail", "Supervisor stream directory permissions do not match the layout")
+        try:
+            blocked = _first_blocked_folder(layout.supervisor_stream_dir, pwd.getpwnam(layout.agent_user))
+        except (KeyError, OSError):
+            return Reading("unknown", "Agent access to the Supervisor stream directory could not be read")
+        if blocked is not None:
+            folder, info = blocked
+            return Reading("fail", "The agent user cannot reach the Supervisor stream directory", {
+                "blocked_folder": str(folder), "owner_uid": str(info.st_uid), "group_gid": str(info.st_gid),
+                "mode": oct(stat.S_IMODE(info.st_mode)),
+            })
     return Reading("pass", "Workspace root is usable", evidence)
+
+
+# Read through one name so tests can stand in for folders outside their temporary tree.
+_folder_stat = os.stat
+
+
+def _first_blocked_folder(path: Path, agent: pwd.struct_passwd) -> tuple[Path, os.stat_result] | None:
+    """The first folder on the path the agent user cannot traverse (#2568); OSError when one cannot be read."""
+    groups = set(os.getgrouplist(agent.pw_name, agent.pw_gid))
+    absolute = path.absolute()
+    current = Path(absolute.anchor)
+    pending = deque(absolute.parts[1:])
+    folders = {current: None}
+    links_followed = 0
+    # Follow the same directory components as the stream writer, retaining
+    # intermediate directories when expanding links or processing '..'.
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            current = current.parent
+        else:
+            candidate = current / part
+            info = candidate.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                links_followed += 1
+                if links_followed > 40:  # Linux pathname link traversal limit.
+                    raise OSError(errno.ELOOP, "Too many symbolic links", candidate)
+                target = candidate.readlink()
+                if target.is_absolute():
+                    current = Path(target.anchor)
+                    folders[current] = None
+                    pending.extendleft(reversed(target.parts[1:]))
+                else:
+                    pending.extendleft(reversed(target.parts))
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, "Expected a directory", candidate)
+            current = candidate
+        folders[current] = None
+    for folder in folders:
+        info = _folder_stat(folder)
+        if info.st_uid == agent.pw_uid:
+            allowed = info.st_mode & stat.S_IXUSR
+        elif info.st_gid in groups:
+            allowed = info.st_mode & stat.S_IXGRP
+        else:
+            allowed = info.st_mode & stat.S_IXOTH
+        if not allowed:
+            return folder, info
+    return None
 
 
 async def _work_root(ctx: CheckContext) -> Reading:
@@ -113,7 +176,7 @@ CHECKS = (
     MachineCheck("layout.mode", _mode, frozenset({"mode"})),
     MachineCheck("layout.users", _users, frozenset({"mode", "agent_user", "controller_user", "shared_group"})),
     MachineCheck("layout.work_root", _work_root,
-                 frozenset({"mode", "controller_user", "shared_group", "work_root", "state_dir"})),
+                 frozenset({"mode", "controller_user", "agent_user", "shared_group", "work_root", "state_dir"})),
     MachineCheck("layout.tool_versions", _versions, frozenset({"mode", "install_root"})),
     MachineCheck("layout.agent_user_consistent", _agent_user, frozenset({"agent_user"}), required_modes=RECOMMENDED),
 )

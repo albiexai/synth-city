@@ -197,6 +197,9 @@ func render(s screen) string {
 	}
 	_, noColor := os.LookupEnv("NO_COLOR")
 	p := ink(!noColor)
+	if s.QuitAsk {
+		return renderQuit(s.Width, s.Height, p)
+	}
 	if s.signIn != nil {
 		return renderSignIn(s, p)
 	}
@@ -598,8 +601,8 @@ func commandBar(p ink, hints string, width int) string {
 }
 
 func keyStrip(s screen, p ink) string {
-	end := "q quit"
-	showHelp := !s.Help && s.Width >= len("? help  q quit")
+	end := "q quit?" // it asks first; the help says so, and a longer text would push other keys off the strip
+	showHelp := !s.Help && s.Width >= len("? help  ")+len(end)
 	endWidth := len(end)
 	if showHelp {
 		endWidth += len("? help  ")
@@ -823,6 +826,6 @@ func helpRows(s screen, p ink) []string {
 	bind("r", "Refresh now")
 	bind("Space", "Freeze / resume polling")
 	bind("?", "Show / hide help")
-	bind("q / Ctrl-C", "Quit")
+	bind("q / Ctrl-C", "Quit: q asks first, Ctrl-C quits at once")
 	return rows
 }

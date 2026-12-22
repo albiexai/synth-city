@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -37,7 +38,7 @@ type supervisorActions interface {
 	StopSupervisor(context.Context, int64) error
 	RestartSupervisor(context.Context, int64, string) (int64, error)
 	SupervisorRepositories(context.Context, int64) ([]factory.SupervisorRepository, error)
-	SupervisorLaunchOptions(context.Context, string) (factory.SupervisorOptions, error)
+	SupervisorLaunchOptions(context.Context, int64, string) (factory.SupervisorOptions, error)
 }
 
 var harnesses = [...]string{"claude-code", "codex-cli"}
@@ -210,11 +211,13 @@ func (m *model) closeSupervisor() {
 }
 
 // supervisorDetached says why a terminal ended and reads the screen again,
-// so a lost role or a stopped console shows at once. Ctrl-] and a normal end say nothing.
+// so a lost role or a stopped console shows at once. Only the user's own Ctrl-] says nothing.
 func (m *model) supervisorDetached(err error, now time.Time) {
 	a := m.supervisor
 	switch {
-	case err == nil || errors.Is(err, io.EOF):
+	case err == nil: // the user's own Ctrl-]
+	case errors.Is(err, io.EOF): // an end the user did not ask for never says nothing
+		a.notice = factory.ErrEnded.Error()
 	case refusal(err) != "":
 		a.notice = refusal(err)
 	case errors.Is(err, factory.ErrNotAllowed), errors.Is(err, factory.ErrPaneGone), errors.Is(err, factory.ErrDisconnected),
@@ -226,6 +229,15 @@ func (m *model) supervisorDetached(err error, now time.Time) {
 	if a.cancel == nil && !m.frozen {
 		a.due = now
 	}
+}
+
+// terminalEnd is the error that the screen explains. After typing was taken over the terminal
+// stayed open as a watcher, so the user's own Ctrl-] still gets the reason.
+func terminalEnd(err error, typingTaken bool) error {
+	if err == nil && typingTaken {
+		return factory.ErrWriterLost
+	}
+	return err
 }
 
 // attachSupervisor opens the first console's terminal.
@@ -249,11 +261,23 @@ func (m *model) openConsole(c factory.SupervisorSession, typing bool) tea.Cmd {
 		return nil
 	}
 	id := c.ID
+	var lost atomic.Pointer[func() bool] // whether another connection took over typing
 	a.dial, a.dialID, a.dialTyping = func(ctx context.Context) (agentterm.Stream, error) {
-		return open.OpenSupervisorTerminal(ctx, id, typing)
+		s, err := open.OpenSupervisorTerminal(ctx, id, typing)
+		if t, ok := s.(interface{ TypingLost() bool }); ok {
+			f := t.TypingLost
+			lost.Store(&f)
+		}
+		return s, err
 	}, id, typing
 	terminal := agentterm.New(m.ctx, a.dial, typing)
-	return tea.Exec(terminal, func(err error) tea.Msg { return supervisorResult{panel: a, detached: true, err: err} })
+	return tea.Exec(terminal, func(err error) tea.Msg {
+		takenOver := false
+		if f := lost.Load(); f != nil {
+			takenOver = (*f)()
+		}
+		return supervisorResult{panel: a, detached: true, err: terminalEnd(err, takenOver)}
+	})
 }
 
 func (m *model) supervisorKey(key string) tea.Cmd {
@@ -454,12 +478,33 @@ func (m *model) openLaunchForm() tea.Cmd {
 			if err != nil {
 				break
 			}
-			if o, e := do.SupervisorLaunchOptions(ctx, h); e == nil { // a failed read leaves the harness default
+			if o, e := do.SupervisorLaunchOptions(ctx, team, h); e == nil { // a failed read leaves the harness default
 				options[h] = o
 			}
 		}
 		return supervisorResult{panel: a, choices: &launchChoices{repos: repos, options: options, err: err}}
 	}
+}
+
+// modelDefault says what the first Model choice resolves to, when the controller says.
+func modelDefault(o factory.SupervisorOptions) string {
+	switch {
+	case o.DefaultModel != "" && o.DefaultEffort != "":
+		return "Team default: " + plain(o.DefaultModel) + " (" + plain(o.DefaultEffort) + ")"
+	case o.DefaultModel != "":
+		return "Team default: " + plain(o.DefaultModel)
+	case o.DefaultEffort != "":
+		return "Harness default (team effort: " + plain(o.DefaultEffort) + ")"
+	}
+	return "Harness default"
+}
+
+// effortDefault says what the first Effort choice resolves to. A launch with no effort uses the team's.
+func effortDefault(o factory.SupervisorOptions) string {
+	if o.DefaultEffort != "" {
+		return "Team default: " + plain(o.DefaultEffort)
+	}
+	return "Harness default"
 }
 
 func (f *launchForm) choices() factory.SupervisorOptions { return f.options[harnesses[f.harness]] }
@@ -715,17 +760,17 @@ func (f *launchForm) rows(a *supervisorPanel, add func(lipgloss.Style, string)) 
 		return
 	}
 	value := func(c factory.SupervisorChoice) string { return plain(cmp.Or(c.Label, c.Value)) }
-	pick := func(choices []factory.SupervisorChoice, at int) string {
+	pick := func(choices []factory.SupervisorChoice, at int, harnessDefault string) string {
 		if at == 0 {
-			return "Harness default"
+			return harnessDefault
 		}
 		return value(choices[at-1])
 	}
 	for i, v := range [4][2]string{
 		{"Repository", plain(f.repos[f.repo].Name)},
 		{"Harness", harnesses[f.harness]},
-		{"Model", pick(f.choices().Models, f.model)},
-		{"Effort", pick(f.choices().Efforts, f.effort)},
+		{"Model", pick(f.choices().Models, f.model, modelDefault(f.choices()))},
+		{"Effort", pick(f.choices().Efforts, f.effort, effortDefault(f.choices()))},
 	} {
 		mark, style := "  ", heading
 		if i == f.field {
@@ -781,6 +826,9 @@ func renderSupervisor(s screen, p ink) string {
 		}
 		if a.actions && a.listed && slices.ContainsFunc(a.sessions, func(c factory.SupervisorSession) bool { return c.ID == a.dialID }) {
 			hints += "  c reconnect" // only while the console it opened still runs
+		}
+		if len(a.sessions) > 0 {
+			hints += "  " + agentterm.DetachHint // last of the console keys, so a narrow terminal cuts this one
 		}
 	}
 	if len(rows) > page {

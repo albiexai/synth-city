@@ -15,9 +15,16 @@ export const SUPERVISOR_ERRORS: Record<string, ErrorText> = {
   supervisor_pane_fenced: { title: "The Supervisor's terminal is closed to input", detail: 'The factory is checking it again after a restart. Watch it, and try again in a minute.' },
   supervisor_stop_pending: { title: 'The Supervisor is still stopping', detail: 'Wait a minute, then try again.' },
   supervisor_launch_failed: { title: 'The Supervisor did not start', detail: 'Try again. If it fails again, ask an admin to look at the factory.' },
+  supervisor_checkout_failed: { title: 'The Supervisor’s copy of the repository could not be prepared', detail: 'Check that the team’s repository is reachable, then launch again. If it fails again, an admin can find the cause in the factory log.' },
+  supervisor_checkout_mismatch: { title: 'The repository folder does not match the team’s GitHub repository', detail: 'An admin must check that the team’s repository folder is a clone of its GitHub repository. Then launch again.' },
+  supervisor_trust_busy: { title: 'Claude Code agents are running on this factory', detail: 'Stop them, or launch the Supervisor with Codex.' },
+  supervisor_trust_refused: { title: 'The folder could not be trusted for the agent', detail: 'An admin must check the agent configuration helper on the factory. Then launch again.' },
+  supervisor_mail_unavailable: { title: 'Agent Mail could not be set up for this harness', detail: 'Check that the harness is installed on the factory and the factory upgrade is complete. Then launch again, or choose another harness.' },
+  supervisor_spawn_failed: { title: 'The Supervisor’s terminal did not start', detail: 'Launch again. If it fails again, an admin can find the cause in the factory log.' },
   supervisor_launch_unconfirmed: { title: 'The factory could not confirm the launch', detail: 'Wait a minute and reload this page before you launch again.' },
   supervisor_launch_context_changed: { title: 'Your teams changed during the launch', detail: 'Nothing was started. Launch again.' },
   supervisor_scope_mismatch: { title: 'That repository does not belong to the team', detail: 'Choose a repository of the team, then launch again.' },
+  supervisor_model_incompatible: { title: 'That model uses a different launch configuration', detail: 'Choose a compatible team model or the team default.' },
   supervisor_session_missing: { title: 'That Supervisor no longer exists', detail: 'Reload the page.' },
   supervisor_session_not_owner: { title: 'Only the owner can do this', detail: 'This Supervisor belongs to another user.' },
   supervisor_attachment_missing: { title: 'That screenshot is unavailable', detail: 'It may have been deleted. Reopen this Supervisor to refresh the list.' },
@@ -42,5 +49,9 @@ export const errorCode = (error: unknown): string | null =>
 /** The fixed text for any failure. A code the page does not know gets the fallback, never the server's text. */
 export function supervisorErrorText(error: unknown): ErrorText {
   const code = errorCode(error)
+  // #2564: the failed launch step names the cause, unless the code itself is a more specific one this page knows.
+  const step = error instanceof ApiHttpError ? error.failureCode : undefined
+  const specific = code !== null && code !== 'supervisor_launch_failed' && Object.hasOwn(SUPERVISOR_ERRORS, code)
+  if (!specific && step !== undefined && Object.hasOwn(SUPERVISOR_ERRORS, step)) return SUPERVISOR_ERRORS[step]
   return code !== null && Object.hasOwn(SUPERVISOR_ERRORS, code) ? SUPERVISOR_ERRORS[code] : FALLBACK
 }

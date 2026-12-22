@@ -22,6 +22,7 @@ UNIT_DIR = ROOT / "scripts/product-factory"
 UNIT_NAMES = {
     "albiex-synth-city-product.service",
     "albiex-synth-city-product-tmux.service",
+    "albiex-synth-city-product-supervisor-tmux.service",
     "albiex-synth-city-product-supervisor.service",
     "albiex-synth-city-product-supervisor-failure.service",
     "albiex-synth-city-product-supervisor.timer",
@@ -243,7 +244,7 @@ def test_release_action_title_and_every_upload_path_use_the_approved_names():
     assert checkout["with"]["persist-credentials"] == "false"
 
 
-def test_all_five_units_use_only_new_filenames_and_consistent_cross_references():
+def test_all_units_use_only_new_filenames_and_consistent_cross_references():
     actual = {p.name for p in UNIT_DIR.iterdir() if p.suffix in (".service", ".timer")}
     assert actual == UNIT_NAMES
     edges = set()
@@ -253,12 +254,24 @@ def test_all_five_units_use_only_new_filenames_and_consistent_cross_references()
         if name.endswith(".service"):
             assert re.search(r"^ExecStart=.+", source, re.M)
             assert "/opt/albiex-synth-city-product/" in source
-        for key, value in re.findall(r"^(After|Requires|OnFailure|Unit)=(.*)$", source, re.M):
+        for key, value in re.findall(
+            r"^(After|Before|Requires|Wants|PartOf|BindsTo|PropagatesStopTo|StopPropagatedFrom|OnFailure|Unit)=(.*)$",
+            source, re.M,
+        ):
             for target in value.split():
                 if target.startswith("albiex-synth-city-product"):
                     assert target in UNIT_NAMES, (name, key, target)
                     edges.add((name, key, target))
     assert ("albiex-synth-city-product.service", "Requires", "albiex-synth-city-product-tmux.service") in edges
+    assert ("albiex-synth-city-product.service", "Wants", "albiex-synth-city-product-supervisor-tmux.service") in edges
+    assert ("albiex-synth-city-product.service", "After", "albiex-synth-city-product-supervisor-tmux.service") in edges
+    assert not any(
+        source == "albiex-synth-city-product-supervisor-tmux.service"
+        and target == "albiex-synth-city-product.service"
+        and relation in {"PartOf", "BindsTo", "Requires", "StopPropagatedFrom"}
+        for source, relation, target in edges
+    )
+    assert ("albiex-synth-city-product.service", "PropagatesStopTo", "albiex-synth-city-product-supervisor-tmux.service") not in edges
     assert ("albiex-synth-city-product-supervisor.service", "After", "albiex-synth-city-product.service") in edges
     assert ("albiex-synth-city-product-supervisor.service", "OnFailure", "albiex-synth-city-product-supervisor-failure.service") in edges
     assert ("albiex-synth-city-product-supervisor.timer", "Unit", "albiex-synth-city-product-supervisor.service") in edges

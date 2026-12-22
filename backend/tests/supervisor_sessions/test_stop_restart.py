@@ -18,12 +18,12 @@ from sqlalchemy import select
 from app import database
 from app.database import get_db
 from app.main import app
-from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, OperationsFinding, SupervisorSession, TeamDirector
+from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, OperationsFinding, SupervisorSession, TeamDirector
 from app.services.agent_bridge import spawn
 from app.services.providers.base import SpawnCommandOptions
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import create_session
-from tests.supervisor_sessions.test_launch import _launch, env as env
+from tests.supervisor_sessions.test_launch import _launch, _model_slot, env as env
 from tests.users.test_user_sessions import signin_config as signin_config
 
 
@@ -144,6 +144,30 @@ async def test_managed_checkin_does_not_prevent_owner_restart(env, monkeypatch):
         assert (await db.get(SupervisorSession, row.id)).state == "stopped"
     assert env.spawner.calls[-1][1].mode == "plain"
     assert env.spawner.kills == [(row.tmux_session, True)]
+
+
+async def test_restart_refuses_incompatible_stored_model_before_stopping(env, monkeypatch):
+    async with env.sessions() as db:
+        db.add_all([
+            _model_slot(env, 1, "Default", {"model": "fixture-default"}),
+            _model_slot(env, 2, "Matching", {"model": "fixture-choice"}),
+        ])
+        await db.commit()
+    row = await _launch(env, payload=env.payload.model_copy(update={"model": "fixture-choice"}))
+    probe = _fake_runtime(env, row, monkeypatch)
+    async with env.sessions() as db:
+        slot = await db.get(AgentTeamSlot, 2)
+        slot.launch_options = {"platform": "bedrock", "bedrock_model": "fixture-choice"}
+        await db.commit()
+        with pytest.raises(service.SupervisorSessionError, match="^supervisor_model_incompatible$") as caught:
+            await service.restart(db, env.principal, row.id, service.SupervisorRestart(mode="plain"),
+                                  probe=probe, spawner=env.spawner)
+        assert caught.value.status == 409
+        current = await db.get(SupervisorSession, row.id)
+        assert current.state == "running" and current.model == "fixture-choice" and current.ended_at is None
+    assert not env.spawner.kills and len(env.spawner.calls) == 1
+    async with env.sessions() as db:
+        assert (await db.get(SupervisorSession, row.id)).state == "running"
 
 
 @pytest.mark.parametrize(("provider", "verified"), [

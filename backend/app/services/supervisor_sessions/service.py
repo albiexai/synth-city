@@ -21,12 +21,15 @@ from app.services.agent_mail_install_service import ensure_supervisor_mail
 from app.services import agent_team_supervisor_service as binding
 from app.services import factory_audit_service as audit
 from app.services.agent_bridge import spawn
-from app.services.agent_config_client import prepare_workspace_trust_via_helper, uses_agent_config
+from app.services.agent_config_client import (
+    AgentConfigBusy, AgentConfigError, prepare_workspace_trust_via_helper, uses_agent_config,
+)
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.factory_supervisor import sync_factory_supervisor
 from app.services.github_workspace_service import GithubWorkspaceError, github_workspace_service
 from app.services.principal import Principal
 from app.services.providers.base import SpawnCommandOptions
+from app.services.providers.platform_env import build_platform_env
 from app.services.supervisor_ownership import is_active_team_director
 from app.services.supervisor_sessions import writer
 from app.services.team_directors_service import serialize_policy_write
@@ -40,6 +43,10 @@ from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX
 logger = logging.getLogger(__name__)
 _PENDING_REMOVALS = "supervisor_sessions.pending_removals"
 _removal_tasks: set[asyncio.Task[None]] = set()
+# Codes a launch failure may log. Any other code attribute could carry text from outside, so it is never logged.
+_LOGGABLE_CODES = frozenset({
+    "agent_config_busy", "agent_config_refused", "supervisor_checkout_failed", "supervisor_checkout_mismatch",
+})
 
 
 class SupervisorLaunch(BaseModel):
@@ -51,15 +58,29 @@ class SupervisorLaunch(BaseModel):
     confirm_external_stopped: bool = False
 
 
+class SupervisorModelOption(BaseModel):
+    model: str
+    slot_names: list[str]
+    selectable: bool
+
+
+class SupervisorLaunchOptions(BaseModel):
+    default_model: str | None
+    default_effort: str | None
+    team_models: list[SupervisorModelOption]
+
+
 class SupervisorRestart(BaseModel):
     mode: Literal["plain", "resume"]
 
 
 class SupervisorSessionError(ValueError):
-    def __init__(self, code: str, status: int = 409):
+    def __init__(self, code: str, status: int = 409, failure_code: str | None = None):
         super().__init__(code)
         self.code = code
         self.status = status
+        # The launch step that failed (#2564). Optional, so a client that reads only `detail` is unchanged.
+        self.failure_code = failure_code
 
 
 class Spawner(Protocol):
@@ -113,6 +134,7 @@ async def _reserve(
 ) -> tuple[SupervisorSession, TeamGithubScope, str, int | None]:
     await serialize_policy_write(db)
     scope = await _authorized_scope(db, principal, request)
+    await _check_launch_model(db, request.preset_id, request.provider, request.model)
     team = await db.get(AgentTeamPreset, request.preset_id, populate_existing=True)
     if replacement_actor_id is None:
         actor = await _owned_actor(db, principal.user_id, request.preset_id)
@@ -181,14 +203,90 @@ async def _recheck_launch_context(
         raise SupervisorSessionError("supervisor_launch_context_changed")
 
 
-async def _launch_options(db: AsyncSession, record: SupervisorSession, directory: str) -> SpawnCommandOptions:
-    configured = await db.scalar(
-        select(AgentTeamSlot.launch_options)
-        .where(AgentTeamSlot.preset_id == record.preset_id, AgentTeamSlot.provider == record.provider,
-               AgentTeamSlot.enabled.is_(True))
+def _provider_slots(preset_id: int, provider: str):
+    return (
+        select(AgentTeamSlot)
+        .where(AgentTeamSlot.preset_id == preset_id, AgentTeamSlot.provider == provider)
         .order_by(AgentTeamSlot.id)
-        .limit(1)
-    ) or {}
+    )
+
+
+def _configured_model(options: dict) -> str | None:
+    model = options.get("model") or options.get("bedrock_model")
+    return model if isinstance(model, str) and model else None
+
+
+def _launch_configuration(options: dict, provider: str) -> tuple[str, dict[str, str]] | None:
+    platform = options.get("platform") or "anthropic"
+    try:
+        # Compare the same platform settings the spawner applies, without returning them to the client.
+        return platform, build_platform_env(
+            platform, region=options.get("aws_region"), aws_profile=options.get("aws_profile"), provider_id=provider,
+        )
+    except (AttributeError, ValueError):
+        # Invalid legacy configuration cannot establish a compatible explicit choice.
+        return None
+
+
+async def _team_launch_options(
+    db: AsyncSession, preset_id: int, provider: str,
+) -> tuple[dict, list[SupervisorModelOption], set[str]]:
+    rows = (await db.execute(_provider_slots(preset_id, provider).with_only_columns(
+        AgentTeamSlot.display_name, AgentTeamSlot.enabled, AgentTeamSlot.launch_options,
+    ))).all()
+    # The first enabled slot supplies defaults even if it has no configured model.
+    configured = next((options or {} for _, enabled, options in rows if enabled), {})
+    default_configuration = _launch_configuration(configured, provider)
+    models: dict[str, SupervisorModelOption] = {}
+    disabled_matches: dict[str, bool] = {}
+    for name, enabled, slot_options in rows:
+        options = slot_options or {}
+        model = _configured_model(options)
+        if model is None:
+            continue
+        # An explicit model uses the default slot's platform settings. Any matching slot makes this model usable.
+        matches = default_configuration is not None and _launch_configuration(options, provider) == default_configuration
+        if enabled:
+            option = models.setdefault(model, SupervisorModelOption(model=model, slot_names=[], selectable=False))
+            option.slot_names.append(name)
+            option.selectable = option.selectable or matches
+        else:
+            disabled_matches[model] = disabled_matches.get(model, False) or matches
+    # Enabled choices take priority. Disabled-only IDs remain compatible with existing explicit requests when they
+    # match the inherited settings, but they never appear in the model list.
+    incompatible = {model for model, matches in disabled_matches.items() if model not in models and not matches}
+    incompatible.update(model for model, option in models.items() if not option.selectable)
+    return configured, list(models.values()), incompatible
+
+
+def _require_compatible_model(model: str | None, incompatible: set[str]) -> None:
+    if model is not None and model in incompatible:
+        raise SupervisorSessionError("supervisor_model_incompatible")
+
+
+async def _check_launch_model(db: AsyncSession, preset_id: int, provider: str, model: str | None) -> None:
+    if model is not None:
+        _, _, incompatible = await _team_launch_options(db, preset_id, provider)
+        _require_compatible_model(model, incompatible)
+
+
+async def launch_options(
+    db: AsyncSession, principal: Principal, preset_id: int, provider: str,
+) -> SupervisorLaunchOptions:
+    if not await is_active_team_director(db, preset_id, principal.user_id):
+        raise SupervisorSessionError("not_team_director", 403)
+    configured, models, _ = await _team_launch_options(db, preset_id, provider)
+    effort = configured.get("reasoning_effort")
+    return SupervisorLaunchOptions(
+        default_model=_configured_model(configured),
+        default_effort=effort if isinstance(effort, str) and effort else None,
+        team_models=models,
+    )
+
+
+async def _launch_options(db: AsyncSession, record: SupervisorSession, directory: str) -> SpawnCommandOptions:
+    configured, _, incompatible = await _team_launch_options(db, record.preset_id, record.provider)
+    _require_compatible_model(record.model, incompatible)
     return SpawnCommandOptions(
         directory=directory, mode=record.launch_mode, session_id=record.harness_session_id,
         model=record.model or configured.get("model"),
@@ -256,6 +354,23 @@ async def _cleanup_spawn(spawner: Spawner, name: str) -> bool:
         return False
 
 
+def _failure_code(step: str, exc: Exception) -> str | None:
+    if step == "trust":
+        return "supervisor_trust_busy" if isinstance(exc, AgentConfigBusy) else "supervisor_trust_refused"
+    return {
+        "checkout": "supervisor_checkout_failed", "mail": "supervisor_mail_unavailable", "spawn": "supervisor_spawn_failed",
+    }.get(step)
+
+
+def _loggable_code(exc: Exception) -> str:
+    code = None
+    if isinstance(exc, AgentConfigError):
+        code = exc.code
+    elif isinstance(exc, GithubWorkspaceError):
+        code = exc.block_code
+    return code if code in _LOGGABLE_CODES else "none"
+
+
 async def launch(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, *, spawner: Spawner = spawn,
     replacement_actor_id: int | None = None, resume_id: str | None = None, resume_checkout: str | None = None,
@@ -273,6 +388,7 @@ async def launch(
 
     session_id, name = record.id, record.tmux_session
     spawned = None
+    step = "checkout"
     try:
         scope_identity = _scope_identity(scope)
         checkout = await github_workspace_service.prepare_supervisor_checkout(
@@ -281,11 +397,14 @@ async def launch(
         if resume_id is not None and str(checkout) != resume_checkout:
             raise SupervisorSessionError("supervisor_resume_unverified")
         trust_prepared = None
+        step = "trust"
         if uses_agent_config(record.provider):
             trust_prepared = await asyncio.to_thread(
                 prepare_workspace_trust_via_helper, record.provider, str(checkout),
             )
+        step = "mail"
         await ensure_supervisor_mail(record.provider)
+        step = "recheck"
         # Recheck launch authority after the provider and checkout are prepared.
         await serialize_policy_write(db)
         await db.refresh(record)
@@ -293,6 +412,7 @@ async def launch(
             raise SupervisorSessionError("supervisor_launch_context_changed")
         await _recheck_launch_context(db, principal, request, record.actor_id, scope_identity)
         options = await _launch_options(db, record, str(checkout))
+        step = "spawn"
         spawned = await asyncio.to_thread(
             spawner.spawn_session, record.provider, options, session_name=name, supervisor=True,
             extra_env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": str(session_id)},
@@ -315,16 +435,24 @@ async def launch(
         else:
             definite = not (isinstance(exc, spawn.SpawnSessionError) and exc.outcome_uncertain)
         code = "supervisor_launch_failed"
+        failure_code = None
         if isinstance(exc, SupervisorSessionError):
             code = exc.code
-        elif isinstance(exc, GithubWorkspaceError):
-            code = exc.block_code
+        else:
+            failure_code = _failure_code(step, exc)
+            if isinstance(exc, GithubWorkspaceError):
+                code = exc.block_code
         if not definite:
-            code = "supervisor_launch_unconfirmed"
+            code, failure_code = "supervisor_launch_unconfirmed", None
+        # Only fixed names: the exception text can hold paths or secrets, so it is never logged.
+        logger.warning(
+            "Supervisor launch failed: session=%s step=%s exception=%s code=%s response=%s failure_code=%s",
+            session_id, step, type(exc).__qualname__, _loggable_code(exc), code, failure_code or "none",
+        )
         await _record_failure(db, session_id, version, actor, code, definite=definite)
         if isinstance(exc, SupervisorSessionError) and definite:
             raise
-        raise SupervisorSessionError(code) from None
+        raise SupervisorSessionError(code, failure_code=failure_code) from None
 
 
 class HarnessRecords:
@@ -481,6 +609,7 @@ async def restart(
         model=record.model, effort=record.effort,
     )
     await _authorized_scope(db, principal, payload)
+    await _check_launch_model(db, payload.preset_id, payload.provider, payload.model)
     resume_id = await asyncio.to_thread(_verified_resume, record, records) if request.mode == "resume" else None
     actor = audit.derive_actor(actor_kind="operator", via=principal.via)
     actor_id, checkout = record.actor_id, record.checkout_path

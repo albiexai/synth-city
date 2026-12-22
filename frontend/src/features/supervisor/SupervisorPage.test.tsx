@@ -31,7 +31,7 @@ function session(over: Partial<SupervisorSession> = {}): SupervisorSession {
     created_at: '2026-12-16T07:40:00Z', started_at: '2026-12-16T07:42:00Z', ended_at: null, end_reason: null, my_role: 'type', ...SECRETS, ...over,
   } as SupervisorSession
 }
-type Call = { method: string; path: string; body: Record<string, unknown> | undefined }
+type Call = { method: string; path: string; body: Record<string, unknown> | undefined; query?: string }
 const json = (body: unknown, status = 200) => Response.json(body, { status })
 const refuse = (code: string, status = 409) => json({ detail: code }, status)
 
@@ -43,6 +43,7 @@ function serve(world: { rows: SupervisorSession[]; waiting?: boolean }, handler:
     const call: Call = {
       method: options?.method ?? 'GET', path: url.pathname.replace(/^\/api\/v1\//, ''),
       body: typeof options?.body === 'string' ? JSON.parse(options.body) : undefined,
+      ...(url.search ? { query: url.search } : {}),
     }
     calls.push(call)
     const answer = handler(call)
@@ -56,7 +57,16 @@ function serve(world: { rows: SupervisorSession[]; waiting?: boolean }, handler:
     if (call.path === 'agent-teams/presets') return json({ presets: TEAMS })
     const scopes = /^agent-teams\/presets\/(\d+)\/github-scopes$/.exec(call.path)
     if (scopes) return json({ scopes: SCOPES[Number(scopes[1])] })
-    if (/^providers\/[a-z-]+\/launch-options$/.test(call.path)) return json({ model_options: [{ value: 'opus-5.5', label: 'Opus 5.5' }, { value: 'sonnet-5.5', label: 'Sonnet 5.5' }] })
+    if (call.path === 'supervisor-sessions/launch-options') {
+      const query = new URLSearchParams(call.query)
+      const prefix = `${query.get('preset_id')}-${query.get('provider')}`
+      return json({ default_model: `${prefix}-default`, default_effort: 'high', team_models: [
+        { model: `${prefix}-default`, slot_names: ['Leader'], selectable: true },
+        { model: `${prefix}-worker`, slot_names: ['Builder', 'Reviewer'], selectable: true },
+        { model: `${prefix}-other`, slot_names: ['Other platform'], selectable: false },
+      ] })
+    }
+    if (/^providers\/[a-z-]+\/launch-options$/.test(call.path)) return json({ model_options: [{ value: 'gpt-5.5', label: 'Placeholder example' }] })
     return json({})
   }))
   return calls
@@ -87,13 +97,69 @@ it('shows Launch when you have no Supervisor, and builds the request from the di
   await actor.selectOptions(within(dialog).getByLabelText('Team'), 'Docs team')
   await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('31'))
   await actor.selectOptions(within(dialog).getByLabelText('Harness'), 'Codex CLI')
-  await actor.selectOptions(await within(dialog).findByLabelText('Model'), 'Sonnet 5.5')
+  expect(await within(dialog).findByRole('option', { name: 'Team default: 11-codex-cli-default (high)' })).toBeInTheDocument()
+  expect(within(dialog).getByLabelText('Model')).toHaveAccessibleDescription("Team default follows the team's settings at launch. An explicit model is saved for Restart.")
+  expect(within(dialog).getByRole('option', { name: '11-codex-cli-default (Leader)' })).toBeInTheDocument()
+  expect(within(dialog).getByRole('option', { name: '11-codex-cli-other (Other platform) — different launch configuration' })).toBeDisabled()
+  expect(within(dialog).queryByRole('option', { name: 'Placeholder example' })).toBeNull()
+  await actor.selectOptions(within(dialog).getByLabelText('Model'), '11-codex-cli-worker (Builder, Reviewer)')
   await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
 
   await waitFor(() => expect(writes(calls)).toHaveLength(1))
   expect(writes(calls)[0]).toEqual({
-    method: 'POST', path: 'supervisor-sessions', body: { preset_id: 11, scope_id: 31, provider: 'codex-cli', model: 'sonnet-5.5' },
+    method: 'POST', path: 'supervisor-sessions', body: { preset_id: 11, scope_id: 31, provider: 'codex-cli', model: '11-codex-cli-worker' },
   })
+  expect(calls.some((call) => call.path.startsWith('providers/') && call.path.endsWith('/launch-options'))).toBe(false)
+})
+
+it('keeps the selected team and harness model options when an earlier read finishes late', async () => {
+  let release: (response: Response) => void = () => undefined
+  serve({ rows: [] }, (call) => call.path === 'supervisor-sessions/launch-options' && new URLSearchParams(call.query).get('preset_id') === '7'
+    ? new Promise<Response>((done) => { release = done }) : undefined)
+  const actor = userEvent.setup()
+  const onSubmit = vi.fn(async () => null)
+  render(<LaunchDialog teams={TEAMS} loading={false} busy={false} onSubmit={onSubmit} onClose={() => undefined} />)
+  const dialog = screen.getByRole('dialog')
+  await actor.selectOptions(within(dialog).getByLabelText('Team'), 'Docs team')
+  await actor.selectOptions(within(dialog).getByLabelText('Harness'), 'Codex CLI')
+  expect(await within(dialog).findByRole('option', { name: 'Team default: 11-codex-cli-default (high)' })).toBeInTheDocument()
+  await act(async () => { release(json({ default_model: 'stale-model', default_effort: null, team_models: [{ model: 'stale-model', slot_names: ['Old'], selectable: true }] })) })
+  expect(within(dialog).queryByRole('option', { name: /stale-model/ })).toBeNull()
+  expect(within(dialog).getByLabelText('Model')).toHaveValue('')
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 11, scope_id: 31, provider: 'codex-cli', model: null })
+})
+
+it('keeps models from a different launch configuration visible but does not submit them', async () => {
+  serve({ rows: [] })
+  const actor = userEvent.setup()
+  const onSubmit = vi.fn(async () => null)
+  render(<LaunchDialog teams={TEAMS} loading={false} busy={false} onSubmit={onSubmit} onClose={() => undefined} />)
+  const dialog = screen.getByRole('dialog')
+  expect(await within(dialog).findByRole('option', { name: '7-claude-code-other (Other platform) — different launch configuration' })).toBeDisabled()
+  const model = within(dialog).getByLabelText('Model')
+  // An obsolete selection should also fall back to the default if the option becomes unavailable.
+  fireEvent.change(model, { target: { value: '7-claude-code-other' } })
+  expect(model).toHaveValue('')
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null })
+})
+
+it('clears an explicit model when the harness changes and its team options cannot be read', async () => {
+  serve({ rows: [] }, (call) => call.path === 'supervisor-sessions/launch-options' && new URLSearchParams(call.query).get('provider') === 'codex-cli'
+    ? refuse('unavailable', 500) : undefined)
+  const actor = userEvent.setup()
+  const onSubmit = vi.fn(async () => null)
+  render(<LaunchDialog teams={TEAMS} loading={false} busy={false} onSubmit={onSubmit} onClose={() => undefined} />)
+  const dialog = screen.getByRole('dialog')
+  await within(dialog).findByRole('option', { name: '7-claude-code-worker (Builder, Reviewer)' })
+  await actor.selectOptions(within(dialog).getByLabelText('Model'), '7-claude-code-worker')
+  await actor.selectOptions(within(dialog).getByLabelText('Harness'), 'Codex CLI')
+  expect(await within(dialog).findByRole('option', { name: 'Harness default (team default unavailable)' })).toBeInTheDocument()
+  expect(within(dialog).getByLabelText('Model')).toHaveValue('')
+  expect(within(within(dialog).getByLabelText('Model')).getAllByRole('option')).toHaveLength(1)
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 7, scope_id: 21, provider: 'codex-cli', model: null })
 })
 
 it('sends one request when Launch is clicked twice quickly', async () => {
@@ -206,6 +272,83 @@ it('launches again with the same team, repository, harness and model', async () 
   expect(writes(calls)[0].body).toEqual({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null, effort: null })
 })
 
+it.each([[7, 22], [11, 31]])('launches a stopped Supervisor for team %s and scope %s with other settings', async (presetId, scopeId) => {
+  const previous = session({ state: 'stopped', preset_id: presetId, scope_id: scopeId, provider: 'codex-cli', model: `${presetId}-codex-cli-worker`, effort: 'high' })
+  const world = { rows: [previous] }
+  const next = session({ id: 6, preset_id: presetId, scope_id: scopeId, provider: 'codex-cli', model: `${presetId}-codex-cli-default` })
+  const calls = serve(world, (call) => {
+    if (call.method === 'POST' && call.path === 'supervisor-sessions') { world.rows = [next, previous]; return json(next, 201) }
+    return undefined
+  })
+  const actor = show()
+  await actor.click(await screen.findByRole('button', { name: 'Launch with other settings' }))
+  const dialog = screen.getByRole('dialog', { name: 'Launch your Supervisor' })
+  await waitFor(() => expect(within(dialog).getByLabelText('Team')).toHaveValue(String(presetId)))
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue(String(scopeId)))
+  expect(within(dialog).getByLabelText('Harness')).toHaveValue('codex-cli')
+  await waitFor(() => expect(within(dialog).getByLabelText('Model')).toHaveValue(`${presetId}-codex-cli-worker`))
+  await actor.selectOptions(within(dialog).getByLabelText('Model'), `${presetId}-codex-cli-default`)
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(writes(calls)).toHaveLength(1))
+  expect(writes(calls)[0]).toEqual({ method: 'POST', path: 'supervisor-sessions', body: {
+    preset_id: presetId, scope_id: scopeId, provider: 'codex-cli', model: `${presetId}-codex-cli-default`,
+  } })
+  expect(await within(screen.getByRole('region', { name: 'Supervisor status: Your Supervisor' })).findByText('Running')).toBeInTheDocument()
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('recovers with a different model when Restart is refused after the Supervisor stops', async () => {
+  const previous = session({ model: '7-claude-code-other' })
+  const stopped = { ...previous, state: 'stopped', ended_at: '2026-12-16T08:00:00Z' } satisfies SupervisorSession
+  const next = session({ id: 6, model: '7-claude-code-worker' })
+  const world = { rows: [previous] }
+  const calls = serve(world, (call) => {
+    if (call.method !== 'POST') return undefined
+    if (call.path.endsWith('/restart')) { world.rows = [stopped]; return refuse('supervisor_model_incompatible') }
+    if (call.path === 'supervisor-sessions') { world.rows = [next, stopped]; return json(next, 201) }
+    return undefined
+  })
+  const actor = show()
+  await actor.click(await screen.findByRole('button', { name: 'Restart' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent(SUPERVISOR_ERRORS.supervisor_model_incompatible.title)
+  expect(await within(screen.getByRole('region', { name: 'Supervisor status: Your Supervisor' })).findByText('Stopped')).toBeInTheDocument()
+  await actor.click(screen.getByRole('button', { name: 'Launch with other settings' }))
+  const dialog = screen.getByRole('dialog')
+  expect(await within(dialog).findByRole('option', { name: '7-claude-code-other (Other platform) — different launch configuration' })).toBeDisabled()
+  expect(within(dialog).getByLabelText('Model')).toHaveValue(previous.model)
+  expect(within(dialog).getByRole('button', { name: 'Launch' })).toBeDisabled()
+  expect(writes(calls)).toHaveLength(1)
+  await actor.selectOptions(within(dialog).getByLabelText('Model'), '7-claude-code-worker')
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(writes(calls)).toHaveLength(2))
+  expect(writes(calls)[1]).toEqual({ method: 'POST', path: 'supervisor-sessions', body: {
+    preset_id: 7, scope_id: 21, provider: 'claude-code', model: '7-claude-code-worker',
+  } })
+  expect(await within(screen.getByRole('region', { name: 'Supervisor status: Your Supervisor' })).findByText('Running')).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it.each(['missing', 'unreadable'])('requires a new choice when the stored model is %s', async (state) => {
+  let release: (response: Response) => void = () => undefined
+  serve({ rows: [] }, (call) => call.path === 'supervisor-sessions/launch-options'
+    ? new Promise<Response>((done) => { release = done }) : undefined)
+  const actor = userEvent.setup()
+  const onSubmit = vi.fn(async () => null)
+  render(<LaunchDialog teams={TEAMS} initial={{ preset_id: 7, scope_id: 22, provider: 'codex-cli', model: 'retired-model' }}
+    loading={false} busy={false} onSubmit={onSubmit} onClose={() => undefined} />)
+  const dialog = screen.getByRole('dialog')
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('22'))
+  const model = within(dialog).getByLabelText('Model')
+  expect(model).toHaveValue('retired-model')
+  expect(within(dialog).getByRole('button', { name: 'Launch' })).toBeDisabled()
+  await act(async () => { release(state === 'missing' ? json({ default_model: 'current-model', default_effort: null, team_models: [{ model: 'current-model', slot_names: ['Leader'], selectable: true }] }) : refuse('unavailable', 500)) })
+  expect(await within(dialog).findByRole('option', { name: 'retired-model (previous model, unavailable)' })).toBeDisabled()
+  expect(within(dialog).getByRole('button', { name: 'Launch' })).toBeDisabled()
+  await actor.selectOptions(model, '')
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 7, scope_id: 22, provider: 'codex-cli', model: null })
+})
+
 const CODES = Object.keys(SUPERVISOR_ERRORS).filter((code) => code !== 'external_supervisor_recent' && code !== 'supervisor_session_active')
 it.each(CODES)('maps the refusal %s to its fixed text and never shows the server text', async (code) => {
   serve({ rows: [session()] }, (call) => call.method === 'POST' ? json({ detail: code, message: 'RAW SERVER TEXT' }, 409) : undefined)
@@ -232,6 +375,13 @@ it('offers Start fresh after a resume is refused, and sends the plain restart', 
   await actor.click(await screen.findByRole('button', { name: 'Restart' }))
   const alert = await screen.findByRole('alert')
   expect(alert).toHaveTextContent('The last conversation cannot be resumed')
+  await actor.click(within(alert).getByRole('button', { name: 'Launch with other settings' }))
+  const dialog = screen.getByRole('dialog')
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('21'))
+  expect(within(dialog).getByLabelText('Team')).toHaveValue('7')
+  expect(within(dialog).getByLabelText('Harness')).toHaveValue('claude-code')
+  expect(within(dialog).getByLabelText('Model')).toHaveValue('opus-5.5')
+  await actor.click(within(dialog).getByRole('button', { name: 'Cancel' }))
   await actor.click(within(alert).getByRole('button', { name: 'Start fresh' }))
 
   await waitFor(() => expect(writes(calls)).toHaveLength(2))
@@ -287,15 +437,23 @@ it('asks before it resends a launch with confirm_external_stopped after external
   await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
 })
 
-it('shows a refused launch inside the dialog and leaves it open', async () => {
-  serve({ rows: [] }, (call) => call.method === 'POST' ? refuse('team_has_other_supervisor') : undefined)
+// #2564: a failed launch step is named in failure_code; a step this page does not know keeps the detail text.
+const REFUSED_LAUNCHES: [string, object, string][] = [
+  ['a refusal', { detail: 'team_has_other_supervisor' }, 'A team you chose has another Supervisor'],
+  ['an incompatible model', { detail: 'supervisor_model_incompatible' }, SUPERVISOR_ERRORS.supervisor_model_incompatible.title],
+  ['a failed launch step', { detail: 'supervisor_launch_failed', failure_code: 'supervisor_trust_busy' }, SUPERVISOR_ERRORS.supervisor_trust_busy.title],
+  ['an unknown launch step', { detail: 'supervisor_launch_failed', failure_code: 'supervisor_later_step' }, 'The Supervisor did not start'],
+  ['a specific code with its step', { detail: 'supervisor_checkout_mismatch', failure_code: 'supervisor_checkout_failed' }, SUPERVISOR_ERRORS.supervisor_checkout_mismatch.title],
+]
+it.each(REFUSED_LAUNCHES)('shows %s inside the dialog and leaves it open', async (_name, body, text) => {
+  serve({ rows: [] }, (call) => call.method === 'POST' ? json(body, 409) : undefined)
   const actor = show()
 
   await actor.click(await screen.findByRole('button', { name: 'Launch' }))
   await waitFor(() => expect(screen.getByLabelText('Repository')).toHaveValue('21'))
   await actor.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
 
-  expect(await within(screen.getByRole('dialog')).findByRole('alert')).toHaveTextContent('A team you chose has another Supervisor')
+  expect(await within(screen.getByRole('dialog')).findByRole('alert')).toHaveTextContent(text)
 })
 
 it('offers only the teams you direct, and says so when there is none', async () => {
@@ -361,15 +519,19 @@ it('lets you launch when the dialog opens before the only team has arrived', asy
   expect(writes(calls)[0].body).toEqual({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null })
 })
 
-it('moves to the first listed team when the chosen one leaves the list', async () => {
+it.each([false, true])('moves to the first listed team when the chosen one leaves the list (prefilled: %s)', async (prefilled) => {
   serve({ rows: [] })
   const onSubmit = vi.fn(async () => null)
-  const props = { loading: false, busy: false, onSubmit, onClose: () => undefined }
+  const props = { loading: false, busy: false, onSubmit, onClose: () => undefined,
+    initial: prefilled ? { preset_id: 11, scope_id: 31, provider: 'claude-code' as const, model: '11-claude-code-worker' } : undefined }
   const actor = userEvent.setup()
   const { rerender } = render(<LaunchDialog teams={TEAMS} {...props} />)
   const dialog = await screen.findByRole('dialog')
-  await actor.selectOptions(within(dialog).getByLabelText('Team'), 'Docs team')
+  if (!prefilled) await actor.selectOptions(within(dialog).getByLabelText('Team'), 'Docs team')
   await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('31'))
+  await within(dialog).findByRole('option', { name: '11-claude-code-worker (Builder, Reviewer)' })
+  if (!prefilled) await actor.selectOptions(within(dialog).getByLabelText('Model'), '11-claude-code-worker')
+  expect(within(dialog).getByLabelText('Model')).toHaveValue('11-claude-code-worker')
 
   rerender(<LaunchDialog teams={[TEAMS[0]]} {...props} />)
 

@@ -265,8 +265,16 @@ func TestSupervisorRefusalsKeepOnlyTheirCode(t *testing.T) {
 }
 
 func TestSupervisorChoicesComeFromTheTeamAndTheHarness(t *testing.T) {
+	team := "" // what the controller says of the team's models; empty is a 4.6.0 controller
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v1/supervisor-sessions/launch-options":
+			if team == "" {
+				http.NotFound(w, r)
+			} else if q := r.URL.Query(); q.Get("provider") != "claude-code" || q.Get("preset_id") != "3" {
+				t.Errorf("team options read with %v", q)
+			}
+			io.WriteString(w, team)
 		case "/api/v1/agent-teams/presets/3/github-scopes":
 			io.WriteString(w, `{"scopes":[{"id":5,"preset_id":3,"repo_owner":"acme","repo_name":"app"},{"id":6,"preset_id":9,"repo_owner":"x","repo_name":"other"}]}`)
 		case "/api/v1/providers/claude-code/launch-options":
@@ -280,11 +288,26 @@ func TestSupervisorChoicesComeFromTheTeamAndTheHarness(t *testing.T) {
 	if err != nil || len(repos) != 1 || repos[0].ID != 5 || repos[0].Name != "acme/app" {
 		t.Fatalf("repositories: %+v %v", repos, err)
 	}
-	o, err := c.SupervisorLaunchOptions(t.Context(), "claude-code")
-	if err != nil || len(o.Models) != 1 || strings.ContainsRune(o.Models[0].Label, 0x1b) || len(o.Efforts) != 1 || o.Efforts[0].Value != "high" {
-		t.Fatalf("options: %+v %v", o, err)
+	o, err := c.SupervisorLaunchOptions(t.Context(), 3, "claude-code")
+	if err != nil || len(o.Models) != 1 || o.Models[0].Value != "m1" || strings.ContainsRune(o.Models[0].Label, 0x1b) || len(o.Efforts) != 1 || o.Efforts[0].Value != "high" || o.DefaultModel != "" {
+		t.Fatalf("options of a controller without team models: %+v %v", o, err)
 	}
-	if _, err := c.SupervisorLaunchOptions(t.Context(), "../x"); err == nil {
+	// A controller that gives the team's models: they replace the examples, and the default is resolved.
+	team = `{"default_model":"gpt-6.1-terra","default_effort":"high","team_models":[` +
+		`{"model":"gpt-6.1-terra","slot_names":["CL1","CB2"],"selectable":true},` +
+		`{"model":"other-platform","slot_names":["CV1"],"selectable":false}]}`
+	o, err = c.SupervisorLaunchOptions(t.Context(), 3, "claude-code")
+	if err != nil || len(o.Models) != 1 || o.Models[0] != (SupervisorChoice{Value: "gpt-6.1-terra", Label: "gpt-6.1-terra (CL1, CB2)"}) ||
+		o.DefaultModel != "gpt-6.1-terra" || o.DefaultEffort != "high" || len(o.Efforts) != 1 {
+		t.Fatalf("options with team models: %+v %v", o, err)
+	}
+	// A reply with defaults but without team_models is not the team's models: the examples stay.
+	team = `{"default_model":"gpt-6.1-terra","default_effort":"high"}`
+	o, err = c.SupervisorLaunchOptions(t.Context(), 3, "claude-code")
+	if err != nil || len(o.Models) != 1 || o.Models[0].Value != "m1" || o.DefaultModel != "" || o.DefaultEffort != "" {
+		t.Fatalf("options of a reply without team_models: %+v %v", o, err)
+	}
+	if _, err := c.SupervisorLaunchOptions(t.Context(), 3, "../x"); err == nil {
 		t.Error("an unknown harness was read")
 	}
 }

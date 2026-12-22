@@ -1,6 +1,7 @@
 """Owner lifecycle, status and confined terminal for managed Supervisor sessions."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -9,7 +10,8 @@ from typing import Literal
 from uuid import uuid4
 
 from anyio import CancelScope, move_on_after
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -46,7 +48,15 @@ def require_signin() -> None:
         raise HTTPException(exc.status, detail=exc.code) from exc
 
 
+def _launch_refusal(exc: service.SupervisorSessionError) -> JSONResponse:
+    """`detail` stays the code older clients know; `failure_code` names the failed launch step (#2564)."""
+    if exc.failure_code is None:
+        raise HTTPException(exc.status, detail=exc.code) from exc
+    return JSONResponse({"detail": exc.code, "failure_code": exc.failure_code}, status_code=exc.status)
+
+
 router = APIRouter()
+logger = logging.getLogger(__name__)
 _terminal_tickets = TerminalTokenStore(digest_keys=True)
 _terminal_purposes: dict[str, SupervisorTerminalPurpose] = {"watch": "supervisor_watch", "type": "supervisor_type"}
 _terminal_connections: dict[str, "_TerminalConnection"] = {}
@@ -109,7 +119,7 @@ async def launch(payload: service.SupervisorLaunch, request: Request, db: AsyncS
     try:
         return await service.launch(db, principal, payload)
     except service.SupervisorSessionError as exc:
-        raise HTTPException(exc.status, detail=exc.code) from exc
+        return _launch_refusal(exc)
 
 
 async def _visible_sessions(request: Request, db: AsyncSession, query) -> list[tuple[SupervisorSession, str]]:
@@ -130,6 +140,18 @@ async def list_sessions(request: Request, db: AsyncSession = Depends(get_db)):
         SupervisorSessionRead.model_validate({**SupervisorSessionView.model_validate(session).model_dump(), "my_role": role})
         for session, role in visible
     ]
+
+
+@router.get("/launch-options", response_model=service.SupervisorLaunchOptions)
+async def get_launch_options(
+    request: Request, provider: Literal["claude-code", "codex-cli"],
+    preset_id: int = Query(gt=0, le=2**31 - 1), db: AsyncSession = Depends(get_db),
+):
+    try:
+        principal = service.require_user(read_identity(request))
+        return await service.launch_options(db, principal, preset_id, provider)
+    except service.SupervisorSessionError as exc:
+        raise HTTPException(exc.status, detail=exc.code) from exc
 
 
 @router.get("/{session_id}", response_model=SupervisorSessionDetail)
@@ -160,7 +182,7 @@ async def restart(
     try:
         return await service.restart(db, principal, session_id, payload)
     except service.SupervisorSessionError as exc:
-        raise HTTPException(exc.status, detail=exc.code) from exc
+        return _launch_refusal(exc)
 
 
 async def _attachment_session(
@@ -295,7 +317,20 @@ class _TerminalConnection:
 
     def end(self, code: int, reason: str) -> None:
         if not self.ended.done():
+            if code == 1000 and not self.peer_closed:
+                # Only a client's normal detach can end normally. A controller
+                # or hub ending without that request needs a visible reason.
+                code, reason = 1011, "terminal_ended"
             self.ended.set_result((code, reason))
+
+    def peer_disconnected(self, code: int | None) -> None:
+        self.peer_closed = True
+        # A browser can close normally without a status (reported as 1005),
+        # or send 1001 when leaving the page. These are peer-requested ends.
+        if code in (1000, 1001, 1005):
+            self.end(1000, "detach")
+        else:
+            self.end(1001, "disconnect")
 
     async def revoke(self, reason: str) -> None:
         self.end(access_revocation.AUTHORITY_ENDED, reason)
@@ -312,6 +347,7 @@ class _TerminalConnection:
     def writer_lost(self) -> None:
         if self.reservation is not None:
             self.clear_writer()
+            logger.info("Supervisor terminal typing displaced session=%s reason=writer_lost", self.session.id)
             self.offer(writer.WRITER_LOST)
 
     async def release(self, reason: writer.ReleaseReason) -> None:
@@ -390,7 +426,7 @@ class _TerminalConnection:
                 if done:
                     message = incoming.result()
                     if message["type"] == "websocket.disconnect":
-                        self.peer_closed = True
+                        self.peer_disconnected(message.get("code"))
                         return
                     incoming = asyncio.create_task(self.socket.receive())
                     text = message.get("text") or ""
@@ -437,6 +473,7 @@ class _TerminalConnection:
                                           mode=self.purpose, break_glass=self.principal.emergency_key)
                 await db.commit()
             attached = True
+            logger.info("Supervisor terminal attach session=%s mode=%s reason=attached", self.session.id, self.purpose)
             self.hub = pane_hub.get_pane_hub(self.session)
             self.subscriber = await self.hub.subscribe(self.id)
             subscribed = True
@@ -452,13 +489,14 @@ class _TerminalConnection:
                     await asyncio.gather(*tasks, return_exceptions=True)
         except pane_hub.PaneGone:
             self.end(pane_hub.PANE_GONE_CODE, pane_hub.PANE_GONE_REASON)
-        except WebSocketDisconnect:
-            self.peer_closed = True
+        except WebSocketDisconnect as error:
+            self.peer_disconnected(error.code)
         except (OSError, RuntimeError, SQLAlchemyError):
             self.end(1011, "terminal_error")
         finally:
-            self.end(1000, "terminal_ended")
+            self.end(1011, "terminal_ended")
             code, reason = self.ended.result()
+            logger.info("Supervisor terminal end session=%s code=%s reason=%s", self.session.id, code, reason)
             access_revocation.unregister(self.id)
             _terminal_connections.pop(self.id, None)
             with CancelScope(shield=True):

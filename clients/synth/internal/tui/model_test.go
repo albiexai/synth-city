@@ -141,7 +141,7 @@ func testModel(t *testing.T, follow int64) (*model, *script) {
 	t.Helper()
 	s := &script{}
 	m := newModel(t.Context(), s, factory.Query{Team: 42}, follow, 5*time.Second)
-	t.Cleanup(func() { m.key("q", epoch) })
+	t.Cleanup(func() { m.key("ctrl+c", epoch) })
 	return m, s
 }
 

@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -20,8 +20,45 @@ var (
 	ErrPaneGone     = errors.New("The Supervisor terminal has ended")
 	ErrDisconnected = errors.New("Disconnected from the Supervisor terminal")
 	ErrWriterBusy   = errors.New("Someone else is typing (another window or a paste)")
-	ErrWriterLost   = errors.New("Someone else took over typing")
+	ErrWriterLost   = errors.New("Someone else took over typing · press t to type again")
 )
+
+// endedError is an end that the controller explained. Its text is the screen's text, and it
+// still counts as a disconnect.
+type endedError string
+
+func (e endedError) Error() string { return string(e) }
+func (e endedError) Unwrap() error { return ErrDisconnected }
+
+// endedText is what a closed frame's reason says, in the words of the web terminal.
+var endedText = map[string]string{
+	"terminal_ended":     "The Supervisor terminal ended unexpectedly.",
+	"terminal_error":     "The factory could not continue the Supervisor terminal.",
+	"heartbeat_timeout":  "The terminal connection timed out.",
+	"output_backlog":     "The terminal could not keep up with output.",
+	"snapshot_too_large": "The terminal snapshot is too large.",
+	"detach":             "Terminal detached.",
+	"disconnect":         "Terminal connection interrupted.",
+}
+
+// ErrEnded is an end that the user did not ask for and the controller gave no other reason for.
+var ErrEnded error = endedError(endedText["terminal_ended"])
+
+// The controller closes normally only when the client asked, and this client only asks by
+// closing the socket, so a normal close that arrives here is an end the user did not ask for.
+func endedBy(code int, reason string) error {
+	if text, ok := endedText[reason]; ok {
+		return endedError(text)
+	}
+	if code == closeNormal {
+		return ErrEnded
+	}
+	return ErrDisconnected // an unknown reason keeps the old text
+}
+
+// typingLostNotice is shown in the pane when another connection takes over typing. The
+// terminal stays open and watches. The Supervisor screen says the same after Ctrl-].
+const typingLostNotice = "\r\n\x1b[7m Someone else took over typing · Ctrl-] then t to type again \x1b[0m\r\n"
 
 // The close codes the controller sends in its closed control frame.
 const (
@@ -75,7 +112,8 @@ func (c *Client) OpenSupervisorTerminal(ctx context.Context, id int64, typing bo
 type supervisorStream struct {
 	conn   *websocket.Conn
 	typing bool
-	write  sync.Mutex // input, the mode message and pong answers share one writer
+	lost   atomic.Bool // another connection took over typing: input is dropped and the pane watches
+	write  sync.Mutex  // input, the mode message and pong answers share one writer
 }
 
 type supervisorFrame struct {
@@ -103,52 +141,62 @@ func (s *supervisorStream) ReadOutput() ([]byte, error) {
 		if frame.binary {
 			return frame.data, nil
 		}
-		if err := s.control(frame.data); err != nil {
-			return nil, err
+		out, err := s.control(frame.data)
+		if err != nil || len(out) > 0 {
+			return out, err
 		}
 	}
 }
 
-// control handles one text frame. It returns nil for a frame that only
-// informs; the terminal stays open. Unknown or invalid text is dropped.
-func (s *supervisorStream) control(data []byte) error {
+// control handles one text frame. It returns nothing for a frame that only informs, so the
+// terminal stays open; text to show comes back as output. Unknown or invalid text is dropped.
+func (s *supervisorStream) control(data []byte) ([]byte, error) {
 	var frame struct {
-		Type string
-		Code int
+		Type   string
+		Code   int
+		Reason string
 	}
 	if json.Unmarshal(data, &frame) != nil {
-		return nil
+		return nil, nil
 	}
 	switch frame.Type {
 	case "ping":
 		// The controller drops a client that does not answer.
 		if s.send(func() error { return websocket.JSON.Send(s.conn, map[string]string{"type": "pong"}) }) != nil {
-			return ErrDisconnected
+			return nil, ErrDisconnected
 		}
 	case "writer_busy":
-		return ErrWriterBusy
+		return nil, ErrWriterBusy
 	case "writer_lost":
-		return ErrWriterLost
+		// The controller keeps the connection open as a watcher. So does this client: it
+		// never asks for typing again by itself.
+		if s.typing && !s.lost.Swap(true) {
+			return []byte(typingLostNotice), nil
+		}
 	case "closed":
 		// The Go library drops the close reason; this frame carries it.
 		switch frame.Code {
 		case closeAuthorityEnded:
-			return ErrSignInNeeded
+			return nil, ErrSignInNeeded
 		case closeNotAllowed:
-			return ErrNotAllowed
+			return nil, ErrNotAllowed
 		case closePaneGone:
-			return ErrPaneGone
-		case closeNormal:
-			return io.EOF
+			return nil, ErrPaneGone
 		}
-		return ErrDisconnected
+		return nil, endedBy(frame.Code, frame.Reason)
 	}
-	return nil // mode, pane_busy and input_limited do not end the terminal
+	return nil, nil // mode, pane_busy and input_limited do not end the terminal
 }
+
+// TypingLost says that another connection took over typing while this one was attached.
+func (s *supervisorStream) TypingLost() bool { return s.lost.Load() }
 
 func (s *supervisorStream) WriteInput(data []byte) error {
 	if !s.typing {
 		return errors.New("Supervisor terminal is read-only")
+	}
+	if s.lost.Load() {
+		return nil // watching now: the keys go nowhere
 	}
 	return s.send(func() error { return websocket.Message.Send(s.conn, data) })
 }

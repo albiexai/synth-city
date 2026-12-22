@@ -54,6 +54,8 @@ describe("plain reasons for refused requests", () => { // invariant
     expect(apiErrorMessage({ detail: "user_session_revoke_forbidden" })).toBe("You can only end your own sessions.");
     expect(apiErrorMessage({ detail: "supervisor_pane_fenced" }))
       .toBe("This target is unavailable through the legacy terminal.");
+    expect(apiErrorMessage({ detail: "supervisor_model_incompatible" }))
+      .toBe("That model uses a different launch configuration.");
     expect(plainReason("supervisor_pane_fenced")).toBe("This target is unavailable through the legacy terminal.");
   });
 

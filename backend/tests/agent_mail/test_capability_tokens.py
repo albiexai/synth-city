@@ -23,6 +23,7 @@ from app.models.database import (
 )
 from app.models.schemas import MailAgentRegisterRequest
 from app.services.agent_mail_service import agent_mail_service
+from app.services.user_sessions import signin_enabled
 from app.utils import peer_process
 from app.utils.peer_process import PeerPane
 from app.utils.repo_utils import derive_repo_identity
@@ -614,7 +615,10 @@ async def test_resolve_pane_binding_keeps_a_row_it_cannot_observe(db, monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_row_with_a_slot_binds_the_session(client, db, tmp_path, pane_resolver, slot):
+@pytest.mark.parametrize("provider", ["codex-cli", "muse-cli"])
+async def test_row_with_a_slot_binds_the_session(client, db, tmp_path, pane_resolver, slot, provider):
+    assert not signin_enabled() and settings.mail_capability_tokens_required
+    slot.provider = provider
     db.add(
         AgentPaneBinding(
             pane_pid=3000,
@@ -648,12 +652,14 @@ async def test_row_with_a_slot_binds_the_session(client, db, tmp_path, pane_reso
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_row_with_a_null_slot_mints_unbound(client, db, tmp_path, pane_resolver):
+@pytest.mark.parametrize("provider", ["claude", "codex-cli", "muse-cli"])
+async def test_row_with_a_null_slot_mints_unbound(client, db, tmp_path, pane_resolver, provider):
+    assert not signin_enabled() and settings.mail_capability_tokens_required
     db.add(AgentPaneBinding(pane_pid=3000, pane_proc_start="111", slot_id=None, preset_id=None))
     await db.commit()
     pane_resolver(_pane())
 
-    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path))
+    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path, provider=provider))
     assert response.status_code == 200
     assert response.json()["capability_token"]
     slot_id = (
@@ -666,10 +672,12 @@ async def test_row_with_a_null_slot_mints_unbound(client, db, tmp_path, pane_res
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_no_row_and_no_claim_mints_unbound(client, tmp_path, pane_resolver):
+@pytest.mark.parametrize("provider", ["claude", "codex-cli", "muse-cli"])
+async def test_no_row_and_no_claim_mints_unbound(client, tmp_path, pane_resolver, provider):
     """A hand-started pane Deck never launched is an ordinary repo member."""
+    assert not signin_enabled() and settings.mail_capability_tokens_required
     pane_resolver(_pane())
-    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path))
+    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path, provider=provider))
     assert response.status_code == 200
     assert response.json()["capability_token"]
 
@@ -680,6 +688,7 @@ async def test_no_row_but_a_team_claim_is_bind_pending(
     client, tmp_path, pane_resolver, slot
 ):
     """Retryable: Deck may not have committed the binding yet."""
+    assert not signin_enabled() and settings.mail_capability_tokens_required
     pane_resolver(_pane())
     response = await client.post(
         "/api/v1/agent-mail/agent/register",
@@ -718,9 +727,11 @@ async def test_a_disagreeing_slot_claim_is_403(
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_no_pane_ancestor_mints_unbound(client, tmp_path, pane_resolver):
+@pytest.mark.parametrize("provider", ["claude", "codex-cli", "muse-cli"])
+async def test_no_pane_ancestor_mints_unbound(client, tmp_path, pane_resolver, provider):
+    assert not signin_enabled() and settings.mail_capability_tokens_required
     pane_resolver(None)
-    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path))
+    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path, provider=provider))
     assert response.status_code == 200
     assert response.json()["capability_token"]
 
@@ -743,6 +754,11 @@ async def test_first_registration_requires_bound_pane_with_signin_on(client, db,
     assert (response.status_code, response.json()["detail"]) == (409, "bind_pending")
     binding.slot_id = slot.id
     await db.commit()
+    # The Codex MCP child without the name forwarding lacks team context even
+    # when its pane is already correctly bound. The registration guard refuses it.
+    without_context = _body(slot.repo_path, provider=slot.provider)
+    response = await client.post(url, json=without_context)
+    assert (response.status_code, response.json()["detail"]) == (409, "bind_unverifiable")
     response = await client.post(url, json=body)
     assert response.status_code == 200
     assert response.json()["capability_token"]

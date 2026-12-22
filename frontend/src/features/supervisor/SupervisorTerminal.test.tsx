@@ -204,14 +204,39 @@ it('watches with a type ticket and only forwards input after writer acknowledgem
   expect(socket.send).toHaveBeenLastCalledWith('fixture input')
   act(() => socket.receive({ type: 'writer_lost' }))
   expect(screen.getByText('Someone else took over typing')).toBeVisible()
+  expect(screen.getByRole('button', { name: /^Watch$/ })).toHaveAttribute('aria-pressed', 'true')
+  expect(socket.readyState).toBe(FixtureSocket.OPEN)
+  act(() => socket.receive('continued watch output'))
+  expect(terminal.write).toHaveBeenLastCalledWith('continued watch output')
   terminal.receiveInput?.('discarded after takeover')
   expect(socket.send).toHaveBeenLastCalledWith('fixture input')
 
-  fireEvent.click(screen.getByRole('button', { name: /^Type$/ }))
+  fireEvent.click(screen.getByRole('button', { name: /^Type again$/ }))
+  expect(socket.send).toHaveBeenLastCalledWith('{"type":"mode","readOnly":false}')
+  terminal.receiveInput?.('discarded before new writer acknowledgement')
+  expect(socket.send).toHaveBeenLastCalledWith('{"type":"mode","readOnly":false}')
   act(() => socket.receive({ type: 'mode', readOnly: false }))
   fireEvent.click(screen.getByRole('button', { name: 'Stop typing' }))
   expect(socket.send).toHaveBeenLastCalledWith('{"type":"mode","readOnly":true}')
   expect(screen.getByRole('button', { name: /^Watch$/ })).toHaveAttribute('aria-pressed', 'true')
+})
+
+it('says when live output is unavailable and reconnects on request', async () => {
+  render(<SupervisorTerminal session={session} waiting={false} />)
+  const socket = await socketAt()
+  act(() => socket.receive({ type: 'surprise' }))
+  expect(screen.queryByText(/Live output is unavailable/)).toBeNull()
+  expect(screen.getByText('Connected')).toBeInTheDocument()
+  act(() => socket.receive({ type: 'output_unavailable', reason: 'pipe_closed' }))
+  expect(screen.getByText(/Live output is unavailable/).closest('[role="status"]'))
+    .toHaveTextContent('The pane’s output pipe stopped. An admin can check the layout.work_root check on the Installation page.')
+  expect(screen.getByText('No live output')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
+  const next = await socketAt(1)
+  expect(screen.queryByText(/Live output is unavailable/)).toBeNull()
+  act(() => next.receive({ type: 'output_unavailable', reason: 'stream_folder_refused' }))
+  expect(screen.getByText(/Live output is unavailable/).closest('[role="status"]'))
+    .toHaveTextContent('The factory refused the Supervisor’s stream folder. An admin can find the folder and the reason in the controller log.')
 })
 
 it('keeps watcher input disabled and answers terminal pings', async () => {
@@ -227,26 +252,37 @@ it('keeps watcher input disabled and answers terminal pings', async () => {
 })
 
 it.each([
-  [4401, 'Sign in needed'],
-  [4403, 'Not allowed'],
-  [4404, 'The Supervisor’s pane is gone'],
-] as const)('shows fixed close text for %s without reconnecting', async (code, text) => {
+  [4401, 'fixture server detail', 'Sign in needed'],
+  [4403, 'fixture server detail', 'Not allowed'],
+  [4404, 'fixture server detail', 'The Supervisor’s pane is gone'],
+  [1000, 'terminal_ended', 'The Supervisor terminal ended unexpectedly.'],
+  [1001, 'heartbeat_timeout', 'The terminal connection timed out.'],
+  [1001, 'output_backlog', 'The terminal could not keep up with output.'],
+  [1001, 'snapshot_too_large', 'The terminal snapshot is too large.'],
+  [1011, 'terminal_error', 'The factory could not continue the Supervisor terminal.'],
+] as const)('shows fixed close text for %s (%s) before disconnecting a writer', async (code, reason, text) => {
   vi.useFakeTimers()
   render(<SupervisorTerminal session={session} waiting={false} />)
   await act(async () => { await Promise.resolve() })
   const socket = FixtureSocket.instances[0]
   act(() => {
     socket.open()
-    socket.receive({ type: 'closed', code, reason: 'fixture server detail' })
-    socket.close(1006)
+    socket.receive({ type: 'mode', readOnly: false })
+    socket.receive({ type: 'closed', code, reason })
   })
   expect(screen.getByText(text)).toBeVisible()
+  expect(screen.getByRole('button', { name: /^Type again$/ })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Paste screenshot' })).toBeDisabled()
   expect(screen.queryByText('fixture server detail')).not.toBeInTheDocument()
+  act(() => socket.close(1006))
+  expect(screen.getByText(text)).toBeVisible()
   await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
   expect(fetchSupervisorTicket).toHaveBeenCalledTimes(1)
 })
 
-it.each([1001, 1006])('fetches one fresh ticket after close %s, then offers manual reconnect', async (code) => {
+it.each([
+  [1001, false], [1006, false], [1001, true], [1006, true],
+] as const)('requires manual reconnect after typing (close %s, writer lost %s)', async (code, lost) => {
   vi.useFakeTimers()
   vi.mocked(fetchSupervisorTicket)
     .mockResolvedValueOnce({ token: 'first-fixture', connection_id: 'first-writer' })
@@ -259,14 +295,25 @@ it.each([1001, 1006])('fetches one fresh ticket after close %s, then offers manu
   })
   const paste = screen.getByRole('button', { name: 'Paste screenshot' })
   expect(paste).toBeEnabled()
+  if (lost) {
+    act(() => FixtureSocket.instances[0].receive({ type: 'writer_lost' }))
+    expect(paste).toBeDisabled()
+    expect(screen.getByRole('button', { name: /^Type again$/ })).toBeEnabled()
+  }
   act(() => FixtureSocket.instances[0].close(code))
   expect(paste).toBeDisabled()
-  expect(screen.getByText('Reconnecting…')).toBeVisible()
-  await act(async () => { await vi.advanceTimersByTimeAsync(1999) })
+  expect(screen.getByText('Disconnected', { exact: true })).toBeVisible()
+  expect(screen.getByRole('button', { name: /^Type again$/ })).toBeDisabled()
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
   expect(fetchSupervisorTicket).toHaveBeenCalledTimes(1)
-  await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+  fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
+  await act(async () => { await Promise.resolve() })
   expect(FixtureSocket.instances[1].protocols).toEqual(['deck-terminal.second-fixture'])
   act(() => FixtureSocket.instances[1].open())
+  expect(paste).toBeDisabled()
+  expect(FixtureSocket.instances[1].send).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: /^Type again$/ }))
+  expect(FixtureSocket.instances[1].send).toHaveBeenLastCalledWith('{"type":"mode","readOnly":false}')
   expect(paste).toBeDisabled()
   act(() => FixtureSocket.instances[1].receive({ type: 'mode', readOnly: false }))
   expect(paste).toBeEnabled()
@@ -281,4 +328,25 @@ it.each([1001, 1006])('fetches one fresh ticket after close %s, then offers manu
   fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
   await act(async () => { await Promise.resolve() })
   expect(fetchSupervisorTicket).toHaveBeenCalledTimes(3)
+})
+
+it.each([1001, 1006])('retries a watch-only connection once after close %s', async (code) => {
+  vi.useFakeTimers()
+  render(<SupervisorTerminal session={{ ...session, my_role: 'watch' }} waiting={false} />)
+  await act(async () => { await Promise.resolve() })
+  act(() => {
+    FixtureSocket.instances[0].open()
+    FixtureSocket.instances[0].close(code)
+  })
+  expect(screen.getByText('Reconnecting…')).toBeVisible()
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+  expect(fetchSupervisorTicket).toHaveBeenCalledTimes(2)
+  expect(fetchSupervisorTicket).toHaveBeenLastCalledWith(21, 'watch')
+  act(() => FixtureSocket.instances[1].open())
+  terminal.receiveInput?.('discarded after reconnect')
+  expect(FixtureSocket.instances[1].send).not.toHaveBeenCalled()
+  act(() => FixtureSocket.instances[1].close(code))
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+  expect(fetchSupervisorTicket).toHaveBeenCalledTimes(2)
+  expect(screen.getByRole('button', { name: 'Reconnect' })).toBeVisible()
 })

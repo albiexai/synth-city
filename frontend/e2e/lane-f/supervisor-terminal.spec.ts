@@ -74,6 +74,14 @@ for (const width of [1440, 390]) {
       await expect(page.getByRole('dialog')).toHaveCount(0)
       await capture('typing')
 
+      socket?.send(JSON.stringify({ type: 'writer_lost' }))
+      await expect(terminal.getByText('Someone else took over typing')).toBeVisible()
+      await expect(terminal.getByText('Connected', { exact: true })).toBeVisible()
+      await expect(terminal.getByRole('button', { name: 'Watch', exact: true })).toHaveAttribute('aria-pressed', 'true')
+      await expect(terminal.getByRole('button', { name: 'Paste screenshot' })).toBeDisabled()
+      await terminal.getByRole('button', { name: 'Type again', exact: true }).click()
+      await expect(terminal.getByText('You are typing in this tab.')).toBeVisible()
+
       await terminal.getByRole('button', { name: 'Stop typing' }).click()
       busy = true
       await terminal.getByRole('button', { name: 'Type', exact: true }).click()
