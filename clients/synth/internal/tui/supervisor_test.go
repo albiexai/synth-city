@@ -779,9 +779,12 @@ func TestSupervisorReconnectOpensTheSameConsoleInTheSameMode(t *testing.T) {
 	if len(r.opened) != 2 || r.opened[0] != (openedTerminal{7, true}) || r.opened[1] != r.opened[0] {
 		t.Fatalf("opened: %+v", r.opened)
 	}
-	if !strings.Contains(render(m.screen(epoch)), "c reconnect") {
-		t.Fatal("no reconnect hint")
+	// At 80 columns every action key stays whole; only the end of the detach hint is cut.
+	m.width = 80
+	if !strings.Contains(render(m.screen(epoch)), "X stop  R restart  c reconnect  Ctrl-]") {
+		t.Fatal("the action keys are cut at 80 columns")
 	}
+	m.width = 100
 	r.sessions = []factory.SupervisorSession{} // the list answers, and the console is gone
 	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
 	if m.supervisorKey("c") != nil || !strings.Contains(render(m.screen(epoch)), "That console has ended") || strings.Contains(render(m.screen(epoch)), "c reconnect") {
