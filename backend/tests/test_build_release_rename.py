@@ -254,7 +254,10 @@ def test_all_units_use_only_new_filenames_and_consistent_cross_references():
         if name.endswith(".service"):
             assert re.search(r"^ExecStart=.+", source, re.M)
             assert "/opt/albiex-synth-city-product/" in source
-        for key, value in re.findall(r"^(After|Before|Requires|Wants|PartOf|BindsTo|OnFailure|Unit)=(.*)$", source, re.M):
+        for key, value in re.findall(
+            r"^(After|Before|Requires|Wants|PartOf|BindsTo|PropagatesStopTo|StopPropagatedFrom|OnFailure|Unit)=(.*)$",
+            source, re.M,
+        ):
             for target in value.split():
                 if target.startswith("albiex-synth-city-product"):
                     assert target in UNIT_NAMES, (name, key, target)
@@ -265,9 +268,10 @@ def test_all_units_use_only_new_filenames_and_consistent_cross_references():
     assert not any(
         source == "albiex-synth-city-product-supervisor-tmux.service"
         and target == "albiex-synth-city-product.service"
-        and relation in {"PartOf", "BindsTo", "Requires"}
+        and relation in {"PartOf", "BindsTo", "Requires", "StopPropagatedFrom"}
         for source, relation, target in edges
     )
+    assert ("albiex-synth-city-product.service", "PropagatesStopTo", "albiex-synth-city-product-supervisor-tmux.service") not in edges
     assert ("albiex-synth-city-product-supervisor.service", "After", "albiex-synth-city-product.service") in edges
     assert ("albiex-synth-city-product-supervisor.service", "OnFailure", "albiex-synth-city-product-supervisor-failure.service") in edges
     assert ("albiex-synth-city-product-supervisor.timer", "Unit", "albiex-synth-city-product-supervisor.service") in edges

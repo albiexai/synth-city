@@ -9,6 +9,10 @@ SupplementaryGroups=deckproduct-work
 WorkingDirectory=/home/deckproduct
 Environment=HOME=/home/deckproduct
 Environment=PATH=/opt/albiex-synth-city-product/agent-bin:/opt/albiex-synth-city-product/tools:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+Environment=SYNTH_CITY_URL=http://127.0.0.1:8011
+Environment=SYNTH_CITY_PROVIDER=codex-cli
+UMask=0027
 ExecStart=/usr/bin/tmux -D -S /home/deckproduct/.local/state/albiex-synth-city-product/tmux-supervisor.sock
 Restart=on-failure
 RestartSec=3
