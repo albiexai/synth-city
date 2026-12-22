@@ -29,6 +29,7 @@ from app.services.factory_supervisor import sync_factory_supervisor
 from app.services.github_workspace_service import GithubWorkspaceError, github_workspace_service
 from app.services.principal import Principal
 from app.services.providers.base import SpawnCommandOptions
+from app.services.providers.platform_env import build_platform_env
 from app.services.supervisor_ownership import is_active_team_director
 from app.services.supervisor_sessions import writer
 from app.services.team_directors_service import serialize_policy_write
@@ -55,6 +56,18 @@ class SupervisorLaunch(BaseModel):
     model: str | None = Field(default=None, min_length=1, max_length=200)
     effort: str | None = Field(default=None, min_length=1, max_length=40)
     confirm_external_stopped: bool = False
+
+
+class SupervisorModelOption(BaseModel):
+    model: str
+    slot_names: list[str]
+    selectable: bool
+
+
+class SupervisorLaunchOptions(BaseModel):
+    default_model: str | None
+    default_effort: str | None
+    team_models: list[SupervisorModelOption]
 
 
 class SupervisorRestart(BaseModel):
@@ -121,6 +134,7 @@ async def _reserve(
 ) -> tuple[SupervisorSession, TeamGithubScope, str, int | None]:
     await serialize_policy_write(db)
     scope = await _authorized_scope(db, principal, request)
+    await _check_launch_model(db, request.preset_id, request.provider, request.model)
     team = await db.get(AgentTeamPreset, request.preset_id, populate_existing=True)
     if replacement_actor_id is None:
         actor = await _owned_actor(db, principal.user_id, request.preset_id)
@@ -189,14 +203,90 @@ async def _recheck_launch_context(
         raise SupervisorSessionError("supervisor_launch_context_changed")
 
 
-async def _launch_options(db: AsyncSession, record: SupervisorSession, directory: str) -> SpawnCommandOptions:
-    configured = await db.scalar(
-        select(AgentTeamSlot.launch_options)
-        .where(AgentTeamSlot.preset_id == record.preset_id, AgentTeamSlot.provider == record.provider,
-               AgentTeamSlot.enabled.is_(True))
+def _provider_slots(preset_id: int, provider: str):
+    return (
+        select(AgentTeamSlot)
+        .where(AgentTeamSlot.preset_id == preset_id, AgentTeamSlot.provider == provider)
         .order_by(AgentTeamSlot.id)
-        .limit(1)
-    ) or {}
+    )
+
+
+def _configured_model(options: dict) -> str | None:
+    model = options.get("model") or options.get("bedrock_model")
+    return model if isinstance(model, str) and model else None
+
+
+def _launch_configuration(options: dict, provider: str) -> tuple[str, dict[str, str]] | None:
+    platform = options.get("platform") or "anthropic"
+    try:
+        # Compare the same platform settings the spawner applies, without returning them to the client.
+        return platform, build_platform_env(
+            platform, region=options.get("aws_region"), aws_profile=options.get("aws_profile"), provider_id=provider,
+        )
+    except (AttributeError, ValueError):
+        # Invalid legacy configuration cannot establish a compatible explicit choice.
+        return None
+
+
+async def _team_launch_options(
+    db: AsyncSession, preset_id: int, provider: str,
+) -> tuple[dict, list[SupervisorModelOption], set[str]]:
+    rows = (await db.execute(_provider_slots(preset_id, provider).with_only_columns(
+        AgentTeamSlot.display_name, AgentTeamSlot.enabled, AgentTeamSlot.launch_options,
+    ))).all()
+    # The first enabled slot supplies defaults even if it has no configured model.
+    configured = next((options or {} for _, enabled, options in rows if enabled), {})
+    default_configuration = _launch_configuration(configured, provider)
+    models: dict[str, SupervisorModelOption] = {}
+    disabled_matches: dict[str, bool] = {}
+    for name, enabled, slot_options in rows:
+        options = slot_options or {}
+        model = _configured_model(options)
+        if model is None:
+            continue
+        # An explicit model uses the default slot's platform settings. Any matching slot makes this model usable.
+        matches = default_configuration is not None and _launch_configuration(options, provider) == default_configuration
+        if enabled:
+            option = models.setdefault(model, SupervisorModelOption(model=model, slot_names=[], selectable=False))
+            option.slot_names.append(name)
+            option.selectable = option.selectable or matches
+        else:
+            disabled_matches[model] = disabled_matches.get(model, False) or matches
+    # Enabled choices take priority. Disabled-only IDs remain compatible with existing explicit requests when they
+    # match the inherited settings, but they never appear in the model list.
+    incompatible = {model for model, matches in disabled_matches.items() if model not in models and not matches}
+    incompatible.update(model for model, option in models.items() if not option.selectable)
+    return configured, list(models.values()), incompatible
+
+
+def _require_compatible_model(model: str | None, incompatible: set[str]) -> None:
+    if model is not None and model in incompatible:
+        raise SupervisorSessionError("supervisor_model_incompatible")
+
+
+async def _check_launch_model(db: AsyncSession, preset_id: int, provider: str, model: str | None) -> None:
+    if model is not None:
+        _, _, incompatible = await _team_launch_options(db, preset_id, provider)
+        _require_compatible_model(model, incompatible)
+
+
+async def launch_options(
+    db: AsyncSession, principal: Principal, preset_id: int, provider: str,
+) -> SupervisorLaunchOptions:
+    if not await is_active_team_director(db, preset_id, principal.user_id):
+        raise SupervisorSessionError("not_team_director", 403)
+    configured, models, _ = await _team_launch_options(db, preset_id, provider)
+    effort = configured.get("reasoning_effort")
+    return SupervisorLaunchOptions(
+        default_model=_configured_model(configured),
+        default_effort=effort if isinstance(effort, str) and effort else None,
+        team_models=models,
+    )
+
+
+async def _launch_options(db: AsyncSession, record: SupervisorSession, directory: str) -> SpawnCommandOptions:
+    configured, _, incompatible = await _team_launch_options(db, record.preset_id, record.provider)
+    _require_compatible_model(record.model, incompatible)
     return SpawnCommandOptions(
         directory=directory, mode=record.launch_mode, session_id=record.harness_session_id,
         model=record.model or configured.get("model"),
@@ -519,6 +609,7 @@ async def restart(
         model=record.model, effort=record.effort,
     )
     await _authorized_scope(db, principal, payload)
+    await _check_launch_model(db, payload.preset_id, payload.provider, payload.model)
     resume_id = await asyncio.to_thread(_verified_resume, record, records) if request.mode == "resume" else None
     actor = audit.derive_actor(actor_kind="operator", via=principal.via)
     actor_id, checkout = record.actor_id, record.checkout_path

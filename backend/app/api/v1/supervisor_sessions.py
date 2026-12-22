@@ -10,7 +10,7 @@ from typing import Literal
 from uuid import uuid4
 
 from anyio import CancelScope, move_on_after
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -140,6 +140,18 @@ async def list_sessions(request: Request, db: AsyncSession = Depends(get_db)):
         SupervisorSessionRead.model_validate({**SupervisorSessionView.model_validate(session).model_dump(), "my_role": role})
         for session, role in visible
     ]
+
+
+@router.get("/launch-options", response_model=service.SupervisorLaunchOptions)
+async def get_launch_options(
+    request: Request, provider: Literal["claude-code", "codex-cli"],
+    preset_id: int = Query(gt=0, le=2**31 - 1), db: AsyncSession = Depends(get_db),
+):
+    try:
+        principal = service.require_user(read_identity(request))
+        return await service.launch_options(db, principal, preset_id, provider)
+    except service.SupervisorSessionError as exc:
+        raise HTTPException(exc.status, detail=exc.code) from exc
 
 
 @router.get("/{session_id}", response_model=SupervisorSessionDetail)

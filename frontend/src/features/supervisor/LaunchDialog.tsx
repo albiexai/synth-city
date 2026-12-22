@@ -1,30 +1,24 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Play } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { apiClient } from '@/lib/api'
+import { buildEndpoint } from '@/lib/api'
 import { MODAL_SIZES } from '@/lib/constants'
 import { useObservation } from '@/features/factory/reads'
 import type { TeamGithubScopeListResponse } from '@/types/agentTeams'
-import type { ProviderLaunchOptionsResponse } from '@/types/providers'
 import type { ErrorText } from './errors'
-import { PROVIDER_LABELS, type SupervisorLaunchRequest, type SupervisorProvider } from './types'
+import { PROVIDER_LABELS, type SupervisorLaunchOptions, type SupervisorLaunchRequest, type SupervisorProvider } from './types'
 
 const FIELD = 'mt-1 h-9 w-full rounded-md border bg-card px-2.5 text-sm'
 const PROVIDERS = Object.keys(PROVIDER_LABELS) as SupervisorProvider[]
 
-/** The model names a harness offers. A failed read leaves only the harness default. */
-function useModels(provider: SupervisorProvider): { value: string; label: string }[] {
-  const [loaded, setLoaded] = useState<{ provider: string; options: { value: string; label: string }[] } | null>(null)
-  useEffect(() => {
-    let live = true
-    apiClient<ProviderLaunchOptionsResponse>(`providers/${provider}/launch-options`).then(
-      (read) => { if (live) setLoaded({ provider, options: (read.model_options ?? []).map(({ value, label }) => ({ value, label })) }) },
-      () => { if (live) setLoaded({ provider, options: [] }) },
-    )
-    return () => { live = false }
-  }, [provider])
-  return loaded?.provider === provider ? loaded.options : []
+function defaultModelLabel(options: SupervisorLaunchOptions | null, failed: boolean): string {
+  if (failed) return 'Harness default (team default unavailable)'
+  if (!options) return 'Harness default (reading team default…)'
+  if (options.default_model) {
+    return `Team default: ${options.default_model}${options.default_effort ? ` (${options.default_effort})` : ''}`
+  }
+  return options.default_effort ? `Harness default (team effort: ${options.default_effort})` : 'Harness default'
 }
 
 /**
@@ -45,12 +39,17 @@ export function LaunchDialog({ teams, loading, busy, onSubmit, onClose }: {
   const presetId = teams.find((team) => team.id === chosenTeam)?.id ?? teams[0]?.id ?? null
   const [scopeId, setScopeId] = useState<number | null>(null)
   const [provider, setProvider] = useState<SupervisorProvider>('claude-code')
-  const [model, setModel] = useState('')
+  const [selectedModel, setSelectedModel] = useState<{ endpoint: string | null; value: string } | null>(null)
   const [refusal, setRefusal] = useState<ErrorText | null>(null)
   const scopes = useObservation<TeamGithubScopeListResponse>(presetId === null ? null : `agent-teams/presets/${presetId}/github-scopes`, false)
   const repositories = scopes.data?.scopes.filter((scope) => scope.preset_id === presetId) ?? []
   const chosenScope = repositories.find((scope) => scope.id === scopeId) ?? repositories[0]
-  const models = useModels(provider)
+  const modelEndpoint = presetId === null ? null : buildEndpoint('supervisor-sessions/launch-options', { preset_id: presetId, provider })
+  const launchOptions = useObservation<SupervisorLaunchOptions>(modelEndpoint, false)
+  const options = launchOptions.error ? null : launchOptions.data
+  const models = options?.team_models ?? []
+  const model = selectedModel?.endpoint === modelEndpoint && models.some((option) => option.selectable && option.model === selectedModel.value)
+    ? selectedModel.value : ''
   const ready = presetId !== null && chosenScope !== undefined
 
   async function submit() {
@@ -70,7 +69,7 @@ export function LaunchDialog({ teams, loading, busy, onSubmit, onClose }: {
         {teams.length === 0 ? <p role="status" className="text-sm text-muted-foreground">{loading ? 'Reading your teams…' : 'You are not a Director of any team yet, so there is nothing to launch for.'}</p> : (
           <div className="space-y-3 text-sm font-medium">
             <label className="block">Team
-              <select className={FIELD} value={presetId ?? ''} onChange={(event) => { setChosenTeam(Number(event.target.value)); setScopeId(null) }}>
+              <select className={FIELD} value={presetId ?? ''} onChange={(event) => { setChosenTeam(Number(event.target.value)); setScopeId(null); setSelectedModel(null) }}>
                 {teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
               </select>
             </label>
@@ -81,16 +80,19 @@ export function LaunchDialog({ teams, loading, busy, onSubmit, onClose }: {
               </select>
             </label>
             <label className="block">Harness
-              <select className={FIELD} value={provider} onChange={(event) => { setProvider(event.target.value as SupervisorProvider); setModel('') }}>
+              <select className={FIELD} value={provider} onChange={(event) => { setProvider(event.target.value as SupervisorProvider); setSelectedModel(null) }}>
                 {PROVIDERS.map((id) => <option key={id} value={id}>{PROVIDER_LABELS[id]}</option>)}
               </select>
             </label>
-            <label className="block">Model
-              <select className={FIELD} value={model} onChange={(event) => setModel(event.target.value)}>
-                <option value="">Harness default</option>
-                {models.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-              </select>
-            </label>
+            <div>
+              <label className="block">Model
+                <select className={FIELD} value={model} aria-describedby="supervisor-model-help" onChange={(event) => setSelectedModel({ endpoint: modelEndpoint, value: event.target.value })}>
+                  <option value="">{defaultModelLabel(options, Boolean(launchOptions.error))}</option>
+                  {models.map((option) => <option key={option.model} value={option.model} disabled={!option.selectable}>{`${option.model} (${option.slot_names.join(', ')})${option.selectable ? '' : ' — different launch configuration'}`}</option>)}
+                </select>
+              </label>
+              <p id="supervisor-model-help" className="mt-1 text-xs font-normal text-muted-foreground">Team default follows the team's settings at launch. An explicit model is saved for Restart.</p>
+            </div>
           </div>
         )}
         {refusal && (

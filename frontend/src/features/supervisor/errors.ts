@@ -24,6 +24,7 @@ export const SUPERVISOR_ERRORS: Record<string, ErrorText> = {
   supervisor_launch_unconfirmed: { title: 'The factory could not confirm the launch', detail: 'Wait a minute and reload this page before you launch again.' },
   supervisor_launch_context_changed: { title: 'Your teams changed during the launch', detail: 'Nothing was started. Launch again.' },
   supervisor_scope_mismatch: { title: 'That repository does not belong to the team', detail: 'Choose a repository of the team, then launch again.' },
+  supervisor_model_incompatible: { title: 'That model uses a different launch configuration', detail: 'Choose a compatible team model or the team default.' },
   supervisor_session_missing: { title: 'That Supervisor no longer exists', detail: 'Reload the page.' },
   supervisor_session_not_owner: { title: 'Only the owner can do this', detail: 'This Supervisor belongs to another user.' },
   supervisor_attachment_missing: { title: 'That screenshot is unavailable', detail: 'It may have been deleted. Reopen this Supervisor to refresh the list.' },
