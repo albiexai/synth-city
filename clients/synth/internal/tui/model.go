@@ -57,6 +57,7 @@ type screen struct {
 	search                *issueSearch
 	agents                *agentPicker
 	signIn                *signInPanel
+	QuitAsk               bool   // the quit confirmation is open
 	Account               string // who is signed in, for the header
 	SignInNeeded          bool
 }
@@ -156,6 +157,7 @@ type model struct {
 	allTime              bool
 	follow, frozen, help bool
 	switchFactory        bool
+	quitAsk, quitting    bool // the quit confirmation is open; the session is ending
 	feedHidden           bool
 	picker               *teamPicker
 	issue                *issueReader
@@ -612,8 +614,9 @@ func (m *model) changePage(cursor string, selection sample) tea.Cmd {
 }
 
 func (m *model) key(key string, now time.Time) tea.Cmd {
+	asked := m.quitAsk
 	cmd := m.keyPress(key, now)
-	if key == "q" || key == "ctrl+c" {
+	if key == "q" || key == "ctrl+c" || asked || m.quitAsk {
 		return cmd
 	}
 	if follow := m.followIssue(); follow != nil { // the selection may have moved
@@ -623,26 +626,15 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 }
 
 func (m *model) keyPress(key string, now time.Time) tea.Cmd {
-	if key == "q" || key == "ctrl+c" {
-		m.closePicker()
-		m.closeTeams()
-		m.closeCampaignList()
-		m.closeIssue()
-		m.dropIssuePane()
-		m.dropPRPane()
-		m.dropAgentPane()
-		m.closeCampaigns()
-		m.closeOverview()
-		m.closeSearch()
-		m.closeAgents()
-		m.closeInbox()
-		m.closeSupervisor()
-		m.closeSignIn()
-		for i := range m.reads {
-			m.reads[i].stop()
-		}
-		m.stopWake()
-		return tea.Quit
+	if key == "ctrl+c" {
+		return m.quit()
+	}
+	if m.quitAsk {
+		return m.quitKey(key)
+	}
+	if key == "q" && !m.takesText() {
+		m.quitAsk = true
+		return nil
 	}
 	if m.signIn != nil {
 		return m.signInKey(key, now)
@@ -706,7 +698,7 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 	case "F":
 		if !m.follow {
 			m.switchFactory = true
-			return m.key("q", now)
+			return m.quit()
 		}
 	case "I":
 		return m.openSignIn(now)
@@ -953,7 +945,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			k = " " // v2 names the space bar; the board's keys and tests use the character
 		}
 		cmd = m.key(k, now)
-		if k == "q" || k == "ctrl+c" || m.switchFactory {
+		if m.quitting || m.switchFactory {
 			return m, cmd
 		}
 	case issueLinkNotice:
@@ -1128,6 +1120,7 @@ func (m *model) screen(now time.Time) screen {
 	if m.panes.open[paneAgent] {
 		s.AgentPane = m.apane
 	}
+	s.QuitAsk = m.quitAsk
 	s.Host = m.host
 	s.Versions = m.versions
 	s.FeedHidden = m.feedHidden

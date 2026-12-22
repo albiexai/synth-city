@@ -64,7 +64,7 @@ func newOverviewModel(t *testing.T, observed time.Duration) (*model, *overviewSc
 		data: factory.Overview{GeneratedAt: epoch.Add(-observed), Counts: overviewCounts(2, 1, 3, 4, 0, 0, 2, 0)}}
 	m := newModel(t.Context(), c, factory.Query{Team: 42}, 0, 5*time.Second)
 	m.width, m.height, m.host = 80, 50, "factory.test"
-	t.Cleanup(func() { m.key("q", epoch) })
+	t.Cleanup(func() { m.key("ctrl+c", epoch) })
 	return m, c
 }
 
@@ -400,7 +400,7 @@ func TestOverviewLateAnswersNeverReachAClosedOrNewPanel(t *testing.T) {
 	if m.receiveOverview(late, epoch) != nil || m.overview.counts != nil {
 		t.Error("an old answer reached a reopened Overview")
 	}
-	m.key("q", epoch)
+	m.key("ctrl+c", epoch)
 	if m.overview != nil {
 		t.Error("q left the Overview open")
 	}
@@ -578,7 +578,7 @@ func newTwoTeams(t *testing.T, team int64) (*model, *twoTeams) {
 	if team != 0 {
 		m.teamName = "Team 42"
 	}
-	t.Cleanup(func() { m.key("q", epoch) })
+	t.Cleanup(func() { m.key("ctrl+c", epoch) })
 	return m, c
 }
 

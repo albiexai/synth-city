@@ -28,7 +28,7 @@ func TestInboxRefreshAndReturn(t *testing.T) {
 	c.data.Rows = []factory.InboxRow{work, slot}
 	m := newModel(t.Context(), c, factory.Query{Team: 42}, 0, time.Second)
 	m.width, m.height = 61, 12
-	defer m.key("q", epoch)
+	defer m.key("ctrl+c", epoch)
 	cmd := m.key("n", epoch)
 	m.receiveInbox(cmd().(inboxResult), epoch)
 	if c.team != 42 || !strings.Contains(render(m.screen(epoch)), "GH#7") {

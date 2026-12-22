@@ -51,7 +51,7 @@ func TestSupervisorNavigationScopesAndReturns(t *testing.T) {
 		if m.supervisor != nil || m.picker != nil || m.query.Team != id || m.query.Category != "active" || m.query.Cursor != "same-page" || m.selected.work.ID != 21 {
 			t.Fatal("lost board scope or row")
 		}
-		m.key("q", epoch)
+		m.key("ctrl+c", epoch)
 	}
 }
 func TestSupervisorTeamChoiceDoesNotObserveWithoutSelection(t *testing.T) {
