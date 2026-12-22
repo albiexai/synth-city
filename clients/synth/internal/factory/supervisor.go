@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -251,7 +253,13 @@ type SupervisorRepository struct {
 type SupervisorChoice struct{ Value, Label string }
 
 // SupervisorOptions are the choices one harness offers. Efforts is empty when it has none.
-type SupervisorOptions struct{ Models, Efforts []SupervisorChoice }
+// A controller that knows the team's settings also gives the model and effort that the
+// default resolves to, and Models are then the team's models. Otherwise those stay empty
+// and Models are the harness's own examples.
+type SupervisorOptions struct {
+	Models, Efforts             []SupervisorChoice
+	DefaultModel, DefaultEffort string
+}
 
 // Launch and restart answer with the new session, which only needs its ID here.
 func supervisorSessionID(raw json.RawMessage) (int64, error) {
@@ -333,10 +341,12 @@ func (c *Client) SupervisorRepositories(ctx context.Context, team int64) ([]Supe
 	return out, nil
 }
 
-// SupervisorLaunchOptions reads the models and efforts a harness offers. A choice without a value is dropped.
-func (c *Client) SupervisorLaunchOptions(ctx context.Context, provider string) (SupervisorOptions, error) {
+// SupervisorLaunchOptions reads the models and efforts a harness offers to a team. A choice
+// without a value is dropped. A controller that lists the team's models gets them instead of
+// the harness's examples, with the model and effort that the default resolves to.
+func (c *Client) SupervisorLaunchOptions(ctx context.Context, presetID int64, provider string) (SupervisorOptions, error) {
 	var o SupervisorOptions
-	if provider != "claude-code" && provider != "codex-cli" {
+	if provider != "claude-code" && provider != "codex-cli" || presetID <= 0 {
 		return o, errors.New("unknown harness")
 	}
 	raw, err := c.getJSON(ctx, "/api/v1/providers/"+provider+"/launch-options", nil, true)
@@ -360,5 +370,46 @@ func (c *Client) SupervisorLaunchOptions(ctx context.Context, provider string) (
 		return out
 	}
 	o.Models, o.Efforts = pick(body.Models), pick(body.Efforts)
+	c.teamLaunchOptions(ctx, presetID, provider, &o)
 	return o, nil
+}
+
+// teamLaunchOptions adds what the controller knows of the team's settings. A 4.6.0 controller
+// has no such route, and any failed or unexpected read leaves the options as they are.
+func (c *Client) teamLaunchOptions(ctx context.Context, presetID int64, provider string, o *SupervisorOptions) {
+	raw, err := c.getJSON(ctx, supervisorSessionsPath+"/launch-options", url.Values{"provider": {provider}, "preset_id": {strconv.FormatInt(presetID, 10)}}, true)
+	if err != nil {
+		return
+	}
+	var team struct {
+		DefaultModel  *string `json:"default_model"`
+		DefaultEffort *string `json:"default_effort"`
+		TeamModels    *[]struct {
+			Model      string
+			SlotNames  []string `json:"slot_names"`
+			Selectable bool
+		} `json:"team_models"`
+	}
+	if json.Unmarshal(raw, &team) != nil || team.TeamModels == nil {
+		return // the controller does not give the team's models
+	}
+	var models []SupervisorChoice
+	for _, m := range *team.TeamModels {
+		// The controller refuses a model that needs another launch configuration, so it is not offered.
+		if m.Model = Plain(m.Model); !m.Selectable || m.Model == "" || len(m.Model) > 200 {
+			continue
+		}
+		names := make([]string, 0, len(m.SlotNames))
+		for _, n := range m.SlotNames {
+			names = append(names, Plain(n))
+		}
+		models = append(models, SupervisorChoice{Value: m.Model, Label: m.Model + " (" + strings.Join(names, ", ") + ")"})
+	}
+	o.Models = models
+	if team.DefaultModel != nil {
+		o.DefaultModel = Plain(*team.DefaultModel)
+	}
+	if team.DefaultEffort != nil {
+		o.DefaultEffort = Plain(*team.DefaultEffort)
+	}
 }

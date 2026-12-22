@@ -38,7 +38,7 @@ type supervisorActions interface {
 	StopSupervisor(context.Context, int64) error
 	RestartSupervisor(context.Context, int64, string) (int64, error)
 	SupervisorRepositories(context.Context, int64) ([]factory.SupervisorRepository, error)
-	SupervisorLaunchOptions(context.Context, string) (factory.SupervisorOptions, error)
+	SupervisorLaunchOptions(context.Context, int64, string) (factory.SupervisorOptions, error)
 }
 
 var harnesses = [...]string{"claude-code", "codex-cli"}
@@ -478,12 +478,25 @@ func (m *model) openLaunchForm() tea.Cmd {
 			if err != nil {
 				break
 			}
-			if o, e := do.SupervisorLaunchOptions(ctx, h); e == nil { // a failed read leaves the harness default
+			if o, e := do.SupervisorLaunchOptions(ctx, team, h); e == nil { // a failed read leaves the harness default
 				options[h] = o
 			}
 		}
 		return supervisorResult{panel: a, choices: &launchChoices{repos: repos, options: options, err: err}}
 	}
+}
+
+// modelDefault says what the first Model choice resolves to, when the controller says.
+func modelDefault(o factory.SupervisorOptions) string {
+	switch {
+	case o.DefaultModel != "" && o.DefaultEffort != "":
+		return "Team default: " + plain(o.DefaultModel) + " (" + plain(o.DefaultEffort) + ")"
+	case o.DefaultModel != "":
+		return "Team default: " + plain(o.DefaultModel)
+	case o.DefaultEffort != "":
+		return "Harness default (team effort: " + plain(o.DefaultEffort) + ")"
+	}
+	return "Harness default"
 }
 
 func (f *launchForm) choices() factory.SupervisorOptions { return f.options[harnesses[f.harness]] }
@@ -739,17 +752,17 @@ func (f *launchForm) rows(a *supervisorPanel, add func(lipgloss.Style, string)) 
 		return
 	}
 	value := func(c factory.SupervisorChoice) string { return plain(cmp.Or(c.Label, c.Value)) }
-	pick := func(choices []factory.SupervisorChoice, at int) string {
+	pick := func(choices []factory.SupervisorChoice, at int, harnessDefault string) string {
 		if at == 0 {
-			return "Harness default"
+			return harnessDefault
 		}
 		return value(choices[at-1])
 	}
 	for i, v := range [4][2]string{
 		{"Repository", plain(f.repos[f.repo].Name)},
 		{"Harness", harnesses[f.harness]},
-		{"Model", pick(f.choices().Models, f.model)},
-		{"Effort", pick(f.choices().Efforts, f.effort)},
+		{"Model", pick(f.choices().Models, f.model, modelDefault(f.choices()))},
+		{"Effort", pick(f.choices().Efforts, f.effort, "Harness default")},
 	} {
 		mark, style := "  ", heading
 		if i == f.field {
