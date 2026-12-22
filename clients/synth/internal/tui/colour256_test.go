@@ -42,39 +42,69 @@ func with256(t *testing.T, dark bool) {
 	t.Cleanup(func() { setColourProfile(fullColour) })
 }
 
-func TestTonesStayApartIn256Colours(t *testing.T) {
-	for _, dark := range []bool{true, false} {
-		t.Run(map[bool]string{true: "dark", false: "light"}[dark], func(t *testing.T) {
-			with256(t, dark)
-			tones := toneStyles()
-			shown := map[string]ansi.IndexedColor{}
-			for name, st := range tones {
-				shown[name] = as256(st.GetForeground())
-				t.Logf("%-8s %3d", name, shown[name])
-			}
-			// danger is red: the red channel leads the other two by a wide margin, and it is not grey.
-			r, g, b := rgb(shown["danger"])
-			if r < 150 || r < 2*g || r < 2*b {
-				t.Errorf("danger is 256-colour %d (#%02X%02X%02X), which is not clearly red", shown["danger"], r, g, b)
-			}
-			// No two tones share a colour. The tones that the board asks the reader to tell
-			// apart (accent, ready, alert, danger and quiet) also stay visibly apart.
-			for a := range tones {
-				for b := range tones {
-					if a < b && shown[a] == shown[b] {
-						t.Errorf("%s and %s are both 256-colour %d", a, b, shown[a])
+// with16 sets the board up for a 16-colour terminal, dark or light, and sets it back after.
+func with16(t *testing.T, dark bool) {
+	t.Helper()
+	withColour(t, dark)
+	setColourProfile(lipgloss.Complete(colorprofile.ANSI))
+	t.Cleanup(func() { setColourProfile(fullColour) })
+}
+
+// as16 is what a 16-colour terminal shows for a colour: the value the board chose, or
+// else the nearest of the 16 colours, which is what the terminal's output conversion does.
+func as16(c color.Color) ansi.BasicColor { return ansi.Convert16(c) }
+
+func TestTonesStayApartInLimitedColours(t *testing.T) {
+	keys := []string{"accent", "ready", "alert", "danger", "quiet"}
+	// In 256 colours every tone keeps its own colour. In 16 colours only the tones that the
+	// board asks the reader to tell apart (the keys) must, because 16 colours are too few for ten.
+	for _, p := range []struct {
+		name     string
+		set      func(*testing.T, bool)
+		shown    func(color.Color) color.Color
+		minRed   int
+		distinct []string
+	}{
+		{"256 colours", with256, func(c color.Color) color.Color { return as256(c) }, 150, nil},
+		{"16 colours", with16, func(c color.Color) color.Color { return as16(c) }, 128, keys},
+	} {
+		for _, dark := range []bool{true, false} {
+			t.Run(p.name+"/"+map[bool]string{true: "dark", false: "light"}[dark], func(t *testing.T) {
+				p.set(t, dark)
+				tones := toneStyles()
+				shown := map[string]color.Color{}
+				for name, st := range tones {
+					shown[name] = p.shown(st.GetForeground())
+					t.Logf("%-8s %v", name, shown[name])
+				}
+				// danger is red: the red channel leads the other two by a wide margin, and it is not grey.
+				r, g, b := rgb(shown["danger"])
+				if r < p.minRed || r < 2*g || r < 2*b {
+					t.Errorf("danger is %v (#%02X%02X%02X) in %s, which is not clearly red", shown["danger"], r, g, b, p.name)
+				}
+				// No two of these tones share a colour. The keys also stay visibly apart.
+				same := p.distinct
+				if same == nil {
+					for name := range tones {
+						same = append(same, name)
 					}
 				}
-			}
-			keys := []string{"accent", "ready", "alert", "danger", "quiet"}
-			for i, a := range keys {
-				for _, b := range keys[i+1:] {
-					if d := distance(shown[a], shown[b]); d < 60*60 {
-						t.Errorf("%s (%d) and %s (%d) are too close in 256 colours: distance² %d", a, shown[a], b, shown[b], d)
+				for _, a := range same {
+					for _, b := range same {
+						if a < b && shown[a] == shown[b] {
+							t.Errorf("%s and %s are both %v in %s", a, b, shown[a], p.name)
+						}
 					}
 				}
-			}
-		})
+				for i, a := range keys {
+					for _, b := range keys[i+1:] {
+						if d := distance(shown[a], shown[b]); d < 60*60 {
+							t.Errorf("%s (%v) and %s (%v) are too close in %s: distance² %d", a, shown[a], b, shown[b], p.name, d)
+						}
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -95,7 +125,7 @@ func TestFullColourTonesKeepTheirValues(t *testing.T) {
 	}
 }
 
-func TestColourProfileMessageChoosesThe256ColourValues(t *testing.T) {
+func TestColourProfileMessageChoosesTheLimitedColourValues(t *testing.T) {
 	withColour(t, true)
 	t.Cleanup(func() { setColourProfile(fullColour) })
 	for _, update := range []func(tea.Msg){
@@ -106,6 +136,10 @@ func TestColourProfileMessageChoosesThe256ColourValues(t *testing.T) {
 		update(tea.ColorProfileMsg{Profile: colorprofile.ANSI256})
 		if _, ok := danger.GetForeground().(ansi.IndexedColor); !ok {
 			t.Fatal("a 256-colour terminal did not get the chosen 256-colour value for danger")
+		}
+		update(tea.ColorProfileMsg{Profile: colorprofile.ANSI})
+		if _, ok := danger.GetForeground().(ansi.BasicColor); !ok {
+			t.Fatal("a 16-colour terminal did not get the chosen 16-colour value for danger")
 		}
 		update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
 		if _, ok := danger.GetForeground().(ansi.IndexedColor); ok {
