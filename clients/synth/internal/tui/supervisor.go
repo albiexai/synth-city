@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -210,11 +211,13 @@ func (m *model) closeSupervisor() {
 }
 
 // supervisorDetached says why a terminal ended and reads the screen again,
-// so a lost role or a stopped console shows at once. Ctrl-] and a normal end say nothing.
+// so a lost role or a stopped console shows at once. Only the user's own Ctrl-] says nothing.
 func (m *model) supervisorDetached(err error, now time.Time) {
 	a := m.supervisor
 	switch {
-	case err == nil || errors.Is(err, io.EOF):
+	case err == nil: // the user's own Ctrl-]
+	case errors.Is(err, io.EOF): // an end the user did not ask for never says nothing
+		a.notice = factory.ErrEnded.Error()
 	case refusal(err) != "":
 		a.notice = refusal(err)
 	case errors.Is(err, factory.ErrNotAllowed), errors.Is(err, factory.ErrPaneGone), errors.Is(err, factory.ErrDisconnected),
@@ -226,6 +229,15 @@ func (m *model) supervisorDetached(err error, now time.Time) {
 	if a.cancel == nil && !m.frozen {
 		a.due = now
 	}
+}
+
+// terminalEnd is the error that the screen explains. After typing was taken over the terminal
+// stayed open as a watcher, so the user's own Ctrl-] still gets the reason.
+func terminalEnd(err error, typingTaken bool) error {
+	if err == nil && typingTaken {
+		return factory.ErrWriterLost
+	}
+	return err
 }
 
 // attachSupervisor opens the first console's terminal.
@@ -249,11 +261,23 @@ func (m *model) openConsole(c factory.SupervisorSession, typing bool) tea.Cmd {
 		return nil
 	}
 	id := c.ID
+	var lost atomic.Pointer[func() bool] // whether another connection took over typing
 	a.dial, a.dialID, a.dialTyping = func(ctx context.Context) (agentterm.Stream, error) {
-		return open.OpenSupervisorTerminal(ctx, id, typing)
+		s, err := open.OpenSupervisorTerminal(ctx, id, typing)
+		if t, ok := s.(interface{ TypingLost() bool }); ok {
+			f := t.TypingLost
+			lost.Store(&f)
+		}
+		return s, err
 	}, id, typing
 	terminal := agentterm.New(m.ctx, a.dial, typing)
-	return tea.Exec(terminal, func(err error) tea.Msg { return supervisorResult{panel: a, detached: true, err: err} })
+	return tea.Exec(terminal, func(err error) tea.Msg {
+		takenOver := false
+		if f := lost.Load(); f != nil {
+			takenOver = (*f)()
+		}
+		return supervisorResult{panel: a, detached: true, err: terminalEnd(err, takenOver)}
+	})
 }
 
 func (m *model) supervisorKey(key string) tea.Cmd {

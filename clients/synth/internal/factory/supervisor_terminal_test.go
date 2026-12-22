@@ -139,15 +139,19 @@ func TestSupervisorTerminalEndings(t *testing.T) {
 		name  string
 		frame string // empty: the server closes with no closed frame
 		want  error
+		text  string // the screen's text, when it is not the error's own
 	}{
-		{"signed out", `{"type":"closed","code":4401,"reason":"access_ended"}`, ErrSignInNeeded},
-		{"not allowed", `{"type":"closed","code":4403,"reason":"invalid_origin"}`, ErrNotAllowed},
-		{"pane gone", `{"type":"closed","code":4404,"reason":"supervisor_pane_gone"}`, ErrPaneGone},
-		{"normal end", `{"type":"closed","code":1000,"reason":"terminal_ended"}`, io.EOF},
-		{"backlog", `{"type":"closed","code":1001,"reason":"output_backlog"}`, ErrDisconnected},
-		{"no closed frame", ``, ErrDisconnected},
-		{"writer busy", `{"type":"writer_busy","holder":"emergency"}`, ErrWriterBusy},
-		{"writer lost", `{"type":"writer_lost"}`, ErrWriterLost},
+		{"signed out", `{"type":"closed","code":4401,"reason":"access_ended"}`, ErrSignInNeeded, ""},
+		{"not allowed", `{"type":"closed","code":4403,"reason":"invalid_origin"}`, ErrNotAllowed, ""},
+		{"pane gone", `{"type":"closed","code":4404,"reason":"supervisor_pane_gone"}`, ErrPaneGone, ""},
+		{"normal end the user did not ask for", `{"type":"closed","code":1000,"reason":"terminal_ended"}`, ErrEnded, "The Supervisor terminal ended unexpectedly."},
+		{"normal end with no reason", `{"type":"closed","code":1000}`, ErrEnded, "The Supervisor terminal ended unexpectedly."},
+		{"backlog", `{"type":"closed","code":1001,"reason":"output_backlog"}`, ErrDisconnected, "The terminal could not keep up with output."},
+		{"heartbeat", `{"type":"closed","code":1011,"reason":"heartbeat_timeout"}`, ErrDisconnected, "The terminal connection timed out."},
+		{"factory error", `{"type":"closed","code":1011,"reason":"terminal_error"}`, ErrDisconnected, "The factory could not continue the Supervisor terminal."},
+		{"unknown reason keeps the old text", `{"type":"closed","code":1011,"reason":"something_new"}`, ErrDisconnected, "Disconnected from the Supervisor terminal"},
+		{"no closed frame", ``, ErrDisconnected, ""},
+		{"writer busy", `{"type":"writer_busy","holder":"emergency"}`, ErrWriterBusy, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := supervisorTerminal(t, "type", func(ws *websocket.Conn) {
@@ -168,7 +172,46 @@ func TestSupervisorTerminalEndings(t *testing.T) {
 			if tc.want == ErrWriterBusy && !strings.Contains(err.Error(), "another window or a paste") {
 				t.Errorf("writer text: %v", err)
 			}
+			if tc.text != "" && err.Error() != tc.text {
+				t.Errorf("the screen says %q; want %q", err.Error(), tc.text)
+			}
 		})
+	}
+}
+
+// Another connection takes over typing: this one stays open and watches. It says so in the pane,
+// drops what is typed and never asks for typing again by itself.
+func TestSupervisorTerminalWatchesAfterTypingIsTaken(t *testing.T) {
+	sent := make(chan string, 4)
+	c := supervisorTerminal(t, "type", func(ws *websocket.Conn) {
+		receive(ws, time.Second) // the mode message
+		websocket.Message.Send(ws, `{"type":"writer_lost"}`)
+		websocket.Message.Send(ws, []byte("after"))
+		for r := receive(ws, 300*time.Millisecond); r.err == nil; r = receive(ws, 300*time.Millisecond) {
+			sent <- string(r.data)
+		}
+		close(sent)
+	})
+	s, err := c.OpenSupervisorTerminal(t.Context(), 7, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	lost := s.(interface{ TypingLost() bool })
+	if lost.TypingLost() {
+		t.Fatal("typing was lost before anything happened")
+	}
+	if out, err := s.ReadOutput(); err != nil || !strings.Contains(string(out), "Someone else took over typing") {
+		t.Fatalf("the pane was not told: %q, %v", out, err)
+	}
+	if out, err := s.ReadOutput(); err != nil || string(out) != "after" {
+		t.Fatalf("the terminal did not stay open: %q, %v", out, err)
+	}
+	if err := s.WriteInput([]byte("typed")); err != nil || !lost.TypingLost() {
+		t.Fatalf("typed input after the takeover: %v, lost %v", err, lost.TypingLost())
+	}
+	if got := <-sent; got != "" {
+		t.Errorf("typed input reached the controller after the takeover: %q", got)
 	}
 }
 
