@@ -25,21 +25,28 @@ function defaultModelLabel(options: SupervisorLaunchOptions | null, failed: bool
  * Launch your Supervisor: one team, one of its repositories, a harness and a model. `onSubmit` answers null when the
  * launch went through, or the fixed text of the refusal, which shows here.
  */
-export function LaunchDialog({ teams, loading, busy, onSubmit, onClose }: {
+export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose }: {
   teams: { id: number; name: string }[]
+  initial?: Pick<SupervisorLaunchRequest, 'preset_id' | 'scope_id' | 'provider' | 'model'>
   /** The teams read has not answered yet. */
   loading: boolean
   busy: boolean
   onSubmit: (request: SupervisorLaunchRequest) => Promise<ErrorText | null>
   onClose: () => void
 }) {
-  const [chosenTeam, setChosenTeam] = useState<number | null>(null)
+  const [chosenTeam, setChosenTeam] = useState<number | null>(initial?.preset_id ?? null)
   // The teams can arrive after the dialog opens or change while it is open. The team in use is the chosen one while it
   // is still listed, and the first listed one otherwise.
   const presetId = teams.find((team) => team.id === chosenTeam)?.id ?? teams[0]?.id ?? null
-  const [scopeId, setScopeId] = useState<number | null>(null)
-  const [provider, setProvider] = useState<SupervisorProvider>('claude-code')
-  const [selectedModel, setSelectedModel] = useState<{ endpoint: string | null; value: string } | null>(null)
+  const [scopeId, setScopeId] = useState<number | null>(initial?.scope_id ?? null)
+  const [provider, setProvider] = useState<SupervisorProvider>(() => initial && PROVIDERS.includes(initial.provider) ? initial.provider : 'claude-code')
+  const [selectedModel, setSelectedModel] = useState<{ endpoint: string | null; value: string; prefilled?: boolean } | null>(() =>
+    initial?.model && PROVIDERS.includes(initial.provider) ? {
+      endpoint: buildEndpoint('supervisor-sessions/launch-options', { preset_id: initial.preset_id, provider: initial.provider }),
+      value: initial.model,
+      prefilled: true,
+    } : null,
+  )
   const [refusal, setRefusal] = useState<ErrorText | null>(null)
   const scopes = useObservation<TeamGithubScopeListResponse>(presetId === null ? null : `agent-teams/presets/${presetId}/github-scopes`, false)
   const repositories = scopes.data?.scopes.filter((scope) => scope.preset_id === presetId) ?? []
@@ -48,9 +55,12 @@ export function LaunchDialog({ teams, loading, busy, onSubmit, onClose }: {
   const launchOptions = useObservation<SupervisorLaunchOptions>(modelEndpoint, false)
   const options = launchOptions.error ? null : launchOptions.data
   const models = options?.team_models ?? []
-  const model = selectedModel?.endpoint === modelEndpoint && models.some((option) => option.selectable && option.model === selectedModel.value)
-    ? selectedModel.value : ''
-  const ready = presetId !== null && chosenScope !== undefined
+  const selection = selectedModel?.endpoint === modelEndpoint ? selectedModel : null
+  const listedSelection = models.find((option) => option.model === selection?.value)
+  const model = listedSelection?.selectable ? listedSelection.model : ''
+  // Keep the stored model visible until the owner deliberately chooses a replacement if it cannot be selected.
+  const unavailablePreviousModel = selection?.prefilled && !model ? selection.value : null
+  const ready = presetId !== null && chosenScope !== undefined && unavailablePreviousModel === null
 
   async function submit() {
     if (!ready) return
@@ -86,12 +96,16 @@ export function LaunchDialog({ teams, loading, busy, onSubmit, onClose }: {
             </label>
             <div>
               <label className="block">Model
-                <select className={FIELD} value={model} aria-describedby="supervisor-model-help" onChange={(event) => setSelectedModel({ endpoint: modelEndpoint, value: event.target.value })}>
+                <select className={FIELD} value={unavailablePreviousModel ?? model} aria-describedby="supervisor-model-help" onChange={(event) => setSelectedModel({ endpoint: modelEndpoint, value: event.target.value })}>
                   <option value="">{defaultModelLabel(options, Boolean(launchOptions.error))}</option>
+                  {unavailablePreviousModel && !listedSelection && (
+                    <option value={unavailablePreviousModel} disabled>{`${unavailablePreviousModel} (previous model, ${options || launchOptions.error ? 'unavailable' : 'checking availability…'})`}</option>
+                  )}
                   {models.map((option) => <option key={option.model} value={option.model} disabled={!option.selectable}>{`${option.model} (${option.slot_names.join(', ')})${option.selectable ? '' : ' — different launch configuration'}`}</option>)}
                 </select>
               </label>
               <p id="supervisor-model-help" className="mt-1 text-xs font-normal text-muted-foreground">Team default follows the team's settings at launch. An explicit model is saved for Restart.</p>
+              {unavailablePreviousModel && <p role="status" className="mt-1 text-xs font-normal text-muted-foreground">Choose an available model or Team default to launch.</p>}
             </div>
           </div>
         )}
