@@ -208,10 +208,12 @@ func (p *FactoryPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		case "":
+			if key == "q" {
+				p.mode = "quit" // ask first; Ctrl-C quits at once. The note stays: nothing behind the question changes.
+				break
+			}
 			p.note = ""
 			switch key {
-			case "q":
-				p.mode = "quit" // ask first; Ctrl-C quits at once
 			case "a":
 				p.mode = "input"
 			case "j", "down":

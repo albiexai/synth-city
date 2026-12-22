@@ -109,6 +109,7 @@ func TestFactoriesAskBeforeQuitting(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := factoriesViewPicker()
 			p.height = 12
+			p.note = "Could not remove the factory." // the last action's result stays behind the question
 			before := p.view()
 			if cmd := key(p, "q"); cmd != nil || !strings.Contains(p.view(), "Quit synth?") {
 				t.Fatalf("q did not ask (cmd %v):\n%s", cmd, p.view())
@@ -116,7 +117,7 @@ func TestFactoriesAskBeforeQuitting(t *testing.T) {
 			if got := tc.send(p); quits(got) != tc.quit {
 				t.Fatalf("quit is %v, want %v", quits(got), tc.quit)
 			}
-			if !tc.quit && p.view() != before {
+			if !tc.quit && (p.view() != before || !strings.Contains(p.view(), "Could not remove the factory.")) {
 				t.Fatalf("the screen changed after the question closed:\n%s", p.view())
 			}
 		})
