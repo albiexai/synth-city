@@ -619,6 +619,9 @@ func TestSupervisorLaunchFormShowsTheTeamDefaultAndModels(t *testing.T) {
 	if view := render(m.screen(epoch)); !strings.Contains(view, "Team default: gpt-6.1-terra (high)") {
 		t.Fatalf("the default is not named:\n%s", view)
 	}
+	if view := render(m.screen(epoch)); !strings.Contains(view, "Effort") || !strings.Contains(view, "‹ Team default: high ›") {
+		t.Fatalf("the effort default is not named:\n%s", view)
+	}
 	press(m, "right")
 	view := render(m.screen(epoch))
 	if !strings.Contains(view, "gpt-6.1-terra (CL1, CB2)") || strings.Contains(view, "Sonnet") {

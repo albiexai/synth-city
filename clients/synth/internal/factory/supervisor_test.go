@@ -301,6 +301,12 @@ func TestSupervisorChoicesComeFromTheTeamAndTheHarness(t *testing.T) {
 		o.DefaultModel != "gpt-6.1-terra" || o.DefaultEffort != "high" || len(o.Efforts) != 1 {
 		t.Fatalf("options with team models: %+v %v", o, err)
 	}
+	// A reply with defaults but without team_models is not the team's models: the examples stay.
+	team = `{"default_model":"gpt-6.1-terra","default_effort":"high"}`
+	o, err = c.SupervisorLaunchOptions(t.Context(), 3, "claude-code")
+	if err != nil || len(o.Models) != 1 || o.Models[0].Value != "m1" || o.DefaultModel != "" || o.DefaultEffort != "" {
+		t.Fatalf("options of a reply without team_models: %+v %v", o, err)
+	}
 	if _, err := c.SupervisorLaunchOptions(t.Context(), 3, "../x"); err == nil {
 		t.Error("an unknown harness was read")
 	}
