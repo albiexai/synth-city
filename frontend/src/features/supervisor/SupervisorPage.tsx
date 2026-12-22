@@ -46,10 +46,10 @@ export function SupervisorPage() {
   const watchedDetail = useObservation<SupervisorSessionDetail>(session && watched ? `supervisor-sessions/${watched.id}` : null)
   const presets = useObservation<AgentTeamPresetListResponse>(session ? 'agent-teams/presets' : null)
   const users = useObservation<FactoryUser[]>(isAdmin ? 'users' : null, false)
-  const [dialog, setDialog] = useState(false)
+  const [dialog, setDialog] = useState<{ initial?: SupervisorLaunchRequest } | null>(null)
   const [external, setExternal] = useState<SupervisorLaunchRequest | null>(null)
   const [notice, setNotice] = useState<ErrorText | null>(null)
-  // Only a refused resume has a next step on the page: start a fresh conversation.
+  // A refused resume offers a fresh conversation or a launch with other settings.
   const [resumeRefused, setResumeRefused] = useState(false)
   const [busy, setBusy] = useState(false)
   // A ref, not state: a second click lands before the next render, and it must send nothing.
@@ -86,7 +86,7 @@ export function SupervisorPage() {
     })
     // undefined: another request was still running, so this one sent nothing and the form stays as it is.
     if (failure === undefined) return null
-    if (failure === null) setDialog(false)
+    if (failure === null) setDialog(null)
     return failure
   }
 
@@ -106,6 +106,7 @@ export function SupervisorPage() {
     restart: (mode: RestartMode) => void act(() => restartSupervisor(own.id, mode)),
     relaunch: () => { void launch(launchRequestOf(own)).then((failure) => { if (failure) setNotice(failure) }) },
   }
+  const openOtherSettings = () => { if (own !== null) setDialog({ initial: launchRequestOf(own) }) }
 
   if (signinOff || !session) {
     return (
@@ -131,7 +132,10 @@ export function SupervisorPage() {
           : LEDE}</p>
       </header>
       {notice && <Refusal text={notice} action={resumeRefused && own?.my_role === 'type' && (
-        <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => lifecycle?.restart('plain')}>Start fresh</Button>
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => lifecycle?.restart('plain')}>Start fresh</Button>
+          <Button type="button" variant="outline" size="sm" disabled={busy} onClick={openOtherSettings}>Launch with other settings</Button>
+        </div>
       )} />}
       {error !== null && <Refusal text={supervisorErrorText(error)} />}
       {isAdmin && users.error && <Refusal text={supervisorErrorText(users.error)} />}
@@ -141,7 +145,7 @@ export function SupervisorPage() {
           <p className="max-w-prose text-muted-foreground">
             A Supervisor checks your teams, answers their Mail and asks you when a decision is yours. It runs on this factory with the harness and model you choose, and it stays yours until you stop it.
           </p>
-          <Button type="button" disabled={busy} onClick={() => setDialog(true)}><Play className="mr-2 size-4" />Launch</Button>
+          <Button type="button" disabled={busy} onClick={() => setDialog({})}><Play className="mr-2 size-4" />Launch</Button>
         </section>
       ) : (
         <SupervisorStatusCard session={own} teamName={teamNames.get(own.preset_id) ?? null} waiting={waiting} name="Your Supervisor" mine busy={busy} actions={lifecycle} />
@@ -154,8 +158,8 @@ export function SupervisorPage() {
       )}
       {!watched && own?.state === 'running' && (!isAdmin || personalTerminal) &&
         <SupervisorTerminal key={own.id} session={own} waiting={waiting} />}
-      {own !== null && (own.state === 'lost' || own.state === 'failed') && (
-        <Button type="button" variant="outline" disabled={busy} onClick={() => setDialog(true)}>Launch with other settings</Button>
+      {own !== null && !resumeRefused && (own.state === 'stopped' || own.state === 'lost' || own.state === 'failed') && (
+        <Button type="button" variant="outline" disabled={busy} onClick={openOtherSettings}>Launch with other settings</Button>
       )}
       {(isAdmin || visible.length > 0) && (
         <section aria-label={isAdmin ? 'Every Supervisor' : 'Supervisors you can watch'} className="rounded-lg border bg-card">
@@ -199,7 +203,7 @@ export function SupervisorPage() {
           waiting={watchedDetail.data?.id === watched.id && watchedDetail.data.waiting_input != null} />
       </>}
       {isAdmin && <UnownedSupervisors users={users.data ?? []} onAssigned={refresh} />}
-      {dialog && <LaunchDialog teams={directed} loading={presets.data === null && !presets.stopped} busy={busy} onSubmit={launch} onClose={() => setDialog(false)} />}
+      {dialog && <LaunchDialog initial={dialog.initial} teams={directed} loading={presets.data === null && !presets.stopped} busy={busy} onSubmit={launch} onClose={() => setDialog(null)} />}
       <AlertDialog open={external !== null}>
         <AlertDialogContent>
           <AlertDialogHeader>

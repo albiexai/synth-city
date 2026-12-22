@@ -1,4 +1,5 @@
 import { expect, test } from '../support/guard'
+import type { SupervisorSession } from '../../src/features/supervisor/types'
 
 // S6b (#2380): a Supervisor belongs to a signed-in user. On a factory with sign-in off, which is how the e2e instance
 // runs, Supervisor is not in the navigation, and the route says why. The page fits a phone, with no sideways scroll.
@@ -62,4 +63,57 @@ test('@active Supervisor launch shows the selected team and harness model choice
   await dialog.getByRole('button', { name: 'Launch' }).click()
   expect((await submitted).postDataJSON()).toEqual({ preset_id: 6, scope_id: 16, provider: 'codex-cli', model: null })
   await expect(dialog.getByRole('alert')).toContainText('A team you chose has another Supervisor')
+})
+
+test('@active a stopped Supervisor can launch with another compatible model', async ({ page }) => {
+  const previous: SupervisorSession = {
+    id: 21, actor_id: 3, owner_user_id: 1, preset_id: 5, scope_id: 16, provider: 'codex-cli', model: 'fixture-incompatible',
+    effort: 'high', created_at: '2026-12-16T07:40:00Z', started_at: '2026-12-16T07:42:00Z', ended_at: '2026-12-16T08:00:00Z',
+    end_reason: 'stopped', my_role: 'type', state: 'stopped',
+  }
+  let rows = [previous]
+  await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-relaunch-fixture-session'))
+  await page.route('**/api/v1/auth/status', (route) => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
+  await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
+    user_id: 1, github_login: 'fixture-director', display_name: 'Fixture Director', role: 'member',
+    is_bootstrap: false, credential: 'session', directed_preset_ids: [5, 6],
+  } }))
+  await page.route('**/api/v1/agent-teams/presets', (route) => route.fulfill({ json: { presets: [
+    { id: 6, name: 'Docs team' }, { id: 5, name: 'Release team' },
+  ] } }))
+  await page.route('**/api/v1/agent-teams/presets/5/github-scopes', (route) => route.fulfill({ json: { scopes: [
+    { id: 15, preset_id: 5, repo_owner: 'example', repo_name: 'first' },
+    { id: 16, preset_id: 5, repo_owner: 'example', repo_name: 'previous' },
+  ] } }))
+  await page.route('**/api/v1/supervisor-sessions/launch-options?*', (route) => route.fulfill({ json: {
+    default_model: 'fixture-compatible', default_effort: 'high', team_models: [
+      { model: 'fixture-compatible', slot_names: ['Leader'], selectable: true },
+      { model: 'fixture-incompatible', slot_names: ['Other platform'], selectable: false },
+    ],
+  } }))
+  await page.route('**/api/v1/supervisor-sessions', (route) => {
+    if (route.request().method() === 'POST') {
+      const next: SupervisorSession = { ...previous, id: 22, model: 'fixture-compatible', state: 'starting', ended_at: null, end_reason: null }
+      rows = [next, previous]
+      return route.fulfill({ status: 201, json: next })
+    }
+    return route.fulfill({ json: rows })
+  })
+
+  await page.goto('/supervisor')
+  await page.getByRole('button', { name: 'Launch with other settings' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Launch your Supervisor' })
+  await expect(dialog.getByRole('combobox', { name: /^Team/ })).toHaveValue('5')
+  await expect(dialog.getByRole('combobox', { name: /^Repository/ })).toHaveValue('16')
+  await expect(dialog.getByRole('combobox', { name: /^Harness/ })).toHaveValue('codex-cli')
+  const model = dialog.getByRole('combobox', { name: /^Model/ })
+  await expect(dialog.getByRole('option', { name: 'fixture-incompatible (Other platform) — different launch configuration' })).toHaveJSProperty('disabled', true)
+  await expect(model).toHaveValue('fixture-incompatible')
+  await expect(dialog.getByRole('button', { name: 'Launch' })).toBeDisabled()
+  await model.selectOption('fixture-compatible')
+  const submitted = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/api/v1/supervisor-sessions'))
+  await dialog.getByRole('button', { name: 'Launch' }).click()
+  expect((await submitted).postDataJSON()).toEqual({ preset_id: 5, scope_id: 16, provider: 'codex-cli', model: 'fixture-compatible' })
+  await expect(page.getByRole('region', { name: 'Supervisor status: Your Supervisor' }).getByText('Starting')).toBeVisible()
+  await expect(dialog).toHaveCount(0)
 })
