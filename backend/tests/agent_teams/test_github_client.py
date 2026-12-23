@@ -1,19 +1,27 @@
 import base64
 import json
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import httpx
 import pytest
+import pytest_asyncio
 
 from app.config import settings
 from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_client import (
     GithubClient,
     GithubClientResponseError,
+    GithubGraphqlError,
     GithubTreeEntry,
 )
 from app.services.github_offline import OfflineGithubTransport
-from app.services.github_rate_limit_service import GithubRateLimited, GithubRateLimitService, github_rate_limit_service
+from app.services.github_rate_limit_service import (
+    GithubRateLimited,
+    GithubRateLimitService,
+    Quota,
+    github_rate_limit_service,
+)
 
 
 COMMIT_SHA = "a" * 40
@@ -346,6 +354,153 @@ async def _check_active_cooldown_survives_quota_cache_pressure(monkeypatch, othe
         with pytest.raises(GithubRateLimited):
             await polling.get_pull("o", "r", 3)
         assert len(seen) == 129
+
+
+LIMIT_NOW = datetime(2030, 1, 1, 12, tzinfo=timezone.utc)
+LIMIT_RESET = LIMIT_NOW + timedelta(minutes=10)
+RESET_HEADER = {"x-ratelimit-reset": str(int(LIMIT_RESET.timestamp()))}
+EXHAUSTED = {"x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0", **RESET_HEADER}
+RATE_LIMITED_BODY = {"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}
+SECONDARY_MESSAGE = "You have exceeded a secondary rate limit. Please wait a few minutes."
+
+
+@pytest_asyncio.fixture
+async def limit_api(monkeypatch):
+    """One credential with settable REST and GraphQL answers: (status, headers, body)."""
+    api = SimpleNamespace(now=LIMIT_NOW, sent=[], rest=(200, {}, {}), graphql=(200, {}, {"data": {}}))
+    api.store = GithubRateLimitService(now=lambda: api.now)
+    monkeypatch.setattr("app.services.github_client.github_rate_limit_service", api.store)
+    monkeypatch.setattr(settings, "github_token", "fixture-graphql-limit")
+
+    def handler(request):
+        api.sent.append(request.url.path)
+        status, headers, body = api.graphql if request.url.path == "/graphql" else api.rest
+        return httpx.Response(status, headers=headers, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+        client = GithubClient(http=http)
+        api.read_rest = lambda: client.get_pull("o", "r", 1)
+        api.read_graphql = lambda: client._graphql("query { viewer { login } }", {})
+        api.client = client
+        yield api
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers, retry_at", [
+    pytest.param(EXHAUSTED, LIMIT_RESET, id="quota-headers"),
+    pytest.param(RESET_HEADER, LIMIT_RESET, id="reset-header-only"),
+    pytest.param({}, LIMIT_NOW + timedelta(seconds=60), id="no-headers"),
+])
+async def test_graphql_200_with_rate_limited_error_sets_the_cooldown(limit_api, headers, retry_at):
+    limit_api.graphql = (200, headers, RATE_LIMITED_BODY)
+    with pytest.raises(GithubRateLimited) as refused:
+        await limit_api.read_graphql()
+    assert refused.value.retry_at == retry_at
+    with pytest.raises(GithubRateLimited) as paused:
+        limit_api.store.require_available("Bearer fixture-graphql-limit", resource="graphql")
+    assert paused.value.retry_at == retry_at
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_no_graphql_request_during_the_cooldown(limit_api):
+    limit_api.graphql = (200, EXHAUSTED, RATE_LIMITED_BODY)
+    for _ in range(2):
+        with pytest.raises(GithubRateLimited):
+            await limit_api.read_graphql()
+    with pytest.raises(GithubRateLimited):
+        await limit_api.client.mark_pull_ready_for_review("fixture-pull")
+    assert limit_api.sent == ["/graphql"]
+
+    limit_api.now, limit_api.graphql = LIMIT_RESET, (200, {}, {"data": {"viewer": None}})
+    assert await limit_api.read_graphql() == {"data": {"viewer": None}}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_graphql_200_with_other_errors_raises(limit_api):
+    limit_api.graphql = (200, {}, {
+        "data": {"nodes": []}, "errors": [{"type": "NOT_FOUND", "message": "fixture private detail"}],
+    })
+    with pytest.raises(GithubGraphqlError) as failed:
+        await limit_api.read_graphql()
+    assert "fixture private detail" not in str(failed.value)
+    # The status reader skips the batch, and the error starts no cooldown.
+    assert await limit_api.client.get_commit_status_requirements("o", "r", COMMIT_SHA, 1, {"node": "ci"}) == {}
+    assert limit_api.sent == ["/graphql", "/graphql"]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_graphql_limit_does_not_stop_rest(limit_api):
+    limit_api.graphql = (200, EXHAUSTED, RATE_LIMITED_BODY)
+    with pytest.raises(GithubRateLimited):
+        await limit_api.read_graphql()
+    limit_api.client.require_poll_available()
+    assert await limit_api.read_rest() == {}
+    assert limit_api.store.polling_status() is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_rest_limit_does_not_stop_graphql(limit_api):
+    limit_api.rest = (403, EXHAUSTED, {})
+    with pytest.raises(GithubRateLimited):
+        await limit_api.read_rest()
+    assert await limit_api.read_graphql() == {"data": {}}
+    assert limit_api.store.polling_status()["retry_at"] == LIMIT_RESET.isoformat()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source, answer, seconds", [
+    pytest.param("rest", (429, {"retry-after": "120", "x-ratelimit-remaining": "37"}, {}), 120, id="rest-retry-after"),
+    pytest.param("rest", (403, {}, {"message": SECONDARY_MESSAGE}), 60, id="rest-message"),
+    pytest.param("graphql", (403, {}, {"message": SECONDARY_MESSAGE}), 60, id="graphql-403"),
+    pytest.param("graphql", (200, {}, {"message": SECONDARY_MESSAGE}), 60, id="graphql-200-message"),
+    pytest.param("graphql", (200, {"retry-after": "120", "x-ratelimit-remaining": "37"},
+                             {"errors": [{"message": SECONDARY_MESSAGE}]}), 120, id="graphql-200-error"),
+    pytest.param("graphql", (200, {"retry-after": "120", **EXHAUSTED}, RATE_LIMITED_BODY), 120,
+                 id="graphql-exhausted-with-retry-after"),
+])
+async def test_secondary_limit_stops_both(limit_api, source, answer, seconds):
+    setattr(limit_api, source, answer)
+    first, second = limit_api.read_rest, limit_api.read_graphql
+    if source == "graphql":
+        first, second = second, first
+    with pytest.raises(GithubRateLimited):
+        await first()
+    with pytest.raises(GithubRateLimited) as refused:
+        await second()
+    assert refused.value.retry_at == LIMIT_NOW + timedelta(seconds=seconds)
+    assert len(limit_api.sent) == 1
+    assert limit_api.store.polling_status()["reason"] == "github_rate_limited"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_quota_is_unknown_after_the_reset(limit_api):
+    credential = "Bearer fixture-graphql-limit"
+    limit_api.rest = (200, {"x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4200", **RESET_HEADER}, {})
+    assert limit_api.store.quota(credential) is None
+    await limit_api.read_rest()
+    assert limit_api.store.quota(credential) == Quota(5000, 4200, LIMIT_RESET)
+    assert limit_api.store.quota(credential, resource="graphql") is None
+    limit_api.now = LIMIT_RESET
+    assert limit_api.store.quota(credential) is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_ready_mark_keeps_its_error_type(limit_api):
+    errors = [{"type": "FORBIDDEN", "message": "fixture refusal"}]
+    limit_api.graphql = (200, {}, {"errors": errors})
+    with pytest.raises(httpx.HTTPStatusError) as failed:
+        await limit_api.client.mark_pull_ready_for_review("fixture-pull")
+    assert not isinstance(failed.value, GithubRateLimited)
+    assert str(failed.value) == str(errors)
+    assert failed.value.response.status_code == 200
 
 
 @pytest.mark.asyncio
