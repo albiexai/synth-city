@@ -13,7 +13,7 @@ It must not make the first start hard, and an upgrade must not lock anyone out.
 1. **Sign-in is required from v4.7** (2026-12-15). Running without it is no longer supported.
 2. **Local sign-in comes first** (2026-12-22). A one-time link, opened on the factory's own computer, signs you in as the first admin. GitHub sign-in is still needed for other people, other computers and the Android app. Passwords and GitHub-only were rejected.
 3. **People choose whether to stay signed in** (2026-12-23), with a "Keep me signed in on this computer" box. For local sign-in it is ticked, for up to 30 days. For GitHub sign-in it is not ticked; ticked, it lasts up to 7 days, also when the factory is not used.
-4. **Agent teams and Agent Mail need Linux or WSL from v4.7** (2026-12-23). The factory can prove which agent sent a message only on Linux. Native macOS and Windows keep the configuration pages. The limits are documented and native macOS support is a backlog issue; 4.7 spends no time on it.
+4. **Agent teams and Agent Mail need Linux or WSL from v4.7** (2026-12-23). The factory can prove which agent sent a message only on Linux. On native Windows the controller does not start, before 4.7 or after it; use WSL. On native macOS the configuration pages may work, but this is not tested. The limits are documented and native macOS support is a backlog issue; 4.7 spends no time on it.
 5. **Agent Mail is for agents that belong to a team** (2026-12-23). An agent started outside a team no longer has Mail. A team's external Supervisor keeps it.
 
 ## Approaches considered for getting in before GitHub is set up
@@ -28,7 +28,7 @@ It must not make the first start hard, and an upgrade must not lock anyone out.
 - `signin_enabled()` is checked in about twenty backend files. A second switch, `mail_capability_tokens_required`, has its own two modes and is checked in about fourteen. The web app and the terminal client have two modes as well.
 - Every factory already has a first admin, the bootstrap admin, who directs the teams that existed when it was created and cannot be removed.
 - The browser keeps a session in one tab (`sessionStorage`). A session ends after 12 idle hours or 7 days.
-- About 24 of 348 backend test files mention sign-in; most of the suite runs without it.
+- 51 of 348 backend test files mention sign-in; most of the suite runs without it. With sign-in required, 82 files with 807 tests fail until they are moved.
 
 ## Local sign-in
 
@@ -71,7 +71,7 @@ It must not make the first start hard, and an upgrade must not lock anyone out.
 ## Removing the old mode
 
 - Two questions are separated: "is someone signed in", which is always asked, and "is GitHub sign-in available", which depends on the settings. `/auth/status` reports both, and keeps `signin_enabled`, always true, for older clients.
-- Every read needs an account, an agent's own credential or the emergency key. A short list stays open: the liveness check at `/health`, the sign-in pages and their calls, and the callbacks. The start script moves to that liveness check, because the one it uses today will need sign-in.
+- Every read needs an account, an agent's own credential or the emergency key. A short list stays open: the liveness check at `/health`; the static web app, and `/` when there is no web build; the sign-in pages and their calls; the callbacks, `/mcp/auth/callback` included; and the agent routes that check the pane or the token themselves. The start script moves to that liveness check, because the one it uses today will need sign-in.
 - Mail capability tokens are always required, and the switch goes away.
 - The rule "no operator key means anyone may write" goes away.
 - The installation checks and the guides drop the "sign-in is off" case. Checks for the Supervisor's own service no longer depend on GitHub settings.
@@ -80,7 +80,7 @@ It must not make the first start hard, and an upgrade must not lock anyone out.
 
 1. Separate the two questions, behind a switch that is off by default, and add local sign-in and staying signed in.
 2. Turn the switch on for a copy of a real factory without sign-in, and try the upgrade and the way back.
-3. Move the tests, area by area, together with the code they cover. There are separate helpers for nobody, a member, a Director, an admin, the emergency key and an agent, so that a missing check cannot hide. This is a large step: about 107 test files call the API.
+3. Move the tests, area by area, together with the code they cover. There are separate helpers for nobody, a member, a Director, an admin, the emergency key and an agent, so that a missing check cannot hide. This is a large step: 89 test files send requests and 126 touch the API.
 4. Remove the switch and the old mode from the backend, the web app and the terminal client.
 
 Step 4 lands before the conversation route changes the same files.

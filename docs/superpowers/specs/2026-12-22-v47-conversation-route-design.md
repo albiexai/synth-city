@@ -58,7 +58,7 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 - **Stored first, then delivered in order.** The route stores a message before it confirms receipt to Slack or the connector. It keeps a queue per Supervisor, in the order received. An expired message does not block the next one.
 - **Never delivered twice.** A message is identified by its channel, account, chat and message id. The route records "being delivered" before it touches the terminal. If a delivery is interrupted for any reason (the factory stops, or the terminal is lost), the message is marked "may not have arrived" and is not sent again. The owner is told, and warned that its text may still be in the input line.
 - **Each message records** its channel, its linked account, when it was sent, its content kind and how it was entered (typed, or voice from 4.8).
-- **States:** received, waiting, being delivered, delivered, answered, may not have arrived, failed or expired, with a reason. The owner is told when a message waits, fails or expires.
+- **States:** waiting (from the moment it is stored), being delivered, delivered, answered, may not have arrived, failed or expired, with a reason. The owner is told when a message waits, fails or expires.
 - **Text only in 4.7.** Images, voice notes, reactions and forwarded messages are not delivered, and the owner is told. A waiting message that is edited or deleted is cancelled, and the owner is told; after delivery, edits and deletions are ignored. Slack may not mark every forwarded message, so forwarded text can arrive as ordinary text. The 2026-12-13 design turned Slack images into attachments; that is postponed.
 - **Limits** on message length, queue length and rate protect the Supervisor. The plan sets the numbers.
 - **Each message reaches the Supervisor with a factory header:** a reference, the channel and the time it was sent, followed by the text, marked as the owner's words. The header also keeps the text from starting with a harness command such as `/` or `!`. Text that imitates a header proves nothing; the reply tool looks up the real record.
@@ -98,9 +98,10 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 - The Supervisor sends a **confirmation request** with the exact action and its target, for example the release and its commit. The route stores it.
 - **A "yes" counts only if all of this is true**, checked again at delivery. Otherwise it arrives as ordinary text, marked as not a confirmation:
   - the request was fully delivered to the chat, and the "yes" was sent after that, by the channel's own times;
+  - the channel has stayed connected since the request, without a restart of the factory. Otherwise a message may be missing, and the owner is asked again (Director, 2026-12-23);
   - it is the owner's next message in that chat, typed and not forwarded or edited, and at most 10 minutes later;
   - the Supervisor has sent nothing else to that chat since the request.
-- **Each confirmation works once.** The Supervisor receives "the owner confirmed request N" and must claim it with the reply tool before acting. A second claim is refused, also after a restart. If it is unclear whether the action finished, it asks again. The plan fixes the accepted words.
+- **Each confirmation works once.** The Supervisor receives "the owner confirmed request N" and must claim it, with a tool of its own, before acting. A second claim is refused, also after a restart. If it is unclear whether the action finished, it asks again. The plan fixes the accepted words.
 - The same record becomes the card in 4.8.
 - **It is a rule, not a barrier.** The factory already refuses its own Director-only actions, but it cannot stop a Supervisor from using GitHub directly. Anyone holding the owner's unlocked phone, or the WhatsApp connector's token, can also send a "yes". The plan lists the reserved actions.
 
