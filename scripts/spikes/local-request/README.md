@@ -7,8 +7,11 @@ verdict of a draft `is_local_request` (the four clauses of SI-A3). It imports no
 the product. `vite.spike.config.ts` is the product's Vite config plus a log of the address
 Vite sees and three switches. Throwaway code: A3 and A13a write the real thing.
 
-**Gate: still open.** The SSH tunnel is local, to the controller and to Vite. WSL with a
-browser on Windows has not been run.
+**Gate: passes for the cases run.** The SSH tunnel and WSL with a browser on Windows are
+local, to the controller and to Vite. WSL was run in `mirrored` networking mode only.
+
+**Open:** WSL in its default `nat` mode has not been run. The Supervisor asks the Director
+how to test it before A3 merges.
 
 ## Run it
 
@@ -31,12 +34,13 @@ because the config file is outside `frontend/`.
 | Case | Expected | Controller | Vite's `remoteAddress` |
 |---|---|---|---|
 | `dev.sh`'s two commands, browser on the same computer | local | local | loopback |
-| WSL, browser on Windows, `http://localhost:5173` | local | **not run** | **not run** |
+| WSL (`mirrored`), browser on Windows, `http://localhost:5173` | local | local | loopback |
 | SSH tunnel, local port differs (to Vite, and straight to 8000) | local | local | loopback |
-| Another computer, straight to the port, `--host 0.0.0.0` | not local | not local (simulated) | — |
+| Another computer, straight to the port, `--host 0.0.0.0` | not local | not local | — |
 | A proxy on the same computer that adds `X-Forwarded-For` | not local | not local | — |
 
-How the builder ran them, on one Linux (WSL2) computer:
+The Lead ran the WSL row and repeated the other-computer row on a real second computer
+(see [Lead trials](#lead-trials)). The builder ran the rest on one Linux (WSL2) computer:
 
 - Headless Chromium for the browser rows, `curl` and a WebSocket client where a request
   had to be forged.
@@ -45,7 +49,7 @@ How the builder ran them, on one Linux (WSL2) computer:
 - The tunnel was a real `sshd` and `ssh -L`, both ends on one computer. `sshd` opens the
   forwarded connection on the factory's side, so the controller sees the same thing.
 - "Another computer" was a second, non-loopback address inside a private network
-  namespace. A real second computer has **not been run**.
+  namespace.
 - The proxy was Vite with `SPIKE_XFWD=1`.
 
 Versions: uvicorn 0.48.0, websockets 16.0, Vite 8.3.4, OpenSSH 9.6.
@@ -86,8 +90,8 @@ non-loopback address):
 So this proxy hides itself for page loads and for any client or referrer policy that sends
 neither header. The one-time code is the protection there, as the spec says.
 
-**What Vite sees.** Loopback on the same computer and through the tunnel, so A13a's header
-does not stop either. WSL: not run.
+**What Vite sees.** Loopback on the same computer, through the tunnel and from a Windows
+browser to WSL (`mirrored`), so A13a's header stops none of them.
 
 **uvicorn's proxy handling.** Confirmed. When the peer is loopback, uvicorn replaces the
 client address with the `X-Forwarded-For` value (the port becomes 0), and the header is
@@ -102,25 +106,26 @@ therefore refuse on the header itself, not only on the address.
   the client address, `Host`, `Origin` and the forwarding headers.
 - Vite's `proxyReq` and `proxyReqWs` hooks both set the header as A13a describes.
 
-## Left for the Lead
+## Lead trials
 
-Record verdicts and headers here without real host names or addresses.
+Run by the Lead at commit `1664f509`, with `SPIKE_MARK_REMOTE=1`.
 
-1. **WSL, browser on Windows.** Run the two commands in WSL and open
-   `http://localhost:5173/api/spike` in Windows. Record the three verdicts, Vite's
-   `remoteAddress` lines and `wslinfo --networking-mode`. If anything is not local, or
-   `remoteAddress` is not loopback, stop: the rule goes back to the Director before A3.
-2. **A second computer**, on a trusted network only, because `--host` opens the dev server.
-   Add `--host 0.0.0.0` to both commands. From the other computer open
-   `http://<factory>:8000/api/spike` and `http://<factory>:5173/api/spike`: every line must
-   be not local. Then send the forged request; it must be not local too:
+**WSL, browser on Windows** (headless Microsoft Edge 159, networking mode `mirrored`). Page
+load, GET, POST and WebSocket are all **local**. The client address is loopback, there is
+no forwarding header, and Vite's `remoteAddress` is loopback for all four. `Host`,
+`Origin`, `Referer` and `Sec-Fetch-Site` are as in the Chromium table above.
 
-   ```bash
-   curl -X POST -H 'Host: localhost:5173' -H 'Origin: http://localhost:5173' \
-     http://<factory>:5173/api/spike/post
-   ```
+**A second computer** (a real one on a private network, `curl` only, no browser), both
+commands with `--host 0.0.0.0`. GET, POST, a forged POST and a forged WebSocket are all
+**not local**, on both paths. Forged means `localhost` in `Host` and `Origin`.
 
-| Lead case | Controller | Vite's `remoteAddress` | Networking mode |
-|---|---|---|---|
-| WSL, browser on Windows | | | |
-| Second computer | | | — |
+| Path | The forged requests fail only | Vite's `remoteAddress` |
+|---|---|---|
+| Straight to port 8000 | `client_is_loopback` | — |
+| Through Vite on 5173 | `no_forwarding_header` | not loopback |
+
+So through Vite, A13a's header is what protects against a forged request.
+
+**Not covered:** WSL in its default `nat` mode. To run it, use the two commands under
+[Run it](#run-it) on such a machine and open `/api/spike` from Windows. If anything is not
+local, or `remoteAddress` is not loopback, the rule goes back to the Director.
