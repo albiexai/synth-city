@@ -1,6 +1,6 @@
 # Dependencies, splits and an exact campaign count (v4.7)
 
-Status: **draft, revision 3, for the Director's approval.** The Director agreed the direction on 2026-12-23. Two independent reviews followed, one after the other; revisions 2 and 3 answer them. Two questions for the Director are at the end. It covers #2142 (dependencies and the chain view), #1287 (splits) and #2621 (the exact count).
+Status: **approved by the Director on 2026-12-23** (revision 3), after two independent reviews, one after the other. An implementation plan follows, with its own review. **Splits in one action are for v4.8;** everything else is for v4.7. It covers #2142 (dependencies and the chain view), #1287 (splits) and #2621 (the exact count).
 
 ## Intent
 
@@ -16,10 +16,11 @@ It does not estimate time, and it does not choose the order of independent work.
 
 ## Decisions (Director, 2026-12-23)
 
-1. All of it is in v4.7: dependencies, automatic start, the chain view, splits and the count. If the release gets too big, the chain view moves out first.
+1. Dependencies, the chain view and the count are in v4.7. Splits in one action move to v4.8, because the reviews showed that they are the largest and riskiest part. In v4.7 an issue is split by hand with links.
 2. Dependencies come only from GitHub's own "blocked by" links, not from text in an issue.
 3. A dependency handled outside the factory counts as done when its issue is closed as completed.
-4. For a split, the Leader proposes the parts and their order; the Supervisor or a Director approves in one action; the factory creates the issues and links. What waited for the original waits for all its parts.
+4. For a split, the Leader proposes the parts and their order; the Supervisor or a Director approves in one action; the factory creates the issues and links. What waited for the original waits for all its parts. (v4.8)
+5. There is no setting that adds the ready label. Every prepared issue is labelled at the start, and a link holds it until its turn.
 
 ## Current state
 
@@ -41,7 +42,7 @@ It does not estimate time, and it does not choose the order of independent work.
 - **Every issue is counted once, in one group:** done, under way, needs attention, held or queued, not started. The total is their sum, on every page. An issue that left the milestone and came back is counted once.
 - **When the number is not the whole truth, it says so.** A repository never read is named ("12 of 40, without owner/name"). Closed issues that an unmatched delivery may belong to are given as a number beside the total. The rules that retrospectives use for coverage do not change.
 - **Before the first reading** the Overview says "Reading the backlog". A team with nothing to select says "No campaign scope set".
-- **Splits:** parts are not counted until the split is complete. Then they replace the original, in one step.
+- **Splits in one action (v4.8):** parts are not counted until the split is complete. Then they replace the original, in one step.
 - **One calculation** serves the Overview card, the team row and the Work page, which no longer fails when GitHub does. The campaign page keeps its snapshots, and a test holds both to the same numbers for the same facts.
 - **Clients:** released clients do not know the new notes. For them, `backlog_state` keeps its two values and says "available" only when every repository has been read. The new facts go into new optional fields.
 
@@ -57,7 +58,7 @@ It does not estimate time, and it does not choose the order of independent work.
 
 The first rule that applies decides:
 
-1. **It was split by this factory:** done when all its parts are done, by these same rules, even if someone closed the original.
+1. **It was split by this factory (v4.8):** done when all its parts are done, by these same rules, even if someone closed the original.
 2. **This factory has an unfinished work item for it, on any team, including a stopped one:** not done, even if the issue is closed.
 3. **This factory delivered it with a pull request:** done when the merge is in the code that the waiting item will start from. For a blocker in another repository, the merge itself is enough. If the merge cannot be proven, it is not done and the reason says so.
 4. **It is closed as completed:** done. This is the Director's rule for work outside the factory. It also covers design work and work that a person did by hand.
@@ -86,11 +87,11 @@ Delivery is taken from the factory's permanent delivery records, not from the wo
 
 The instructions to collect dependencies from issue text and to retry items when a blocker closes are removed: from the Leader's charter, the merge notice and the Mail tool. Leaders see the factory's reasons instead. Recovery instructions that are not about dependencies stay.
 
-### Automatic start: a simpler form than first agreed
+### Automatic start
 
-The Director agreed a setting, off by default, that adds the ready label to an issue when its blockers are done. Because a link now always holds, that setting is no longer needed: **label every prepared issue at the start, and the factory starts each one when its blockers are done.** This removes a setting and a GitHub write. It also keeps the meaning of the label: a person has decided that agents may work on this issue. A factory that adds the label itself could start an issue that nobody has finished preparing.
+The first idea was a setting that adds the ready label to an issue when its blockers are done. Because a link always holds, no setting is needed: **label every prepared issue at the start, and the factory starts each one when its blockers are done.** This saves a setting and a GitHub write. It also keeps the meaning of the label: a person has decided that agents may work on this issue. A factory that adds the label itself could start an issue that nobody has finished preparing.
 
-Both reviewers support it. It needs two things, which are part of this design: the complete list of ready issues, and a quiet way back. **Removing the ready label from an item that has not started withdraws it,** without the alarm that this raises today. It also lets a team change its repository or base branch when only such items were waiting.
+It needs two things, which are part of this design: the complete list of ready issues, and a quiet way back. **Removing the ready label from an item that has not started withdraws it,** without the alarm that this raises today. It also lets a team change its repository or base branch when only such items were waiting.
 
 ### The existing marks
 
@@ -103,7 +104,7 @@ Both reviewers support it. It needs two things, which are part of this design: t
 
 This works as soon as section 2 does, with no more code. Someone creates the parts, links the original as "blocked by" each part, and takes the ready label off the original. What waits for the original waits until it is closed, and someone closes it when its parts are done. If its item had stopped, the Leader also ends that item, as today. The original is counted as well as its parts until then.
 
-### In one action
+### In one action (v4.8)
 
 **Proposal**
 
@@ -141,7 +142,7 @@ This works as soon as section 2 does, with no more code. Someone creates the par
 - A **Chain** view beside the table on the Work page, for one campaign in one repository; a team with several chooses one. Without a campaign it says that there is none. The controller computes it and the web app draws it, so the clients can use the same data later.
 - **Left to right:** a column is the longest path to that issue. Lanes are the team's lane labels, and one lane is used when there are none. An issue with several lane labels goes in the first one in the team's order. Issues in the same place are stacked by number.
 - **States:** delivered, under way (with the owner), ready, blocked, label missing, needs attention. If several apply, the later one in this list is shown and the details give all of them. Each has text or a symbol as well as colour.
-- **Split:** the parts take the original's place, each in its own lane. They carry a common tag with the original's number and "2 of 3 parts merged".
+- **Split in one action (v4.8):** the parts take the original's place, each in its own lane. They carry a common tag with the original's number and "2 of 3 parts merged".
 - **Outside blockers** that are not done appear as small stations at the left, with a link. Someone who may not see that repository in the factory sees only that there is an outside issue.
 - **The longest remaining chain** is the path with the most undelivered campaign issues. A delivered issue in between joins its neighbours but is not counted. It is drawn as a thick line and as a strip above the graph, with its length. Where two are equal, the lowest issue numbers win, so that the picture is stable. It counts issues, not time, and says so.
 - **Problems** (a cycle, an unknown or cancelled blocker, links not read) have their own place at the top. Issues in a cycle, and those behind them, are listed there and not placed in a column, and are never left out.
@@ -156,8 +157,8 @@ This works as soon as section 2 does, with no more code. Someone creates the par
 | Action | Who |
 |---|---|
 | Add or remove a link | Anyone GitHub allows; the factory only adds links when it applies a split |
-| Propose or withdraw a split | The team's Leader |
-| Approve, decline or cancel a split | The team's Supervisor (launched by the factory or external) or one of its Directors |
+| Propose or withdraw a split (v4.8) | The team's Leader |
+| Approve, decline or cancel a split (v4.8) | The team's Supervisor (launched by the factory or external) or one of its Directors |
 | See the chain | Anyone who can see the team's work |
 
 Whoever can edit links on the repository can hold or release work. They can already do that with labels.
@@ -174,23 +175,18 @@ Whoever can edit links on the repository can hold or release work. They can alre
 - **Count:** each cause of "unknown", a restart, a changed selector, a missing milestone and a renamed label, an old reading, autonomy off, one of two repositories unread, an issue that left and came back, a reading during a split. The released clients never say that no work is left when a repository is unread.
 - **Done rules:** one test for each rule and each order of rules; merge, squash and rebase; work merged into another branch, before and after it reaches the waiting branch; a delivery without a merge commit or whose team was deleted; a blocker on another team, in another repository and unreadable; a stopped, deferred, reopened and retried item.
 - **Holding:** a link added or removed, and a label removed, between the choice and the start; a branch moved back after the choice; a prepared workspace older than the branch; links unreadable while an item without links starts; more than 100 ready issues; cycles; a held item in front of a free one.
-- **Split:** a crash after every step; a permanent failure and a cancel at each step before the switch; a request with an unknown result, then a cancel; a repeated approval; a changed proposal, label or milestone after approval; a retry, a move and a closure of the original during a split; another team's ready label on the original; nested splits.
+- **Split in one action (v4.8):** a crash after every step; a permanent failure and a cancel at each step before the switch; a request with an unknown result, then a cancel; a repeated approval; a changed proposal, label or milestone after approval; a retry, a move and a closure of the original during a split; another team's ready label on the original; nested splits.
 - **Chain:** columns, longest chain and problems on fixtures, and the browser tests above.
-- **One end-to-end trial** on an isolated instance with a test repository: a chain of four issues, one split in the middle, and no manual step after the start.
+- **One end-to-end trial** on an isolated instance with a test repository: a chain of four issues, all labelled at the start, with one split by hand in the middle and no other manual step.
 
 ## Building order
 
 1. Store and show the count (#2621).
 2. Read the complete ready list and the links, hold work, and change the Leader's instructions (#2142, first part).
 3. The chain view (#2142, second part).
-4. Splits in one action (#1287).
+4. In v4.8: splits in one action (#1287).
 
 Each step is useful without the next one.
-
-## Questions for the Director
-
-1. **Replace the automatic-start setting** with "label everything at the start; links hold it"? Recommended: yes.
-2. **Splits in one action: in v4.7, or later?** The reviews showed that this is the largest and riskiest part: it touches every way in which an item can restart, move or close. Splitting by hand, as described above, works in v4.7 without it. Recommended: move it to v4.8, and keep the chain view in v4.7. This changes decision 1.
 
 ## Not in this design
 
