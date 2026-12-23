@@ -1,6 +1,6 @@
 # Required sign-in (v4.7)
 
-Status: **ready for the Director's approval.** Items marked *proposed* have not been decided by the Director. Revision 2 answers two independent reviews (2026-12-23); the Director answered their two open questions the same day (decisions 4 and 5). It builds on [the multi-user factory design](2026-12-04-multi-user-factory-design.md).
+Status: **approved by the Director on 2026-12-23.** An implementation plan follows, with its own review. Revision 2 answers two independent reviews (2026-12-23); the Director answered their two open questions the same day (decisions 4 and 5). It builds on [the multi-user factory design](2026-12-04-multi-user-factory-design.md).
 
 ## Intent
 
@@ -30,7 +30,7 @@ It must not make the first start hard, and an upgrade must not lock anyone out.
 - The browser keeps a session in one tab (`sessionStorage`). A session ends after 12 idle hours or 7 days.
 - About 24 of 348 backend test files mention sign-in; most of the suite runs without it.
 
-## Local sign-in *(proposed details)*
+## Local sign-in
 
 - **A command makes the link:** `synth-city sign-in`, run on the factory's host as the user that runs the controller. On a Dedicated installation the administrator runs it through `sudo`. The code works once, for 10 minutes, and a new one cancels the previous one.
 - **How the code is handled:** the command writes only its hash to the factory's database. The link carries the code after a `#`, so it does not reach the server's log, and the page redeems it when the person confirms. The code is never a command-line argument, and the link is printed only to a terminal.
@@ -43,7 +43,7 @@ It must not make the first start hard, and an upgrade must not lock anyone out.
 - **The terminal client** can sign in with a code on the same computer. The Android app cannot; it needs GitHub sign-in, as today.
 - **With local sign-in only,** everything on that computer works, including the factory-launched Supervisor. Adding other people needs GitHub sign-in, and the Users page says so.
 
-## Staying signed in *(proposed details)*
+## Staying signed in
 
 - Unticked, a session behaves as today: one tab, 12 idle hours, 7 days.
 - Ticked, the browser keeps it for all tabs of that address, also after it is closed. It has a fixed end, 30 days for local sign-in and 7 for GitHub, and no idle limit. A factory's own shorter limit still wins. The controller stores the choice with the session and enforces it everywhere, live terminals and browser Mail included. Phones and terminal clients keep their own limits.
@@ -54,7 +54,7 @@ It must not make the first start hard, and an upgrade must not lock anyone out.
 - **On the development server's port the box starts unticked,** because another project may later be served from the same address and could read what the browser stored.
 - **Accepted risk:** whoever obtains a remembered session, through injected script or an unlocked browser, has that person's full authority until it ends, including admin actions and terminals. The box says to use it only on your own computer.
 
-## Upgrading a factory that runs without sign-in *(proposed)*
+## Upgrading a factory that runs without sign-in
 
 1. The release notes start with the platform and Mail changes (decisions 4 and 5). Teams, history and settings stay as they are, and the bootstrap admin keeps directing its teams.
 2. **The upgrade is done with nothing in flight.** Agents that were launched without sign-in lack the context that Mail then requires, so they are stopped, relaunched after the upgrade and checked. A check before the upgrade lists the agents and unfinished items that stand in the way.
