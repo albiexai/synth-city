@@ -85,7 +85,7 @@ Lane **M** is the main team (backend and web). Lane **C** is the clients team (G
 | P5 | Phone: type | — | P3 | 370 | C |
 | P6 | Phone: stop and restart | — | P1, P5 | 320 | C |
 | P7 | Phone: launch form | — | P6 | 390 | C |
-| R1 | Conversation tables, limits and states | — | SI-A5 | 380 | M |
+| R1 | Conversation tables, limits and states | — | SI-A5b | 380 | M |
 | R2a | Links and one-time codes **S** | — | R1, SI-D1 | 390 | M |
 | R2b | Link authority and what a removal ends **S** | — | R2a | 330 | M |
 | R3 | Screen classifier for chat | — | X1 | 350 | M |
@@ -125,18 +125,18 @@ R2a → R6 → R7 → R8 → R9a → D1 → D2 → E1.
 
 S2 and R10 take the same place as D1, so they are as urgent. A second path has the same length: SI-D4 → H3 → H4 → P1 → P6 → P7 → D2 → E1. A delay on either moves the release. WhatsApp's last item, W6, ends at the same depth as E1 at the earliest. R7 also waits for X1 → R3 → R4b; those can finish before SI-D1, so start X1 first.
 
-**Can start without any SI item:** X1, X2, H1, H2, R3, R4a, R4b, R11, P4, W1, W2, W3. R1, R5 and S1b need only SI-A5.
+**Can start without any SI item:** X1, X2, H1, H2, R3, R4a, R4b, R11, P4, W1, W2, W3. R1, R5 and S1b need only SI-A5b.
 
 **Same files, so sequential.** The order given is the merge order. "Rebase" means either order works, but the PRs are not in review together.
 
 | Files | Order |
 |---|---|
-| `backend/app/models/database.py`, `backend/app/database.py` | SI-A5 → R1 → H3 → P2 → R14. H2 adds one column: rebase. Only one schema PR of the campaign is in review at a time |
+| `backend/app/models/database.py`, `backend/app/database.py` | SI-A5b → R1 → H3 → P2 → R14. H2 adds one column: rebase. Only one schema PR of the campaign is in review at a time |
 | `supervisor_sessions/service.py` | SI-D1 → H3 → P1 → D1 |
 | `supervisor_sessions/reconcile.py` | R11 and P1: rebase |
 | `providers/base.py`, `claude_code.py`, `codex_cli.py` | H3 → D1 |
 | `supervisor_sessions/pane_hub.py` | H1 → R4a → R4b |
-| `api/v1/supervisor_sessions.py` | R4a with SI-A5 and SI-D1: rebase. SI-D1 → P1 |
+| `api/v1/supervisor_sessions.py` | R4a with SI-A5a and SI-D1: rebase. SI-D1 → P1 |
 | `unsent_prompt_service.py` | H2 → R3 |
 | `services/agent_mail_service.py` | H2 with SI-D2: rebase |
 | `mobile_session_authority.py`, `user_sessions.py`, `auth_sessions.py`, `auth_github_device.py`, `github_device_signin.py` | SI-D1 → P2 |
@@ -573,7 +573,7 @@ Future<TerminalTicket> supervisorTicket(int id, {required SupervisorPurpose purp
 
 ## R1: Conversation tables, limits and states (≈380 lines)
 
-**Depends on:** SI-A5, the last sign-in item that changes the schema. Merge it before H3 and P2, which add columns in the same model file.
+**Depends on:** SI-A5b, the last sign-in item that changes the schema. Merge it before H3 and P2, which add columns in the same model file.
 
 **Files**
 - Modify: `backend/app/models/database.py`
@@ -762,7 +762,7 @@ def box_holds(provider: str, screen: str, text: str) -> bool:
 
 ## R4a: Pane input: chat reservation, last keystroke, bracketed paste (≈290 lines) S
 
-**Depends on:** H1. It does not wait for X1. Not in review together with SI-A5 or SI-D1, which change the same API file.
+**Depends on:** H1. It does not wait for X1. Not in review together with SI-A5a or SI-D1, which change the same API file.
 
 **Files**
 - Modify: `backend/app/services/supervisor_sessions/writer.py` (`HolderKind` `:19`, `_HOLDER_TEXT` `:22`), `pane_tmux.py` (`_send_text` `:74`), `pane_hub.py` (`write` `:567`)
