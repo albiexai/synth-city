@@ -14,13 +14,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from uuid import uuid4
 
+TMUX = "/usr/bin/tmux"
+
 _OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ESCAPE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b[()][0-9A-B]|[\x0e\x0f]")
-_PRIVATE = (
-    r"\w+://\S+",
-    r"[\w.+-]+@[\w-]+\.[\w.-]+",
-    r"(?<!\w)(?:~/[^\s│]+|(?:/[\w.@+%-]+){2,}/?)",
-)
+_BORDERS = "│┃║|"
+_GAP = re.compile(rf"[\s{_BORDERS}]+")
+# A path can contain spaces, so everything after the start of a path or a URL is hidden.
+_PRIVATE = [re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), re.compile(r"(?:\w+://|~/|(?<!\w)/(?=[^/\n]*[^/\s]/)).*")]
 _PASTE_MODE = re.compile(rb"\x1b\[\?([\d;]*)([hl])")
 # The program waits until its output is recorded, so the first mode change is not lost.
 _GATE = 'while [ ! -e "$0" ]; do sleep 0.05; done; exec "$@"'
@@ -32,15 +33,15 @@ class Refused(RuntimeError):
 
 
 def system_tmux() -> str:
-    """The real tmux binary. A launcher script can send every command to a shared server."""
+    """The trusted tmux binary. A launcher can send every command to a shared server."""
     found = shutil.which("tmux")
-    if found is None:
-        raise Refused("tmux is not on PATH")
-    path = os.path.realpath(found)
-    with open(path, "rb") as binary:
+    trusted = os.path.realpath(TMUX)
+    if found is None or os.path.realpath(found) != trusted:
+        raise Refused(f"The first tmux on PATH is not {TMUX}. Put its folder first on PATH")
+    with open(trusted, "rb") as binary:
         if binary.read(4) != b"\x7fELF":
-            raise Refused("The tmux on PATH is not the tmux binary. Put the folder of the real one first on PATH")
-    return path
+            raise Refused(f"{TMUX} is a script, not the tmux binary")
+    return trusted
 
 
 def _columns(character: str) -> int:
@@ -49,35 +50,51 @@ def _columns(character: str) -> int:
     return 2 if unicodedata.east_asian_width(character) in "WF" else 1
 
 
+def _width(text: str) -> int:
+    return sum(map(_columns, text))
+
+
 class Mask:
     """Replace names and paths with `x`, and keep the width of each line and its colours."""
 
     def __init__(self, names: Sequence[str]) -> None:
-        words = [re.escape(name) for name in sorted(names, key=len, reverse=True) if name.strip()]
-        self._patterns = [re.compile(pattern, re.IGNORECASE) for pattern in (*words, *_PRIVATE)]
+        words = {_GAP.sub("", name) for name in names} - {""}
+        self._names = [re.compile(re.escape(word), re.IGNORECASE) for word in sorted(words, key=len, reverse=True)]
 
     def __call__(self, screen: str, width: int) -> str:
         # A link target is not visible, but it is in the capture.
         screen = _OSC.sub("", screen)
         colours = {i for match in _ESCAPE.finditer(screen) for i in range(*match.span())}
-        shown, column = [], 0
-        for index, character in enumerate(screen):
-            if index in colours:
-                continue
-            if character == "\n":
-                wrapped, column = column >= width, 0
-                if wrapped:
-                    continue
-            else:
-                column += _columns(character)
-            shown.append(index)
-        text = "".join(screen[index] for index in shown)
         result = list(screen)
-        for pattern in self._patterns:
-            for match in pattern.finditer(text):
+
+        def hide(patterns: Sequence[re.Pattern[str]], shown: list[int]) -> None:
+            text = "".join(screen[index] for index in shown)
+            for match in (match for pattern in patterns for match in pattern.finditer(text)):
                 for index in shown[match.start():match.end()]:
-                    result[index] = "x" * _columns(screen[index])
+                    if screen[index] not in _BORDERS:
+                        result[index] = "x" * _columns(screen[index])
+
+        visible = [index for index in range(len(screen)) if index not in colours]
+        # A name can be split by a wrap, a trimmed space or the border of a box.
+        hide(self._names, [index for index in visible if not _GAP.match(screen[index])])
+        hide(_PRIVATE, self._logical_lines(screen, visible, width))
         return "".join(result)
+
+    @staticmethod
+    def _logical_lines(screen: str, visible: list[int], width: int) -> list[int]:
+        """Join a line to the next one when the first word of the next one did not fit on it."""
+        shown: list[int] = []
+        position, room = 0, width
+        for line in "".join(screen[index] for index in visible).split("\n"):
+            text = line.strip(_BORDERS + " ")
+            start = position + line.find(text)
+            if position and (not text or _width(text.split(" ")[0]) + 3 <= room):
+                shown.append(visible[position - 1])
+            shown += visible[start:start + len(text)]
+            edge = _width(line.rstrip()) if line.rstrip().endswith(tuple(_BORDERS)) else width
+            room = edge - _width(line[:start - position + len(text)])
+            position += len(line) + 1
+        return shown
 
 
 def local_names() -> list[str]:
@@ -170,12 +187,6 @@ class Server:
         except BaseException:
             self._directory.cleanup()
             raise
-
-    def __enter__(self) -> "Server":
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
 
     def close(self) -> None:
         try:

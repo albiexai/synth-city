@@ -1,15 +1,17 @@
 """Safety and observation checks. Only the fake program runs, on private tmux servers."""
 
+import json
 import os
 import pwd
 import subprocess
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
 from harness import Mask, Refused, Server, system_tmux
-from run_checks import fake_case, observe
+from run_checks import fake_case, main, observe, save
 
 
 class HarnessChecks(unittest.TestCase):
@@ -36,14 +38,22 @@ class HarnessChecks(unittest.TestCase):
             wrapper = Path(folder, "tmux")
             wrapper.write_text(f"#!/bin/sh\ntouch '{ran}'\n")
             wrapper.chmod(0o755)
-            with patch.dict(os.environ, {"PATH": f"{folder}:{os.defpath}"}), self.assertRaises(Refused):
-                Server()
-            self.assertFalse(ran.exists(), "the wrapper was started")
+            with patch.dict(os.environ, {"PATH": f"{folder}:{os.defpath}"}):
+                with patch("harness.TMUX", str(wrapper)), self.assertRaises(Refused):
+                    Server()
+                self.assertFalse(ran.exists(), "the wrapper was started")
+                wrapper.unlink()
+                wrapper.symlink_to("/bin/true")  # A real program, but not tmux.
+                with patch("harness.subprocess.run", side_effect=AssertionError("a program was started")):
+                    with self.assertRaises(Refused):
+                        Server()
 
-            # A compiled wrapper passes the file check. The socket that tmux reports still shows it.
+            # The socket that tmux reports is checked as well.
             forced = f"-S '{folder}/shared' -f /dev/null start-server ';' display-message -p '#{{socket_path}}'"
-            wrapper.write_text(f"#!/bin/sh\nexec '{system_tmux()}' {forced}\n")
-            with patch("harness.system_tmux", return_value=str(wrapper)), self.assertRaises(Refused):
+            launcher = Path(folder, "launcher")
+            launcher.write_text(f"#!/bin/sh\nexec '{system_tmux()}' {forced}\n")
+            launcher.chmod(0o755)
+            with patch("harness.system_tmux", return_value=str(launcher)), self.assertRaises(Refused):
                 Server()
 
     def test_kills_only_its_own_server(self) -> None:
@@ -81,23 +91,43 @@ class HarnessChecks(unittest.TestCase):
 
     def test_captures_hide_names_and_paths(self) -> None:
         user = pwd.getpwuid(os.getuid()).pw_name
-        private = [user, "/srv/private/place", "someone@example.com", "Project Heron"]
+        private = [user, "someone@example.com", "Project Heron", "/srv/private/place", "Folder/sample.txt"]
         case = fake_case()
         pane = self.server().start(case.argv, names=["Project Heron"])
         pane.wait_for(case.ready)
-        pane.paste(" ".join(private).encode(), bracketed=True)
-        pane.settle()
-        for colours in (False, True):
-            screen = pane.capture(colours=colours)
-            self.assertIn("xxxx", screen)
-            for value in private:
-                self.assertNotIn(value, screen)
+        # The input starts in column 3 of 120. tmux wraps after "Project" and after "My", and trims the space.
+        lines = ["f" * 110 + " Project Heron", "f" * 105 + " /srv/a/My Folder/sample.txt", " ".join(private[:4])]
+        for line in lines:
+            pane.paste(line.encode(), bracketed=True)
+            pane.settle()
+            for colours in (False, True):
+                screen = pane.capture(colours=colours)
+                self.assertIn("xxxx", screen)
+                for value in (*private, "Project", "Heron", "Folder", "sample"):
+                    self.assertNotIn(value, screen)
+            pane.keys("Enter")
+            pane.settle()
 
         mask = Mask(["heron"])
         self.assertEqual(mask("| he\x1b[1mron | /help", 80), "| xx\x1b[1mxxx | /help")
         self.assertEqual(mask("say her\non now", 7), "say xxx\nxx now")
+        self.assertEqual(mask("│ in /srv/My    │\n│ Folder/a      │\n│ 1. Yes        │", 80),
+                         "│ in xxxxxxx    │\n│ xxxxxxxx      │\n│ 1. Yes        │")
+        self.assertEqual(mask("edit /srv/a/b.txt?\n> 1. Yes, or /help", 80), "edit xxxxxxxxxxxxx\n> 1. Yes, or /help")
         self.assertEqual(mask("\x1b]8;;file:///srv/heron\x1b\\link\x1b]8;;\x1b\\", 80), "link")
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_saves_only_inside_the_output_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            outside, out, case_file = Path(root, "outside-80x24.txt"), Path(root, "out"), Path(root, "case.json")
+            outside.write_text("keep")
+            for part in (str(Path(root, "outside")), "../outside", "..", "a/b", ""):
+                for change in ({"name": part}, {"version": part}, {"states": {part: []}}):
+                    case_file.write_text(json.dumps(asdict(fake_case()) | change))
+                    with self.subTest(change=change), self.assertRaises(Refused):
+                        main(["--case", str(case_file), "--out", str(out), "--texts", "one_line"])
+                    self.assertFalse(out.exists())
+            out.mkdir()
+            for name in (str(outside), "../outside-80x24.txt"):
+                with self.assertRaises(Refused):
+                    save(out, name, "changed")
+            self.assertEqual(outside.read_text(), "keep")

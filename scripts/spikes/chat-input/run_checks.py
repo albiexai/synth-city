@@ -15,10 +15,12 @@ import sys
 import termios
 import time
 import tty
+from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import product
 from pathlib import Path
 
-from harness import Pane, Server
+from harness import Pane, Refused, Server
 
 HEADER = (  # The form that the conversation plan gives, with made-up values.
     "[Synth City chat] Message K7M2QX from your owner, by Slack, sent 2026-12-23 14:02 UTC (3 min ago).\n"
@@ -53,6 +55,20 @@ class Case:
     names: list[str] = field(default_factory=list)
     states: dict[str, list[dict]] = field(default_factory=lambda: {"idle": []})
     race: dict | None = None
+
+    def __post_init__(self) -> None:
+        for part in (self.name, self.version, *self.states):
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", part):
+                raise Refused("A name, version or state in the case is not a plain file name")
+
+
+def save(folder: Path, name: str, text: str) -> None:
+    """Write one new file directly in the folder. An existing file is never replaced."""
+    path = folder / name
+    if path.resolve().parent != folder.resolve():
+        raise Refused("A result would be written outside the output folder")
+    with path.open("x") as file:
+        file.write(text)
 
 
 def fake_case(brackets: str = "on", prompt: str = "never") -> Case:
@@ -173,52 +189,50 @@ def race(server: Server, case: Case, offset_ms: int) -> dict:
     return seen
 
 
-def main() -> None:
+def main(arguments: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--case", type=Path, help="case file; without it the fake program runs")
     parser.add_argument("--out", type=Path, required=True, help="new folder for the captures and results.jsonl")
     parser.add_argument("--states", nargs="*", help="only these states")
     parser.add_argument("--texts", nargs="*", choices=TEXTS, default=list(TEXTS), help="only these texts")
     parser.add_argument("--repeat", type=int, default=1, help="how often each check runs")
-    options = parser.parse_args()
+    options = parser.parse_args(arguments)
     case = Case(**json.loads(options.case.read_text())) if options.case else fake_case(prompt="600")
+    states = options.states or list(case.states)
+    if not set(states) <= set(case.states):
+        parser.error("--states names a state that is not in the case")
+    options.out.mkdir(parents=True)
     folder = options.out / case.name / case.version
     folder.mkdir(parents=True)
-    count = 0
+    count, tries = 0, range(options.repeat)
 
-    with Server() as server, (folder / "results.jsonl").open("w") as results:
+    with closing(Server()) as server, (folder / "results.jsonl").open("x") as results:
 
         def record(seen: dict, label: str, **about: object) -> None:
             nonlocal count
             count += 1
             for moment, screen in seen.pop("captures").items():
-                (folder / f"{label}-{moment}.ansi").write_text(screen)
+                save(folder, f"{label}-{moment}.ansi", screen)
             del seen["pasted_at"]
-            results.write(json.dumps({**about, **seen}) + "\n")
-            results.flush()
+            print(json.dumps({**about, **seen}), file=results, flush=True)
 
-        for state in options.states or case.states:
+        for state in states:
             pane = reach(server, case, state)
             for width, height in SIZES:
                 pane.resize(width, height)
                 pane.settle()
                 for suffix, colours in (("txt", False), ("ansi", True)):
-                    (folder / f"{state}-{width}x{height}.{suffix}").write_text(pane.capture(colours))
+                    save(folder, f"{state}-{width}x{height}.{suffix}", pane.capture(colours))
             pane.close()
-            for name in options.texts:
-                for header in (False, True):
-                    for bracketed in (False, True):
-                        for attempt in range(options.repeat):
-                            pane = reach(server, case, state)
-                            text = (HEADER * header + TEXTS[name]).encode()
-                            about = {"state": state, "text": name, "header": header, "bracketed": bracketed}
-                            form = ("header" if header else "plain") + ("-p" if bracketed else "-r")
-                            label = f"{state}-{name}-{form}-{attempt}"
-                            record(observe(pane, case, text, bracketed), label, **about, attempt=attempt)
-                            pane.close()
-        for offset in OFFSETS_MS if case.race else ():
-            for attempt in range(options.repeat):
-                record(race(server, case, offset), f"race{offset:+}-{attempt}", race_ms=offset, attempt=attempt)
+            for name, header, bracketed, attempt in product(options.texts, (False, True), (False, True), tries):
+                pane = reach(server, case, state)
+                text = (HEADER * header + TEXTS[name]).encode()
+                about = {"state": state, "text": name, "header": header, "bracketed": bracketed, "attempt": attempt}
+                form = ("header" if header else "plain") + ("-p" if bracketed else "-r")
+                record(observe(pane, case, text, bracketed), f"{state}-{name}-{form}-{attempt}", **about)
+                pane.close()
+        for offset, attempt in product(OFFSETS_MS if case.race else (), tries):
+            record(race(server, case, offset), f"race{offset:+}-{attempt}", race_ms=offset, attempt=attempt)
     print(f"{count} checks recorded in {folder}")
 
 
