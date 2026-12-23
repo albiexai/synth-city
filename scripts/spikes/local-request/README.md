@@ -10,8 +10,8 @@ Vite sees and three switches. Throwaway code: A3 and A13a write the real thing.
 **Gate: passes for the cases run.** The SSH tunnel and WSL with a browser on Windows are
 local, to the controller and to Vite. WSL was run in `mirrored` networking mode only.
 
-**Open:** WSL in its default `nat` mode has not been run. The Supervisor asks the Director
-how to test it before A3 merges.
+**Not covered:** WSL in its default `nat` mode. It will be tested in #2620, before the
+release.
 
 ## Run it
 
@@ -128,4 +128,5 @@ So through Vite, A13a's header is what protects against a forged request.
 
 **Not covered:** WSL in its default `nat` mode. To run it, use the two commands under
 [Run it](#run-it) on such a machine and open `/api/spike` from Windows. If anything is not
-local, or `remoteAddress` is not loopback, the rule goes back to the Director.
+local, or `remoteAddress` is not loopback, the rule goes back to the Director. #2620 tests
+this before the release.
