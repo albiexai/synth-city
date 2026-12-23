@@ -83,7 +83,7 @@ On subsequent requests carrying `X-Synth-City-Session-Token` (when `MAIL_CAPABIL
 - Offline mailboxes or slot-bound sessions whose bound pane PID/start-time is no longer alive return `401 session_token_stale`.
 - Slot-restricted routes refuse unbound sessions with `403 session_not_slot_bound`.
 
-**Non-Linux caveat:** macOS and Windows do not expose Linux `/proc/net/tcp` or `/proc/<pid>/stat`. On those platforms, agents register unbound and `MAIL_CAPABILITY_TOKENS_REQUIRED=true` cannot authenticate slot-bound sessions.
+**Non-Linux caveat:** macOS and Windows do not expose Linux `/proc/net/tcp` or `/proc/<pid>/stat`. On those platforms, agents register unbound and `MAIL_CAPABILITY_TOKENS_REQUIRED=true` cannot authenticate slot-bound sessions. See [Supported platforms](./installation.md#supported-platforms).
 
 ## Managed Supervisors and phone sessions
 

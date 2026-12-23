@@ -42,7 +42,18 @@ oh-my-pi uses CLI 19.4.4 and Bun 1.4.5 on Linux. Prepare the shared Agent Mail e
 
 Use the [isolated runtime kit](isolated-runtime-kit.md#oh-my-pi) to launch the loopback stub and start oh-my-pi through a Synth City team slot. The controller supplies a private config, home and session directory. The trusted Agent Mail extension loads automatically. Real-provider launches remain blocked pending the lifetime OAuth-only credential boundary and the Director's subscription-terms decision. See the [oh-my-pi design](https://github.com/albiexai/synth-city/blob/cdc9be969cb349bf0cc0150fe0a0db8618185583/docs/superpowers/specs/2026-12-05-omp-harness-design.md).
 
-**Linux for team pane binding.** Synth City reads `/proc/net/tcp` and `/proc/<pid>/stat` to find the tmux pane a registering agent runs in. On macOS and Windows every other feature works, but agents register unbound, and Agent Mail capability-token enforcement ([rollout notes](https://github.com/albiexai/synth-city/blob/master/docs/deploy/pr0-capability-tokens-rollout.md)) cannot be turned on.
+### Supported platforms
+
+**Use Linux or WSL for agent teams.** Synth City reads Linux's `/proc` to prove which `tmux` pane, and so which agent, sent a request. Native macOS and Windows have no `/proc`, so this proof is not available there. We do not test Synth City on them.
+
+On native macOS and Windows:
+
+- the configuration pages are expected to work;
+- a team agent cannot join Agent Mail with the default settings. With `MAIL_CAPABILITY_TOKENS_REQUIRED=false` it can, but without proof of who it is ([rollout notes](https://github.com/albiexai/synth-city/blob/master/docs/deploy/pr0-capability-tokens-rollout.md));
+- automatic backlog work does not run to the end: progress reports, plan approvals and automatic merges are refused without that proof;
+- sign-in with GitHub and Supervisors launched by the factory are not available.
+
+**Planned for v4.7:** sign-in becomes required, and it depends on this proof. Agent teams and Agent Mail will then stop working on native macOS and Windows. Support for native macOS is tracked in [#2616](https://github.com/albiexai/synth-city/issues/2616). On Windows, use WSL.
 
 ### Steps
 
