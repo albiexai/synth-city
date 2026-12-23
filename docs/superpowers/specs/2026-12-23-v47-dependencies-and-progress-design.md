@@ -40,7 +40,7 @@ It does not estimate time, and it does not choose the order of independent work.
 - **Display uses the stored reading whatever its age.** After three intervals without a new one, the count shows its time, as the Overview already can: "12 of 40, as of 10:42". The factory's own facts (merged, under way) stay live. A decision never uses a stored reading; finishing a campaign keeps its own live check.
 - **One job does this reading,** apart from the dispatch poll, and replaces the readings that the poll and the Work page make today. It runs while a campaign is active or finishing, also when autonomy or the repository is off. Finding the campaign of an upgraded team stays in the poll.
 - **One stored reading per repository scope and campaign,** so that a finished campaign keeps its last one.
-- **Every issue is counted once, in one group:** done, under way, needs attention, held or queued, not started. The total is their sum, on every page. An issue that left the milestone and came back is counted once.
+- **Every issue is counted once, in one group:** done, under way, needs attention, held or queued, not started. The total is their sum, on every page. An issue that left the milestone and came back is counted once, also in new retrospectives; stored ones do not change (Director, 2026-12-23).
 - **When the number is not the whole truth, it says so.** A repository never read is named ("12 of 40, without owner/name"). Closed issues that an unmatched delivery may belong to are given as a number beside the total. The rules that retrospectives use for coverage do not change.
 - **Before the first reading** the Overview says "Reading the backlog". A team with nothing to select says "No campaign scope set".
 - **Splits in one action (v4.8):** parts are not counted until the split is complete. Then they replace the original, in one step.
@@ -57,7 +57,7 @@ It does not estimate time, and it does not choose the order of independent work.
 
 ### When a blocker is done
 
-**A reopened issue is not done,** whatever was delivered (Director, 2026-12-23): not until it is closed as completed again. The factory never closes a reopened issue again by itself. For every other issue, the first rule that applies decides:
+**A reopened issue is not done,** whatever was delivered (Director, 2026-12-23): not until it is closed as completed again. The factory never closes a reopened issue again by itself. **A cancelled issue is not done either,** even when the factory delivered it before: one closed as not planned or as a duplicate holds what waits for it until someone removes the link (Director, 2026-12-23). For every other issue, the first rule that applies decides:
 
 1. **It was split by this factory (v4.8):** done when all its parts are done, by these same rules, even if someone closed the original.
 2. **This factory has an unfinished work item for it, on any team, including a stopped one:** not done, even if the issue is closed.
@@ -81,7 +81,7 @@ Delivery is taken from the factory's permanent delivery records, not from the wo
 - **It fails closed, and only where it must.** An item whose links could not be read is held with the reason "links not read". Items without links are not affected.
 - **It is never silent.** Links that stay unreadable become a health finding. GraphQL has its own hourly limit, which the factory now respects for all its GraphQL requests.
 - **Cycles,** including those that arise through a split, hold all their issues. The team's attention list names them once.
-- **Started means that the agent got its first brief:** the assignment Mail is stored. The factory records that moment and keeps it through a retry. If it is uncertain, the item counts as started and is shown for recovery. A started item is never held by a link added later. It shows a warning.
+- **Started means that the agent got its first brief:** the assignment Mail is stored. Without it nothing is launched, and the factory tries again (Director, 2026-12-23). The factory records that moment and keeps it through a retry. If it is uncertain, the item counts as started and is shown for recovery. A started item is never held by a link added later. It shows a warning.
 - A held item takes no builder and no place in the dispatch order. The items behind it can start.
 
 ### Leaders stop keeping their own list

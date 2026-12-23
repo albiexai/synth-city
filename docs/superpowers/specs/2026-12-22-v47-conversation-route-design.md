@@ -98,6 +98,7 @@ Decision 7 needs the Android app to start a Supervisor, which was not planned be
 - The Supervisor sends a **confirmation request** with the exact action and its target, for example the release and its commit. The route stores it.
 - **A "yes" counts only if all of this is true**, checked again at delivery. Otherwise it arrives as ordinary text, marked as not a confirmation:
   - the request was fully delivered to the chat, and the "yes" was sent after that, by the channel's own times;
+  - the channel has stayed connected since the request, without a restart of the factory. Otherwise a message may be missing, and the owner is asked again (Director, 2026-12-23);
   - it is the owner's next message in that chat, typed and not forwarded or edited, and at most 10 minutes later;
   - the Supervisor has sent nothing else to that chat since the request.
 - **Each confirmation works once.** The Supervisor receives "the owner confirmed request N" and must claim it, with a tool of its own, before acting. A second claim is refused, also after a restart. If it is unclear whether the action finished, it asks again. The plan fixes the accepted words.
