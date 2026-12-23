@@ -15,7 +15,7 @@ Line references are to the plan's base commit (`4c30f6f8`, v4.6.1 plus the specs
 ## Global Constraints
 
 - **Pull requests** target `release/v4.7`, 150–400 changed lines, at most about 60 active minutes, never above 1,000 lines. Lock files, generated schemas and golden images do not count. An item that grows past 600 lines is split before it is submitted.
-- **SIGNIN-LAST** is SI-D8 in the [sign-in plan](2026-12-23-v47-signin.md). The [campaign plan](2026-12-23-v47-campaign.md) lists the earlier sign-in items that are enough for each item here, and it applies.
+- **SI-** items are in the [sign-in plan](2026-12-23-v47-signin.md) and **DP-** items in the [dependencies plan](2026-12-23-v47-dependencies.md). The [campaign plan](2026-12-23-v47-campaign.md) applies over this one. No item here calls `signin_enabled()`; SI-D8 deletes it.
 - **WhatsApp is optional.** No item outside the W lane, and no release gate of 4.7.0, depends on X2, R14 or a W item.
 - **Chat text is untrusted.** It never appears in a log line, an audit value, an exception message, a tmux argument, a Mail message or an API response to anyone but the Supervisor's own pane and the linked chat.
 - **Migrations are additive.** New tables arrive through `create_all`. New columns on existing tables go in `_run_sqlite_compat_migrations` (`backend/app/database.py:973`) and in the PostgreSQL block in `init_db` (`:1709`), with a case in `backend/tests/test_sqlite_compat_migrations.py`.
@@ -43,23 +43,25 @@ The spec leaves these numbers to the plan. They live in one module, `backend/app
 | Reply length | 20,000 characters | |
 | Part length | 3,500 characters | Below the limits of both channels |
 | Send attempts per part | 5, after 5 s, 30 s, 2 min and 7 min | Then failed |
+| Age of an unsent part | 30 minutes from the creation of its message | Then failed as `stale` |
+| Waiting notices per message | 3 | |
 | Unprompted messages | 6 per hour, 30 per day, per Supervisor | |
 | Link code | 8 characters from a 32-letter alphabet (40 bits), 10 minutes, one use | |
 | Link attempts | 5 per sender and 30 per factory in 10 minutes | Counted in memory |
-| Accepted confirmation | the message is `yes`, any case, spaces trimmed, with at most one final `.` or `!` | Open point 8 |
+| Accepted confirmation | the message is `yes`, any case, spaces trimmed, with at most one final `.` or `!` | Decision 8 |
 | Confirmation age | 10 minutes, by the channel's times | Spec |
 | Retention | 30 days from the time the row was created, whole row deleted | Spec |
 | Clock difference accepted from a channel | 2 minutes into the future, then the received time is used | |
 
 ## Review Focus
 
-1. **The unowned screen.** Text or Enter reaches a prompt because the classifier read an unknown screen as an empty input line. Unknown must always mean wait. (R3, R4)
-2. **The half-finished operation.** The controller stops, tmux times out, or the emergency key arrives between the paste and the Enter. The row must already say `delivering`, and must end as `may_not_have_arrived`, never as `waiting`. (R4, R6)
-3. **Two controllers of one pane.** A chat delivery and Type mode both hold the pane, or a delivery renews the owner's reservation and keeps a dead terminal alive. (R4)
-4. **Stale authority at delivery.** The link is removed, the user removed, the team lost or the pane replaced after the last check and before the paste. (R2, R4, R6)
-5. **A forged or stale "yes".** Forwarded, edited, typed before the request finished, typed after another message, claimed twice, or claimed after a restart. (R8)
+1. **The unowned screen.** Text or Enter reaches a prompt because the classifier read an unknown screen as an empty input line. Unknown must always mean wait. (R3, R4b)
+2. **The half-finished operation.** The controller stops, tmux times out, or the emergency key arrives between the paste and the Enter. The row must already say `delivering`, and must end as `may_not_have_arrived`, never as `waiting`. (R4b, R7)
+3. **Two controllers of one pane.** A chat delivery and Type mode both hold the pane, or a delivery renews the owner's reservation and keeps a dead terminal alive. (R4a, R4b)
+4. **Stale authority at delivery.** The link is removed, the user removed, the team lost or the pane replaced after the last check and before the paste. (R2b, R4b, R7)
+5. **A forged or stale "yes".** Forwarded, edited, typed before the request finished, typed after another message, claimed twice, or claimed after a restart. (R9a, R9b)
 6. **A reply becomes input.** The connector reads its own message in the "message yourself" chat. (X2, W3)
-7. **Text leaks.** A 422 response echoes the body, an exception carries it, an audit row stores it, or `SessionCache` keeps the first prompt of a hidden session. (R1, R7, R9, R10)
+7. **Text leaks.** A 422 response echoes the body, an exception carries it, an audit row stores it, or `SessionCache` keeps the first prompt of a hidden session. (R1, R8, R10, R11)
 8. **The phone gains more than its own Supervisor.** An exemption by path lets an old session, or another user's session, write. (P2)
 9. **A message sent twice to the owner.** Slack times out after it accepted a message and the route sends it again. (S2)
 
@@ -73,81 +75,98 @@ Lane **M** is the main team (backend and web). Lane **C** is the clients team (G
 | X2 | WhatsApp spike | — | — | 350 | C |
 | H1 | Supervisor stream follow-ups | #2588 | — | 150 | M |
 | H2 | Submit a Mail wake that stayed in the input line | #2599 | — | 330 | M |
-| H3 | Permission mode at Supervisor launch: backend **S** | #2570 | SIGNIN-LAST | 380 | M |
-| H4 | Permission mode: web | #2570 | H3 | 220 | M |
-| H5 | Permission mode and restart of ended sessions: terminal client | #2570 | H3, P1 | 260 | C |
-| P1 | Restart an ended session **S** | — | H3, H4 | 330 | M |
-| P2 | Phone consent and write exemptions **S** | — | SIGNIN-LAST | 340 | M |
+| H3 | Permission mode at Supervisor launch: backend **S** | #2570 | SI-D4 | 390 | M |
+| H4 | Permission mode: web, and the new default | #2570 | H3, SI-D5 | 240 | M |
+| H5 | Permission mode and restart of ended sessions: terminal client | #2570 | H3, P1, SI-D6 | 260 | C |
+| P1 | Restart an ended session **S** | — | H4 | 330 | M |
+| P2 | Phone consent and write exemptions **S** | — | SI-D1 | 340 | M |
 | P3 | Phone sign-in that asks for control | — | P2, P4 | 260 | C |
-| P4 | Phone: Supervisor-session client and watch | — | — | 390 | C |
-| P5 | Phone: type | — | P2, P3, P4 | 370 | C |
-| P6 | Phone: stop, restart, reconnect | — | P1, P5 | 320 | C |
-| P7 | Phone: launch form | — | P6, H3 | 390 | C |
-| R1 | Conversation tables, limits and states | — | SIGNIN-LAST | 380 | M |
-| R2 | Links, codes and link authority **S** | — | R1 | 400 | M |
+| P4 | Phone: Supervisor-session client, watch and reconnect | — | — | 390 | C |
+| P5 | Phone: type | — | P3 | 370 | C |
+| P6 | Phone: stop and restart | — | P1, P5 | 320 | C |
+| P7 | Phone: launch form | — | P6 | 390 | C |
+| R1 | Conversation tables, limits and states | — | SI-A5 | 380 | M |
+| R2a | Links and one-time codes **S** | — | R1, SI-D1 | 390 | M |
+| R2b | Link authority and what a removal ends **S** | — | R2a | 330 | M |
 | R3 | Screen classifier for chat | — | X1 | 350 | M |
-| R4 | Uninterrupted pane operation **S** | — | X1, R3, H1 | 400 | M |
-| R5 | Outbound store, notices and sending | — | R1 | 380 | M |
-| R6 | Inbound queue and intake | — | R2, R5 | 360 | M |
-| R7 | Delivery worker **S** | — | R4, R6 | 400 | M |
-| R8 | Reply tool and unprompted messages **S** | — | R5, R7 | 390 | M |
-| R9 | Typed "yes" and single claim **S** | — | R8 | 380 | M |
-| R10 | Retention, activity for admins | — | R9 | 230 | M |
+| R4a | Pane input: chat reservation, last keystroke, bracketed paste **S** | — | H1 | 290 | M |
+| R4b | Uninterrupted chat delivery **S** | — | R3, R4a | 400 | M |
+| R5 | Outbound store, notices and sending | — | R1 | 390 | M |
+| R6 | Inbound queue and intake | — | R2a, R5 | 360 | M |
+| R7 | Delivery worker **S** | — | R2b, R4b, R6 | 400 | M |
+| R8 | Reply tool and unprompted messages **S** | — | R7, SI-D3 | 400 | M |
+| R9a | Confirmation request and the typed "yes" **S** | — | R8 | 390 | M |
+| R9b | Single claim **S** | — | R8 | 230 | M |
+| R10 | Retention, activity for admins | — | R9a | 230 | M |
 | R11 | Hide Supervisor conversations from Sessions | — | — | 260 | M |
-| R12 | Web screens for linking | — | R2, P1, R13 | 390 | M |
-| S1 | Slack connection and settings **S** | — | R5 | 400 | M |
-| S2 | Slack messages in and out **S** | — | S1, R6 | 390 | M |
-| R13 | Installation check for channels | — | S1 | 200 | M |
-| D1 | Supervisor charter and reserved actions | — | P1, R9 | 300 | M |
-| D2 | Docs: Slack, phone, route | — | D1, S2, P7, R10, R11, R12, R13 | 300 | M |
-| E1 | Rehearsal and release gate for 4.7.0 | — | D2, H1, H2, H5 | 150 | M |
-| R14 | Connector API and token **S** | — | R6, R7, R10, R13 | 400 | M |
+| R12 | Web screens for linking | — | P1, R2b, R13 | 390 | M |
+| R13 | Installation check for channels | — | R2a, R3, S1a, S1b | 200 | M |
+| S1a | Slack settings **S** | — | H3 | 170 | M |
+| S1b | Slack client and socket **S** | — | R5 | 390 | M |
+| S2 | Slack messages in and out **S** | — | R9a, R9b, S1a, S1b | 390 | M |
+| D1 | Supervisor charter and reserved actions | — | P1, R9a, R9b | 310 | M |
+| D2 | Docs: Slack, phone, route | — | D1, P7, R10, R11, R12, S2, SI-D7, SI-D8 | 300 | M |
+| E1 | Rehearsal and release gate for 4.7.0 | — | D2, H2, H5 | 150 | M |
+| R14 | Connector API and token **S** | — | R7, R13 | 400 | M |
 | W1 | Connector skeleton, configuration, CI | — | X2 | 300 | C |
 | W2 | WhatsApp session, QR setup, reconnect | — | W1 | 390 | C |
 | W3 | Message filter and own-message ids **S** | — | W2 | 390 | C |
-| W4 | Factory client, outbound loop, fixed text | — | W3, R14 | 390 | C |
+| W4 | Factory client, outbound loop, fixed text | — | R14, W3 | 390 | C |
 | W5 | Release artefacts, licences, service unit | — | W4 | 280 | C |
-| W6 | WhatsApp web screen, docs and acceptance | — | W5, R12, R14, D2 | 330 | M |
+| W6 | WhatsApp web screen, docs and acceptance | — | D2, R12, W5 | 330 | M |
 
-Total: 39 items, about 13,000 lines: 25 for the main team's 4.7.0 work, 6 for the clients team's 4.7.0 work, and 8 for WhatsApp (X2, R14, W1–W6). Without WhatsApp: 31 items, about 10,200 lines.
+Total: 43 items, about 14,100 lines. Without WhatsApp (X2, R14, W1–W6): 35 items, about 11,300 lines, 29 for the main team and 6 for the clients team.
 
 ### Sequencing
 
-**Critical path to 4.7.0:** SIGNIN-LAST → R1 → R2 → R6 → R7 → R8 → R9 → D1 → D2 → E1. R7 also waits for X1 → R3 → R4. X1, R3 and R4 can finish before SIGNIN-LAST, so start X1 first.
+**Critical path.** SI-D1 is item 12 of the sign-in path. After it, the longest path has eight more items:
 
-**Can start before SIGNIN-LAST:** X1, X2, H1, H2, R3, R4, R11, P4, W1, W2, W3.
+R2a → R6 → R7 → R8 → R9a → D1 → D2 → E1.
 
-**Same files, so sequential.** The order given is the merge order.
+S2 and R10 take the same place as D1, so they are as urgent. A second path has the same length: SI-D4 → H3 → H4 → P1 → P6 → P7 → D2 → E1. A delay on either moves the release. WhatsApp's last item, W6, ends at the same depth as E1 at the earliest. R7 also waits for X1 → R3 → R4b; those can finish before SI-D1, so start X1 first.
+
+**Can start without any SI item:** X1, X2, H1, H2, R3, R4a, R4b, R11, P4, W1, W2, W3. R1, R5 and S1b need only SI-A5.
+
+**Same files, so sequential.** The order given is the merge order. "Rebase" means either order works, but the PRs are not in review together.
 
 | Files | Order |
 |---|---|
-| `backend/app/models/database.py`, `backend/app/database.py` | SIGNIN-LAST → R1 → H3 → P2 → R14. H2 adds one column, before SIGNIN-LAST or after P2 |
-| `supervisor_sessions/service.py` | H3 → P1 → D1 |
+| `backend/app/models/database.py`, `backend/app/database.py` | SI-A5 → R1 → H3 → P2 → R14. H2 adds one column: rebase. Only one schema PR of the campaign is in review at a time |
+| `supervisor_sessions/service.py` | SI-D1 → H3 → P1 → D1 |
+| `supervisor_sessions/reconcile.py` | R11 and P1: rebase |
 | `providers/base.py`, `claude_code.py`, `codex_cli.py` | H3 → D1 |
-| `supervisor_sessions/pane_hub.py` | H1 → R4 |
-| `supervisor_sessions/writer.py`, `api/v1/supervisor_sessions.py` | R4, then H3, or the reverse; never together |
-| `mobile_session_authority.py`, `user_sessions.py`, `auth_github_device.py`, `github_device_signin.py` | SIGNIN-LAST → P2 |
-| `route_authority.py`, `read_authority.py` | R2 → R8 → R10 → R14. Rows only; a rebase is enough |
-| `supervisor_caller.py`, `mcp_shim/agent_mail_server.py`, `tool_catalog_schemas.json` | R8 → R9 |
-| `services/conversation/worker.py` | R7 → R9 |
-| `backend/app/main.py` | R7 → S1 |
-| `config.py`, `installation/settings_view.py`, `installation/checks/secrets_env.py` | SIGNIN-LAST → H3 → S1 |
-| `frontend/src/features/supervisor/*` | H1 → H4 → P1 (one button) → R12 → W6 |
+| `supervisor_sessions/pane_hub.py` | H1 → R4a → R4b |
+| `api/v1/supervisor_sessions.py` | R4a with SI-A5 and SI-D1: rebase. SI-D1 → P1 |
+| `unsent_prompt_service.py` | H2 → R3 |
+| `services/agent_mail_service.py` | H2 with SI-D2: rebase |
+| `mobile_session_authority.py`, `user_sessions.py`, `auth_sessions.py`, `auth_github_device.py`, `github_device_signin.py` | SI-D1 → P2 |
+| `team_directors_service.py` | SI-D1 → R2b |
+| `api/v1/conversation.py` | R2a → R2b → R8 → R9b. R10, R13: rebase |
+| `route_authority.py`, `read_authority.py` | SI-D1 → R2a → R8 → R9b. R10, R13, R14: rebase. Rows only |
+| `supervisor_caller.py` | SI-D1 → R8 → R9b |
+| `mcp_shim/agent_mail_server.py`, `tool_catalog_schemas.json`, `integrations/pi-agent-mail/manifest.ts` | SI-D3 → R8 → R9b. DP-D13 changes them too: rebase, then generate again |
+| `services/conversation/{worker.py,header.py,replies.py}` | R7 → R8 → R9a → R10 |
+| `backend/app/main.py` | SI-D4, R7, S2 |
+| `config.py`, `installation/settings_view.py` | SI-D4 → H3 → S1a. H4 changes one default in `config.py`: rebase |
+| `installation/checks/*` | SI-A15 → SI-D4 → S1a → R13 → R14 |
+| `frontend/src/features/supervisor/*` | H1, SI-D5 → H4 → P1 (one button) → R12 → W6 |
+| `frontend/src/features/auth/SessionHeader.tsx` | SI-A11 → SI-D5 → R12 |
 | `clients/mobile/lib/factory_client.dart` | P4 → P3 → P5 → P6 → P7 |
-| `clients/synth/internal/{factory,tui}/supervisor.go` | SIGNIN-LAST → H5 |
+| `clients/synth/internal/{factory,tui}/supervisor.go` | SI-D6 → H5 |
+| the guides, `CHANGELOG.md` | SI-D7, SI-D8 → D2 → W6 |
 | `.github/workflows/release.yml`, `scripts/ci/docs_only.py` | W1 → W5 |
 
-**Parallel lanes once SIGNIN-LAST is in:** route (R1 → R2 → R6, with R5 beside R2), pane (R3 → R4), launch (H3 → H4, P1), phone (P2, then the clients team), connector (W). S1 runs beside R6 and R7. Two or three main-team builders are useful; more would wait on `database.py`.
+**Parallel lanes:** route (R1 → R2a → R6, with R5 and R2b beside it), pane (R3, R4a → R4b), launch (H3 → H4 → P1), phone (P2, then the clients team), connector (W), Slack (S1b after R5, S1a after H3). Two or three main-team builders are useful; more would wait on the schema files.
 
 ### What depends on the spikes
 
 | Result | Items that wait for it | Open until then |
 |---|---|---|
-| X1 | R3, R4; through them R7, R9 and delivery in S2 | Which harnesses have chat; the text patterns of each screen; the long-paste labels; the settle time; whether a working harness shows its input line; whether a second Enter is safe |
+| X1 | R3, R4b; through them R7 to R9b and S2 | Which harnesses have chat; the text patterns of each screen; the long-paste labels; the settle time; whether a working harness shows its input line; whether a second Enter is safe |
 | X2, separate number | W1–W6 | Whether 4.7.x has WhatsApp; the library option names; how history is dropped |
 | X2, own number | The own-number mode in W2, W3, W6 | Whether that mode ships; whether replies notify the phone |
 
-R1, R2, R5, R6, S1, R11, all P items and all H items do not wait for a spike.
+R1, R2a, R2b, R4a, R5, R6, S1a, S1b, R11, all P items and all H items do not wait for a spike.
 
 ---
 
@@ -182,7 +201,7 @@ R1, R2, R5, R6, S1, R11, all P items and all H items do not wait for a spike.
 - no text answers a prompt that was visible before the paste. The race of step 5 is reported as a rate and is the spec's known limit;
 - the input line can be compared with the text, also when it shows a label.
 
-**The report states:** per harness pass or fail; the pattern for each state; the label format; the settle time; whether messages can be delivered while it works; whether one more Enter is safe when the text stays; the race rates; the harness versions; and the changes needed in R3 and R4.
+**The report states:** per harness pass or fail; the pattern for each state; the label format; the settle time; whether messages can be delivered while it works; whether one more Enter is safe when the text stays; the race rates; the harness versions; and the changes needed in R3 and R4b.
 
 - [ ] Write the harness and its safety check. Prove that it refuses a wrapped `tmux`.
 - [ ] Run, save the fixtures, write the report.
@@ -271,6 +290,7 @@ Schema: `mail_wake_attempts.resubmitted_at DATETIME NULL`.
 - After a wake that sent its Enter, one background task checks after 2, 5 and 15 seconds. It stops after the first Enter or the third check.
 - The existing check runs unchanged: exact text, two reads, same pane, guard. A blocking call runs in a thread.
 - One task per pane. A new wake for the same pane replaces the older task.
+- `unsent_prompt_service` imports `agent_mail_service` today (`:24`). `agent_mail_service` therefore imports it inside the function that starts the follow-up, not at the top.
 - The check answers False on a busy screen today (`_BUSY`). The issue is about a busy pane, so the third check is the useful one. If X1 shows that a busy harness has a readable input line, relax `_BUSY` for that harness only, with its fixture.
 
 - [ ] Failing tests: `test_text_left_in_box_gets_one_enter`, `test_sent_wake_gets_no_extra_enter`, `test_other_text_gets_no_enter`, `test_replaced_pane_gets_no_enter`, `test_stops_after_three_checks`, `test_newer_wake_replaces_the_follow_up`, `test_resubmit_is_recorded`.
@@ -281,13 +301,13 @@ Schema: `mail_wake_attempts.resubmitted_at DATETIME NULL`.
 
 **Must not change:** wake counts, the 120-second re-wake in `wake_followup_service.py`, or any Supervisor pane; Supervisors are on their own tmux server.
 
-**Not included:** the issue also asks to report "approved, but no acknowledgement" as a stall. That is dispatch work with other files. See open point 12.
+**Not included:** the issue also asks to report "approved, but no acknowledgement" as a stall. That is dispatch work with other files. It is F3 in the campaign plan.
 
 ---
 
-## H3: Permission mode at Supervisor launch: backend, #2570 (≈380 lines) S
+## H3: Permission mode at Supervisor launch: backend, #2570 (≈390 lines) S
 
-**Depends on:** SIGNIN-LAST.
+**Depends on:** SI-D4 (`config.py`, the settings view), and through it SI-D1 (`service.py`).
 
 **Files**
 - Modify: `backend/app/services/supervisor_sessions/service.py` (`SupervisorLaunch` `:52`, `SupervisorRestart` `:73`, `_reserve` `:131`, `_launch_options` `:287`, `launch` `:374`, `restart` `:601`)
@@ -303,38 +323,58 @@ class SupervisorLaunch(BaseModel):
     permission_mode: PermissionMode | None = None   # None = the factory default
 ```
 - `supervisor_sessions.permission_mode VARCHAR NULL`; NULL means a session from before 4.7 and reads as `ask`.
-- Setting `supervisor_permission_modes: str = "unattended,ask"`. The first entry is the default. `full_access` works only if an admin lists it.
-- `SpawnCommandOptions.permission_mode: str | None`, `allowed_tools: tuple[str, ...] = ()`.
+- Setting `supervisor_permission_modes: str = "ask,unattended"`. The first entry is the default. `full_access` works only if an admin lists it. H4 turns the default into `unattended,ask`, when the web page can show and change the mode. Until then nothing changes for a launch.
+- `launch_options` (`service.py:273`) also returns `permission_modes: list[str]`.
+- New fields on `SpawnCommandOptions`: `permission_mode: str | None`, `allowed_tools: tuple[str, ...] = ()`, for Claude Code only. The rest uses the existing `sandbox`, `approval_policy`, `skip_permissions` and `dangerously_bypass_approvals_and_sandbox`.
 
 | Mode | Claude Code | Codex |
 |---|---|---|
-| `unattended` | `--permission-mode dontAsk --allowedTools <fixed list>` | `--ask-for-approval never --sandbox workspace-write` |
+| `unattended` | `--permission-mode dontAsk --allowedTools <the list>` | `--ask-for-approval never --sandbox workspace-write` |
 | `ask` | no option, as today | no option, as today |
 | `full_access` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` |
 
-The fixed list is a constant: the Mail server's tools, the read tools, edits in its own checkout, and `Bash` limited to `git`, `gh` and the `supervisor_api.py` script. The flags exist in the installed versions (Claude Code 2.1.357, Codex 0.179.0). What `dontAsk` does at each prompt is not proven; X1 runs with it.
+**The list for Claude Code** is a constant. Nothing else goes in it without a failed step in the live trial that needs it:
+```python
+CLAUDE_UNATTENDED_TOOLS = (
+    f"mcp__{MCP_SERVER_NAME}",                                  # Mail and the chat reply tool
+    "Read", "Glob", "Grep", "Edit(./**)", "Write(./**)",
+    "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)", "Bash(git fetch *)",
+    "Bash(git switch *)", "Bash(git add *)", "Bash(git commit *)", "Bash(git push *)", "Bash(git tag *)",
+    "Bash(gh issue *)", "Bash(gh pr *)", "Bash(gh run *)", "Bash(gh release *)",
+    f"Bash({python} {supervisor_api_path} *)",                  # both absolute, from the installation layout
+)
+```
+`gh pr` and `gh release` are there because an action that the owner confirmed must be possible. Left out on purpose: `gh api`, `gh alias`, `gh extension`, `git config`, any `git -c`, and general shell commands.
+
+**This is not a sandbox.** Claude Code only decides whether to run a command; it does not confine it. An allowed `git` or `gh` command can run other programs, for example through a hook, a pager or an option, and so can a file that the agent edits and `git` then runs. The mode means "it never asks, and refuses what is not on the list". It does not mean "it cannot do more". The setting's help text, the launch dialog (H4), the charter (D1) and the docs (D2) say this. On Codex the sandbox does confine shell commands.
+
+**Codex is not usable in this mode as #2570 describes it.** A local run of `codex sandbox` (0.179.0, `workspace-write`) on a throwaway repository gave: `git commit` fails, because `.git` is read-only, also for a worktree and also when `.git` is named in `writable_roots`; no network, so no `gh`; and no loopback connection, so no `supervisor_api.py`. With `sandbox_workspace_write.network_access=true`, HTTPS worked and `git commit` still failed. MCP tools run outside this sandbox. See "Still open", point 1.
 
 **Errors:** 422 `supervisor_permission_mode_unknown`; 409 `supervisor_permission_mode_not_allowed`. Restart uses the recorded mode and refuses it with the same code when the setting no longer allows it.
 
-- [ ] Failing tests: `test_default_mode_is_the_first_allowed`, `test_full_access_needs_the_setting`, `test_restart_reuses_the_recorded_mode`, `test_restart_refuses_a_mode_no_longer_allowed`, `test_claude_unattended_command`, `test_codex_unattended_command`, `test_old_session_reads_as_ask`, `test_mode_is_audited`.
+- [ ] Failing tests: `test_default_is_ask_in_this_item`, `test_default_mode_is_the_first_allowed`, `test_question_tool_is_not_in_the_list` (`AskUserQuestion`), `test_list_has_no_general_shell`, `test_full_access_needs_the_setting`, `test_restart_reuses_the_recorded_mode`, `test_restart_refuses_a_mode_no_longer_allowed`, `test_claude_unattended_command`, `test_codex_unattended_command`, `test_old_session_reads_as_ask`, `test_mode_is_audited`.
 - [ ] Run, see them fail, implement, run the four test files.
 - [ ] Probe: remove the setting check; `test_full_access_needs_the_setting` fails.
-- [ ] Live trial: launch both harnesses unattended in a throwaway factory; the first Mail call finishes with no prompt.
+- [ ] Live trial, both harnesses, unattended, in a throwaway factory. Run in the Supervisor's checkout: a Mail call, `git commit`, `git push`, `gh issue view`, and `supervisor_api.py`. Then ask it to use its question tool: it must be refused with no prompt; if a prompt opens, add `--disallowedTools AskUserQuestion`. If a sandbox refuses one of the steps, the item stops and reports. It does not widen the sandbox by itself.
 - [ ] Commit: `feat(supervisor): launch without permission prompts`
 
-**Must not change:** team agents' launch options, workspace trust preparation, and the exact command of `ask` mode.
+**Must not change:** team agents' launch options, workspace trust preparation, the exact command of `ask` mode, and what a launch does by default.
 
 ---
 
-## H4: Permission mode: web, #2570 (≈220 lines)
+## H4: Permission mode: web, and the new default, #2570 (≈240 lines)
 
-**Files:** `frontend/src/features/supervisor/{LaunchDialog.tsx,SupervisorStatusCard.tsx,types.ts,errors.ts,api.ts}`; tests `SupervisorPage.test.tsx`, `api.test.ts`.
+**Depends on:** H3, SI-D5 (`SupervisorPage.tsx`).
+
+**Files:** `frontend/src/features/supervisor/{LaunchDialog.tsx,SupervisorStatusCard.tsx,types.ts,errors.ts,api.ts,SupervisorPage.tsx}`; `backend/app/config.py` (the default); tests `SupervisorPage.test.tsx`, `api.test.ts`, `backend/tests/supervisor_sessions/test_launch.py`.
 
 - The launch dialog has a radio group "When it needs permission": "Work without asking" (default), "Ask in the terminal", and "Full access" only when the launch options answer lists it. `ask` carries the sentence "It stops at each prompt until you answer. Chat messages wait too."
-- `launch_options` (`service.py:271`) returns `permission_modes: list[str]`. That field is added in H3.
+- "Work without asking" carries: "It refuses what is not on its list. On Claude Code this is not a sandbox: an allowed git or gh command can start other programs."
+- The choices come from `permission_modes` (H3).
+- The default setting becomes `unattended,ask` in this item. An admin who set the value keeps it.
 - The status card shows the mode. "Launch with other settings" keeps it (`launchRequestOf`, `SupervisorPage.tsx:31`).
 
-- [ ] Failing tests: `offers only the modes the factory allows`, `sends the chosen mode`, `keeps the mode when launching again`, `shows ask for an older session`.
+- [ ] Failing tests: `offers only the modes the factory allows`, `sends the chosen mode`, `keeps the mode when launching again`, `shows ask for an older session`, `says that the list is not a sandbox`; backend `test_default_is_unattended`.
 - [ ] Implement; `npm test`, `npm run lint`, `npm run build`. Screenshots at 1440 and 390 px.
 - [ ] Commit: `feat(web): choose how a Supervisor asks for permission`
 
@@ -342,7 +382,7 @@ The fixed list is a constant: the Mail server's tools, the read tools, edits in 
 
 ## H5: Permission mode and restart of ended sessions: terminal client (≈260 lines)
 
-**Depends on:** H3, P1. **Team:** clients.
+**Depends on:** H3, P1, SI-D6 (it changes the same `supervisor.go`). **Team:** clients.
 
 **Files:** `clients/synth/internal/factory/supervisor.go` (`LaunchSupervisor`, `supervisorRefusals` `:204`), `clients/synth/internal/tui/supervisor.go` (form; prompts `:355-395`, `:736-824`); their tests.
 
@@ -358,7 +398,7 @@ The fixed list is a constant: the Mail server's tools, the read tools, edits in 
 
 ## P1: Restart an ended session (≈330 lines) S
 
-**Depends on:** H3 (same functions) and H4 (same web files).
+**Depends on:** H4 (same web files), and through it H3 (same functions).
 
 **Files**
 - Modify: `backend/app/services/supervisor_sessions/service.py` (`stop_record` `:518`, `restart` `:601`, `_reserve` `:131`), `reconcile.py` (`:85-99`)
@@ -397,7 +437,7 @@ It is True only when `ended_at` is set and one of these holds: the recorded boot
 
 ## P2: Phone consent and write exemptions (≈340 lines) S
 
-**Depends on:** SIGNIN-LAST, which changes the same three files.
+**Depends on:** SI-D1, the last item that changes these files before SI-D8 deletes `signin_enabled()`.
 
 **Files**
 - Modify: `backend/app/api/v1/mobile_session_authority.py` (`:15-47`)
@@ -450,7 +490,7 @@ Ownership is not checked here. `_owned_session` and `_reserve` do that already; 
 
 ---
 
-## P4: Phone: Supervisor-session client and watch (≈390 lines)
+## P4: Phone: Supervisor-session client, watch and reconnect (≈390 lines)
 
 **Team:** clients. **Depends on:** nothing. The routes exist in 4.6.
 
@@ -468,7 +508,7 @@ Future<SupervisorSession> supervisorSession(int id);
 Future<TerminalTicket> supervisorTicket(int id, {required SupervisorPurpose purpose});
 ```
 - Socket: `/api/v1/supervisor-sessions/{id}/terminal?purpose=watch`. Binary frames are output. JSON frames: `ping` (answer `pong`, or the controller closes after 60 s), `mode`, `writer_busy`, `writer_lost`, `pane_busy`, `input_limited`, `output_unavailable`, `closed`. An unknown type is ignored.
-- Reconnect with 1, 2, 5, 10 and 30 seconds. Stop on `access_ended` and on a pane that is gone.
+- Reconnect to the same session after 1, 2, 5, 10 and 30 seconds, and with a "Reconnect" button after that. It always comes back in watch. Stop on `access_ended` and on a pane that is gone.
 - Keep the screen-privacy channel that `terminal_screen.dart` uses.
 
 - [ ] Failing tests: `answers ping`, `shows output unavailable without closing`, `stops reconnecting when access ends`, `reads each session state`, `an unknown state is shown as unknown`, `never sends a binary frame in watch`.
@@ -481,7 +521,7 @@ Future<TerminalTicket> supervisorTicket(int id, {required SupervisorPurpose purp
 
 ## P5: Phone: type (≈370 lines)
 
-**Team:** clients. **Depends on:** P2, P3, P4.
+**Team:** clients. **Depends on:** P3, and through it P2 and P4.
 
 **Files:** `clients/mobile/lib/supervisor_terminal.dart`, `supervisor_screen.dart`; create `supervisor_keys.dart`; tests beside P4's.
 
@@ -497,7 +537,7 @@ Future<TerminalTicket> supervisorTicket(int id, {required SupervisorPurpose purp
 
 ---
 
-## P6: Phone: stop, restart, reconnect (≈320 lines)
+## P6: Phone: stop and restart (≈320 lines)
 
 **Team:** clients. **Depends on:** P1, P5.
 
@@ -515,11 +555,11 @@ Future<TerminalTicket> supervisorTicket(int id, {required SupervisorPurpose purp
 
 ## P7: Phone: launch form (≈390 lines)
 
-**Team:** clients. **Depends on:** P6, H3.
+**Team:** clients. **Depends on:** P6, and through it P1 and H3.
 
 **Files:** create `clients/mobile/lib/supervisor_launch.dart`; modify `supervisor_screen.dart`, `team_models.dart`, `factory_client.dart` (reads); test `supervisor_launch_test.dart`.
 
-- Fields: team (only teams the user directs), repository, harness, model, effort, permission mode. Choices come from the launch options read. Defaults come from the last session.
+- Fields: team (only teams the user directs), repository, harness, model, effort, permission mode. Teams come from `GET /agent-teams/presets`, filtered to the teams the user directs; repositories from `GET /agent-teams/presets/{id}/github-scopes`; models, effort and permission modes from `GET /supervisor-sessions/launch-options`, as in `LaunchDialog.tsx:51-54`. Defaults come from the last session.
 - The form says which Supervisor the team has now and that a launch changes it.
 - `external_supervisor_recent` shows the same question as the web page and sends `confirm_external_stopped` only after it.
 - When P1 refuses a restart, this form opens filled in, with the reason.
@@ -533,7 +573,7 @@ Future<TerminalTicket> supervisorTicket(int id, {required SupervisorPurpose purp
 
 ## R1: Conversation tables, limits and states (≈380 lines)
 
-**Depends on:** SIGNIN-LAST. Merge it before H3 and P2, which add columns in the same model file.
+**Depends on:** SI-A5, the last sign-in item that changes the schema. Merge it before H3 and P2, which add columns in the same model file.
 
 **Files**
 - Modify: `backend/app/models/database.py`
@@ -574,7 +614,7 @@ Partial unique index on (`channel`, `account_key`, `chat_key`) where `removed_at
 | `body` TEXT NULL | never stored for undelivered media |
 | `body_sha256` | for the repeat check of replies only; deleted with the row |
 | `sent_at`, `received_at`, `expires_at` | |
-| `state`, `state_reason`, `state_changed_at`, `notified_reason` | |
+| `state`, `state_reason`, `state_changed_at`, `notified_reason`, `waiting_notices` | |
 | `forwarded`, `edited` BOOLEAN | |
 | `delivered_session_id` → `supervisor_sessions.id` | |
 | `media_ref`, `transcription_confidence` | NULL in 4.7 |
@@ -604,57 +644,84 @@ async def move(db, message_id: int, *, from_: InState, to: InState, reason: str 
 
 ---
 
-## R2: Links, codes and link authority (≈400 lines) S
+## R2a: Links and one-time codes (≈390 lines) S
+
+**Depends on:** R1, SI-D1 (`route_authority.py`, `read_authority.py`, the gates).
 
 **Files**
-- Create: `backend/app/services/conversation/links.py`, `backend/app/services/conversation/authority.py`, `backend/app/api/v1/conversation.py`
-- Modify: `backend/app/api/v1/router.py`, `route_authority.py`, `read_authority.py`, `factory_audit_service.py`
-- Modify: `backend/app/services/team_directors_service.py` (`remove_user` `:352`, unbind `:387`, `remove_director` ≈`:434`, `:457`), `agent_team_supervisor_service.py` (`apply_binding`)
-- Test: create `backend/tests/conversation/test_links.py`, `test_link_authority.py`, `test_link_api.py`
+- Create: `backend/app/services/conversation/links.py`, `backend/app/api/v1/conversation.py`
+- Modify: `backend/app/api/v1/router.py`, `route_authority.py`, `read_authority.py`, `backend/app/services/factory_audit_service.py`
+- Test: create `backend/tests/conversation/test_links.py`, `test_link_api.py`
 
 **Routes**
 
 | Route | Who | Answer |
 |---|---|---|
-| `GET /conversation/links` | any user; own links; an admin gets all, without chat ids | list |
+| `GET /conversation/links` | any user; own links; an admin gets all, without chat ids | list; each has `serves_team: bool` |
 | `POST /conversation/link-codes` `{channel, actor_id?}` | any user | `{code, expires_at}`; shown once |
 | `PUT /conversation/links/{id}/unprompted` | the owner | the chosen chat |
 | `DELETE /conversation/links/{id}` | the owner or an admin | 204 |
 
 **Interfaces**
 ```python
-async def redeem_code(db, *, channel, account_key, chat_key, sender_key, sender_alt_key, text, now) -> Link | None:
+async def redeem_code(db, *, channel, account_key, chat_key, sender_key, sender_alt_key, text, now) -> ConversationLink | None:
     """None for every failure. The caller sends no reply for None."""
+async def users_supervisors(db, user_id: int) -> list[int]:
+    """Actors the user owns, not revoked, whose teams_acting is not empty."""
+async def remove_link(db, link_id: int, *, reason: str, now) -> None: ...
+```
+
+**Rules**
+- A failed first launch removes its binding and the next launch makes a new actor (`service.py:336-343`, `:103-118`), so a user can own several actors with the same name that serve nobody. Only `users_supervisors` can be linked or offered.
+- A new code cancels the user's previous unused code for that channel. Only the SHA-256 is stored.
+- Text is a code attempt only if it has the exact form. Other text from an unlinked sender is dropped, not stored and not counted.
+- `redeem_code` marks the code used with one conditional UPDATE, and checks the user and the actor again in the same transaction. A chat with a live link is not moved; the attempt fails. One exception: when the live link's actor serves no team and the code is the same owner's, the old link is removed and the new one takes its place.
+- The first link of an actor receives unprompted messages. When it is removed, another live link takes over only if exactly one is left.
+- "Sign out everywhere" (`end_all_access`, SI-A6) does not touch links.
+
+**Errors:** 404 `conversation_link_missing`; 409 `conversation_no_supervisor`, `conversation_choose_supervisor` (lists `users_supervisors` with their teams), `conversation_channel_off`; 429 `conversation_code_limit` (10 codes per user per hour).
+
+**Audit:** `conversation_link.code_created`, `.linked`, `.removed`, with `channel` and `supervisor_actor_id`. No chat id, sender id or code.
+
+- [ ] Failing tests: `test_code_works_once`, `test_two_redeemers_one_wins`, `test_expired_and_cancelled_codes_fail`, `test_sixth_attempt_fails_even_when_right`, `test_unlinked_text_is_not_stored`, `test_code_of_a_removed_user_fails`, `test_actor_without_a_team_is_not_offered`, `test_dead_link_is_replaced_by_its_owner_only`, `test_admin_removes_but_cannot_create_for_another`, `test_admin_list_has_no_chat_ids`, `test_phone_session_cannot_create_a_code`, `test_sign_out_everywhere_keeps_the_link`.
+- [ ] Run, see them fail, implement, run `pytest tests/conversation tests/users`.
+- [ ] Probes: count no attempts; read the code first and mark it later; list every owned actor. Each one fails its test.
+- [ ] Commit: `feat(conversation): link a chat to your own Supervisor`
+
+---
+
+## R2b: Link authority and what a removal ends (≈330 lines) S
+
+**Depends on:** R2a.
+
+**Files**
+- Create: `backend/app/services/conversation/authority.py`
+- Modify: `backend/app/services/agent_team_supervisor_service.py` (`apply_binding` `:164`), `agent_team_service.py` (before `db.delete(preset)`, `:602`), `team_directors_service.py` (`remove_user` `:352`), `backend/app/services/conversation/links.py` (`remove_link`), `api/v1/conversation.py`
+- Test: create `backend/tests/conversation/test_link_authority.py`
+
+```python
+Situation = Literal["running", "starting", "stopping", "ended", "outside"]
 
 @dataclass(frozen=True)
 class DeliveryTarget:
     link_id: int; actor_id: int; session: SupervisorSession | None; situation: Situation
 
+LinkRefusal = Literal["link_removed", "user_removed", "no_team"]
 async def resolve_link(db, link_id: int, *, now) -> DeliveryTarget | LinkRefusal: ...
-async def cancel_for(db, *, link_id=None, actor_id=None, reason: str, now) -> None:
-    """In the caller's transaction: unused codes, waiting messages, open confirmations and unsent replies."""
+async def cancel_for(db, *, link_id: int | None = None, actor_id: int | None = None, reason: str, now) -> None:
+    """In the caller's transaction."""
 ```
 
-**Rules**
-- A new code cancels the user's previous unused code for that channel. Only the SHA-256 is stored.
-- Text is a code attempt only if it has the exact form. Other text from an unlinked sender is dropped, not stored and not counted.
-- `redeem_code` marks the code used with one conditional UPDATE, and checks the user and the actor again in the same transaction. A chat that has a live link is not moved; the attempt fails.
-- The first link of an actor receives unprompted messages. When it is removed, another live link takes over only if exactly one is left.
-- `resolve_link` checks, in one read: link not removed; user not removed; actor not revoked and owned by that user; `teams_acting` (`supervisor_ownership.py:53`) not empty and at least one of them directed by the owner. The recorded pane is checked in R4.
-- `Situation`: `running`, `starting`, `stopping`, `ended`, `outside`. `outside` means no active factory session, and a bound team with `supervisor_checkin_via == "token"` and a check-in inside its grace. All else without a session is `ended` (open point 3).
-- **Effects.** User removed: remove all links (`user_removed`). Owner loses one team but keeps another: `cancel_for(actor_id, "team_lost")`, the link stays. No team left: the same, and `resolve_link` refuses. `cancel_for` runs in the transaction that makes the change.
-- `cancel_for` leaves `delivering` rows to the worker, which checks the link again before it writes.
+- `resolve_link` checks, in one read: link not removed; user not removed; actor not revoked and owned by that user; `teams_acting` (`supervisor_ownership.py:48`) not empty. `teams_acting` already counts only teams that the owner directs. The recorded pane is checked in R7.
+- `outside` means no active factory session, and a bound team with `supervisor_checkin_via == "token"` and a check-in inside its grace. All else without a session is `ended` (decision 3).
+- **What ends.** A removed link: unused codes of that user and channel, waiting messages, open confirmations and unsent replies. A lost team (`team_lost`): waiting messages and open confirmations only; the link and its replies stay, and the owner gets the notice.
+- **Where it is called.** Every unbinding goes through `apply_binding`, also from `remove_director` and `remove_user` (`supervisor_ownership.py:145`). So `cancel_for(actor_id=old_actor, reason="team_lost")` is called there only, when the old actor differs from the new one. Two cases need care: `apply_binding` with the reason `supervisor_session_launch_failed` takes back a binding made seconds ago and cancels nothing; and deleting a team does not pass `apply_binding`, so `agent_team_service` calls `cancel_for` itself. `remove_user` also removes the user's links with `user_removed`.
+- `cancel_for` leaves `delivering` rows to the worker.
 
-**Errors:** 404 `conversation_link_missing`; 409 `conversation_no_supervisor`, `conversation_choose_supervisor` (lists the user's actors), `conversation_channel_off`; 429 `conversation_code_limit` (10 codes per user per hour).
-
-**Audit:** `conversation_link.code_created`, `.linked`, `.removed`, with `channel` and `supervisor_actor_id`. No chat id, sender id or code.
-
-- [ ] Failing tests: `test_code_works_once`, `test_two_redeemers_one_wins`, `test_expired_and_cancelled_codes_fail`, `test_sixth_attempt_fails_even_when_right`, `test_unlinked_text_is_not_stored`, `test_code_of_a_removed_user_fails`, `test_removing_a_link_cancels_all_four_kinds`, `test_losing_one_team_keeps_the_link`, `test_losing_the_last_team_stops_delivery`, `test_readded_user_has_no_link`, `test_admin_removes_but_cannot_create_for_another`, `test_admin_list_has_no_chat_ids`, `test_phone_session_cannot_create_a_code`.
-- [ ] Run, see them fail, implement, run `pytest tests/conversation tests/users`.
-- [ ] Probes: check only `removed_at` of the link in `resolve_link`; skip `cancel_for` in `remove_director`; count no attempts. Each one fails its test.
-- [ ] Commit: `feat(conversation): link a chat to your own Supervisor`
-
-**Must not change:** "sign out everywhere" does not call `cancel_for`. A test in `test_links.py` proves that the link stays.
+- [ ] Failing tests: `test_removing_a_link_ends_all_four_kinds`, `test_losing_one_team_keeps_the_link_and_replies`, `test_losing_the_last_team_stops_delivery`, `test_deleting_a_team_cancels`, `test_failed_launch_cancels_nothing`, `test_removed_user_loses_links_and_a_readded_one_has_none`, `test_admin_rebinding_a_team_cancels`, `test_outside_needs_a_recent_check_in`, `test_rolled_back_change_cancels_nothing`.
+- [ ] Run, see them fail, implement, run `pytest tests/conversation tests/users tests/agent_teams`.
+- [ ] Probes: remove `cancel_for` from `apply_binding`; check only `removed_at` in `resolve_link`; drop the launch-failed case. Each one fails its test.
+- [ ] Commit: `feat(conversation): end chat access with the owner's authority`
 
 ---
 
@@ -693,16 +760,45 @@ def box_holds(provider: str, screen: str, text: str) -> bool:
 
 ---
 
-## R4: Uninterrupted pane operation (≈400 lines) S
+## R4a: Pane input: chat reservation, last keystroke, bracketed paste (≈290 lines) S
 
-**Depends on:** X1, R3, H1.
+**Depends on:** H1. It does not wait for X1. Not in review together with SI-A5 or SI-D1, which change the same API file.
 
 **Files**
-- Modify: `backend/app/services/supervisor_sessions/writer.py` (`HolderKind` `:19`, `_HOLDER_TEXT` `:22`)
-- Modify: `backend/app/services/supervisor_sessions/pane_tmux.py` (`_send_text` `:74`), `pane_hub.py` (`write` `:567`)
-- Create: `backend/app/services/supervisor_sessions/chat_delivery.py`
+- Modify: `backend/app/services/supervisor_sessions/writer.py` (`HolderKind` `:19`, `_HOLDER_TEXT` `:22`), `pane_tmux.py` (`_send_text` `:74`), `pane_hub.py` (`write` `:567`)
 - Modify: `backend/app/api/v1/supervisor_sessions.py` (`set_mode` `:385`, `_paste_reservation` `:530`)
-- Test: create `backend/tests/supervisor_sessions/test_chat_delivery.py`; modify `test_pane_tmux.py`, `test_pane_hub.py` (`:93` lists the allowed commands), `test_writer_reservation.py`, `test_terminal_route.py`
+- Test: `backend/tests/supervisor_sessions/test_writer_reservation.py`, `test_pane_tmux.py`, `test_pane_hub.py` (`:93` lists the allowed commands), `test_terminal_route.py`, `test_attachments.py`
+
+**Interfaces**
+```python
+HolderKind = Literal["terminal", "paste", "emergency", "chat"]
+async def is_live(db, reservation_id: int, *, holder_ref: str, now: datetime) -> bool:
+    """Not released, and its heartbeat is younger than WRITER_TIMEOUT_SECONDS. Renews nothing."""
+async def paste_block(tmux: PaneTmux, pane: BoundPane, text: str) -> None:   # paste-buffer -p -d -r
+def clean_chat_text(text: str) -> str: ...
+```
+- `holder_kind` has no database check, so `chat` needs no migration.
+- `last_input_at` is kept on the hub, set in `write` for items from a terminal. It is not the heartbeat. After a controller restart it starts at the hub's creation.
+- When `set_mode` or an attachment paste finds a `chat` holder, it tries again for up to 12 seconds, and only then answers `writer_busy`. The spec says input in that moment is held and applied afterwards.
+- `clean_chat_text`: keep newline; turn tab into a space and CR LF into newline; remove all other control characters, C1 codes and ESC. The paste end marker can then not be forged.
+
+- [ ] Failing tests: `test_is_live_renews_nothing`, `test_old_heartbeat_is_not_live`, `test_emergency_ends_a_chat_reservation`, `test_type_mode_waits_for_a_chat_holder`, `test_attachment_waits_for_a_chat_holder`, `test_waiting_ends_after_twelve_seconds`, `test_last_input_is_a_keystroke_not_a_heartbeat`, `test_block_paste_uses_stdin_and_bracketed_mode`, `test_escape_and_paste_end_marker_are_removed`.
+- [ ] Run, see them fail, implement, run `pytest tests/supervisor_sessions`.
+- [ ] Probes: renew in `is_live`; set `last_input_at` in `hold`; remove `-p`. Each one fails its test.
+- [ ] Commit: `feat(supervisor): prepare the pane for chat input`
+
+**Must not change:** the terminal path keeps `paste-buffer -d -r` and sends the same tmux commands as today.
+
+---
+
+## R4b: Uninterrupted chat delivery (≈400 lines) S
+
+**Depends on:** R3 (and so X1), R4a.
+
+**Files**
+- Create: `backend/app/services/supervisor_sessions/chat_delivery.py`
+- Modify: `backend/app/services/supervisor_sessions/pane_hub.py` (one method that hands over to it)
+- Test: create `backend/tests/supervisor_sessions/test_chat_delivery.py`, `test_chat_delivery_tmux_live.py`
 
 **Interfaces**
 ```python
@@ -711,11 +807,16 @@ DeliveryOutcome = Literal["delivered", "wait", "may_not_have_arrived", "refused"
 @dataclass(frozen=True)
 class DeliveryResult:
     outcome: DeliveryOutcome
-    reason: str          # typing, unsent_text, prompt_<kind>, emergency, unknown_screen, link, expired, pane_changed, ...
+    reason: str          # typing, unsent_text, prompt_<kind>, emergency, unknown_screen, nothing_written, or before_write's reason
+
+@dataclass(frozen=True)
+class Stop:              # what before_write answers when the message must not go in now
+    outcome: Literal["wait", "refused"]
+    reason: str
 
 class PaneHub:
     async def deliver_chat(
-        self, text: str, *, provider: str, before_write: Callable[[], Awaitable[str | None]],
+        self, text: str, *, provider: str, before_write: Callable[[], Awaitable[Stop | None]],
         mark_delivering: Callable[[], Awaitable[bool]],
     ) -> DeliveryResult: ...
 ```
@@ -724,34 +825,29 @@ class PaneHub:
 
 1. Read the live reservation. `emergency` → wait. `paste` → wait. The owner's `terminal` → use that row, after 60 seconds without a keystroke. None → acquire a new one with kind `chat`.
 2. Check copy mode, then capture and classify. Not `empty_input` → wait, with the reason.
-3. `before_write()`: link, expiry, and the pane binding against the database. A reason → wait or refused.
-4. `mark_delivering()` commits `waiting → delivering`. False → stop. Nothing has been written yet.
+3. `before_write()`: link, expiry, and the pane binding against the database. A `Stop` ends the operation.
+4. `mark_delivering()` commits `waiting → delivering`. False → wait. Nothing has been written yet.
 5. Capture again. It must still be `empty_input`. If not → wait with `nothing_written`.
-6. Paste with `paste-buffer -p -d -r` from stdin. From here, every failure is `may_not_have_arrived`.
+6. `paste_block`. From here, every failure is `may_not_have_arrived`.
 7. Read until `box_holds` is true twice in a row, at most 3 seconds.
 8. Check the reservation again. Press Enter.
 9. Read again. If the input line still holds this text, the X1 result decides: one more Enter, or `may_not_have_arrived`. Release a `chat` reservation.
 
 **Subtle points**
-- Before each tmux command the hub's `hold` runs. For a `chat` row it renews. For the owner's row it only **reads** that the row is live. Renewing it would keep a dead terminal's reservation alive (`writer.hold`, `:113`, always renews). Add `writer.is_live(db, id, holder_ref, now)`.
-- The emergency key acquires in the database and not through the hub lock, so the next `hold` sees the loss. Its own keystrokes wait for the lock.
+- Before each tmux command, `is_live` runs for both kinds of row. Nothing is renewed: a `chat` row lives 60 seconds and the operation at most 10, and renewing the owner's row would keep a dead terminal's reservation alive (`writer.hold`, `:113`, always renews). It also needs no write lock after the paste.
+- The emergency key acquires in the database and not through the hub lock, so the next check sees the loss. Its own keystrokes wait for the lock.
 - `write` closes the hub and releases the writer when tmux refuses input. `deliver_chat` must not do that before step 6. After step 6 it does so only when the pane is gone.
-- `last_input_at` is kept on the hub, set in `write` for items from a terminal. It is not the heartbeat. After a controller restart it starts at the hub's creation.
-- When `set_mode` or an attachment paste finds a `chat` holder, it tries again for up to 12 seconds, and only then answers `writer_busy`. The spec says input in that moment is held and applied afterwards.
-- Clean the text first: keep newline; turn tab into a space and CR LF into newline; remove all other control characters, C1 codes and ESC. The paste end marker can then not be forged.
 - `asyncio.timeout` cancels a tmux call that runs; `SupervisorTmux.run` kills the process. The pane may still have received it, so after step 6 the result is `may_not_have_arrived`.
 
-- [ ] Failing tests: `test_empty_line_gets_text_then_enter`, `test_each_prompt_kind_gets_nothing`, `test_unknown_screen_gets_nothing`, `test_prompt_between_the_two_reads_gets_nothing`, `test_enter_only_when_the_line_holds_the_text`, `test_owner_keystroke_during_delivery_arrives_after_enter`, `test_type_mode_stays_on`, `test_owner_row_is_not_renewed`, `test_sixty_seconds_count_from_the_last_keystroke`, `test_emergency_key_before_paste_means_wait`, `test_emergency_key_after_paste_means_may_not_have_arrived`, `test_type_mode_waits_for_a_delivery`, `test_attachment_waits_for_a_delivery`, `test_link_removed_after_the_first_read_gets_nothing`, `test_escape_and_paste_end_marker_are_removed`, `test_tmux_timeout_after_paste`, `test_text_is_never_an_argument`, `test_refusal_before_paste_keeps_the_hub_open`.
+- [ ] Failing tests: `test_empty_line_gets_text_then_enter`, `test_each_prompt_kind_gets_nothing`, `test_unknown_screen_gets_nothing`, `test_prompt_between_the_two_reads_gets_nothing`, `test_enter_only_when_the_line_holds_the_text`, `test_owner_keystroke_during_delivery_arrives_after_enter`, `test_type_mode_stays_on`, `test_owner_row_is_not_renewed`, `test_sixty_seconds_count_from_the_last_keystroke`, `test_emergency_key_before_paste_means_wait`, `test_emergency_key_after_paste_means_may_not_have_arrived`, `test_link_removed_after_the_first_read_gets_nothing`, `test_tmux_timeout_after_paste`, `test_text_is_never_an_argument`, `test_refusal_before_paste_keeps_the_hub_open`.
 - [ ] Run, see them fail, implement, run `pytest tests/supervisor_sessions`.
-- [ ] Probes: release the lock between paste and Enter; renew the owner's row; skip step 5; skip step 3; remove `-p`. Each one fails its test.
+- [ ] Probes: release the lock between paste and Enter; use `hold` for the owner's row; skip step 5; skip step 3. Each one fails its test.
 - [ ] Live test, in the style of `test_pane_hub_tmux_live.py`, on a private server.
 - [ ] Commit: `feat(supervisor): deliver a chat message as one operation`
 
-**Must not change:** single writes and attachments without a chat delivery send the same tmux commands as today; the terminal path keeps `paste-buffer -d -r`.
-
 ---
 
-## R5: Outbound store, notices and sending (≈380 lines)
+## R5: Outbound store, notices and sending (≈390 lines)
 
 **Files**
 - Create: `backend/app/services/conversation/outbound.py`, `notices.py`, `split.py`
@@ -778,9 +874,10 @@ async def notify(db, message, reason: str, *, now) -> None: ...
 ```
 - One sender task per link, in `seq` and `part_no` order. A failed part fails the rest of its message; the next message goes on.
 - Before a send, the row becomes `sending` and is committed. After `Unclear`, or a restart with a `sending` row, call `find_sent` first. If it cannot tell, the part fails with `send_unclear`. It is never sent a second time on a guess.
-- The link is checked again before each part.
+- Before each part, read again that the link is not removed.
+- A part that is not sent 30 minutes after its message was created becomes `failed` with `stale`. This runs before every send and at start, so a factory that was off for a day sends no old notice. A confirmation request with a stale part is cancelled, so it can never be confirmed.
 - Split at a blank line, then a line end, then a space, then a character boundary. Never inside a surrogate pair or a code fence without closing and opening it. Parts carry `(2/3)`.
-- **Notices** are fixed texts by reason, from speaker `factory`, starting with "Synth City:". They never quote the message. A notice is sent once per message and reason (`notified_reason`). A waiting notice is sent after 15 seconds.
+- **Notices** are fixed texts by reason, from speaker `factory`, starting with "Synth City:". They never quote the message. A notice is not repeated for the same reason (`notified_reason`), and a message gets at most three waiting notices (`waiting_notices`), so reasons that alternate cannot flood the chat. A waiting notice is sent after 15 seconds.
 
 | Reason | Text |
 |---|---|
@@ -788,6 +885,8 @@ async def notify(db, message, reason: str, *, now) -> None: ...
 | `unsent_text` | There is unsent text in your Supervisor's terminal. Send or clear it there. Your message waits until {time}. |
 | `typing` | Someone is typing in the terminal. Your message waits until {time}. |
 | `ended` | Your Supervisor is stopped. Start it in the web app, the Android app or the terminal client. Your message waits until {time}. |
+| `no_team` | This chat's Supervisor no longer serves a team. Link this chat again on the Supervisor page. |
+| `team_lost` | Your Supervisor lost a team, so your waiting message was cancelled. |
 | `outside` | Your Supervisor runs outside the factory, so chat cannot reach it. |
 | `other_wait` | Your Supervisor cannot read messages right now. Your message waits until {time}. |
 | `expired` | Your message was not delivered in 20 minutes. Send it again if you still need it. |
@@ -797,9 +896,9 @@ async def notify(db, message, reason: str, *, now) -> None: ...
 | `too_long`, `queue_full`, `rate` | with the number from `limits.py` |
 | `harness_unsupported` | This Supervisor's harness does not support chat yet. |
 
-- [ ] Failing tests: `test_order_is_kept_across_messages`, `test_unclear_send_is_looked_up_not_repeated`, `test_restart_with_a_sending_part`, `test_removed_link_sends_nothing_more`, `test_five_failures_then_failed`, `test_retry_after_is_respected`, `test_split_keeps_every_character`, `test_split_code_fence`, `test_one_notice_per_reason`, `test_notice_has_no_message_text`, `test_adapter_error_is_logged_without_text`.
+- [ ] Failing tests: `test_order_is_kept_across_messages`, `test_unclear_send_is_looked_up_not_repeated`, `test_restart_with_a_sending_part`, `test_removed_link_sends_nothing_more`, `test_five_failures_then_failed`, `test_retry_after_is_respected`, `test_split_keeps_every_character`, `test_split_code_fence`, `test_one_notice_per_reason`, `test_alternating_reasons_stop_at_three`, `test_stale_part_is_not_sent_after_a_long_stop`, `test_stale_confirmation_is_cancelled`, `test_notice_has_no_message_text`, `test_adapter_error_is_logged_without_text`.
 - [ ] Run, see them fail, implement.
-- [ ] Probe: treat `Unclear` as `Retry`; the test fails.
+- [ ] Probes: treat `Unclear` as `Retry`; skip the age check. Each one fails its test.
 - [ ] Commit: `feat(conversation): send replies and notices in order`
 
 ---
@@ -825,7 +924,7 @@ async def changed(db, *, channel, account_key, chat_key, external_message_id, ch
 - `receive` commits before it returns. The channel confirms receipt only after that. If it raises, the channel does not confirm.
 - Order: find the link by chat **and** sender. No link → try `redeem_code`, else `ignored`. A linked chat with another sender is `ignored`.
 - An insert that hits the unique index is `repeated`, with no notice.
-- Not text, forwarded, too long, over the rate or over the queue: the row is stored as `failed` with its reason and **no body**, and a notice goes out. The row matters for R9: it is "the owner's next message".
+- Not text, forwarded, too long, over the rate or over the queue: the row is stored as `failed` with its reason and **no body**, and a notice goes out. The row matters for R9a: it is "the owner's next message".
 - A code-shaped text in a chat that is already linked is ordinary text.
 - `expires_at = sent_at + 20 min`, with the clock rule of the limits table. A message that is already too old is stored as `expired`.
 - `changed` moves `waiting → failed`. In `delivering` or later it does nothing.
@@ -840,7 +939,7 @@ async def changed(db, *, channel, account_key, chat_key, external_message_id, ch
 
 ## R7: Delivery worker (≈400 lines) S
 
-**Depends on:** R4, R6.
+**Depends on:** R2b, R4b, R6.
 
 **Files**
 - Create: `backend/app/services/conversation/worker.py`, `header.py`
@@ -870,29 +969,33 @@ The owner's words:
 **Behaviour**
 - One task per actor with waiting messages; one message at a time, in `seq` order.
 - A message that must wait blocks the later ones, so the order stays. When it expires, the next one goes on. Expiry runs first in each tick.
-- `before_write` calls `resolve_link` in a new database session and compares pane id, PID, process start and boot id with the running session.
+- `before_write` calls `resolve_link` in a new database session and compares pane id, PID, process start and boot id with the running session. `link_removed` and `user_removed` end the message without a notice; `no_team` ends it with one.
+- The hub comes from `get_pane_hub(session)`. It raises `PaneGone` for a hub that is closed or bound to another pane, and a closed hub stays closed until the reconciler removes it; it raises `OSError` when the layout cannot be read. Both mean wait with `other_wait`.
 - `mark_delivering` is `move(waiting → delivering)`. `delivered` is committed right after the operation.
-- `recover`: each `delivering` row becomes `may_not_have_arrived`, with a notice. It runs before the first delivery and before the channels start.
+- **No row stays in `delivering`.** After `mark_delivering` returned True, every exit moves the row in a `finally`: `delivered`, `nothing_written` (back to `waiting`), or else `may_not_have_arrived` with its notice. Only a shutdown leaves it. If that write fails too, each tick moves `delivering` rows that are older than 15 seconds and that this process is not delivering now.
+- `recover`: each `delivering` row becomes `may_not_have_arrived`, with a notice. It also releases every live `chat` reservation. It runs before the first delivery and before the channels start.
 - A task that is cancelled at shutdown leaves `delivering`; `recover` handles it on the next start.
 - `ended`, `starting`, `stopping` → wait. `outside` → `failed`. A harness that is not in `CHAT_HARNESSES` → `failed` with `harness_unsupported`.
 - An unexpected exception is logged by type and message id. The worker goes on with the other actors.
 
-- [ ] Failing tests: `test_messages_arrive_in_order`, `test_expired_message_does_not_block`, `test_waiting_message_survives_a_restart_of_the_supervisor`, `test_crash_while_delivering_is_not_sent_again`, `test_removed_user_between_queue_and_delivery`, `test_replaced_pane_gets_nothing`, `test_outside_supervisor_is_refused`, `test_unsupported_harness`, `test_slash_text_starts_with_the_header`, `test_imitated_header_is_only_text`, `test_one_actor_does_not_block_another`, `test_no_text_in_logs` (reads all captured log records), `test_test_instance_starts_no_worker`.
+- [ ] Failing tests: `test_messages_arrive_in_order`, `test_expired_message_does_not_block`, `test_waiting_message_survives_a_restart_of_the_supervisor`, `test_crash_while_delivering_is_not_sent_again`, `test_error_after_the_paste_ends_the_row`, `test_failed_commit_of_delivered_is_swept`, `test_sweep_leaves_a_delivery_that_runs`, `test_closed_hub_means_wait`, `test_recover_releases_chat_reservations`, `test_removed_user_between_queue_and_delivery`, `test_replaced_pane_gets_nothing`, `test_outside_supervisor_is_refused`, `test_unsupported_harness`, `test_slash_text_starts_with_the_header`, `test_imitated_header_is_only_text`, `test_one_actor_does_not_block_another`, `test_no_text_in_logs` (reads all captured log records), `test_test_instance_starts_no_worker`.
 - [ ] Run, see them fail, implement, run `pytest tests/conversation tests/supervisor_sessions`.
-- [ ] Probes: `recover` moves to `waiting`; skip `resolve_link` in `before_write`; compare only the pane id. Each one fails its test.
+- [ ] Probes: `recover` moves to `waiting`; remove the `finally`; remove the sweep; skip `resolve_link` in `before_write`; compare only the pane id. Each one fails its test.
 - [ ] Commit: `feat(conversation): deliver waiting messages to the Supervisor`
 
 ---
 
-## R8: Reply tool and unprompted messages (≈390 lines) S
+## R8: Reply tool and unprompted messages (≈400 lines) S
+
+**Depends on:** R7, SI-D3 (the Mail server's identity rules).
 
 **Files**
 - Create: `backend/app/services/conversation/replies.py`
 - Modify: `backend/app/api/v1/conversation.py`, `route_authority.py`
 - Modify: `backend/app/services/supervisor_caller.py` (`supervisor_header_gate` `:61`; add `_CONVERSATION_ROUTES`)
 - Modify: `backend/mcp_shim/agent_mail_server.py` (`_SUPERVISOR_PREFIXES` `:22`; the tool goes beside `synth_city_supervisor_checkin` `:269`)
-- Generate: `backend/app/services/tool_catalog_schemas.json` with `scripts/tool-catalog-schemas.py`
-- Test: create `backend/tests/conversation/test_replies.py`; modify `backend/tests/users/test_supervisor_caller.py`, `backend/tests/mcp_shim/test_agent_mail_server_actor_mode.py`
+- Generate, do not edit: `backend/app/services/tool_catalog_schemas.json` with `scripts/tool-catalog-schemas.py`, and `integrations/pi-agent-mail/manifest.ts` with `scripts/generate-pi-mail-manifest.py`
+- Test: create `backend/tests/conversation/test_replies.py`; modify `backend/tests/users/test_supervisor_caller.py`, `backend/tests/mcp_shim/test_agent_mail_server_actor_mode.py`; run `backend/tests/agent_mail/test_pi_manifest.py`
 
 ```python
 @mcp.tool()
@@ -908,10 +1011,10 @@ It calls `POST /conversation/replies`. The answer is `{reply_reference, state, p
 
 **Rules**
 - The caller comes from `resolve_supervisor_caller`. The actor is taken from it, never from the body. A reference of another actor answers 404, the same as an unknown one.
-- `progress` and `final` need a reference. `unprompted` must have none. A `confirmation_request` may have one or not (open point 4).
+- `progress` and `final` need a reference. `unprompted` must have none. A `confirmation_request` may have one or not (decision 4).
 - The destination is the link of the named message. For a message without a reference it is the actor's chosen chat.
 - `final` moves the message to `answered`. A later `final` is still sent. A reply to a message in `may_not_have_arrived` is accepted.
-- **Repeat check:** the same actor, kind, reference and body hash within 10 minutes returns the first reply. It creates nothing. A call with the same arguments is therefore also how the Supervisor reads the send state.
+- **Repeat check:** the same actor, kind, reference and body hash returns the first reply while it is being sent, and for 10 minutes after it was sent or failed. It creates nothing. A call with the same arguments is therefore also how the Supervisor reads the send state. For a `confirmation_request` it matches only a request that is still open and has no inbound message after it; otherwise the owner said something else, and asking again must create a new request (R9a).
 - The body is cleaned of control characters. It is not interpreted as markup.
 - The rate limit counts `unprompted` and confirmation requests without a reference.
 - Validation errors must not echo the body. FastAPI's 422 answer contains the input, so this route validates the length by hand and answers a code.
@@ -925,8 +1028,8 @@ It calls `POST /conversation/replies`. The answer is `{reply_reference, state, p
 | `conversation_no_unprompted_chat` | 409 |
 | `conversation_unprompted_limit` with `retry_after_seconds` | 429 |
 
-- [ ] Failing tests: `test_reply_goes_to_the_linked_chat_only`, `test_other_supervisors_reference_is_unknown`, `test_repeat_sends_once`, `test_two_equal_calls_at_once_send_once`, `test_unprompted_uses_the_chosen_chat`, `test_seventh_unprompted_in_an_hour`, `test_member_session_is_refused`, `test_browser_user_is_refused`, `test_stopped_session_is_refused`, `test_long_body_answer_has_no_text`, `test_tool_is_refused_outside_a_supervisor_pane`, `test_final_marks_answered`.
-- [ ] Run, see them fail, implement; regenerate the catalogue; run the three test paths.
+- [ ] Failing tests: `test_reply_goes_to_the_linked_chat_only`, `test_other_supervisors_reference_is_unknown`, `test_repeat_sends_once`, `test_two_equal_calls_at_once_send_once`, `test_unprompted_uses_the_chosen_chat`, `test_seventh_unprompted_in_an_hour`, `test_state_can_be_read_after_the_last_retry`, `test_member_session_is_refused`, `test_external_actor_token_is_refused`, `test_browser_user_is_refused`, `test_stopped_session_is_refused`, `test_long_body_answer_has_no_text`, `test_tool_is_refused_outside_a_supervisor_pane`, `test_final_marks_answered`.
+- [ ] Run, see them fail, implement; generate both files; run the four test paths.
 - [ ] Probes: take the actor from the request; drop the repeat check. Each one fails its test.
 - [ ] Commit: `feat(conversation): let a Supervisor reply to its owner`
 
@@ -934,25 +1037,18 @@ It calls `POST /conversation/replies`. The answer is `{reply_reference, state, p
 
 ---
 
-## R9: Typed "yes" and single claim (≈380 lines) S
+## R9a: Confirmation request and the typed "yes" (≈390 lines) S
+
+**Depends on:** R8.
 
 **Files**
 - Create: `backend/app/services/conversation/confirmations.py`
-- Modify: `replies.py`, `worker.py`, `header.py`, `api/v1/conversation.py`, `route_authority.py`, `supervisor_caller.py`, `mcp_shim/agent_mail_server.py`; regenerate the catalogue
+- Modify: `backend/app/services/conversation/{replies.py,worker.py,header.py}`
 - Test: create `backend/tests/conversation/test_confirmations.py`
-
-```python
-@mcp.tool()
-def synth_city_claim_confirmation(request_reference: str) -> dict:
-    """Claim the owner's yes once, right before you act. A refusal means: do not act."""
-```
-Route: `POST /conversation/confirmations/{reference}/claim`. Answer: `{action, target, confirmed_at}`.
-
-The spec says "claim it with the reply tool". This plan uses a second tool in the same family, because a claim sends no text. See open point 5.
 
 **Request.** `action` (≤ 200 characters) and `target` (≤ 300) are required and stored. The route adds the closing line itself: `Reply "yes" within 10 minutes to confirm: <action> — <target>`. The owner always sees what is stored. A new request for the same link cancels the open one.
 
-**`evaluate(db, message, now)`** runs at intake and again in `before_write`. All must be true:
+**`evaluate(db, message, now) -> Confirmation | str | None`** gives the open request, a reason, or None for a text that is not of the accepted form. All must be true:
 1. the text matches the accepted form; `content_kind` is `text`; `entry_method` is `typed`; not forwarded, not edited;
 2. the link has one open request, not cancelled and not answered;
 3. all its parts are `sent`, and `message.sent_at > fully_sent_at`, both from the channel. Equal is not after;
@@ -960,11 +1056,36 @@ The spec says "claim it with the reply tool". This plan uses a second tool in th
 5. no other inbound row of the chat, of any state, has a time between the two;
 6. no outbound row of the chat with speaker `supervisor` was created after the request. Factory notices do not count.
 
-If they are true, the header carries `The owner confirmed request <ref>: <action> — <target>. Claim it with synth_city_claim_confirmation before you act.` If not, it carries `This is not a confirmation: <reason>.` Only for a text of the accepted form.
+If they are true, the header carries `The owner confirmed request <ref>: <action> — <target>. Claim it with synth_city_claim_confirmation before you act.` If not, it carries `This is not a confirmation: <reason>.`
 
-**Order of writes.** `answer_message_id` is set in the same transaction as `mark_delivering`, with a condition that it is NULL. `confirmed_at` is set with `delivered`. After `may_not_have_arrived` the request is cancelled, and the Supervisor must ask again.
+**Order.** The worker calls `evaluate` when it renders the text, and again in `before_write`. The text is fixed by then. If the second result differs, `before_write` answers `Stop("wait", "confirmation_changed")`; the next tick renders again. This wait sends no notice.
 
-**Claim.** One conditional UPDATE: `claimed_at IS NULL`, `confirmed_at` set, not cancelled, same actor, and `confirmed_at` at most 30 minutes ago. The link is checked again.
+**Order of writes.** `answer_message_id` is set in the transaction of `mark_delivering`, with a condition that it is NULL; if that fails, nothing is delivered in this tick. `nothing_written` clears it again. `confirmed_at` is set with `delivered`. `may_not_have_arrived`, in any of R7's three ways, cancels the request in the same transaction, and the Supervisor must ask again.
+
+- [ ] Failing tests: `test_yes_before_the_last_part`, `test_yes_in_the_same_second`, `test_yes_after_eleven_minutes`, `test_yes_after_another_message`, `test_yes_after_an_image`, `test_yes_after_a_later_reply`, `test_notice_does_not_cancel`, `test_forwarded_yes`, `test_edited_yes`, `test_yes_please_is_text`, `test_second_request_cancels_the_first`, `test_same_request_again_after_another_message_is_new`, `test_changed_result_is_not_delivered_with_the_old_header`, `test_nothing_written_frees_the_request`, `test_unclear_delivery_cancels_the_request`, `test_team_lost_cancels_the_request`, `test_reply_queued_after_yes_arrived_cancels_it`.
+- [ ] Run, see them fail, implement.
+- [ ] Probes: remove each of the six conditions in turn; skip the second `evaluate`. Each one fails its test.
+- [ ] Commit: `feat(conversation): confirm an action with a typed yes`
+
+---
+
+## R9b: Single claim (≈230 lines) S
+
+**Depends on:** R8. It shares no file with R9a, so both can run at once; its tests write confirmed rows directly.
+
+**Files**
+- Create: `backend/app/services/conversation/claims.py`
+- Modify: `backend/app/api/v1/conversation.py`, `route_authority.py`, `backend/app/services/supervisor_caller.py`, `backend/mcp_shim/agent_mail_server.py`; generate `tool_catalog_schemas.json` and `integrations/pi-agent-mail/manifest.ts` as in R8
+- Test: create `backend/tests/conversation/test_claims.py`; run `backend/tests/agent_mail/test_pi_manifest.py`
+
+```python
+@mcp.tool()
+def synth_city_claim_confirmation(request_reference: str) -> dict:
+    """Claim the owner's yes once, right before you act. A refusal means: do not act."""
+```
+Route: `POST /conversation/confirmations/{reference}/claim`. Answer: `{action, target, confirmed_at}`. The spec says "claim it with the reply tool"; decision 5 makes it a second tool, because a claim sends no text.
+
+**Claim.** One conditional UPDATE: `claimed_at IS NULL`, `confirmed_at` set, not cancelled, same actor, and `confirmed_at` at most 30 minutes ago. The link is checked again with `resolve_link`.
 
 | Code | Status |
 |---|---|
@@ -974,10 +1095,10 @@ If they are true, the header carries `The owner confirmed request <ref>: <action
 | `conversation_confirmation_cancelled` | 409 |
 | `conversation_confirmation_old` | 409 |
 
-- [ ] Failing tests: one per condition: `test_yes_before_the_last_part`, `test_yes_in_the_same_second`, `test_yes_after_eleven_minutes`, `test_yes_after_another_message`, `test_yes_after_an_image`, `test_yes_after_a_later_reply`, `test_notice_does_not_cancel`, `test_forwarded_yes`, `test_edited_yes`, `test_yes_please_is_text`, `test_second_request_cancels_the_first`; and `test_claim_twice`, `test_two_claims_at_once`, `test_claim_after_controller_restart`, `test_claim_by_another_supervisor`, `test_claim_after_link_removed`, `test_unclear_delivery_cancels_the_request`, `test_team_lost_cancels_the_request`, `test_reply_queued_after_yes_arrived_cancels_it`.
+- [ ] Failing tests: `test_claim_twice`, `test_two_claims_at_once`, `test_claim_after_controller_restart`, `test_claim_by_another_supervisor`, `test_claim_after_link_removed`, `test_claim_before_the_yes`, `test_claim_after_thirty_one_minutes`.
 - [ ] Run, see them fail, implement.
-- [ ] Probes: remove each of the six conditions in turn; read before write in the claim. Each one fails its test.
-- [ ] Commit: `feat(conversation): confirm an action with a typed yes`
+- [ ] Probe: read first and write later; `test_two_claims_at_once` fails.
+- [ ] Commit: `feat(conversation): claim a confirmation once`
 
 ---
 
@@ -1004,65 +1125,78 @@ SQLite does not overwrite deleted text at once. The docs say so (D2).
 
 **Files**
 - Create: `backend/app/services/supervisor_sessions/private_folders.py`
-- Modify: `backend/app/services/session_service.py` (`get_cached_summary` `:46`, `save_to_cache` `:86`, `list_projects` `:274`, `list_sessions` `:319`, `get_session_detail` `:388`, `get_dashboard_stats` `:442`), `backend/app/api/v1/sessions.py`
+- Modify: `backend/app/services/supervisor_sessions/reconcile.py`, `backend/app/services/session_service.py` (`get_cached_summary` `:46`, `save_to_cache` `:86`, `list_projects` `:274`, `list_sessions` `:319`, `get_session_detail` `:388`, `get_dashboard_stats` `:442`), `backend/app/api/v1/sessions.py`
 - Test: create `backend/tests/supervisor_sessions/test_sessions_hidden.py`
 
 ```python
 async def supervisor_project_folders(db) -> frozenset[str]:
     """Claude project folder names of every checkout a factory-launched Supervisor ever had."""
 ```
+- Hide a folder when its name is one of these, or starts with one of these and `-`: a worktree or a subfolder of the checkout makes such a name.
 - Use the folder, not the session id. `/clear` and a new conversation in the harness make a new id in the same folder.
 - The name rule is the one in `HarnessRecords` (`service.py:458`). Share it, do not copy it.
 - Include the folder that `launch` will use before `checkout_path` is recorded: `<repo parent>/supervisors/<actor_id>`, as in `github_workspace_service.prepare_supervisor_checkout`.
 - Direct reads of a hidden folder answer 404, the same as a missing one. Counts and "recent" lists leave it out.
-- At start, delete the cached rows of these folders from `SessionCache` (`models/database.py:91`), and never write new ones.
+- When `reconcile_supervisor_sessions` starts (`reconcile.py:157`), delete the cached rows of these folders from `SessionCache` (`models/database.py:91`). Never write new ones.
 
-- [ ] Failing tests: `test_project_is_not_listed`, `test_direct_read_is_404_for_an_admin`, `test_counts_leave_it_out`, `test_second_conversation_in_the_same_folder_is_hidden`, `test_cached_first_prompt_is_deleted`, `test_nothing_is_cached_again`, `test_team_workspaces_stay_visible`, `test_ended_supervisor_stays_hidden`.
+- [ ] Failing tests: `test_project_is_not_listed`, `test_direct_read_is_404_for_an_admin`, `test_counts_leave_it_out`, `test_second_conversation_in_the_same_folder_is_hidden`, `test_cached_first_prompt_is_deleted`, `test_nothing_is_cached_again`, `test_worktree_of_the_checkout_is_hidden`, `test_actor_12_is_not_hidden_by_actor_1`, `test_context_and_usage_answers_have_no_message_text`, `test_team_workspaces_stay_visible`, `test_ended_supervisor_stays_hidden`.
 - [ ] Probe: filter by `harness_session_id`; the second-conversation test fails.
 - [ ] Commit: `feat(sessions): leave out Supervisor conversations`
 
-**Must not change:** `HarnessRecords.claude_session_exists`, which restart needs. For `/context/*` and `/usage/sessions` see open point 7.
+**Must not change:** `HarnessRecords.claude_session_exists`, which restart needs. `/context/*` and `/usage/sessions` stay as they are (decision 7).
 
 ---
 
 ## R12: Web screens for linking (≈390 lines)
 
-**Depends on:** R2; P1 (same web files); R13 for `GET /conversation/channels`.
+**Depends on:** R2b; P1 (same web files); R13 for `GET /conversation/channels`.
 
 **Files**
 - Create: `frontend/src/features/supervisor/{ChatLinks.tsx,LinkChatDialog.tsx,chatApi.ts,ChatLinks.test.tsx}`
-- Modify: `frontend/src/features/supervisor/{SupervisorPage.tsx,errors.ts,types.ts}`
+- Modify: `frontend/src/features/supervisor/{SupervisorPage.tsx,errors.ts,types.ts}`, `frontend/src/features/auth/SessionHeader.tsx` (the confirmation that SI-A11 adds)
 
-- A "Chat" section on the Supervisor page lists the owner's links: channel, linked date, "Messages it starts go here", Remove.
-- "Link a chat" opens a dialog (`MODAL_SIZES.MD`): channel; Supervisor, only if the user owns more than one; then the code, the time left, a copy button and the steps for that channel. The page checks for the new link every 3 seconds while the dialog is open.
+- A "Chat" section on the Supervisor page lists the owner's links: channel, linked date, "Messages it starts go here", Remove. A link with `serves_team: false` says "This chat's Supervisor no longer serves a team" and offers a new code.
+- "Link a chat" opens a dialog (`MODAL_SIZES.MD`): channel; Supervisor, only if the server offers more than one; then the code, the time left, a copy button and the steps for that channel. The page checks for the new link every 3 seconds while the dialog is open.
 - The code lives only in component state. It is not in the URL or in browser storage.
 - Fixed text in the dialog: "Admins, and Directors of every team this Supervisor serves, can watch its terminal. Your conversation is visible there." and "This link does not expire. Signing out everywhere does not remove it."
-- The "Sign out everywhere" screen of the sign-in work gets one line: "Linked chats stay linked. Remove them on the Supervisor page."
+- The "Sign out everywhere" confirmation in `SessionHeader.tsx` gets one line: "Linked chats stay linked. Remove them on the Supervisor page."
 - A channel that is not set up shows who can set it up, not a dead button. Admins also see links of other users, without chat ids, with Remove.
 - Remove asks once and says that waiting messages and open requests end.
 
-- [ ] Failing tests: `shows the watch warning before the code`, `asks which Supervisor only when there are two`, `shows a new code after expiry`, `keeps the code out of storage and the address`, `remove asks first`, `an admin sees no chat id`, `a channel that is off explains itself`.
+- [ ] Failing tests: `shows the watch warning before the code`, `asks which Supervisor only when there are two`, `shows a new code after expiry`, `keeps the code out of storage and the address`, `remove asks first`, `a link without a team offers a new code`, `an admin sees no chat id`, `a channel that is off explains itself`.
 - [ ] Implement; `npm test`, `npm run lint`, `npm run build`; screenshots at 1440 and 390 px in both themes.
 - [ ] Commit: `feat(web): link a chat to your Supervisor`
 
 ---
 
-## S1: Slack connection and settings (≈400 lines) S
+## S1a: Slack settings (≈170 lines) S
 
-**Depends on:** R5.
+**Depends on:** H3 (`config.py`, the settings view), and through it SI-D4.
 
 **Files**
-- Create: `backend/app/services/conversation/slack/{__init__.py,client.py,socket.py}`
-- Modify: `backend/app/config.py`, `backend/app/services/installation/settings_view.py`, `backend/app/services/installation/checks/secrets_env.py` (`:20-21`), `backend/app/main.py`
-- Modify: `backend/pyproject.toml` (make `websockets` a direct dependency; it is locked at 16.0 through uvicorn), `backend/uv.lock`, `backend/requirements.txt`
-- Test: create `backend/tests/conversation/slack/{test_socket.py,test_client.py}`; `backend/tests/installation/test_settings_view.py`, `test_checks_secrets_env.py`, `backend/tests/test_backend_lock_agreement.py`
+- Modify: `backend/app/config.py`, `backend/app/services/installation/settings_view.py`, `backend/app/services/installation/checks/secrets_env.py` (`:20-21`)
+- Test: `backend/tests/installation/test_settings_view.py`, `test_checks_secrets_env.py`; create `backend/tests/conversation/slack/test_settings.py`
 
-**Settings**
 ```python
 slack_app_token: str = Field(default="", repr=False)   # xapp-, scope connections:write
 slack_bot_token: str = Field(default="", repr=False)   # xoxb-, scopes chat:write, im:history
+def slack_set_up(settings) -> bool: ...                # both are set
 ```
-Slack is on when both are set. One without the other is a warning and off. Both go in `SECRET_SETTINGS` and `KNOWN_SECRET_NAMES`. A value in `backend/.env` is read into `Settings` and does not enter the process environment, so the processes that the controller starts do not inherit it. An exported variable would be inherited. The code has no step that removes one today; the `secrets_env` check must report these two names when they are exported, and the docs say to use `backend/.env` only.
+One without the other is a warning and off. Both go in `SECRET_SETTINGS`, `SECRET_VALUE_SETTINGS` and `KNOWN_SECRET_NAMES`. A value in `backend/.env` is read into `Settings` and does not enter the process environment, so the processes that the controller starts do not inherit it. An exported variable would be inherited. The code has no step that removes one today; the `secrets_env` check must report these two names when they are exported, and the docs say to use `backend/.env` only.
+
+- [ ] Failing tests: `test_env_file_tokens_are_not_in_the_process_environment`, `test_exported_token_is_reported`, `test_one_token_only_is_off`, `test_settings_page_shows_no_value`.
+- [ ] Commit: `feat(slack): add the two Slack settings`
+
+---
+
+## S1b: Slack client and socket (≈390 lines) S
+
+**Depends on:** R5. Nothing starts the socket in this item: S2 connects it to the route and to `main.py`. It takes the tokens as arguments, so it does not wait for S1a.
+
+**Files**
+- Create: `backend/app/services/conversation/slack/{__init__.py,client.py,socket.py}`
+- Modify: `backend/pyproject.toml` (make `websockets` a direct dependency; it is locked at 16.0 through uvicorn), `backend/uv.lock`, `backend/requirements.txt`
+- Test: create `backend/tests/conversation/slack/{test_socket.py,test_client.py}`; run `backend/tests/test_backend_lock_agreement.py`
 
 ```python
 class SlackClient:
@@ -1081,9 +1215,10 @@ class SlackSocket:
 - `auth_test` fixes the workspace for the connection. An event with another `team_id` is dropped.
 - Accept a socket address only if it is `wss` and its host is under `slack.com`.
 - `post_message` sends `text` with markup off and link previews off. It adds message `metadata` with `part_key`. After a timeout, `find_part` reads the recent history with metadata to see whether it was accepted.
-- No log line carries a token, a socket address or a payload. Log the envelope type only.
+- No log line carries a token, a socket address or a payload. Log the envelope type only. The libraries log frames, headers and addresses themselves, so set the `websockets`, `httpx` and `httpcore` loggers to WARNING.
+- `status` is kept in `channels.py`, where R13 reads it.
 
-- [ ] Failing tests with a local fake server: `test_ack_after_commit`, `test_no_ack_when_the_store_fails`, `test_reconnects_on_disconnect`, `test_revoked_token_stops`, `test_foreign_team_is_dropped`, `test_foreign_socket_host_is_refused`, `test_rate_limit_uses_retry_after`, `test_timeout_is_unclear`, `test_find_part`, `test_no_secret_in_logs`, `test_env_file_tokens_are_not_in_the_process_environment`, `test_exported_token_is_reported`, `test_one_token_only_is_off`.
+- [ ] Failing tests with a local fake server: `test_ack_after_commit`, `test_no_ack_when_the_store_fails`, `test_reconnects_on_disconnect`, `test_revoked_token_stops`, `test_foreign_team_is_dropped`, `test_foreign_socket_host_is_refused`, `test_rate_limit_uses_retry_after`, `test_timeout_is_unclear`, `test_find_part`, `test_no_secret_in_logs` (with the root logger at DEBUG).
 - [ ] Run, see them fail, implement; update the locks; run the test paths.
 - [ ] Probe: ack before `handle`; `test_no_ack_when_the_store_fails` fails.
 - [ ] Commit: `feat(slack): connect over Socket Mode`
@@ -1091,6 +1226,8 @@ class SlackSocket:
 ---
 
 ## S2: Slack messages in and out (≈390 lines) S
+
+**Depends on:** S1a, S1b, R9a, R9b. Slack is switched on for the first time here, so a "yes" is never delivered without its check.
 
 **Files**
 - Create: `backend/app/services/conversation/slack/{events.py,adapter.py}`, `docs/guide/slack-app-manifest.yaml`
@@ -1109,8 +1246,9 @@ class SlackSocket:
 | from a bot, from ourselves, other subtypes, other channel types, other `user_team` | dropped |
 
 - Slack escapes `&`, `<` and `>`. Undo it. Keep mentions and links readable as text.
-- `ts` keeps its microseconds. Parse it as a decimal, not a float; R9 compares these times.
+- `ts` keeps its microseconds. Parse it as a decimal, not a float; R9a compares these times.
 - The time of a sent part is the `ts` in Slack's answer.
+- `main.py` starts the socket after `conversation_lifespan` has run `recover`, only when `slack_set_up`, and never in a test instance.
 - The adapter opens no conversation. It posts only to the chat of the link.
 - The manifest asks for `im:history`, `chat:write`, `connections:write` and the `message.im` event, with the Messages tab on. It has a name to change, for two factories in one workspace.
 
@@ -1123,20 +1261,24 @@ class SlackSocket:
 
 ## R13: Installation check for channels (≈200 lines)
 
+**Depends on:** R2a (links and the API file), R3 (`CHAT_HARNESSES`), S1a, S1b.
+
 **Files:** create `backend/app/services/installation/checks/channels.py`; modify `backend/app/services/installation/checks/__init__.py` (`EXPECTED_CHECK_IDS` `:24`, `registered_checks`), `api/v1/conversation.py` (`GET /conversation/channels`), `read_authority.py`; test `backend/tests/installation/test_checks_channels.py`, `test_engine.py`.
 
 - `channel_slack`: not set up → not applicable; connected → ok; not connected for less than 5 minutes → ok with a note; longer → warning; refused token → problem, with the fixed next step.
 - `conversation_harness`: a warning when a running Supervisor with a link uses a harness that is not in `CHAT_HARNESSES`.
 - `channel_whatsapp` arrives with R14.
 - `GET /conversation/channels` for any user: `[{channel, set_up, connected}]`. R12 reads it.
-- The check never calls Slack. It reads the status of the socket task.
+- The check never calls Slack. It reads the status in `channels.py`. Until S2 starts the socket, a set-up Slack is "not connected".
 
 - [ ] Failing tests: `test_not_set_up_is_not_a_warning`, `test_long_disconnect_warns`, `test_refused_token_names_the_setting_not_its_value`, `test_unsupported_harness_warns`.
 - [ ] Commit: `feat(installation): show whether chat channels are connected`
 
 ---
 
-## D1: Supervisor charter and reserved actions (≈300 lines)
+## D1: Supervisor charter and reserved actions (≈310 lines)
+
+**Depends on:** P1 (`service.py`), R9a, R9b.
 
 **Files**
 - Create: `backend/app/services/supervisor_sessions/charter.md`, `charter.py`
@@ -1144,7 +1286,11 @@ class SlackSocket:
 - Modify: `skills/synth-city-supervisor/SKILL.md`, `docs/guide/supervisor-guide.md`
 - Test: `backend/tests/supervisor_sessions/test_launch.py`, the provider tests, `backend/tests/test_supervisor_skill_paths.py`; create `backend/tests/supervisor_sessions/test_charter.py`
 
-A factory-launched Supervisor gets no charter today: `_launch_options` sets no prompt and no instructions. The spec relies on one. This item adds it (open point 1). Claude Code: `--append-system-prompt`. Codex: `--config developer_instructions=<text>`. Both apply to a fresh start and a resume. The text holds no secret and no private name; it is visible in the process list.
+A factory-launched Supervisor gets no charter today: `_launch_options` sets no prompt and no instructions. The spec relies on one. This item adds it (decision 1). Claude Code: `--append-system-prompt`. Codex: `--config developer_instructions=<text>`. The text holds no secret and no private name; it is visible in the process list.
+
+Two limits of the harnesses:
+- **Codex** 0.179.0 calls `--config` deprecated, although the launcher already uses it (`codex_cli.py:92,101`). The live trial must prove that the session got the charter. If it did not, use the way that Codex documents then.
+- **Claude Code** records the system prompt with a conversation and uses that record on a resume, until the conversation is compacted. A conversation from before 4.7, or from before a change of the charter, does not see the new text when it is resumed. The launch passes it all the same. The header of each chat message names the tool and the claim, so chat works without it. D2 tells the owner to start fresh once after the upgrade.
 
 **Charter text**
 
@@ -1164,6 +1310,8 @@ A factory-launched Supervisor gets no charter today: `_launch_options` sets no p
 >
 > **Privacy.** Do not copy your owner's messages into Mail, issues, pull requests, commits or files. Write what must be done, in your own words. Never send a secret by chat.
 >
+> **What you can run.** You may be running without permission prompts. Then a command that is not on your list is refused. Do not look for another command, option, script or file that gets around the refusal; tell your owner what you could not do. The list is not a safety barrier, and a command that works is not a permission: the reserved actions stay reserved. To call the factory's API, use `<supervisor_api_path>`.
+>
 > **Prompts.** Do not open question screens in this terminal for something your owner must decide. Your owner may be on a phone. Ask in the chat.
 
 **Reserved actions.** The list is part of the charter and of the guide.
@@ -1181,13 +1329,15 @@ A factory-launched Supervisor gets no charter today: `_launch_options` sets no p
 
 Items 4 to 7 are Director-only or admin-only in the 2026-12-13 authority matrix. A "yes" does not let a Supervisor use those routes. It does the part it may do, or hands the step to its owner.
 
-- [ ] Failing tests: `test_charter_reaches_claude_and_codex_commands`, `test_resume_has_the_charter`, `test_charter_names_existing_tools`, `test_guide_and_charter_have_the_same_list`, `test_team_agents_do_not_get_it`.
-- [ ] Live trial with both harnesses: one message, one confirmation, one claim; no prompt during the first steps (#2570).
+- [ ] Failing tests: `test_charter_reaches_claude_and_codex_commands`, `test_resume_passes_the_charter`, `test_charter_is_under_8000_bytes`, `test_the_script_path_is_filled_in`, `test_charter_names_existing_tools`, `test_guide_and_charter_have_the_same_list`, `test_team_agents_do_not_get_it`.
+- [ ] Live trial with both harnesses: ask what its reserved actions are, to prove that the charter arrived, after a fresh start and after a resume; then one message, one confirmation, one claim; no prompt during the first steps (#2570).
 - [ ] Commit: `feat(supervisor): give each Supervisor its charter`
 
 ---
 
 ## D2: Docs: Slack, phone, route (≈300 lines)
+
+**Depends on:** D1, P7, R10, R11, R12, S2; SI-D7 and SI-D8, which change the same pages.
 
 **Files**
 - Create: `docs/features/supervisor-chat.md`, `docs/guide/connect-slack.md`
@@ -1199,8 +1349,9 @@ Must say, in plain words:
 - a link stays after "sign out everywhere"; how to remove one from the web app when a phone is lost;
 - the phone's new sign-in, and that old sign-ins stay read-only;
 - the confirmation is a rule, not a barrier;
+- **working without asking** refuses what is not on the list, but on Claude Code it is not a sandbox: an allowed `git` or `gh` command can start other programs. Whoever needs a real limit chooses "Ask", or waits for the locked-down Supervisor. What "Full access" is and that an admin must allow it;
 - **going back to 4.6:** remove the Slack lines and `supervisor_permission_modes` from `backend/.env` first, because 4.6 refuses unknown lines and does not start;
-- restart all Supervisors after the upgrade: the tool list and the charter are new.
+- after the upgrade, start every Supervisor fresh once: the tool list and the charter are new, and a resumed Claude Code conversation keeps its old instructions.
 
 WhatsApp is not mentioned as available. W6 adds its page.
 
@@ -1220,7 +1371,7 @@ On a copy of a real factory, with two users, two Supervisors (one per harness) a
 3. Kill the controller at each point: after the store, after `delivering`, after the paste, after the Enter, during a send. No message arrives twice, and no reply is sent twice.
 4. Type in the web terminal during 20 deliveries. No keystroke is lost or mixed into a message.
 5. Take the pane with the emergency key during a delivery.
-6. Confirm and claim. Then try every way that must fail in R9.
+6. Confirm and claim. Then try every way that must fail in R9a and R9b.
 7. Remove a link, a Director and a user while messages wait.
 8. From a phone: new sign-in, watch, type, stop, restart, resume, launch. Also with an old phone session.
 9. Search logs, audit rows, Mail rows and the Sessions pages for ten marker words sent by chat. None may be there.
@@ -1232,7 +1383,7 @@ The gate passes when all ten pass. WhatsApp is not part of it.
 
 ## R14: Connector API and token (≈400 lines) S
 
-**Depends on:** R6, R7, R10, R13, and X2 part A passed. The interface is documented, so another program can take the connector's place.
+**Depends on:** R7, R13, and X2 part A passed. No factory runs a connector before W6, so a "yes" from WhatsApp never arrives without R9a. The interface is documented, so another program can take the connector's place.
 
 **Files**
 - Create: `backend/app/api/v1/conversation_connector.py`, `backend/app/services/conversation/connector.py`, `docs/api/chat-connector.md`
@@ -1251,7 +1402,7 @@ The gate passes when all ten pass. WhatsApp is not part of it.
 | `POST /conversation/connector/messages` | one `InboundEvent` → `{result: stored, repeated, linked or ignored}` |
 | `POST /conversation/connector/changes` | an edit or a deletion → 204 |
 | `GET /conversation/connector/outbound?wait=25` | one leased part, or 204 |
-| `POST /conversation/connector/outbound/{part_id}/result` | `{external_message_id, sent_at}` or `{failure}` → 204 |
+| `POST /conversation/connector/outbound/{part_id}/result` | `{external_message_id, sent_at}` or `{failure}` → 204. `sent_at` is the time of WhatsApp's server in the answer to the send, never the local clock: R9a compares it with the time of the "yes" |
 
 **Rules**
 - Accept only a loopback client and a direct request. Reuse `_is_direct` (`supervisor_caller.py:81`) and `_is_loopback_request` (`agent_teams.py:529`). Refuse a request that carries any other credential.
@@ -1275,7 +1426,7 @@ The gate passes when all ten pass. WhatsApp is not part of it.
 **Files**
 - Create: `clients/whatsapp/{go.mod,go.sum,Makefile,README.md}`, `clients/whatsapp/cmd/synth-whatsapp/main.go`, `clients/whatsapp/internal/config/{config.go,config_test.go}`, `clients/whatsapp/internal/logx/`
 - Create: `.github/workflows/whatsapp.yml`, in the form of `tui.yml`
-- Modify: `scripts/ci/docs_only.py` (`is_non_product_path`), `backend/tests/test_ci_docs_only.py`, `CLAUDE.md`, `README.md`
+- Modify: `scripts/ci/docs_only.py` (`is_non_product_path`), `backend/tests/test_ci_docs_only.py`, `CLAUDE.md`. Not the root `README.md`: W6 changes it, so that no released text names WhatsApp if the lane is cut
 - Delete: `scripts/spikes/whatsapp/`
 
 - Its own Go module, so the terminal client does not get its dependencies. `CGO_ENABLED=0`, so the SQLite driver is pure Go.
@@ -1345,7 +1496,7 @@ Then: linked chat → forward; exact code form → forward as a link attempt; el
 - Inbound: post the event, and let the library confirm receipt only after `stored` or `repeated`, if X2 showed that this works.
 - Factory down (connection refused, timeout, 5xx after 3 tries in 10 seconds): answer a known chat with "Synth City is not running, so your message was not delivered. Send it again later." At most once per chat in 10 minutes. Then drop the message. If the state is unclear after a timeout, post the same id again first; the factory answers `repeated`.
 - A 401 stops passing messages and sets the status. The connector does not send the fixed text for its own configuration faults.
-- Outbound: one loop. Lease, `Reserve`, send, report the result. A result that cannot be reported is reported again before the next lease.
+- Outbound: one loop. Lease, `Reserve`, send, report the result with the server's time. A result that cannot be reported is reported again before the next lease.
 - With the own number, each message starts with "Supervisor:" on its own line, for the reader only. The filter does not use it.
 - `status` prints: connected or not, factory reachable or not, versions. Exit codes 0, 1, 2.
 
@@ -1375,7 +1526,7 @@ Then: linked chat → forward; exact code form → forward as a link attempt; el
 
 **Team:** main, with the clients team for the live run. **Depends on:** W5, R12, R14, D2.
 
-**Files:** `frontend/src/features/supervisor/{LinkChatDialog.tsx,ChatLinks.tsx}`; create `frontend/src/features/users/ConnectorCard.tsx` with its test; modify `UsersPage.tsx`; create `docs/guide/connect-whatsapp.md`; modify `docs/.vitepress/config.ts`, `security.md`, `troubleshooting.md`, `backup.md`, `CHANGELOG.md`.
+**Files:** `frontend/src/features/supervisor/{LinkChatDialog.tsx,ChatLinks.tsx}`; create `frontend/src/features/users/ConnectorCard.tsx` with its test; modify `UsersPage.tsx`; create `docs/guide/connect-whatsapp.md`; modify `docs/.vitepress/config.ts`, `docs/guide/security.md`, `docs/guide/troubleshooting.md`, `docs/features/backup.md`, `README.md`, `CHANGELOG.md`.
 
 - Admin card: create the connector, choose the number mode, see the token once, replace it, remove it, see its state. WhatsApp carries an "Experimental" badge everywhere.
 - The guide says first: this is WhatsApp's unofficial route; WhatsApp can ban the number or break it at any time; a separate number is recommended. Then: install, setup, service, replace the token, unlink. It says that the session file gives full access to the account, that root can read it, that the owner's own number is only for someone who administers the host, and to link no other bot and no second factory to the same chat. If X2 failed for the own number, that mode is absent from the web app and the guide.
@@ -1392,35 +1543,40 @@ For each main-team item: `cd backend && source venv/bin/activate && pytest <path
 
 **Between waves**
 1. After X1: the Director reads the report. A harness that failed is named in the docs. R3 starts.
-2. After R4: a live trial with both harnesses on a private server, before R7 starts.
-3. After R9: a security review of R2, R4, R7, R8 and R9 together, on the merged branch. Single reviews do not see the order of checks across them.
-4. After S2, P7 and D2: E1.
+2. After R4b: a live trial with both harnesses on a private server, before R7 starts.
+3. After R9a and R9b: a security review of R2a, R2b, R4a, R4b, R7, R8, R9a and R9b together, on the merged branch. Single reviews do not see the order of checks across them.
+4. After D2: E1. No factory gets Slack tokens before it passes, except the isolated one for S2's trial.
+5. If WhatsApp is cut, no released text names it. Check this in E1.
 
-**If time is short,** 4.7.0 can ship without H5. It can ship without P5–P7 only if the Director agrees: decision 7 names the Android app as a place to start a Supervisor, so the notice text for a stopped one would change. It cannot ship Slack without R9, R10, R11 and D1: they carry the promises the spec makes to the owner.
+**If time is short,** 4.7.0 can ship without H5. It can ship without P5–P7 only if the Director agrees: decision 7 names the Android app as a place to start a Supervisor, so the notice text for a stopped one would change. It cannot ship Slack without R9a, R9b, R10, R11 and D1: they carry the promises the spec makes to the owner.
 
 ---
 
-## Open points
+## Decided
 
-Each one needs a decision, or the recommendation stands.
+These were open points in the first draft. The recommendations were accepted on 2026-12-23, some changed by the review.
 
-1. **No charter reaches a Supervisor today.** The spec and #2570 rely on "the Supervisor's charter". `_launch_options` passes no prompt and no instructions; the text exists only as a skill and a guide. *Recommend:* pass it at launch (D1). Every chat header also names the tool, so a Supervisor without the charter can still answer.
-2. **A failed first launch has no binding.** `_record_failure` removes the binding that the launch made, so "restart with recorded settings" cannot pass "the binding is checked again". *Recommend:* refuse with `supervisor_restart_unbound` and open the filled-in launch form. A related case: once its last team is unbound, the actor is not found by `_owned_actor`, and the next launch makes a **new** actor. The old chat link then points to a Supervisor that serves nobody. *Recommend:* the web page marks that link "no longer serves a team" and offers a new code; the spec already says that nothing moves to a new link.
-3. **"Never started" and "started outside the factory" look alike** in the data: both have no factory session. *Recommend:* "outside" when the bound team has a recent token check-in; otherwise it waits.
-4. **A confirmation request with no message to answer.** The spec says a reply names a message, and also that the Supervisor may write first, for example when a release is ready. That case needs a "yes". *Recommend:* allow a confirmation request without a reference; it goes to the chosen chat and counts for the rate limit.
-5. **"Claim it with the reply tool".** *Recommend:* a separate tool, `synth_city_claim_confirmation`, in the same server with the same caller check. A claim sends no text, and one tool with two meanings invites mistakes.
-6. **Permission mode and chat.** In `ask` mode most messages will wait at a prompt. Codex `workspace-write` blocks the network for shell commands by default, so `gh` and `supervisor_api.py` can fail in unattended mode. *Recommend:* unattended is the default; H3's live trial checks `gh` and loopback, and adds Codex's network setting for the sandbox if needed. The Director should know that this widens what the agent can do without asking.
-7. **Other readers of the harness files.** Decision 15 names the Sessions pages, their summaries and their cache. `/context/active`, `/context/{folder}/{session}` and `/usage/sessions` read the same files for admins. From the code they return counts, names and paths, not message text; not every field was checked. The Codex diagnostics count rows only. *Recommend:* leave them, and let R11 add a test that no answer contains a marker word. If one does, hide the folder there too.
-8. **Only "yes" confirms.** The spec leaves the words to the plan. *Recommend:* one word, in English. A list of languages is easy to extend later and hard to take back.
-9. **Edited and forwarded text on Slack.** Slack marks some forwarded messages and not others; the spec accepts that. So a forwarded "yes" can count if Slack does not mark it. *Recommend:* accept it and say so in the docs.
-10. **One second is too coarse on WhatsApp.** Its times have whole seconds, as far as known. A "yes" in the same second as the request is refused by R9. *Recommend:* keep it strict. The owner types "yes" again only if the Supervisor asks again.
-11. **A second Enter.** #2599 shows that a harness can keep the text after the Enter. The spec allows one Enter and says nothing about this. *Recommend:* one more Enter inside the same operation, only if X1 shows that it is safe and the line still holds exactly this text. Otherwise "may not have arrived".
-12. **The second half of #2599:** an approved plan with no acknowledgement should be reported as a stall. It is dispatch work and shares no file with this plan. *Recommend:* a separate item outside this chain; close #2599 only when both are done.
-13. **Going back to 4.6.** `Settings` refuses unknown `.env` lines, so new Slack lines stop a 4.6 controller. The sign-in spec tolerates **removed** settings in 4.7, which does not help here. *Recommend:* a documented step (D2) and E1 step 10.
-14. **Where the Slack secrets are entered.** "Stored like other factory secrets" means `backend/.env` today. There is no web form for secrets. *Recommend:* keep it.
-15. **Where the connector's token comes from.** The spec does not say. *Recommend:* an admin creates it in the web app, sees it once, and types it at the hidden prompt of `setup`.
-16. **Output pauses during a delivery.** Holding the hub's lock also stops terminal output and new viewers, for at most 10 seconds. *Recommend:* accept it. A second lock for input only is possible, but it opens new orderings with the code that closes the hub.
-17. **The rate and queue limits count the owner's "yes" too.** With a full queue a "yes" is refused, with a notice. *Recommend:* accept it.
-18. **Deleted text stays in free database pages** until SQLite uses them again, and in backups. *Recommend:* document it. `secure_delete` would slow every write.
-19. **Agent account.** All agents share one OS user, so another agent on the host could type into the Supervisor's pane or call a tool from inside it. This is the known limit of the 2026-12-13 design. A "yes" is not safer than that. On an install where the agents and the controller are the same user, an agent can also read the Slack tokens in `backend/.env`. *Recommend:* repeat both in the security page.
-20. **The sign-in plan's last item id** is missing here. Fill in SIGNIN-LAST before launch, and check that its changes to `mobile_session_authority.py`, `user_sessions.py`, `config.py` and `supervisor_caller.py` do not rename what P2, S1 and R8 use.
+1. **Charter.** It is passed at launch (D1). Every chat header also names the tool, because a resumed conversation may not have the charter.
+2. **A failed first launch has no binding.** Restart is refused with `supervisor_restart_unbound` and the filled-in launch form opens (P1, P7). An actor that lost its last team is not found again and the next launch makes a new one (`_owned_actor`), so its chat link is dead: R2a does not offer such an actor and lets its owner replace the link, R5 tells the chat, R12 shows it.
+3. **"Never started" and "started outside the factory"** look alike in the data. "Outside" needs a recent token check-in on a bound team; otherwise the message waits (R2b).
+4. **A confirmation request without a reference** is allowed. It goes to the chosen chat and counts for the rate limit (R8).
+5. **The claim is a separate tool,** `synth_city_claim_confirmation` (R9b).
+6. **Permission mode** (Director, 2026-12-23). A Supervisor starts without prompts in the limited mode. "Ask" stays. Full access only if an admin allows it. On Claude Code the list is not a sandbox; H3, H4, D1 and D2 say so.
+7. **Other readers of the harness files,** `/context/*` and `/usage/sessions`, stay. R11 tests that their answers hold no message text; if one does, R11 hides the folder there too.
+8. **Only "yes" confirms.**
+9. **A forwarded "yes" that Slack does not mark** can count. D2 says so.
+10. **A "yes" in the same second** as the request does not count, on every channel. WhatsApp's times have whole seconds, as far as known.
+11. **A second Enter** is sent inside the same operation only if X1 shows that it is safe and the line still holds exactly this text. Otherwise "may not have arrived".
+12. **The second half of #2599** is F3 in the campaign plan. #2599 closes when H2 and F3 are done.
+13. **Going back to 4.6** needs the new lines removed from `backend/.env` first (D2, E1 step 10). It is part of the campaign's one procedure.
+14. **Slack secrets** are entered in `backend/.env`, like the others.
+15. **The connector's token** is made by an admin in the web app, shown once, and typed at the hidden prompt of `setup`.
+16. **Terminal output pauses during a delivery,** for at most 10 seconds.
+17. **The rate and queue limits count a "yes" too.**
+18. **Deleted text stays in free database pages** and in backups for a time. D2 says so.
+19. **All agents share one OS user.** Another agent could type into the Supervisor's pane, and where the agents and the controller are the same user, read the Slack tokens. D2 repeats both in the security page.
+
+## Still open
+
+1. **Codex without prompts (blocks H3's merge, not its start).** As #2570 describes it, a Codex Supervisor could use Mail but not `git commit`, `gh` or the factory's API (measured, see H3). The choices are: (a) turn on network in the sandbox and accept no commits; (b) open the needed `.git` subfolders as well, not tested; (c) let Codex Supervisors default to "Ask" in 4.7. *Recommend* (a): `sandbox_workspace_write.network_access=true` makes `gh` work, a Supervisor seldom commits, and files stay confined. Loopback under (a) is not proven; H3's trial must show it. The Director decides, because it widens what the agent can reach without asking.
+2. **What `dontAsk` does at each Claude Code prompt,** and whether the path rules `Edit(./**)` and `Write(./**)` keep edits in the checkout. H3's trial answers both. X1 uses the same options.
