@@ -20,8 +20,8 @@ _OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ESCAPE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b[()][0-9A-B]|[\x0e\x0f]")
 _BORDERS = "│┃║|"
 _GAP = re.compile(rf"[\s{_BORDERS}]+")
-# A path can contain spaces, so everything after the start of a path or a URL is hidden.
-_PRIVATE = [re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), re.compile(r"(?:\w+://|~/|(?<!\w)/(?=[^/\n]*[^/\s]/)).*")]
+# A path can contain spaces, so the rest of its line is hidden. A letter before it can end the row above.
+_PRIVATE = [re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), re.compile(rf"(?:\w+://|~/|/(?=[^/\n]*[^/\s]/)).*[^\s{_BORDERS}]")]
 _PASTE_MODE = re.compile(rb"\x1b\[\?([\d;]*)([hl])")
 # The program waits until its output is recorded, so the first mode change is not lost.
 _GATE = 'while [ ! -e "$0" ]; do sleep 0.05; done; exec "$@"'
@@ -77,7 +77,9 @@ class Mask:
         visible = [index for index in range(len(screen)) if index not in colours]
         # A name can be split by a wrap, a trimmed space or the border of a box.
         hide(self._names, [index for index in visible if not _GAP.match(screen[index])])
-        hide(_PRIVATE, self._logical_lines(screen, visible, width))
+        # Joined rows show a split path. The rows as they are show where a new address starts.
+        for shown in (visible, self._logical_lines(screen, visible, width)):
+            hide(_PRIVATE, shown)
         return "".join(result)
 
     @staticmethod
@@ -172,10 +174,9 @@ class Server:
         self.name = f"spike-{uuid4().hex}"
         self.socket = self.root / f"tmux-{os.getuid()}" / self.name
         self.repo = self.root / "repo"
-        home = self.root / "home"
-        home.mkdir()
+        (self.root / "home").mkdir()
         self.env = {
-            "HOME": str(home), "LC_ALL": "C.UTF-8", "PATH": os.defpath, "SHELL": "/bin/sh",
+            "HOME": str(self.root / "home"), "LC_ALL": "C.UTF-8", "PATH": os.defpath, "SHELL": "/bin/sh",
             "TERM": "xterm-256color", "TMUX_TMPDIR": str(self.root),
         }
         try:

@@ -204,13 +204,10 @@ def main(arguments: list[str] | None = None) -> None:
     options.out.mkdir(parents=True)
     folder = options.out / case.name / case.version
     folder.mkdir(parents=True)
-    count, tries = 0, range(options.repeat)
+    tries = range(options.repeat)
 
     with closing(Server()) as server, (folder / "results.jsonl").open("x") as results:
-
         def record(seen: dict, label: str, **about: object) -> None:
-            nonlocal count
-            count += 1
             for moment, screen in seen.pop("captures").items():
                 save(folder, f"{label}-{moment}.ansi", screen)
             del seen["pasted_at"]
@@ -226,14 +223,14 @@ def main(arguments: list[str] | None = None) -> None:
             pane.close()
             for name, header, bracketed, attempt in product(options.texts, (False, True), (False, True), tries):
                 pane = reach(server, case, state)
-                text = (HEADER * header + TEXTS[name]).encode()
                 about = {"state": state, "text": name, "header": header, "bracketed": bracketed, "attempt": attempt}
                 form = ("header" if header else "plain") + ("-p" if bracketed else "-r")
-                record(observe(pane, case, text, bracketed), f"{state}-{name}-{form}-{attempt}", **about)
+                seen = observe(pane, case, (HEADER * header + TEXTS[name]).encode(), bracketed)
+                record(seen, f"{state}-{name}-{form}-{attempt}", **about)
                 pane.close()
         for offset, attempt in product(OFFSETS_MS if case.race else (), tries):
             record(race(server, case, offset), f"race{offset:+}-{attempt}", race_ms=offset, attempt=attempt)
-    print(f"{count} checks recorded in {folder}")
+    print(f"The results are in {folder}")
 
 
 if __name__ == "__main__":

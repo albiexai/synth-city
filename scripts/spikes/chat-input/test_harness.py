@@ -44,9 +44,9 @@ class HarnessChecks(unittest.TestCase):
                 self.assertFalse(ran.exists(), "the wrapper was started")
                 wrapper.unlink()
                 wrapper.symlink_to("/bin/true")  # A real program, but not tmux.
-                with patch("harness.subprocess.run", side_effect=AssertionError("a program was started")):
-                    with self.assertRaises(Refused):
-                        Server()
+                ran_program = AssertionError("a program was started")
+                with patch("harness.subprocess.run", side_effect=ran_program), self.assertRaises(Refused):
+                    Server()
 
             # The socket that tmux reports is checked as well.
             forced = f"-S '{folder}/shared' -f /dev/null start-server ';' display-message -p '#{{socket_path}}'"
@@ -95,8 +95,9 @@ class HarnessChecks(unittest.TestCase):
         case = fake_case()
         pane = self.server().start(case.argv, names=["Project Heron"])
         pane.wait_for(case.ready)
-        # The input starts in column 3 of 120. tmux wraps after "Project" and after "My", and trims the space.
-        lines = ["f" * 110 + " Project Heron", "f" * 105 + " /srv/a/My Folder/sample.txt", " ".join(private[:4])]
+        # The input starts in column 3 of 120. tmux wraps at the space in the last column, and trims it.
+        lines = ["f" * 110 + " Project Heron", "f" * 105 + " /srv/a/My Folder/sample.txt",
+                 "f" * 117 + " /srv/private/place", "f" * 117 + " /srv/" + "b" * 120 + "/sample", " ".join(private[:4])]
         for line in lines:
             pane.paste(line.encode(), bracketed=True)
             pane.settle()
@@ -111,6 +112,7 @@ class HarnessChecks(unittest.TestCase):
         mask = Mask(["heron"])
         self.assertEqual(mask("| he\x1b[1mron | /help", 80), "| xx\x1b[1mxxx | /help")
         self.assertEqual(mask("say her\non now", 7), "say xxx\nxx now")
+        self.assertEqual(mask("me@a.example\nyou@b.example", 13), "x" * 12 + "\n" + "x" * 13)
         self.assertEqual(mask("│ in /srv/My    │\n│ Folder/a      │\n│ 1. Yes        │", 80),
                          "│ in xxxxxxx    │\n│ xxxxxxxx      │\n│ 1. Yes        │")
         self.assertEqual(mask("edit /srv/a/b.txt?\n> 1. Yes, or /help", 80), "edit xxxxxxxxxxxxx\n> 1. Yes, or /help")
