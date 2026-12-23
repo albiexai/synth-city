@@ -75,7 +75,7 @@ Open http://localhost:5173. Then:
 See the [Quick start guide](docs/guide/quick-start.md) and [Installation](docs/guide/installation.md) for details, production builds and upgrades.
 
 > [!NOTE]
-> Run Synth City natively, on the host where your agents run. Docker is not supported: a container cannot see host CLIs, tmux sessions or credentials. Some team features read `/proc` and need Linux; on macOS and Windows everything else works.
+> Run Synth City natively, on the host where your agents run. Docker is not supported: a container cannot see host CLIs, tmux sessions or credentials. Agent teams and Agent Mail need Linux or WSL. On native macOS and Windows, expect only the configuration pages to work ([details](docs/guide/installation.md#supported-platforms)).
 
 ## Features
 
