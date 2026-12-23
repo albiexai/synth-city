@@ -198,7 +198,7 @@ Lane **M** is the main team (backend and web). Lane **C** is the clients team (G
 | S2 | Slack messages in and out **S** | — | D1, R9b, R9c, R10, R11, S1a, S1b | 400 | M |
 | D1 | Supervisor charter and chat revision | — | H3b, P1, R8, R9b | 370 | M |
 | D2 | Docs: Slack, phone, route, mode limits | — | H4, P6, R12, R15, S2, SI-D7, SI-D8 | 360 | M |
-| E1 | Rehearsal and release gate for 4.7.0 | — | D2 | 180 | M |
+| E1 | Rehearsal and release gate for 4.7.0 | — | D2, DP-U1b | 180 | M |
 | R14a | Connector token and set-up handshake **S** | — | R2c, R7b, X2b | 330 | M |
 | R14b | Connector messages, replies and check **S** | — | R13, R14a | 350 | M |
 | W1 | Connector skeleton, wire types, CI | — | X2b | 350 | C |
@@ -1757,7 +1757,7 @@ WhatsApp is not mentioned as available. W6 adds its page.
 
 ## E1: Rehearsal and release gate for 4.7.0 (≈180 lines)
 
-**Depends on:** D2. Not H2, H5 or P7.
+**Depends on:** D2. Not H2, H5 or P7. It also needs DP-U1b, the dependency check before going back.
 
 **Files:** create `docs/superpowers/spikes/<date>-v47-conversation-rehearsal.md`, `scripts/spikes/chat-input/prepare_rehearsal.py`. Fixes go in their own items.
 
