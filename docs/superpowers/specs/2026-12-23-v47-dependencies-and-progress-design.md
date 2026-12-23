@@ -27,7 +27,7 @@ It does not estimate time, and it does not choose the order of independent work.
 - **Dependencies:** a Leader can mark a pending or stopped item as waiting for one issue number in the same repository (`attention_disposition`, kind `waiting`). `pending_dispatch_allowed()` then holds it until that issue's item is done. It does not read GitHub's links.
 - **Leaders keep their own list.** Every Leader is told to collect dependencies from issue text, to treat a closed blocker as satisfied, and to retry stopped items on that basis. The merge notice and a Mail tool repeat it.
 - **Splits:** a Leader can record the part numbers on a stopped item (kind `split`). The mark applies only while the item is stopped. The issues are created by hand. The original and its parts are all counted. An unstarted item cannot be ended as superseded, and a stopped one only with a merged pull request.
-- **Creating issues:** the design-review follow-up already creates issues safely after a crash: it writes a hidden marker, records the attempt before the request, and looks for the marker before it tries again.
+- **Creating issues:** the design-review follow-up already creates issues safely after a crash: it writes a hidden marker, records the attempt before the request, and afterwards only looks for the marker. It does not repeat a request whose result is unknown.
 - **Closing:** after an automatic merge the factory closes the issue as completed, whatever branch the work merged into.
 - **Ready issues:** the poll reads at most 100 open issues with the ready label, and reads each waiting item again with its own request.
 - **GitHub:** every issue in a REST list carries the number of issues that block it. One GraphQL query returns 100 issues with their "blocked by" links, for 3 of the 5,000 points an hour (measured on this repository). REST adds and removes a link.
@@ -101,7 +101,7 @@ Both reviewers support it. It needs two things, which are part of this design: t
 
 ### By hand, on GitHub
 
-This works as soon as section 2 does, with no more code. Someone creates the parts, links the original as "blocked by" each part, and takes the ready label off the original. What waits for the original waits until it is closed, and it is closed when its parts are done. The original is counted as well as its parts until then.
+This works as soon as section 2 does, with no more code. Someone creates the parts, links the original as "blocked by" each part, and takes the ready label off the original. What waits for the original waits until it is closed, and someone closes it when its parts are done. If its item had stopped, the Leader also ends that item, as today. The original is counted as well as its parts until then.
 
 ### In one action
 
