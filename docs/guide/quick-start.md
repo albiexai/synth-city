@@ -16,6 +16,8 @@ This starts:
 
 Open `http://localhost:5173` in your browser.
 
+Looking around and managing agent settings needs no key. To create or launch a team, first set the Director key and a GitHub token in `backend/.env` and restart: see [Server settings](/guide/configure-the-factory#server-settings).
+
 To stop or restart the dev servers for this checkout:
 
 ```bash

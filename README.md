@@ -65,12 +65,30 @@ cd synth-city
 ./scripts/dev.sh
 ```
 
-Open http://localhost:5173. Then:
+Open http://localhost:5173. You can look around and manage your agent settings now. No account, key or GitHub token is needed for this.
+
+### Run a team on your issues
+
+A team needs two more settings on the server. From the repository folder:
+
+```bash
+(umask 077; touch backend/.env)
+grep -qi '^OPERATOR_TOKEN=' backend/.env || printf 'OPERATOR_TOKEN=%s\n' "$(openssl rand -hex 32)" >> backend/.env
+chmod 600 backend/.env
+```
+
+- **`OPERATOR_TOKEN`** is your Director key. The app asks for it when you create or launch a team or change its settings. Read it from `backend/.env`, and don't give it to your agents.
+- **`GITHUB_TOKEN`** lets the factory read issues and merge pull requests. Open `backend/.env` in an editor and add `GITHUB_TOKEN=<a token with access to your repository>`.
+
+Restart with `./scripts/dev.sh restart`. Then:
 
 1. **Harnesses**: check that your agent CLIs are found and configured.
-2. **Repositories → Add a repository**: connect a GitHub repository and its labels.
-3. **Teams**: choose the Leader, builders and reviewer, and launch the team.
-4. Label an issue as ready, and follow it on **Overview** and **Work**.
+2. **Repositories → Add a repository**: connect a GitHub repository and its labels, and name the team that works on it. It starts switched off.
+3. **Teams**: check the Leader, builders and reviewer, and launch the team.
+4. Set the merge policy and limits, then turn on automatic work for the repository and the team.
+5. Label an issue as ready, and follow it on **Overview** and **Work**.
+
+[Configure the factory](docs/guide/configure-the-factory.md) explains every setting, in the order to set it.
 
 See the [Quick start guide](docs/guide/quick-start.md) and [Installation](docs/guide/installation.md) for details, production builds and upgrades.
 
