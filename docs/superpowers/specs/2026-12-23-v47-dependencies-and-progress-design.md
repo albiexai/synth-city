@@ -39,6 +39,7 @@ It does not estimate time, and it does not choose the order of independent work.
 - **A reading has three outcomes.** *Complete* replaces the stored one. *Failed* keeps it. *Not found* (GitHub answered, and the milestone or label no longer exists) keeps it and names what is missing, because someone must correct the campaign. A label is checked to exist, so that a renamed one is not read as an empty campaign. A campaign above the reading limit (1,000 issues) says so.
 - **Display uses the stored reading whatever its age.** After three intervals without a new one, the count shows its time, as the Overview already can: "12 of 40, as of 10:42". The factory's own facts (merged, under way) stay live. A decision never uses a stored reading; finishing a campaign keeps its own live check.
 - **One job does this reading,** apart from the dispatch poll, and replaces the readings that the poll and the Work page make today. It runs while a campaign is active or finishing, also when autonomy or the repository is off. Finding the campaign of an upgraded team stays in the poll.
+- **One stored reading per repository scope and campaign,** so that a finished campaign keeps its last one.
 - **Every issue is counted once, in one group:** done, under way, needs attention, held or queued, not started. The total is their sum, on every page. An issue that left the milestone and came back is counted once.
 - **When the number is not the whole truth, it says so.** A repository never read is named ("12 of 40, without owner/name"). Closed issues that an unmatched delivery may belong to are given as a number beside the total. The rules that retrospectives use for coverage do not change.
 - **Before the first reading** the Overview says "Reading the backlog". A team with nothing to select says "No campaign scope set".
@@ -56,15 +57,15 @@ It does not estimate time, and it does not choose the order of independent work.
 
 ### When a blocker is done
 
-The first rule that applies decides:
+**A reopened issue is not done,** whatever was delivered (Director, 2026-12-23): not until it is closed as completed again. The factory never closes a reopened issue again by itself. For every other issue, the first rule that applies decides:
 
 1. **It was split by this factory (v4.8):** done when all its parts are done, by these same rules, even if someone closed the original.
 2. **This factory has an unfinished work item for it, on any team, including a stopped one:** not done, even if the issue is closed.
-3. **This factory delivered it with a pull request:** done when the merge is in the code that the waiting item will start from. For a blocker in another repository, the merge itself is enough. If the merge cannot be proven, it is not done and the reason says so.
+3. **This factory delivered it with a pull request:** done when the merge is in the code that the waiting item will start from. For a blocker in another repository, the merge itself is enough. If the merge cannot be proven, it is not done and the reason says so. The same holds for a factory pull request whose outcome is not known yet, even when its issue is closed as completed.
 4. **It is closed as completed:** done. This is the Director's rule for work outside the factory. It also covers design work and work that a person did by hand.
 5. **Anything else:** not done. For an issue closed as not planned or as a duplicate, the reason says that the blocker was cancelled, so that someone removes or replaces the link.
 
-Delivery is taken from the factory's permanent delivery records, not from the work item, which can be deleted with its team. From v4.7 they include the merge commit. For older ones the factory reads the pull request.
+Delivery is taken from the factory's permanent delivery records, not from the work item, which can be deleted with its team. From v4.7 they include the merge commit. For older ones the factory reads the pull request. If the repository was renamed or moved and cannot be matched yet, the blocker is not done and the reason says so.
 
 **The way out is always the same:** remove or replace the link on GitHub.
 
@@ -80,7 +81,7 @@ Delivery is taken from the factory's permanent delivery records, not from the wo
 - **It fails closed, and only where it must.** An item whose links could not be read is held with the reason "links not read". Items without links are not affected.
 - **It is never silent.** Links that stay unreadable become a health finding. GraphQL has its own hourly limit, which the factory now respects for all its GraphQL requests.
 - **Cycles,** including those that arise through a split, hold all their issues. The team's attention list names them once.
-- **Started means that the agent got its first brief.** The factory records that moment and keeps it through a retry. A started item is never held by a link added later. It shows a warning.
+- **Started means that the agent got its first brief:** the assignment Mail is stored. The factory records that moment and keeps it through a retry. If it is uncertain, the item counts as started and is shown for recovery. A started item is never held by a link added later. It shows a warning.
 - A held item takes no builder and no place in the dispatch order. The items behind it can start.
 
 ### Leaders stop keeping their own list

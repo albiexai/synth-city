@@ -228,12 +228,12 @@ R12 is as urgent as S2, and R9c and R10 have no slack either. R2a no longer wait
 | Files | Order |
 |---|---|
 | `backend/app/models/database.py`, `backend/app/database.py` | SI-A5b → R1. H3a, P2, R14a and H2: rebase. Only one schema PR of the campaign is in review at a time |
-| `supervisor_sessions/service.py` | SI-D1 → H3a → H3b, P1 → D1 |
+| `supervisor_sessions/service.py` | H3a → H3b, P1 → D1. SI-D1b: rebase |
 | `tests/supervisor_sessions/test_launch.py`, `test_stop_restart.py` (exact answers and commands) | H3a → H3b → H4 → D1. P1: rebase |
 | `supervisor_sessions/reconcile.py` | R11 and P1: rebase |
 | `providers/base.py`, `claude_code.py`, `codex_cli.py`, `agent_bridge/spawn.py` | H3b → D1 |
 | `supervisor_sessions/pane_hub.py` | H1 → R4a → R4b → R4c |
-| `api/v1/supervisor_sessions.py` | SI-D1 → H3a → P1 → D1. R4a with SI-A5a and SI-D1: rebase |
+| `api/v1/supervisor_sessions.py` | H3a → P1 → D1. SI-D1b: rebase. R4a never in review together with SI-A5a or SI-D1b |
 | `unsent_prompt_service.py` | H2 and R3: rebase |
 | `services/agent_mail_service.py` | H2 with SI-D2: rebase |
 | `mobile_session_authority.py`, `user_sessions.py`, `github_signin.py`, `auth_sessions.py`, `auth_github_device.py`, `github_device_signin.py` | SI-D1 → P2 |
@@ -241,7 +241,7 @@ R12 is as urgent as S2, and R9c and R10 have no slack either. R2a no longer wait
 | `api/v1/conversation.py` | R2c → R10, R13: rebase |
 | `api/v1/conversation_agent.py` | R8 → R9b |
 | `route_authority.py`, `read_authority.py` | SI-D1 → R2c → R8 → R9b. R10, R13, R14a, R14b: rebase. Rows only |
-| `supervisor_caller.py` | SI-D1 → R8 → R9b |
+| `supervisor_caller.py` | R8 → R9b. SI-D1b: rebase |
 | `mcp_shim/agent_mail_server.py`, `tool_catalog_schemas.json`, `integrations/pi-agent-mail/manifest.ts` | SI-D3 → R8 → R9b. DP-D13 changes them too: rebase, then generate again |
 | `services/conversation/{worker.py,header.py}` | R7a → R7b → R9b, R9c → R10. R9b and R9c: rebase |
 | `services/conversation/replies.py` | R8 → R9c |
@@ -442,7 +442,7 @@ Schema: `mail_wake_attempts.resubmitted_at DATETIME NULL`.
 
 ## H3a: Permission mode: setting, record and launch options, #2570 (≈340 lines) S
 
-**Depends on:** SI-D4 (`config.py`, the settings view), and through it SI-D1 (`service.py`).
+**Depends on:** SI-D4 (`config.py`, the settings view), and through it SI-D1. SI-D1b also changes `service.py`: the second one rebases.
 
 **Files**
 - Modify: `backend/app/services/supervisor_sessions/service.py` (`SupervisorLaunch` `:52`, `SupervisorLaunchOptions` `:67`, `SupervisorRestart` `:73`, `_reserve` `:131`, `launch_options` `:273`, `launch` `:374`, `restart` `:601`)
@@ -986,7 +986,7 @@ def sent_after_enter(provider: str, before: str, after: str, text: str) -> bool:
 
 ## R4a: Pane input: chat reservation, last keystroke, bracketed paste (≈310 lines) S
 
-**Depends on:** H1. It does not wait for X1b. Not in review together with SI-A5a or SI-D1, which change the same API file.
+**Depends on:** H1. It does not wait for X1b. Not in review together with SI-A5a or SI-D1b, which change the same API file.
 
 **Files**
 - Modify: `backend/app/services/supervisor_sessions/writer.py` (`HolderKind` `:19`, `_HOLDER_TEXT` `:22`), `pane_tmux.py` (`_send_text` `:74`), `pane_hub.py` (`write` `:567`)
