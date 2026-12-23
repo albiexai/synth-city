@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import count
 import re
 from time import monotonic
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
@@ -339,9 +340,9 @@ class GithubClient:
 
     async def _campaign_list(
         self, endpoint: str, params: dict[str, str], *, repository_endpoint: str | None = None,
-        token: str | None = None,
+        token: str | None = None, max_pages: int | None = MAX_LIST_PAGES,
     ) -> list[dict]:
-        """Read complete campaign pages. Reject changed queries and unsafe links."""
+        """Read complete campaign pages. Reject changed queries and unsafe links. ``max_pages=None`` reads to the end."""
         client = self._client()
         if repository_endpoint is None:
             repository_endpoint, tail = endpoint.rsplit("/", 1)
@@ -350,7 +351,7 @@ class GithubClient:
         values, seen_pages = [], {("1", None)}
         next_url, expected_path, request_params = endpoint, endpoint, params
         try:
-            for _ in range(MAX_LIST_PAGES):
+            for _ in count() if max_pages is None else range(max_pages):
                 response = await client.get(next_url, params=request_params, headers=self._headers(token),
                                             follow_redirects=False)
                 request_params = None
@@ -446,6 +447,14 @@ class GithubClient:
             raise GithubClientResponseError("GitHub campaign pagination was inconsistent")
         return issues
 
+    async def list_ready_issues(self, owner: str, repo: str, label: str) -> list[dict]:
+        """Read every page of the open issues with ``label``, without a limit. Pull requests are left out.
+
+        The caller checks the rows: an issue that moved between two pages is in the list twice."""
+        values = await self._campaign_list(f"/repos/{owner}/{repo}/issues",
+            {"labels": label, "state": "open", "per_page": "100"}, max_pages=None)
+        return [value for value in values if "pull_request" not in value]
+
     async def list_issues_updated_since(
         self, owner: str, repo: str, since: datetime, *, token: str | None = None,
     ) -> list[dict]:
@@ -479,9 +488,10 @@ class GithubClient:
             github_rate_limit_service.raise_for_status(response)
             self._require_expected_response(response, endpoint=endpoint, label="issue")
             issue = self._json_object(response, "issue")
+            expected = f"https://github.com/{owner}/{repo}/issues/{number}"
             if (type(issue.get("number")) is not int or issue["number"] != number
                     or "pull_request" in issue
-                    or issue.get("html_url") != f"https://github.com/{owner}/{repo}/issues/{number}"):
+                    or str(issue.get("html_url", "")).casefold() != expected.casefold()):
                 raise GithubClientResponseError("GitHub progress issue identity was invalid")
             return issue
         finally:

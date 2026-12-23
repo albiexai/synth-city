@@ -379,6 +379,39 @@ async def _load_milestone_deferrals(
     }
 
 
+def _returned_in_the_same_second(issue: dict, deferral: _MilestoneDeferral | None) -> bool:
+    """GitHub timestamps have one-second resolution, so this return is ambiguous until it is confirmed."""
+    return (deferral is not None and deferral.current_updated_at is not None
+            and _parse_gh_ts(issue["updated_at"]) == deferral.current_updated_at)
+
+
+async def _confirm_same_second_returns(
+    db: AsyncSession, scope: TeamGithubScope, client: GithubClient, labeled: dict[int, dict],
+) -> dict[int, _MilestoneDeferral | None]:
+    """Ask GitHub about the ambiguous returns before the writer lock.
+
+    Give each one the deferral that its confirmation is good for, or None when GitHub does not confirm it."""
+    deferrals = await _load_milestone_deferrals(db, scope, labeled.keys())
+    ambiguous = [number for number, issue in labeled.items()
+                 if _returned_in_the_same_second(issue, deferrals.get(number))]
+    if ambiguous:
+        routes = await milestone_routes(db, scope)
+        blocked = await _blocked_admission_numbers(db, scope, ambiguous)
+        ambiguous = [number for number in ambiguous if number not in blocked
+                     and matches_milestone_route(routes, scope.preset_id, milestone_title(labeled[number]))]
+    await db.commit()
+    if not ambiguous:
+        return {}
+    current = await client.get_open_issues_by_number(scope.repo_owner, scope.repo_name, ambiguous)
+    confirmed = {
+        number for number, issue in current.items()
+        if milestone_title(issue) == milestone_title(labeled[number])
+        and _parse_gh_ts(issue["updated_at"]) >= deferrals[number].current_updated_at
+        and scope.dispatch_label in {label["name"] for label in issue.get("labels", [])}
+    }
+    return {number: deferrals[number] if number in confirmed else None for number in ambiguous}
+
+
 async def milestone_predecessor(db, scope, item):
     previous = await db.scalar(_milestone_deferral_rows(scope, GithubWorkItem).where(
         GithubWorkItem.issue_number == item.issue_number, GithubWorkItem.id != item.id,
@@ -473,6 +506,7 @@ class GithubWatcherService:
                 GithubDesignReviewSettings.model_validate(design_settings or {}),
             )
         wait_observations, confirmed_wait_issues = await _wait_issue_observations(db, scope, client, open_labeled)
+        checked_returns = await _confirm_same_second_returns(db, scope, client, open_labeled)
         if not await _lock_repository(db, scope):
             await db.rollback()
             return
@@ -499,17 +533,11 @@ class GithubWatcherService:
                 continue
             if number in blocked:
                 continue
-            deferral = deferrals.get(number)
-            departure = deferral.current_updated_at if deferral is not None else None
-            if departure is not None and _parse_gh_ts(issue["updated_at"]) == departure:
-                # GitHub timestamps have one-second resolution. Confirm an ambiguous return.
-                confirmed_issue = (await client.get_open_issues_by_number(
-                    scope.repo_owner, scope.repo_name, [number]
-                )).get(number)
-                if (confirmed_issue is None or milestone_title(confirmed_issue) != title
-                        or _parse_gh_ts(confirmed_issue["updated_at"]) < departure
-                        or scope.dispatch_label not in {label["name"] for label in confirmed_issue.get("labels", [])}):
-                    continue
+            # A deferral that changed since the confirmation needs a new one. The next poll asks again.
+            deferral, checked = deferrals.get(number), checked_returns.get(number)
+            if ((number in checked_returns or _returned_in_the_same_second(issue, deferral))
+                    and (checked is None or checked != deferral)):
+                continue
             admission_candidates.add(number)
             admission = await self._upsert_item(
                 db, scope, issue, read_started_at=label_read_started, deferrals=deferrals,

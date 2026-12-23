@@ -492,7 +492,7 @@ async def _check_exact_merge_base_response(case):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case_rows", [
-    pytest.param(('valid',), id="issue-read"),
+    pytest.param(('valid', 'other_case'), id="issue-read"),
     pytest.param(('missing',), id="issue-missing"),
     pytest.param((
         'wrong_number',
@@ -522,11 +522,12 @@ async def _check_exact_progress_issue_endpoint(case):
         if case == "boolean": payload["number"] = True
         if case == "pull": payload["pull_request"] = {}
         if case == "foreign_url": payload["html_url"] = "https://github.com/other/repo/issues/7"
+        if case == "other_case": payload["html_url"] = "https://github.com/Owner/Repo/issues/7"
         if case == "malformed": return httpx.Response(200, request=request, content=b"not JSON")
         return httpx.Response(200, request=request, json=payload)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://example.invalid" if case == "foreign_endpoint" else "https://api.github.com") as http:
         client = GithubClient(http=http)
-        if case not in {"valid", "missing"}:
+        if case not in {"valid", "other_case", "missing"}:
             with pytest.raises(GithubClientResponseError):
                 await client.get_issue("owner", "repo", 7, token="explicit-token")
         else:

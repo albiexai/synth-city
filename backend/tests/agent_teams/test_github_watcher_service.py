@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import sqlite3
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock
@@ -951,7 +952,8 @@ async def test_repeated_poll_keeps_one_pending_code_item(db):
     finally:
         event.remove(engine, "before_cursor_execute", observe_statement)
 
-    assert reads == {"admission": 1, "deferral": 1}
+    # The deferrals are read before the writer lock and compared under it. Neither read repeats for each issue.
+    assert reads == {"admission": 1, "deferral": 2}
     after = (await db.scalars(select(GithubWorkItem).order_by(GithubWorkItem.issue_number))).all()
     assert [item.issue_number for item in after] == [1, 2, 3]
     assert after[0].id == items[0].id
@@ -1732,6 +1734,98 @@ async def test_a_poll_goes_on_when_only_the_case_of_the_repository_changed(maker
     state = await _poll_while(maker, _same_repository_other_case)
     assert [item.issue_number for item in state.items] == [1]
     assert state.polled is not None
+
+
+class _ConfirmingClient(_FakeClient):
+    """Runs `before` when the poll confirms a same-second return. No request may find the database locked for writing."""
+
+    def __init__(self, db, issue, before=None):
+        super().__init__(labeled=[issue], by_number={issue["number"]: issue})
+        self.db, self.before, self.confirmed = db, before, []
+
+    async def _require_no_writer(self):
+        with sqlite3.connect(self.db.bind.url.database, timeout=0) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+
+    async def list_issues_with_label(self, owner, repo, label):
+        await self._require_no_writer()
+        return await super().list_issues_with_label(owner, repo, label)
+
+    async def get_issues_by_number(self, owner, repo, numbers):
+        await self._require_no_writer()
+        return await super().get_issues_by_number(owner, repo, numbers)
+
+    async def get_open_issues_by_number(self, owner, repo, numbers):
+        await self._require_no_writer()
+        assert not self.db.in_transaction()
+        self.confirmed.append(list(numbers))
+        if self.before is not None:
+            await self.before()
+        return await super().get_open_issues_by_number(owner, repo, numbers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_no_request_under_the_writer_lock(maker):
+    async with maker() as db:
+        scope = await _make_scope(db, milestone="V1")
+        prior = await _prior_route(db, scope)
+        await defer_milestone_exit(db, scope, prior, "V2", "2026-07-04T00:00:00Z")
+        client = _ConfirmingClient(db, _milestone_issue(scope, "V1"))
+        await github_watcher_service.poll_scope(db, scope, client)
+        assert client.confirmed == [[1]]
+        assert (await db.scalars(select(GithubWorkItem.dispatch_status).order_by(GithubWorkItem.id))).all() == [
+            "cancelled", "pending"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("confirmed,leaves_again,stored", [
+    (True, True, [("cancelled", "Previous route"), ("cancelled", "renamed")]),
+    (False, False, [("cancelled", "Previous route"), ("pending", "renamed")]),
+], ids=["deferred-again", "not-confirmed-then-admitted"])
+async def test_changed_deferral_skips_the_issue(maker, confirmed, leaves_again, stored):
+    """While a slow poll confirms the return, a faster one admits the issue. The slow poll then writes nothing for it."""
+    async with maker() as db, maker() as other:
+        scope = await _make_scope(db, milestone="V1")
+        prior = await _prior_route(db, scope)
+        await defer_milestone_exit(db, scope, prior, "V2", "2026-07-04T00:00:00Z")
+        home, away = (dict(_milestone_issue(scope, title), title="renamed") for title in ("V1", "V2"))
+
+        async def faster_poll():
+            fast = await other.get(TeamGithubScope, scope.id)
+            await github_watcher_service.poll_scope(other, fast, _FakeClient(labeled=[home], by_number={1: home}))
+            if leaves_again:
+                await github_watcher_service.poll_scope(other, fast, _FakeClient(labeled=[away]))
+
+        client = _ConfirmingClient(db, _milestone_issue(scope, "V1"), faster_poll)
+        if not confirmed:
+            client._by_number = {1: away}
+        await github_watcher_service.poll_scope(db, scope, client)
+    async with maker() as check:
+        assert (await check.execute(select(GithubWorkItem.dispatch_status, GithubWorkItem.issue_title).order_by(
+            GithubWorkItem.id))).all() == stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_production_poll_still_uses_the_first_page(db):
+    scope = await _make_scope(db)
+
+    def handler(request):
+        if request.url.path != "/repos/o/r/issues" or request.url.params.get("labels") != scope.dispatch_label:
+            return httpx.Response(404, json={})
+        page = int(request.url.params.get("page", 1))
+        link = str(request.url.copy_set_param("page", 2))
+        return httpx.Response(200, json=[_issue(page, [scope.dispatch_label])],
+                              headers={"link": f'<{link}>; rel="next"'} if page == 1 else {})
+
+    transport = _RecordingTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="https://api.github.com") as http:
+        await github_watcher_service.poll_scope(db, scope, GithubClient(http=http, token="tok"))
+    assert (await db.scalars(select(GithubWorkItem.issue_number))).all() == [1]
+    assert not any("page" in request.url.params for request in transport.requests)
 
 
 @pytest.mark.asyncio
