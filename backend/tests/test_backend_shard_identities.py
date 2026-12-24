@@ -510,7 +510,7 @@ def pytest_sessionfinish(session):
     ("clean", 0, ""),
     ("dies in a test", 3, "a test worker died"),
     ("dies after the last test", 3, "a test worker died"),   # xdist alone exits 0 here
-    ("run guard", 1, "stray child processes left by this test run"),
+    ("run guard", 3, "stray child processes left by this test run"),
 ])
 def test_a_run_on_several_processes_fails_on_a_dead_worker_or_a_run_guard(tmp_path, case, expected, said):
     (tmp_path / "test_sample.py").write_text(SAMPLE_TESTS, encoding="utf-8")

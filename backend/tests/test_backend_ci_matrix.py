@@ -167,10 +167,22 @@ def _prepare_local_shard_workflow(tmp_path):
         "def test_operation(scenario):\n"
         "    if scenario == 'crash':\n"
         "        os._exit(1)\n"
-        "    if scenario == 'registered':\n"
+        "    if scenario.startswith('registered'):\n"
         "        raise TimeoutError('operation did not respond')\n"
         "    if scenario == 'unmatched':\n"
         "        raise TimeoutError('operation did not respond (different)')\n",
+        encoding="utf-8",
+    )
+    # A run guard, as in the test tree: it only sets the exit status (#2781).
+    (backend / "conftest.py").write_text(
+        "import os\n"
+        "def pytest_sessionfinish(session):\n"
+        "    case = os.environ['SHARD_TEST_CASE']\n"
+        "    worker = hasattr(session.config, 'workerinput')\n"
+        "    if (('guard in the failed worker' in case and worker and session.testsfailed)\n"
+        "            or ('guard in another worker' in case and worker and not session.testsfailed)\n"
+        "            or 'guard in one process' in case):\n"
+        "        session.exitstatus = 1\n",
         encoding="utf-8",
     )
     (backend / "backend-shard-files.txt").write_text("test_example.py\n", encoding="utf-8")
@@ -193,6 +205,8 @@ def local_shard_workflow(tmp_path):
 def _run_local_shard(root, fixture, case, attempt):
     backend, env = fixture
     run = _shard_run()["run"].replace("${{ matrix.shard }}", "1")
+    if "one process" in case:   # as for a head without pytest-xdist
+        run = 'python() { if [ "$1" = "-c" ]; then return 1; fi; command python "$@"; }\n' + run
     result = subprocess.run(
         ["bash", "-e", "-c", run], cwd=backend, env=env | {"SHARD_TEST_CASE": case},
         capture_output=True, text=True, timeout=60,
@@ -218,6 +232,8 @@ def _run_local_gate(root, fixture):
 def test_producer_and_aggregate_agree_on_pytest_failures(tmp_path_factory):
     # A dead worker in the one registered test: the known-flake entry must not hide it (#2781).
     cases = [("registered", 0, 0), ("unmatched", 1, 1), ("fixture", 1, 1), ("crash", 3, 1)]
+    # A failed run guard fails the shard and the gate, also when the only failed test is registered.
+    cases += [(f"registered, guard in {place}", 3, 1) for place in ("the failed worker", "another worker", "one process")]
     for case, expected, gated in cases:
         tmp_path = tmp_path_factory.mktemp("shard-workflow")
         workflow = _prepare_local_shard_workflow(tmp_path)

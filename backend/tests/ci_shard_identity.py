@@ -7,11 +7,13 @@ is the worst of the setup, call and teardown reports: error, failed, xpassed, xf
 A failed report also records its concise pytest exception message as ``failure_signature`` when available.
 
 With several processes (``pytest -n``, #2781) only the controller writes the file, from the reports of its
-workers. Two failures happen in a worker and do not reach the controller's exit status, so this plugin adds them:
+workers.
 
-* A worker that dies makes the run exit 3, also when xdist replaces the worker and no test is left to report.
-* The run guards of the test tree (stray processes, the real HOME, the host tmux) set the exit status of the
-  worker that they run in, and xdist drops it. The controller then exits 1, as a run on one process does.
+Two failures make the run exit 3. The shard step and the gate refuse 3, so no known-flake entry can hide them:
+
+* A worker dies, also when xdist replaces it and no test is left to report.
+* A run guard of the test tree fails (stray processes, the real HOME, the host tmux), in any process. A guard
+  sets the exit status 1, which a test failure also sets, and xdist drops the status of a worker.
 """
 from __future__ import annotations
 
@@ -75,6 +77,8 @@ def pytest_testnodedown(node, error):
 @pytest.hookimpl(wrapper=True)
 def pytest_sessionfinish(session):
     global _guard_output
+    # Clear the status of the tests, so that a status after all hooks (pytest_unconfigure) is a guard's.
+    session.config._shard_exit, session.exitstatus = session.exitstatus, 0
     if hasattr(session.config, "workerinput"):
         printed = io.StringIO()   # the guards print their reason; a worker's output is otherwise lost
         with contextlib.redirect_stdout(printed):
@@ -96,20 +100,22 @@ def pytest_sessionstart(session):
 def pytest_unconfigure(config):
     """Runs after every ``pytest_sessionfinish``; an exit status set here is still the process's."""
     session = getattr(config, "_shard_session", None)
-    if session is None:
+    if session is None or not hasattr(config, "_shard_exit"):
         return
+    guard_failed = bool(session.exitstatus)
+    session.exitstatus = config._shard_exit
     worker = getattr(config, "workerinput", None)
     if worker is not None:
-        # An exit status without a failed test comes from a run guard.
-        if session.exitstatus and not session.testsfailed and "guard_dir" in worker:
+        if guard_failed and "guard_dir" in worker:
             message = _guard_output.strip() or "a run guard of the test tree failed"
             Path(worker["guard_dir"], worker["workerid"]).write_text(message, encoding="utf-8")
         return
     if _guard_dir is not None:
         for report in sorted(Path(_guard_dir).iterdir()):
             print(f"worker {report.name}: {report.read_text(encoding='utf-8')}")
-            session.exitstatus = session.exitstatus or 1
+            guard_failed = True
         shutil.rmtree(_guard_dir, ignore_errors=True)
     if _crashed:
         print("a test worker died: " + "; ".join(_crashed))
+    if guard_failed or _crashed:
         session.exitstatus = 3
