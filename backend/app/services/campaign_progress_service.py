@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import or_, select
 
@@ -37,6 +37,11 @@ def classify_progress(
     # be attributed may still belong to a closed issue without a specific reason.
     uncertain = {key for key in closed if state_reasons.get(key) not in ("not_planned", "duplicate")} if unplaced_delivery else set()
     return CampaignProgress(done, remaining, closed - uncertain, uncertain)
+
+
+def naive_utc(value: datetime) -> datetime:
+    """The stored form of a time: UTC without a zone."""
+    return value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
 
 
 def team_lifetime(key: str):
@@ -76,21 +81,32 @@ def delivery_issue(row) -> IssueKey | None:
     return None
 
 
-async def delivery_evidence(db, team_key: str, issues: Collection[IssueKey], repositories: Collection[str]):
-    """Return recorded delivery times, done Work times, and unplaced delivery for these repositories."""
+async def delivery_evidence(db, team_key: str, issues: Collection[IssueKey], repositories: Collection[str],
+                            until: datetime | None = None):
+    """Return recorded delivery times, done Work times, and unplaced delivery for these repositories.
+
+    ``until`` is a finished campaign's end: a later delivery or done Work time does not count. A current campaign
+    passes none.
+    """
+    until = until and naive_utc(until)
     recorded: dict[IssueKey, datetime] = {}
     unplaced = False
     for fact in await delivery_rows(db, team_key, outcomes=("delivered",)):
         key = delivery_issue(fact)
+        at = fact.fact_time or fact.occurred_at
+        if until and at > until:
+            continue
         if key in issues:
-            at = fact.fact_time or fact.occurred_at
             recorded[key] = max(recorded.get(key, datetime.min), at)
         elif key is None:
             evidence = fact.context_snapshot or {}
             owner = evidence.get("repo_owner") or fact.repo_owner
             name = evidence.get("repo_name") or fact.repo_name
             unplaced |= not (owner and name) or f"{owner}/{name}".lower() in repositories
-    return recorded, await done_work_times(db, team_key), unplaced
+    done = await done_work_times(db, team_key)
+    if until:
+        done = {key: at for key, at in done.items() if at <= until}
+    return recorded, done, unplaced
 
 
 async def done_work_times(db, team_key: str) -> dict[IssueKey, datetime]:
