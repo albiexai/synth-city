@@ -29,9 +29,8 @@ def link(number: int, **columns) -> ConversationLink:
 
 @pytest_asyncio.fixture
 async def sessions(tmp_path):
-    url, options, schema = os.environ.get("SYNTH_CITY_TEST_POSTGRES_URL", ""), {}, f"chat_{uuid4().hex}"
-    if url:
-        options = {"connect_args": {"server_settings": {"search_path": schema}}}
+    url, schema = os.environ.get("SYNTH_CITY_TEST_POSTGRES_URL", ""), f"chat_{uuid4().hex}"
+    options = {"connect_args": {"server_settings": {"search_path": schema}}} if url else {}
     engine = create_async_engine(url or f"sqlite+aiosqlite:///{tmp_path}/chat.db", hide_parameters=True, **options)
     if not url:
         event.listen(engine.sync_engine, "connect", lambda connection, _: configure_sqlite_connection(connection))

@@ -2666,13 +2666,13 @@ async def test_supervisor_writer_reservations_arrive_with_their_live_writer_inde
 @pytest.mark.asyncio
 async def test_conversation_tables_and_chat_revision_reach_an_older_database():
     """#2739: a database from before v4.7 gets the five tables, and a session that was there has no chat."""
-    tables = {f"conversation_{name}" for name in ("links", "link_codes", "messages", "parts", "confirmations")}
+    tables = [f"conversation_{name}" for name in ("confirmations", "parts", "messages", "link_codes", "links")]
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with engine.connect() as conn:
             await conn.run_sync(Base.metadata.create_all)
-            for table in ("confirmations", "parts", "messages", "link_codes", "links"):
-                await conn.execute(text(f"DROP TABLE conversation_{table}"))
+            for table in tables:
+                await conn.execute(text(f"DROP TABLE {table}"))
             await conn.execute(text("ALTER TABLE supervisor_sessions DROP COLUMN chat_revision"))
             await conn.execute(text(
                 "INSERT INTO supervisor_sessions (id, actor_id, owner_user_id, preset_id, scope_id, provider, state, "
@@ -2682,7 +2682,7 @@ async def test_conversation_tables_and_chat_revision_reach_an_older_database():
                 await conn.run_sync(Base.metadata.create_all)
                 await _run_sqlite_compat_migrations(conn)
             present = set((await conn.scalars(text("SELECT name FROM sqlite_master WHERE type = 'table'"))).all())
-            assert tables <= present
+            assert set(tables) <= present
             assert (await conn.execute(text("SELECT id, chat_revision FROM supervisor_sessions"))).all() == [(4, None)]
     finally:
         await engine.dispose()
