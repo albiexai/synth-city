@@ -35,6 +35,7 @@ from app.services.codex_config_service import CodexConfigService
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.github_client import GithubUserProfile, github_client
 from app.services.providers import launch_options
+from app.services.user_sessions import create_session
 from sqlalchemy import delete, select
 from tests.agent_teams.test_terminal_revision_reconciliation import seed
 from tests.factory.test_factory_context_keys import add_team, record
@@ -597,13 +598,23 @@ async def test_public_liveness_and_protected_reads(read_client, user_store, sign
 
 
 @pytest.mark.asyncio
-async def test_anonymous_read_401_everywhere_but_public(read_client):
+async def test_anonymous_read_401_everywhere_but_public(read_client, user_store, signin_config):
+    # A local session on another computer is refused like nobody (SI-A3). The client's Host is not local.
+    signin_config.signin_required = True
+    async with user_store.begin() as db:
+        admin = await seed_user(db, "local-admin", "admin")
+        local_session = {"X-Synth-City-User-Session": await create_session(db, admin.id, "browser", None, method="local")}
     effects = []
     with _record_external_effects(effects):
         for (method, path), authority in READ_AUTHORITY.items():
             if authority in {"user", "admin", "admin_or_team_director", "agent_or_user"}:
-                response = await read_client.request(method, re.sub(r"\{[^}]+\}", "0", path))
+                url = re.sub(r"\{[^}]+\}", "0", path)
+                response = await read_client.request(method, url)
                 assert response.status_code == 401, (method, path, response.status_code)
+                response = await read_client.request(method, url, headers=local_session)
+                assert response.status_code == 401, (method, path, response.status_code)
+                if method != "HEAD":
+                    assert response.json()["detail"] == "local_session_requires_local_request", path
     assert effects == []
 
 
