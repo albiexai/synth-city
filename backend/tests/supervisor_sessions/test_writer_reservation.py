@@ -297,7 +297,7 @@ async def test_release_by_reference_leaves_other_rows(env):
 
 @pytest.fixture
 def waiting(monkeypatch):
-    """The clock moves only by the pauses between two tries."""
+    """The clock moves only by the pauses, and by 0.2 seconds for each try."""
     state = SimpleNamespace(now=100.0, tries=[], kinds=[])
 
     async def pause(seconds):
@@ -306,6 +306,7 @@ def waiting(monkeypatch):
 
     async def attempt():
         state.tries.append(state.now)
+        state.now += 0.2
         if state.kinds:
             kind = state.kinds.pop(0)
             raise writer.WriterBusy(kind)
@@ -322,7 +323,7 @@ async def test_waiting_ends_after_twelve_seconds(waiting):
     with pytest.raises(writer.WriterBusy) as busy:
         await writer.wait_for_chat(waiting.attempt)
     assert busy.value.kind == "chat"
-    assert (waiting.tries[0], waiting.tries[-1]) == (100.0, 112.0)
+    assert (waiting.tries[0], waiting.tries[-1]) == (100.0, pytest.approx(112.0))
 
 
 @pytest.mark.parametrize(("kinds", "tries"), [
