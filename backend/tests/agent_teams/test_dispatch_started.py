@@ -314,11 +314,12 @@ async def test_tmux_timeout_keeps_the_workspace_and_is_not_sent_again(
     factory, monkeypatch, tmp_path, notice, trust_changed,
 ):
     await _prepare_real_launch(factory, monkeypatch, tmp_path)
-    names, leases = _fake_tmux(monkeypatch, "timeout", trust_changed=trust_changed), []
+    names, leases, results = _fake_tmux(monkeypatch, "timeout", trust_changed=trust_changed), [], []
 
     async def launch(*args):
         leases.append((await factory.seen()).lease)
-        return await agent_team_service.launch(*args)
+        results.append(await agent_team_service.launch(*args))
+        return results[-1]
 
     async def broken_notice(db, *_args, **_kwargs):
         if notice == "fails":
@@ -342,8 +343,8 @@ async def test_tmux_timeout_keeps_the_workspace_and_is_not_sent_again(
         assert (entry.launch_id, entry.status, entry.block_code) == (
             state.item.launch_id, "failed", "launch_outcome_unknown")
         assert (entry.session_name, entry.tmux_target) == (names[0], None)
-        # The launch dialog shows the name and the message, not the error.
-        assert entry.message == ("Workspace trust prepared. " if trust_changed else "") + (
+        # The launch dialog shows the name and the message of the result, not its error.
+        assert results[0].items[0].message == entry.message == ("Workspace trust prepared. " if trust_changed else "") + (
             f"tmux new-session timed out. The session {names[0]} can be running. Check it before you launch again.")
         # The lease has no process on record. So no later step gives it back by itself, also not after the time limit.
         lease = await db.get(GithubWorkspace, state.lease.id)
