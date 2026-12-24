@@ -1,1 +1,6 @@
 # SI-C1: Mail API. Test files that still run with sign-in off. Paths are relative to backend/.
+tests/agent_mail/test_api.py
+tests/agent_mail/test_capability_tokens.py
+tests/agent_mail/test_issue_difficulty.py
+tests/agent_mail/test_lease_token_redaction.py
+tests/agent_mail/test_session_closure.py

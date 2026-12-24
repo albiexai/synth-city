@@ -1,1 +1,7 @@
 # SI-C3: Factory reads. Test files that still run with sign-in off. Paths are relative to backend/.
+tests/factory/test_factory_api.py
+tests/factory/test_factory_authority.py
+tests/factory/test_factory_fixtures.py
+tests/factory/test_factory_milestone_states.py
+tests/factory/test_factory_pinned_campaign_snapshot.py
+tests/factory/test_shared_reads.py

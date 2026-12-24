@@ -1,1 +1,9 @@
 # SI-C4: Factory campaigns and audit. Test files that still run with sign-in off. Paths are relative to backend/.
+tests/factory/test_factory_audit_metrics.py
+tests/factory/test_factory_campaign_bottlenecks.py
+tests/factory/test_factory_campaign_health.py
+tests/factory/test_factory_campaign_page.py
+tests/factory/test_factory_campaign_repository_view.py
+tests/factory/test_waiting_on_verifying.py
+tests/test_audit_via.py
+tests/test_operations_health.py
