@@ -79,6 +79,7 @@ from app.models.database import (
 )
 from app.models.schemas import FactoryMetricSample
 from app.services.campaign_cost_service import CampaignCost, campaign_cost
+from app.services import campaign_membership
 from app.services import campaign_progress_service as progress
 from app.services.campaign_progress_service import team_lifetime as _lifetime
 from app.services import campaign_record_service as campaigns
@@ -987,34 +988,19 @@ class _ScopeMeasures:
 _READ = object()  # #1685: a reader not given the build's coverage marker reads it itself
 
 
-def _latest_departures(membership, as_of):
-    return {
-        _identity(departure.repo, departure.issue_number): departure
-        for departure in sorted(membership.departures, key=lambda entry: _naive_utc(entry.at))
-        if _naive_utc(departure.at) <= as_of
-    }
-
-
-def _campaign_readmissions(membership, collected, as_of, observed):
-    """Resolve later admissions only against a readable selector at the cutoff."""
-    departures = _latest_departures(membership, as_of)
+def _campaign_readmissions(membership, collected, as_of, observed, by_milestone):
+    """Count a deferred issue again by the shared rule (DP-C3a). ``observed`` is when this GitHub read began."""
     readable = {row.repo.lower() for row in membership.repositories if row.complete}
-    readmitted, unverified = set(), set()
-    for item_id, issue in collected.item_identity.items():
-        departure = departures.get(issue)
-        if departure is None or departure.outcome != "deferred" or item_id in collected.unstable_items:
-            continue
-        if departure.work_item_id == item_id:
-            continue
-        admitted_at = collected.item_created[item_id]
-        if not _naive_utc(departure.at) < admitted_at <= as_of:
-            continue
-        if departure.work_item_id is None or observed > as_of or issue[0] not in readable:
-            unverified.add(issue)
-        elif issue in membership.departures_matching_selector:
-            readmitted.add(issue)
-    restored = [membership.departures_matching_selector[key] for key in sorted(readmitted)]
-    return replace(membership, members=[*membership.members, *restored]), readmitted, unverified
+    selected = {repo: {number for name, number in membership.departures_matching_selector if name == repo}
+                for repo in readable}
+    departed = campaign_membership.latest_departures(membership.departures, as_of)
+    admissions = [(issue, item_id, collected.item_created[item_id])  # admission times only for issues that left
+                  for item_id, issue in collected.item_identity.items()
+                  if issue in departed and item_id not in collected.unstable_items]
+    result = campaign_membership.membership(membership.departures, admissions, selected,
+                                            observed_at=observed, cutoff=as_of, by_milestone=by_milestone)
+    restored = [membership.departures_matching_selector[key] for key in sorted(result.returned)]
+    return replace(membership, members=[*membership.members, *restored]), result.returned, result.unverified
 
 
 async def _measure_scope(db, campaign, membership, coverage, as_of, observed, collected,
@@ -1070,7 +1056,7 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
                        reasons=["delivery_identity_unknown"], coverage="unavailable" if unavailable else "partial",
                        unknown=len(campaign_progress.uncertain))
 
-    still_deferred = {issue for issue, departure in _latest_departures(membership, as_of).items()
+    still_deferred = {issue for issue, departure in campaign_membership.latest_departures(membership.departures, as_of).items()
                       if departure.outcome == "deferred" and issue not in readmitted
                       and not any(_naive_utc(departure.at) <= closed_at <= as_of
                                   for closed_at in (*facts.delivered.get(issue, ()), *facts.undelivered.get(issue, ())))}
@@ -1215,7 +1201,8 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     only = None if repository is None else repository.lower()
     collected = await retro_attempt_collector.collect_team_attempts(
         db, campaign.preset_id, campaign_start=started, as_of=as_of, team_context_key=campaign.team_context_key)
-    membership, readmitted, unverified_readmissions = _campaign_readmissions(membership, collected, as_of, observed)
+    membership, readmitted, unverified_readmissions = _campaign_readmissions(
+        membership, collected, as_of, observed, campaigns.parse_selector(campaign.selector).kind == "milestone")
     coverage = await upgrade.recorded_coverage(db, campaign)
     # #1685: the team lifetime's PR facts are read once; the recorded facts, every merge time and friction share them
     pull_rows = await _pull_fact_rows(db, campaign.team_context_key)
