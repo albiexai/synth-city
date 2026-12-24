@@ -1,9 +1,11 @@
 """DP-D4b: what the audit events prove about the pull requests of an issue, also after its team is gone."""
 from datetime import datetime, timedelta
 
+import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import event, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
@@ -11,6 +13,7 @@ from app.models.database import AgentTeamPreset, FactoryAuditEvent, GithubWorkIt
 from app.services import delivery_records as records
 from app.services import factory_audit_service as audit
 from app.services.delivery_records import PullOutcome
+from app.services.github_client import GithubClient
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
@@ -89,20 +92,32 @@ async def _supersede(store, item_id, pull):
                 "outcome": "superseded", "superseding_pr_number": pull, "merge_commit_sha": OTHER_SHA})
 
 
-async def _outcome(db, pull, outcome, repository="acme/app"):
-    """The event that DP-D4b2 (#2830) writes after it read a pull request."""
-    owner, name = repository.split("/")
-    artifact = f"{repository}/pull/{pull}"
-    await audit.record_event(
-        db, event_kind="delivery_commit", source="fixture", occurred_at=datetime.utcnow(), actor=SCHEDULER,
-        fact_time=outcome.merged_at, operation_id=f"delivery_commit:{artifact}", after_values={"outcome": outcome.state},
-        context_snapshot={"repo_owner": owner, "repo_name": name, "issue_number": 40, "pr_number": pull,
-                          "artifact": artifact, "merge_commit_sha": outcome.merge_commit_sha})
-
-
-async def _save(store, pull, outcome, repository="acme/app"):
+async def _save(store, pull, outcome, repository="acme/app", number=40):
     async with store.begin() as db:
-        await _outcome(db, pull, outcome, repository)
+        await records.store_pull_outcome(db, repository, number, pull, outcome)
+
+
+def _answer(**changes):
+    """GitHub's answer for the merged pull request 7."""
+    return {"number": 7, "state": "closed", "merged": True, "merged_at": "2026-01-01T00:00:00Z",
+            "merge_commit_sha": SHA, "base": {"repo": {"full_name": "Acme/App"}}, **changes}
+
+
+async def _read(answer):
+    def respond(request):
+        assert (request.url.path, request.headers["authorization"]) == ("/repos/acme/app/pulls/7", "Bearer fixture")
+        if isinstance(answer, Exception):
+            raise answer
+        return answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="https://api.github.com") as http:
+        return await records.read_pull_outcome(GithubClient(http=http, token=""), "acme/app", 7, token="fixture")
+
+
+async def _stored(store):
+    async with store() as db:
+        return (await db.scalars(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.event_kind == "delivery_commit"))).all()
 
 
 async def _delivered(store, issue=ISSUE):
@@ -226,6 +241,107 @@ async def test_closed_unmerged_pull_is_no_candidate(store):
     assert await _delivered(store) == ()
 
 
+@pytest.mark.parametrize(("answer", "outcome"), [
+    pytest.param(_answer(), MERGED, id="merged"),
+    # GitHub keeps the commit of its last test merge on a pull request that was closed without a merge.
+    pytest.param(_answer(merged=False, merged_at=None), CLOSED, id="closed without a merge"),
+])
+async def test_read_outcome_settles_its_candidate(store, tmp_path, answer, outcome):
+    await _fact(store, await _item(store, pull=7), "unknown", "closed_unproven")
+    assert await _read(answer) == outcome
+    assert await _stored(store) == [] and await _candidates(store) == {7}
+    await _save(store, 7, await _read(answer))
+    await _delete_teams(store)
+    engine, restarted = await _store(tmp_path / "records.db")
+    for reader in (store, store, restarted):
+        assert await _candidates(reader) == frozenset()
+        assert [(each.pr_number, each.merge_commit_sha, each.merged_at) for each in await _delivered(reader)] == (
+            [(7, SHA, JANUARY)] if outcome is MERGED else [])
+    await engine.dispose()
+
+
+async def test_unreadable_and_open_are_not_stored(store):
+    await _fact(store, await _item(store, pull=7), "unknown", "closed_unproven")
+    closed = {"merged": False, "merged_at": None}
+    without_time = _answer(merged=False)
+    del without_time["merged_at"]
+    unreadable = {
+        "another pull request": _answer(number=8),
+        "a number that is not an integer": _answer(number=7.0),
+        "another repository": _answer(base={"repo": {"full_name": "Acme/Other"}}),
+        "another repository, closed": _answer(base={"repo": {"full_name": "Acme/Other"}}, **closed),
+        "no repository": _answer(base={"repo": None}),
+        "no base": _answer(base=None),
+        "merged is not true": _answer(merged=1),
+        "merged is not known": _answer(merged=None),
+        "merged without a time": _answer(merged_at=None),
+        "merged at an unreadable time": _answer(merged_at="yesterday"),
+        "merged without a commit": _answer(merge_commit_sha=None),
+        "merged with a short commit": _answer(merge_commit_sha=SHA[:12]),
+        "merged and open": _answer(state="open"),
+        "closed, merged is not known": _answer(merged=None, merged_at=None),
+        "closed, not merged, with a merge time": _answer(merged=False),
+        "closed, without the merge time field": without_time,
+        "an unknown state": _answer(state="locked", **closed),
+        "not found": httpx.Response(404, json={"message": "Not Found"}),
+        "a renamed repository": httpx.Response(301, json={}, headers={"location": "https://api.github.com/x"}),
+        "a server error": httpx.Response(502),
+        "no JSON": httpx.Response(200, text="<html>"),
+        "a list": httpx.Response(200, json=[_answer()]),
+        "no connection": httpx.ConnectError("refused"),
+        "a rate limit": httpx.Response(403, json={}, headers={"retry-after": "60"}),  # the last one: it stops the token
+    }
+    outcomes = {name: await _read(answer) for name, answer in unreadable.items()}
+    assert {name: each for name, each in outcomes.items() if each != PullOutcome("unreadable", None, None)} == {}
+    outcomes["incomplete: no commit"] = PullOutcome("merged", None, JANUARY)
+    outcomes["incomplete: a short commit"] = PullOutcome("merged", SHA[:12], JANUARY)
+    outcomes["incomplete: no time"] = PullOutcome("merged", SHA, None)
+    outcomes["open"] = PullOutcome("open", None, None)
+    for name, outcome in outcomes.items():
+        await _save(store, 7, outcome)
+        assert await _stored(store) == [], name
+    assert await _candidates(store) == {7} and await _delivered(store) == ()
+
+
+async def test_open_pull_does_not_show_its_test_merge():
+    assert await _read(_answer(state="open", merged=False, merged_at=None)) == PullOutcome("open", None, None)
+
+
+async def test_outcome_is_stored_once(store, monkeypatch):
+    for number in (40, 41):
+        await _fact(store, await _item(store, pull=7, number=number), "unknown", "closed_unproven")
+    find = audit.find_by_operation
+
+    async def lose_the_race(db, key):
+        found = await find(db, key)
+        monkeypatch.setattr(audit, "find_by_operation", find)
+        await _save(store, 7, MERGED)
+        return found
+
+    # Another writer commits the first event between the lookup and the insert. The loser gets an error, not a copy.
+    monkeypatch.setattr(audit, "find_by_operation", lose_the_race)
+    with pytest.raises(IntegrityError):
+        await _save(store, 7, MERGED)
+    first, = await _stored(store)
+    assert first.operation_id == "delivery_commit:acme/app/pull/7"
+    # A repeat, also with GitHub's spelling, in one transaction, or for another issue of the pull request.
+    async with store.begin() as db:
+        for repository, number in (("Acme/App", 40), ("acme/app", 40), ("acme/app", 41)):
+            await records.store_pull_outcome(db, repository, number, 7, MERGED)
+    # The first observation stays. Another outcome is a conflict that the caller sees.
+    with pytest.raises(audit.ReplayConflictError):
+        await _save(store, 7, CLOSED)
+    assert [each.id for each in await _stored(store)] == [first.id]
+    for number in (40, 41):
+        record, = await _delivered(store, ("acme/app", number))
+        assert (record.pr_number, record.merge_commit_sha, record.merged_at) == (7, SHA, JANUARY)
+    await _save(store, 8, CLOSED)
+    with pytest.raises(audit.ReplayConflictError):
+        await _save(store, 8, MERGED)
+    assert [each.after_values for each in await _stored(store)] == [
+        {"outcome": "merged"}, {"outcome": "closed_unmerged"}]
+
+
 async def test_issue_without_a_factory_pull_has_none(store):
     await _fact(store, await _item(store), "unknown", "closed_unproven")
     await _fact(store, await _item(store, pull=7, repository="Acme/Other"), "unknown", "closed_unproven")
@@ -283,7 +399,7 @@ async def test_rolled_back_event_does_not_hide_a_later_one(store, monkeypatch, i
         # The second reader starts first. While it reads, the writer puts its own open event into the index.
         await _save(store, 2, CLOSED)
     async with store() as writer:
-        await _outcome(writer, 7, MERGED)
+        await records.store_pull_outcome(writer, *ISSUE, 7, MERGED)
         read, started = records._read_after, False
 
         async def read_slowly(*args):
