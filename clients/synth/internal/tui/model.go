@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -173,6 +175,7 @@ type model struct {
 	tokenNotice          tokenNoticer
 	tokenSaid            bool // the "token is ignored" notice was shown in this run
 	signIn               *signInPanel
+	redeeming            sync.RWMutex // held while a local code is redeemed
 	account              string
 	inbox                *inboxPanel
 	supervisor           *supervisorPanel
@@ -937,7 +940,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.ColorProfileMsg:
 		setColourProfile(lipgloss.Complete(msg.Profile))
 	case tea.PasteMsg:
-		if m.search != nil && !m.overlayHidden {
+		switch p := m.signIn; {
+		case p != nil: // a pasted code must not reach the finder under the panel
+			if p.phase == "local" {
+				p.typed = append(p.typed, []rune(strings.TrimSpace(msg.Content))...)
+			}
+		case m.search != nil && !m.overlayHidden:
 			m.search.typeText(msg.Content)
 		}
 	case tea.KeyPressMsg:
@@ -969,6 +977,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveComments(msg)
 	case signInStarted:
 		cmd = m.receiveSignInStarted(msg, now)
+	case signInChoice:
+		m.receiveSignInChoice(msg)
 	case signInTick:
 		cmd = m.receiveSignInTick(msg, now)
 	case signInPolled:
