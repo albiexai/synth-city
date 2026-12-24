@@ -92,6 +92,30 @@ async def test_cannot_delete_the_last_director(user_client, user_store):
     assert refusal(response) == (409, "last_team_director")
 
 
+async def test_director_changes_are_committed_before_the_answer(user_client, user_store):
+    """A client reads the list again at once. Another connection must see the change when the answer starts."""
+    async with user_store.begin() as db:
+        director = await seed_user(db, "director")
+        added = await seed_user(db, "added")
+        team = await seed_directed_team(db, director)
+    app, seen = user_client._transport.app, []
+
+    async def observed(scope, receive, send):
+        async def at_answer(message):
+            if message["type"] == "http.response.start":
+                async with user_store() as db:
+                    seen.append((message["status"], sorted(await db.scalars(select(TeamDirector.user_id)))))
+            await send(message)
+
+        await app(scope, receive, at_answer)
+
+    user_client._transport.app = observed
+    path = f"{PRESETS}/{team.id}/directors"
+    await user_client.post(path, headers=acting_as(director.id), json={"user_id": added.id})
+    await user_client.delete(f"{path}/{added.id}", headers=acting_as(director.id))
+    assert seen == [(201, [director.id, added.id]), (204, [director.id])]
+
+
 @pytest.mark.parametrize("remove_user", [False, True])
 async def test_concurrent_deletions_leave_one_director(user_client, user_store, remove_user):
     async with user_store.begin() as db:

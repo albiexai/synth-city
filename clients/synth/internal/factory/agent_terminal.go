@@ -2,9 +2,11 @@ package factory
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"time"
@@ -15,6 +17,9 @@ import (
 
 var nativeTarget = regexp.MustCompile(`^[\pL\pN_-][\pL\pN_ -]*:[0-9]+\.[0-9]+$`)
 var grantToken = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// ErrTerminalRefused says that the factory closed a bridge terminal because it does not allow it.
+var ErrTerminalRefused = errors.New("The factory refused this terminal. Open it again.")
 
 func validBridgeTarget(target, pane string) bool {
 	return target == "" || target == pane || nativeTarget.MatchString(target)
@@ -86,10 +91,59 @@ var relayOutput = websocket.Codec{Unmarshal: func(data []byte, kind byte, out an
 	return errors.New("invalid Agent Bridge terminal frame")
 }}
 
+// ReadOutput reads frames itself: the library's codec reports every close as io.EOF and drops
+// its code. Only one goroutine reads a relayStream.
 func (s *relayStream) ReadOutput() ([]byte, error) {
-	var data []byte
-	err := relayOutput.Receive(s.conn, &data)
-	return data, err
+	for {
+		frame, err := s.conn.NewFrameReader()
+		if err != nil {
+			return nil, err
+		}
+		var header []byte
+		if r := frame.HeaderReader(); r != nil {
+			if header, err = io.ReadAll(r); err != nil {
+				return nil, err
+			}
+		}
+		next, err := s.conn.HandleFrame(frame) // the library's frame checks and pong
+		if err == io.EOF && refusal(header, frame) {
+			return nil, ErrTerminalRefused
+		}
+		if err != nil {
+			return nil, err
+		}
+		if next == nil {
+			continue // a ping or a pong
+		}
+		data, err := io.ReadAll(io.LimitReader(next, int64(s.conn.MaxPayloadBytes)+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > s.conn.MaxPayloadBytes {
+			return nil, websocket.ErrFrameTooLarge
+		}
+		var out []byte
+		err = relayOutput.Unmarshal(data, next.PayloadType(), &out)
+		return out, err
+	}
+}
+
+// refusal says that a valid close frame carries a code with which the factory refuses a terminal:
+// access ended, not allowed or pane not found. It reads the code only: the reason is server text.
+func refusal(header []byte, payload io.Reader) bool {
+	// Final, unmasked, no reserved bit, and a payload of 2 to 125 bytes.
+	if len(header) != 2 || header[0] != 0x80|websocket.CloseFrame || header[1] < 2 || header[1] > 125 {
+		return false
+	}
+	var code [2]byte
+	if _, err := io.ReadFull(payload, code[:]); err != nil {
+		return false
+	}
+	switch binary.BigEndian.Uint16(code[:]) {
+	case 4401, 4403, 4404:
+		return true
+	}
+	return false
 }
 
 func (s *relayStream) WriteInput(data []byte) error {

@@ -136,6 +136,19 @@ func TestCampaignDecodeKeepsTheIDAndTheLists(t *testing.T) {
 	}
 }
 
+// Issue numbers are unique only within a repository, so a row needs both.
+func TestCampaignDecodeKeepsTheRepositoryOfNextRows(t *testing.T) {
+	row := decodeCampaign(campaignWire(t, map[string]any{"dispatch_order": []any{
+		map[string]any{"issue_number": 7, "repository": "octo/app"},
+		map[string]any{"issue_number": 7, "repository": "octo/\x1b[2Jdocs"},
+		map[string]any{"issue_number": 8}, // an older answer can omit it
+	}}), Team{ID: 4, Name: "Launch"})
+	want := []QueuedIssue{{Number: 7, Repository: "octo/app"}, {Number: 7, Repository: "octo/docs"}, {Number: 8}}
+	if row.Err != nil || !reflect.DeepEqual(row.Next, want) {
+		t.Fatalf("next %#v, %v", row.Next, row.Err)
+	}
+}
+
 func TestCampaignVisibility(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

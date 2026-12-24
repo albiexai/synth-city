@@ -17,10 +17,11 @@ from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkItem, 
 from app.models.github_work_progress_schemas import (
     GithubPublicationObservation, GithubWorkProgressResponse, GithubWorkRemainingView,
 )
-from app.services.agent_team_campaign_service import AgentTeamCampaignService, BacklogIssue, BacklogObservation
+from app.services.agent_team_campaign_service import AgentTeamCampaignService
 from app.services.agent_team_summary_service import AgentTeamSummaryService
 from app.services.campaign_record_service import start
 from app.services.factory_audit_service import derive_actor
+from tests.agent_teams.test_agent_team_campaign import cache_backlog
 
 
 BACKLOG_START = datetime(2026, 10, 12, 12, tzinfo=timezone.utc)
@@ -133,9 +134,8 @@ async def _service(db, w):
     for scope in await campaign._scopes(db, preset_id=w.team):
         name = scope.repo_name
         read_at = 0 if name == "a1" else 40
-        campaign._cache[campaign._key(scope)] = BacklogObservation(read_at,
-            tuple((number, BacklogIssue("open", f"Issue {number}", ())) for number in backlog[name]),
-            BACKLOG_START + timedelta(seconds=read_at))
+        cache_backlog(campaign, scope, backlog[name], read_at=read_at,
+                      observed_at=BACKLOG_START + timedelta(seconds=read_at))
     actors = {w.items[2]: "owner", w.items[3]: "reviewer", w.items[4]: "leader", w.items[5]: "owner",
               w.items[6]: "controller", w.items[8]: "owner", w.items[9]: "owner"}
     return AgentTeamSummaryService(progress=_Progress(actors), attention=_Attention(_actions(w)), campaign=campaign)
