@@ -428,8 +428,26 @@ class GithubClient:
             raise GithubClientResponseError("GitHub campaign pagination was inconsistent")
         return issues
 
+    async def label_exists(self, owner: str, repo: str, name: str) -> bool:
+        """#2676: whether the repository has this label. GitHub also answers 404 for an unreadable repository."""
+        endpoint = f"/repos/{owner}/{repo}/labels/{quote(name, safe='')}"
+        client = self._client()
+        try:
+            response = await client.get(endpoint, headers=self._headers(), follow_redirects=False)
+            if response.status_code == 404:
+                return False
+            github_rate_limit_service.raise_for_status(response)
+            self._require_expected_response(response, endpoint=endpoint, label="label")
+            found = self._json_object(response, "label").get("name")
+            if not isinstance(found, str) or found.casefold() != name.casefold():
+                raise GithubClientResponseError("GitHub label identity was invalid")
+            return True
+        finally:
+            if self._http is None:
+                await client.aclose()
+
     async def list_label_issues(self, owner: str, repo: str, label: str) -> list[dict]:
-        """#1242: every issue carrying ``label`` in all states, across pages; pull requests are left out."""
+        """#1242:every issue carrying ``label`` in all states, across pages; pull requests are left out."""
         values = await self._campaign_list(f"/repos/{owner}/{repo}/issues",
             {"labels": label, "state": "all", "per_page": "100"})
         issues = [value for value in values if "pull_request" not in value]
