@@ -197,10 +197,13 @@ def _key_file(tmp_path, text=KEY + "\n", mode=0o600):
 
 
 def _commands_api(stub, *arguments, base_url=None):
+    env = {name: value for name, value in os.environ.items() if name.lower() not in ("http_proxy", "no_proxy")}
+    env["BASE_URL"] = base_url or stub.url + "/api/v1"
+    if arguments:
+        env["http_proxy"] = "http://127.0.0.1:9"  # a request with the key must not go to a proxy
     # -x: a trace must not print the key either.
     return subprocess.run(["bash", "-x", str(ROOT / "backend" / "test_commands_api.sh"), *arguments],
-                          env={**os.environ, "BASE_URL": base_url or stub.url + "/api/v1"},
-                          capture_output=True, text=True, timeout=60)
+                          env=env, capture_output=True, text=True, timeout=60)
 
 
 @pytest.mark.parametrize("signin,with_file", [(True, True), (True, False), (False, False)])

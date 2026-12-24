@@ -40,10 +40,10 @@ read_operator_token() {
   fi
 }
 
-# curl, with the key on standard input when there is one.
+# curl, with the key on standard input when there is one. A loopback request with the key never goes to a proxy.
 operator_curl() {
   if [[ -n $operator_token ]]; then
-    curl --disable --header @- "$@" <<<"X-Synth-City-Operator-Token: $operator_token"
+    curl --disable --noproxy localhost,127.0.0.1,::1 --header @- "$@" <<<"X-Synth-City-Operator-Token: $operator_token"
   else
     curl "$@"
   fi
