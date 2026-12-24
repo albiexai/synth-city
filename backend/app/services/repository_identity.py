@@ -1,0 +1,117 @@
+"""Which names are one repository (#2688).
+
+The factory's records have only the name that a repository had then. GitHub's number for it never changes, so names
+with the same number are one repository. A name that had two numbers belongs to nobody: records under it can be those
+of either repository, so they never prove anything. They can only make a dependency wait.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+import httpx
+from sqlalchemy import false, func, or_, select
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.database import GithubRepositoryName, GithubWorkItem, TeamGithubScope
+from app.services.delivery_records import recorded_issues
+from app.services.github_client import GithubClient, GithubClientResponseError, is_repository_name
+from app.services.github_rate_limit_service import GithubRateLimited
+from app.services.operations_health_service import operations_health_service
+
+_RECHECK = timedelta(hours=1)
+
+
+@dataclass(frozen=True)
+class Aliases:
+    names: frozenset[str]  # all of this one repository; its records are under each of them
+    unresolved: frozenset[str]  # nobody can say whose they are; also the name itself while it has no number
+
+
+async def _names(db: AsyncSession) -> tuple[set[str], set[str], dict]:
+    """The names of current scopes, the names in delivery events, and what GitHub said about each name."""
+    scopes = await db.execute(select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name))
+    known = (await db.execute(select(
+        GithubRepositoryName.name, GithubRepositoryName.repository_id, GithubRepositoryName.conflict,
+        GithubRepositoryName.checked_at))).all()
+    return ({f"{owner}/{name}".lower() for owner, name in scopes},
+            {repository for repository, _ in await recorded_issues(db)}, {row.name: row for row in known})
+
+
+async def aliases(db: AsyncSession, repository: str, repository_id: int | None) -> Aliases:
+    """The names of a repository that GitHub calls ``repository`` now. ``repository_id``: its number, when known."""
+    name = repository.lower()
+    scopes, recorded, known = await _names(db)
+    numbers = {each: row.repository_id for each, row in known.items()
+               if row.repository_id is not None and not row.conflict}
+    number = repository_id if repository_id is not None else numbers.get(name)
+    names = {each for each, own in numbers.items() if own == number}
+    unresolved = (scopes | recorded | known.keys()) - numbers.keys()
+    if name in known and known[name].conflict or numbers.get(name, number) != number:
+        unresolved.add(name)  # the records under it can be those of another repository
+    else:
+        names.add(name)
+    return Aliases(frozenset(names), frozenset(unresolved))
+
+
+async def has_unresolved_record(db: AsyncSession, found: Aliases, issue_number: int) -> bool:
+    """Whether the factory has a record of an issue with this number that perhaps belongs to the repository."""
+    names = found.unresolved - found.names
+    if any(number == issue_number and repository in names for repository, number in await recorded_issues(db)):
+        return True
+    rows = await db.execute(select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name).join(
+        GithubWorkItem, GithubWorkItem.scope_id == TeamGithubScope.id).where(
+        GithubWorkItem.issue_number == issue_number))
+    return any(f"{owner}/{name}".lower() in names for owner, name in rows)
+
+
+async def refresh_names(db: AsyncSession, client: GithubClient, *, limit: int = 5) -> None:
+    """Ask GitHub about at most ``limit`` names. ``db`` must have no pending writes: this commits.
+
+    Without a number a name is asked again after an hour, and so is the name of a current scope.
+    """
+    now = datetime.utcnow()
+    scopes, recorded, known = await _names(db)
+    await db.commit()  # no request runs in a transaction
+    before = {name for name, row in known.items() if row.conflict}
+    due = sorted((scopes | recorded) - known.keys(), key=lambda name: (name not in scopes, name))
+    old = sorted((row for row in known.values() if row.checked_at <= now - _RECHECK), key=lambda row: row.checked_at)
+    due += [row.name for row in old if row.repository_id is None]
+    due += [row.name for row in old if row.repository_id is not None and row.name in scopes]
+    current: dict[str, str | None] = {}
+    for name in [name for name in due if is_repository_name(name)][:limit]:
+        try:
+            answer = await client.resolve_repository(*name.split("/"))
+        except (GithubRateLimited, httpx.TransportError):
+            break  # this says nothing about the name
+        except (GithubClientResponseError, httpx.HTTPStatusError):
+            answer = None  # not stored as a fault: the name only stays without a number, or keeps the one it has
+        number = answer[0] if answer else None
+        await _learn(db, name, number, now)
+        if answer:
+            current[name] = answer[1]
+            if answer[1].lower() != name:
+                await _learn(db, answer[1].lower(), number, now)
+        await db.commit()
+    after = set((await db.scalars(select(GithubRepositoryName.name).where(GithubRepositoryName.conflict))).all())
+    await db.commit()
+    # A conflict is reported once, when it is found. Later the name says nothing about the scope that watches it.
+    for name in after & before:
+        if (current.get(name) or name).lower() == name:
+            current.pop(name, None)
+    await operations_health_service.record_repository_names(current | dict.fromkeys(after - before))
+
+
+async def _learn(db: AsyncSession, name: str, number: int | None, now: datetime) -> None:
+    """Store an answer in one statement. The first number stays, and another one is a conflict for ever."""
+    table = GithubRepositoryName
+    insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    statement = insert(table).values(name=name, repository_id=number, conflict=False, checked_at=now)
+    new = statement.excluded
+    await db.execute(statement.on_conflict_do_update(index_elements=["name"], set_={
+        "repository_id": func.coalesce(table.repository_id, new.repository_id),
+        "conflict": or_(table.conflict, func.coalesce(table.repository_id != new.repository_id, false())),
+        "checked_at": new.checked_at,
+    }))
