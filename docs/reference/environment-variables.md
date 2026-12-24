@@ -99,8 +99,8 @@ Sign-in is off by default. It turns on only when `GITHUB_OAUTH_CLIENT_ID`, `GITH
 | `GITHUB_API_BASE_URL` | `str` | `"https://api.github.com"` | Hidden from `repr`. Used only when `TEST_INSTANCE=true`, to read the signed-in user's profile from a test server. Otherwise ignored, and the backend logs a warning at startup if it is changed |
 | `GITHUB_DEVICE_FLOW_ENABLED` | `bool` | `false` | Enables device-code sign-in for clients. Has no effect while sign-in is off |
 | `SYNTH_CITY_PUBLIC_URL` | `str` | `""` | Public base URL of the factory; the OAuth callback is `<SYNTH_CITY_PUBLIC_URL>/auth/callback` |
-| `USER_SESSION_IDLE_MINUTES` | `int` | `720` | `>= 15`; a user session expires after this much inactivity. Activity is recorded at most once every five minutes, so expiry can occur up to five minutes early |
-| `USER_SESSION_MAX_HOURS` | `int` | `168` | `>= 1`; absolute session lifetime from sign-in. Device sessions are capped at 24 hours; mobile sessions use `MOBILE_SESSION_MAX_HOURS` |
+| `USER_SESSION_IDLE_MINUTES` | `int` | `720` | `>= 15`; a user session expires after this much inactivity. Activity is recorded at most once every five minutes, so expiry can occur up to five minutes early. With `SIGNIN_REQUIRED` on, a remembered session has no idle limit unless you set this |
+| `USER_SESSION_MAX_HOURS` | `int` | `168` | `>= 1`; absolute session lifetime from sign-in. Device sessions are capped at 24 hours; mobile sessions use `MOBILE_SESSION_MAX_HOURS`. With `SIGNIN_REQUIRED` on, a remembered session lasts 7 days (GitHub) or 30 days (local), and a value you set here can only shorten it, `168` included |
 | `MOBILE_SESSION_MAX_HOURS` | `int` | `720` | `>= 1`; absolute lifetime of a read-only mobile session (30 days) |
 | `MOBILE_SESSION_IDLE_MINUTES` | `int` | `10080` | `>= 15`; a mobile session expires after this much inactivity (seven days) |
 
