@@ -1,4 +1,4 @@
-"""#2677 (DP-C2a part 1): the job that reads campaigns and stores what it read. Nothing starts it yet (#2848).
+"""#2677 (DP-C2a part 1): the job that reads campaigns and stores what it read. Production starts it with #2916.
 
 The real GitHub client reads a fake transport, and the readings are stored in a database file.
 """

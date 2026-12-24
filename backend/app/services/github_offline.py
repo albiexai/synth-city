@@ -99,6 +99,27 @@ class OfflineCampaignClient:
             raise LookupError("Offline campaign backlog unavailable")
         return row
 
+    async def get_repository(self, owner, repo):
+        self._repo(owner, repo)
+        return {"full_name": f"{owner}/{repo}"}
+
+    async def label_exists(self, owner, repo, name):
+        # The seed lists no labels of its own: a label exists when a seeded issue carries it.
+        return bool(await self.list_label_issues(owner, repo, name))
+
+    async def list_label_issues(self, owner, repo, label):
+        wanted = label.casefold()  # GitHub ignores the case of a label's name
+        return self._backlog(issue for issue in self._repo(owner, repo)["issues"]
+                             if any(row["name"].casefold() == wanted for row in issue.get("labels", [])))
+
+    @staticmethod
+    def _backlog(selected):
+        issues = copy.deepcopy(list(selected))
+        for issue in issues:
+            # Legacy seeds described open backlog issues without an explicit state.
+            issue.setdefault("state", "open")
+        return issues
+
     async def list_milestones(self, owner, repo):
         return copy.deepcopy(self._repo(owner, repo)["milestones"])
 
@@ -109,9 +130,5 @@ class OfflineCampaignClient:
         raise LookupError("Offline campaign issue unavailable")
 
     async def list_milestone_issues(self, owner, repo, milestone):
-        issues = copy.deepcopy([issue for issue in self._repo(owner, repo)["issues"]
-                                if issue.get("milestone", {}).get("number") == milestone])
-        for issue in issues:
-            # Legacy seeds described open backlog issues without an explicit state.
-            issue.setdefault("state", "open")
-        return issues
+        return self._backlog(issue for issue in self._repo(owner, repo)["issues"]
+                             if issue.get("milestone", {}).get("number") == milestone)

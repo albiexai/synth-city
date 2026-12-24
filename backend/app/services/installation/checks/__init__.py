@@ -104,16 +104,21 @@ class MachineCheck:
         ]
 
 
-def _capture_command(argv: tuple[str, ...]) -> str | None:
+def _run_command(argv: tuple[str, ...]) -> subprocess.CompletedProcess[bytes] | None:
     # Commands need routing configuration, not the controller's full environment.
     environment = {name: os.environ[name] for name in ("PATH", "TMUX", "TMUX_TMPDIR") if name in os.environ}
     environment.update(LC_ALL="C", PATH=environment.get("PATH", os.defpath))
     try:
-        completed = subprocess.run(
-            argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=3, env=environment,
-        )
-        return completed.stdout.decode("utf-8") if completed.returncode == 0 else None
-    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=3, env=environment)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _capture_command(argv: tuple[str, ...]) -> str | None:
+    completed = _run_command(argv)
+    try:
+        return completed.stdout.decode("utf-8") if completed is not None and completed.returncode == 0 else None
+    except UnicodeError:
         return None
 
 
@@ -157,6 +162,22 @@ async def read_supervisor_tmux(ctx: CheckContext, *argv: str) -> str | None:
     if command is None:
         return None
     return await read_command(command[0], SUPERVISOR_SOCKET_OPTION, *argv)
+
+
+async def is_plain_tmux(ctx: CheckContext) -> bool:
+    """Does the configured tmux refuse the Supervisor option as one it does not know? (#2892)
+
+    Only tmux's own usage text says so. A refused socket, a wrapper's refusal, silence and a timeout prove nothing.
+    """
+    command = await _configured_tmux(ctx)
+    if command is None:
+        return False
+    refused = await asyncio.to_thread(
+        _run_command, (command[0], SUPERVISOR_SOCKET_OPTION, "--probe-socket-state"))
+    return (
+        refused is not None and refused.returncode == 1 and not refused.stdout
+        and any(line.startswith(b"usage: tmux ") for line in refused.stderr.splitlines())
+    )
 
 
 async def resolve_tmux_socket(ctx: CheckContext) -> tuple[str, ...] | None:
