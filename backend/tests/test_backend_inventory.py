@@ -385,13 +385,14 @@ def test_a_named_input_that_selects_only_project_tests_is_reported():
 @pytest.mark.invariant
 def test_a_missing_upgrade_import_is_reported():
     app = {"backend/app/upgrade_new.py": "from app.services import top\ndef later():\n    import app.services.late\n",
-           "backend/app/services/top.py": "", "backend/app/services/late.py": "",
+           "backend/app/services/top.py": "import app.services.under\n", "backend/app/services/under.py": "", "backend/app/services/late.py": "",
            "backend/app/services/deep.py": "", "backend/app/services/far.py": ""}
     app["backend/app/services/late.py"] = "def more():\n    import app.services.far\n"   # not followed further
     tests = {"backend/tests/upgrade/test_new.py": "from tests.new_helper import x",
              "backend/tests/new_helper.py": "def x():\n    import app.services.deep\n"}
     assert uncovered_upgrade_imports(app, tests, MAP) == [
-        "backend/app/services/deep.py", "backend/app/services/late.py", "backend/app/services/top.py"]
+        "backend/app/services/deep.py", "backend/app/services/late.py", "backend/app/services/top.py",
+        "backend/app/services/under.py"]
 
 
 # --- The repository ----------------------------------------------------------------------------------------------
