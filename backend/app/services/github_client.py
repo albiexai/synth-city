@@ -43,6 +43,11 @@ _GIT_ENTRY_MODES = {
 }
 
 
+def is_positive_int(value: object) -> bool:
+    """Whether this can be a GitHub issue number or database id. A bool is not one."""
+    return type(value) is int and value > 0
+
+
 class GithubClientResponseError(RuntimeError):
     """GitHub returned a response Albiex Synth City cannot safely interpret."""
 
@@ -1244,8 +1249,7 @@ class GithubClient:
 
     async def read_blocked_by(self, owner: str, repo: str, numbers: Sequence[int]) -> dict[int, dict | None]:
         """Read the "blocked by" links of at most 100 issues. The answer is raw; ``None`` is an issue without one."""
-        if not 1 <= len(numbers) <= MAX_BLOCKED_BY_ISSUES or any(
-                type(number) is not int or number <= 0 for number in numbers):
+        if not 1 <= len(numbers) <= MAX_BLOCKED_BY_ISSUES or not all(map(is_positive_int, numbers)):
             raise ValueError("Between 1 and 100 positive issue numbers are required")
         # The numbers become part of the query text, so only checked integers get here.
         issues = " ".join(f"i{number}: issue(number: {number}) {{ {_BLOCKED_BY_FIELDS} }}" for number in numbers)
