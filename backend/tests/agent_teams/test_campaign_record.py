@@ -498,18 +498,18 @@ async def test_the_label_reader_reads_every_page_in_all_states_and_skips_pull_re
 
     def handler(request):
         requests.append(request)
-        assert (request.url.params["labels"], request.url.params["state"]) == ("v4.4", "all")
+        assert (request.url.params["labels"], request.url.params["state"]) == ("V4.4", "all")
         if request.url.params.get("page") == "2":
             data = [_issue("r", 2, state="closed")]
             headers = {}
         else:
             data = [_issue("r", 1), {"number": 5, "pull_request": {}}]
-            headers = {"Link": '<https://api.github.com/repos/o/r/issues?labels=v4.4&state=all&per_page=100'
+            headers = {"Link": '<https://api.github.com/repos/o/r/issues?labels=V4.4&state=all&per_page=100'
                                '&page=2>; rel="next"'}
         return httpx.Response(200, json=data, headers=headers)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
-        issues = await GithubClient(http=http, token="synthetic-test-key").list_label_issues("o", "r", "v4.4")
+        issues = await GithubClient(http=http, token="synthetic-test-key").list_label_issues("o", "r", "V4.4")  # GitHub ignores capitals
     assert [issue["number"] for issue in issues] == [1, 2] and len(requests) == 2
 
 
