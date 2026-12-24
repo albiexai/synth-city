@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -81,6 +82,13 @@ final class _Seed implements FactoryTransport {
           'merged': {'value': screen == 'not_recorded' ? null : 6},
         }],
       });
+    }
+    if (uri.path.startsWith('/api/v1/supervisor-sessions')) {
+      final waiting = {'reason': 'question', 'since': stamp};
+      final body = uri.path.endsWith('/7')
+          ? {..._console, 'waiting_input': waiting}
+          : [_console];
+      return FactoryResponse(200, utf8.encode(jsonEncode(body)));
     }
     final snapshot = switch (uri.path) {
       '/api/v1/factory/campaigns/9/health' => finalHealth(stamp, recorded: screen != 'not_recorded'),
@@ -213,6 +221,14 @@ final class _Seed implements FactoryTransport {
   void close() => pending?.complete(const FactoryResponse(503, []));
 }
 
+const _console = {
+  'id': 7,
+  'actor_id': 3,
+  'preset_id': 1,
+  'state': 'running',
+  'my_role': 'type',
+};
+
 void main() {
   setUp(mockRecentControllerHistory);
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -227,6 +243,7 @@ void main() {
         'picker',
         'teams',
         'supervisor',
+        'console',
         'members',
         'campaigns',
         ..._historyScreens,
@@ -247,6 +264,7 @@ void main() {
         'picker',
         'teams',
         'supervisor',
+        'console',
         'members',
         'campaigns',
         ..._historyScreens,
@@ -324,7 +342,7 @@ void main() {
               await tap(find.byKey(const ValueKey('work-team')));
               expect(find.byKey(const ValueKey('team-all')), findsOneWidget);
             }
-          } else if (['teams', 'supervisor', 'members'].contains(screen)) {
+          } else if (['teams', 'supervisor', 'console', 'members'].contains(screen)) {
             await tap(find.byKey(const ValueKey('nav-teams')));
             final team = find.byKey(const ValueKey('team-1'));
             expect(team, findsOneWidget);
@@ -374,6 +392,11 @@ void main() {
           } else if (screen == 'overview') {
             expect(find.text('Live'), findsOneWidget);
             expect(t.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
+          }
+          if (screen == 'console') {
+            await t.scrollUntilVisible(find.text('Role: Owner'), 200);
+            await t.ensureVisible(find.text('Waiting for input · question'));
+            await t.pumpAndSettle();
           }
           if (screen == 'overview' || screen == 'supervisor') {
             final headline = find.text('34 of 63 done');

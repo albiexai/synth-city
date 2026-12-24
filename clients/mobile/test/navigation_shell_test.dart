@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -46,6 +47,8 @@ final class _Wire implements FactoryTransport {
         });
       case '$_teams/1/summary':
         return ok({'preset_id': 1, 'supervisor_observation': null});
+      case '/api/v1/supervisor-sessions':
+        return FactoryResponse(200, utf8.encode('[]'));
       case _work:
         final data = fixture('work-items', 'first_page');
         final category = uri.queryParameters['category']!;
@@ -297,6 +300,7 @@ void main() {
       '$_work/12',
       _teams,
       '$_teams/1/summary',
+      '/api/v1/supervisor-sessions',
       _campaigns, // initial Campaigns tab read
     ]);
   });
