@@ -16,6 +16,8 @@ const signInAction = 'h-12 w-full rounded-lg text-[15px] max-sm:shadow-none sm:h
 
 type Notice = { title: string; text: string; retry?: 'again' | 'different'; keyFirst?: boolean }
 
+const NEVER_READ = 'If you were signed in, that session may still be valid.'
+
 /** The plain-words state for a refusal code or a reason. A code the page does not know reads as "start again". */
 function noticeFor(error: string | null, reason: string | null): Notice | null {
   if (error === 'not_admitted') {
@@ -44,6 +46,7 @@ function noticeFor(error: string | null, reason: string | null): Notice | null {
     const known = apiErrorMessage({ detail: error }, '')
     return { title: "Sign-in didn't finish", text: known && known !== error ? known : 'This sign-in is no longer valid. Start again.' }
   }
+  if (sessionToRevoke() === undefined) return null  // The page could never read its session, so it does not know that.
   if (reason === 'signed_out') {
     return { title: "You've been signed out", text: 'Your session ended. Sign in again to continue where you were.' }
   }
@@ -86,6 +89,7 @@ function Blocked() {
         <h1 className="text-xl font-bold">Close this tab</h1>
         <p className="text-sm text-muted-foreground">The browser did not let this page read or change the stored sign-in, so the page has stopped.</p>
         {!signingOut && answer && <p className="text-sm">{answer === 'ended' ? 'The factory has ended your session.' : 'You asked to sign out. The factory did not confirm it, so the session may still be valid there.'}</p>}
+        {session === undefined && <p className="text-sm">{NEVER_READ}</p>}
         {session && <Button className={signInAction} disabled={signingOut} onClick={() => void endSession()}>{signingOut ? 'Signing out…' : 'Sign out'}</Button>}
       </div>
     </main>
@@ -179,6 +183,7 @@ export function SignInPage() {
           <LocalSignIn ref={localSignIn} returnTo={returnTo} signingOut={signingOut} />
           {status && !withGitHub && !local && <p className="text-sm">This address needs GitHub sign-in or an SSH tunnel.</p>}
           {!status && statusFailed && <p role="alert" className="text-sm text-destructive">The factory did not answer. Reload the page to try again.</p>}
+          {!status && statusFailed && sessionToRevoke() === undefined && <p className="text-sm">The browser did not let this page read the stored sign-in. {NEVER_READ}</p>}
           {local && <Or />}
           {notice?.keyFirst ? keyButton : withGitHub && githubButton}
           {startError && <p role="alert" className="text-sm text-destructive">{startError}</p>}

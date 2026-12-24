@@ -23,7 +23,9 @@ const START = {
   decidedBefore: false,
   unconfirmed: false,  // A read or change of an own entry was refused: the decision is then 'blocked'.
   stopped: false,  // The page is about to load again.
-  lastSession: null as string | null,  // The session this page last used and that has not ended, for the revocation.
+  // The session this page last read or used and that has not ended, only for the revocation. Null: there is none.
+  // Undefined: the browser never let this page read it.
+  lastSession: undefined as string | null | undefined,
   answer: null as SignOutAnswer | null,
 }
 let my = { ...START }
@@ -67,14 +69,12 @@ function write(name: keyof Own, value: string | null): void {
   else window.sessionStorage.removeItem(ENTRIES[name])
 }
 
-function readLive(name: keyof Own): string | null {
+/** Undefined: refused. */
+function readLive(name: keyof Own): string | null | undefined {
   try {
     if (name === 'key' && migrateBrowserStorage().operator === 'pending') my.unconfirmed = true
     return window.sessionStorage.getItem(ENTRIES[name])?.trim() || null
-  } catch {
-    my.unconfirmed = true
-    return null
-  }
+  } catch { my.unconfirmed = true }
 }
 /** An own credential is about to end. False: write the mark once more after the removal, which frees space in a full storage. */
 function markFirst(): boolean {
@@ -125,7 +125,7 @@ export function offerRemembered(offer: boolean): boolean {
   if (!offer) { become({ state: 'live' }); return false }
   if (my.page.state === 'decided') return rememberedChanged()
   const own = readOwn()
-  my.lastSession = own?.session ?? my.lastSession
+  if (own) my.lastSession = own.session
   if (!own || my.unconfirmed) { block(); return false }
   if (my.decidedBefore && !own.session && !own.key) return true
   my.decidedBefore = true
@@ -139,11 +139,12 @@ export function getUserSession(): string | null {
   const session = page.state === 'live' ? readLive('session')
     : page.state === 'decided' ? page.own.session ?? (isEmpty(page.own) ? page.remembered ?? null : null) : null
   if (session) Object.assign(my, { lastSession: session, answer: null })
-  return session
+  else if (page.state === 'live' && session === null) my.lastSession = null
+  return session ?? null
 }
 
 export function getKey(): string | null {
-  return my.page.state === 'live' ? readLive('key') : my.page.state === 'decided' ? my.page.own.key : null
+  return my.page.state === 'live' ? readLive('key') ?? null : my.page.state === 'decided' ? my.page.own.key : null
 }
 
 /** Before the first status: whether this page would share the remembered session if the factory offers it. */
@@ -218,5 +219,5 @@ export function sessionAnswered(answer: SignOutAnswer): void {
   become(my.page)
 }
 export const signOutAnswer = () => my.answer
-/** On a blocked page: the session that a sign-out can still end at the factory. */
-export const sessionToRevoke = () => isBlocked() ? my.lastSession : null
+/** On a blocked page and before the first status: the session that a sign-out can still end at the factory. See `lastSession`. */
+export const sessionToRevoke = () => isBlocked() || my.offered === undefined ? my.lastSession : null

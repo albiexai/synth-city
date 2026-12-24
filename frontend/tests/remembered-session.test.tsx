@@ -334,13 +334,41 @@ describe('a page that must not send', () => {
     expect(getUserSession() ?? getOperatorToken()).toBe(byHand === 'own' ? sessionStorage.getItem(OWN[kind]) ?? 'gone' : byHand)
   })
 
+  // The header still offers the sign-out, because the page has read its session before.
+  it.each<[string, number, number, Who[], Who[]]>([['500', 1, 500, [OLGA], [null, '1']], ['500', 3, 500, [OLGA], [null, '1']], ['500, and the session is gone', 0, 500, [], [null, null]], ['no offer, so as before', 1, 200, [], [OLGA, null]]])('a sign-out after the status %s; the browser refuses read %s', async (_name, refused, code, revoked, left) => {
+    sessionStorage.setItem(OWN.session, OLGA)
+    answers['auth/status'] = () => json(code, { ...ON, remembered_sessions: false })
+    await load()
+    if (!refused) sessionStorage.removeItem(OWN.session)
+    let reads = 0
+    refuse('getItem', (_area, key) => key === OWN.session && ++reads === refused)
+    await click('Sign out')
+    await waitFor(() => expect(isSigningOut()).toBe(false))
+    expect(calls.filter(({ path }) => path === 'auth/sign-out').map(({ credential }) => credential)).toEqual(revoked)
+    expect([sessionStorage.getItem(OWN.session), sessionStorage.getItem(OWN.ask)]).toEqual(left)
+  })
+
+  it('does not say "signed out" when it could never read its session', async () => {
+    refuse('getItem', (_area, key) => key === OWN.session)
+    answers['auth/status'] = () => json(500)
+    await load('/sign-in?reason=signed_out')
+    expect(screen.getByText(/The browser did not let this page read .* that session may still be valid\./)).toBeVisible()
+    expect(screen.queryByText("You've been signed out")).toBeNull()
+    answers = {}
+    await act(() => requestAuthRefresh())
+    expect([isBlocked(), screen.queryAllByText(/that session may still be valid\./).length]).toEqual([true, 1])
+  })
+
   it('blocks when the old name of the key could not be converted', async () => {
     vi.resetModules()
     const fresh = await import('../src/lib/pageCredential')
     sessionStorage.setItem('claude-deck.agent-teams.operator-token', 'the-key')
-    refuse('setItem', () => true)
+    refuse('setItem', (_area, key) => key !== OWN.ask)
     fresh.offerRemembered(true)
     expect(fresh.isBlocked()).toBe(true)
+    fresh.resetPage()
+    fresh.clearKey() // Before the first status: it cannot be read, so it counts as held.
+    expect(sessionStorage.getItem(OWN.ask)).toBe('1')
   })
 
   it.each([[ANA, null], [BEN, BEN]])('blocks when another tab holds the lock for five seconds; what was stored until then is compared: %s', async (stored, left) => {
