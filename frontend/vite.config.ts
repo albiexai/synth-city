@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'path'
 import { readFileSync } from 'fs'
+import { markRemotePeer } from './vite.remote-peer'
 
 const packageJson = JSON.parse(
   readFileSync(path.resolve(import.meta.dirname, 'package.json'), 'utf-8')
@@ -35,6 +36,8 @@ export default defineConfig({
         // and the same-origin check would fail for LAN/tailnet access.
         changeOrigin: false,
         ws: true,
+        // The controller must not take a browser on another computer for a local one.
+        configure: markRemotePeer,
       },
     },
   },
