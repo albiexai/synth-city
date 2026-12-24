@@ -1,0 +1,24 @@
+SYNTH CITY · main factory                                  ● Live · read 4 s ago
+▶1 synth-city  v4.7  15%    2 team-2  v4.7  41%    3 docs  April  80%  ! 1
+v4.7  Milestone   active                                 synth-city · 9 h 30 min
+╭ Progress ────────────────────────────────────────────────────────────────────╮
+│ 15%  done   27 of 175 issues                        At this pace: Sat 26 Dec │
+│ ███████████▓▓▒▒▒▒▒░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ │
+│ █ 27 delivered   ▓ 5 under way   ▒ 11 queued   ░ 132 not started             │
+│ 17 closed without delivery, not counted                                      │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭ Under way · 5 ───────────────────────────────────────────────────────────────╮
+│ B1  changes   [SI-A5a] Terminals follow the session                          │
+│ B3  checks    [SI-A4a] The one-time code: issue and redeem                   │
+│ B4  building  [DP-C3a] One partition and one membership rule                 │
+│ B2  checks    [DP-D7b] Decide what existing items had started                │
+│ B5  review    CI: use the test selection in the backend workflow, with a ful…│
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭ Next · 11 ───────────────────────────────────────────────────────────────────╮
+│  1  #2634  [SI-A5b] Browser Mail follows the session                         │
+│  2  #2637  [SI-A13a] Vite marks a browser on another computer                │
+│  3  #2640  [CV-R3] Screen classifier for chat                                │
+│  4  #2643  fix(dispatch): keep the workspace when the tmux launch times out  │
+│     + 7 more                                                                 │
+╰──────────────────────────────────────────────────────────────────────────────╯
+←/→ campaign  r reload  Esc back

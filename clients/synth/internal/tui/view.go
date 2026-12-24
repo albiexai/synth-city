@@ -779,7 +779,7 @@ func helpRows(s screen, p ink) []string {
 	bind("i", "Read GitHub issue · c for comments")
 	bind("m", "Choose a live agent terminal to attach")
 	bind("H", "Open the Overview: counts and active campaigns (read-only)")
-	bind("p", "View active campaign progress")
+	bind("p", "View active campaign progress · ←/→ changes campaign")
 	bind("v", "Hide / show observed changes")
 	bind("o", "Open GitHub issue in browser")
 	bind("y", "Copy GitHub issue URL to clipboard")
