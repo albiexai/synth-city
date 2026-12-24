@@ -4,6 +4,6 @@ Keyboard  ───────────────────────�
 i           Read GitHub issue · c for comments
 m           Choose a live agent terminal to attach
 H           Open the Overview: counts and active campaigns (read-only)
-p           View active campaign progress · ←/→ changes campaign
+p           View campaign progress · ↑/↓ Tab select · ←/→ campaign
 ▼ more below
 ↑/↓ scroll  PgUp/PgDn page  ? close  Esc back  q quit?

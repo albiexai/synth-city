@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -225,26 +226,42 @@ func nextItems(next []factory.QueuedIssue, p ink) [][]string {
 
 // listPane is a pane just tall enough for its notes and items, within room
 // rows. A cut list keeps whole items and ends with the count that is left out.
-// There is no pane without room for one row.
-func listPane(p ink, title string, notes []string, items [][]string, total, width, room int) []string {
+// The pane with the selected item has the focus, and scrolls to show it. No
+// item is selected with -1. There is no pane without room for one row.
+func listPane(p ink, title string, notes []string, items [][]string, total, width, room, selected int) []string {
 	if room < 3 {
 		return nil
 	}
-	body, shown := notes, 0
-	for _, item := range items {
-		keep := 0
-		if shown+1 < total {
-			keep = 1 // the line that says how many more there are
+	fit := func(start int) (body []string, shown int) {
+		body = slices.Clone(notes)
+		for i := start; i < len(items); i++ {
+			item, keep := items[i], 0
+			if start > 0 || shown+1 < total {
+				keep = 1 // the line that says how many more there are
+			}
+			if i == selected && shown == 0 && len(body)+len(item) == room-2 {
+				keep = 0 // the selected row is worth more than the count
+			}
+			if len(body)+len(item)+keep > room-2 {
+				break
+			}
+			if i == selected {
+				item = markedRow(p, item, width-2)
+			}
+			body, shown = append(body, item...), shown+1
 		}
-		if len(body)+len(item)+keep > room-2 {
-			break
-		}
-		body, shown = append(body, item...), shown+1
+		return body, shown
+	}
+	start := 0
+	body, shown := fit(start)
+	for selected >= start+shown && start < selected {
+		start++
+		body, shown = fit(start)
 	}
 	if shown < total && len(body) < room-2 {
 		body = append(body, p.apply(quiet, "     + "+strconv.Itoa(total-shown)+" more"))
 	}
-	return boxPane(p, title, "", body, width, min(room, len(body)+2), false)
+	return boxPane(p, title, "", body, width, min(room, len(body)+2), selected >= 0)
 }
 
 // span words an age: "39 min".
@@ -292,7 +309,7 @@ func needsPane(s screen, p ink, width, room int) []string {
 	case total == 0:
 		return nil
 	}
-	return listPane(p, title, notes, items, total, width, room)
+	return listPane(p, title, notes, items, total, width, room, panel.selectedItem(listNeeds))
 }
 
 // unreadNote is for a pane that has no reading. Empty would look like nothing to show.
@@ -321,7 +338,7 @@ func underWayPane(s screen, p ink, two bool, width, room int) []string {
 	} else if !known {
 		notes = unreadNote(p, panel.cancel != nil)
 	}
-	return listPane(p, title, notes, underWayItems(panel.work, p, two), panel.workTotal, width, room)
+	return listPane(p, title, notes, underWayItems(panel.work, p, two), panel.workTotal, width, room, panel.selectedItem(listUnder))
 }
 
 // nextPane is absent when the answer has no dispatch order.
@@ -334,7 +351,7 @@ func nextPane(s screen, p ink, width, room int) []string {
 	if len(next) == 0 {
 		notes = []string{p.apply(quiet, " Nothing is queued.")}
 	}
-	return listPane(p, "Next · "+strconv.Itoa(len(next)), notes, nextItems(next, p), len(next), width, room)
+	return listPane(p, "Next · "+strconv.Itoa(len(next)), notes, nextItems(next, p), len(next), width, room, s.campaigns.selectedItem(listNext))
 }
 
 // deliveredPane shows the latest deliveries and how long ago each was.
@@ -360,7 +377,7 @@ func deliveredPane(s screen, p ink, width, room int) []string {
 		}
 		items = append(items, []string{p.apply(quiet, fmt.Sprintf(" %6s", old)) + "  " + p.apply(ready, "✓") + " " + plain(d.Title)})
 	}
-	return listPane(p, "Just delivered", notes, items, len(done), width, room)
+	return listPane(p, "Just delivered", notes, items, len(done), width, room, -1)
 }
 
 // notStartedPane is one line for each area: its count and a bar against the largest area.
@@ -390,7 +407,7 @@ func notStartedPane(s screen, p ink, width, room int) []string {
 	if row.BacklogStale {
 		notes = []string{p.apply(alert, " From an old backlog reading.")}
 	}
-	return listPane(p, "Not started · "+strconv.Itoa(total), notes, items, len(items), width, room)
+	return listPane(p, "Not started · "+strconv.Itoa(total), notes, items, len(items), width, room, -1)
 }
 
 // stack draws the panes one under another. Each takes its room before the next.
@@ -402,16 +419,43 @@ func stack(width, room int, panes ...func(width, room int) []string) []string {
 	return lines
 }
 
+// keptRows is the room that the focused list needs under the panes before it, to
+// show its selected row. It is 0 until a selection key asks for a list.
+func keptRows(panel *campaignPanel, wide bool) int {
+	if !panel.sel.used {
+		return 0
+	}
+	keep, failed := 4, error(nil) // the frame, one row and the count of the others
+	switch panel.focused() {
+	case listUnder:
+		failed = panel.workErr
+		if wide {
+			keep++ // an item has two lines
+		}
+	case listNext:
+	default:
+		return 0 // Needs you is first, so it has its room
+	}
+	if failed != nil {
+		keep += 2
+	}
+	return keep
+}
+
 // campaignLists is two columns from narrowWidth, with Under way and Just
 // delivered on the left. Below it, or with nothing for one side, it is one stack.
 func campaignLists(s screen, p ink, width, room int) []string {
 	row := s.campaigns.current()
 	wide := width >= narrowWidth
 	under := func(w, r int) []string { return underWayPane(s, p, wide, w, r) }
+	oneColumn := !wide || (row.ID == 0 && row.Delivered == nil) || (row.Next == nil && len(row.NotStarted) == 0)
+	if keep := keptRows(s.campaigns, wide); keep > 0 && oneColumn && s.campaigns.focused() == listNext {
+		under = func(w, r int) []string { return underWayPane(s, p, wide, w, r-keep) }
+	}
 	next := func(w, r int) []string { return nextPane(s, p, w, r) }
 	done := func(w, r int) []string { return deliveredPane(s, p, w, r) }
 	todo := func(w, r int) []string { return notStartedPane(s, p, w, r) }
-	if !wide || (row.ID == 0 && row.Delivered == nil) || (row.Next == nil && len(row.NotStarted) == 0) {
+	if oneColumn {
 		return stack(width, room, under, next, done, todo)
 	}
 	leftWidth := width*3/5 - 1
@@ -434,14 +478,18 @@ func campaignLists(s screen, p ink, width, room int) []string {
 // tabLine is one tab for each campaign. When they do not fit, the current one
 // stays, with the neighbours that fit and a mark for the rest.
 func tabLine(p ink, rows []factory.CampaignProgress, current, width int) string {
-	tabs := make([]string, len(rows))
+	tabs, needs := make([][]string, len(rows)), make([]int, len(rows))
 	for i, row := range rows {
+		needs[i] = -1
 		parts := []string{strconv.Itoa(i+1) + " " + plain(row.Team.Name)}
 		if name, _ := campaignTitle(plain(row.Selector)); name != "" {
 			parts = append(parts, name)
 		}
 		if _, total := campaignGroups(row); row.BacklogKnown && total > 0 {
 			parts = append(parts, strconv.Itoa(int(100*float64(row.Done)/float64(total)))+"%")
+		}
+		if row.NeedsUnknown || row.NeedsYou > 0 {
+			needs[i] = len(parts) // the next part is the count
 		}
 		switch {
 		case row.NeedsUnknown && row.NeedsYou == 0:
@@ -457,16 +505,24 @@ func tabLine(p ink, rows []factory.CampaignProgress, current, width int) string 
 		case row.Err != nil:
 			parts = append(parts, "old")
 		}
-		tabs[i] = strings.Join(parts, "  ")
+		tabs[i] = parts
 	}
 	draw := func(from, to int) (string, int) {
 		var line []string
 		for i := from; i < to; i++ {
 			if i == current {
-				line = append(line, p.apply(focus, "▶"+tabs[i]))
-			} else {
-				line = append(line, p.apply(quiet, " "+tabs[i]))
+				line = append(line, p.apply(focus, "▶"+strings.Join(tabs[i], "  ")))
+				continue
 			}
+			parts := make([]string, len(tabs[i]))
+			for j, part := range tabs[i] {
+				style := quiet
+				if j == needs[i] {
+					style = alert
+				}
+				parts[j] = p.apply(style, part)
+			}
+			line = append(line, " "+strings.Join(parts, "  "))
 		}
 		text := strings.Join(line, "   ")
 		if from > 0 {
@@ -496,11 +552,24 @@ func tabLine(p ink, rows []factory.CampaignProgress, current, width int) string 
 }
 
 // pageFooter drops hints from the right when there is no room, and keeps Esc.
-func pageFooter(campaigns, width int) string {
-	hints := []string{"r reload"}
-	if campaigns > 1 {
-		hints = []string{"←/→ campaign", "r reload"}
+func pageFooter(panel *campaignPanel, width int) string {
+	var hints []string
+	lists := 0
+	for list := range listCount {
+		if len(panel.issueRows(list)) > 0 {
+			lists++
+		}
 	}
+	if lists > 0 {
+		hints = append(hints, "↑/↓ select")
+	}
+	if lists > 1 {
+		hints = append(hints, "Tab pane")
+	}
+	if len(panel.rows) > 1 {
+		hints = append(hints, "←/→ campaign")
+	}
+	hints = append(hints, "r reload")
 	for {
 		text := strings.Join(append(hints[:len(hints):len(hints)], "Esc back"), "  ")
 		if len(hints) == 0 || ansi.StringWidth(text) <= width {
@@ -607,20 +676,23 @@ func renderCampaignPage(s screen, p ink) string {
 		lines = append(lines, p.apply(danger, clip("Refresh failed: "+plain(failure.Error()), w)))
 	}
 	// A pane without room for one row is left out.
-	if room := h - len(lines) - 1; room >= 3 && !unread {
+	keep := keptRows(panel, w >= narrowWidth)
+	if room := h - len(lines) - 1 - keep; room >= 3 && !unread {
 		lines = append(lines, needsPane(s, p, w, room)...)
 	}
-	if room := h - len(lines) - 1; room >= 3 && !unread {
+	if room := h - len(lines) - 1 - keep; room >= 3 && !unread {
 		var body []string
 		for _, line := range campaignProgressBody(row, p, max(1, w-4)) {
 			body = append(body, " "+line)
 		}
 		lines = append(lines, boxPane(p, "Progress", "", body, w, min(room, len(body)+2), false)...)
+	}
+	if !unread {
 		lines = append(lines, campaignLists(s, p, w, h-len(lines)-1)...)
 	}
 	for len(lines) < h-1 {
 		lines = append(lines, "")
 	}
-	lines = append(lines[:max(0, h-1)], commandBar(p, pageFooter(len(panel.rows), w), w))
+	lines = append(lines[:max(0, h-1)], commandBar(p, pageFooter(panel, w), w))
 	return strings.Join(lines, "\n")
 }
