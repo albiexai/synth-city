@@ -31,7 +31,8 @@ from app.services import access_revocation, factory_audit_service as audit
 from app.services.agent_bridge.attachments import AttachmentNotFound, agent_bridge_attachment_service as attachments
 from app.services.agent_bridge.terminal_access import user_ticket_principal
 from app.services.bridge_terminal_tokens import (
-    TERMINAL_PROTOCOL_PREFIX, SupervisorTerminalPurpose, TerminalTokenStore, TicketPrincipal, token_from_protocol_header,
+    LOCAL_REQUEST_REQUIRED, TERMINAL_PROTOCOL_PREFIX, SupervisorTerminalPurpose, TerminalTokenStore, TicketPrincipal,
+    refused_as_not_local, token_from_protocol_header,
 )
 from app.services.cc_bridge.pty_relay import parse_control_message
 from app.services.principal import Principal
@@ -614,7 +615,8 @@ async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch"
             token, session.pane_id, _terminal_purposes[purpose], supervisor_session_id=session_id,
         ) if token and session is not None and session.pane_id and purpose in _terminal_purposes else None
         principal = grant.principal if grant is not None else None
-        if isinstance(principal, TicketPrincipal) and await access_revocation.still_allowed(
+        not_local = refused_as_not_local(principal, websocket)
+        if not not_local and isinstance(principal, TicketPrincipal) and await access_revocation.still_allowed(
             db, principal, supervisor_session_id=session_id, target=session.pane_id, pane_pid=session.pane_pid,
             pane_proc_start=session.pane_proc_start, interactive=purpose == "type", require_recorded_start=True,
         ):
@@ -625,7 +627,9 @@ async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch"
             connection = None
     if connection is None:
         await websocket.accept()
-        await _close_terminal(websocket, access_revocation.AUTHORITY_ENDED, "access_ended")
+        await _close_terminal(websocket, *(
+            (4403, LOCAL_REQUEST_REQUIRED) if not_local else (access_revocation.AUTHORITY_ENDED, "access_ended")
+        ))
         return
     await websocket.accept(subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
     await connection.run()

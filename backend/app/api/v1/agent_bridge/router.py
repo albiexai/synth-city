@@ -42,11 +42,13 @@ from app.services.agent_bridge.pty_relay import PtyRelay, is_target_interactive
 from app.services.agent_bridge.spawn import kill_session, spawn_session
 from app.services.bridge_terminal_tokens import (
     ActorTicketPrincipal,
+    LOCAL_REQUEST_REQUIRED,
     MailTicketPrincipal,
     TERMINAL_PROTOCOL_PREFIX,
     TerminalPurpose,
     TerminalTokenStore,
     TerminalPrincipal,
+    refused_as_not_local,
     token_from_protocol_header,
 )
 from app.services.providers import get_provider
@@ -388,6 +390,8 @@ async def _require_attachment_access(
     if origin and not _is_same_origin_host(origin, (request.headers.get("host") or "").lower()):
         raise HTTPException(status_code=403, detail="Invalid origin")
     grant = _terminal_tokens.consume_grant(token, target, "attachment")
+    if grant is not None and refused_as_not_local(grant.principal, request):
+        raise HTTPException(status_code=403, detail=LOCAL_REQUEST_REQUIRED)
     if grant is None or grant.principal is not None and not await access_revocation.still_allowed(
         db, grant.principal, target=target, pane_pid=None, pane_proc_start=None, interactive=True,
     ):
@@ -410,6 +414,9 @@ async def session_terminal(
     grant = _terminal_tokens.consume_grant(token, target, mode) if mode in ("readonly", "interactive") else None
     if grant is None:
         await websocket.close(code=access_revocation.AUTHORITY_ENDED, reason="Invalid or expired token")
+        return
+    if refused_as_not_local(grant.principal, websocket):
+        await websocket.close(code=4403, reason=LOCAL_REQUEST_REQUIRED)
         return
 
     attach_target = None

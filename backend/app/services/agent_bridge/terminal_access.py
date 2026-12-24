@@ -130,7 +130,8 @@ async def user_ticket_principal(db: AsyncSession, identity: Principal | str) -> 
     if identity == "emergency_key":
         return TicketPrincipal(await bootstrap_user_id(db), None, True)
     if isinstance(identity, Principal):
-        return TicketPrincipal(identity.user_id, identity.session_id, identity.credential == "emergency_key")
+        return TicketPrincipal(identity.user_id, identity.session_id, identity.credential == "emergency_key",
+                               local_only=identity.sign_in_method == "local")
     raise HTTPException(403, detail={"code": "admin_required"})
 
 
