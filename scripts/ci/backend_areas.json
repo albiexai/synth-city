@@ -1,5 +1,5 @@
 {
-  "inventory": "Made by a static search (#2780). project_wide: every test file that resolves a __file__ path outside backend/, itself or through a test module that it imports, plus the tests/upgrade files that read current files. upgrade: the imports of the upgrade code and of tests/upgrade, and the files they read. backend: paths that tests or app code read by name. backend/tests/test_backend_inventory.py checks these lists (#2804). The first area that matches wins. A path in no area runs everything, as does a shared file under backend/tests.",
+  "inventory": "Made by a static search (#2780). project_wide: every test file that resolves a __file__ path outside backend/, itself or through a test module that it imports, plus the tests/upgrade files that read current files. upgrade: the imports of the upgrade code, with those inside its functions, and of tests/upgrade, and the files they read. The imports of a file that only a function imports are not followed. backend: paths that tests or app code read by name. backend/tests/test_backend_inventory.py checks these lists (#2804). The first area that matches wins. A path in no area runs everything, as does a shared file under backend/tests.",
   "everything": {
     ".github/": "workflows and the known-flakes registry",
     "scripts/ci/": "the selector, its map and the shard tooling",
@@ -75,6 +75,15 @@
     "backend/app/services/github_plan_refusal_service.py": "imported by tests/agent_mail/test_api.py, which an upgrade test imports",
     "backend/app/services/opencode_version.py": "imported by tests/agent_mail/test_api.py, which an upgrade test imports",
     "backend/app/utils/peer_process.py": "imported by tests/agent_mail/test_api.py, which an upgrade test imports",
+    "backend/app/services/agent_team_campaign_service.py": "imported inside a function of the upgrade code",
+    "backend/app/services/factory_projection_service.py": "imported inside a function of the upgrade code",
+    "backend/app/services/github_check_history_service.py": "imported inside a function of the upgrade code",
+    "backend/app/services/github_merge_attempt_service.py": "imported inside a function of the upgrade code",
+    "backend/app/services/github_rate_limit_history.py": "imported inside a function of the upgrade code",
+    "backend/app/services/github_terminal_revision_service.py": "imported inside a function of the upgrade code",
+    "backend/app/services/supervisor_ownership.py": "imported inside a function of the upgrade code",
+    "backend/app/services/team_directors_service.py": "imported inside a function of the upgrade code",
+    "backend/app/services/tool_catalog.py": "imported inside a function of the upgrade code",
     "backend/tests/agent_mail/test_api.py": "imported by tests/upgrade"
   },
   "backend": {

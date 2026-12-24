@@ -62,7 +62,7 @@ def _resolve(node, names, file):
         return None
     function = _dotted(node.func)
     method = node.func.attr if isinstance(node.func, ast.Attribute) else None
-    if function in ("Path.cwd", "os.getcwd"):
+    if function in ("Path.cwd", "pathlib.Path.cwd", "os.getcwd"):
         return "backend"
     if method in ("resolve", "absolute"):
         return _resolve(node.func.value, names, file)
@@ -110,6 +110,19 @@ def _is_path(use, parent):
     return isinstance(use, (ast.keyword, ast.Assign, ast.AnnAssign))
 
 
+def _only_named(node, use, parent):
+    """True when the value only gets a plain name outside a class body; the name's uses are then followed."""
+    if not (isinstance(use, (ast.Assign, ast.AnnAssign)) and use.value is node):
+        return False
+    targets = use.targets if isinstance(use, ast.Assign) else [use.target]
+    return len(targets) == 1 and isinstance(targets[0], ast.Name) and not isinstance(parent[use], ast.ClassDef)
+
+
+def _fixed_index(node, use):
+    """True for ``<path>.parents[<number>]``."""
+    return isinstance(use, ast.Subscript) and use.value is node and isinstance(use.slice, ast.Constant)
+
+
 def _reads(tree, file, names, constants):
     """What the source reaches outside backend/: each path, or "?" for an unclear use of __file__."""
     parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -126,12 +139,15 @@ def _reads(tree, file, names, constants):
             yield "?"
         if isinstance(node, ast.Attribute) and node.attr == "__file__" and _resolve(node, names, file) is None:
             yield "?"   # the file of a module that is not known
+        if (isinstance(node, ast.Attribute) and node.attr == "parents" and not _fixed_index(node, use)
+                and _resolve(node.value, names, file) is not None):
+            yield "?"   # any parent of a known path, up to the repository root
         if not isinstance(node, ast.expr) or isinstance(getattr(node, "ctx", None), ast.Store):
             continue
         path = _resolve(node, names, file)
         if path is None or _inside(path) or (isinstance(use, ast.expr) and _resolve(use, names, file) is not None):
             continue
-        if path == "." and (isinstance(use, (ast.Assign, ast.AnnAssign)) and use.value is node
+        if path == "." and (_only_named(node, use, parent)
                             or isinstance(use, ast.keyword) and use.arg == "cwd"
                             and _history_only(parent[use], constants)):
             continue   # the root is only named here, or only Git history is read from it
@@ -194,8 +210,8 @@ def _names(module, modules, memo):
                 if _text(node.value) is not None:
                     constants[target.id] = _text(node.value)
                 path = _resolve(node.value, names, file)
-                if path is not None:
-                    names[target.id] = path
+                if path is not None and _inside(names.get(target.id, "backend")):
+                    names[target.id] = path   # of several values, one outside backend/ stays
     return names, constants
 
 
@@ -246,6 +262,8 @@ def uncovered_upgrade_imports(app, tests, areas_map):
     # The upgrade code: what it and start-up import at module level, through application modules.
     needed = {name for name, (file, _) in modules.items()
               if file in app and (name == "app.database" or "upgrade" in name)}
+    # An import inside a function of the upgrade code counts too, but it is not followed further.
+    direct = {other for name in needed for other in imported(name, True) if modules[other][0] in app}
     todo = [other for name in needed for other in imported(name, False)]
     while todo:
         name = todo.pop()
@@ -264,7 +282,7 @@ def uncovered_upgrade_imports(app, tests, areas_map):
                 needed.add(other)
             else:
                 todo.append(other)
-    needed |= helpers
+    needed |= helpers | direct
     return sorted(
         file for name in needed
         if (file := modules[name][0]) != "backend/app/__init__.py"
@@ -294,6 +312,17 @@ HEAD = "import os\nimport subprocess\nfrom pathlib import Path\n"
     "R = Path(__file__).parents[2]\nsubprocess.run(['git', 'archive', 'HEAD'], cwd=R)",
     "R = Path(__file__).parents[2]\nsubprocess.run(['git', 'show', 'main:VERSION'], cwd=R)",
     "anything(__file__)",
+    # A root that is kept somewhere other than a plain name, or under a name with two values.
+    "class T:\n    def f(self):\n        self.root = Path(__file__).parents[2]\n        (self.root / 'LICENSE').read_text()",
+    "class T:\n    root = Path(__file__).parents[2]\n\ndef f():\n    (T.root / 'LICENSE').read_text()",
+    "d = {}\nd['r'] = Path(__file__).parents[2]\n(d['r'] / 'LICENSE').read_text()",
+    "def f():\n    root = Path(__file__).parents[2]\n    (root / 'LICENSE').read_text()\n"
+    "def g():\n    root = Path(__file__).parents[1]",
+    # A parent that no constant index names.
+    "next(p for p in Path(__file__).resolve().parents if (p / 'LICENSE').exists())",
+    "Path(__file__).parents[N]",
+    "Path(__file__).parents[-4]",
+    "(pathlib.Path.cwd().parent / 'VERSION').read_text()",
     "from app import config\nPath(config.__file__).resolve().parents[2].rglob('*.md')",
     "import app.config\nPath(app.config.__file__).parents[2].rglob('*.md')",
     "Path(load().__file__).read_text()",                                   # an unknown module
@@ -334,6 +363,7 @@ def test_a_read_in_a_conftest_counts_for_its_folder_only():
 @pytest.mark.parametrize("body", [
     "B = Path(__file__).parents[1]\n(B / 'app').rglob('*.py')",
     "from app import config\nPath(config.__file__).with_name('main.py').read_text()",
+    "def test_x(tmp_path):\n    assert Path('/x') not in tmp_path.parents",
     "Path('app/main.py').read_text()",
     "SHA = 'a68a02cb768eb8fa9afa90df81871dbccc464a09'\nR = Path(__file__).parents[2]\n"
     "subprocess.run(['git', 'archive', SHA, 'frontend'], cwd=R)",
@@ -357,10 +387,11 @@ def test_a_missing_upgrade_import_is_reported():
     app = {"backend/app/upgrade_new.py": "from app.services import top\ndef later():\n    import app.services.late\n",
            "backend/app/services/top.py": "", "backend/app/services/late.py": "",
            "backend/app/services/deep.py": "", "backend/app/services/far.py": ""}
+    app["backend/app/services/late.py"] = "def more():\n    import app.services.far\n"   # not followed further
     tests = {"backend/tests/upgrade/test_new.py": "from tests.new_helper import x",
              "backend/tests/new_helper.py": "def x():\n    import app.services.deep\n"}
     assert uncovered_upgrade_imports(app, tests, MAP) == [
-        "backend/app/services/deep.py", "backend/app/services/top.py"]
+        "backend/app/services/deep.py", "backend/app/services/late.py", "backend/app/services/top.py"]
 
 
 # --- The repository ----------------------------------------------------------------------------------------------
