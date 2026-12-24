@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,7 +32,21 @@ type CampaignProgress struct {
 	StartedAt, AsOf                 time.Time // UTC; from the same live campaign list snapshot
 	ID                              int64     // zero when the answer names no open campaign
 	Next                            []QueuedIssue
+	Delivered                       []Delivery  // newest first, at most three; nil when the answer has none
+	NotStarted                      []AreaCount // largest first
 	Err                             error
+}
+
+// Delivery is one delivered issue. At is zero when the answer has no merge time.
+type Delivery struct {
+	Title string
+	At    time.Time
+}
+
+// AreaCount is the number of issues of one area that are not started.
+type AreaCount struct {
+	Area  string
+	Count int
 }
 
 // QueuedIssue is an issue that waits for dispatch. Position counts within its
@@ -179,6 +194,11 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 			DispatchOrder []QueuedIssue `json:"dispatch_order"`
 			BacklogState  string        `json:"backlog_state"`
 			BacklogStale  bool          `json:"backlog_stale"`
+			LatestDone    []struct {
+				Title    string
+				MergedAt string `json:"merged_at"`
+			} `json:"latest_done"`
+			Groups []AreaCount `json:"not_started_groups"`
 
 			InScope json.RawMessage `json:"in_scope_count"`
 		}
@@ -238,6 +258,20 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 	for i := range c.DispatchOrder {
 		c.DispatchOrder[i].Title = strings.TrimSpace(Plain(c.DispatchOrder[i].Title))
 	}
+	var delivered []Delivery
+	if c.LatestDone != nil {
+		delivered = []Delivery{}
+	}
+	for _, d := range c.LatestDone[:min(3, len(c.LatestDone))] {
+		delivered = append(delivered, Delivery{strings.TrimSpace(Plain(d.Title)), controllerUTC(d.MergedAt)})
+	}
+	var areas []AreaCount
+	for _, g := range c.Groups {
+		if g.Count > 0 {
+			areas = append(areas, AreaCount{strings.TrimSpace(Plain(g.Area)), g.Count})
+		}
+	}
+	slices.SortStableFunc(areas, func(a, b AreaCount) int { return cmp.Compare(b.Count, a.Count) })
 	name := strings.TrimSpace(Plain(summary.Description))
 	if name == "" {
 		name = team.Name
@@ -249,6 +283,6 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 		Done:        *c.Done, UnderWay: *c.UnderWay, Attention: *c.Attention, ToDo: todo,
 		Queued: *c.Queued, InScope: optional(inScope), Closed: optional(c.Closed),
 		BacklogKnown: c.BacklogState == "available" && !uncertain, BacklogStale: c.BacklogStale,
-		ID: max(0, c.ID), Next: c.DispatchOrder,
+		ID: max(0, c.ID), Next: c.DispatchOrder, Delivered: delivered, NotStarted: areas,
 	}
 }

@@ -24,6 +24,12 @@ type campaignPanel struct {
 	workOf    int64 // the campaign that work belongs to
 	workRead  time.Time
 	workErr   error
+	// Needs you on the pane page: the last good reading of one team's rows.
+	needs        []factory.InboxRow
+	needsPartial bool  // some observations of the team were unavailable
+	needsOf      int64 // the team that the rows belong to
+	needsRead    time.Time
+	needsErr     error
 }
 
 // single says the panel shows one readable campaign, so it has the pane page.
@@ -37,6 +43,8 @@ type campaignResult struct {
 	work      []factory.Work
 	workTotal int
 	workErr   error
+	needs     factory.Inbox
+	needsErr  error
 }
 
 func (m *model) readCampaigns() tea.Cmd {
@@ -50,9 +58,13 @@ func (m *model) readCampaigns() tea.Cmd {
 	return func() tea.Msg {
 		rows, err := client.Campaigns(ctx, team)
 		msg := campaignResult{panel: p, rows: rows, err: err}
-		// Only the pane page lists work, and only the campaign's id selects it.
-		if err == nil && len(rows) == 1 && rows[0].Err == nil && rows[0].ID > 0 {
-			msg.work, msg.workTotal, msg.workErr = underWay(ctx, client, rows[0].ID)
+		// Only the pane page has Needs you and the work lists.
+		if err == nil && len(rows) == 1 && rows[0].Err == nil {
+			msg.needs, msg.needsErr = client.Inbox(ctx, rows[0].Team.ID)
+			// Only the campaign's id selects its work.
+			if rows[0].ID > 0 {
+				msg.work, msg.workTotal, msg.workErr = underWay(ctx, client, rows[0].ID)
+			}
 		}
 		return msg
 	}
@@ -103,6 +115,13 @@ func (m *model) receiveCampaigns(msg campaignResult, now time.Time) {
 			}
 			if p.workErr = msg.workErr; msg.workErr == nil {
 				p.work, p.workTotal, p.workRead = msg.work, msg.workTotal, now
+			}
+			// The rows of one team are never shown for another.
+			if team := p.rows[0].Team.ID; team != p.needsOf {
+				p.needs, p.needsPartial, p.needsRead, p.needsOf = nil, false, time.Time{}, team
+			}
+			if p.needsErr = msg.needsErr; msg.needsErr == nil {
+				p.needs, p.needsPartial, p.needsRead = msg.needs.Rows, len(msg.needs.Warnings) > 0, now
 			}
 		}
 	}
