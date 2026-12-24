@@ -4,7 +4,6 @@ Requests run on their own database sessions against a file, and the process tabl
 """
 import asyncio
 
-import httpx
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
@@ -13,15 +12,16 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.requests import Request
 
 from app.api.v1 import agent_mail as agent_mail_routes
-from app.database import Base, get_db
-from app.main import app
+from app.database import Base
 from app.models.base import configure_sqlite_connection
 from app.models.database import AgentPaneBinding, AgentTeamSlot, MailAgentSession, MailTeamMember
 from app.services import supervisor_caller
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_status_service import agent_status_service
+from app.services.user_sessions import signin_enabled
 from app.utils import peer_process
 from app.utils.peer_process import PeerPane
+from tests.auth_clients import anonymous, gated_app
 from tests.agent_mail.test_capability_tokens import other_slot as other_slot
 from tests.agent_mail.test_capability_tokens import slot as slot
 from tests.agent_mail.test_capability_tokens import team_slots as team_slots
@@ -83,14 +83,10 @@ def host(monkeypatch):
 
 @pytest_asyncio.fixture
 async def client(maker):
-    async def _override():
-        async with maker() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = _override
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
-        yield http
-    app.dependency_overrides.clear()
+    """Registration is open: the caller shows nothing but the headers each request adds."""
+    with gated_app(maker) as app:
+        async with anonymous(app) as http:
+            yield http
 
 
 async def bind(db, slot, index=0):
@@ -121,6 +117,7 @@ async def stored_sessions(maker):
 
 @pytest.mark.asyncio
 async def test_a_lost_reply_is_repeated_by_the_same_process(client, db, maker, host, slot):
+    assert signin_enabled()  # New test files run with sign-in required (#2651).
     await bind(db, slot)
     lost = await register(client, body(slot), proposed=VALUE)  # The agent never reads this reply.
     repeat = await register(client, body(slot), proposed=VALUE)
