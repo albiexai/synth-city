@@ -2,7 +2,7 @@
 
 A throwaway program that measures the WhatsApp library. W1 deletes it.
 
-**This part has the fake library only.** The commands without `-dry` need CV-X2a4 (#2811). Until then they refuse.
+**This part has the fake library only.** The commands without `-dry` need CV-X2a5 (#2815). Until then they refuse.
 
 ## Rules
 
@@ -11,6 +11,7 @@ A throwaway program that measures the WhatsApp library. W1 deletes it.
 - Never put message text, a phone number, an account id or a QR code in the report, the repository or a log.
 - Keep the state folder outside every repository. It holds the session and the chosen chat (`peer`). Do not copy them.
 - Unlink at the end.
+- A state folder keeps its `-own` setting. The program refuses the other one. `-unlink` works without `-own`.
 
 ## Dry run, without a phone
 
@@ -25,15 +26,15 @@ A run stays connected until Ctrl-C.
 |---|---|
 | 1. Link | `go run .` Scan the QR code. Record what the library downloads. Search the session file for the text of an old message. |
 | 2. Exchange | `go run . -send 50` The other phone sends `spike-1` first. That chooses its chat. Then it sends `spike-2` to `spike-50`. |
-| 3. Restarts | Stop and start during traffic, 10 times. Then `go run . -send 1 -kill before-send` 5 times, and `-kill after-send` 5 times. |
+| 3. Restarts | Stop and start during traffic, 10 times. Then run `go run . -send 1 -kill before-send`, then `go run .`, 5 times. Do the same with `-kill after-send`. |
 | 4. Network | Cut the network for 5 seconds, 2 minutes and 30 minutes. Send messages meanwhile. |
-| 5. Receipt | `go run . -kill in-handler` Send a numbered message from the phone. Run again. See if it arrives again. |
+| 5. Receipt | `go run . -kill in-handler` Send a numbered message from the phone. Run again without `-kill`. See if it arrives again. |
 | 6. One id | `go run . -twice` Record whether the phone shows one message or two. |
 | 7. Kinds | Send an image, a voice note, a reaction, a forwarded text, an edit and a deletion. Read `kind` in the results. |
 | 8. Id forms | Read `id_form` in the results. The `peer` file holds both ids: look, but do not copy them. |
 | 9. Unlink | Unlink the device on the phone. Record the event. |
 
-After each kill, run again with the same folder. The program sends each unfinished message again with the same id.
+After each kill, run once without `-kill`, with the same folder. That run sends each unfinished message again with the same id.
 
 ## Part B: an owner's own number
 
@@ -64,3 +65,12 @@ Turn it on only with test accounts and numbered messages. Use its own folder:
 Send a numbered message from the phone. Then run the same command without `-kill`.
 
 The program refuses `-event-buffer` with `-own`.
+
+## Dependencies
+
+| Module | Version | Licence |
+|---|---|---|
+| `go.mau.fi/whatsmeow` | `v0.0.0-20261222190848-64f7de68a738` | MPL-2.0 |
+| `go.mau.fi/libsignal` | `v0.2.3` | **GPL-3.0** |
+
+`whatsmeow` requires `libsignal`. `go.sum` pins every module. This spike is its own Go module, and it is not released.
