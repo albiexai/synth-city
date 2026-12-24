@@ -1,0 +1,1 @@
+# SI-C6: Harness scope and files. Test files that still run with sign-in off. Paths are relative to backend/.
