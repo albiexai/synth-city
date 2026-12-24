@@ -274,13 +274,20 @@ def test_a_running_controllers_newest_rows_are_read(factory):
         # Only a plain address surely names the file that v4.6 has open. The old name holds a clean copy.
         factory.database.with_name("claude_registry.db").write_bytes(before)
         factory.database.with_name("link.db").symlink_to("claude_registry.db")
+        # SQLAlchemy shortens "folder/.." as text, so v4.6 does not follow this link. A clean copy waits behind it.
+        (factory.database.parent / "far/in").mkdir(parents=True)
+        (factory.database.parent / "far/synth_city.db").write_bytes(before)
+        factory.database.with_name("folder").symlink_to("far/in")
         files = set(factory.database.parent.iterdir())
         for name, code in {"synth_city.db": 1, "synth_city.db?immutable=1": 2, "synth_city.db?uri=true&cache=shared": 2,
                            "synth_city.db?mode=memory": 2, "synth_city.db?timeout=9": 2, "claude_registry.db": 2,
-                           "link.db": 2}.items():
+                           "link.db": 2, "folder/../synth_city.db": 1}.items():
             factory.env_file.write_text(f"DATABASE_URL=sqlite+aiosqlite:///./{name}\n")
             result = cli.main(["--env-file", str(factory.env_file)])
             assert (result, set(factory.database.parent.iterdir())) == (code, files), name
+        # The folder of the settings file is a real folder for v4.6, also when --env-file names it through a link.
+        (factory.database.parent / "far/in/.env").write_text("DATABASE_URL=sqlite+aiosqlite:///../synth_city.db\n")
+        assert cli.main(["--env-file", str(factory.database.with_name("folder") / ".env")]) == 0
         # A copy that lost its -shm file: reading it would add a file, so the answer is "could not tell".
         copy = factory.database.with_name("copy.db")
         copy.write_bytes(before)
