@@ -1,0 +1,88 @@
+part of 'factory_client.dart';
+
+const _supervisorPath = '/api/v1/supervisor-sessions';
+
+enum SupervisorState {
+  starting,
+  running,
+  stopping,
+  stopped,
+  lost,
+  failed,
+  unknown,
+}
+
+/// What the signed-in user may do in the Supervisor's terminal.
+enum SupervisorRole { type, watch }
+
+/// A ticket and the socket that it opens have one purpose.
+enum SupervisorPurpose { watch, type }
+
+final class SupervisorSessionGone extends FactoryReadException {
+  const SupervisorSessionGone();
+
+  @override
+  String toString() => 'Supervisor session no longer available.';
+}
+
+/// A one-use terminal grant.
+final class TerminalTicket {
+  const TerminalTicket._(this._token);
+
+  final String _token;
+
+  /// The ticket goes to its socket as this WebSocket subprotocol.
+  String get protocol => 'deck-terminal.$_token';
+}
+
+final class SupervisorSession {
+  const SupervisorSession._({
+    required this.id,
+    required this.actorId,
+    required this.presetId,
+    required this.provider,
+    required this.model,
+    required this.effort,
+    required this.state,
+    required this.role,
+    required this.endReason,
+    required this.waitingSince,
+  });
+
+  final int id;
+  final int actorId;
+  final int presetId;
+  final String? provider;
+  final String? model;
+  final String? effort;
+  final SupervisorState state;
+  final SupervisorRole role;
+  final String? endReason;
+
+  /// Set only by a single-session read, while the Supervisor waits for input.
+  final DateTime? waitingSince;
+
+  static SupervisorSession _decode(Object? value) {
+    final row = _expect<_Json>(value);
+    final waiting = _expect<_Json?>(row['waiting_input']);
+    return SupervisorSession._(
+      id: _positiveId(row['id']),
+      actorId: _positiveId(row['actor_id']),
+      presetId: _positiveId(row['preset_id']),
+      provider: TeamMember._text(row['provider']),
+      model: TeamMember._text(row['model']),
+      effort: TeamMember._text(row['effort']),
+      state:
+          SupervisorState.values.asNameMap()[_expect<String>(row['state'])] ??
+          SupervisorState.unknown,
+      // Only the exact word allows typing.
+      role: row['my_role'] == 'type'
+          ? SupervisorRole.type
+          : SupervisorRole.watch,
+      endReason: TeamMember._text(row['end_reason']),
+      waitingSince: waiting == null
+          ? null
+          : _parseInstant(waiting['since'], allowNaiveUtc: true),
+    );
+  }
+}
