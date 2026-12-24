@@ -71,12 +71,30 @@ async function stopSignInInstance(child: ChildProcess | undefined) {
   }
 }
 
+// A team page makes 3 heavy reads, and the server runs only 3 such reads at one time. Call this before the page load,
+// and await it before the journey leaves the page or creates a team. Otherwise a read of the next team can get 429.
+function teamReads(page: Page) {
+  return Promise.all([
+    /\/api\/v1\/factory\/work-items\?team_id=\d+&limit=1$/,
+    /\/api\/v1\/factory\/work-items\?team_id=\d+&category=open&/,
+    /\/api\/v1\/agent-teams\/presets\/\d+\/human-actions$/,
+  ].map((url) => page.waitForResponse(url)))
+}
+
+async function openTeamPage(page: Page, url: string) {
+  const read = teamReads(page)
+  await page.goto(url)
+  await read
+}
+
 async function signIn(page: Page, account: typeof admin) {
   await page.goto('/sign-in?returnTo=%2Fteams')
   await page.getByRole('button', { name: 'Sign in with GitHub' }).click()
+  const read = teamReads(page)
   await page.getByRole('link', { name: account.choice, exact: true }).click()
   await expect(page).toHaveURL(/\/teams$/)
   await expect(page.getByRole('group', { name: 'Signed in as ' + account.login + ', ' + account.role })).toBeVisible()
+  await read
 }
 
 async function signOut(page: Page) {
@@ -126,7 +144,7 @@ async function admitMember(page: Page, capture: boolean) {
 }
 
 async function createTeam(page: Page, name: string) {
-  await page.goto('/teams')
+  await openTeamPage(page, '/teams')
   await page.getByRole('button', { name: 'New team', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'New Agent Team' })
   await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill(name)
@@ -240,7 +258,7 @@ for (const width of [1440, 390]) {
         await signOut(page)
 
         await signIn(page, newMember)
-        await page.goto('/teams/' + b + '#directors')
+        await openTeamPage(page, '/teams/' + b + '#directors')
         const foreign = page.getByLabel('Team: ' + teamB, { exact: true })
         const edit = foreign.getByRole('button', { name: 'Edit team', exact: true })
         const remove = directorsPanel(page).getByRole('button', { name: 'Remove ' + existingMember.login + ' as a Director' })
