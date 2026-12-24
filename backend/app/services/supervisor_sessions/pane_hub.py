@@ -433,6 +433,8 @@ class PaneHub:
         self._tasks: tuple[asyncio.Task, ...] = ()
         self._lock = asyncio.Lock()
         self._closed = False
+        # The last input from a terminal, on this hub's clock. Not the writer's heartbeat, which also runs without a keystroke.
+        self.last_input_at = clock()
         # The output_unavailable frame in force for this stream, if any (#2568).
         self._unavailable: Frame | None = None
 
@@ -608,6 +610,8 @@ class PaneHub:
                         raise writer.WriterLost()
 
             await hold()
+            if reservation.holder_kind in ("terminal", "emergency"):
+                self.last_input_at = self._clock()
             try:
                 if await self._pane.copy_mode():
                     raise PaneBusy("pane_busy")

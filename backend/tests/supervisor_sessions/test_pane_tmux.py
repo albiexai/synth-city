@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -13,7 +14,9 @@ import pytest
 
 from app.services.supervisor_sessions import pane_tmux
 from app.services.supervisor_sessions.pane_input import InputDecoder
-from app.services.supervisor_sessions.pane_tmux import BoundPane, PaneInputRefused, SupervisorTmux, send_input
+from app.services.supervisor_sessions.pane_tmux import (
+    BoundPane, BracketedPasteOff, PaneInputRefused, SupervisorTmux, clean_chat_text, paste_block, send_input,
+)
 
 
 PANE = BoundPane(session_id=17, pane_id="%4", pane_pid=42)
@@ -27,14 +30,18 @@ class FakePane:
     pane_pid: int = 42
     pane_dead: int = 0
     pane_in_mode: int = 0
+    bracket_paste_flag: str = "1"  # Empty before tmux 3.7.
+    version: str = "3.7c"
 
 
-def allows_write(condition, pane):
+def expand(text, pane):
     fields = {
         "pane_id": pane.pane_id,
         "pane_pid": str(pane.pane_pid),
         "pane_dead": str(pane.pane_dead),
         "pane_in_mode": str(pane.pane_in_mode),
+        "bracket_paste_flag": pane.bracket_paste_flag,
+        "version": pane.version,
     }
 
     def replace(match):
@@ -53,9 +60,14 @@ def allows_write(condition, pane):
             pytest.fail(f"Unexpected fixture format operator {operator}")
         return "1" if result else "0"
 
-    while "#{" in condition:
-        condition, replaced = FORMAT_TERM.subn(replace, condition)
+    while "#{" in text:
+        text, replaced = FORMAT_TERM.subn(replace, text)
         assert replaced
+    return text
+
+
+def allows_write(condition, pane):
+    condition = expand(condition, pane)
     assert condition in {"0", "1"}
     return condition == "1"
 
@@ -80,6 +92,10 @@ class FakeTmux:
             if pane is None:
                 return 1, b""
             if not allows_write(args[4], pane):
+                command = shlex.split(args[6])
+                if len(command) > 3:  # Only a block asks why.
+                    assert command[:4] == ["display-message", "-p", "-t", PANE.pane_id] and "-p" in shlex.split(args[5])
+                    return 0, expand(command[4], pane).encode() + b"\n"
                 assert args[6] == "display-message -p S5_BOUND_PANE_REFUSED"
                 return 0, b"S5_BOUND_PANE_REFUSED\n"
             self.writes.append(args[5])
@@ -109,6 +125,7 @@ async def test_typed_text_never_in_argv():
         assert load[2].startswith("s5-17-") and load[3:] == ("-",)
         assert paste[:4] == ("if-shell", "-F", "-t", "%4")
         assert paste[5] == f"paste-buffer -d -r -b {load[2]} -t %4"
+        assert "bracket" not in paste[4]  # Only chat needs the sign, and tmux 3.7.
         assert paste[6] == "display-message -p S5_BOUND_PANE_REFUSED"
         assert data is not None and no_stdin is None
 
@@ -173,6 +190,56 @@ async def test_failed_buffer_load_stops_before_pasting():
         await send_input(tmux, PANE, [("text", MARKER)])
     assert [args[0] for args, _ in tmux.calls] == ["load-buffer", "delete-buffer"]
     assert tmux.writes == []
+
+
+@pytest.mark.asyncio
+async def test_block_paste_uses_stdin_and_bracketed_mode():
+    tmux = FakeTmux()
+    text = f"{MARKER}; #{{pane_id}}\nsecond line "
+    await paste_block(tmux, PANE, text)
+    (load, data), (paste, no_stdin) = tmux.calls
+    assert load[:2] == ("load-buffer", "-b") and load[3:] == ("-",)
+    assert (data, no_stdin) == (text.encode(), None)
+    assert tmux.writes == [f"paste-buffer -p -d -r -b {load[2]} -t %4"]
+    assert all(MARKER not in arg for args, _ in tmux.calls for arg in args)
+    for guard in ("#{pane_id},%4", "#{pane_pid},42", "#{pane_dead},0", "#{pane_in_mode},0", "#{bracket_paste_flag},1"):
+        assert guard in paste[4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("pane", "version"), [
+    (FakePane(bracket_paste_flag="", version="3.4"), "3.4"), (FakePane(bracket_paste_flag="0"), "3.7c"),
+    (FakePane(bracket_paste_flag="0", pane_in_mode=1), None), (FakePane(bracket_paste_flag="", pane_pid=43), None),
+    (FakePane(pane_dead=1), None), (None, None),
+], ids=["old-tmux", "switched-off", "copy-mode", "changed-pid", "dead", "missing"])
+async def test_no_sign_of_bracketed_paste_writes_nothing_and_names_the_version(pane, version):
+    tmux = FakeTmux(pane=pane)
+    with pytest.raises(PaneInputRefused) as refused:
+        await paste_block(tmux, PANE, MARKER + " ")
+    assert [args[0] for args, _ in tmux.calls] == ["load-buffer", "if-shell", "delete-buffer"]
+    assert tmux.writes == [] and MARKER not in str(refused.value)
+    # Only a pane that takes input can lack just the sign. Every other refusal keeps its present meaning.
+    assert isinstance(refused.value, BracketedPasteOff) is (version is not None)
+    assert getattr(refused.value, "tmux_version", None) == version
+
+
+@pytest.mark.parametrize(("text", "cleaned"), [
+    ("one\ntwo ", "one\ntwo "), ("one\r\ntwo\n", "one\ntwo\n"), ("a\tb ", "a b "),
+    ("a\x1b[201~\rrm\n", "a[201~rm\n"), ("a\x9b201~b ", "a201~b "), ("a\x00\x03\x08\x7f\x85b ", "ab "),
+    ("see @file", "see @file "), ("use $name", "use $name "), ("\ud83d half ", " half "), ("Grüße 👍🏽 ", "Grüße 👍🏽 "),
+])
+def test_escape_and_paste_end_marker_are_removed(text, cleaned):
+    assert clean_chat_text(text) == cleaned
+    assert clean_chat_text(cleaned) == cleaned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [f"{MARKER}\x1b[201~ ", f"@{MARKER}", f"{MARKER}\ud83d "])
+async def test_a_block_that_was_not_cleaned_is_refused_without_its_text(text):
+    tmux = FakeTmux()
+    with pytest.raises(ValueError) as refused:
+        await paste_block(tmux, PANE, text)
+    assert tmux.calls == [] and MARKER not in repr(refused.value) and refused.value.__cause__ is None
 
 
 @pytest.mark.parametrize("field", ["session_id", "pane_pid"])

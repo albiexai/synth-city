@@ -14,6 +14,8 @@ from .tmux import supervisor_tmux_command
 _PANE_ID = re.compile(r"%[0-9]+")
 _REFUSAL = "S5_BOUND_PANE_REFUSED"
 _COMMAND_TIMEOUT = 5
+# Control characters except the newline: C0, DEL and C1. Half a surrogate pair cannot be sent.
+_NOT_IN_CHAT = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
 @dataclass(frozen=True)
@@ -57,21 +59,35 @@ class PaneInputRefused(Exception):
     """The bound pane no longer accepts this input."""
 
 
-async def _write_to_pane(tmux: PaneTmux, pane: BoundPane, command: str) -> None:
+class BracketedPasteOff(PaneInputRefused):
+    """The pane takes input, but nothing shows that its program reads a paste as one block. tmux before 3.7 cannot tell."""
+
+    def __init__(self, tmux_version: str) -> None:
+        super().__init__("Supervisor pane shows no bracketed paste")
+        self.tmux_version = tmux_version
+
+
+async def _write_to_pane(tmux: PaneTmux, pane: BoundPane, command: str, *, bracketed: bool = False) -> None:
     identity = (
         f"#{{&&:#{{==:#{{pane_id}},{pane.pane_id}}},"
         f"#{{==:#{{pane_pid}},{pane.pane_pid}}}}}"
     )
     accepts_input = "#{&&:#{==:#{pane_dead},0},#{==:#{pane_in_mode},0}}"
     condition = f"#{{&&:{identity},{accepts_input}}}"
-    code, output = await tmux.run(
-        "if-shell", "-F", "-t", pane.pane_id, condition, command, f"display-message -p {_REFUSAL}",
-    )
-    if code or output.strip() == _REFUSAL.encode():
+    refusal = f"display-message -p {_REFUSAL}"
+    if bracketed:
+        # The answer says whether only the sign is missing. It is asked in the same tmux command as the paste.
+        refusal = f"display-message -p -t {pane.pane_id} '{_REFUSAL} {condition} #{{version}}'"
+        condition = f"#{{&&:{condition},#{{==:#{{bracket_paste_flag}},1}}}}"
+    code, output = await tmux.run("if-shell", "-F", "-t", pane.pane_id, condition, command, refusal)
+    answer = output.decode("utf-8", "replace").split()
+    if not code and answer[:2] == [_REFUSAL, "1"]:
+        raise BracketedPasteOff(" ".join(answer[2:]))
+    if code or answer[:1] == [_REFUSAL]:
         raise PaneInputRefused("Supervisor pane refused input")
 
 
-async def _send_text(tmux: PaneTmux, pane: BoundPane, text: str) -> None:
+async def _send_text(tmux: PaneTmux, pane: BoundPane, text: str, *, bracketed: bool = False) -> None:
     name = f"s5-{pane.session_id}-{secrets.token_hex(8)}"
     data = text.encode("utf-8")
     try:
@@ -79,7 +95,9 @@ async def _send_text(tmux: PaneTmux, pane: BoundPane, text: str) -> None:
         if code:
             raise PaneInputRefused("Supervisor tmux could not load input")
         # -d removes the successful buffer, and -r preserves literal newlines.
-        await _write_to_pane(tmux, pane, f"paste-buffer -d -r -b {name} -t {pane.pane_id}")
+        # -p adds the paste brackets that keep a chat text from being submitted at its line breaks.
+        flags = "-p -d -r" if bracketed else "-d -r"
+        await _write_to_pane(tmux, pane, f"paste-buffer {flags} -b {name} -t {pane.pane_id}", bracketed=bracketed)
     except BaseException:
         with suppress(OSError, TimeoutError):
             await tmux.run("delete-buffer", "-b", name)
@@ -96,3 +114,19 @@ async def send_input(tmux: PaneTmux, pane: BoundPane, items: Iterable[InputItem]
             await _write_to_pane(tmux, pane, f"send-keys -t {pane.pane_id} {value}")
         else:
             raise ValueError("Invalid Supervisor input item")
+
+
+def clean_chat_text(text: str) -> str:
+    """The form in which a chat text may reach a pane. Without ESC and C1 codes it cannot forge the end of the paste.
+
+    It ends in a space or a line break: after a last ``@word`` or ``$word`` Codex opens a menu, and Enter does not send.
+    """
+    cleaned = _NOT_IN_CHAT.sub("", text.replace("\r\n", "\n").replace("\t", " "))
+    return cleaned if cleaned.endswith((" ", "\n")) else cleaned + " "
+
+
+async def paste_block(tmux: PaneTmux, pane: BoundPane, text: str) -> None:
+    """Paste one cleaned chat text as a block, without Enter. Raises ``BracketedPasteOff`` when it could be submitted early."""
+    if text != clean_chat_text(text):
+        raise ValueError("Chat text was not cleaned")
+    await _send_text(tmux, pane, text, bracketed=True)

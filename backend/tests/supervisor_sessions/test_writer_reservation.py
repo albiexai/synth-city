@@ -222,6 +222,125 @@ async def test_the_emergency_key_takes_over_a_live_holder(env):
                            ("supervisor_writer.acquire", "break_glass", "emergency")]
 
 
+async def live(env, acquired, *, at, ref="chat-1"):
+    async with env.sessions() as db:
+        return await writer.is_live(db, acquired.reservation.id, holder_ref=ref, now=at)
+
+
+async def release_ref(env, ref, *, session_id=1, at=T0):
+    async with env.sessions() as db:
+        await writer.release_ref(db, session_id, holder_ref=ref, reason="done", now=at, actor=ACTOR)
+
+
+async def test_is_live_renews_nothing(env):
+    first = await take(env, "chat-1", kind="chat")
+    assert await live(env, first, at=T0 + timedelta(seconds=30))
+    async with env.sessions() as db:
+        assert (await db.get(Reservation, first.reservation.id)).heartbeat_at == T0
+    assert not await live(env, first, at=T0 + timedelta(seconds=30), ref="chat-2")
+    await release_ref(env, "chat-1")
+    assert not await live(env, first, at=T0 + timedelta(seconds=30))
+
+
+async def test_old_heartbeat_is_not_live(env):
+    first = await take(env, "chat-1", kind="chat")
+    assert await live(env, first, at=T0 + timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS))
+    assert not await live(env, first, at=T0 + timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS + 1))
+
+
+async def test_emergency_ends_a_chat_reservation(env):
+    first = await take(env, "chat-1", kind="chat")
+    with pytest.raises(writer.WriterBusy) as busy:
+        await take(env, "tab-a", at=T0 + timedelta(seconds=1))
+    assert (busy.value.holder, busy.value.kind) == ("a chat message", "chat")
+    emergency = await take(env, "break-glass-1", kind="emergency", at=T0 + timedelta(seconds=1))
+    assert emergency.displaced == ("chat-1",)
+    assert not await live(env, first, at=T0 + timedelta(seconds=2))
+    assert await rows(env) == {"chat-1": (False, "break_glass"), "break-glass-1": (True, None)}
+
+
+async def test_release_by_reference_after_an_interrupted_acquire(env, monkeypatch):
+    committed = asyncio.Event()
+    async with env.sessions() as db:
+        commit = db.commit
+
+        async def commit_then_stop():
+            await commit()
+            committed.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(db, "commit", commit_then_stop)
+        task = asyncio.create_task(writer.acquire(db, session_id=1, holder_kind="chat", holder_ref="chat-1", user_id=1,
+                                                  now=T0, actor=ACTOR))
+        await asyncio.wait_for(committed.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert await rows(env) == {"chat-1": (True, None)}
+    for _ in range(2):  # The second one finds nothing and records nothing.
+        await release_ref(env, "chat-1", at=T0 + timedelta(seconds=1))
+    assert await rows(env) == {"chat-1": (False, "done")}
+    async with env.sessions() as db:
+        events = [(row.event_kind, row.sanitized_reason, row.after_values["holder_kind"]) for row in (await db.scalars(
+            select(FactoryAuditEvent).order_by(FactoryAuditEvent.id))).all()
+            if row.event_kind.startswith("supervisor_writer.")]
+    assert events == [("supervisor_writer.acquire", None, "chat"), ("supervisor_writer.release", "done", "chat")]
+
+
+async def test_release_by_reference_leaves_other_rows(env):
+    here, there = await take(env, "chat-1", kind="chat"), await take(env, "chat-1", kind="chat", session_id=2)
+    await release_ref(env, "chat-2")
+    assert await live(env, here, at=T0) and await live(env, there, at=T0)
+    await release_ref(env, "chat-1")
+    assert not await live(env, here, at=T0) and await live(env, there, at=T0)
+
+
+@pytest.fixture
+def waiting(monkeypatch):
+    """The clock moves only by the pauses, and by 0.2 seconds for each try."""
+    state = SimpleNamespace(now=100.0, tries=[], kinds=[])
+
+    async def pause(seconds):
+        assert seconds > 0
+        state.now += seconds
+
+    async def attempt():
+        state.tries.append(state.now)
+        state.now += 0.2
+        if state.kinds:
+            kind = state.kinds.pop(0)
+            raise writer.WriterBusy(kind)
+        return "acquired"
+
+    state.attempt = attempt
+    monkeypatch.setattr(writer, "_clock", lambda: state.now)
+    monkeypatch.setattr(writer, "_pause", pause)
+    return state
+
+
+async def test_waiting_ends_after_twelve_seconds(waiting):
+    waiting.kinds = ["chat"] * 1_000
+    with pytest.raises(writer.WriterBusy) as busy:
+        await writer.wait_for_chat(waiting.attempt)
+    assert busy.value.kind == "chat"
+    assert (waiting.tries[0], waiting.tries[-1]) == (100.0, pytest.approx(112.0))
+
+
+@pytest.mark.parametrize(("kinds", "tries"), [
+    (["chat", None, "chat"], 4),  # None: the holder went between the refused insert and the question who it was.
+    (["terminal"], 1), (["paste"], 1), (["emergency"], 1), (["chat", "terminal"], 2),
+])
+async def test_only_a_chat_holder_is_waited_for(waiting, kinds, tries):
+    waiting.kinds, last = list(kinds), kinds[-1]
+    if last == "chat":
+        assert await writer.wait_for_chat(waiting.attempt) == "acquired"
+    else:
+        with pytest.raises(writer.WriterBusy) as busy:
+            await writer.wait_for_chat(waiting.attempt)
+        assert busy.value.kind == last
+    assert len(waiting.tries) == tries
+
+
 class FakePanes:
     def __init__(self, record):
         self.rows = {record.tmux_session: [(record.pane_id, record.pane_pid)]}
