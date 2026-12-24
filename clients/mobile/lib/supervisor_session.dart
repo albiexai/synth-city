@@ -25,6 +25,14 @@ final class SupervisorSessionGone extends FactoryReadException {
   String toString() => 'Supervisor session no longer available.';
 }
 
+/// Sign-in is off on the controller. It then refuses every session route.
+final class SupervisorNeedsSignIn extends FactoryReadException {
+  const SupervisorNeedsSignIn();
+
+  @override
+  String toString() => 'Supervisor sessions need sign-in.';
+}
+
 /// A one-use terminal grant.
 final class TerminalTicket {
   const TerminalTicket._(this._token);
@@ -47,6 +55,7 @@ final class SupervisorSession {
     required this.role,
     required this.endReason,
     required this.waitingSince,
+    required this.waitingReason,
   });
 
   final int id;
@@ -59,8 +68,10 @@ final class SupervisorSession {
   final SupervisorRole role;
   final String? endReason;
 
-  /// Set only by a single-session read, while the Supervisor waits for input.
+  /// Both are set only by a single-session read, while the Supervisor waits
+  /// for input.
   final DateTime? waitingSince;
+  final String? waitingReason;
 
   static SupervisorSession _decode(Object? value) {
     final row = _expect<_Json>(value);
@@ -83,6 +94,9 @@ final class SupervisorSession {
       waitingSince: waiting == null
           ? null
           : _parseInstant(waiting['since'], allowNaiveUtc: true),
+      waitingReason: waiting == null
+          ? null
+          : TeamMember._text(waiting['reason']),
     );
   }
 }
