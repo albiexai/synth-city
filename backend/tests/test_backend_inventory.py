@@ -82,11 +82,11 @@ def _resolve(node, names, file):
 
 
 def _history_only(call, constants):
-    """`git rev-parse|archive|show` of a pinned commit reads Git objects, not current files."""
+    """`git rev-parse|archive` of a pinned commit reads Git objects, not current files."""
     if not (isinstance(call, ast.Call) and call.args and isinstance(call.args[0], ast.List)):
         return False
     words = [constants.get(item.id) if isinstance(item, ast.Name) else _text(item) for item in call.args[0].elts]
-    return (len(words) > 2 and words[0] == "git" and words[1] in ("rev-parse", "archive", "show")
+    return (len(words) > 2 and words[0] == "git" and words[1] in ("rev-parse", "archive")
             and words[2] is not None and PINNED.fullmatch(re.split(r"[:^]", words[2])[0]) is not None)
 
 
