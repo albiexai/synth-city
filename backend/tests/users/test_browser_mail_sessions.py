@@ -15,7 +15,8 @@ from app.database import _run_sqlite_compat_migrations
 from app.models.database import AgentTeamSlot, FactoryUser, MailExternalActor, MailMessage, MailReceipt, UserSession
 from app.models.schemas import MailMessageCreate
 from app.services import external_agent_mail_service as external_mail
-from app.services.agent_mail_service import agent_mail_service
+from app.services import user_sessions
+from app.services.agent_mail_service import ActorCredential, agent_mail_service
 from app.services.team_directors_service import BROWSER_ACTOR_CAPACITY_RETIREMENT
 from app.services.user_sessions import USER_SESSION_HEADER, create_session, revoke_session
 from tests import auth_clients as callers
@@ -74,6 +75,14 @@ class Tab:
                 assert await revoke_session(db, session_id, owner_id=None)
             else:
                 await db.execute(update(UserSession).where(UserSession.id == session_id).values(**values))
+
+    async def sign_in_again(self):
+        """The same person and the same tab, with a new session."""
+        user_id = (await self.actor()).browser_user_id
+        async with self.sessions.begin() as db:
+            token = await create_session(db, user_id, "browser", None, method="local")
+        self.person.headers[USER_SESSION_HEADER] = token
+        assert (await self.provision()).status_code == 200
 
     async def ask(self):
         async with self.sessions.begin() as db:
@@ -220,29 +229,31 @@ async def test_an_actor_revoked_by_an_admin_stays_revoked(session_maker):  # noq
         assert not await tab.works()
 
 
-async def test_sign_out_during_a_wait_returns_no_message(session_maker, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("answered_at", [1, 2], ids=["first read", "later read"])
+async def test_sign_out_during_a_wait_returns_no_message(answered_at, session_maker, monkeypatch):  # noqa: F811
     async with open_tab(session_maker) as tab:
         question = (await tab.ask()).json()["message"]["id"]
         read, reads = service.request_status, []
 
         async def answered_then_signed_out(db, actor, message_id):
-            if reads:
+            if len(reads) + 1 == answered_at:
                 async with session_maker() as other:
                     await agent_mail_service.send_message(other, MailMessageCreate(
                         kind="answer", sender_member_id=tab.recipient, thread_root_id=question, body_markdown="Secret."))
             reads.append(await read(db, actor, message_id))
-            if len(reads) == 2:
+            if len(reads) == answered_at:
                 await tab.session()
             return reads[-1]
 
         monkeypatch.setattr(service, "request_status", answered_then_signed_out)
         monkeypatch.setattr(external_mail, "EXTERNAL_WAIT_POLL_SECONDS", 0)
         response = await tab.mail(path=f"{MAIL}/requests/{question}/wait?timeout_seconds=5")
-    assert [status.answered for status in reads] == [False, True]
+    assert [status.answered for status in reads] == [False, True][-answered_at:]
     assert (response.status_code, response.json()) == (403, {"detail": "external_actor_credential_changed"})
 
 
-async def test_sign_out_before_a_send_stores_nothing(session_maker, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("change", ["signed out", "signed out and in again", "in again", "expired in the lock wait"])
+async def test_sign_out_before_a_send_stores_nothing(change, session_maker, monkeypatch):  # noqa: F811
     async def stored():
         async with session_maker() as db:
             return [await db.scalar(select(func.count()).select_from(table)) for table in (MailMessage, MailReceipt)]
@@ -254,16 +265,23 @@ async def test_sign_out_before_a_send_stores_nothing(session_maker, monkeypatch)
         sends = [("messages", {"recipient_member_id": tab.recipient}), (f"threads/{root}/replies", {}),
                  ("broadcasts", {"audience_type": "team_preset", "audience_id": str(TEAM_ID)})]
         for path, target in sends:
-            async def signed_out_first(db, actor_id):
-                await tab.session()  # the request is already past its own check
-                return await lock(db, actor_id)
+            with monkeypatch.context() as patch:
+                async def changed_after_the_entry_check(*args):
+                    if change == "expired in the lock wait":
+                        scope = await lock(*args)
+                        patch.setattr(user_sessions, "_utc_now", lambda: datetime.utcnow() + timedelta(days=8))
+                        return scope
+                    if change != "in again":
+                        await tab.session()
+                    if change != "signed out":
+                        await tab.sign_in_again()
+                    return await lock(*args)
 
-            monkeypatch.setattr(agent_mail_service, "lock_actor_send_scope", signed_out_first)
-            refused = await tab.mail("POST", f"{MAIL}/{path}", json={**message, **target})
+                patch.setattr(agent_mail_service, "lock_actor_send_scope", changed_after_the_entry_check)
+                refused = await tab.mail("POST", f"{MAIL}/{path}", json={**message, **target})
             assert (refused.status_code, refused.json()) == (403, {"detail": "external_actor_send_forbidden"}), path
             assert await stored() == before
-            monkeypatch.setattr(agent_mail_service, "lock_actor_send_scope", lock)
-            await tab.session(revoked_at=None)
+            await tab.sign_in_again()
             assert (await tab.mail("POST", f"{MAIL}/{path}", json={**message, **target})).status_code == 200, path
             before = await stored()
 
@@ -294,7 +312,7 @@ async def test_a_send_cannot_deadlock_with(other_call, session_maker):  # noqa: 
                 assert first("UPDATE mail_external_actors") < first("INSERT INTO factory_audit_events")
             statements.clear()
             async with session_maker() as db:
-                await agent_mail_service.lock_actor_send_scope(db, tab.id)
+                await agent_mail_service.lock_actor_send_scope(db, tab.id, ActorCredential.of(await tab.actor()))
         finally:
             event.remove(engine, "before_execute", record)
     # The send locks the user row first, for the policy lock, and lets that check pass.
@@ -303,37 +321,11 @@ async def test_a_send_cannot_deadlock_with(other_call, session_maker):  # noqa: 
     assert len(of_the_user) == 2 and all(sql.endswith("FOR NO KEY UPDATE") for sql in of_the_user)
 
 
-async def test_only_the_session_that_made_the_token_counts(session_maker, monkeypatch):  # noqa: F811
-    async def send():
-        return await tab.mail("POST", f"{MAIL}/messages", json={
-            "recipient_member_id": tab.recipient, "body_markdown": "Hello"})
-
+async def test_a_session_of_another_user_opens_nothing(session_maker):  # noqa: F811
     async with open_tab(session_maker) as tab, session_maker() as db, callers.admin(tab.app, db):
-        await tab.ask()
         own = (await tab.actor()).browser_session_id
-        others = await db.scalar(select(UserSession.id).where(UserSession.id != own))
-        refused = (403, {"detail": "external_actor_send_forbidden"})
-        lock, session_lock = agent_mail_service.lock_actor_send_scope, agent_mail_service._lock_browser_session
-
-        async def after_the_entry_check(db, actor_id):
-            await tab.actor(browser_session_id=others)
-            return await lock(db, actor_id)
-
-        async def before_the_tab_changed(db, actor_id):
-            await session_lock(db, actor_id)
-            return others
-
-        with monkeypatch.context() as patch:
-            patch.setattr(agent_mail_service, "lock_actor_send_scope", after_the_entry_check)
-            response = await send()
-            assert (response.status_code, response.json()) == refused
-            assert not await tab.works()
-        await tab.actor(browser_session_id=own)
-        with monkeypatch.context() as patch:
-            patch.setattr(agent_mail_service, "_lock_browser_session", before_the_tab_changed)
-            response = await send()
-            assert (response.status_code, response.json()) == refused
-        assert (await send()).status_code == 200
+        await tab.actor(browser_session_id=await db.scalar(select(UserSession.id).where(UserSession.id != own)))
+        assert not await tab.works()
 
 
 async def test_other_tokens_are_unchanged(session_maker, signin_config, pane_client):  # noqa: F811
