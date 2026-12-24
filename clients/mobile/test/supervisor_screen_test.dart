@@ -215,19 +215,26 @@ void main() {
     expect(feeds.open, hasLength(7));
   });
 
-  testWidgets('a connection that dropped soon keeps the delays', (
+  testWidgets('a watch that goes silent after each snapshot gives up', (
     tester,
   ) async {
     final feeds = await _watch(tester);
-    await _send(tester, feeds, [_attached, _dropped]);
-    await tester.pump(const Duration(seconds: 1));
-    // The next attempt waits long for its answer. The first attach is old now.
+    // The time alone does not show that a connection stayed up.
+    for (final seconds in [1, 2, 5, 10, 30]) {
+      await _send(tester, feeds, [_attached, _output]);
+      await tester.pump(const Duration(seconds: 90));
+      feeds.fail(const FactoryReadException());
+      await tester.pump();
+      await tester.pump(Duration(seconds: seconds));
+    }
+    await _send(tester, feeds, [_attached, _output]);
     await tester.pump(const Duration(seconds: 90));
-    await _send(tester, feeds, [_dropped]);
-    await tester.pump(const Duration(seconds: 1));
-    expect(feeds.open, hasLength(2));
-    await tester.pump(const Duration(seconds: 1));
-    expect(feeds.open, hasLength(3));
+    feeds.fail(const FactoryReadException());
+    await tester.pump();
+    await tester.pump(const Duration(minutes: 5));
+
+    expect(feeds.open, hasLength(6));
+    expect(find.text('Reconnect'), findsOneWidget);
   });
 
   testWidgets('the delays start again after a connection that stayed up', (
@@ -236,8 +243,7 @@ void main() {
     final feeds = await _watch(tester);
     await _send(tester, feeds, [_dropped]);
     await tester.pump(const Duration(seconds: 1));
-    await _send(tester, feeds, [_attached]);
-    await tester.pump(const Duration(seconds: 60));
+    await _send(tester, feeds, [_attached, const SupervisorStayedUp()]);
     await _send(tester, feeds, [_dropped]);
     await tester.pump(const Duration(seconds: 1));
 
