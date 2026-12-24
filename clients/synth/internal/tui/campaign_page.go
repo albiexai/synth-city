@@ -184,11 +184,10 @@ func renderCampaignPage(s screen, p ink) string {
 	panel := s.campaigns
 	row := panel.rows[0]
 
-	brand := p.apply(accent, clip("SYNTH CITY", w))
+	title := p.apply(accent, "SYNTH CITY")
 	long, short, fresh := campaignFreshness(s)
-	title := brand
 	if host := plain(s.Host); host != "" {
-		title = clip(brand+p.apply(quiet, " · "+host), w)
+		title += p.apply(quiet, " · "+host)
 	}
 	top := sides(p, title, w, fresh, long, short)
 
@@ -207,7 +206,7 @@ func renderCampaignPage(s screen, p ink) string {
 	case "observed":
 		status = quiet
 	}
-	named = clip(named+p.apply(status, plain(row.Status)), w)
+	named += p.apply(status, plain(row.Status))
 	team := plain(row.Team.Name)
 	if panel.team > 0 {
 		team = cmp.Or(plain(panel.name), plain(s.TeamLabel), team)
