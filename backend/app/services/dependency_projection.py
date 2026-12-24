@@ -33,6 +33,7 @@ _TEXTS: dict[HoldReason, str] = {
     "merge_not_in_base": "{issue} is merged, but not in {branch}",
     "blocked": "Waiting for {issue}",
 }
+_UNLINKED_TEXT = "The merge of {issue} cannot be proven: no verified link between the issue and its pull request"
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,8 @@ def _project_blocker(
         return DependencyBlocker(reason=result.reason, text=HIDDEN_TEXT, hidden=True)
     # The other reasons can also come after the start, so they keep their text in a warning.
     text = "Started before {issue} was linked" if result.reason == "blocked" and not held else _TEXTS[result.reason]
+    if result.link_unverified:
+        text = _UNLINKED_TEXT
     name = f"#{blocker.number}" if own else f"{blocker.repository}#{blocker.number}"
     return DependencyBlocker(
         repository=blocker.repository, number=blocker.number, title=blocker.title,

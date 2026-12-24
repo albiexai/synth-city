@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import httpx
-from sqlalchemy import false, func, or_, select
+from sqlalchemy import false, func, inspect, or_, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,9 +33,11 @@ class Aliases:
 async def _names(db: AsyncSession) -> tuple[set[str], set[str], dict]:
     """The names of current scopes, the names in delivery events, and what GitHub said about each name."""
     scopes = await db.execute(select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name))
+    # A v4.6.1 database does not have the table. A failed query would end the caller's transaction on PostgreSQL.
     known = (await db.execute(select(
         GithubRepositoryName.name, GithubRepositoryName.repository_id, GithubRepositoryName.conflict,
-        GithubRepositoryName.checked_at))).all()
+        GithubRepositoryName.checked_at))).all() if await db.run_sync(
+            lambda session: inspect(session.connection()).has_table(GithubRepositoryName.__tablename__)) else ()
     return ({f"{owner}/{name}".lower() for owner, name in scopes},
             {repository for repository, _ in await recorded_issues(db)}, {row.name: row for row in known})
 
