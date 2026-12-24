@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from anyio import CancelScope
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
@@ -302,23 +303,20 @@ async def test_attachment_waits_for_a_chat_holder(env, terminal_client, attachme
 
 async def test_a_cancelled_wait_leaves_no_reservation(env, monkeypatch):
     await chat_takes_the_pane(env)
-    waiting = asyncio.Event()
+    kept_waiting = []
+    with CancelScope() as request:  # A request ends this way, and a shield would keep it waiting.
+        async def step():
+            request.cancel()
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), 1)
+            except TimeoutError:
+                kept_waiting.append(True)
+                raise
 
-    async def step():
-        waiting.set()
-        await asyncio.Event().wait()
-
-    during_the_wait(monkeypatch, step)
-
-    async def paste():
+        during_the_wait(monkeypatch, step)
         async with routes._paste_reservation(1, TicketPrincipal(OWNER, env.session_ids[OWNER], False), None):
             pytest.fail("The paste took the pane from a chat message")
-
-    task = asyncio.create_task(paste())
-    await asyncio.wait_for(waiting.wait(), 5)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    assert request.cancelled_caught and not kept_waiting
     assert [row.holder_kind for row in await current_writers(env)] == ["chat"]
 
 
