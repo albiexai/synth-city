@@ -83,6 +83,7 @@ void main() {
     expect(listed.map((s) => s.state.name), states);
     expect(one.role, SupervisorRole.type);
     expect(one.waitingSince, DateTime.utc(2026, 12, 23, 10));
+    expect(one.waitingReason, 'question');
     expect(listed.first.waitingSince, isNull);
     expect(controller.uris.map((u) => u.path), [
       '/api/v1/supervisor-sessions',
@@ -141,4 +142,54 @@ void main() {
       ),
     );
   });
+
+  test('a controller without sign-in says so on all three reads', () async {
+    controller.status = 409;
+    controller.body = (_) => {'detail': 'supervisor_sessions_require_signin'};
+    final refused = throwsA(isA<SupervisorNeedsSignIn>());
+
+    await expectLater(client.supervisorSessions(_origin), refused);
+    await expectLater(client.supervisorSession(_origin, 7), refused);
+    await expectLater(ticket(SupervisorPurpose.watch), refused);
+
+    // Another code, or the same code with another status, is a general error.
+    final general = throwsA(
+      allOf(isA<FactoryReadException>(), isNot(isA<SupervisorNeedsSignIn>())),
+    );
+    controller.status = 503;
+    await expectLater(client.supervisorSessions(_origin), general);
+    controller.status = 409;
+    controller.body = (_) => {'detail': 'another_conflict'};
+    await expectLater(client.supervisorSessions(_origin), general);
+  });
+
+  final own = _row({'id': 7});
+  final watched = _row({'id': 8, 'my_role': 'watch'});
+  final ended = _row({'id': 6, 'state': 'stopped'});
+  final otherTeam = _row({'id': 9, 'preset_id': 5});
+  for (final (name, rows, chosen) in [
+    ('the own running session', [otherTeam, watched, own, ended], 7),
+    ('then a watched running session', [otherTeam, ended, watched], 8),
+    (
+      'then the own ended session',
+      [
+        otherTeam,
+        _row({'id': 5, 'state': 'stopped', 'my_role': 'watch'}),
+        ended,
+      ],
+      6,
+    ),
+    ('or nothing', [otherTeam], null),
+  ]) {
+    test('the team shows $name', () async {
+      controller.body = (uri) => uri.path.endsWith('sessions')
+          ? rows
+          : rows.firstWhere((r) => uri.path.endsWith('/${r['id']}'));
+
+      final session = await client.teamSupervisor(_origin, 2);
+
+      expect(session?.id, chosen);
+      expect(controller.uris, hasLength(chosen == null ? 1 : 2));
+    });
+  }
 }

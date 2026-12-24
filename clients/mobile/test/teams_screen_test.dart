@@ -7,7 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/read_components.dart';
-import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
+import 'package:synth_mobile/relative_time.dart' show RelativeEventTime, compactLocalTime;
 import 'package:synth_mobile/teams_screen.dart';
 
 import 'factory_fixture.dart' show fixture;
@@ -24,9 +24,16 @@ const _next = '2001-02-03T09:00:00+05:30';
 final class _Wire implements FactoryTransport {
   final replies = Queue<FutureOr<FactoryResponse>>();
   final visits = <Uri>[];
+  // Supervisor session reads have their own replies. The default is no session.
+  final consoles = Queue<FactoryResponse>();
 
   @override
   Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
+    if (uri.path.startsWith('/api/v1/supervisor-sessions')) {
+      return consoles.isEmpty
+          ? FactoryResponse(200, utf8.encode('[]'))
+          : consoles.removeFirst();
+    }
     visits.add(uri);
     return replies.removeFirst();
   }
@@ -1016,4 +1023,94 @@ void main() {
       },
     );
   }
+
+  Map<String, Object?> console([Map<String, Object?> changes = const {}]) => {
+    'id': 7,
+    'actor_id': 3,
+    'preset_id': 1,
+    'state': 'running',
+    'my_role': 'type',
+    ...changes,
+  };
+  FactoryResponse answer(Object? body, [int status = 200]) =>
+      FactoryResponse(status, utf8.encode(jsonEncode(body)));
+
+  Future<void> openTeam(
+    WidgetTester t,
+    List<FactoryResponse> consoles, {
+    VoidCallback? onAuth,
+  }) async {
+    final wire = _Wire()
+      ..replies.addAll([_roster, _summary(1, _observation())])
+      ..consoles.addAll(consoles);
+    await _open(t, wire, onAuth: onAuth);
+    await _detail(t, 1);
+  }
+
+  for (final (role, shown) in [('type', 'Owner'), ('watch', 'Watch only')]) {
+    testWidgets('shows the Supervisor session of a $role role', (t) async {
+      final waiting = {
+        'waiting_input': {'reason': 'question', 'since': '2026-12-23T10:00:00'},
+      };
+      await openTeam(t, [
+        answer([console({'my_role': role})]),
+        answer(console({'my_role': role, ...waiting})),
+      ]);
+
+      expect(find.text('State: Running'), findsOneWidget);
+      expect(find.text('Role: $shown'), findsOneWidget);
+      expect(find.text('Waiting for input · question'), findsOneWidget);
+      expect(find.byType(RelativeEventTime), findsWidgets);
+    });
+  }
+
+  for (final (name, reply, title, message) in [
+    (
+      'sign-in is off',
+      answer({'detail': 'supervisor_sessions_require_signin'}, 409),
+      'Supervisor sessions need sign-in',
+      'Turn on sign-in on the controller. Then sign in on this phone.',
+    ),
+    (
+      'the read fails',
+      answer(null, 503),
+      'Supervisor session unavailable',
+      'Refresh to read it again.',
+    ),
+    (
+      'the read is refused',
+      answer({'detail': 'signin_required'}, 403),
+      'Supervisor session unavailable',
+      'Not allowed · signin_required',
+    ),
+    (
+      'there is none',
+      answer(<Object?>[]),
+      'No Supervisor session',
+      'This team has no session that you can see.',
+    ),
+  ]) {
+    testWidgets('keeps the team summary when $name', (t) async {
+      await openTeam(t, [reply]);
+
+      expect(find.text(title), findsOneWidget);
+      expect(find.text(message), findsOneWidget);
+      expect(find.text('Check-in: Healthy'), findsOneWidget);
+    });
+  }
+
+  testWidgets('a 401 from the session read asks for sign-in', (t) async {
+    var asked = 0;
+    await openTeam(t, [answer(null, 401)], onAuth: () => asked++);
+
+    expect(asked, 1);
+    expect(find.text('Check-in: Healthy'), findsNothing);
+  });
+
+  testWidgets('a rate limit on the session read pauses reads', (t) async {
+    await openTeam(t, [answer(null, 429)]);
+
+    expect(find.text('Reads paused'), findsOneWidget);
+    expect(find.text('Supervisor session unavailable'), findsNothing);
+  });
 }

@@ -15,6 +15,7 @@ const _path = '/api/v1/agent-teams/presets';
 const _name = '[Pat](https://example.test)';
 const _role = '<b>Reviewer</b>';
 const _private = 'NEVER_DISPLAY_THIS';
+const _sessions = '/api/v1/supervisor-sessions';
 
 FactoryResponse _ok(Map<String, Object?> data) =>
     FactoryResponse(200, utf8.encode(jsonEncode(data)));
@@ -42,6 +43,8 @@ final class _Wire implements FactoryTransport {
     if (uri.path.endsWith('/summary')) {
       return _ok({'preset_id': int.parse(uri.pathSegments[4])});
     }
+    // The team page reads the Supervisor sessions after its summary.
+    if (uri.path == _sessions) return FactoryResponse(200, utf8.encode('[]'));
     return replies.removeFirst();
   }
 
@@ -107,7 +110,7 @@ void main() {
     await _open(t, wire);
     expect(wire.paths, [_path]);
     await _select(t, 1);
-    expect(wire.paths, [_path, '$_path/1/summary']);
+    expect(wire.paths, [_path, '$_path/1/summary', _sessions]);
     expect(find.semantics.byLabel('Team members'), findsOne);
     await _showMembers(t);
     expect(find.semantics.byLabel('Loading team members'), findsOne);
@@ -118,12 +121,13 @@ void main() {
     await t.pump(const Duration(seconds: 30));
     await t.pumpAndSettle();
     expect(find.text('New arrival'), findsOneWidget);
-    expect(wire.paths, [_path, '$_path/1/summary', '$_path/1', '$_path/1']);
+    final team = [_path, '$_path/1/summary', _sessions];
+    expect(wire.paths, [...team, '$_path/1', '$_path/1']);
     await t.pageBack();
     await t.pumpAndSettle();
     await t.pump(const Duration(seconds: 30));
     await t.pumpAndSettle();
-    expect(wire.paths.last, '$_path/1/summary');
+    expect(wire.paths.last, _sessions);
     expect(wire.paths.where((p) => p == '$_path/1'), hasLength(2));
   });
 
