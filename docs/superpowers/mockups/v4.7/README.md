@@ -2,7 +2,7 @@
 
 This is the mockup of the Chain view on the Work page, for the builders of DP-V4 and DP-V5 (plan: `docs/superpowers/plans/2026-12-23-v47-dependencies.md`, item DP-V1, issue #2711). **DP-V4 starts only after the Director approves this mockup in #2711.**
 
-- **Viewing:** open `chain-view.html` in a browser. Use the **State** list in the dark bar at the top to change the state, and the button next to it for dark mode. The address takes `?state=<id>` and `?theme=dark`; `?chrome=0` hides the mockup bar. `png/<id>-<theme>-<width>.png` has every state in light and dark at 1440 and 390 px wide.
+- **Viewing:** open `chain-view.html` in a browser. Use the **State** list in the dark bar at the top to change the state, and the button next to it for dark mode. The address takes `?state=<id>` and `?theme=dark`; `?chrome=0` hides the mockup bar. `png/<id>.png` has one state in four labelled views, each at its own size: light and dark at 1440 px wide, then at 390 px.
 - **Binding:** the mockup sets **layout and copy**. Where the mockup and the plan disagree, the plan wins, and the builder notes the difference in the PR.
 - **Palette:** it uses the `frontend/src/index.css` tokens only. Teal is for delivered and under way, amber for attention, orange for the selection. Amber text on a light surface is a darker shade of the warning token.
 - **Data:** teams, repositories, issue numbers, titles and owners are invented. The app header shows the product name. The page is static, so nothing in it is live.
