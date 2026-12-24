@@ -109,5 +109,5 @@ export function getModelColor(model: string): string {
  * Shorten model name for display
  */
 export function shortenModelName(model: string): string {
-  return model.replace('claude-', '').replace(/-\d{8}\b/, '')
+  return model.replace('claude-', '').replace(/[-@]\d{8}\b/, '')
 }
