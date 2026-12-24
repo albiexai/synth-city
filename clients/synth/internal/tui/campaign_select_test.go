@@ -124,9 +124,10 @@ func TestCampaignPageRefreshKeepsASelectionThatNoKeyMade(t *testing.T) {
 }
 
 func TestCampaignPageSwitchStartsANewSelection(t *testing.T) {
-	m, lists, _ := selectablePage(t)
-	m.key("tab", epoch)
-	m.key("down", epoch)
+	m, lists, refresh := selectablePage(t)
+	for _, key := range []string{"tab", "down", "tab", "down"} {
+		m.key(key, epoch)
+	}
 	other := factory.CampaignProgress{Team: factory.Team{ID: 2}, ID: 20, Status: "active", BacklogKnown: true,
 		Next: []factory.QueuedIssue{{Position: 1, Number: 31, Title: "Waits 31"}, {Position: 2, Number: 32, Title: "Waits 32"}}}
 	lists.progress = append(lists.progress, other)
@@ -140,6 +141,11 @@ func TestCampaignPageSwitchStartsANewSelection(t *testing.T) {
 	wantChosen(t, "read", m.view(), "Next", "Waits 32")
 	m.receiveCampaigns(m.key("left", epoch)().(campaignResult), epoch)
 	wantChosen(t, "back", m.view(), "Under way", "Build 11")
+	// So does a new campaign of the team that a refresh finds.
+	m.key("down", epoch)
+	lists.progress[0].ID = 11
+	refresh()
+	wantChosen(t, "new campaign", m.view(), "Under way", "Build 11")
 }
 
 func TestCampaignPageWithoutIssueRowsHasNoSelection(t *testing.T) {
