@@ -17,11 +17,11 @@ from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkItem, 
 from app.models.github_work_progress_schemas import (
     GithubPublicationObservation, GithubWorkProgressResponse, GithubWorkRemainingView,
 )
+from app.services import campaign_reading_service as readings
 from app.services.agent_team_campaign_service import AgentTeamCampaignService
 from app.services.agent_team_summary_service import AgentTeamSummaryService
 from app.services.campaign_record_service import start
 from app.services.factory_audit_service import derive_actor
-from tests.agent_teams.test_agent_team_campaign import cache_backlog
 
 
 BACKLOG_START = datetime(2026, 10, 12, 12, tzinfo=timezone.utc)
@@ -95,7 +95,7 @@ class World:
 @pytest_asyncio.fixture
 async def world(db):
     w = World()
-    team = AgentTeamPreset(name="A", autonomy_enabled=True,
+    team = AgentTeamPreset(name="A", autonomy_enabled=True, backlog_milestone="Release",  # the reading needs one
                            planned_decisions=[{"text": "Plan the next release.", "state": "later"}])
     other = AgentTeamPreset(name="B", autonomy_enabled=True)
     db.add_all([team, other])
@@ -128,14 +128,21 @@ def _actions(w):
     ]
 
 
+async def store_backlog(db, scope_id, numbers, *, observed_at):
+    """The stored reading of one successful poll, written without a client."""
+    [target] = await readings.current_targets(db, [scope_id])
+    issues = tuple(readings.StoredIssue(n, f"Issue {n}", "open", None, (), None, None) for n in numbers)
+    await readings.store_result(db, target, readings.ReadingResult("complete", issues, None), started_at=observed_at)
+
+
 async def _service(db, w):
-    campaign = AgentTeamCampaignService(interval_seconds=60, clock=lambda: 80.0)
+    campaign = AgentTeamCampaignService(interval_seconds=60,
+                                        wall_clock=lambda: BACKLOG_START + timedelta(seconds=200))
     backlog = {"a1": [1, 2, 3, 4, 5, 20], "a2": [6, 7, 8, 21]}
     for scope in await campaign._scopes(db, preset_id=w.team):
         name = scope.repo_name
         read_at = 0 if name == "a1" else 40
-        cache_backlog(campaign, scope, backlog[name], read_at=read_at,
-                      observed_at=BACKLOG_START + timedelta(seconds=read_at))
+        await store_backlog(db, scope.id, backlog[name], observed_at=BACKLOG_START + timedelta(seconds=read_at))
     actors = {w.items[2]: "owner", w.items[3]: "reviewer", w.items[4]: "leader", w.items[5]: "owner",
               w.items[6]: "controller", w.items[8]: "owner", w.items[9]: "owner"}
     return AgentTeamSummaryService(progress=_Progress(actors), attention=_Attention(_actions(w)), campaign=campaign)

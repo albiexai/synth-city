@@ -1,6 +1,6 @@
 """Prove the seeded campaign poll has no production or network effect."""
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -13,11 +13,12 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import Settings
 from app.database import Base
-from app.models.database import AgentTeamPreset, Campaign, TeamGithubScope
+from app.models.database import AgentTeamPreset, Campaign, CampaignUpgradeBackfill, TeamGithubScope
 from app.services import campaign_reading_service as readings
 from app.services.agent_team_campaign_service import AgentTeamCampaignService
 from app.services.factory_audit_service import context_key_for
@@ -132,7 +133,7 @@ async def _case_production_cannot_start_campaign_loop(tmp_path, monkeypatch, ide
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_test_poll_alone_fills_cache_and_expires_after_60_seconds(db, tmp_path, monkeypatch):
+async def test_test_poll_alone_stores_readings_and_marks_old_ones(db, tmp_path, monkeypatch):
     from app.services.test_instance_campaign_service import TestInstanceCampaignPoller
 
     seed_backlog(tmp_path)
@@ -142,8 +143,8 @@ async def test_test_poll_alone_fills_cache_and_expires_after_60_seconds(db, tmp_
     db.add(TeamGithubScope(preset_id=team.id, repo_owner="example", repo_name="readable",
                           repo_path=str(tmp_path), base_ref="origin/main", enabled=False))
     await db.commit()
-    clock = [0.0]
-    campaign = AgentTeamCampaignService(interval_seconds=5, clock=lambda: clock[0])
+    clock = [datetime.now(timezone.utc)]
+    campaign = AgentTeamCampaignService(interval_seconds=5, wall_clock=lambda: clock[0])
 
     @asynccontextmanager
     async def session():
@@ -157,19 +158,11 @@ async def test_test_poll_alone_fills_cache_and_expires_after_60_seconds(db, tmp_
     try:
         assert campaign.interval_seconds == 60
         assert (await campaign.summary(db, team.id)).not_started_count == 1
-        clock[0] = 59.9
-        assert (await campaign.summary(db, team.id)).backlog_state == "available"
-        clock[0] = 60
-        fresh = await campaign.summary(db, team.id)
-        assert fresh.backlog_state == "available" and not fresh.backlog_stale
-        clock[0] = 61
-        stale = await campaign.summary(db, team.id)
-        assert stale.backlog_state == "available" and stale.backlog_stale
-        assert stale.backlog_observed_at == fresh.backlog_observed_at
-        clock[0] = 180
-        assert (await campaign.summary(db, team.id)).backlog_state == "backlog unavailable"
-        await poll.poll_once()
-        assert (await campaign.summary(db, team.id)).backlog_state == "available"
+        read_at = (await campaign.summary(db, team.id)).backlog_observed_at
+        for age, stale in ((180, False), (181, True)):
+            clock[0] = read_at + timedelta(seconds=age)
+            old = await campaign.summary(db, team.id)
+            assert (old.backlog_state, old.backlog_stale) == ("available", stale)
     finally:
         await poll.shutdown()
     assert poll._task is None
@@ -204,21 +197,22 @@ async def test_background_poll_refreshes_and_shutdown_stops_it(db, tmp_path, mon
     monkeypatch.setattr(asyncio, "sleep", controlled_sleep)
     poll = TestInstanceCampaignPoller(config=Settings(test_instance=True, test_instance_root=str(tmp_path)),
                                       campaign=campaign, session_factory=session)
+    poll.reader = reader = AsyncMock()
     await poll.start()
     try:
-        assert campaign.refresh_scope.await_count == 1
+        assert reader.poll_once.await_count == 1
         await sleeping.wait()
         resume.set()
         for _ in range(100):
-            if campaign.refresh_scope.await_count == 2:
+            if reader.poll_once.await_count == 2:
                 break
             await original_sleep(0.01)
-        assert campaign.refresh_scope.await_count == 2
+        assert reader.poll_once.await_count == 2
     finally:
         await poll.shutdown()
     resume.set()
     await original_sleep(0)
-    assert campaign.refresh_scope.await_count == 2
+    assert reader.poll_once.await_count == 2
 
 
 @pytest.mark.invariant
@@ -229,6 +223,8 @@ async def test_test_instance_reads_offline_and_opens_no_socket(tmp_path, monkeyp
 
     data = seed_backlog(tmp_path)
     data["repositories"][0]["issues"].append({"number": 2, "labels": [{"name": "Launch"}]})
+    for seeded in data["repositories"][0]["issues"]:
+        seeded["title"] = f"Issue {seeded['number']}"  # GitHub always sends one; the upgrade reads it
     (tmp_path / "campaign-backlog.json").write_text(json.dumps(data))
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'instance.db'}")
     async with engine.begin() as conn:
@@ -249,6 +245,16 @@ async def test_test_instance_reads_offline_and_opens_no_socket(tmp_path, monkeyp
                                 selector=selector, started_at=datetime(2026, 1, 1)))
             await db.flush()
             scopes[scope.id] = name
+        upgraded = AgentTeamPreset(name="upgraded", backlog_milestone="Release", autonomy_enabled=False)
+        db.add(upgraded)
+        await db.flush()
+        scope = TeamGithubScope(preset_id=upgraded.id, repo_owner="example", repo_name="readable",
+                                repo_path=str(tmp_path), enabled=False)
+        db.add_all([scope, CampaignUpgradeBackfill(
+            preset_id=upgraded.id, status="pending",
+            team_context_key=await context_key_for(db, "team", upgraded.id))])
+        await db.flush()
+        scopes[scope.id] = "upgraded"
         await db.commit()
     monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: pytest.fail("HTTP client opened"))
     monkeypatch.setattr(socket.socket, "connect", lambda *a, **k: pytest.fail("Socket opened"))
@@ -263,7 +269,17 @@ async def test_test_instance_reads_offline_and_opens_no_socket(tmp_path, monkeyp
                                      reading.issues and [issue.number for issue in reading.issues])
                   for (scope_id, _), reading in found.items()}
         assert stored == {"idle": ("complete", None, [1]), "label": ("complete", None, [2]),
-                          "renamed": ("not_found", "label 'gone'", None)}
+                          "renamed": ("not_found", "label 'gone'", None), "upgraded": ("complete", None, [1])}
+        # Both consumers answer from these readings.
+        service = AgentTeamCampaignService()
+        async with sessions() as db:
+            label_team = (await db.scalars(select(Campaign).where(Campaign.selector == "label:launch"))).one()
+            summary = await service.summary(db, label_team.preset_id)
+            backlog = await service.campaign_backlog(db, label_team, None)
+            of_upgraded = await db.scalar(select(Campaign.selector).where(Campaign.preset_id == upgraded.id))
+        assert (summary.backlog_state, summary.in_scope_count) == ("available", 1)
+        assert set(backlog) == {("example/readable", 2)}
+        assert of_upgraded == "milestone:Release"
     finally:
         await engine.dispose()
 
@@ -310,7 +326,6 @@ async def _case_missing_seed_is_unavailable_without_network(db, tmp_path, monkey
     await poll.start()
     await poll.shutdown()
     assert (await campaign.summary(db, team.id)).backlog_state == "backlog unavailable"
-    assert all(observation.issues is None for observation in campaign._cache.values())
 
 
 def test_seed_keeps_live_and_deleted_duplicate_teams_and_quiet_idle(tmp_path):

@@ -5,7 +5,7 @@ signals every ``tmux attach-session`` on the host), and never contacts GitHub.
 These tests replace the cleanup with a recorder: they never run the real one.
 """
 
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 
 import httpx
 import pytest
@@ -45,6 +45,15 @@ def startup_calls(monkeypatch):
     async def campaign_shutdown():
         calls.append("campaign_shutdown")
 
+    @asynccontextmanager
+    async def reading_poller():
+        calls.append("reading_start")
+        try:
+            yield
+        finally:
+            calls.append("reading_stop")
+
+    monkeypatch.setattr(main, "campaign_reading_job", SimpleNamespace(poller=reading_poller), raising=False)
     monkeypatch.setattr(main, "init_db", no_db)
     monkeypatch.setattr(main.agent_bridge_attachment_service, "cleanup_expired", no_cleanup_expired)
     monkeypatch.setattr(main.github_dispatch_scheduler, "start", scheduler_start)
@@ -80,7 +89,8 @@ async def test_normal_instance_keeps_scheduler_and_relay_cleanup(monkeypatch, st
         pass
 
     assert startup_calls == [
-        "init_db", "scheduler_start", "relay_cleanup", "scheduler_shutdown", "close_all_relays",
+        "init_db", "scheduler_start", "relay_cleanup", "reading_start", "reading_stop", "scheduler_shutdown",
+        "close_all_relays",
     ]
 
 
@@ -133,8 +143,10 @@ async def test_lifespan_cleans_up_on_failure(monkeypatch, startup_calls, test_in
             if failure == "running":
                 raise RuntimeError("fixture running")
 
+    reading = not test_instance and failure != "startup"
     started = ["campaign_start"] if test_instance else ["scheduler_start", "relay_cleanup"]
-    stopped = (["campaign_shutdown"] if test_instance else []) + [
+    started += ["reading_start"] if reading else []
+    stopped = (["reading_stop"] if reading else []) + (["campaign_shutdown"] if test_instance else []) + [
         "scheduler_shutdown", "close_all_relays", "history_close", "engine_dispose",
     ]
     assert startup_calls == ["init_db", *started, *stopped]

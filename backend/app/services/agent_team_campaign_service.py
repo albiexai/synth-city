@@ -1,13 +1,10 @@
 """Read campaign counts without changing dispatch or approval authority."""
 from __future__ import annotations
 
-import asyncio
-import logging
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
-import time
 
 from sqlalchemy import and_, select
 
@@ -20,15 +17,13 @@ from app.models.factory_schemas import (
 from app.models.schemas import PlannedCampaignDecision
 from app.services import campaign_progress_service as progress
 from app.services import campaign_record_service as campaigns
-from app.services.campaign_reading_service import parse_issues
+from app.services.campaign_reading_service import load_readings, targets_of
 from app.services import factory_audit_service as audit
-from app.services.github_client import GithubCampaignPaginationError
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
 from app.services.github_work_item_disposition_service import load_display_states
 from app.services.work_item_states import is_done, needs_attention
 
-logger = logging.getLogger(__name__)
-
+_STALE_AFTER_INTERVALS = 3
 _PARENT = re.compile(r"https://github\.com/([^/]+)/([^/]+)/issues/([1-9][0-9]*)\Z")
 _STATE_PHRASES = {
     "dispatched": "building it",
@@ -59,10 +54,9 @@ class BacklogIssue:
 
 @dataclass(frozen=True)
 class BacklogObservation:
-    read_at: float
-    # None means unavailable. An empty tuple means a complete, empty backlog.
-    issues: tuple[tuple[int, BacklogIssue], ...] | None
-    observed_at: datetime | None
+    # An empty tuple means a complete, empty backlog.
+    issues: tuple[tuple[int, BacklogIssue], ...]
+    observed_at: datetime
 
 
 def _parent(url):
@@ -75,24 +69,26 @@ def _branch(value):
 
 
 class AgentTeamCampaignService:
-    def __init__(self, *, interval_seconds=None, clock=time.monotonic, wall_clock=None):
+    def __init__(self, *, interval_seconds=None, wall_clock=None):
         self.interval_seconds = max(1, interval_seconds or settings.github_dispatch_interval_seconds)
-        self.clock = clock
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
-        self._cache: dict[tuple, BacklogObservation] = {}
-        self._logged_pagination_refusals: set[int] = set()
 
-    def _expires_at(self, observation: BacklogObservation) -> float:
-        # A failed first read delays the next attempt for one interval.
-        intervals = 1 if observation.issues is None else 3
-        return observation.read_at + intervals * self.interval_seconds
+    async def stored_observations(self, db, scopes):
+        """The reading job's last complete reading of each scope, in order. None when one is missing.
 
-    def _fresh_observations(self, scopes, now):
-        observations = [self._cache.get(self._key(scope)) for scope in scopes]
-        if observations and all(row is not None and row.issues is not None and self._expires_at(row) > now
-                                for row in observations):
-            return observations
-        return None
+        A reading of any age counts (#2621). The summary marks an old one.
+        """
+        if not scopes:
+            return None
+        # From the rows that the caller checked: a second query could name what the scope selects later.
+        targets = targets_of(scopes)
+        readings = await load_readings(db, targets)
+        found = [readings.get((target.scope_id, target.campaign_key)) for target in targets]
+        if len(found) != len(scopes) or any(reading is None or reading.issues is None for reading in found):
+            return None
+        return [BacklogObservation(tuple(
+            (issue.number, BacklogIssue(issue.state, issue.title, issue.labels, issue.state_reason, issue.milestone))
+            for issue in reading.issues), reading.observed_at) for reading in found]
 
     @staticmethod
     def _observed_backlog(scopes, observations):
@@ -101,12 +97,12 @@ class AgentTeamCampaignService:
                 for number, issue in observation.issues}
 
     async def campaign_backlog(self, db, campaign: Campaign, scope_id: int | None):
-        """Reuse the active campaign observation when Work can read every selected scope."""
+        """The active campaign's stored readings, when every selected scope has one."""
         scopes = await self._scopes(db, preset_id=campaign.preset_id, scope_id=scope_id)
         if not scopes or any((scope.campaign_id, scope.campaign_selector) != (campaign.id, campaign.selector)
                              for scope in scopes):
             return None
-        observations = self._fresh_observations(scopes, self.clock())
+        observations = await self.stored_observations(db, scopes)
         if observations is None:
             return None
         backlog = self._observed_backlog(scopes, observations)
@@ -130,92 +126,6 @@ class AgentTeamCampaignService:
             query = query.where(TeamGithubScope.id == scope_id)
         return (await db.execute(query.order_by(TeamGithubScope.id))).all()
 
-    @staticmethod
-    def _key(scope):
-        return (scope.id, scope.preset_id, scope.created_at, scope.repo_owner, scope.repo_name,
-                scope.parent_issue_url, scope.backlog_milestone, scope.campaign_id, scope.campaign_selector)
-
-    async def _read_backlog(self, scope, client):
-        owner, repo = scope.repo_owner, scope.repo_name
-        parent = _parent(scope.parent_issue_url)
-        selector = campaigns.parse_selector(scope.campaign_selector) if scope.campaign_selector else None
-        if selector is not None and selector.kind == "label":
-            issues = await client.list_label_issues(owner, repo, selector.value)
-        else:
-            milestone = selector.value if selector is not None else scope.backlog_milestone
-            issues = await self._milestone_backlog(scope, client, parent, milestone)
-            if issues is None:
-                return None
-        parsed = parse_issues(issues, repository=f"{owner}/{repo}", selector=selector,
-                              parent=(f"{parent[0]}/{parent[1]}".lower(), parent[2]) if parent else None)
-        if parsed is None:
-            return None
-        return tuple((issue.number, BacklogIssue(issue.state, issue.title, issue.labels, issue.state_reason,
-                                                 issue.milestone)) for issue in parsed)
-
-    @staticmethod
-    async def _milestone_backlog(scope, client, parent, selector):
-        owner, repo = scope.repo_owner, scope.repo_name
-        if selector:
-            milestones = await client.list_milestones(owner, repo)
-            matches = [m for m in milestones if m.get("title") == selector]
-            if len(matches) != 1:
-                return None
-            milestone = matches[0].get("number")
-        elif parent and (parent[0].lower(), parent[1].lower()) == (owner.lower(), repo.lower()):
-            issue = await client.get_issue(owner, repo, parent[2])
-            milestone_data = issue.get("milestone") if issue else None
-            milestone = milestone_data.get("number") if isinstance(milestone_data, dict) else None
-        else:
-            return None
-        if type(milestone) is not int or milestone <= 0:
-            return None
-        return await client.list_milestone_issues(owner, repo, milestone)
-
-    async def refresh_scope(self, db, scope, client):
-        """Use the existing poll client. Keep this read outside dispatch decisions."""
-        scope_id = scope.id
-        rows = await self._scopes(db, scope_id=scope_id)
-        if not rows:
-            return
-        captured = rows[0]
-        # #1243: a team recorded at the upgrade gets its campaign once, through this poll's client.
-        from app.services import campaign_upgrade_service
-
-        await campaign_upgrade_service.resolve_upgrade_campaign(db, captured, client)
-        key, started = self._key(captured), self.clock()
-        cached = self._cache.get(key)
-        if cached and cached.read_at + self.interval_seconds > started:
-            return
-        observed_at = self.wall_clock()
-        refusal = None
-        try:
-            issues = await asyncio.wait_for(self._read_backlog(captured, client), timeout=8)
-        except GithubCampaignPaginationError as exc:
-            refusal = exc.reason
-            issues = None
-        except Exception:
-            # Never expose credential-bearing request objects or raw GitHub errors.
-            issues = None
-        fresh = await self._scopes(db, scope_id=scope_id)
-        if not fresh or self._key(fresh[0]) != key:
-            return
-        if refusal is not None and scope_id not in self._logged_pagination_refusals:
-            self._logged_pagination_refusals.add(scope_id)
-            logger.warning("GitHub campaign pagination refused for scope %s: %s", scope_id, refusal)
-        now = self.clock()
-        latest = self._cache.get(key)
-        if latest is not None:
-            if latest.read_at > started and (latest.issues is not None or issues is None):
-                return
-            if issues is None and latest.issues is not None and self._expires_at(latest) > now:
-                return
-        self._cache = {k: v for k, v in self._cache.items() if self._expires_at(v) > now}
-        if key not in self._cache and len(self._cache) >= 1024:
-            oldest = min(self._cache, key=lambda k: self._expires_at(self._cache[k]))
-            self._cache.pop(oldest)
-        self._cache[key] = BacklogObservation(started, issues, observed_at if issues is not None else None)
-
     async def summary(self, db, preset_id, human_actions=(), scope_id=None, provider=None):
         """The campaign counts. scope_id narrows them to one repository and provider to the work that an owner of
         that harness holds (#1142), as the Work page does; work without an owner has no harness and is not counted."""
@@ -232,12 +142,11 @@ class AgentTeamCampaignService:
         by_scope = {scope.id: scope for scope in scopes}
         campaign_record = await self._campaign_record(db, preset_id) if matches else {}
         identity = (campaign_record.get("campaign_id"), campaign_record.get("selector"))
-        now = self.clock()
         observations = None
         if all((scope.campaign_id, scope.campaign_selector) == identity for scope in scopes):
-            observations = self._fresh_observations(scopes, now)
+            observations = await self.stored_observations(db, scopes)
         available = observations is not None
-        oldest_observation = min(observations, key=lambda observation: observation.read_at) if available else None
+        observed_at = min(observation.observed_at for observation in observations) if available else None
         backlog: dict[progress.IssueKey, BacklogIssue] = {}
         if available:
             backlog = self._observed_backlog(scopes, observations)
@@ -326,8 +235,9 @@ class AgentTeamCampaignService:
                 groups[next((area for area in areas if area in backlog[key].labels), "Other")] += 1
         decisions = await self._decisions(db, preset_id, human_actions, matches)
         return TeamCampaignSummary(backlog_state="available" if available else "backlog unavailable",
-            backlog_observed_at=oldest_observation.observed_at if oldest_observation else None,
-            backlog_stale=oldest_observation is not None and oldest_observation.read_at + self.interval_seconds < now,
+            backlog_observed_at=observed_at,
+            backlog_stale=observed_at is not None
+                and observed_at + timedelta(seconds=_STALE_AFTER_INTERVALS * self.interval_seconds) < self.wall_clock(),
             done_count=len(done), in_scope_count=len(counts.in_scope) if available and not counts.uncertain else None,
             closed_without_delivery_count=len(counts.closed_without_delivery) if available else None,
             done_on_other_branch_count=other_branch,

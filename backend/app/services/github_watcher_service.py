@@ -31,7 +31,7 @@ from app.services.github_dispatch_difficulty import difficulty_from_labels, obse
 from app.services.github_dispatch_priority import priority_from_labels
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_work_item_disposition_service import deferral_facts
-from app.services.agent_team_campaign_service import agent_team_campaign_service
+from app.services.campaign_upgrade_service import resolve_upgrade_campaign
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
 from app.services.operations_health_service import operations_health_service, record_uncovered_notice
@@ -592,14 +592,9 @@ class GithubWatcherService:
             logger.info("Pull request facts unavailable for scope %s", scope_id, exc_info=True)
             await db.refresh(scope)
 
-        # This cached read changes no dispatch, retry, eligibility or merge decision.
-        scope_id = scope.id
-        try:
-            await agent_team_campaign_service.refresh_scope(db, scope, client)
-        except Exception as caught_error:
-            await recover_session(db, caught_error, discard=True)
-            logger.info("Campaign backlog unavailable for scope %s", scope_id)
-            await db.refresh(scope)
+        # A team recorded at the upgrade gets its campaign once, through this poll's client (#1243). It runs in a
+        # session of its own and keeps its failures. The campaign backlog is read by its own job.
+        await resolve_upgrade_campaign(db, scope, client)
 
     async def _upsert_item(
         self, db: AsyncSession, scope: TeamGithubScope, issue: dict, *, read_started_at: datetime | None = None,
