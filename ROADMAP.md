@@ -13,10 +13,10 @@ Each Director gets a Supervisor of their own, and the clients work on a factory 
 
 ## Next: 4.7, talk to your Supervisor from anywhere
 
-The designs and plans are approved, and the work is filed as issues in the [v4.7 milestone](https://github.com/albiexai/synth-city/milestone/13). See the [campaign plan](docs/superpowers/plans/2026-12-23-v47-campaign.md).
+Two agent teams started building it on 2026-12-23. The work is in the [v4.7 milestone](https://github.com/albiexai/synth-city/milestone/13). See the [campaign plan](docs/superpowers/plans/2026-12-23-v47-campaign.md).
 
 - **Everyone signs in.** A one-time link on the factory's own computer signs you in as the first admin, so a first start needs no GitHub set-up. Other people, other computers and the Android app use GitHub sign-in. Existing factories keep their users, teams and history. Agent teams and Agent Mail then need Linux or WSL ([limits](docs/guide/installation.md)).
-- **Chat with your Supervisor in Slack or WhatsApp.** Your messages reach your Supervisor's session and its replies come back as text. Only the owner's messages count, and an action reserved for the Director needs a typed "yes".
+- **Chat with your Supervisor in Slack or WhatsApp.** Your messages reach your Supervisor's session and its replies come back as text. Only the owner's messages count, and an action reserved for the Director needs a typed "yes". WhatsApp is experimental and optional: its connector is a separate program under GPL-3.0, and it may follow after 4.7.
 - **Your Supervisor on your phone.** Watch it, type into it, start, stop and restart it from the Android app.
 - **The factory respects dependencies.** An issue that GitHub marks as "blocked by" another one waits until that work is delivered. A chain view shows what waits for what, and which chain of work is the longest (#2142).
 - **An exact campaign count** on every page, with its time when GitHub cannot be read (#2621).
