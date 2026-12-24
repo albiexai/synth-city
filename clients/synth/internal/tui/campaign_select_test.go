@@ -1,0 +1,228 @@
+package tui
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"charm.land/lipgloss/v2"
+
+	"synth.local/client/internal/factory"
+)
+
+// chosen is the title of the focused pane and the text of its marked row.
+func chosen(v string) string {
+	pane, row := "", ""
+	for line := range strings.SplitSeq(v, "\n") {
+		if _, after, ok := strings.Cut(line, "▶ "); ok {
+			pane, _, _ = strings.Cut(after, " ·")
+		}
+		if _, after, ok := strings.Cut(line, "┃>"); ok {
+			row = after
+		}
+	}
+	return pane + ": " + row
+}
+
+func wantChosen(t *testing.T, step, v, pane, row string) {
+	t.Helper()
+	if got := chosen(v); !strings.HasPrefix(got, pane+": ") || !strings.Contains(got, row) {
+		t.Fatalf("%s: chosen %q, want %s with %q:\n%s", step, got, pane, row, v)
+	}
+}
+
+func needRow(issue int64, title string) factory.InboxRow {
+	return factory.InboxRow{IssueNumber: issue, Title: title, Key: title}
+}
+
+func activePage(issues ...int64) factory.Page {
+	page := factory.Page{Total: len(issues)}
+	for _, n := range issues {
+		page.Items = append(page.Items, factory.Work{IssueNumber: n, Title: fmt.Sprintf("Build %d", n), Category: "active"})
+	}
+	return page
+}
+
+// selectablePage is an open campaign page with rows in the three lists. One Needs you row names no issue.
+func selectablePage(t *testing.T) (*model, *workLists, func()) {
+	t.Helper()
+	m, c := testModel(t, 0)
+	m.width, m.height = 80, 40
+	lists := &workLists{script: c, pages: map[string]factory.Page{"active": activePage(11, 12)},
+		inbox: factory.Inbox{Rows: []factory.InboxRow{needRow(5, "First need"), {SlotID: 2, Title: "Waiting for input"}, needRow(6, "Second need")}}}
+	m.client = lists
+	c.progress = []factory.CampaignProgress{{Team: factory.Team{ID: 1}, ID: 10, Status: "active", Done: 1, BacklogKnown: true,
+		Next: []factory.QueuedIssue{{Position: 1, Number: 21, Title: "Waits 21"}, {Position: 2, Title: "No issue"}, {Position: 3, Number: 23, Title: "Waits 23"}}}}
+	m.receiveCampaigns(m.key("p", epoch)().(campaignResult), epoch)
+	return m, lists, func() { m.receiveCampaigns(m.key("r", epoch)().(campaignResult), epoch) }
+}
+
+func TestCampaignPageSelectionKeys(t *testing.T) {
+	m, _, _ := selectablePage(t)
+	wantChosen(t, "open", m.view(), "Needs you", "First need")
+	assertText(t, m.view(), []string{"Waiting for input", "No issue", "↑/↓ select  Tab pane  r reload  Esc back"}, nil)
+	for i, step := range []struct{ key, pane, row string }{
+		{"down", "Needs you", "Second need"}, // the row without an issue is skipped
+		{"down", "Needs you", "Second need"},
+		{"k", "Needs you", "First need"},
+		{"up", "Needs you", "First need"},
+		{"j", "Needs you", "Second need"},
+		{"tab", "Under way", "Build 11"},
+		{"down", "Under way", "Build 12"},
+		{"tab", "Next", "Waits 21"},
+		{"j", "Next", "Waits 23"},
+		{"tab", "Needs you", "Second need"}, // each list keeps its row
+		{"shift+tab", "Next", "Waits 23"},
+		{"shift+tab", "Under way", "Build 12"},
+	} {
+		m.key(step.key, epoch)
+		wantChosen(t, fmt.Sprintf("step %d %s", i, step.key), m.view(), step.pane, step.row)
+	}
+}
+
+func TestCampaignPageRefreshKeepsThePaneAndTheIssue(t *testing.T) {
+	m, lists, refresh := selectablePage(t)
+	m.key("tab", epoch)
+	m.key("down", epoch)
+	read := func(step, pane, row string, issues ...int64) {
+		t.Helper()
+		lists.pages["active"] = activePage(issues...)
+		refresh()
+		wantChosen(t, step, m.view(), pane, row)
+	}
+	read("moved down", "Under way", "Build 12", 13, 14, 12)
+	read("added after", "Under way", "Build 12", 13, 12, 15)
+	read("left: the row at its place", "Under way", "Build 15", 13, 15)
+	read("the list is gone", "Needs you", "First need")
+	read("the list is back", "Under way", "Build 15", 13, 15)
+	// A choice made while the list is gone stays when it returns.
+	read("gone again", "Needs you", "First need")
+	m.key("down", epoch)
+	read("back after a choice", "Needs you", "Second need", 13, 15)
+	// A failed read keeps the rows and the selection.
+	lists.err, lists.inboxErr = errors.New("offline"), errors.New("offline")
+	refresh()
+	wantChosen(t, "failed read", m.view(), "Needs you", "Second need")
+}
+
+func TestCampaignPageSwitchStartsANewSelection(t *testing.T) {
+	m, lists, _ := selectablePage(t)
+	m.key("tab", epoch)
+	m.key("down", epoch)
+	other := factory.CampaignProgress{Team: factory.Team{ID: 2}, ID: 20, Status: "active", BacklogKnown: true,
+		Next: []factory.QueuedIssue{{Position: 1, Number: 31, Title: "Waits 31"}, {Position: 2, Number: 32, Title: "Waits 32"}}}
+	lists.progress = append(lists.progress, other)
+	m.receiveCampaigns(m.key("r", epoch)().(campaignResult), epoch)
+	lists.inbox = factory.Inbox{}
+	read := m.key("right", epoch)
+	// A key during the read is a choice of the new campaign, which the answer keeps.
+	wantChosen(t, "reading", m.view(), "Next", "Waits 31")
+	m.key("down", epoch)
+	m.receiveCampaigns(read().(campaignResult), epoch)
+	wantChosen(t, "read", m.view(), "Next", "Waits 32")
+	m.receiveCampaigns(m.key("left", epoch)().(campaignResult), epoch)
+	wantChosen(t, "back", m.view(), "Under way", "Build 11")
+}
+
+func TestCampaignPageWithoutIssueRowsHasNoSelection(t *testing.T) {
+	m, c := testModel(t, 0)
+	m.width, m.height = 80, 30
+	m.client = &workLists{script: c, inbox: factory.Inbox{Rows: []factory.InboxRow{{SlotID: 2, Title: "Waiting for input"}}}}
+	c.progress = []factory.CampaignProgress{{Team: factory.Team{ID: 1}, ID: 10, Status: "active", BacklogKnown: true, Next: []factory.QueuedIssue{}}}
+	m.receiveCampaigns(m.key("p", epoch)().(campaignResult), epoch)
+	before := m.view()
+	assertText(t, before, []string{"Waiting for input", "Nothing is queued.", "r reload  Esc back"}, []string{"▶", "┃", "select", "Tab pane"})
+	for _, key := range []string{"tab", "shift+tab", "up", "down", "j", "k"} {
+		m.key(key, epoch)
+	}
+	if m.view() != before {
+		t.Errorf("a selection key changed a page with nothing to select:\n%s", m.view())
+	}
+}
+
+func TestCampaignPageScrollsToTheSelectedRow(t *testing.T) {
+	for _, width := range []int{48, 80, 120} {
+		s := campaignPageScreen(t, width, 18)
+		m, _ := testModel(t, 0)
+		m.campaigns = s.campaigns
+		m.campaigns.rows[0].Delivered, m.campaigns.rows[0].NotStarted = nil, nil
+		m.campaigns.rows[0].ID = 0 // Next is the only list
+		for step := range 10 {
+			m.key("down", epoch)
+			wantChosen(t, fmt.Sprintf("width %d, down %d", width, step+1), render(s), "Next", fmt.Sprintf("#%d", 2634+3*(step+1)))
+		}
+		assertText(t, render(s), []string{" more"}, []string{"#2634"})
+		for range 10 {
+			m.key("up", epoch)
+		}
+		wantChosen(t, "back at the top", render(s), "Next", "#2634")
+	}
+}
+
+// A small terminal keeps the order of the panes until a selection key asks for one.
+func TestCampaignPageKeepsTheSelectedRowOnASmallTerminal(t *testing.T) {
+	for _, size := range [][2]int{{48, 20}, {80, 18}, {120, 17}} {
+		s := needing(campaignPageScreen(t, size[0], size[1]))
+		m, _ := testModel(t, 0)
+		m.campaigns = s.campaigns
+		assertText(t, render(s), []string{"╭ Progress"}, []string{"#2634"})
+		m.key("shift+tab", epoch) // from Needs you to Next
+		got := render(s)
+		wantChosen(t, fmt.Sprint(size), got, "Next", "#2634")
+		assertText(t, got, []string{"Needs you · 3", "╭ Progress"}, nil)
+		lines := strings.Split(got, "\n")
+		if len(lines) != size[1] || !strings.HasSuffix(lines[len(lines)-1], "Esc back") {
+			t.Errorf("%v: %d lines, footer %q", size, len(lines), lines[len(lines)-1])
+		}
+		for _, line := range lines {
+			if lipgloss.Width(line) > size[0] {
+				t.Errorf("%v: overflow %q", size, line)
+			}
+		}
+	}
+}
+
+// The selected row is on the screen at every height that has room for one pane row.
+func TestCampaignPageShowsTheSelectedRowAtEveryHeight(t *testing.T) {
+	for _, width := range []int{48, 80, 120} {
+		for height := 6; height <= 30; height++ {
+			s := needing(campaignPageScreen(t, width, height))
+			m, _ := testModel(t, 0)
+			m.campaigns = s.campaigns
+			wantChosen(t, fmt.Sprintf("open %dx%d", width, height), render(s), "Needs you", "#2824")
+			if height < 7 {
+				continue
+			}
+			for _, step := range []struct{ key, pane, row string }{{"tab", "Under way", "B1"}, {"tab", "Next", "#2634"}} {
+				m.key(step.key, epoch)
+				wantChosen(t, fmt.Sprintf("%s %dx%d", step.pane, width, height), render(s), step.pane, step.row)
+			}
+		}
+	}
+}
+
+func TestCampaignPageSelectionAndTabsShowHostileTextAsPlain(t *testing.T) {
+	const bad = "\x1b[31mred\x1b]0;title\a\nnext\r"
+	s := tabbed(needing(campaignPageScreen(t, 80, 30)), 3)
+	s.campaigns.rows[1].Team.Name, s.campaigns.rows[1].Selector = bad, "milestone:"+bad
+	s.campaigns.rows[2] = factory.CampaignProgress{Team: factory.Team{ID: 3, Name: bad}, Err: errors.New(bad)}
+	s.campaigns.needs[0].Title = bad
+	for _, width := range []int{48, 80} {
+		s.Width = width
+		for current := range 3 {
+			s.campaigns.offset = current
+			for _, line := range strings.Split(render(s), "\n") {
+				if strings.ContainsAny(line, "\x1b\a\r") || lipgloss.Width(line) > width {
+					t.Fatalf("tab %d at %d: %q", current+1, width, line)
+				}
+			}
+		}
+	}
+	// The count of a tab that is not current has the tone of Needs you.
+	withColour(t, true)
+	s = tabbed(campaignPageScreen(t, 120, 30), 3)
+	if got := tabLine(true, s.campaigns.rows, 0, 120); !strings.Contains(got, alert.Render("! 1")) {
+		t.Errorf("tab count without the alert tone: %q", got)
+	}
+}
