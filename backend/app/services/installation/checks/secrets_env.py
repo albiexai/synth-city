@@ -163,7 +163,17 @@ async def _credentials(ctx: CheckContext) -> Reading | list[Reading]:
     return Reading("pass", "No configured credentials were found in the controller or tmux environments")
 
 
+def _settings_file_absent() -> bool:
+    try:
+        os.lstat(DOTENV)
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def _inspect_operator_file(ctx: CheckContext) -> Reading:
+    if ctx.settings.signin_required and _settings_file_absent():
+        return Reading("pass", "There is no backend settings file, and so no emergency key in it")
     if not ctx.dotenv_readable:
         return Reading("unknown", "The backend settings file could not be read")
     fd = os.open(DOTENV, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -185,6 +195,8 @@ def _inspect_operator_file(ctx: CheckContext) -> Reading:
     mode = stat.S_IMODE(info.st_mode)
     evidence = {"owner_uid": str(info.st_uid), "mode": oct(mode), "key_present": str(present).lower()}
     if not present:
+        if ctx.settings.signin_required:
+            return Reading("pass", "The backend settings file has no emergency key", evidence)
         state = "fail" if ctx.layout.layout.mode == "dedicated" else "warn"
         return Reading(state, "The backend settings file has no operator key", evidence)
     if info.st_uid != owner or mode != 0o600:
@@ -212,6 +224,8 @@ class _OperatorKeyCheck(MachineCheck):
 async def _operator_key_present(ctx: CheckContext) -> Reading:
     if ctx.settings.operator_token.strip():
         return Reading("pass", "An operator key is configured")
+    if ctx.settings.signin_required:
+        return Reading("pass", "No emergency key. Local sign-in is the way back in.")
     state: State = "fail" if _OPERATOR_KEY_CHECK.severity(ctx) == "required" else "warn"
     return Reading(state, "No operator key is configured")
 

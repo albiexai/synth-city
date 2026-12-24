@@ -23,6 +23,7 @@ def machine(tmp_path, monkeypatch):
         controller_unit="controller.service", tmux_unit="agent-tmux.service", wsl=False,
     )
     monkeypatch.setattr(settings, "test_instance", True)
+    monkeypatch.setattr(settings, "signin_required", False)
     monkeypatch.setattr(settings, "harness_agent_user", None)
     return CheckContext(LayoutResult(layout, "file", None, []), settings, datetime.now(UTC), None, True)
 
@@ -34,7 +35,7 @@ async def check(context, check_id):
 
 def test_machine_catalogue_registers_every_expected_id():
     ids = [row.id for row in checks.registered_checks()]
-    assert len(ids) == len(set(ids)) == len(checks.EXPECTED_CHECK_IDS) == 43
+    assert len(ids) == len(set(ids)) == len(checks.EXPECTED_CHECK_IDS) == 44
     assert set(ids) == checks.EXPECTED_CHECK_IDS
 
 
@@ -317,8 +318,12 @@ async def test_database_probe_respects_configured_read_only_mode(machine, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("signin_required", [False, True])
 @pytest.mark.parametrize(("mode", "state"), [(0o600, "pass"), (0o644, "fail")])
-async def test_operator_key_file_checks_mode_without_revealing_value(machine, monkeypatch, tmp_path, caplog, mode, state):
+async def test_operator_key_file_checks_mode_without_revealing_value(
+    machine, monkeypatch, tmp_path, caplog, mode, state, signin_required,
+):
+    monkeypatch.setattr(settings, "signin_required", signin_required)
     settings_file = tmp_path / "fixture.env"
     key = "synthetic-operator-key"
     settings_file.write_text(f"OPERATOR_TOKEN={key}\n", encoding="utf-8")
@@ -332,6 +337,31 @@ async def test_operator_key_file_checks_mode_without_revealing_value(machine, mo
     assert result.evidence["mode"] == oct(mode)
     assert key not in result.model_dump_json()
     assert key not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("file", "off", "required"), [
+    ("no key", "fail", "pass"), ("absent", "unknown", "pass"),
+    ("unreadable", "unknown", "unknown"), ("behind a closed folder", "unknown", "unknown"),
+])
+async def test_a_missing_operator_key_passes_only_with_required_signin(
+    machine, monkeypatch, tmp_path, file, off, required,
+):
+    settings_file = tmp_path / "fixture.env"
+    if file != "absent":
+        settings_file.write_text("GITHUB_TOKEN=\n", encoding="utf-8")
+    machine.dotenv_readable = file == "no key"
+    monkeypatch.setattr(secrets_env, "DOTENV", settings_file)
+    monkeypatch.setattr(secrets_env.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=os.getuid()))
+    if file == "behind a closed folder":
+        def closed(path):
+            raise PermissionError(path)
+
+        monkeypatch.setattr(secrets_env.os, "lstat", closed)
+
+    for signin_required, state in ((False, off), (True, required)):
+        monkeypatch.setattr(settings, "signin_required", signin_required)
+        assert (await check(machine, "secrets.operator_key_file")).state == state
 
 
 @pytest.mark.asyncio
@@ -362,6 +392,10 @@ async def test_check_commands_do_not_inherit_secret_variables(monkeypatch):
     ("quick_start", True, "absent", None, "pass"),
     ("quick_start", True, None, None, "unknown"),
     ("quick_start", False, "absent", None, "pass"),
+    # Without GitHub settings, but with SIGNIN_REQUIRED on.
+    ("dedicated", "required", "present", "$1\n", "pass"),
+    ("dedicated", "required", "absent", None, "fail"),
+    ("quick_start", "required", None, None, "unknown"),
 ])
 async def test_tmux_permissions_checks_the_signin_supervisor_socket(
     machine, monkeypatch, mode, signin, status, sessions, expected,
@@ -369,7 +403,8 @@ async def test_tmux_permissions_checks_the_signin_supervisor_socket(
     machine.layout.layout.mode = mode
     wrapper = str(machine.layout.layout.install_root / "bin/tmux")
     monkeypatch.setattr(checks.shutil, "which", lambda binary: wrapper)
-    monkeypatch.setattr(permissions, "missing_signin_settings", lambda config: () if signin else ("fixture",))
+    monkeypatch.setattr(permissions, "missing_signin_settings", lambda config: () if signin is True else ("fixture",))
+    monkeypatch.setattr(settings, "signin_required", signin == "required")
     calls = []
 
     async def read(*argv):

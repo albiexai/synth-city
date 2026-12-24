@@ -10,7 +10,7 @@ from app.config import Settings
 from app.models.database import AgentTeamPreset, FactoryUser, TeamDirector
 from app.services.github_offline import github_http_client
 from app.services.installation.engine import CheckContext, Fix
-from app.services.user_sessions import missing_signin_settings
+from app.services.user_sessions import missing_signin_settings, unusable_github_settings
 
 from . import DATABASE_UNAVAILABLE, RECOMMENDED, MachineCheck, Reading
 
@@ -99,7 +99,24 @@ async def _device_flow_check(config: Settings) -> Reading:
     return unknown
 
 
+async def _github_signin(config: Settings) -> Reading:
+    """With required sign-in: can a person sign in with GitHub?"""
+    if not oauth_settings_present(config):
+        return Reading(
+            "pass", "GitHub sign-in is not set up. Local sign-in works on this computer.", {"state": "off"},
+        )
+    unusable = unusable_github_settings(config)
+    if unusable:
+        labels = ", ".join(_SIGNIN_SETTING_LABELS[name] for name in unusable)
+        return Reading("warn", f"GitHub sign-in is not available. Missing or not usable: {labels}", {"state": "off"})
+    if config.github_device_flow_enabled:
+        return await _device_flow_check(config)
+    return Reading("pass", "GitHub sign-in is available", {"state": "on"})
+
+
 async def _signin_configured(ctx: CheckContext) -> Reading:
+    if ctx.settings.signin_required:
+        return await _github_signin(ctx.settings)
     if not oauth_settings_present(ctx.settings):
         return Reading("pass", "Sign-in is off", {"state": "off"})
 
@@ -113,9 +130,9 @@ async def _signin_configured(ctx: CheckContext) -> Reading:
     return Reading("pass", "Sign-in is on", {"state": "on"})
 
 
-async def _signin_allowlist(ctx: CheckContext) -> Reading:
-    if missing_signin_settings(ctx.settings):
-        return Reading("pass", "Sign-in is off")
+async def _signin_allowlist(ctx: CheckContext) -> Reading | list[Reading]:
+    if unusable_github_settings(ctx.settings):
+        return [] if ctx.settings.signin_required else Reading("pass", "Sign-in is off")
     if ctx.session_factory is None:
         return Reading("unknown", DATABASE_UNAVAILABLE)
 
@@ -129,9 +146,12 @@ async def _signin_allowlist(ctx: CheckContext) -> Reading:
 
     if has_admitted_user:
         return Reading("pass", "At least one GitHub account is allowed to sign in")
+    way_in = (
+        "Use local sign-in on this computer and add a GitHub user." if ctx.settings.signin_required
+        else "Use the operator key to claim the bootstrap account or add a GitHub user."
+    )
     return Reading(
-        "fail", "Sign-in is on but no GitHub account can sign in",
-        fix=Fix(kind="info", text="Use the operator key to claim the bootstrap account or add a GitHub user."),
+        "fail", "Sign-in is on but no GitHub account can sign in", fix=Fix(kind="info", text=way_in),
     )
 
 
