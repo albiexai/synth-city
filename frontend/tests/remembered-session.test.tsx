@@ -11,9 +11,9 @@ import { SignInPage, UnlessBlocked } from '../src/features/auth/SignInPage'
 import { finishSignin, requestAuthRefresh, resetAuthState, useSessionGate, useSharedSessionPending } from '../src/features/auth/useSession'
 import { deleteBridgeAttachment } from '../src/features/cc-bridge/api'
 import { useTerminal } from '../src/features/cc-bridge/useTerminal'
-import { anonymousApiClient, apiFetch, clearUserSession, getUserSession, isSigningOut, resetRequestTracking, setSigninEnabled, stopSending } from '../src/lib/api'
+import { anonymousApiClient, apiFetch, clearUserSession, endSession, getUserSession, isSigningOut, resetRequestTracking, setSigninEnabled, stopSending } from '../src/lib/api'
 import { migrateBrowserStorage, PRODUCT_STORAGE_KEYS } from '../src/lib/browserStorageMigration'
-import { isBlocked, loadsWhenRestored, offerRemembered, sessionAnswered, sessionToRevoke, setUserSession, signOutEnded } from '../src/lib/pageCredential'
+import { cancelRemember, isBlocked, loadsWhenRestored, offerRemembered, sessionAnswered, sessionToRevoke, setUserSession, signOutEnded } from '../src/lib/pageCredential'
 import { loadPage } from '../src/lib/pageLoad'
 
 // SI-A10 (#2643): a session that the browser keeps for all tabs. The backend is faked at fetch. The other tab is a change
@@ -87,7 +87,12 @@ function otherTab(session: string | null, event: Event = new StorageEvent('stora
 /** A lock that another tab holds until the test lets it go. */
 function holdLock(): () => void {
   let release = () => {}
-  const request = (_name: string, work: () => unknown) => new Promise((done) => { release = () => done(work()) })
+  const request = (_name: string, ...rest: unknown[]) => new Promise((done, fail) => {
+    const work = rest.pop() as () => unknown
+    const signal = (rest[0] as LockOptions | undefined)?.signal
+    signal?.addEventListener('abort', () => fail(signal.reason))
+    release = () => { if (!signal?.aborted) done(work()) }
+  })
   vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: { request } } }))
   return () => release()
 }
@@ -196,7 +201,7 @@ describe('a tab with a credential of its own', () => {
     otherTab('ana-session')
     await load('/sign-in?returnTo=%2Fteams') // The mark stays over a page load.
     await apiFetch('teams')
-    expect(calls.filter(({ credential }) => credential)).toEqual([])
+    expect(new Set(calls.filter(({ credential }) => credential).map(({ path, credential }) => `${path} ${credential}`))).toEqual(new Set([`auth/me ${ANA}`])) // For the name in the question.
     expect(loadPage).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled()
   })
@@ -397,11 +402,282 @@ describe('a page that must not send', () => {
     expect([localStorage.getItem(REMEMBERED), vi.mocked(loadPage).mock.calls]).toEqual([left, []])
   })
 
-  it('nothing in the app stores a session for all tabs', () => {
+  it('one place in the app stores a session for all tabs, and nothing asks for it yet', () => {
     const sources = import.meta.glob<string>('../src/**/*.{ts,tsx}', { query: '?raw', import: 'default', eager: true })
     const naming = Object.keys(sources).filter((file) => !file.includes('.test.') && /rememberedSession\b|synthCityRememberedSession/.test(sources[file]))
     expect(naming).toEqual(['../src/lib/browserStorageMigration.ts', '../src/lib/pageCredential.ts'])
-    expect(sources[naming[1]]).not.toMatch(/localStorage\.setItem|localStorage\[/)
+    expect(sources[naming[1]].match(/localStorage\.setItem|localStorage\[/g)).toHaveLength(1)
+    const signins = Object.keys(sources).flatMap((file) => sources[file].match(/(?<!function )finishSignin\(.*/g) ?? [])
+    expect(signins).toHaveLength(2)
+    expect(signins.join()).not.toMatch(/true|remember/i)
+  })
+})
+
+const finishes = (session: string) => finishSignin(session, '/teams', vi.fn(), true)
+const revoked = () => calls.filter(({ path }) => path === 'auth/sign-out').map(({ credential }) => credential)
+const stored = () => [localStorage.getItem(REMEMBERED), ...Object.values(OWN).map((name) => sessionStorage.getItem(name))]
+
+describe('a sign-in for all tabs', () => {
+  it('replaces the remembered session and what this tab had, and the page loads as the new person', async () => {
+    localStorage.setItem(REMEMBERED, ANA)
+    sessionStorage.setItem(OWN.session, OLGA); sessionStorage.setItem(OWN.key, KEY)
+    await load()
+    await act(async () => { await finishes(BEN) })
+    expect([getUserSession(), stored(), vi.mocked(loadPage).mock.calls, revoked()]).toEqual([BEN, [BEN, null, null, null], [['/teams']], []])
+    await follow()
+    await signedInAs('ben')
+  })
+
+  it('without the offer it is a sign-in for this tab, as before', async () => {
+    status = { signin_enabled: true, device_flow_enabled: false }
+    await load()
+    const navigate = vi.fn()
+    act(() => { void finishSignin(BEN, '/teams', navigate, true) })
+    expect([stored(), vi.mocked(loadPage).mock.calls, navigate.mock.calls]).toEqual([[null, BEN, null, null], [], [['/teams', { replace: true }]]])
+  })
+
+  const later: Record<string, () => unknown> = {
+    'a sign-out': () => endSession(),
+    'a page that is blocked': () => { refuse('getItem', (_area, key) => key === REMEMBERED); window.dispatchEvent(new Event('storage')) },
+    'a page that loads again': stopSending,
+    'a sign-in for this tab': () => setUserSession('later'),
+    'a key': () => setOperatorToken(NEW),
+    'a forgotten key': clearOperatorToken,
+    'a sign-in elsewhere': () => otherTab('ben-newer'),
+  }
+  it.each(Object.keys(later))('that waits for the lock ends at once after %s, and changes nothing', async (what) => {
+    const release = holdLock()
+    if (/elsewhere|blocked/.test(what)) localStorage.setItem(REMEMBERED, ANA)
+    else sessionStorage.setItem(what.endsWith('key') ? OWN.key : OWN.session, OLGA)
+    await load()
+    const before = stored()
+    const signin = finishes(BEN)
+    await act(turn)
+    expect([stored(), revoked()]).toEqual([before, []])
+    await act(async () => { void later[what](); await turn() })
+    await signin
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.keepalive)).toHaveLength(1)
+    expect([revoked().includes(BEN), isBlocked()]).toEqual([true, what.endsWith('blocked')])
+    release()
+    await act(turn)
+    vi.restoreAllMocks()
+    expect(stored()).not.toContain(BEN)
+  })
+
+  it.each<[string, () => unknown]>([['has stopped', stopSending], ['signs out', () => endSession()], ['is blocked', () => { refuse('getItem', (_area, key) => key === OWN.session); setOperatorToken(NEW) }]])('is not used and does not wait when the page already %s', async (_what, stop) => {
+    holdLock()
+    sessionStorage.setItem(OWN.session, OLGA)
+    await load()
+    let answer = () => {}
+    answers['auth/sign-out'] = () => new Promise((resolve) => { answer = () => resolve(json(200)) })
+    const stopping = stop()
+    await act(async () => { await finishes(BEN) })
+    expect(revoked()).toContain(BEN)
+    delete answers['auth/sign-out']
+    await act(async () => { answer(); await stopping }) // Its second try would reach the next test.
+  })
+
+  it('that waits is replaced by a second one, and an answer to an older request does not end it', async () => {
+    const release = holdLock()
+    sessionStorage.setItem(OWN.session, OLGA)
+    await load()
+    const [first, second] = [finishes('first'), finishes(BEN)]
+    answers.teams = () => json(401, { detail: 'user_session_invalid' })
+    await act(async () => { await apiFetch('teams') })
+    expect(revoked()).toEqual(['first'])
+    release()
+    await act(async () => { await Promise.all([first, second]) })
+    expect([stored(), revoked(), vi.mocked(loadPage).mock.calls]).toEqual([[BEN, null, null, null], ['first'], [['/teams']]])
+  })
+
+  it('looks again when it gets the lock, and sends nothing from then on', async () => {
+    let grant = () => {}
+    const request = (_name: string, _options: unknown, work: () => unknown) => new Promise((done) => { grant = () => { const kept = work(); setTimeout(done, 5, kept) } })
+    vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: { request } } })) // It does not know signals.
+    await load()
+    const unused = finishes('first')
+    cancelRemember()
+    grant()
+    await act(async () => { await unused })
+    expect([stored(), revoked(), isBlocked()]).toEqual([[null, null, null, null], ['first'], false])
+    const signin = finishes(BEN)
+    grant()
+    await expect(apiFetch('teams')).rejects.toThrow('Signing out.')
+    await act(async () => { await signin })
+    expect(loadPage).toHaveBeenCalledExactlyOnceWith('/teams')
+  })
+
+  it.each(['refuses the write', 'ignores the write', 'could not be read', 'refuses the lock'])('is for this tab, and says so, when the browser %s', async (what) => {
+    if (what !== 'could not be read') localStorage.setItem(REMEMBERED, ANA)
+    sessionStorage.setItem(what === 'could not be read' ? OWN.ask : OWN.key, KEY)
+    if (what === 'could not be read') { sessionStorage.clear(); refuse('getItem', (area, key) => area === localStorage && key === REMEMBERED) }
+    if (what === 'refuses the lock') vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: { request: () => Promise.reject(new DOMException('no', 'SecurityError')) } } }))
+    await load()
+    if (what.endsWith('the write')) refuse('setItem', (area, key) => area === localStorage && key === REMEMBERED && (what.startsWith('ignores') ? 'ignored' : true))
+    await act(async () => { await finishes(BEN) })
+    expect(await screen.findByRole('heading', { name: 'Signed in for this tab only' })).toBeVisible()
+    expect([sessionStorage.getItem(OWN.session), sessionStorage.getItem(OWN.key), revoked(), vi.mocked(loadPage).mock.calls]).toEqual([BEN, null, [], []])
+    await expect(apiFetch('teams')).rejects.toThrow('Signing out.')
+    await click('Continue')
+    expect(loadPage).toHaveBeenCalledExactlyOnceWith('/teams')
+    vi.restoreAllMocks()
+    expect(localStorage.getItem(REMEMBERED)).toBe(what === 'could not be read' ? null : ANA)
+    await follow()
+    await signedInAs('ben')
+  })
+
+  // Ana's session is in the browser. Each row: what is refused, who is remembered then, and who the page is after a load by hand.
+  it.each<[string, Parameters<typeof refuse>[0], (area: Storage, key: string, nth: number) => boolean, Who, Who]>([
+    ['the first mark: written again', 'setItem', (_area, key, nth) => key === OWN.ask && nth === 1, BEN, BEN],
+    ['both marks: the accepted limit', 'setItem', (_area, key) => key === OWN.ask, ANA, ANA],
+    ['the removal of its own session', 'removeItem', (_area, key) => key === OWN.session, ANA, OLGA],
+    ['the read-back of this tab', 'getItem', (_area, key, nth) => key === OWN.session && nth === 1, ANA, null],
+    ['the read-back of the new session', 'getItem', (_area, key, nth) => key === REMEMBERED && nth === 1, null, null],
+    ['the removal of the mark', 'removeItem', (_area, key) => key === OWN.ask, null, null],
+    ['the read-back of the mark at the end', 'getItem', (_area, key, nth) => key === OWN.ask && nth === 3, null, null],
+  ])('never becomes the earlier person by itself when the browser refuses %s', async (what, method, refuses, remembers, byHand) => {
+    localStorage.setItem(REMEMBERED, ANA)
+    sessionStorage.setItem(OWN.session, OLGA)
+    await load()
+    sessionAnswered('earlier', true)
+    const times: Record<string, number> = {}
+    refuse(method, (area, key) => refuses(area, key, times[key] = (times[key] ?? 0) + 1))
+    await act(async () => { await finishes(BEN) })
+    const goesOn = remembers === BEN
+    expect([isBlocked(), revoked(), vi.mocked(loadPage).mock.calls.length]).toEqual([!goesOn, goesOn ? [] : [BEN], goesOn ? 1 : 0])
+    expect(localStorage.getItem(REMEMBERED)).toBe(remembers)
+    if (!goesOn) {
+      expect(screen.queryByText('The factory has ended your session.')).toBeNull()
+      await click('Sign out') // For the new session, whose first revocation nobody has confirmed.
+      expect(await screen.findByText('The factory has ended your session.')).toBeVisible()
+      expect(revoked()).toEqual([BEN, BEN])
+    }
+    vi.restoreAllMocks()
+    await load()
+    expect([what, getUserSession()]).toEqual([what, byHand])
+  })
+
+  it('leaves the session that another tab stored meanwhile', async () => {
+    await load()
+    refuse('getItem', (_area, key) => {
+      if (key !== REMEMBERED || localStorage[REMEMBERED] !== BEN) return false
+      localStorage.setItem(REMEMBERED, 'ben-newer')
+      return true
+    })
+    await act(async () => { await finishes(BEN) })
+    expect([isBlocked(), localStorage.getItem(REMEMBERED), revoked()]).toEqual([true, 'ben-newer', [BEN]])
+  })
+})
+
+describe('the question "Continue as …"', () => {
+  const asked = async (session: string | null = ANA) => {
+    sessionStorage.setItem(OWN.ask, '1')
+    if (session) localStorage.setItem(REMEMBERED, session)
+    await load('/sign-in?returnTo=%2Fteams')
+  }
+  const question = () => screen.queryByText(/Somebody is signed in on this browser/)
+
+  it('names the person, sends their session for nothing else, and goes on as them', async () => {
+    await asked()
+    expect(await screen.findByRole('button', { name: 'Continue as ana' })).toBeEnabled()
+    await apiFetch('teams')
+    expect([calls.filter(({ credential }) => credential), getUserSession(), sessionStorage.getItem(OWN.ask)]).toEqual([[{ path: 'auth/me', credential: ANA }], null, '1'])
+    expect(screen.queryByRole('group', { name: /Signed in as/ })).toBeNull()
+    await click('Continue as ana')
+    expect([loadPage, stored()]).toEqual([expect.toSatisfy(() => vi.mocked(loadPage).mock.calls.join() === '/teams'), [ANA, null, null, null]])
+    await follow()
+    await signedInAs('ana')
+  })
+
+  it.each(['nobody is remembered', 'the tab has a key', 'the tab has a session', 'no mark', 'no offer', 'it cannot be read'])('is not asked when %s', async (why) => {
+    if (why === 'the tab has a key') sessionStorage.setItem(OWN.key, KEY)
+    if (why === 'the tab has a session') sessionStorage.setItem(OWN.session, OLGA)
+    if (why === 'no offer') status = { ...ON, remembered_sessions: false }
+    if (why === 'it cannot be read') refuse('getItem', (_area, key) => key === REMEMBERED)
+    await asked(why.startsWith('nobody') ? null : ANA)
+    if (why === 'no mark') { sessionStorage.clear(); await load('/sign-in') }
+    expect(question()).toBeNull()
+    expect(calls.filter(({ credential }) => credential === ANA).length).toBe(why === 'no mark' ? 2 : 0)
+    expect(isBlocked()).toBe(false)
+  })
+
+  it.each(['storage', 'pageshow', 'visibilitychange'])('follows the browser: %s; a late name of the earlier person is not shown', async (event) => {
+    let late: (response: Response) => void = () => {}
+    answers['auth/me'] = () => new Promise((resolve) => { late = resolve })
+    await asked()
+    expect(screen.getByRole('button', { name: 'Continue as …' })).toBeDisabled()
+    delete answers['auth/me']
+    otherTab(BEN, event === 'storage' ? undefined : new Event(event))
+    if (event === 'visibilitychange') act(() => { document.dispatchEvent(new Event(event)) })
+    await screen.findByRole('button', { name: 'Continue as ben' })
+    await act(async () => { late(json(401, { detail: 'user_session_invalid' })); await turn() })
+    expect(screen.getByRole('button', { name: 'Continue as ben' })).toBeEnabled()
+    otherTab(null)
+    expect(question()).toBeNull()
+  })
+
+  it('asks again when the browser remembers another person by now', async () => {
+    await asked()
+    await screen.findByRole('button', { name: 'Continue as ana' })
+    localStorage.setItem(REMEMBERED, BEN) // This tab has not heard of it.
+    await click('Continue as ana')
+    expect([loadPage, sessionStorage.getItem(OWN.ask), getUserSession()]).toEqual([expect.toSatisfy(() => vi.mocked(loadPage).mock.calls.length === 0), '1', null])
+    await click('Continue as ben')
+    expect(loadPage).toHaveBeenCalledExactlyOnceWith('/teams')
+  })
+
+  it.each([['the remembered session', 'getItem', REMEMBERED], ['the mark', 'removeItem', OWN.ask]] as const)('blocks when the browser refuses %s', async (_name, method, name) => {
+    await asked()
+    await screen.findByRole('button', { name: 'Continue as ana' })
+    const button = screen.getByRole('button', { name: 'Continue as ana' })
+    refuse(method, (_area, key) => key === name)
+    act(() => button.click())
+    expect([isBlocked(), getUserSession(), vi.mocked(loadPage).mock.calls]).toEqual([true, null, []])
+    vi.restoreAllMocks()
+    expect(stored()).toEqual([ANA, null, null, '1'])
+  })
+
+  it.each([['the same', ANA, null], ['a newer', 'ben-newer', 'ben-newer']])('a 401 takes the offer back; the browser then has %s session', async (_name, then, left) => {
+    answers['auth/me'] = () => { delete answers['auth/me']; return json(401, { detail: 'user_session_invalid' }) }
+    const release = holdLock()
+    await asked()
+    expect(question()).toBeNull()
+    localStorage.setItem(REMEMBERED, then)
+    release()
+    await act(turn)
+    expect([localStorage.getItem(REMEMBERED), isBlocked(), sessionStorage.getItem(OWN.ask), revoked()]).toEqual([left, false, '1', []])
+    if (left) await screen.findByRole('button', { name: 'Continue as ben' })
+    else expect(question()).toBeNull()
+  })
+
+  it('a 401 blocks the page when another tab holds the lock for five seconds', async () => {
+    answers['auth/me'] = () => json(401)
+    const release = holdLock()
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    await asked()
+    await act(() => vi.advanceTimersByTimeAsync(5_000))
+    expect([isBlocked(), localStorage.getItem(REMEMBERED)]).toEqual([true, ANA])
+    release()
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    expect(localStorage.getItem(REMEMBERED)).toBeNull()
+  })
+
+  it('an answer that comes after a block changes nothing', async () => {
+    let late: (response: Response) => void = () => {}
+    answers['auth/me'] = () => new Promise((resolve) => { late = resolve })
+    await asked()
+    act(() => { refuse('removeItem', () => true); setOperatorToken(NEW); clearOperatorToken() })
+    vi.restoreAllMocks()
+    await act(async () => { late(json(401)); await turn() })
+    expect([isBlocked(), localStorage.getItem(REMEMBERED), question()]).toEqual([true, ANA, null])
+  })
+
+  it('without an answer nobody is named, and nobody can go on', async () => {
+    answers['auth/me'] = () => json(500)
+    await asked()
+    expect(await screen.findByText(/The factory did not say who it is/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Continue as …' })).toBeDisabled()
+    expect(localStorage.getItem(REMEMBERED)).toBe(ANA)
   })
 })
 
@@ -409,6 +685,8 @@ describe('a page that must not send', () => {
 const STEPS: Record<string, () => unknown> = {
   'decision': () => undefined,
   'sign-in': () => finishSignin(BEN, '/teams', vi.fn()),
+  'sign-in for all': async () => { await finishes(BEN); [...document.querySelectorAll('button')].find(({ textContent }) => textContent === 'Continue')?.click() },
+  'continue': async () => { await act(turn); [...document.querySelectorAll('button')].find(({ textContent }) => textContent === 'Continue as ana')?.click() },
   'key dialog': () => setOperatorToken(NEW),
   'forget key': () => clearOperatorToken(),
   'sign-out': () => document.querySelector<HTMLElement>('[title="Sign out"]')!.click(),
@@ -417,14 +695,15 @@ const STEPS: Record<string, () => unknown> = {
   'back': () => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),
 }
 type Who = string | null
-/** With working storage: who the next request is from (or the page loads), who the next page is, and the number of refused runs. */
+/** With working storage: who the next request is from (or the page loads), who the next page is, and the least number of refused runs. */
 const ROWS: [string, { session?: string; key?: string; ask?: string }, Record<string, [Who, Who, number]>][] = [
-  ['own session', { session: OLGA }, { decision: [OLGA, OLGA, 48], 'sign-in': [LOADS, BEN, 13], 'key dialog': [OLGA, OLGA, 13], 'sign-out': [LOADS, null, 30], 'a 401': [null, null, 30], 'other tab': [OLGA, OLGA, 0], back: [LOADS, OLGA, 0] }],
-  ['own key', { key: KEY }, { decision: [KEY, KEY, 57], 'sign-in': [LOADS, BEN, 56], 'key dialog': [NEW, NEW, 13], 'forget key': [null, null, 35], 'other tab': [KEY, KEY, 0], back: [LOADS, KEY, 0] }],
-  ['both', { session: OLGA, key: KEY }, { decision: [OLGA, OLGA, 48], 'sign-in': [LOADS, BEN, 56], 'key dialog': [OLGA, OLGA, 13], 'forget key': [OLGA, OLGA, 35], 'sign-out': [LOADS, KEY, 30], 'a 401': [KEY, KEY, 30], 'other tab': [OLGA, OLGA, 0], back: [LOADS, OLGA, 0] }],
-  ['ask', { ask: '1' }, { decision: [null, null, 57], 'sign-in': [LOADS, BEN, 13], 'key dialog': [NEW, NEW, 13], 'other tab': [null, null, 0], back: [LOADS, null, 0] }],
-  ['nobody', {}, { decision: [null, null, 86], 'sign-in': [LOADS, BEN, 13], 'key dialog': [NEW, NEW, 13], 'other tab': [LOADS, BEN, 3], back: [LOADS, null, 0] }],
-  ['shared', {}, { decision: [ANA, ANA, 98], 'sign-in': [LOADS, BEN, 13], 'key dialog': [NEW, NEW, 13], 'sign-out': [LOADS, null, 72], 'a 401': [null, null, 77], 'other tab': [LOADS, BEN, 3], back: [LOADS, ANA, 0] }],
+  ['own session', { session: OLGA }, { 'sign-in for all': [LOADS, BEN, 82], decision: [OLGA, OLGA, 48], 'sign-in': [LOADS, BEN, 13], 'key dialog': [OLGA, OLGA, 13], 'sign-out': [LOADS, null, 30], 'a 401': [null, null, 30], 'other tab': [OLGA, OLGA, 0], back: [LOADS, OLGA, 0] }],
+  ['own key', { key: KEY }, { 'sign-in for all': [LOADS, BEN, 87], decision: [KEY, KEY, 57], 'sign-in': [LOADS, BEN, 56], 'key dialog': [NEW, NEW, 13], 'forget key': [null, null, 35], 'other tab': [KEY, KEY, 0], back: [LOADS, KEY, 0] }],
+  ['both', { session: OLGA, key: KEY }, { 'sign-in for all': [LOADS, BEN, 93], decision: [OLGA, OLGA, 48], 'sign-in': [LOADS, BEN, 56], 'key dialog': [OLGA, OLGA, 13], 'forget key': [OLGA, OLGA, 35], 'sign-out': [LOADS, KEY, 30], 'a 401': [KEY, KEY, 30], 'other tab': [OLGA, OLGA, 0], back: [LOADS, OLGA, 0] }],
+  ['ask', { ask: '1' }, { 'sign-in for all': [LOADS, BEN, 85], decision: [null, null, 57], 'sign-in': [LOADS, BEN, 13], 'key dialog': [NEW, NEW, 13], 'other tab': [null, null, 0], back: [LOADS, null, 0] }],
+  ['asked', { ask: '1' }, { continue: [LOADS, ANA, 16] }],
+  ['nobody', {}, { 'sign-in for all': [LOADS, BEN, 87], decision: [null, null, 86], 'sign-in': [LOADS, BEN, 13], 'key dialog': [NEW, NEW, 13], 'other tab': [LOADS, BEN, 3], back: [LOADS, null, 0] }],
+  ['shared', {}, { 'sign-in for all': [LOADS, BEN, 76], decision: [ANA, ANA, 98], 'sign-in': [LOADS, BEN, 13], 'key dialog': [NEW, NEW, 13], 'sign-out': [LOADS, null, 72], 'a 401': [null, null, 77], 'other tab': [LOADS, BEN, 3], back: [LOADS, ANA, 0] }],
 ]
 const MARK = `tab setItem ${OWN.ask}`
 type Refusal = { at: number; how: 'once' | 'ignored' | 'for good' | 'until the step has ended' }
@@ -476,37 +755,43 @@ describe('every storage call of every step, refused', () => {
     renderHook(() => useSyncExternalStore(() => () => {}, () => Math.min(reads++, 1)))
   })
 
-  it.each(ROWS.flatMap(([name, own, steps]) => (name === 'shared' ? [true] : name === 'nobody' ? [false] : [false, true]).flatMap((remembered) => (
-    Object.keys(steps).map((step) => [name, remembered, step, own, steps[step]] as const)))))('%s (ana remembered: %s): %s', async (name, remembered, step, own, [expected, next, cases]) => {
-    const before = own.session ?? own.key ?? (name === 'shared' ? ANA : null)
-    const works = await trial(own, remembered, step, [])
+  it.each(ROWS.flatMap(([name, own, steps]) => (name === 'shared' || name === 'asked' ? [true] : name === 'nobody' ? [false] : [false, true]).flatMap((remembered) => (
+    Object.keys(steps).map((step) => [name, remembered, step, own, steps[step]] as const)))))('%s (ana remembered: %s): %s', async (name, remembered, step, start, [expected, next, cases]) => {
+    const before = start.session ?? start.key ?? (name === 'shared' ? ANA : null)
+    const works = await trial(start, remembered, step, [])
     expect([works.outcome, works.next]).toEqual([expected, next])
     const refusals: Refusal[][] = works.seen.flatMap((call, at) => (['once', 'for good', 'until the step has ended', ...(/getItem|claude/.test(call) ? [] : ['ignored' as const])] as const).map((how) => [{ at, how }]))
     for (const refused of refusals) {
-      const run = await trial(own, remembered, step, refused)
+      const run = await trial(start, remembered, step, refused)
       const where = JSON.stringify([refused, refused.map(({ at }) => run.seen[at]), run.outcome])
-      // Only the remembered session may stay unread, and only at the decision: then the page does not share.
-      const mayGoOn = step === 'decision' && refused.every(({ at }) => run.seen[at].startsWith('browser'))
+      // The remembered session may stay unread at the decision: then the page does not share. A tab with entries of its own reads it only to ask.
+      const real = name === 'nobody' || name === 'shared' ? refused : refused.filter(({ at }) => !run.seen[at].startsWith('browser getItem'))
+      const mayGoOn = !real.length || (step === 'decision' && refused.every(({ at }) => run.seen[at].startsWith('browser')))
       // A mark that is refused once is written again after the removal.
-      const markedAgain = refused.length === 1 && ['once', 'ignored'].includes(refused[0].how) && [works.seen[refused[0].at], works.seen[refused[0].at - 1]].includes(MARK)
-      expect(mayGoOn ? [expected, null] : [markedAgain ? expected : 'blocked'], where).toContain(run.outcome)
+      const markedAgain = real.length === 1 && ['once', 'ignored'].includes(real[0].how) && [works.seen[real[0].at], works.seen[real[0].at - 1]].includes(MARK)
+      // These two change the remembered session or agree to it: each refusal has its own test above. Whoever goes on here is the new person.
+      const shares = step === 'sign-in for all' || step === 'continue'
+      expect(shares ? ['blocked', LOADS, ...(step === 'continue' ? [null] : [])] : mayGoOn ? [expected, null] : [markedAgain ? expected : 'blocked'], where).toContain(run.outcome)
+      if (shares && run.outcome === LOADS) expect(run.next, where).toBe(next)
       // 1. Nobody else's credential. After a refusal none but in a revocation, and no page load by itself.
-      expect(run.calls.filter(({ path, credential }) => path !== 'auth/sign-out' && ![null, before, expected].includes(credential)), where).toEqual([])
+      expect(run.calls.filter(({ path, credential }) => path !== 'auth/sign-out' && ![null, before, expected].includes(credential) && !(path === 'auth/me' && credential === (step === 'other tab' ? BEN : ANA))), where).toEqual([])
       if (run.outcome === 'blocked') expect([run.requests, run.loads], where).toEqual([[], 0])
       // The accepted limit: without its mark, a blocked tab that is loaded by hand can start as the remembered person.
-      expect(run.marksRefused > 1 ? [null, before, next, ANA] : [null, before, next], where).toContain(run.next)
+      const mine = step === 'sign-in for all' ? [start.session, start.key] : [before]
+      expect([null, next, ...mine, ...(run.marksRefused > 1 ? [ANA] : [])], where).toContain(run.next)
       // 2. A sign-out sends its revocation, and a session that nobody will use is ended.
       const ends = run.calls.filter(({ path }) => path === 'auth/sign-out').map(({ credential }) => credential)
       if (step === 'sign-out') expect(ends.filter((credential) => credential === before), where).toHaveLength(1)
       if (step === 'a 401') expect(run.revocable, where).toBe(run.outcome === 'blocked' ? before : null)
-      if (step === 'sign-in' && run.outcome === 'blocked') expect(ends, where).toContain(BEN)
-      // 3. Nothing is stored for all tabs.
+      if (step.startsWith('sign-in')) expect(ends.includes(BEN), where).toBe(run.outcome === 'blocked')
+      if (step === 'sign-in for all' && run.outcome === 'blocked') expect(run.revocable, where).toBe(BEN)
+      // 3. Nothing but a session is stored for all tabs.
       expect(run.browser, where).toEqual([])
       // What the page still does after a refusal is refused too. A decision that has blocked the page has nothing more to do.
       if (refused.length === 1 && refused[0].how === 'once' && !(step === 'decision' && run.outcome === 'blocked')) {
         for (let at = refused[0].at + 1; at < run.seen.length; at++) refusals.push([...refused, { at, how: 'once' }])
       }
     }
-    expect(refusals).toHaveLength(cases)
+    expect(refusals.length).toBeGreaterThanOrEqual(cases) // More where the page also reads whether it can ask.
   })
 })

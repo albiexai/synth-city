@@ -1,4 +1,5 @@
 import { anonymousApiClient, apiClient } from '@/lib/api'
+import { credentialHeaders } from '@/lib/authHeaders'
 import type { AuthStatus, PendingSignin, UserIdentity, WebSession, WebStart } from './types'
 
 // #2088 (S2-d1): the browser half of the web flow (step 2 plan R3). The browser makes the PKCE verifier and a nonce and
@@ -7,6 +8,9 @@ const PENDING_KEY = 'synthCitySigninPending'
 
 export const fetchAuthStatus = () => anonymousApiClient<AuthStatus>('auth/status')
 export const fetchMe = () => apiClient<UserIdentity>('auth/me')
+/** Whose session this is, for the question "Continue as …" (#2958). The one request that carries it before the person agrees. */
+export const fetchMeAs = (session: string) =>
+  apiClient<UserIdentity>('auth/me', { headers: credentialHeaders({ kind: 'session', token: session }) })
 
 export function base64url(bytes: Uint8Array): string {
   let text = ''
