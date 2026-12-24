@@ -2505,6 +2505,8 @@ class MailExternalActorCreate(BaseModel):
     display_name: str
     kind: str = "external_tool"
     description: Optional[str] = None
+    # Not validated here: only a session with SIGNIN_REQUIRED uses it, and v4.6 ignores any value (v4.7 SI-A5c).
+    register_external: Any = Field(default=False, json_schema_extra={"type": "boolean"})
 
 
 class MailExternalActorInventoryEntry(BaseModel):
