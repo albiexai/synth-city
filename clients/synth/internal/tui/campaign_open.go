@@ -201,11 +201,6 @@ func (m *model) campaignReturn() int {
 
 // backToCampaigns puts the board back as it was, and shows the page again.
 func (m *model) backToCampaigns(rp returnPoint, now time.Time) tea.Cmd {
-	for k := range paneKind(paneKinds) {
-		if m.panes.open[k] && !rp.panes.open[k] {
-			m.closePane(k)
-		}
-	}
 	m.panes, m.selected, m.paneScroll, m.pinned = rp.panes, rp.sel, [paneKinds]int{}, nil
 	m.reads[item].reset()
 	m.campaigns = rp.page
