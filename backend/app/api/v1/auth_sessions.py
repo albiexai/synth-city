@@ -15,7 +15,7 @@ from app.models.database import FactoryUser, UserSession
 from app.services.instance_identity import configured_factory_name, read_factory_instance_id
 from app.services.principal import Principal
 from app.services.request_locality import is_local_request
-from app.services.team_directors_service import list_directed_preset_ids
+from app.services.team_directors_service import UserPolicyError, list_directed_preset_ids, sign_out_everywhere
 from app.services.user_sessions import (
     USER_SESSION_HEADER, SessionClient, SignInMethod, device_flow_enabled, github_signin_available, required_signin,
     resolve_mobile_session_identity, revoke_session, signin_enabled,
@@ -39,7 +39,14 @@ def require_github_signin(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 
+def require_v47_signin(response: Response) -> None:
+    if not required_signin():
+        raise HTTPException(404, detail="signin_not_configured", headers={"Cache-Control": "no-store"})
+    response.headers["Cache-Control"] = "no-store"
+
+
 protected = APIRouter(dependencies=[Depends(require_signin_configured), Depends(require_route_authority)])
+v47_protected = APIRouter(dependencies=[Depends(require_v47_signin), Depends(require_route_authority)])
 
 
 class UserIdentity(BaseModel):
@@ -142,6 +149,19 @@ async def sign_out(request: Request, principal: UserPrincipal, db: Database):
         await revoke_session(db, mobile.session_id, owner_id=mobile.user.id)
 
 
+class SignedOutEverywhere(BaseModel):
+    ended_sessions: int
+
+
+@v47_protected.post("/sign-out-everywhere")
+async def sign_out_of_everything(principal: UserPrincipal, db: Database) -> SignedOutEverywhere:
+    """End every session, browser Mail credential and live terminal of the caller's own user."""
+    try:
+        return SignedOutEverywhere(ended_sessions=await sign_out_everywhere(db, principal))
+    except UserPolicyError as exc:
+        raise HTTPException(exc.status, detail=exc.detail, headers={"Cache-Control": "no-store"}) from exc
+
+
 @protected.get("/sessions", response_model=list[SessionRead])
 async def list_sessions(principal: UserPrincipal, db: Database):
     rows = await db.scalars(
@@ -161,3 +181,4 @@ async def delete_session(session_id: SessionId, principal: UserPrincipal, db: Da
 
 
 router.include_router(protected)
+router.include_router(v47_protected)

@@ -32,13 +32,18 @@ def _digest(code: str) -> str:
     return sha256(f"local-code:{code}".encode()).hexdigest()
 
 
+async def delete_local_codes(db: AsyncSession) -> None:
+    """Make every code stop working. The caller holds the policy lock."""
+    await db.execute(delete(SigninAttempt).where(SigninAttempt.flow == _FLOW))
+
+
 async def issue_local_code(db: AsyncSession) -> str:
     """Return a new code once. Only its digest is stored, and every older code stops working."""
     code = token_urlsafe(24)
     async with db.begin():
         await serialize_policy_write(db)
         now = _utc_now()
-        await db.execute(delete(SigninAttempt).where(SigninAttempt.flow == _FLOW))
+        await delete_local_codes(db)
         db.add(SigninAttempt(
             handle_sha256=_digest(code), flow=_FLOW, created_at=now, expires_at=now + _CODE_LIFETIME,
         ))
