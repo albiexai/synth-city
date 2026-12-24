@@ -142,11 +142,13 @@ async def auth_me(principal: UserPrincipal, db: Database) -> AuthenticatedFactor
 async def sign_out(request: Request, principal: UserPrincipal, db: Database):
     if principal.session_id is not None:
         await revoke_session(db, principal.session_id, owner_id=principal.user_id)
-        return
-    # A supplied operator key can take precedence over the mobile credential.
-    mobile = await resolve_mobile_session_identity(db, request.headers.get(USER_SESSION_HEADER, ""))
-    if mobile is not None:
-        await revoke_session(db, mobile.session_id, owner_id=mobile.user.id)
+    else:
+        # A supplied operator key can take precedence over the mobile credential.
+        mobile = await resolve_mobile_session_identity(db, request.headers.get(USER_SESSION_HEADER, ""))
+        if mobile is not None:
+            await revoke_session(db, mobile.session_id, owner_id=mobile.user.id)
+    # get_db commits only after the answer is sent. An ended session must be saved as ended before that (#2969).
+    await db.commit()
 
 
 class SignedOutEverywhere(BaseModel):
@@ -174,6 +176,7 @@ async def list_sessions(principal: UserPrincipal, db: Database):
 async def delete_session(session_id: SessionId, principal: UserPrincipal, db: Database):
     owner_id = None if principal.role == "admin" else principal.user_id
     if await revoke_session(db, session_id, owner_id=owner_id):
+        await db.commit()
         return
     if owner_id is not None:
         raise HTTPException(403, detail="user_session_revoke_forbidden")

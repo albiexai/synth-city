@@ -54,9 +54,10 @@ type AreaCount struct {
 // QueuedIssue is an issue that waits for dispatch. Position counts within its
 // repository. A nil list in CampaignProgress means the answer has none.
 type QueuedIssue struct {
-	Position int64  `json:"dispatch_position"`
-	Number   int64  `json:"issue_number"`
-	Title    string `json:"title"`
+	Position   int64  `json:"dispatch_position"`
+	Number     int64  `json:"issue_number"`
+	Title      string `json:"title"`
+	Repository string `json:"repository"` // "owner/name", empty when the answer has none
 }
 
 // Campaigns reads one selected team or, for teamID zero, every team in roster
@@ -261,6 +262,7 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 	}
 	for i := range c.DispatchOrder {
 		c.DispatchOrder[i].Title = strings.TrimSpace(Plain(c.DispatchOrder[i].Title))
+		c.DispatchOrder[i].Repository = strings.TrimSpace(Plain(c.DispatchOrder[i].Repository))
 	}
 	var delivered []Delivery
 	if c.LatestDone != nil {
