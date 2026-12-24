@@ -352,6 +352,15 @@ func (d *codeController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// holdRedemption makes the redemption wait until release. The test releases it
+// at its end too, so a failure does not leave the server waiting.
+func (d *codeController) holdRedemption(t *testing.T) (release func()) {
+	d.hold = make(chan struct{})
+	release = sync.OnceFunc(func() { close(d.hold) })
+	t.Cleanup(release)
+	return release
+}
+
 func (d *codeController) sent() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -421,7 +430,7 @@ func TestSignInWithALocalCodeAtTheController(t *testing.T) {
 
 func TestEscDuringRedemptionEndsTheNewSession(t *testing.T) {
 	d, c := newCodeController(t)
-	d.hold = make(chan struct{})
+	release := d.holdRedemption(t)
 	m := realModel(t, c)
 	open(m)
 	tap(m, "K")
@@ -430,7 +439,7 @@ func TestEscDuringRedemptionEndsTheNewSession(t *testing.T) {
 	go func() { answer <- cmd() }()
 	<-d.redeem
 	tap(m, "esc")
-	close(d.hold)
+	release()
 	m.Update(<-answer)
 	if !strings.Contains(d.sent(), signedOutNew) || signedIn(t, c) || m.account != "" || m.signIn != nil {
 		t.Errorf("account %q, sent:\n%s", m.account, d.sent())
@@ -465,7 +474,7 @@ func (o *output) waitFor(t *testing.T, text string) {
 
 func TestQuitDuringRedemptionWaitsAndEndsTheNewSession(t *testing.T) {
 	d, c := newCodeController(t)
-	d.hold = make(chan struct{})
+	release := d.holdRedemption(t)
 	t.Cleanup(func() { setColourProfile(fullColour) }) // the program reports its own
 	keys, typed := io.Pipe()
 	defer typed.Close()
@@ -489,7 +498,7 @@ func TestQuitDuringRedemptionWaitsAndEndsTheNewSession(t *testing.T) {
 		self.Signal(os.Interrupt) // a second interrupt must not end the wait
 		time.Sleep(100 * time.Millisecond)
 	}
-	close(d.hold)
+	release()
 	select {
 	case err := <-ended:
 		if err != nil {
