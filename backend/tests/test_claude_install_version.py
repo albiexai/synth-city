@@ -1,20 +1,23 @@
-"""#1069, #2705: the Harnesses status shows the version of the Claude Code that an agent launch starts.
+"""#1069: the Harnesses status shows the agent user's Claude Code version, not the controller's.
 
-A launch runs plain `claude`, so the pane's PATH decides. The controller proves that PATH only from the shipped tmux
-wrapper pair, which it reads and never runs. It reads the version of the first `claude` on that PATH from disk, or uses
-its own `--version` result for the same native file. Nothing runs as the agent user. Everything else is unknown.
-Every test uses temporary homes and an installed copy of the shipped wrappers, never a real user's home.
+`AgentProvider.get_version()` runs `<claude on the controller's PATH> --version`. For a scoped non-controller user the
+version is read from disk instead, through the ACTIVE launcher only (never a folder or package that merely exists),
+with nothing executed: no `sudo` and no execution as the agent user. When it cannot be read the status says exactly
+"version unknown (cannot read the agent user's install)". Every test uses temporary homes, never a real user's home.
 """
 import json
 import os
+import pwd
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from app.config import settings
-from app.services.claude_install_version import UNKNOWN, UNPROVEN, agent_launch_path, read_launched_claude
+from app.services import claude_install_version as reader
+from app.services.claude_install_version import UNKNOWN, agent_launch_path, proven_launch, read_installed_version
 from app.utils import path_utils
 
 from tests.test_harness_scope import AGENT, HEADER, client, homes  # noqa: F401  (fixtures)
@@ -22,39 +25,13 @@ from tests.test_harness_scope import AGENT, HEADER, client, homes  # noqa: F401 
 API = "/api/v1"
 CONTROLLER_VERSION = "9.9.9"
 UNKNOWN_TEXT = "version unknown (cannot read the agent user's install)"
-UNPROVEN_TEXT = "version unknown (cannot determine which Claude Code a launch starts)"
-SHIPPED = Path(__file__).resolve().parents[2] / "scripts" / "product-factory"
-NO_BIN = "/nonexistent-bin"
-
-
-def wrapper_pair(root: Path, *dirs, user: str = AGENT) -> Path:
-    """The shipped tmux pair, installed with this launch PATH and agent user. Only string literals change."""
-    root.mkdir(parents=True, exist_ok=True)
-    first, tools, *rest = [str(folder) for folder in dirs] + [NO_BIN] * max(0, 3 - len(dirs))
-    source = (SHIPPED / "agent-tmux").read_text(encoding="utf-8")
-    for old, new in (("/opt/albiex-synth-city-product/agent-bin:", f"{first}:"),
-                     ("/opt/albiex-synth-city-product/tools", tools), (":/usr/bin:/bin", ":" + ":".join(rest)),
-                     ('getpwnam("deckproduct")', f'getpwnam("{user}")')):
-        assert old in source
-        source = source.replace(old, new)
-    wrapper, tmux = root / "agent-tmux", root / "tmux"
-    wrapper.write_text(source, encoding="utf-8")
-    tmux.write_text(f'#!/bin/sh\nexec /usr/bin/sudo -n -u {user} {wrapper} "$@"\n', encoding="utf-8")
-    return tmux
-
-
-def program(path: Path, content: bytes = b"\x7fELF not a real binary\n") -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(content)
-    path.chmod(0o755)
-    return path
 
 
 def native_install(home: Path, version: str) -> Path:
     """The native installer: ~/.local/bin/claude is a symlink to ~/.local/share/claude/versions/<version>."""
     binary = home / ".local" / "share" / "claude" / "versions" / version
     binary.parent.mkdir(parents=True, exist_ok=True)
-    program(binary)
+    binary.write_bytes(b"\x7fELF not a real binary\n")
     launcher = home / ".local" / "bin" / "claude"
     launcher.parent.mkdir(parents=True, exist_ok=True)
     if launcher.is_symlink() or launcher.exists():
@@ -67,7 +44,7 @@ def npm_install(home: Path, version: object, *, prefix: str = ".npm-global", lau
     """An npm install under the user's own prefix: <prefix>/bin/claude -> ../lib/node_modules/@anthropic-ai/claude-code/cli.js."""
     package = home / prefix / "lib" / "node_modules" / "@anthropic-ai" / "claude-code"
     package.mkdir(parents=True, exist_ok=True)
-    program(package / "cli.js", b"#!/usr/bin/env node\n")
+    (package / "cli.js").write_text("// not a real cli\n", encoding="utf-8")
     (package / "package.json").write_text(json.dumps({"name": "@anthropic-ai/claude-code", "version": version}),
                                           encoding="utf-8")
     launcher = home / prefix / "bin" / "claude"
@@ -78,7 +55,7 @@ def npm_install(home: Path, version: object, *, prefix: str = ".npm-global", lau
 
 
 @pytest.fixture
-def scoped(homes, tmp_path, monkeypatch):  # noqa: F811
+def scoped(homes, monkeypatch):  # noqa: F811
     """Two-user install. No real program ever runs.
 
     The controller's own `--version` call goes through the standard library, which is one module object in every
@@ -92,29 +69,10 @@ def scoped(homes, tmp_path, monkeypatch):  # noqa: F811
         executed.append([str(part) for part in argv])
         return subprocess.CompletedProcess(argv, 0, stdout=f"{CONTROLLER_VERSION} (fake)\n", stderr="")
 
-    def launch(*dirs):
-        homes.tmux = wrapper_pair(homes.root, *dirs)
-
-    def which(name, *args, **kwargs):
-        if name == "tmux":
-            return homes.tmux and str(homes.tmux)
-        return homes.controller_claude if name == "claude" else f"/fake-bin/{name}"
-
-    homes.root = tmp_path / "install"
-    homes.tools = homes.root / "tools"
-    homes.controller_claude = "/fake-bin/claude"
-    homes.launch = launch
-    launch(homes.agent / ".npm-global" / "bin", homes.agent / ".local" / "bin", homes.tools)
-    monkeypatch.setattr(shutil, "which", which)
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: f"/fake-bin/{name}")
     monkeypatch.setattr(subprocess, "run", fake_run)
     homes.executed = executed
     return homes
-
-
-def fixed_copy(homes) -> Path:
-    """The factory's own native copy in its tools folder; the controller's PATH finds the same file."""
-    homes.controller_claude = str(program(homes.tools / "claude"))
-    return homes.tools / "claude"
 
 
 async def claude_status(client, headers=None) -> dict:
@@ -313,14 +271,16 @@ async def test_an_empty_package_object_is_unknown(scoped, client):
 
 
 @pytest.mark.asyncio
-async def test_of_two_launchers_that_disagree_the_first_on_the_launch_path_is_shown(scoped, client):
-    native = native_install(scoped.agent, "2.1.400")
-    npm = npm_install(scoped.agent, "2.0.1")
+async def test_two_launchers_that_disagree_are_unknown(scoped, client):
+    """Two symlinks alone do not say which one runs, so neither version is asserted (the search order is arbitrary)."""
+    native_install(scoped.agent, "2.1.400")
+    npm_install(scoped.agent, "2.0.1")
 
     status = await claude_status(client)
 
-    assert (status["version"], status["version_path"]) == ("2.0.1", str(npm))
-    assert f"{native} (version 2.1.400)" in status["version_note"]
+    assert status["version"] is None and status["version_source"] is None
+    assert status["version_unknown_reason"] == UNKNOWN_TEXT
+    assert "2.1.400" not in json.dumps(status) and "2.0.1" not in json.dumps(status)
 
 
 @pytest.mark.asyncio
@@ -407,146 +367,86 @@ async def test_a_user_outside_the_allowed_list_is_refused(scoped, client, route)
     assert response.status_code == 400, response.text
 
 
-# ---- the binary that a launch starts (#2705) ---------------------------------------------------------------------------------------
+# ---- the reader on its own ---------------------------------------------------------------------------------------------------------
+
+
+def test_the_reader_returns_the_version_and_its_source(tmp_path):
+    native_install(tmp_path, "2.1.400")
+
+    found = read_installed_version(tmp_path)
+
+    assert (found.version, found.source) == ("2.1.400", "native")
+
+
+def test_the_reader_never_raises_for_a_missing_home(tmp_path):
+    found = read_installed_version(tmp_path / "no-such-home")
+
+    assert (found.version, found.source) == (None, None)
+
+
+# ---- the launch proof (#2705) ------------------------------------------------------------------------------------------------------
+
+
+SHIPPED = Path(__file__).resolve().parents[2] / "scripts" / "product-factory"
+NO_BIN = "/nonexistent-bin"
+
+
+def wrapper_pair(root: Path, *dirs, user: str = AGENT) -> Path:
+    """The shipped tmux pair, installed with this launch PATH and agent user. Only string literals change."""
+    root.mkdir(parents=True, exist_ok=True)
+    first, tools, *rest = [str(folder) for folder in dirs] + [NO_BIN] * max(0, 3 - len(dirs))
+    source = (SHIPPED / "agent-tmux").read_text(encoding="utf-8")
+    for old, new in (("/opt/albiex-synth-city-product/agent-bin:", f"{first}:"),
+                     ("/opt/albiex-synth-city-product/tools", tools), (":/usr/bin:/bin", ":" + ":".join(rest)),
+                     ('getpwnam("deckproduct")', f'getpwnam("{user}")'),
+                     ('LIVE_SOCKET = "/home/deckproduct/', 'LIVE_SOCKET = "/home/other/'), ("for agent panes.", "of this install.")):
+        assert old in source
+        source = source.replace(old, new)
+    wrapper, tmux = root / "agent-tmux", root / "tmux"
+    wrapper.write_text(source, encoding="utf-8")
+    tmux.write_text(f'#!/bin/sh\nexec /usr/bin/sudo -n -u {user} {wrapper} "$@"\n', encoding="utf-8")
+    return tmux
+
+
+WRAPPER_EDITS = {   # one change each to an installed wrapper; every one can start something else than the proof says
+    "wrapper_changes_the_path_later": ("    env = sanitized_env()\n", "    env = sanitized_env()\n    env['PATH'] = '/x'\n"),
+    "wrapper_reads_another_user": (f'getpwnam("{AGENT}")', 'getpwnam("somebody")'),
+    "wrapper_runs_another_tmux": ('TMUX = "/usr/bin/tmux"', 'TMUX = "/opt/other/tmux"'),
+    "wrapper_has_a_second_path": ('"LANG": ', '"PATH": '),
+    "wrapper_has_another_interpreter": ("#!/usr/bin/python3\n", "#!/usr/bin/other\n"),
+    "wrapper_never_runs": ('"__main__"', '"never"'),
+    "wrapper_changes_another_environment_value": ('"xterm-256color"', '"other"'),
+}
+
+
+@pytest.fixture
+def installed(tmp_path, monkeypatch):
+    """An agent account and the shipped wrapper pair in a temporary installation. Nothing here runs a program."""
+    home, root = tmp_path / "agent", tmp_path / "install"
+    home.mkdir()
+    account = SimpleNamespace(pw_dir=str(home), pw_shell="/bin/sh")
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: {AGENT: account}[name])
+    monkeypatch.setattr(reader, "_SYSTEM_TMUX_CONFIG", tmp_path / "etc-tmux.conf")     # never this machine's own
+    return SimpleNamespace(home=home, root=root, account=account, tmux=wrapper_pair(root, root / "bin", root / "tools"))
+
+
+def prove(installed):
+    return proven_launch(installed.tmux and str(installed.tmux), AGENT, installed.home)
 
 
 @pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_a_fixed_copy_first_on_the_launch_path_wins_over_a_native_copy_in_the_home(scoped, client):
-    native = native_install(scoped.agent, "2.1.400")
-    fixed = fixed_copy(scoped)
-    scoped.launch(scoped.tools, native.parent)
-
-    for status in (await claude_status(client), await listed_claude(client)):
-        assert (status["version"], status["version_source"], status["version_path"]) == (CONTROLLER_VERSION, "controller", str(fixed))
-        assert status["binary_path"] == str(fixed) and status["installed"] is True
-        assert status["version_note"] == (f"The agent user's home has a different Claude Code: {native} (version 2.1.400). "
-                                          "A launch does not start it.")
-
-
-@pytest.mark.asyncio
-async def test_only_a_native_copy_is_shown_when_the_launch_path_includes_its_folder(scoped, client):
-    native = native_install(scoped.agent, "2.1.400")
-
-    status = await claude_status(client)
-
-    assert (status["version"], status["version_path"], status["version_note"]) == ("2.1.400", str(native), None)
+def test_the_installed_pair_proves_the_launch_path_and_names_the_account(installed):
+    assert prove(installed) == (f"{installed.root}/bin:{installed.root}/tools:{NO_BIN}", installed.account)
 
 
 @pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_a_native_copy_outside_the_launch_path_is_never_the_version(scoped, client):
-    native_install(scoped.agent, "2.1.400")
-    scoped.launch(scoped.tools)
-
-    status = await claude_status(client)
-
-    assert (status["version"], status["version_path"], status["version_note"]) == (None, None, None)
-    assert status["version_unknown_reason"] == UNKNOWN_TEXT
-
-
-@pytest.mark.asyncio
-async def test_only_a_fixed_copy_is_shown_without_a_note(scoped, client):
-    fixed = fixed_copy(scoped)
-    scoped.launch(scoped.tools)
-
-    status = await claude_status(client)
-
-    assert (status["version"], status["version_path"], status["version_note"]) == (CONTROLLER_VERSION, str(fixed), None)
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-@pytest.mark.parametrize("home_first", [True, False])
-async def test_an_unreadable_home_never_gives_the_home_version(scoped, client, home_first):
-    if os.geteuid() == 0:
-        pytest.skip("root can read everywhere")
-    native = native_install(scoped.agent, "2.1.400")
-    fixed = fixed_copy(scoped)
-    scoped.launch(*((native.parent, scoped.tools) if home_first else (scoped.tools, native.parent)))
-    local = scoped.agent / ".local"
-    local.chmod(0o000)
-    try:
-        status = await claude_status(client)
-    finally:
-        local.chmod(0o755)
-
-    expected = (None, None) if home_first else (CONTROLLER_VERSION, str(fixed))
-    assert (status["version"], status["version_path"], status["version_note"]) == (*expected, None)
-
-
-@pytest.mark.asyncio
-async def test_a_file_that_is_not_executable_is_passed_over(scoped, client):
-    native = native_install(scoped.agent, "2.1.400")
-    scoped.launch(scoped.tools, native.parent)
-    (scoped.tools).mkdir(parents=True, exist_ok=True)
-    (scoped.tools / "claude").write_text("not a program\n")
-
-    status = await claude_status(client)
-
-    assert (status["version"], status["version_path"]) == ("2.1.400", str(native))
-
-
-@pytest.mark.asyncio
-async def test_an_npm_copy_outside_the_home_is_read_from_disk_and_not_from_the_controller(scoped, client):
-    launcher = npm_install(scoped.root, "2.1.292", prefix="shared")
-    scoped.launch(launcher.parent)
-
-    status = await claude_status(client)
-
-    assert (status["version"], status["version_source"], status["version_path"]) == ("2.1.292", "npm", str(launcher))
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["another_file", "a_script", "the_controller_version_is_not_semantic"])
-async def test_the_controllers_version_serves_only_the_same_native_file(scoped, client, monkeypatch, case):
-    fixed = fixed_copy(scoped)
-    scoped.launch(scoped.tools)
-    if case == "another_file":
-        scoped.controller_claude = str(program(scoped.root / "controller-bin" / "claude"))
-    elif case == "a_script":
-        program(fixed, b"#!/bin/sh\nexec something\n")
-    else:
-        monkeypatch.setattr(subprocess, "run", lambda argv, *a, **k: subprocess.CompletedProcess(argv, 0, "nightly\n", ""))
-
-    status = await claude_status(client)
-
-    assert (status["version"], status["version_source"], status["version_path"]) == (None, None, str(fixed))
-    assert status["binary_path"] == scoped.controller_claude                  # still the controller's own file
-    assert status["version_unknown_reason"] == UNKNOWN_TEXT
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["relative_entry", "empty_entry", "folder_not_searchable"])
-async def test_a_path_entry_that_cannot_be_judged_hides_every_later_copy(scoped, client, case):
-    if case == "folder_not_searchable" and os.geteuid() == 0:
-        pytest.skip("root can read everywhere")
-    fixed_copy(scoped)
-    closed = scoped.root / "closed"
-    closed.mkdir()
-    scoped.launch({"relative_entry": "bin", "empty_entry": "", "folder_not_searchable": closed}[case], scoped.tools)
-    closed.chmod(0o000 if case == "folder_not_searchable" else 0o755)
-    try:
-        status = await claude_status(client)
-    finally:
-        closed.chmod(0o755)
-
-    assert (status["version"], status["version_path"]) == (None, None)
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["no_tmux", "tmux_is_a_program", "another_shell", "a_second_command", "sudo_to_another_user",
-                                  "no_wrapper", "wrapper_changes_the_path_later", "wrapper_reads_another_user",
-                                  "tmux_too_large", "tmux_is_a_fifo", "a_command_after_exec"])
-async def test_an_unproven_launch_contract_is_unknown(scoped, client, case):
-    native_install(scoped.agent, "2.1.400")
-    wrapper, tmux = scoped.root / "agent-tmux", scoped.tmux
+                                  "no_wrapper", "tmux_too_large", "tmux_is_a_fifo", "a_command_after_exec", *WRAPPER_EDITS])
+def test_an_unproven_launch_contract_proves_nothing(installed, case):
+    wrapper, tmux = installed.root / "agent-tmux", installed.tmux
     text = tmux.read_text()
     if case == "no_tmux":
-        scoped.tmux = None
+        installed.tmux = None
     elif case == "tmux_is_a_program":
         tmux.write_bytes(b"\x7fELF\x00\xff")
     elif case == "another_shell":
@@ -563,18 +463,13 @@ async def test_an_unproven_launch_contract_is_unknown(scoped, client, case):
     elif case == "a_command_after_exec":
         tmux.write_text(text + 'exec /usr/bin/tmux "$@"\n')
     elif case == "no_wrapper":
-        wrapper.rename(scoped.root / "moved")
-    elif case == "wrapper_changes_the_path_later":
-        source = wrapper.read_text()
-        assert "    env = sanitized_env()\n" in source
-        wrapper.write_text(source.replace("    env = sanitized_env()\n", "    env = sanitized_env()\n    env['PATH'] = '/x'\n"))
+        wrapper.rename(installed.root / "moved")
     else:
-        wrapper.write_text(wrapper.read_text().replace(f'getpwnam("{AGENT}")', 'getpwnam("somebody")'))
+        source, (old, new) = wrapper.read_text(), WRAPPER_EDITS[case]
+        assert old in source
+        wrapper.write_text(source.replace(old, new, 1))
 
-    status = await claude_status(client)
-
-    assert (status["version"], status["version_path"], status["version_note"]) == (None, None, None)
-    assert status["version_unknown_reason"] == UNPROVEN_TEXT == UNPROVEN
+    assert prove(installed) is None
 
 
 @pytest.mark.invariant
@@ -590,20 +485,33 @@ def test_the_shipped_wrapper_pair_proves_its_own_launch_path(tmp_path):
         "/opt/albiex-synth-city-product/agent-bin:/opt/albiex-synth-city-product/tools:/usr/bin:/bin")
 
 
-# ---- the reader on its own ---------------------------------------------------------------------------------------------------------
+@pytest.mark.invariant
+@pytest.mark.parametrize(("shell", "known"), [("/bin/sh", True), ("/usr/bin/dash", True), ("/bin/bash", True),
+                                              ("/usr/bin/zsh", False), ("/usr/bin/fish", False), ("", False)])
+def test_only_a_shell_without_a_startup_file_proves_the_path(installed, shell, known):
+    installed.account.pw_shell = shell
+
+    assert (prove(installed) is not None) is known
 
 
-def test_the_reader_returns_the_version_and_its_source(scoped):
-    native = native_install(scoped.agent, "2.1.400")
+@pytest.mark.invariant
+@pytest.mark.parametrize("case", ["system", "home_file", "xdg_file", "folder_closed"])
+def test_a_tmux_configuration_that_exists_or_may_exist_proves_nothing(installed, case):
+    if case == "folder_closed" and os.geteuid() == 0:
+        pytest.skip("root can read everywhere")
+    folder = installed.home / ".config" / "tmux"
+    folder.mkdir(parents=True)
+    if case != "folder_closed":
+        {"system": reader._SYSTEM_TMUX_CONFIG, "home_file": installed.home / ".tmux.conf",
+         "xdg_file": folder / "tmux.conf"}[case].write_text("set -g default-shell /usr/bin/zsh\n")
+    folder.chmod(0o000 if case == "folder_closed" else 0o755)
+    try:
+        assert prove(installed) is None
+    finally:
+        folder.chmod(0o755)
 
-    found = read_launched_claude(scoped.agent, AGENT, str(scoped.tmux), None, None)
 
-    assert (found.version, found.source, found.path) == ("2.1.400", "native", str(native))
+def test_a_user_that_does_not_exist_proves_nothing(installed):
+    tmux = wrapper_pair(installed.root, installed.root / "bin", user="nobody-2705")
 
-
-def test_the_reader_never_raises_for_a_missing_home(tmp_path):
-    tmux = wrapper_pair(tmp_path / "install", tmp_path / "no-such-home" / "bin")
-
-    found = read_launched_claude(tmp_path / "no-such-home", AGENT, str(tmux), None, None)
-
-    assert (found.version, found.source, found.path, found.note) == (None, None, None, None)
+    assert proven_launch(str(tmux), "nobody-2705", installed.home) is None

@@ -42,7 +42,7 @@ chmod 600 backend/.env
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_APP_BOT_LOGIN` | Default: empty | Optional. Set all three to let the factory act as a GitHub App. A partial set is an error. |
 | `HOST`, `PORT` | Default: loopback, `8000`<br>Example: loopback, `8011` | `PORT` is the port that agents use to call back (the Mail shim and the git credential helper). The address that the backend listens on comes from the command that starts it (`--host`, `--port`). Keep it on localhost. |
 | `DATABASE_URL` | Default: `sqlite+aiosqlite:///./synth_city.db`<br>Example: a path in your state folder | The path is relative to the working folder. Use an absolute path on a factory. |
-| `HARNESS_AGENT_USER` | Default: none<br>Example: `agentuser` | The user whose `~/.claude` folder the Harnesses pages show as "global". Use it when the agents run as another user. The Harnesses pages then show the Claude Code version that an agent launch starts. They can prove this only with the shipped `controller-tmux` and `agent-tmux` wrappers (only their text values can differ). Otherwise the version is unknown. |
+| `HARNESS_AGENT_USER` | Default: none<br>Example: `agentuser` | The user whose `~/.claude` folder the Harnesses pages show as "global". Use it when the agents run as another user. |
 | `MAIL_CAPABILITY_TOKENS_REQUIRED` | Default: `true` | Agents must prove their session for Agent Mail writes. This ties a session to its terminal pane, and it works on Linux only. |
 | `GITHUB_DISPATCH_INTERVAL_SECONDS` | Default: `60` | How often the watcher polls GitHub. |
 | `GITHUB_MIN_AVAILABLE_MEMORY_MB` | Default: `3000` | Dispatch waits while the available memory (`MemAvailable`) is below this value. |
