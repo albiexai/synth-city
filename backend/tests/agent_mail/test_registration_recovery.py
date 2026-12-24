@@ -22,9 +22,7 @@ from app.services.user_sessions import signin_enabled
 from app.utils import peer_process
 from app.utils.peer_process import PeerPane
 from tests.auth_clients import anonymous, gated_app
-from tests.agent_mail.test_capability_tokens import other_slot as other_slot
-from tests.agent_mail.test_capability_tokens import slot as slot
-from tests.agent_mail.test_capability_tokens import team_slots as team_slots
+from tests.agent_mail.test_capability_tokens import other_slot as other_slot, slot as slot, team_slots as team_slots
 
 PROPOSED = "X-Synth-City-Proposed-Session-Token"
 TOKEN = "X-Synth-City-Session-Token"
@@ -215,11 +213,25 @@ async def test_after_a_restart_recovery_is_refused_and_the_member_shows_no_mail(
     # A dead pane takes the finding with it.
     host.starts[3000] = "112"
     assert (await wake(maker, slot))[1] != "mail_token_missing"
-    host.starts[3000] = "111"
-    # An agent that got its token keeps registering after a restart, and that clears the finding.
-    await register(client, body(slot), proposed=VALUE)
-    assert (await register(client, body(slot), token=VALUE)).status_code == 200
-    assert (await wake(maker, slot))[1] != "mail_token_missing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("absent", ["old Mail server", "unreadable start", "restart"])
+async def test_a_warning_without_a_process_record_lasts_until_registration(client, db, maker, host, slot, absent):
+    await bind(db, slot)
+    if absent == "unreadable start":
+        del host.starts[3001]  # At the first registration only.
+    first = await register(client, body(slot), proposed=None if absent == "old Mail server" else VALUE)
+    host.starts[3001] = "500"
+    if absent == "restart":
+        agent_mail_service._registration_proofs.clear()
+    token = first.json()["capability_token"]
+
+    assert (await register(client, body(slot), pane="child-0")).status_code == 409  # Not the Mail server.
+    assert (await client.get("/api/v1/agent-mail/agent/inbox", headers={TOKEN: token})).status_code == 200
+    assert await warning_of(maker, slot) == "mail_token_missing"  # Its text asks to check Mail first.
+    assert (await register(client, body(slot), token=token)).status_code == 200
+    assert await warning_of(maker, slot) is None
 
 
 @pytest.mark.asyncio
@@ -295,7 +307,6 @@ async def test_eight_first_registrations_at_once_each_keep_one_value(client, db,
 
 @pytest.mark.asyncio
 async def test_a_supervisor_request_cannot_also_propose_a_mail_value(db, monkeypatch):
-    monkeypatch.setattr(supervisor_caller, "signin_enabled", lambda: True)
     monkeypatch.setattr("app.api.v1.agent_teams._is_loopback_request", lambda request: True)
     monkeypatch.setattr(supervisor_caller, "_is_direct", lambda request: True)
     request = Request({"type": "http", "method": "GET", "path": "/", "state": {}, "headers": [
