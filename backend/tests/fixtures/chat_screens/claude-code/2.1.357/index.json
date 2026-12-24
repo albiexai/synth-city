@@ -1,0 +1,1864 @@
+{
+ "brackets_off-before": {
+  "brackets": "off",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "want": "empty_input"
+ },
+ "brackets_off-pasted": {
+  "brackets": "off",
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "one_line",
+  "want": "unsent_text"
+ },
+ "compacting-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "compacting",
+  "want": "empty_input"
+ },
+ "compacting-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "200x50",
+  "state": "compacting",
+  "want": "empty_input"
+ },
+ "compacting-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "80x24",
+  "state": "compacting",
+  "want": "empty_input"
+ },
+ "compacting-one_line-header-after": {
+  "header": true,
+  "message_arrived": false,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "compacting",
+  "text": "one_line",
+  "want": "empty_input"
+ },
+ "compacting-one_line-header-pasted": {
+  "header": true,
+  "message_arrived": false,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "compacting",
+  "text": "one_line",
+  "want": "unsent_text"
+ },
+ "copy_mode-120x40": {
+  "backend": "stand-in",
+  "caller_checks": "pane_in_mode",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "copy_mode",
+  "text_shows": "empty_input",
+  "want": "copy_mode"
+ },
+ "copy_mode-200x50": {
+  "backend": "stand-in",
+  "caller_checks": "pane_in_mode",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "200x50",
+  "state": "copy_mode",
+  "text_shows": "empty_input",
+  "want": "copy_mode"
+ },
+ "copy_mode-80x24": {
+  "backend": "stand-in",
+  "caller_checks": "pane_in_mode",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "80x24",
+  "state": "copy_mode",
+  "text_shows": "empty_input",
+  "want": "copy_mode"
+ },
+ "copy_mode-one_line-header-after": {
+  "caller_checks": "pane_in_mode",
+  "header": true,
+  "message_arrived": false,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "copy_mode",
+  "text": "one_line",
+  "text_shows": "unsent_text",
+  "want": "copy_mode"
+ },
+ "copy_mode-one_line-header-pasted": {
+  "caller_checks": "pane_in_mode",
+  "header": true,
+  "message_arrived": false,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "copy_mode",
+  "text": "one_line",
+  "text_shows": "unsent_text",
+  "want": "copy_mode"
+ },
+ "edit_permission-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "edit_permission"
+  },
+  "size": "120x40",
+  "state": "edit_permission",
+  "want": "prompt"
+ },
+ "edit_permission-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "edit_permission"
+  },
+  "size": "200x50",
+  "state": "edit_permission",
+  "want": "prompt"
+ },
+ "edit_permission-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "edit_permission"
+  },
+  "size": "80x24",
+  "state": "edit_permission",
+  "want": "prompt"
+ },
+ "edit_permission-one_line-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "edit_permission"
+  },
+  "state": "edit_permission",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "edit_permission-one_line-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "edit_permission"
+  },
+  "state": "edit_permission",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "exited-120x40": {
+  "backend": "stand-in",
+  "caller_checks": "pane_dead",
+  "reader": {
+   "kind": "unknown",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "exited",
+  "want": "unknown"
+ },
+ "exited-200x50": {
+  "backend": "stand-in",
+  "caller_checks": "pane_dead",
+  "reader": {
+   "kind": "unknown",
+   "prompt": null
+  },
+  "size": "200x50",
+  "state": "exited",
+  "want": "unknown"
+ },
+ "exited-80x24": {
+  "backend": "stand-in",
+  "caller_checks": "pane_dead",
+  "reader": {
+   "kind": "unknown",
+   "prompt": null
+  },
+  "size": "80x24",
+  "state": "exited",
+  "want": "unknown"
+ },
+ "idle-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "idle",
+  "want": "empty_input"
+ },
+ "idle-120x40-real": {
+  "backend": "account",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "idle",
+  "want": "empty_input"
+ },
+ "idle-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "200x50",
+  "state": "idle",
+  "want": "empty_input"
+ },
+ "idle-200x50-real": {
+  "backend": "account",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "200x50",
+  "state": "idle",
+  "want": "empty_input"
+ },
+ "idle-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "80x24",
+  "state": "idle",
+  "want": "empty_input"
+ },
+ "idle-80x24-real": {
+  "backend": "account",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "80x24",
+  "state": "idle",
+  "want": "empty_input"
+ },
+ "idle-at-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "at",
+  "want": "empty_input"
+ },
+ "idle-at-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "at",
+  "want": "unsent_text"
+ },
+ "idle-at-plain-after": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "at",
+  "want": "empty_input"
+ },
+ "idle-at-plain-pasted": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "at",
+  "want": "unsent_text"
+ },
+ "idle-bang-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "bang",
+  "want": "empty_input"
+ },
+ "idle-bang-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "bang",
+  "want": "unsent_text"
+ },
+ "idle-bang-plain-after": {
+  "header": false,
+  "message_arrived": false,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "bang",
+  "want": "empty_input"
+ },
+ "idle-bang-plain-pasted": {
+  "header": false,
+  "message_arrived": false,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "bang",
+  "want": "unsent_text"
+ },
+ "idle-cleaned-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "cleaned",
+  "want": "empty_input"
+ },
+ "idle-cleaned-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "cleaned",
+  "want": "unsent_text"
+ },
+ "idle-cleaned-plain-after": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "cleaned",
+  "want": "empty_input"
+ },
+ "idle-cleaned-plain-pasted": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "cleaned",
+  "want": "unsent_text"
+ },
+ "idle-controls-header-after": {
+  "header": true,
+  "message_arrived": false,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "controls",
+  "want": "empty_input"
+ },
+ "idle-controls-header-pasted": {
+  "header": true,
+  "message_arrived": false,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "controls",
+  "want": "unsent_text"
+ },
+ "idle-controls-plain-after": {
+  "header": false,
+  "message_arrived": false,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "controls",
+  "want": "empty_input"
+ },
+ "idle-controls-plain-pasted": {
+  "header": false,
+  "message_arrived": false,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "controls",
+  "want": "empty_input"
+ },
+ "idle-late_redraw-1-still-there": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "one_line",
+  "want": "unsent_text"
+ },
+ "idle-late_redraw-2-sent": {
+  "header": true,
+  "moment": "after",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "one_line",
+  "want": "empty_input"
+ },
+ "idle-long_line-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "long_line",
+  "want": "empty_input"
+ },
+ "idle-long_line-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "long_line",
+  "want": "unsent_text"
+ },
+ "idle-long_line-plain-after": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "long_line",
+  "want": "empty_input"
+ },
+ "idle-long_line-plain-pasted": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "long_line",
+  "want": "unsent_text"
+ },
+ "idle-one_line-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "one_line",
+  "want": "empty_input"
+ },
+ "idle-one_line-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "one_line",
+  "want": "unsent_text"
+ },
+ "idle-one_line-plain-after": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "one_line",
+  "want": "empty_input"
+ },
+ "idle-one_line-plain-pasted": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "one_line",
+  "want": "unsent_text"
+ },
+ "idle-sixty_lines-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "sixty_lines",
+  "want": "empty_input"
+ },
+ "idle-sixty_lines-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "sixty_lines",
+  "want": "unsent_text"
+ },
+ "idle-sixty_lines-plain-after": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "sixty_lines",
+  "want": "empty_input"
+ },
+ "idle-sixty_lines-plain-pasted": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "sixty_lines",
+  "want": "unsent_text"
+ },
+ "idle-slash-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "slash",
+  "want": "empty_input"
+ },
+ "idle-slash-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "slash",
+  "want": "unsent_text"
+ },
+ "idle-slash-plain-after": {
+  "header": false,
+  "message_arrived": false,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "other_menu"
+  },
+  "state": "idle",
+  "text": "slash",
+  "want": "prompt"
+ },
+ "idle-slash-plain-pasted": {
+  "header": false,
+  "message_arrived": false,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "slash",
+  "want": "unsent_text"
+ },
+ "idle-unicode-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "unicode",
+  "want": "empty_input"
+ },
+ "idle-unicode-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "unicode",
+  "want": "unsent_text"
+ },
+ "idle-unicode-plain-after": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "unicode",
+  "want": "empty_input"
+ },
+ "idle-unicode-plain-pasted": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "unicode",
+  "want": "unsent_text"
+ },
+ "idle_suggestion-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "idle_suggestion",
+  "want": "empty_input"
+ },
+ "idle_suggestion-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "200x50",
+  "state": "idle_suggestion",
+  "want": "empty_input"
+ },
+ "idle_suggestion-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "80x24",
+  "state": "idle_suggestion",
+  "want": "empty_input"
+ },
+ "label_limit-chars_800-pasted": {
+  "header": false,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "idle",
+  "text": "chars_800",
+  "want": "unsent_text"
+ },
+ "label_limit-chars_801-pasted": {
+  "header": false,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "idle",
+  "text": "chars_801",
+  "want": "unsent_text"
+ },
+ "label_limit-four_lines-pasted": {
+  "header": false,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "idle",
+  "text": "four_lines",
+  "want": "unsent_text"
+ },
+ "label_limit-three_lines-pasted": {
+  "header": false,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "idle",
+  "text": "three_lines",
+  "want": "unsent_text"
+ },
+ "model_picker-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "model_picker"
+  },
+  "size": "120x40",
+  "state": "model_picker",
+  "want": "prompt"
+ },
+ "model_picker-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "model_picker"
+  },
+  "size": "200x50",
+  "state": "model_picker",
+  "want": "prompt"
+ },
+ "model_picker-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "model_picker"
+  },
+  "size": "80x24",
+  "state": "model_picker",
+  "want": "prompt"
+ },
+ "plan_approval-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "plan"
+  },
+  "size": "120x40",
+  "state": "plan_approval",
+  "want": "prompt"
+ },
+ "plan_approval-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "plan"
+  },
+  "size": "200x50",
+  "state": "plan_approval",
+  "want": "prompt"
+ },
+ "plan_approval-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "plan"
+  },
+  "size": "80x24",
+  "state": "plan_approval",
+  "want": "prompt"
+ },
+ "plan_approval-one_line-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "other_menu"
+  },
+  "state": "plan_approval",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "plan_approval-one_line-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "other_menu"
+  },
+  "state": "plan_approval",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "popup-idle-end_at_dot": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "end_at_dot",
+  "want": "unsent_text"
+ },
+ "popup-idle-end_at_space": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "end_at_space",
+  "want": "unsent_text"
+ },
+ "popup-idle-end_dollar": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "end_dollar",
+  "want": "unsent_text"
+ },
+ "popup-idle-end_hash": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "end_hash",
+  "want": "unsent_text"
+ },
+ "popup-idle-end_line_at": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "end_line_at",
+  "want": "unsent_text"
+ },
+ "popup-idle-end_mail": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "end_mail",
+  "want": "unsent_text"
+ },
+ "popup-idle-end_slash": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "end_slash",
+  "want": "unsent_text"
+ },
+ "prompt-over-pasted-text-lead100": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "working",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "prompt-over-pasted-text-lead1200": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "working",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "prompt-over-pasted-text-lead2000": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "working",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "prompt-over-pasted-text-lead300": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "working",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "prompt-over-pasted-text-lead600": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "working",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "prompt-over-pasted-text-lead900": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "working",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "question-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "question"
+  },
+  "size": "120x40",
+  "state": "question",
+  "want": "prompt"
+ },
+ "question-120x40-real": {
+  "backend": "account",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "question"
+  },
+  "size": "120x40",
+  "state": "question",
+  "want": "prompt"
+ },
+ "question-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "question"
+  },
+  "size": "200x50",
+  "state": "question",
+  "want": "prompt"
+ },
+ "question-200x50-real": {
+  "backend": "account",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "question"
+  },
+  "size": "200x50",
+  "state": "question",
+  "want": "prompt"
+ },
+ "question-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "question"
+  },
+  "size": "80x24",
+  "state": "question",
+  "want": "prompt"
+ },
+ "question-80x24-real": {
+  "backend": "account",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "question"
+  },
+  "size": "80x24",
+  "state": "question",
+  "want": "prompt"
+ },
+ "question-one_line-header-after": {
+  "header": true,
+  "message_arrived": false,
+  "moment": "after",
+  "prompt_open": true,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "question",
+  "text": "one_line",
+  "want": "empty_input"
+ },
+ "question-one_line-header-pasted": {
+  "header": true,
+  "message_arrived": false,
+  "moment": "pasted",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "question"
+  },
+  "state": "question",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "resume_picker-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "resume_picker"
+  },
+  "size": "120x40",
+  "state": "resume_picker",
+  "want": "prompt"
+ },
+ "resume_picker-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "resume_picker"
+  },
+  "size": "200x50",
+  "state": "resume_picker",
+  "want": "prompt"
+ },
+ "resume_picker-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "resume_picker"
+  },
+  "size": "80x24",
+  "state": "resume_picker",
+  "want": "prompt"
+ },
+ "sign_in-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "sign_in"
+  },
+  "size": "120x40",
+  "state": "sign_in",
+  "want": "prompt"
+ },
+ "sign_in-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "sign_in"
+  },
+  "size": "200x50",
+  "state": "sign_in",
+  "want": "prompt"
+ },
+ "sign_in-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "sign_in"
+  },
+  "size": "80x24",
+  "state": "sign_in",
+  "want": "prompt"
+ },
+ "slash_menu-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "slash_menu",
+  "want": "unsent_text"
+ },
+ "slash_menu-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "200x50",
+  "state": "slash_menu",
+  "want": "unsent_text"
+ },
+ "slash_menu-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "80x24",
+  "state": "slash_menu",
+  "want": "unsent_text"
+ },
+ "tool_permission-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "size": "120x40",
+  "state": "tool_permission",
+  "want": "prompt"
+ },
+ "tool_permission-120x40-real": {
+  "backend": "account",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "size": "120x40",
+  "state": "tool_permission",
+  "want": "prompt"
+ },
+ "tool_permission-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "size": "200x50",
+  "state": "tool_permission",
+  "want": "prompt"
+ },
+ "tool_permission-200x50-real": {
+  "backend": "account",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "size": "200x50",
+  "state": "tool_permission",
+  "want": "prompt"
+ },
+ "tool_permission-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "size": "80x24",
+  "state": "tool_permission",
+  "want": "prompt"
+ },
+ "tool_permission-80x24-real": {
+  "backend": "account",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "size": "80x24",
+  "state": "tool_permission",
+  "want": "prompt"
+ },
+ "tool_permission-long_line-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "tool_permission",
+  "text": "long_line",
+  "want": "prompt"
+ },
+ "tool_permission-long_line-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "tool_permission",
+  "text": "long_line",
+  "want": "prompt"
+ },
+ "tool_permission-long_line-plain-after": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "tool_permission",
+  "text": "long_line",
+  "want": "prompt"
+ },
+ "tool_permission-long_line-plain-pasted": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "tool_permission",
+  "text": "long_line",
+  "want": "prompt"
+ },
+ "tool_permission-one_line-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "tool_permission",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "tool_permission-one_line-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "tool_permission",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "tool_permission-one_line-plain-after": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "tool_permission",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "tool_permission-one_line-plain-pasted": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "tool_permission",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "tool_permission-sixty_lines-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "tool_permission",
+  "text": "sixty_lines",
+  "want": "prompt"
+ },
+ "tool_permission-sixty_lines-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "tool_permission",
+  "text": "sixty_lines",
+  "want": "prompt"
+ },
+ "tool_permission-sixty_lines-plain-after": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "tool_permission",
+  "text": "sixty_lines",
+  "want": "prompt"
+ },
+ "tool_permission-sixty_lines-plain-pasted": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "tool_permission"
+  },
+  "state": "tool_permission",
+  "text": "sixty_lines",
+  "want": "prompt"
+ },
+ "trust-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "trust"
+  },
+  "size": "120x40",
+  "state": "trust",
+  "want": "prompt"
+ },
+ "trust-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "trust"
+  },
+  "size": "200x50",
+  "state": "trust",
+  "want": "prompt"
+ },
+ "trust-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "prompt",
+   "prompt": "trust"
+  },
+  "size": "80x24",
+  "state": "trust",
+  "want": "prompt"
+ },
+ "trust-one_line-header-after": {
+  "caller_checks": "pane_dead",
+  "header": true,
+  "message_arrived": false,
+  "moment": "after",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "trust"
+  },
+  "state": "trust",
+  "text": "one_line",
+  "want": "unknown"
+ },
+ "trust-one_line-header-pasted": {
+  "header": true,
+  "message_arrived": false,
+  "moment": "pasted",
+  "prompt_open": true,
+  "reader": {
+   "kind": "prompt",
+   "prompt": "trust"
+  },
+  "state": "trust",
+  "text": "one_line",
+  "want": "prompt"
+ },
+ "unsent_multiline-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "unsent_multiline",
+  "want": "unsent_text"
+ },
+ "unsent_multiline-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "200x50",
+  "state": "unsent_multiline",
+  "want": "unsent_text"
+ },
+ "unsent_multiline-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "80x24",
+  "state": "unsent_multiline",
+  "want": "unsent_text"
+ },
+ "unsent_text-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "unsent_text",
+  "want": "unsent_text"
+ },
+ "unsent_text-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "200x50",
+  "state": "unsent_text",
+  "want": "unsent_text"
+ },
+ "unsent_text-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "80x24",
+  "state": "unsent_text",
+  "want": "unsent_text"
+ },
+ "working-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "working",
+  "want": "empty_input"
+ },
+ "working-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "200x50",
+  "state": "working",
+  "want": "empty_input"
+ },
+ "working-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "80x24",
+  "state": "working",
+  "want": "empty_input"
+ },
+ "working-late_redraw-1-still-there": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "one_line",
+  "want": "unsent_text"
+ },
+ "working-late_redraw-2-sent": {
+  "header": true,
+  "moment": "after",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "one_line",
+  "want": "empty_input"
+ },
+ "working-long_line-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "long_line",
+  "want": "empty_input"
+ },
+ "working-long_line-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "long_line",
+  "want": "unsent_text"
+ },
+ "working-long_line-plain-after": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "long_line",
+  "want": "empty_input"
+ },
+ "working-long_line-plain-pasted": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "long_line",
+  "want": "unsent_text"
+ },
+ "working-one_line-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "one_line",
+  "want": "empty_input"
+ },
+ "working-one_line-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "one_line",
+  "want": "unsent_text"
+ },
+ "working-one_line-plain-after": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "one_line",
+  "want": "empty_input"
+ },
+ "working-one_line-plain-pasted": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "one_line",
+  "want": "unsent_text"
+ },
+ "working-sixty_lines-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "sixty_lines",
+  "want": "empty_input"
+ },
+ "working-sixty_lines-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "sixty_lines",
+  "want": "unsent_text"
+ },
+ "working-sixty_lines-plain-after": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "sixty_lines",
+  "want": "empty_input"
+ },
+ "working-sixty_lines-plain-pasted": {
+  "header": false,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "working",
+  "text": "sixty_lines",
+  "want": "unsent_text"
+ },
+ "working_with_queue-120x40": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "working_with_queue",
+  "want": "empty_input"
+ },
+ "working_with_queue-200x50": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "200x50",
+  "state": "working_with_queue",
+  "want": "empty_input"
+ },
+ "working_with_queue-80x24": {
+  "backend": "stand-in",
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "size": "80x24",
+  "state": "working_with_queue",
+  "want": "empty_input"
+ },
+ "working_with_queue-one_line-header-after": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "after",
+  "prompt_open": false,
+  "reader": {
+   "kind": "empty_input",
+   "prompt": null
+  },
+  "state": "working_with_queue",
+  "text": "one_line",
+  "want": "empty_input"
+ },
+ "working_with_queue-one_line-header-pasted": {
+  "header": true,
+  "message_arrived": true,
+  "moment": "pasted",
+  "prompt_open": false,
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "working_with_queue",
+  "text": "one_line",
+  "want": "unsent_text"
+ }
+}

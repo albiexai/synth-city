@@ -18,6 +18,7 @@ from app.services.operations_health_service import operations_health_service
 from app.services.team_directors_service import serialize_policy_write
 
 from . import pane_hub, service
+from .private_folders import forget_cached_summaries
 from .tmux import PaneProbe
 
 
@@ -172,6 +173,12 @@ async def reconcile_supervisor_sessions(session_factory):
             await pane_hub.cleanup_startup(result.layout, running, probe=probe)
     except Exception as exc:
         logger.warning("Supervisor pane stream startup cleanup failed (%s)", type(exc).__name__)
+
+    try:
+        async with session_factory.begin() as db:
+            await forget_cached_summaries(db)
+    except Exception as exc:
+        logger.warning("Supervisor session cache clean-up failed (%s)", type(exc).__name__)
 
     async def tick() -> None:
         try:
