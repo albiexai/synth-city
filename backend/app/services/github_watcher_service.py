@@ -960,7 +960,7 @@ class GithubWatcherService:
                 await _audit.record_merged_delivery(
                     db, item, pull,
                     source="github_watcher_service._reconcile_provisional_results",
-                    attempt_identity=(state["attempt"], revision_id, launch),
+                    attempt_identity=(state["attempt"], revision_id, launch), verified_pr_number=pr_number,
                     original_context={
                         "item_context_key": state["item_context_key"],
                         "scope_context_key": state["scope_context_key"],
