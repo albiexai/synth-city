@@ -432,6 +432,11 @@ async def _authorize_user_route(
     principal = await resolve_principal(request, db, context, source=source, preset_id=preset_id)
     if is_write:
         await _refuse_unusable_mail_token(db, context, principal, source=source, preset_id=preset_id)
+    if principal.credential == "session":
+        # Finish the session's last-use write before the handler starts. Its row must not stay locked while the handler
+        # waits for the policy lock: an end of access takes these locks in the other order (#2885). Nothing else is
+        # pending here, so a later refusal still takes back all of the handler's work.
+        await db.commit()
     via_supervisor = principal.credential == "supervisor_pane"
     if (via_supervisor or holder in {"admin", "settings"}) and principal.role != "admin":
         raise HTTPException(403, detail={"code": "admin_required"})

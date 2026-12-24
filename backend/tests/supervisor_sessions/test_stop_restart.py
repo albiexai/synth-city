@@ -374,8 +374,9 @@ async def test_removal_commits_before_stopping_owned_supervisor(env, monkeypatch
             cleanup_finished.set()
 
     async def fixture_db():
-        async with env.sessions.begin() as db:
+        async with env.sessions() as db:  # Like the app's own: the route guard may commit the session's last use.
             yield db
+            await db.commit()
 
     monkeypatch.setattr(database, "AsyncSessionLocal", env.sessions)
     monkeypatch.setattr(service, "stop_owned_sessions", stop_after_commit)

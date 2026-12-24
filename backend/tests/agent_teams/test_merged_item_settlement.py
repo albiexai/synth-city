@@ -9,12 +9,12 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from sqlalchemy import func, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import settings
 from app.database import get_db
 from app.models.database import (
-    FactoryAuditEvent, GithubApprovalRequest, GithubAttemptScopeRevision, GithubHeadReview, GithubMaintenanceEvent,
+    Base, FactoryAuditEvent, GithubApprovalRequest, GithubAttemptScopeRevision, GithubHeadReview, GithubMaintenanceEvent,
     GithubWorkItem, MailTeamMember,
 )
 from app.services.github_approval_service import github_approval_service
@@ -26,6 +26,7 @@ from tests.agent_teams.test_github_verification_service import (  # noqa: F401  
 )
 from tests.agent_teams.test_github_watcher_service import _FakeClient, _issue, _make_scope
 from tests.agent_teams.test_head_acceptance import twin  # noqa: F401
+from tests.auth_clients import admin, gated_app
 
 LABEL = "claude-deck-ready"
 
@@ -546,6 +547,44 @@ async def _route(db, monkeypatch, client):
 
 
 OPERATOR = {"X-Synth-City-Operator-Token": "synthetic-operator"}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_finalize_route_refuses_an_item_without_a_pr_before_any_read_or_write(db, monkeypatch):
+    from app.services.github_client import github_client
+    scope, item, _revision, _workspace, client = await _submitted(db, unacknowledged_amendment=True)
+    token = AsyncMock(return_value="read-token")
+    read = AsyncMock(return_value=dict(client.pull, merge_commit_sha=MERGE_SHA))
+    monkeypatch.setattr(github_approval_service, "github_read_token", token)
+    monkeypatch.setattr(github_client, "get_pull", read)
+    monkeypatch.setattr(settings, "signin_required", True)  # this file is listed to run with sign-in off
+    url = f"{settings.api_v1_prefix}/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/finalize-merged"
+    finalize = {"expected_context_sha256": "a" * 64, "operation_id": "op-1", "reason": REASON}
+
+    async def stored():
+        rows = {t.name: (await db.execute(select(t))).all() for t in Base.metadata.sorted_tables}
+        await db.commit()
+        return rows
+
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
+        async with admin(app, db) as caller:
+            item.pr_number = None
+            await db.commit()
+            before = await stored()
+            for body in ({"dry_run": True}, finalize):
+                response = await caller.post(url, json=body)
+                assert (response.status_code, response.json()["detail"]) == (409, "finalize_merged_pr_required")
+            assert await stored() == before
+            token.assert_not_awaited()
+            read.assert_not_awaited()
+
+            item.pr_number = 5
+            await db.commit()
+            preview = await caller.post(url, json={"dry_run": True})
+            assert preview.status_code == 200
+            done = await caller.post(url, json=finalize | {"expected_context_sha256": preview.json()["context_sha256"]})
+            assert (done.status_code, done.json()["status"]) == (200, "finalized")
 
 
 async def stopped_accepted_delivery(db, monkeypatch, tmp_path):
