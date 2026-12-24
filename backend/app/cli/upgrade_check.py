@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import os
+import sys
 from pathlib import Path
 
 from app.cli.doctor import _Parser, _read_only_engine
@@ -20,7 +23,9 @@ async def _run(database: Path | None, env_file: Path | None) -> dict:
             rows = await check.read_factory(connection)
     except Exception as exc:
         # The driver's message can hold the address of the database.
-        raise check.CannotTell(f"The database cannot be read as a v4.6 database ({type(exc).__name__}).") from None
+        hint = "" if database else " If the factory uses another file, give it with --database."
+        raise check.CannotTell(
+            f"The database cannot be read as a v4.6 database ({type(exc).__name__}).{hint}") from None
     finally:
         await engine.dispose()
     return check.evaluate(settings, rows)
@@ -62,10 +67,18 @@ def main(argv: list[str] | None = None) -> int:
         report, code = {"error": str(exc)}, 2
     except Exception as exc:
         report, code = {"error": f"The check failed ({type(exc).__name__})."}, 2
-    if args.json:
-        print(json.dumps(report | {"exit_code": code}))
-    else:
-        _print_report(report, code)
+    try:
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            sys.stdout.reconfigure(errors="backslashreplace")
+        if args.json:
+            print(json.dumps(report | {"exit_code": code}))
+        else:
+            _print_report(report, code)
+        sys.stdout.flush()
+    except OSError:
+        # Nobody reads the answer any more. Python would write to the closed pipe again when it ends.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 2
     return code
 
 
