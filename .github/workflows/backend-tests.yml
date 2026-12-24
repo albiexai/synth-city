@@ -32,7 +32,6 @@ jobs:
     steps:
       - name: Check out the selector of the pull request base
         if: github.event_name == 'pull_request'
-        continue-on-error: true
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}

@@ -245,7 +245,9 @@ def test_the_scope_job_reports_no_selection_in_doubt(tmp_path, event, selector):
     job = _jobs()["backend-scope"]
     checkout, step = job["steps"]
     assert checkout["with"]["ref"] == "${{ github.event.pull_request.base.sha }}"
-    assert checkout["if"] == "github.event_name == 'pull_request'" and checkout["continue-on-error"] is True
+    assert checkout["if"] == "github.event_name == 'pull_request'"
+    # A failed checkout fails this job and skips the selector: no selection, and the shards still run (below).
+    assert "continue-on-error" not in checkout and "if" not in step
     assert job["outputs"] == {"selection": "${{ steps.select.outputs.selection }}"}
     assert _jobs()["backend"]["if"] == "${{ !cancelled() }}"   # a failed scope job does not skip the shards
     tools = tmp_path / ".base-ci/scripts/ci"
