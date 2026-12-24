@@ -11,6 +11,11 @@ final class SupervisorAttached extends SupervisorTerminalEvent {
   const SupervisorAttached();
 }
 
+/// A frame arrived a full silent period after the attach. This comes once.
+final class SupervisorStayedUp extends SupervisorTerminalEvent {
+  const SupervisorStayedUp();
+}
+
 final class SupervisorOutput extends SupervisorTerminalEvent {
   const SupervisorOutput(this.text);
   final String text;
@@ -55,7 +60,7 @@ const _supervisorNotices = {
 
 /// One watch connection with one owner. It has no way to send input.
 final class _SupervisorWatch {
-  _SupervisorWatch(this.client, this.origin, this.id) {
+  _SupervisorWatch(this.client, this.origin, this.id, this.silence) {
     events.onListen = _run;
     events.onCancel = stop;
   }
@@ -63,6 +68,11 @@ final class _SupervisorWatch {
   final FactoryClient client;
   final Uri origin;
   final int id;
+
+  /// The controller sends a ping every 20 seconds. A connection with no frame
+  /// for this long is dead. One with a frame this late has stayed up.
+  final Duration silence;
+  Timer? _quiet;
   final events = StreamController<SupervisorTerminalEvent>();
   _UpgradeClient? _upgrade;
   WebSocket? _socket;
@@ -132,9 +142,22 @@ final class _SupervisorWatch {
       if (!end.isCompleted) end.completeError(_relayFailed);
     }
 
+    void heard() {
+      _quiet?.cancel();
+      _quiet = Timer(silence, fail);
+    }
+
+    if (accepted) heard();
+    final up = Stopwatch()..start();
+    var stayedUp = false;
     _frames = socket.listen(
       (Object? frame) {
         if (!accepted) return;
+        heard();
+        if (!stayedUp && up.elapsed >= silence) {
+          stayedUp = true;
+          events.add(const SupervisorStayedUp());
+        }
         if (frame is String) {
           _control(socket, frame);
         } else if (frame is List<int> && frame.length <= _maxSupervisorFrame) {
@@ -185,6 +208,7 @@ final class _SupervisorWatch {
   void stop() {
     if (_stopped) return;
     _stopped = true;
+    _quiet?.cancel();
     _upgrade?.close(force: true);
     unawaited(_frames?.cancel());
     unawaited(_socket?.close());

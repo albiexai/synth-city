@@ -197,6 +197,7 @@ class _TerminalScreenState extends State<TerminalScreen>
             case TerminalReconnecting():
               setState(() {
                 _forgetTerminal();
+                _notice = null;
                 _status = _Status.connecting;
               });
             case TerminalNotice(:final message):
@@ -230,6 +231,7 @@ class _TerminalScreenState extends State<TerminalScreen>
           if (!_current(generation)) return;
           setState(() {
             _feed = null;
+            _notice = null;
             _status = _Status.ended;
             _message = 'The terminal connection ended.';
           });
