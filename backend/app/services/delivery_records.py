@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.database import FactoryAuditEvent, GithubWorkItem, TeamGithubScope
 from app.services import factory_audit_service as audit
 from app.services.campaign_progress_service import IssueKey
-from app.services.github_client import GithubClient, GithubClientResponseError
+from app.services.github_client import GithubClient, GithubClientResponseError, is_repository_name
 
 OUTCOME_KIND = "delivery_commit"
 _ENDED_KIND = "stopped_work_item_ended"
@@ -78,6 +78,9 @@ class _Index:
     accepted_designs: set[tuple[IssueKey, int]] = field(default_factory=set)
     outcomes: dict[_PullKey, tuple[str, _Proof]] = field(default_factory=dict)
     read_for: dict[IssueKey, set[int]] = field(default_factory=lambda: defaultdict(set))
+    # Only for a redacted name: the work items behind it, and the exact names that the delivery facts of an item have.
+    redacted: dict[IssueKey, set[str | None]] = field(default_factory=lambda: defaultdict(set))
+    exact: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
 
 
 _INDEXES: WeakKeyDictionary = WeakKeyDictionary()  # one index for each database engine
@@ -87,6 +90,12 @@ _INDEXES: WeakKeyDictionary = WeakKeyDictionary()  # one index for each database
 def _stored_name(repository: str) -> str:
     """The ledger redacts text that looks like a secret, also in a long repository name with digits."""
     return "/".join(audit.sanitize_text(part) for part in repository.lower().split("/", 1))
+
+
+def _exact_name(replay_key: str | None, stored: str) -> str | None:
+    """The repository in the replay key of a delivery fact, which is not redacted. It must fit the stored name."""
+    match = re.search(r":([^/:|]+/[^/:|]+)/pull/[1-9][0-9]*:", replay_key or "")
+    return match[1].lower() if match and _stored_name(match[1]) == stored else None
 
 
 def _pull_of(artifact: str | None) -> _PullKey | None:
@@ -101,11 +110,12 @@ async def _read_after(db: AsyncSession, after: int, newest: int) -> tuple[list, 
     names = (await db.execute(select(
         snapshot["repo_owner"].as_string().label("owner"), snapshot["repo_name"].as_string().label("name"),
         snapshot["issue_number"].as_integer().label("issue"), snapshot["pr_number"].as_integer().label("pull"),
+        event.item_context_key.label("item"),
     ).where(part, event.event_kind != OUTCOME_KIND, snapshot["issue_number"].as_integer() > 0,
             snapshot["pr_number"].as_integer() > 0).distinct())).all()
     facts = (await db.execute(select(
         event.id, event.event_kind, event.occurred_at, event.fact_time, event.fact_source, event.delivery_outcome,
-        event.replay_key, snapshot.label("snapshot"), event.after_values,
+        event.replay_key, event.item_context_key.label("item"), snapshot.label("snapshot"), event.after_values,
     ).where(part, or_(
         and_(event.event_kind == "delivery_evidence",
              event.delivery_outcome.in_(("delivered", "closed_without_delivery"))),
@@ -116,7 +126,10 @@ async def _read_after(db: AsyncSession, after: int, newest: int) -> tuple[list, 
 def _apply(index: _Index, names: list, facts: list) -> None:
     for row in names:
         if row.owner and row.name:
-            index.named[_stored_name(f"{row.owner}/{row.name}"), row.issue].add(row.pull)
+            issue = _stored_name(f"{row.owner}/{row.name}"), row.issue
+            index.named[issue].add(row.pull)
+            if not is_repository_name(issue[0]):
+                index.redacted[issue].add(row.item)
     for row in facts:
         snapshot = row.snapshot or {}
         owner, name, number = (snapshot.get(key) for key in ("repo_owner", "repo_name", "issue_number"))
@@ -133,6 +146,10 @@ def _apply(index: _Index, names: list, facts: list) -> None:
                 index.read_for[pull[0], number].add(pull[1])
             continue
         issue = _stored_name(f"{owner}/{name}"), number
+        if not is_repository_name(issue[0]):
+            index.redacted[issue].add(row.item)
+            if row.item and (exact := _exact_name(row.replay_key, issue[0])):
+                index.exact[row.item].add(exact)
         if row.event_kind == _ENDED_KIND:
             values = row.after_values or {}
             number = values.get("superseding_pr_number")
@@ -188,9 +205,16 @@ async def _current_index(db: AsyncSession) -> _Index:
 
 
 async def recorded_issues(db: AsyncSession) -> frozenset[IssueKey]:
-    """Every issue that has a factory pull request in the ledger, under the name it had then. It can be redacted."""
+    """Every issue that has a factory pull request in the ledger, under the name it had then.
+
+    A redacted name stays when an event under it has no exact name. Two repositories can have it, so it proves nothing.
+    """
     index = await _current_index(db)
-    return frozenset(index.named.keys() | index.superseded.keys() | index.read_for.keys())
+    result = (index.named.keys() | index.superseded.keys() | index.read_for.keys()) - index.redacted.keys()
+    for (stored, number), items in index.redacted.items():
+        for item in items:
+            result |= {(name, number) for name in index.exact.get(item) or {stored}}
+    return frozenset(result)
 
 
 async def _current_pulls(db: AsyncSession, issues: Collection[IssueKey]) -> dict[IssueKey, set[int]]:

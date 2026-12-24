@@ -14,12 +14,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
 from app.models.base import configure_sqlite_connection
-from app.models.database import GithubRepositoryName, GithubWorkItem, OperationsFinding, TeamGithubScope
+from app.models.database import (
+    FactoryAuditEvent, GithubRepositoryName, GithubWorkItem, OperationsFinding, TeamGithubScope)
+from app.services import factory_audit_service as audit
 from app.services.delivery_records import delivery_records
 from app.services.github_client import GithubClient, GithubClientResponseError
 from app.services.operations_health_service import operations_health_service
 from app.services.repository_identity import Aliases, aliases, has_unresolved_record, refresh_names
-from tests.agent_teams.test_delivery_records import _delete_teams, _item, _merge
+from tests.agent_teams.test_delivery_records import SCHEDULER, _delete_teams, _fact, _item, _merge, _supersede
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
@@ -148,6 +150,49 @@ async def test_unresolved_name_without_that_number_is_ignored(store):
     await _merge(store, await _item(store, pull=7), 7)
     assert not await _reported(store, "other/repo", 41, 2)
     assert not await _reported(store, "acme/app", 40)  # its own records are looked up under its own name
+
+
+@pytest.mark.parametrize("case", [
+    "names a pull request", "is a superseded end", "has no item", "names another repository"])
+async def test_redacted_name_needs_exact_evidence(store, case):
+    """The ledger redacts a long name with digits. Only the replay key of a delivery fact has the exact name."""
+    first, second = (f"acme/customer-application-platform-services-{year}" for year in (2026, 2027))
+
+    async def reported(issue=40):
+        return [await _reported(store, name, issue, number) for name, number in (
+            (first, 1), (second, 2), ("other/repo", 3))]
+
+    await _merge(store, await _item(store, pull=7, repository=first), 7)
+    await _delete_teams(store)
+    if case == "has no item":  # an event from before the ledger had item keys
+        async with store.begin() as db:
+            await db.execute(update(FactoryAuditEvent).values(item_context_key=None))
+    github = GitHub(names={first: 1, second: 2, "other/repo": 3})
+    await _refresh(store, github)
+    assert await reported() == [case == "has no item"] * 3
+    item_id = await _item(store, pull=9 if case.startswith("names") else None, repository=second)
+    if case == "names a pull request":
+        async with store.begin() as db:
+            await audit.record_event(db, event_kind="fixture", source="fixture", occurred_at=datetime.utcnow(),
+                                     actor=SCHEDULER, item_id=item_id)
+    elif case == "names another repository":
+        await _fact(store, item_id, "closed_without_delivery", "pr_closed_unmerged", pull=9, repository="other/repo")
+    else:
+        await _supersede(store, item_id, 9)
+    await _delete_teams(store)
+    await _refresh(store, github)
+    # The new event has only the redacted name, so it can belong to either repository.
+    assert await reported() == [True] * 3 and await reported(41) == [False] * 3
+
+
+async def test_redacted_name_is_known_after_the_delivery(store):
+    name = "acme/customer-application-platform-services-2026"
+    item_id = await _item(store, pull=7, repository=name)
+    await _supersede(store, item_id, 7)
+    await _refresh(store, GitHub(names={name: 1}))
+    assert await _reported(store, "other/repo", 40, 3)
+    await _merge(store, item_id, 7)
+    assert not await _reported(store, "other/repo", 40, 3) and not await _reported(store, name, 40, 1)
 
 
 async def test_reused_name_is_a_conflict(store):
