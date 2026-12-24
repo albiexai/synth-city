@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **The terminal client's campaign page lists the work.** An Under way pane shows each item's owner and what it waits for. A Next pane shows the dispatch order. The panes are side by side from 100 columns and stacked below that. A failed work list keeps the last rows and says how old they are. [#2883](https://github.com/albiexai/synth-city/issues/2883)
-- **`synth sign in` takes a one-time local code on the factory's own computer.** It needs a `localhost` or loopback server address and a terminal, and it does not show the code. The workboard panel still uses GitHub only. [#2645](https://github.com/albiexai/synth-city/issues/2645)
+- **`synth sign in` takes a one-time local code on the factory's own computer.** It needs a `localhost` or loopback server address and a terminal, and it does not show the code. [#2645](https://github.com/albiexai/synth-city/issues/2645)
+- **The workboard's sign-in panel takes a local code too.** `I` shows the ways that work from this address, and GitHub waits for your choice. The code shows as dots and takes paste. Ctrl+C at the `synth sign in` code prompt now always leaves the terminal as it was. [#2899](https://github.com/albiexai/synth-city/issues/2899)
 - **The terminal client's campaign page has the board's pane layout.** With one campaign, `p` shows its name, its age and a Progress pane. Queued and not started issues are now two groups. A finish day appears from five deliveries, otherwise the page says why there is none. Several campaigns keep the list. [#2867](https://github.com/albiexai/synth-city/issues/2867)
 
 ### Fixed

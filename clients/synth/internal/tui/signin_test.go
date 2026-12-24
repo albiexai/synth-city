@@ -4,10 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	tea "charm.land/bubbletea/v2"
 
 	"synth.local/client/internal/factory"
 )
@@ -24,12 +30,18 @@ type signing struct {
 	identityOK bool
 	needed     bool
 	localOnly  bool
+	both       bool
+	code       string
 	calls      []string
 	pollIn     []time.Duration
 }
 
 func (s *signing) SignInOptions(context.Context) (factory.SignInOptions, error) {
-	return factory.SignInOptions{Device: !s.localOnly, Local: s.localOnly}, nil
+	return factory.SignInOptions{Device: !s.localOnly, Local: s.localOnly || s.both}, nil
+}
+func (s *signing) RedeemLocalCode(_ context.Context, _ factory.SignInOptions, code string) (factory.NewSession, error) {
+	s.calls, s.code = append(s.calls, "redeem"), code
+	return factory.NewSession{}, nil
 }
 func (s *signing) StartDevice(context.Context, factory.SignInOptions) (factory.Challenge, error) {
 	s.calls = append(s.calls, "begin")
@@ -180,13 +192,314 @@ func TestSignInWordsEachWayToFailToStart(t *testing.T) {
 	}
 }
 
-func TestSignInSaysHowToUseALocalCode(t *testing.T) {
+// open presses I and delivers the controller's first answer.
+func open(m *model) {
+	m.Update(m.key("I", epoch)())
+}
+
+func tap(m *model, keys ...string) (cmd tea.Cmd) {
+	for _, k := range keys {
+		cmd = m.key(k, epoch)
+	}
+	return cmd
+}
+
+func TestSignInOffersEachWayThatCanBeUsed(t *testing.T) {
+	const instruction, github = "Run synth-city sign-in on the factory's computer", "Enter with no code"
+	for name, tc := range map[string]struct {
+		api          *signing
+		want, absent []string
+		afterEnter   string // the calls after Enter with no code
+	}{
+		"GitHub only": {&signing{}, []string{factory.DevicePage, "WDJB-MJHT"}, []string{instruction, "Code:"}, "begin"},
+		"local only":  {&signing{localOnly: true}, []string{instruction, "Code:"}, []string{github}, ""},
+		"both":        {&signing{both: true}, []string{instruction, "Code:", github}, []string{factory.DevicePage}, "begin"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.api.begin = challenge()
+			m := signingModel(t, tc.api)
+			open(m)
+			view := viewAt(m, epoch)
+			for _, want := range tc.want {
+				if !strings.Contains(view, want) {
+					t.Errorf("view lacks %q:\n%s", want, view)
+				}
+			}
+			for _, absent := range tc.absent {
+				if strings.Contains(view, absent) {
+					t.Errorf("view has %q:\n%s", absent, view)
+				}
+			}
+			if tc.api.localOnly || tc.api.both {
+				if len(tc.api.calls) != 0 {
+					t.Fatalf("sent before the choice: %v", tc.api.calls)
+				}
+				if cmd := tap(m, "enter"); cmd != nil {
+					m.Update(cmd())
+				}
+			}
+			if got := strings.Join(tc.api.calls, " "); got != tc.afterEnter {
+				t.Errorf("calls %q, want %q", got, tc.afterEnter)
+			}
+		})
+	}
+}
+
+func TestSignInCodeIsMaskedAndTakesPaste(t *testing.T) {
+	api := &signing{both: true, identity: ada()}
+	m := signingModel(t, api)
+	open(m)
+	m.search = &issueSearch{} // a finder under the panel must not get the paste
+	tap(m, "q", "K", "x", "backspace")
+	m.Update(tea.PasteMsg{Content: "3Xv9\n"})
+	view := viewAt(m, epoch)
+	if m.quitAsk || m.search.input != "" || !strings.Contains(view, "Code: ••••••\n") {
+		t.Fatalf("quit asked %v, finder %q, view:\n%s", m.quitAsk, m.search.input, view)
+	}
+	tap(m, "ctrl+u", "a", "b")
+	m.Update(tea.PasteMsg{Content: "cd\n"})
+	p := m.signIn
+	cmd := tap(m, "enter")
+	if len(p.typed) != 0 || p.phase != "confirming" {
+		t.Fatalf("after Enter: phase %s, %d characters kept", p.phase, len(p.typed))
+	}
+	m.Update(cmd())
+	if api.code != "abcd" || strings.Join(api.calls, " ") != "redeem finish" || m.account != "Ada (member)" {
+		t.Errorf("code %q, calls %v, account %q", api.code, api.calls, m.account)
+	}
+}
+
+func TestEscClearsTheTypedCode(t *testing.T) {
 	api := &signing{localOnly: true}
 	m := signingModel(t, api)
-	cmd := m.key("I", epoch)
-	m.receiveSignInStarted(cmd().(signInStarted), epoch)
-	if v := m.view(); m.signIn.phase != "failed" || !strings.Contains(v, "Run synth sign in") || len(api.calls) != 0 {
-		t.Errorf("calls %v, view:\n%s", api.calls, v)
+	open(m)
+	tap(m, "K", "3")
+	p := m.signIn
+	tap(m, "esc")
+	if m.signIn != nil || p.typed != nil || len(api.calls) != 0 {
+		t.Errorf("panel %v, typed %d, calls %v", m.signIn, len(p.typed), api.calls)
+	}
+}
+
+const (
+	codeFactory = "11111111-1111-4111-8111-111111111111"
+	otherOne    = "22222222-2222-4222-8222-222222222222"
+	codeSession = "new-session-value"
+)
+
+// codeController is a fake controller for the real client, on the loopback
+// address. It records each sign-in request.
+type codeController struct {
+	url      string
+	older    bool          // a status answer without local_signin_available
+	me       string        // the instance that the new session belongs to
+	refuse   bool          // the code is not valid
+	hold     chan struct{} // when set, the redemption waits here
+	redeem   chan struct{} // closed when the redemption arrives
+	mu       sync.Mutex
+	requests []string
+}
+
+func newCodeController(t *testing.T) (*codeController, *factory.Client) {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	d := &codeController{me: codeFactory, redeem: make(chan struct{})}
+	server := httptest.NewServer(d)
+	t.Cleanup(server.Close)
+	d.url = server.URL
+	c, err := factory.New(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, c
+}
+
+func (d *codeController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path, ok := strings.CutPrefix(r.URL.Path, "/api/v1/auth/")
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	d.mu.Lock()
+	if path == "sign-out" {
+		body = []byte(r.Header.Get("X-Synth-City-User-Session"))
+	}
+	d.requests = append(d.requests, path+" "+string(body))
+	d.mu.Unlock()
+	switch path {
+	case "status":
+		local := `"local_signin_available":true,`
+		if d.older {
+			local = ""
+		}
+		fmt.Fprintf(w, `{"signin_enabled":true,"device_flow_enabled":true,%s"instance_id":%q}`, local, codeFactory)
+	case "local/complete":
+		close(d.redeem)
+		if d.hold != nil {
+			<-d.hold
+		}
+		if d.refuse {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"detail":"local_code_invalid"}`)
+			return
+		}
+		fmt.Fprintf(w, `{"session_token":%q}`, codeSession)
+	case "me":
+		fmt.Fprintf(w, `{"display_name":"Ada","role":"member","instance_id":%q}`, d.me)
+	case "github/device/start":
+		fmt.Fprint(w, `{"user_code":"WDJB-MJHT","handle":"opaque-handle","interval":5,"expires_in":900}`)
+	}
+}
+
+func (d *codeController) sent() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return strings.Join(d.requests, "\n")
+}
+
+func realModel(t *testing.T, c *factory.Client) *model {
+	t.Helper()
+	m, _ := testModel(t, 0)
+	m.client, m.signer = c, c
+	m.width, m.height = 100, 24
+	return m
+}
+
+// signedIn says whether the client kept a session.
+func signedIn(t *testing.T, c *factory.Client) bool {
+	t.Helper()
+	_, ok, _ := c.Identity(context.Background())
+	return ok
+}
+
+const signedOutNew = "sign-out " + codeSession
+
+func TestSignInWithALocalCodeAtTheController(t *testing.T) {
+	for name, tc := range map[string]struct {
+		arrange func(*codeController)
+		view    string
+		saved   bool
+		out     bool // the new session is signed out
+	}{
+		"accepted":      {func(*codeController) {}, "Signed in as Ada (member)", true, false},
+		"wrong factory": {func(d *codeController) { d.me = otherOne }, factory.ErrWrongFactory.Error()[:20], false, true},
+		"refused":       {func(d *codeController) { d.refuse = true }, "The code is not valid.", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, c := newCodeController(t)
+			tc.arrange(d)
+			m := realModel(t, c)
+			open(m)
+			tap(m, "K", "3", "X", "v")
+			m.Update(tap(m, "enter")())
+			view := viewAt(m, epoch)
+			if !strings.Contains(view, tc.view) || strings.Contains(view, "K3Xv") {
+				t.Errorf("view:\n%s", view)
+			}
+			if !strings.Contains(d.sent(), `local/complete {"client":"device","code":"K3Xv"}`) {
+				t.Errorf("sent:\n%s", d.sent())
+			}
+			if out := strings.Contains(d.sent(), signedOutNew); out != tc.out {
+				t.Errorf("signed out %v:\n%s", out, d.sent())
+			}
+			if got := signedIn(t, c); got != tc.saved {
+				t.Errorf("session kept: %v", got)
+			}
+		})
+	}
+	t.Run("older answer", func(t *testing.T) {
+		d, c := newCodeController(t)
+		d.older = true
+		m := realModel(t, c)
+		open(m)
+		if v := viewAt(m, epoch); !strings.Contains(v, "WDJB-MJHT") || strings.Contains(v, "Code:") || strings.Contains(d.sent(), "local/") {
+			t.Errorf("sent:\n%s\nview:\n%s", d.sent(), v)
+		}
+	})
+}
+
+func TestEscDuringRedemptionEndsTheNewSession(t *testing.T) {
+	d, c := newCodeController(t)
+	d.hold = make(chan struct{})
+	m := realModel(t, c)
+	open(m)
+	tap(m, "K")
+	cmd := tap(m, "enter")
+	answer := make(chan tea.Msg)
+	go func() { answer <- cmd() }()
+	<-d.redeem
+	tap(m, "esc")
+	close(d.hold)
+	m.Update(<-answer)
+	if !strings.Contains(d.sent(), signedOutNew) || signedIn(t, c) || m.account != "" || m.signIn != nil {
+		t.Errorf("account %q, sent:\n%s", m.account, d.sent())
+	}
+}
+
+// output collects what the program draws.
+type output struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (o *output) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.b.Write(p)
+}
+
+func (o *output) waitFor(t *testing.T, text string) {
+	t.Helper()
+	for range 500 {
+		o.mu.Lock()
+		found := strings.Contains(o.b.String(), text)
+		o.mu.Unlock()
+		if found {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("the screen never showed %q", text)
+}
+
+func TestQuitDuringRedemptionWaitsAndEndsTheNewSession(t *testing.T) {
+	d, c := newCodeController(t)
+	d.hold = make(chan struct{})
+	t.Cleanup(func() { setColourProfile(fullColour) }) // the program reports its own
+	keys, typed := io.Pipe()
+	defer typed.Close()
+	screen := &output{}
+	ended := make(chan error, 1)
+	go func() {
+		ended <- Watch(t.Context(), c, factory.Query{}, 0, time.Hour, "", "test", true,
+			tea.WithInput(keys), tea.WithOutput(screen), tea.WithWindowSize(100, 24))
+	}()
+	io.WriteString(typed, "I")
+	screen.waitFor(t, "Code:")
+	io.WriteString(typed, "K\r")
+	<-d.redeem
+	io.WriteString(typed, "\x03")
+	select {
+	case err := <-ended:
+		t.Fatalf("the program ended during the redemption: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if self, err := os.FindProcess(os.Getpid()); err == nil {
+		self.Signal(os.Interrupt) // a second interrupt must not end the wait
+		time.Sleep(100 * time.Millisecond)
+	}
+	close(d.hold)
+	select {
+	case err := <-ended:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the program did not end")
+	}
+	if !strings.Contains(d.sent(), signedOutNew) || signedIn(t, c) {
+		t.Errorf("sent:\n%s", d.sent())
 	}
 }
 
@@ -350,6 +663,9 @@ func TestSignInScreensGolden(t *testing.T) {
 	base.Height = 8 // the panel needs no more rows
 	code := base
 	code.signIn = &signInPanel{phase: "code", challenge: challenge(), expiresAt: now.Add(14*time.Minute + 20*time.Second)}
+	local := base
+	local.Height = 10
+	local.signIn = &signInPanel{phase: "local", options: factory.SignInOptions{Device: true, Local: true}, typed: []rune("abcdef")}
 	waiting := base
 	waiting.signIn = &signInPanel{phase: "confirming"}
 	failed := base
@@ -359,7 +675,7 @@ func TestSignInScreensGolden(t *testing.T) {
 	header.Status, header.Account, header.Counts = "Live · 2s", "Ada (member)", map[string]int{"attention": 0}
 	needed := base
 	needed.Status, needed.SignInNeeded = "Disconnected · 4s · Sign in needed: Factory HTTP 401", true
-	for name, s := range map[string]screen{"signin_code": code, "signin_waiting": waiting, "signin_failed": failed, "signed_in_header": header, "sign_in_needed": needed} {
+	for name, s := range map[string]screen{"signin_code": code, "signin_local": local, "signin_waiting": waiting, "signin_failed": failed, "signed_in_header": header, "sign_in_needed": needed} {
 		t.Run(name, func(t *testing.T) { assertGolden(t, name, render(s)) })
 	}
 }
