@@ -1,4 +1,4 @@
-import { clearOperatorToken, getOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { askingIsSaved, asksFirst, clearOperatorToken, getOperatorToken, resetAsking, setAskFirst } from '@/features/agent-teams/operatorAuth'
 import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 
 // #2089 (S3-b1a, step 3 plan R1): the one place that names the person's credential headers. Every request that acts
@@ -43,7 +43,7 @@ export function carriesBothCredentials(headers: Record<string, string>): boolean
 // person stays signed in on this computer; then all tabs share it. The Director key never leaves its tab.
 const USER_SESSION_KEY = PRODUCT_STORAGE_KEYS.userSession
 const REMEMBERED_KEY = PRODUCT_STORAGE_KEYS.rememberedSession
-const OWN_KEY = PRODUCT_STORAGE_KEYS.ownCredential
+const LOCK_WAIT_MS = 5_000
 
 function read(area: 'sessionStorage' | 'localStorage', key: string): string | null {
   try {
@@ -58,46 +58,59 @@ const rememberedNow = () => read('localStorage', REMEMBERED_KEY)
 // The remembered session this page works with. It is read once per page load, so a request made just after another tab
 // changed it still goes out as the person whose page this is. The change itself loads the page again (useSession.ts).
 let pageSession: string | null | undefined
+let allowed = false  // Until /auth/status says that this factory keeps people signed in, the session is not used.
+// The remembered session this page signed out of, while it is not certain that the browser has dropped it.
+let notRemoved: string | null = null
+
+export function allowRemembered(allow: boolean): void {
+  allowed = allow
+}
 
 /** Only for tests: what loading the page does to this module. */
 export function resetPageSession(): void {
   pageSession = undefined
+  allowed = false
+  notRemoved = null
+  resetAsking()
 }
 
 const holdsOwn = () => read('sessionStorage', USER_SESSION_KEY) !== null || getOperatorToken() !== null
-/** A tab that got a credential of its own never takes the remembered session by itself, also after that credential has ended. */
-const asksFirst = () => read('sessionStorage', OWN_KEY) !== null
-function markOwn(): void {
-  try {
-    window.sessionStorage.setItem(OWN_KEY, '1')
-  } catch { /* Storage can be unavailable for this tab. */ }
-}
+/** A tab with a credential of its own never takes the remembered session by itself, also after that credential has ended. */
+const mayShare = () => !holdsOwn() && !asksFirst()
 
 /** This tab's own session; else none while it holds the Director key or must ask first; else the remembered one. */
 export function getUserSession(): string | null {
-  if (pageSession === undefined) {
-    pageSession = rememberedNow()
-    if (holdsOwn()) markOwn()  // An earlier version stored a credential without the mark.
-  }
-  return read('sessionStorage', USER_SESSION_KEY) ?? (asksFirst() ? null : pageSession)
+  if (pageSession === undefined) pageSession = rememberedNow()
+  return read('sessionStorage', USER_SESSION_KEY) ?? (allowed && mayShare() ? pageSession : null)
 }
+
+/** Whether this page would use a remembered session if the factory allows it. */
+export const wouldShare = () => mayShare() && Boolean(pageSession)
 
 /** Whether the session this page works with is no longer the one the browser remembers. */
 export function rememberedSessionChanged(): boolean {
-  return !asksFirst() && pageSession !== undefined && rememberedNow() !== pageSession
+  return mayShare() && pageSession !== undefined && rememberedNow() !== pageSession
 }
 
 /** The remembered session that this tab may use only after the person agreed: its own credential has ended. */
 export function sessionToAskAbout(): string | null {
-  return !holdsOwn() && asksFirst() ? rememberedNow() : null
+  const session = rememberedNow()
+  return !holdsOwn() && asksFirst() && session !== notRemoved ? session : null
 }
 
 /** The person agreed to use this remembered session here, from the next page load. False if it is another one by now. */
 export function agreeToRemembered(session: string): boolean {
   if (sessionToAskAbout() !== session) return false
-  window.sessionStorage.removeItem(OWN_KEY)
+  setAskFirst(false)
+  notRemoved = null
   return true
 }
+
+/** Whether the browser may still remember this session, although this page signed out of it. */
+export const mayBeRemembered = (session: string) => notRemoved === session
+
+/** Whether loading the page again keeps this tab from a session it must not take by itself. */
+export const safeToLoad = () => holdsOwn() || (askingIsSaved() && notRemoved === null)
 
 /** One tab at a time writes or deletes the remembered session. Without locks (plain HTTP), `work` runs at once and in one step. */
 async function withRememberedLock<T>(work: () => T): Promise<T> {
@@ -110,7 +123,7 @@ async function withRememberedLock<T>(work: () => T): Promise<T> {
  * Answers where the session is: 'tab' also when the browser refused to keep it.
  */
 export async function setUserSession(token: string, { remember = false } = {}): Promise<'browser' | 'tab'> {
-  const kept = remember && await withRememberedLock(() => {
+  const kept = remember && allowed && await withRememberedLock(() => {
     try {
       window.localStorage.setItem(REMEMBERED_KEY, token)
     } catch { /* Storage can be unavailable for this browser. */ }
@@ -119,38 +132,53 @@ export async function setUserSession(token: string, { remember = false } = {}): 
   try {
     if (kept) {
       pageSession = token
+      notRemoved = null
       window.sessionStorage.removeItem(USER_SESSION_KEY)
-      window.sessionStorage.removeItem(OWN_KEY)
       clearOperatorToken()
+      setAskFirst(false)
     } else {
-      markOwn()
       window.sessionStorage.setItem(USER_SESSION_KEY, token)
     }
-  } catch { /* Storage can be unavailable for this tab. */ }
+  } catch {
+    setAskFirst(true)  // Refused: the tab must not go on as the remembered person instead.
+  }
   return kept ? 'browser' : 'tab'
 }
 
-/** Remove the remembered session if it still is `session`: another tab may have signed in again. */
-export async function forgetRemembered(session: string): Promise<void> {
-  await withRememberedLock(() => {
+/**
+ * Remove the remembered session if it still is `session`: another tab may have signed in again. Answers whether it is
+ * gone. A tab that holds the lock for more than five seconds makes that uncertain; the removal then still happens later.
+ */
+export async function forgetRemembered(session: string): Promise<boolean> {
+  const removed = withRememberedLock(() => {
     try {
       if (rememberedNow() === session) window.localStorage.removeItem(REMEMBERED_KEY)
     } catch { /* Storage can be unavailable for this browser. */ }
-  })
+    const gone = rememberedNow() !== session
+    if (gone && notRemoved === session) notRemoved = null
+    return gone
+  }).catch(() => false)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<boolean>((resolve) => { timer = setTimeout(resolve, LOCK_WAIT_MS, false) })
+  return Promise.race([removed, late]).finally(() => clearTimeout(timer))
 }
 
-/** Clear the session this tab uses: at once for this tab, and then for the browser if it was the remembered one. */
+/**
+ * Clear the session this tab uses: at once for this tab, and then for the browser if it was the remembered one. Until the
+ * browser has dropped that one, this tab does not use it again (see mayBeRemembered).
+ */
 export async function clearUserSession(): Promise<void> {
   const session = getUserSession()
   if (session === null) return
   if (read('sessionStorage', USER_SESSION_KEY) !== null) {
-    try {
-      window.sessionStorage.removeItem(USER_SESSION_KEY)
-    } catch { /* Storage can be unavailable for this tab. */ }
+    window.sessionStorage.removeItem(USER_SESSION_KEY)
+    setAskFirst(true)
     return
   }
   pageSession = null
-  await forgetRemembered(session)
+  notRemoved = session
+  setAskFirst(true)
+  if (await forgetRemembered(session)) setAskFirst(false)
 }
 
 /** The credential this tab holds now: the session when one is stored, else the stored Director key, else none. */
