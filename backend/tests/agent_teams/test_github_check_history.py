@@ -426,6 +426,30 @@ async def test_commit_status_requirement_needs_exact_native_evidence(db, monkeyp
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_status_observation_keeps_its_rest_rows_when_graphql_is_limited(db, monkeypatch):
+    requests = []
+
+    def status_api(request):
+        requests.append(request.url.path)
+        if request.url.path == STATUSES_PATH:
+            return httpx.Response(200, json=[commit_status(500 + len(requests), "success")])
+        return httpx.Response(200, json={"errors": [{"type": "RATE_LIMITED"}]})
+
+    api = API([check(200, app=23)])
+    async with httpx.AsyncClient(transport=with_commit_statuses(api, status_api), base_url="https://api.github.com") as http:
+        scope, item, client = await tracked_client(db, monkeypatch, http, required=("CI", "external"))
+        for _ in range(2):
+            await github_verification_service._verify_item(db, scope, item, client)
+    # The second poll still reads REST and sends no GraphQL request.
+    assert requests == [STATUSES_PATH, "/graphql", STATUSES_PATH]
+    assert [(row["status_id"], row["required_state"]) for row in await status_history(db)] == [
+        (501, "unknown"), (503, "unknown"),
+    ]
+    assert item.last_verified_sha == SHA
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_commit_status_pagination_cannot_switch_heads(db, monkeypatch):
     def status_api(request):
         assert request.url.path == STATUSES_PATH
