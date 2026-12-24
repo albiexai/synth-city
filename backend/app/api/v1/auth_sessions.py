@@ -14,6 +14,7 @@ from app.database import get_db
 from app.models.database import FactoryUser, UserSession
 from app.services.instance_identity import configured_factory_name, read_factory_instance_id
 from app.services.principal import Principal
+from app.services.request_locality import is_local_request
 from app.services.team_directors_service import list_directed_preset_ids
 from app.services.user_sessions import (
     USER_SESSION_HEADER, SessionClient, SignInMethod, device_flow_enabled, github_signin_available, required_signin,
@@ -65,6 +66,8 @@ class AuthStatus(BaseModel):
     # Left out while SIGNIN_REQUIRED is off.
     github_signin_available: bool | None = None
     remembered_sessions: bool | None = None
+    # Whether this request may redeem a one-time code: it comes from the factory's own computer.
+    local_signin_available: bool | None = None
 
 
 async def read_user_identity(
@@ -101,13 +104,16 @@ class SessionRead(BaseModel):
 
 
 @router.get("/status", response_model_exclude_none=True)
-async def auth_status(db: Database) -> AuthStatus:
+async def auth_status(request: Request, response: Response, db: Database) -> AuthStatus:
+    if required_signin():
+        response.headers["Cache-Control"] = "no-store"  # The answer depends on the caller.
     return AuthStatus(
         signin_enabled=signin_enabled(),
         device_flow_enabled=device_flow_enabled(),
         instance_id=await read_factory_instance_id(db),
         github_signin_available=github_signin_available() if required_signin() else None,
         remembered_sessions=True if required_signin() else None,
+        local_signin_available=is_local_request(request) if required_signin() else None,
     )
 
 

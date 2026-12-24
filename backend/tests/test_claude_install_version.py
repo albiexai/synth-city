@@ -7,14 +7,17 @@ with nothing executed: no `sudo` and no execution as the agent user. When it can
 """
 import json
 import os
+import pwd
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from app.config import settings
-from app.services.claude_install_version import UNKNOWN, read_installed_version
+from app.services import claude_install_version as reader
+from app.services.claude_install_version import UNKNOWN, agent_launch_path, proven_launch, read_installed_version
 from app.utils import path_utils
 
 from tests.test_harness_scope import AGENT, HEADER, client, homes  # noqa: F401  (fixtures)
@@ -379,3 +382,136 @@ def test_the_reader_never_raises_for_a_missing_home(tmp_path):
     found = read_installed_version(tmp_path / "no-such-home")
 
     assert (found.version, found.source) == (None, None)
+
+
+# ---- the launch proof (#2705) ------------------------------------------------------------------------------------------------------
+
+
+SHIPPED = Path(__file__).resolve().parents[2] / "scripts" / "product-factory"
+NO_BIN = "/nonexistent-bin"
+
+
+def wrapper_pair(root: Path, *dirs, user: str = AGENT) -> Path:
+    """The shipped tmux pair, installed with this launch PATH and agent user. Only string literals change."""
+    root.mkdir(parents=True, exist_ok=True)
+    first, tools, *rest = [str(folder) for folder in dirs] + [NO_BIN] * max(0, 3 - len(dirs))
+    source = (SHIPPED / "agent-tmux").read_text(encoding="utf-8")
+    for old, new in (("/opt/albiex-synth-city-product/agent-bin:", f"{first}:"),
+                     ("/opt/albiex-synth-city-product/tools", tools), (":/usr/bin:/bin", ":" + ":".join(rest)),
+                     ('getpwnam("deckproduct")', f'getpwnam("{user}")'),
+                     ('LIVE_SOCKET = "/home/deckproduct/', 'LIVE_SOCKET = "/home/other/'), ("for agent panes.", "of this install.")):
+        assert old in source
+        source = source.replace(old, new)
+    wrapper, tmux = root / "agent-tmux", root / "tmux"
+    wrapper.write_text(source, encoding="utf-8")
+    tmux.write_text(f'#!/bin/sh\nexec /usr/bin/sudo -n -u {user} {wrapper} "$@"\n', encoding="utf-8")
+    return tmux
+
+
+WRAPPER_EDITS = {   # one change each to an installed wrapper; every one can start something else than the proof says
+    "wrapper_changes_the_path_later": ("    env = sanitized_env()\n", "    env = sanitized_env()\n    env['PATH'] = '/x'\n"),
+    "wrapper_reads_another_user": (f'getpwnam("{AGENT}")', 'getpwnam("somebody")'),
+    "wrapper_runs_another_tmux": ('TMUX = "/usr/bin/tmux"', 'TMUX = "/opt/other/tmux"'),
+    "wrapper_has_a_second_path": ('"LANG": ', '"PATH": '),
+    "wrapper_has_another_interpreter": ("#!/usr/bin/python3\n", "#!/usr/bin/other\n"),
+    "wrapper_never_runs": ('"__main__"', '"never"'),
+    "wrapper_changes_another_environment_value": ('"xterm-256color"', '"other"'),
+}
+
+
+@pytest.fixture
+def installed(tmp_path, monkeypatch):
+    """An agent account and the shipped wrapper pair in a temporary installation. Nothing here runs a program."""
+    home, root = tmp_path / "agent", tmp_path / "install"
+    home.mkdir()
+    account = SimpleNamespace(pw_dir=str(home), pw_shell="/bin/sh")
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: {AGENT: account}[name])
+    monkeypatch.setattr(reader, "_SYSTEM_TMUX_CONFIG", tmp_path / "etc-tmux.conf")     # never this machine's own
+    return SimpleNamespace(home=home, root=root, account=account, tmux=wrapper_pair(root, root / "bin", root / "tools"))
+
+
+def prove(installed):
+    return proven_launch(installed.tmux and str(installed.tmux), AGENT, installed.home)
+
+
+@pytest.mark.invariant
+def test_the_installed_pair_proves_the_launch_path_and_names_the_account(installed):
+    assert prove(installed) == (f"{installed.root}/bin:{installed.root}/tools:{NO_BIN}", installed.account)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("case", ["no_tmux", "tmux_is_a_program", "another_shell", "a_second_command", "sudo_to_another_user",
+                                  "no_wrapper", "tmux_too_large", "tmux_is_a_fifo", "a_command_after_exec", *WRAPPER_EDITS])
+def test_an_unproven_launch_contract_proves_nothing(installed, case):
+    wrapper, tmux = installed.root / "agent-tmux", installed.tmux
+    text = tmux.read_text()
+    if case == "no_tmux":
+        installed.tmux = None
+    elif case == "tmux_is_a_program":
+        tmux.write_bytes(b"\x7fELF\x00\xff")
+    elif case == "another_shell":
+        tmux.write_text(text.replace("#!/bin/sh", "#!/bin/bash"))
+    elif case == "a_second_command":
+        tmux.write_text(text.replace("exec ", "PATH=/elsewhere\nexec "))
+    elif case == "sudo_to_another_user":
+        tmux.write_text(text.replace(f"-u {AGENT}", "-u somebody"))
+    elif case == "tmux_too_large":
+        tmux.write_text(text + "#" * 300_000)
+    elif case == "tmux_is_a_fifo":                                       # reading one would wait for a writer
+        tmux.unlink()
+        os.mkfifo(tmux)
+    elif case == "a_command_after_exec":
+        tmux.write_text(text + 'exec /usr/bin/tmux "$@"\n')
+    elif case == "no_wrapper":
+        wrapper.rename(installed.root / "moved")
+    else:
+        source, (old, new) = wrapper.read_text(), WRAPPER_EDITS[case]
+        assert old in source
+        wrapper.write_text(source.replace(old, new, 1))
+
+    assert prove(installed) is None
+
+
+@pytest.mark.invariant
+def test_the_shipped_wrapper_pair_proves_its_own_launch_path(tmp_path):
+    """The only edit is the wrapper's install folder, so a change to either shipped file that loses the proof fails here."""
+    shipped = (SHIPPED / "controller-tmux").read_text(encoding="utf-8")
+    installed = "/opt/albiex-synth-city-product/libexec/agent-tmux"
+    assert installed in shipped
+    tmux = tmp_path / "tmux"
+    tmux.write_text(shipped.replace(installed, str(SHIPPED / "agent-tmux")), encoding="utf-8")
+
+    assert agent_launch_path(str(tmux), "deckproduct") == (
+        "/opt/albiex-synth-city-product/agent-bin:/opt/albiex-synth-city-product/tools:/usr/bin:/bin")
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("shell", "known"), [("/bin/sh", True), ("/usr/bin/dash", True), ("/bin/bash", True),
+                                              ("/usr/bin/zsh", False), ("/usr/bin/fish", False), ("", False)])
+def test_only_a_shell_without_a_startup_file_proves_the_path(installed, shell, known):
+    installed.account.pw_shell = shell
+
+    assert (prove(installed) is not None) is known
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("case", ["system", "home_file", "xdg_file", "folder_closed"])
+def test_a_tmux_configuration_that_exists_or_may_exist_proves_nothing(installed, case):
+    if case == "folder_closed" and os.geteuid() == 0:
+        pytest.skip("root can read everywhere")
+    folder = installed.home / ".config" / "tmux"
+    folder.mkdir(parents=True)
+    if case != "folder_closed":
+        {"system": reader._SYSTEM_TMUX_CONFIG, "home_file": installed.home / ".tmux.conf",
+         "xdg_file": folder / "tmux.conf"}[case].write_text("set -g default-shell /usr/bin/zsh\n")
+    folder.chmod(0o000 if case == "folder_closed" else 0o755)
+    try:
+        assert prove(installed) is None
+    finally:
+        folder.chmod(0o755)
+
+
+def test_a_user_that_does_not_exist_proves_nothing(installed):
+    tmux = wrapper_pair(installed.root, installed.root / "bin", user="nobody-2705")
+
+    assert proven_launch(str(tmux), "nobody-2705", installed.home) is None
