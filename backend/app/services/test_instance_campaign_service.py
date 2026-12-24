@@ -12,6 +12,7 @@ from app.database import AsyncSessionLocal
 from app.models.database import TeamGithubScope
 from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services.campaign_reading_job import CampaignReadingJob
+from app.services.campaign_upgrade_service import resolve_upgrade_campaign
 from app.services.github_offline import OfflineCampaignClient
 
 logger = logging.getLogger(__name__)
@@ -32,7 +33,7 @@ class TestInstanceCampaignPoller:
             return
         self._client = OfflineCampaignClient.from_seed(self.config)
         self.campaign.interval_seconds = 60
-        # Fill the cache before the first UI request. Only this poll writes it.
+        # Store the readings before the first UI request. Only this poll stores them here.
         await self.poll_once()
         self._task = asyncio.create_task(self._run())
 
@@ -43,8 +44,8 @@ class TestInstanceCampaignPoller:
             async with self.session_factory() as db:
                 scopes = (await db.scalars(select(TeamGithubScope).order_by(TeamGithubScope.id))).all()
                 for scope in scopes:
-                    await self.campaign.refresh_scope(db, scope, self._client)
-            # The stored readings that the pages move to with #2916. The cache above serves them until then.
+                    # A team recorded at the upgrade gets its campaign from the seed too (#1243).
+                    await resolve_upgrade_campaign(db, scope, self._client)
             await self.reader.poll_once(client=self._client, sessions=self.session_factory)
         except Exception:
             # Do not expose seed paths or request data in logs.

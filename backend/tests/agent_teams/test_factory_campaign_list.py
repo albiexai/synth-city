@@ -31,7 +31,7 @@ from app.services import factory_audit_service as audit
 from app.services.agent_team_campaign_service import AgentTeamCampaignService
 from app.services.factory_campaign_list_service import campaign_list
 from app.services.factory_projection_service import FactoryReadError
-from tests.agent_teams.test_agent_team_campaign import fill_cache
+from tests.agent_teams.test_agent_team_campaign import store_readings
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue, db, world  # noqa: F401  (fixtures)
 from tests.agent_teams.test_campaign_snapshot import AS_OF, OPERATOR, T0, _campaign, _client, _deliver
 
@@ -128,8 +128,7 @@ async def test_milestone_progress_agrees_on_both_reads(db, world, done_status, c
         },
     )
     overview = AgentTeamCampaignService()
-    for repo in ("a1", "a2"):
-        await fill_cache(overview, db, world.scopes[repo], github)
+    await store_readings(db, github)
     team_progress = await overview.summary(db, world.team)
     snapshot = await snapshots.build_snapshot(db, campaign, github, as_of=AS_OF)
     row = (await _list(db)).campaigns[0]

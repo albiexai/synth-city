@@ -540,13 +540,20 @@ async def test_a_measure_without_its_coverage_marker_is_unknown(maker, teams):
 
 
 @pytest.mark.invariant
-async def test_the_poll_resolves_the_backfill_through_the_campaign_refresh(maker, teams):
-    from app.services.agent_team_campaign_service import AgentTeamCampaignService
+async def test_poll_still_resolves_the_campaign_of_an_upgraded_team(maker, teams):
+    from app.services.github_watcher_service import GithubWatcherService
 
     await _upgrade(maker)
+    client = _client()
+
+    async def none(*_args):
+        return []
+
+    client.list_issues_with_label = client.list_repo_labels = none
+    client.get_open_issues_by_number = client.get_issues_by_number = none
     async with maker() as db:
         scope = await db.scalar(select(TeamGithubScope).where(TeamGithubScope.preset_id == teams["M"]))
-        await AgentTeamCampaignService().refresh_scope(db, scope, _client())
+        await GithubWatcherService().poll_scope(db, scope, client)
     assert (await _open(maker, teams["M"])).selector == "milestone:v4.4"
 
 

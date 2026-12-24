@@ -1,7 +1,7 @@
 """#2677 (DP-C2a): one job reads campaigns from GitHub and stores what it read, for display only.
 
-Only the test instance runs it so far (#2848). #2916 starts it in production and moves the Overview and Work pages to
-the stored readings.
+The Overview and Work pages answer from the stored readings (#2916). A test instance runs no poller: it calls the job
+with its offline client (#2848).
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from sqlalchemy import exists, select
 from app.config import settings
 from app.database import AsyncSessionLocal
 from app.models.database import AgentTeamPreset, Campaign, FactoryContextKey, TeamGithubScope
+from app.services import campaign_record_service as campaigns
 from app.services.campaign_reading_service import (
     RawReading, ReadingTarget, current_targets, fetch_selected, load_readings, select_issues, store_result,
 )
@@ -29,10 +30,14 @@ _NEVER = datetime.min.replace(tzinfo=timezone.utc)
 
 
 async def _automated_scopes(db) -> set[int]:
-    """The scopes that may be read for a team without a campaign record: enabled, in a team with autonomy on."""
+    """The scopes that may be read for a team without an active campaign record: enabled, in a team with autonomy on.
+
+    A team with only finished campaigns is such a team (#2916).
+    """
     recorded = exists().where(
         Campaign.team_context_key == FactoryContextKey.context_key, FactoryContextKey.key_kind == "team",
-        FactoryContextKey.numeric_id == TeamGithubScope.preset_id, FactoryContextKey.retired_at.is_(None))
+        FactoryContextKey.numeric_id == TeamGithubScope.preset_id, FactoryContextKey.retired_at.is_(None),
+        Campaign.status.in_(campaigns.OPEN_STATUSES))
     return set(await db.scalars(select(TeamGithubScope.id).join(
         AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id,
     ).where(TeamGithubScope.enabled.is_(True), AgentTeamPreset.autonomy_enabled.is_(True), ~recorded)))
