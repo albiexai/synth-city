@@ -147,9 +147,13 @@ async def create_session(
 
 
 async def resolve_session_identity(
-    db: AsyncSession, token: str, now: datetime, *, mobile_only: bool = False, touch: bool = True,
+    db: AsyncSession, token: str, now: datetime, *,
+    mobile_only: bool = False, touch: bool = True, touch_local: bool = True,
 ) -> ResolvedSession | None:
-    """Resolve an active user and the session row that authenticated them."""
+    """Resolve an active user and the session row that authenticated them.
+
+    ``touch_local=False`` leaves the last use of a local session as it is. Other sessions ignore it.
+    """
     if not token:
         return None
     if now.tzinfo is not None:
@@ -172,7 +176,7 @@ async def resolve_session_identity(
     if session_has_ended(match, now):
         return None
     touch_cutoff = now - _TOUCH_INTERVAL
-    if touch and match.last_used_at <= touch_cutoff:
+    if touch and (touch_local or method != "local") and match.last_used_at <= touch_cutoff:
         await db.execute(
             update(UserSession).where(
                 UserSession.id == match.id,

@@ -13,8 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.deps import enforce_director_access_path, operator_write_context, require_operator
 from app.models.database import FactoryUser
 from app.services import supervisor_caller
+from app.services.request_locality import is_local_request
 from app.services.user_bootstrap import bootstrap_user_id
-from app.services.user_sessions import USER_SESSION_HEADER, resolve_session_identity, signin_enabled
+from app.services.user_sessions import USER_SESSION_HEADER, SignInMethod, resolve_session_identity, signin_enabled
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,8 @@ class Principal:
     is_bootstrap_operator: bool = field(default=False, compare=False, repr=False)
     session_id: int | None = None
     supervisor_actor_id: int | None = None
+    # How the session was made. The credential of a local session is "session" too.
+    sign_in_method: SignInMethod | None = None
 
 
 current_principal: ContextVar[Principal | None] = ContextVar("current_principal", default=None)
@@ -50,12 +53,16 @@ async def user_session_source(request: Request, db: AsyncSession) -> Principal |
     token = request.headers.get(USER_SESSION_HEADER)
     if token is None or not signin_enabled():
         return None
-    resolved = await resolve_session_identity(db, token, datetime.now(timezone.utc))
+    is_local = is_local_request(request)
+    # Some refusals are recorded, and that commits. So the refused request must not renew the session first.
+    resolved = await resolve_session_identity(db, token, datetime.now(timezone.utc), touch_local=is_local)
     if resolved is None:
         raise HTTPException(401, detail="user_session_invalid")
+    if resolved.method == "local" and not is_local:
+        raise HTTPException(401, detail="local_session_requires_local_request")
     user = resolved.user
     return Principal(user.id, cast(Literal["admin", "member"], user.role), "session", "api",
-                     session_id=resolved.session_id)
+                     session_id=resolved.session_id, sign_in_method=resolved.method)
 
 
 PRINCIPAL_SOURCES: list[PrincipalSource] = [operator_key_source, user_session_source]
