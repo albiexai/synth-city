@@ -43,6 +43,7 @@ _RENAME_NOREPLACE = 1
 logger = logging.getLogger(__name__)
 OUTPUT_UNAVAILABLE: dict[str, str | int] = {"type": "output_unavailable", "reason": "pipe_closed"}
 STREAM_REFUSED: dict[str, str | int] = {"type": "output_unavailable", "reason": "stream_folder_refused"}
+OUTPUT_AVAILABLE: dict[str, str | int] = {"type": "output_available"}
 
 Frame = bytes | dict[str, str | int]
 
@@ -441,40 +442,60 @@ class PaneHub:
                 raise PaneGone(PANE_GONE_REASON)
             if conn_id in self._subscribers:
                 return self._subscribers[conn_id]
-            opened = False
+            # A new stream stays local until this viewer is attached to it. A failure leaves no half-open stream.
+            opened: _Stream | None = None
             try:
                 if self._stream is None:
                     try:
-                        stream = _Stream.open(self._layout, self._pane.bound.session_id)
+                        opened = _Stream.open(self._layout, self._pane.bound.session_id)
                     except OSError:
                         # #2568: a refused stream folder denies live output only, never the attach or input.
                         self._unavailable = STREAM_REFUSED
                     else:
-                        self._stream, self._unavailable, opened = stream, None, True
-                        await self._pane.replace_pipe(stream.path)
+                        await self._pane.replace_pipe(opened.path)
                 snapshot = await self._pane.snapshot()
             except PaneGone:
-                await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
+                try:
+                    await self._discard_stream(opened)
+                finally:
+                    # A failed stream cleanup must not leave the viewers or the writer attached to a lost pane.
+                    await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
                 raise
             except BaseException:
+                await self._discard_stream(opened)
                 if not self._subscribers:
                     await self._stop_stream()
                 raise
             subscriber = Subscriber(self._clock)
             if not subscriber.offer(snapshot):
                 subscriber.close(1001, "snapshot_too_large")
+                await self._discard_stream(opened)
                 if not self._subscribers:
                     await self._stop_stream()
                 return subscriber
+            if opened is not None:
+                self._stream, self._unavailable = opened, None
+                self._resume_viewers(snapshot)
             self._subscribers[conn_id] = subscriber
             if self._unavailable is not None:
                 subscriber.offer(self._unavailable)
             if not self._tasks:
                 self._tasks = (asyncio.create_task(self._monitor()),)
-                opened = self._stream is not None
-            if opened:
-                self._tasks += (asyncio.create_task(self._pump(self._stream)),)
+            if opened is not None:
+                self._tasks += (asyncio.create_task(self._pump(opened)),)
             return subscriber
+
+    def _resume_viewers(self, snapshot: bytes) -> None:
+        """Tell each earlier viewer that output returned (#2588).
+
+        These viewers missed output, so the current screen follows before any live bytes.
+        """
+        frames = (OUTPUT_AVAILABLE, snapshot)
+        for conn_id, viewer in tuple(self._subscribers.items()):
+            if not all(map(viewer.offer, frames)):
+                viewer.discard()
+                if not all(map(viewer.offer, frames)):
+                    self._subscribers.pop(conn_id).close(1001, "snapshot_too_large")
 
     async def unsubscribe(self, conn_id: str) -> None:
         async with self._lock:
@@ -491,11 +512,16 @@ class PaneHub:
         self._tasks = ()
         if stream is not None:
             asyncio.get_running_loop().remove_reader(stream.reader)
-            try:
-                with suppress(PaneGone):
-                    await self._pane.stop_pipe()
-            finally:
-                stream.close()
+            await self._discard_stream(stream)
+
+    async def _discard_stream(self, stream: _Stream | None) -> None:
+        if stream is None:
+            return
+        try:
+            with suppress(PaneGone):
+                await self._pane.stop_pipe()
+        finally:
+            stream.close()
 
     async def _distribute(self, frame: Frame) -> None:
         slow = [(conn, sub) for conn, sub in self._subscribers.items() if not sub.offer(frame)]
