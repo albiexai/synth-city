@@ -56,6 +56,13 @@ class ReadingTarget:
     def campaign_key(self) -> int:
         return self.campaign_id or 0
 
+    @property
+    def fetch_key(self) -> tuple:
+        """Targets with the same key share GitHub's answer. Exclusions apply afterwards, for each scope."""
+        selection = _selection(self)
+        repository = f"{self.owner}/{self.repo}".lower()
+        return (repository, selection.kind, selection.value) if selection else (repository, "parent", self.parent)
+
 
 @dataclass(frozen=True)
 class RawReading:
