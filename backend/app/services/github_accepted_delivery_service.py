@@ -16,7 +16,7 @@ from app.services.factory_delivery_policy import effective_policy, policy_contex
 from app.services.github_approval_service import GithubApprovalError
 from app.services.github_check_history_service import observe_tracked_checks
 from app.services.github_ci_watch_service import check_matrix
-from app.services.github_client import GithubClient, GithubClientResponseError
+from app.services.github_client import GithubClient, GithubMergeUnconfirmed
 from app.services.github_coordination_service import hold_code
 from app.services.github_head_acceptance_service import gate_note
 from app.services.github_terminal_revision_service import lock_terminal_transition
@@ -181,15 +181,16 @@ async def _merge_flow(
             raise GithubApprovalError("operator_hold")
 
         sent = True
-        result = await client.merge_pull(scope.repo_owner, scope.repo_name, pr_number, expected_head_sha=head)
-        merged = result.get("merged")
-        if merged is False:
-            raise GithubApprovalError("accepted_delivery_merge_refused")
-        if merged is not True:
-            raise GithubClientResponseError("GitHub merge response did not confirm an outcome")
+        try:
+            result = await client.merge_pull(scope.repo_owner, scope.repo_name, pr_number, expected_head_sha=head)
+        except GithubMergeUnconfirmed as exc:
+            if exc.merged is False:
+                raise GithubApprovalError("accepted_delivery_merge_refused") from None
+            raise
         confirmed = True
         evidence = await post_merge_evidence(result) if post_merge_evidence is not None else {}
-        await verification._mark_merged_with_fact(db, item, {**pull, **evidence}, source=policy.source)
+        await verification._mark_merged_with_fact(
+            db, item, pull, source=policy.source, confirmed_merge_sha=result.get("sha"))
         item.auto_merged_at = datetime.utcnow()
         await audit.record_event(
             db, event_kind=audit_kind, source=policy.source, occurred_at=datetime.utcnow(), actor=actor,
