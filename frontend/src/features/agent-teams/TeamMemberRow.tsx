@@ -20,6 +20,9 @@ export interface MemberActions {
   onDelete: () => void
 }
 
+/** Wake reasons with a Mail remedy. A touch screen cannot read it from the badge tooltip. */
+const MAIL_WAKE_REASONS = ['mail_token_missing', 'mail_retry_unverified']
+
 /** One compact row. The charter and the technical fields show only when the row is expanded. */
 export function TeamMemberRow({
   teamId,
@@ -50,6 +53,7 @@ export function TeamMemberRow({
   const detailsId = `member-details-${slot.id}`
   const trustPending = slot.workspace_trust_status === 'pending'
   const trustFailed = slot.workspace_trust_status === 'failed'
+  const mailGuidance = expanded && MAIL_WAKE_REASONS.includes(status?.wake_reason ?? '')
   const choose = (action: () => void) => () => {
     if (permission && !permission.isAllowed()) return
     setMenuOpen(false)
@@ -76,8 +80,10 @@ export function TeamMemberRow({
         </div>
         <span className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{harness}{model ? ` · ${model}` : ''}{effort ? ` · ${effort} effort` : ''}</span>
         <span className="min-w-24 text-sm">{slot.role || 'Unassigned'}</span>
-        <AgentStatusBadges status={status} compact showToolCatalog />
-        <div className="relative">
+        {/* The reason makes the badge group wide. On its own last line it does not move the actions button, or its menu. */}
+        <AgentStatusBadges status={status} compact={!mailGuidance} showToolCatalog className={cn(mailGuidance && 'order-last basis-full')} />
+        {/* ml-auto keeps the button at the right end of its line. The menu opens to the left of it, so it stays in the card. */}
+        <div className="relative ml-auto">
           <Button
             variant="outline"
             size="sm"

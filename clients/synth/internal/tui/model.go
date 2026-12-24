@@ -736,7 +736,7 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 			return m.openOverview(now)
 		}
 	case "p":
-		m.campaigns = &campaignPanel{team: m.query.Team}
+		m.campaigns = &campaignPanel{team: m.query.Team, name: m.teamName}
 		return m.readCampaigns()
 	case "i", "o", "y":
 		if key == "i" && !m.follow {
@@ -894,6 +894,7 @@ func (m *model) schedule(now time.Time) tea.Cmd {
 		}
 	} else if m.campaigns != nil {
 		earliest(m.campaigns.due)
+		earliest(age(m.campaigns.lastGood, now).next) // the page shows the age of its reading
 	} else if !m.help && m.issue == nil {
 		_, seen := m.displayRead()
 		earliest(age(seen, now).next)
