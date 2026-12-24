@@ -212,6 +212,103 @@ wait_for_backend() {
     exit 1
 }
 
+auth_status() {
+    curl -fsS --max-time 2 "http://$1:$2/api/v1/auth/status" 2>/dev/null || true
+}
+
+instance_id_in() {
+    [[ "$1" =~ \"instance_id\":\ *\"([0-9a-f-]{36})\" ]] && echo "${BASH_REMATCH[1]}"
+}
+
+# Who listens on the web port: none, vite, other or unknown.
+# /proc shows the listeners of every user. lsof hides those of other users.
+web_port_owner() {
+    local listeners sockets pid inode
+    if [ ! -r /proc/net/tcp ]; then
+        echo unknown
+        return
+    fi
+    listeners="$(cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk -v port="$(printf ':%04X' "$FRONTEND_PORT")" \
+        '$4 == "0A" && substr($2, length($2) - 4) == port { print $10 }')"
+    if [ -z "$listeners" ]; then
+        echo none
+        return
+    fi
+    sockets="$(for pid in $(collect_process_tree "$FRONTEND_PID"); do readlink "/proc/$pid/fd/"* 2>/dev/null; done)"
+    for inode in $listeners; do
+        if [[ "$sockets" != *"socket:[$inode]"* ]]; then
+            echo other
+            return
+        fi
+    done
+    echo vite
+}
+
+# With required sign-in on, print a one-time link when the web app is up. Nothing here stops the servers.
+print_sign_in_link() {
+    local sign_in="./scripts/synth-city sign-in --port $FRONTEND_PORT"
+    local controller web instance owner="" before reason end
+    controller="$(auth_status "$BACKEND_CONNECT_HOST" "$BACKEND_PORT")"
+    if [[ "$controller" != *'"local_signin_available"'* ]]; then
+        return # required sign-in is off
+    fi
+    instance="$(instance_id_in "$controller")"
+
+    echo ""
+    case "$HOST" in
+        ""|localhost|127.0.0.1) ;;
+        *) echo "Other computers need GitHub sign-in or an SSH tunnel to this one." ;;
+    esac
+    case "$HOST" in
+        ""|localhost|127.0.0.1|0.0.0.0) ;;
+        *)
+            echo "No sign-in link: with --host $HOST, nothing listens on localhost."
+            return
+            ;;
+    esac
+
+    end=$((SECONDS + 30))
+    while true; do
+        if ! kill -0 "$BACKEND_PID" 2>/dev/null || ! kill -0 "$FRONTEND_PID" 2>/dev/null; then
+            echo "No sign-in link: a server has ended."
+            return
+        fi
+        web="$(auth_status localhost "$FRONTEND_PORT")"
+        before="$owner"
+        owner="$(web_port_owner)"
+        # Another program can pass requests on to this controller, so the right id is not enough: its page would get
+        # the code. Look twice, because a listener can close between the two reads of /proc.
+        if [ "$owner" = other ] && [ "$before" = other ]; then
+            echo "No sign-in link: another program uses port $FRONTEND_PORT. The web app can be on another port."
+            return
+        fi
+        if [ -n "$instance" ] && [ -n "$web" ] && [[ "$owner" == vite || "$owner" == unknown ]]; then
+            break
+        fi
+        if [ "$SECONDS" -ge "$end" ]; then
+            echo "No sign-in link: the web app did not answer on port $FRONTEND_PORT."
+            return
+        fi
+        sleep 0.5
+    done
+
+    if [ "$(instance_id_in "$web")" != "$instance" ]; then
+        echo "No sign-in link: the web app uses another controller."
+    elif [[ ! "$web" =~ \"local_signin_available\":\ *true ]]; then
+        echo "No sign-in link: the controller does not take the web app for a local one."
+    elif [ "$owner" = unknown ]; then
+        echo "This system does not show who uses port $FRONTEND_PORT. For a sign-in link, run: $sign_in"
+    elif [ ! -t 1 ]; then
+        echo "For a sign-in link, run this in a terminal: $sign_in"
+    else
+        # The command writes the link straight to the terminal. Only its reason for a failure is kept.
+        {
+            reason="$(bash "$SCRIPT_DIR/synth-city" sign-in --port "$FRONTEND_PORT" 2>&1 >&3 3>&-)" ||
+                echo "No sign-in link: ${reason##*$'\n'}"
+        } 3>&1
+    fi
+}
+
 check_dependencies() {
     # Check if backend venv exists
     if [ ! -d "$BACKEND_DIR/venv" ]; then
@@ -273,6 +370,7 @@ start_servers() {
     echo "  - API Docs: http://${BACKEND_DISPLAY_HOST}:${BACKEND_PORT}/docs"
     echo ""
     echo "Press Ctrl+C to stop all servers."
+    print_sign_in_link || true
 
     # Wait for either process to exit, then clean up the other
     wait -n 2>/dev/null || true
