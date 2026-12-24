@@ -6,6 +6,7 @@ import http.client
 import ipaddress
 import json
 import os
+import re
 import stat
 import time
 import urllib.error
@@ -15,6 +16,8 @@ import warnings
 
 OPERATOR_ENV = "SYNTH_CITY_OPERATOR_TOKEN"
 OPERATOR_HEADER = "x-synth-city-operator-token"
+SESSION_ENV = "SYNTH_CITY_SUPERVISOR_SESSION_ID"
+SESSION_HEADER = "x-synth-city-supervisor-session"
 MAX_BYTES = 1_000_000
 TIMEOUT_SECONDS = 10
 REMOVED = "[token removed]"
@@ -25,7 +28,12 @@ class ConfigError(Exception):
 
 
 class StepError(Exception):
-    """One read failed. The text holds no answer body and no token."""
+    """One read failed. The text holds no answer body and no token. ``status`` is the HTTP status of a refusal and
+    ``reason`` the controller's code for it. The reason is only for a comparison: never print it."""
+
+    def __init__(self, text, status=None, reason=None):
+        super().__init__(text)
+        self.status, self.reason = status, reason
 
 
 class Redactor:
@@ -58,7 +66,7 @@ def hidden_prompt(text):
         try:
             return getpass.getpass(text)
         except (getpass.GetPassWarning, EOFError):
-            raise ConfigError(f"the terminal cannot hide the input; set {OPERATOR_ENV} instead") from None
+            raise ConfigError("the terminal cannot hide the input; run it in one that can") from None
 
 
 def check_base_url(url):
@@ -111,14 +119,42 @@ def read_token_file(path):
     return value
 
 
-def operator_token(env, ask, prompt):
-    """The operator token from the environment, or from a hidden prompt when asked. None when neither is given."""
-    if ask:
-        value = prompt("Operator token (input hidden): ").strip()
-        if not value:
-            raise ConfigError("no operator token was entered")
-        return value
-    return (env.get(OPERATOR_ENV) or "").strip() or None
+def operator_token(ask, prompt):
+    """The operator token of a person, from a hidden prompt when asked. It is never read from the environment."""
+    if not ask:
+        return None
+    value = prompt("Operator token (input hidden): ").strip()
+    if not value:
+        raise ConfigError("no operator token was entered")
+    return value
+
+
+def supervisor_session(env):
+    """The id of the managed Supervisor whose pane this is, or None. It is no secret: the controller proves the pane."""
+    value = env.get(SESSION_ENV) or ""
+    return value if re.fullmatch(r"[1-9][0-9]{0,18}", value) else None
+
+
+def _body(answer, started):
+    """The whole body, within the limits of size and total time. It can arrive in any number of parts."""
+    chunks, size = [], 0
+    while chunk := answer.read1(8192):
+        size += len(chunk)
+        if size > MAX_BYTES:
+            raise StepError(f"the answer is larger than {MAX_BYTES} bytes")
+        if time.monotonic() - started > TIMEOUT_SECONDS:
+            raise StepError(f"the answer took longer than {TIMEOUT_SECONDS} seconds")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _reason(refusal, started):
+    """The controller's code in a refused answer. None when there is none, or when the answer is not complete."""
+    try:
+        body = _body(refusal, started)
+        return None if refusal.length else json.loads(body)["detail"]  # The standard library accepts a cut body.
+    except (StepError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RecursionError):
+        return None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -143,22 +179,16 @@ class Client:
     def get(self, path, headers=None, params=None):
         url = self.base_url + path + ("?" + urllib.parse.urlencode(params) if params else "")
         request = urllib.request.Request(url, headers=headers or {}, method="GET")
-        started, chunks, size = time.monotonic(), [], 0
+        started = time.monotonic()
         try:
             with self._opener.open(request, timeout=TIMEOUT_SECONDS) as answer:
-                while chunk := answer.read1(8192):
-                    size += len(chunk)
-                    if size > MAX_BYTES:
-                        raise StepError(f"the answer is larger than {MAX_BYTES} bytes")
-                    if time.monotonic() - started > TIMEOUT_SECONDS:
-                        raise StepError(f"the answer took longer than {TIMEOUT_SECONDS} seconds")
-                    chunks.append(chunk)
+                body = _body(answer, started)
         except urllib.error.HTTPError as error:
-            raise StepError(f"HTTP {error.code}") from None
+            raise StepError(f"HTTP {error.code}", error.code, _reason(error, started)) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
             raise StepError(self._redact(f"cannot read the answer ({type(error).__name__})")) from None
         try:
-            return self._scrub(json.loads(b"".join(chunks)))
+            return self._scrub(json.loads(body))
         except ValueError:
             raise StepError("the answer is not JSON") from None
 
