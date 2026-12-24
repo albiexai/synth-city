@@ -228,19 +228,27 @@ describe('a tab with a credential of its own', () => {
     expect(safeToLoad()).toBe(true) // With a credential of its own, nothing can be taken by mistake.
   })
 
-  it.each(['session', 'key'] as const)('a new %s that its storage refuses does not leave the tab with the remembered person', async (kind) => {
+  it.each([
+    ['session', 'ana-session'], ['key', 'ana-session'], ['session', 'ben-session'],
+  ] as const)('a new %s that its storage refuses does not leave the tab with the person before (%s)', async (kind, before) => {
     localStorage.setItem(REMEMBERED, 'ana-session')
+    if (before === 'ben-session') void setUserSession(before)
     await load()
-    expect(getUserSession()).toBe('ana-session')
+    expect(getUserSession()).toBe(before)
     refuse('setItem', (area) => area === sessionStorage)
     void own[kind]()
     expect(getUserSession()).toBeNull()
   })
 
-  it.each(['session', 'key'] as const)('its %s that cannot be read does not count as missing', async (kind) => {
+  it.each([
+    ['session', 'all'], ['key', 'all'], ['session', 'only it'], ['key', 'only it'],
+  ] as const)('its %s that cannot be read does not count as missing (refused: %s)', async (kind, refused) => {
     localStorage.setItem(REMEMBERED, 'ana-session')
     void own[kind]()
-    refuse('getItem', (area) => area === sessionStorage)
+    const entry = PRODUCT_STORAGE_KEYS[kind === 'key' ? 'operator' : 'userSession']
+    await load()
+    refuse('getItem', (area, key) => area === sessionStorage && (refused === 'all' || key === entry)) // While the page is open: what it has read stays true, and nobody else comes in.
+    expect(getUserSession()).toBe(kind === 'key' ? null : 'own-session')
     await load()
     await apiFetch('teams')
     expect(calls.at(-1)).toEqual({ path: 'teams', credential: null })
@@ -251,6 +259,37 @@ describe('a tab with a credential of its own', () => {
     vi.restoreAllMocks()
     expect(getUserSession()).toBe(kind === 'key' ? null : 'own-session') // A key that was forgotten unread: the tab asks.
   })
+
+  it.each(['signs in for all tabs', 'signs in for all tabs, without a sign-out before', 'would continue'])(
+    'stays signed out while its old session cannot be removed, and the next person %s', async (next) => {
+      localStorage.setItem(REMEMBERED, 'ben-session')
+      void own.session()
+      await load()
+      refuse('removeItem', (area, key) => area === sessionStorage && key === PRODUCT_STORAGE_KEYS.userSession)
+      if (!next.includes('without')) await click('Sign out')
+      if (next.includes('signs in')) await expect(setUserSession('ben-newer', { remember: true })).resolves.toBe('browser')
+      else await screen.findByRole('alert')
+      const before = calls.length
+      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+      await apiFetch('teams')
+      expect(calls.slice(before)).toEqual([{ path: 'teams', credential: null }])
+      expect(sessionToAskAbout()).toBeNull()
+      expect(screen.queryByRole('button', { name: /Continue as/ })).toBeNull()
+      setOperatorToken('the-key')
+      expect(safeToLoad()).toBe(false) // The next page would find the old session first.
+      clearOperatorToken()
+      expect(loadPage).not.toHaveBeenCalled()
+      // The way out: a sign-in for this tab replaces the old session. Or the browser removes it after all, and the tab asks.
+      if (next.includes('without')) {
+        void setUserSession('ana-session')
+        expect([getUserSession(), safeToLoad()]).toEqual(['ana-session', true])
+      } else {
+        vi.restoreAllMocks()
+        expect(sessionToAskAbout()).toBe(localStorage.getItem(REMEMBERED))
+        expect([getUserSession(), safeToLoad()]).toEqual([null, true])
+        expect(sessionStorage.getItem(PRODUCT_STORAGE_KEYS.userSession)).toBeNull()
+      }
+    })
 
   it.each(['code', 'key'])('asks also after the factory refused its key, and someone else can sign in with a %s', async (way) => {
     localStorage.setItem(REMEMBERED, 'ben-session')
@@ -359,6 +398,9 @@ describe('the end of a remembered session', () => {
     await apiFetch('teams')
     expect(calls.at(-1)).toEqual({ path: 'teams', credential: null })
     expect(loadPage).not.toHaveBeenCalled()
+    expect(PRODUCT_STORAGE_KEYS.userSession in { ...sessionStorage }).toBe(method === 'removeItem') // Unreadable, but removed.
+    void setUserSession('ben-session')
+    expect(getUserSession()).toBe('ben-session') // The next person's session is not taken for the old one.
   })
 
   it.each([['Ben signs in in another tab', 'ben-session'], ['the lock comes late', null]])(
