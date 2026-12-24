@@ -314,6 +314,10 @@ class ResumeAttemptError(ValueError):
         super().__init__(detail)
 
 
+class BriefNotStored(RuntimeError):
+    """The assignment Mail of this start is not in the database, so nothing may be launched."""
+
+
 class GithubAuthModeUnresolved(RuntimeError):
     pass
 
@@ -979,7 +983,7 @@ class GithubDispatchService:
             owner_slot_id=owner_slot_id, routing_method=routing_method, dispatch_nonce=nonce,
             delivery_policy=scope_policy(scope).model_dump(mode="json"),
             delivery_policy_revision=scope.delivery_policy_revision,
-            dispatch_attempt=next_attempt,
+            dispatch_attempt=next_attempt, unstarted_attempt=next_attempt,
             dispatch_head_ref=literal(f"deck/slot-{owner_slot_id}/issue-{item.issue_number}-g") + cast(next_attempt, String),
             dispatch_base_ref=base_ref, approval_round_count=1,
         )
@@ -1650,9 +1654,11 @@ class GithubDispatchService:
                     issue_details=issue_details_by_number.get(item.issue_number),
                     previous_milestone_item=await milestone_predecessor(db, scope, item),
                 )
-                await self._send_dispatch_brief_to_slot(
+                # Without a stored Mail nothing is launched: it raises BriefNotStored.
+                await self.store_assignment(
                     db,
                     item,
+                    identity=prepared_identity,
                     preset_slots=preset_slots,
                     owner_slot_id=attempt.owner_slot_id,
                     brief=brief,
@@ -1675,8 +1681,14 @@ class GithubDispatchService:
                         slot_prompt_overrides={attempt.owner_slot_id: brief},
                     ),
                 )
-            except ValueError:
-                if await self._escalate_current_item(db, item, prepared_identity, "plan_blocked"):
+            except (BriefNotStored, ValueError) as error:
+                if isinstance(error, BriefNotStored):
+                    current = await self._update_current_item(
+                        db, item, prepared_identity, dispatch_status="pending", pending_reason="brief_not_stored",
+                    )
+                else:
+                    current = await self._escalate_current_item(db, item, prepared_identity, "plan_blocked")
+                if current:
                     try:
                         await github_workspace_service.force_release_acquisition(
                             db, actor_kind="scheduler", actor_scheduler="github_dispatch_scheduler",
@@ -1687,7 +1699,8 @@ class GithubDispatchService:
                         item.status_note = str(exc)
                 await db.commit()
                 continue
-            except Exception:
+            except Exception as error:
+                await recover_session(db, error)
                 await self._escalate_current_item(db, item, prepared_identity, "launch_outcome_unknown")
                 await db.commit()
                 raise
@@ -2284,34 +2297,69 @@ class GithubDispatchService:
             "\n\n" + HUMAN_REVIEW_SUMMARY_GUIDANCE
         )
 
-    async def _send_dispatch_brief_to_slot(
+    async def store_assignment(
         self,
         db: AsyncSession,
         item: GithubWorkItem,
         *,
+        identity: tuple,
         preset_slots: list[AgentTeamSlot],
         owner_slot_id: int,
         brief: str,
     ) -> None:
+        """Commit the assignment Mail and the moment the item started together, then wake the owner.
+
+        Raises BriefNotStored when they are not in the database for exactly this start.
+        """
+        from app.models.schemas import MailMessageCreate
+        from app.services.agent_mail_service import agent_mail_service
+
+        delivery_key = f"dispatch-brief:{item.id}:{item.dispatch_nonce}"
+        if await self._assignment_stored(db, item, identity, delivery_key):
+            return
         owner_slot = next((slot for slot in preset_slots if slot.id == owner_slot_id), None)
         if owner_slot is None:
-            return
+            raise BriefNotStored(f"Owner slot {owner_slot_id} is unavailable")
         try:
-            from app.services.agent_mail_service import agent_mail_service
-
-            member = await agent_mail_service.get_or_create_slot_member(db, owner_slot)
-            message = await agent_mail_service.send_direct_message(
+            member_id = (await agent_mail_service.get_or_create_slot_member(db, owner_slot)).id
+            # This commits the member row and then takes the item's writer lock. It must come before the Mail:
+            # SQLite commits a savepoint that opened its transaction, so the Mail alone would become visible.
+            if not await self._update_current_item(
+                db, item, identity, first_brief_at=func.coalesce(GithubWorkItem.first_brief_at, datetime.utcnow()),
+                brief_delivery_nudge_at=None, brief_delivery_nudge_count=None,
+            ):
+                raise BriefNotStored("The start was replaced")
+            message = await agent_mail_service.send_message(
                 db,
-                recipient_member_id=member.id,
-                subject=f"Autonomous dispatch: issue #{item.issue_number}",
-                body_markdown=brief,
-                payload={
-                    "kind": "github_dispatch_assignment",
-                    "work_item_id": item.id,
-                    "issue_number": item.issue_number,
-                    "scope_id": item.scope_id,
-                },
-                bypass_nudge_cooldown=True,
+                MailMessageCreate(
+                    kind="message",
+                    recipient_member_id=member_id,
+                    subject=f"Autonomous dispatch: issue #{item.issue_number}",
+                    body_markdown=brief,
+                    payload={
+                        "kind": "github_dispatch_assignment",
+                        "work_item_id": item.id,
+                        "issue_number": item.issue_number,
+                        "scope_id": item.scope_id,
+                    },
+                ),
+                delivery_key=delivery_key,
+                commit=False,
+            )
+            item.brief_message_id = message.id
+            await db.commit()
+        except Exception as error:
+            await recover_session(db, error, discard=True)
+            # The error can come after the commit. The row knows: both facts are in it, or neither.
+            if not await self._assignment_stored(db, item, identity, delivery_key):
+                # The type only: a database error quotes the brief, and the brief holds the lease token.
+                logger.warning("assignment_not_stored item_id=%s error_type=%s", item.id, type(error).__name__)
+                raise BriefNotStored("The assignment Mail was not stored") from None
+        try:
+            await agent_mail_service.auto_nudge_members(
+                db,
+                {member_id},
+                bypass_cooldown=True,
                 nudge_prompt=(
                     "Albiex Synth City autonomous dispatch: call "
                     "`synth_city_check_inbox(unread_only=False)` now, find the "
@@ -2320,12 +2368,22 @@ class GithubDispatchService:
                     "its leader-ack and status-reporting instructions."
                 ),
             )
-            item.brief_message_id = message.id
-            item.brief_delivery_nudge_at = None
-            item.brief_delivery_nudge_count = None
-        except Exception as caught_error:
-            await recover_session(db, caught_error)
-            logger.exception("Failed to send autonomous dispatch brief for item %s", item.id)
+        except Exception as error:
+            # The Mail is stored. The reminder for an unread brief wakes the owner again.
+            await recover_session(db, error)
+            logger.warning("assignment_wake_failed item_id=%s error_type=%s", item.id, type(error).__name__)
+
+    async def _assignment_stored(
+        self, db: AsyncSession, item: GithubWorkItem, identity: tuple, delivery_key: str,
+    ) -> bool:
+        await db.refresh(item)
+        return (
+            _item_identity(item) == identity
+            and item.first_brief_at is not None
+            and item.brief_message_id is not None
+            and await db.scalar(select(MailMessage.delivery_key).where(MailMessage.id == item.brief_message_id))
+            == delivery_key
+        )
 
     async def _session_ambiguity_note(
         self, db: AsyncSession, owner_slot_id: int
