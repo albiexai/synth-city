@@ -29,6 +29,7 @@ bash scripts/synth-city sign-in --end-all     # end all access of the first admi
 ```
 
 - **Run it as the user that runs the controller.** For another user, the command stops and names the right one. On a dedicated factory, use `sudo -u <controller user> bash scripts/synth-city sign-in`.
+- **`./scripts/dev.sh` runs it for you** when the web app is ready, in a terminal. It prints no link when another program uses the web app's port, or when `--host` names an address without `localhost`. Other computers need GitHub sign-in or an SSH tunnel.
 - **Open the link on the same computer,** or type the code in `synth sign in`. The code works once, for 10 minutes, and a newer code cancels it. The command shows it only in a terminal, never in a pipe or a file.
 - **The controller must have started once with this version.** The command never upgrades or moves an installation. It says so when the controller has to start first, also when files of an older installation still wait to be moved.
 - **`--end-all`** ends every session and browser Mail credential of the first admin and cancels an unused code. A running controller closes the live terminals within 10 seconds. It needs no terminal, and the audit log records it as `user_signed_out_everywhere` with the actor `system`.
