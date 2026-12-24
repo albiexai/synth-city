@@ -162,6 +162,7 @@ func TestCampaignPageSaysWhichTargetIsMissing(t *testing.T) {
 		{"undecided", "enter D L", noItem, nil},
 		{"unnamed", "enter D L i o", noRepo, nil},
 		{"undecided", "i o", noRepo, func(o *openScript) { o.repos[0].ID = 8 }},
+		{"undecided", "i o", noRepo, func(o *openScript) { o.repos[0].Name = "docs" }},
 		{"undecided", "i o", "Read failed: sign in first", func(o *openScript) { o.reposErr = errors.New("sign in first") }},
 		{"need", "enter D L i o", "Read failed: gone", func(o *openScript) { o.showErr = errors.New("gone") }},
 		{"need", "enter D L i o", "The work item does not match this row", func(o *openScript) { o.details[105] = openWorkOf(105, 9, 55, 3, "web") }},
@@ -233,11 +234,20 @@ func TestCampaignPageReturnsFromAChangedBoard(t *testing.T) {
 	pressOpen(m, "tab", "enter", "esc")
 	m.Update(late())
 	wantChosen(t, "late refresh", m.view(), "Under way", "Build 11")
+	if m.campaigns.due.IsZero() {
+		t.Fatal("the page does not read again")
+	}
 	pressOpen(m, "shift+tab")
 	// A new list on the board ends the way back.
 	pressOpen(m, "enter", "tab", "tab", "c", "esc")
 	if m.campaigns != nil {
 		t.Fatalf("the page came back:\n%s", m.view())
+	}
+	// So does a new page.
+	m.receiveCampaigns(m.key("p", epoch)().(campaignResult), epoch)
+	pressOpen(m, "enter", "p", "esc", "esc")
+	if m.campaigns != nil {
+		t.Fatalf("the old page came back:\n%s", m.view())
 	}
 }
 
