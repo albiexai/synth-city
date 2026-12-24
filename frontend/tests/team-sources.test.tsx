@@ -257,6 +257,39 @@ describe('From Mail', () => { // invariant
   })
 })
 
+describe('New team while the first list is still loading', () => { // regression #2904
+  const first = { ...created, id: 5, name: 'First' } as AgentTeamPreset
+
+  it.each(['the list', 'the save'])('closes the dialog and keeps the new team when %s answers first', async (earlier) => {
+    let answerList!: (response: AgentTeamPresetListResponse) => void
+    let answerSave!: (preset: AgentTeamPreset) => void
+    vi.mocked(fetchAgentTeamPresets)
+      .mockReturnValueOnce(new Promise(resolve => { answerList = resolve }))
+      .mockResolvedValue({ presets: [first, created] })
+    vi.mocked(createAgentTeamPreset).mockReturnValue(new Promise(resolve => { answerSave = resolve }))
+    const user = userEvent.setup()
+    open()
+    await user.click(screen.getByRole('button', { name: 'New team' }))
+    const view = await dialog()
+    await user.type(view.getByRole('textbox', { name: 'Name' }), 'New')
+    await user.click(view.getByRole('button', { name: 'Create' }))
+    await waitFor(() => expect(createAgentTeamPreset).toHaveBeenCalled())
+
+    // The first list was read before the save, so it does not hold the new team.
+    const list = () => act(async () => answerList({ presets: [first] }))
+    const save = () => act(async () => answerSave(created))
+    for (const answer of earlier === 'the list' ? [list, save] : [save, list]) await answer()
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    const teams = within(screen.getByRole('navigation', { name: 'Saved teams' }))
+    expect(teams.getByRole('button', { name: /^New/ })).toHaveAttribute('aria-current', 'page')
+    expect(teams.getByRole('button', { name: /^First/ })).toBeInTheDocument()
+    expect(toast.success).toHaveBeenCalledWith('Team created')
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(createAgentTeamPreset).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('pure helpers', () => { // invariant
   it('maps sessions to slots the way the backend does: name, provider, folder, sorted by folder', () => {
     const slots = sessionsToSlots([
