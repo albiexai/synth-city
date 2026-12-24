@@ -1,6 +1,7 @@
 """#2677 (DP-C2a): one job reads campaigns from GitHub and stores what it read, for display only.
 
-Part 1: nothing starts the job yet. #2848 starts it and moves the Overview and Work pages to the stored readings.
+Only the test instance runs it so far (#2848). #2916 starts it in production and moves the Overview and Work pages to
+the stored readings.
 """
 from __future__ import annotations
 
@@ -38,18 +39,21 @@ async def _automated_scopes(db) -> set[int]:
 
 
 class CampaignReadingJob:
-    def __init__(self, *, interval_seconds=None, clock=lambda: datetime.now(timezone.utc)):
+    def __init__(self, *, interval_seconds=None, clock=lambda: datetime.now(timezone.utc), every_scope=False):
+        # Only the test instance sets every_scope: its seeded teams are idle, so the switches would skip them.
+        self.every_scope = every_scope
         self.interval = timedelta(seconds=max(1, interval_seconds or settings.github_dispatch_interval_seconds))
         self.clock = clock
 
     async def _due(self, db) -> list[ReadingTarget]:
         """The targets whose last attempt started more than one interval ago, oldest first.
 
-        An open campaign is read whatever the scope's and the team's switches say. A finished one is not read.
+        An open campaign is read whatever the scope's and the team's switches say. A finished one is not read. With
+        every_scope, each scope that selects something is read.
         """
         automated = await _automated_scopes(db)
         targets = [target for target in await current_targets(db)
-                   if target.campaign_id is not None or target.scope_id in automated]
+                   if self.every_scope or target.campaign_id is not None or target.scope_id in automated]
         stored = await load_readings(db, targets)
         attempted = {}
         for target in targets:

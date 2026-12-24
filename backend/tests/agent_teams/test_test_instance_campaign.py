@@ -1,5 +1,6 @@
 """Prove the seeded campaign poll has no production or network effect."""
 import asyncio
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -16,8 +17,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import Settings
 from app.database import Base
-from app.models.database import AgentTeamPreset, TeamGithubScope
+from app.models.database import AgentTeamPreset, Campaign, TeamGithubScope
+from app.services import campaign_reading_service as readings
 from app.services.agent_team_campaign_service import AgentTeamCampaignService
+from app.services.factory_audit_service import context_key_for
 
 
 @asynccontextmanager
@@ -216,6 +219,53 @@ async def test_background_poll_refreshes_and_shutdown_stops_it(db, tmp_path, mon
     resume.set()
     await original_sleep(0)
     assert campaign.refresh_scope.await_count == 2
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_test_instance_reads_offline_and_opens_no_socket(tmp_path, monkeypatch):
+    """#2848: the test instance also stores a reading for every seeded scope, idle ones too, and from the seed only."""
+    from app.services.test_instance_campaign_service import TestInstanceCampaignPoller
+
+    data = seed_backlog(tmp_path)
+    data["repositories"][0]["issues"].append({"number": 2, "labels": [{"name": "Launch"}]})
+    (tmp_path / "campaign-backlog.json").write_text(json.dumps(data))
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'instance.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    # An idle team (autonomy off, repository disabled), then one campaign by label and one whose label was renamed.
+    scopes = {}
+    async with sessions() as db:
+        for name, selector in (("idle", None), ("label", "label:launch"), ("renamed", "label:gone")):
+            team = AgentTeamPreset(name=name, backlog_milestone="Release", autonomy_enabled=False)
+            db.add(team)
+            await db.flush()
+            scope = TeamGithubScope(preset_id=team.id, repo_owner="example", repo_name="readable",
+                                    repo_path=str(tmp_path), enabled=False)
+            db.add(scope)
+            if selector:
+                db.add(Campaign(preset_id=team.id, team_context_key=await context_key_for(db, "team", team.id),
+                                selector=selector, started_at=datetime(2026, 1, 1)))
+            await db.flush()
+            scopes[scope.id] = name
+        await db.commit()
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: pytest.fail("HTTP client opened"))
+    monkeypatch.setattr(socket.socket, "connect", lambda *a, **k: pytest.fail("Socket opened"))
+    poll = TestInstanceCampaignPoller(config=Settings(test_instance=True, test_instance_root=str(tmp_path)),
+                                      campaign=AgentTeamCampaignService(), session_factory=sessions)
+    try:
+        await poll.start()
+        await poll.shutdown()
+        async with sessions() as db:
+            found = await readings.load_readings(db, await readings.current_targets(db))
+        stored = {scopes[scope_id]: (reading.outcome, reading.missing,
+                                     reading.issues and [issue.number for issue in reading.issues])
+                  for (scope_id, _), reading in found.items()}
+        assert stored == {"idle": ("complete", None, [1]), "label": ("complete", None, [2]),
+                          "renamed": ("not_found", "label 'gone'", None)}
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.invariant

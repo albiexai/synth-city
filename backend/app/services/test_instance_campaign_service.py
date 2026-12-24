@@ -11,6 +11,7 @@ from app.config import settings
 from app.database import AsyncSessionLocal
 from app.models.database import TeamGithubScope
 from app.services.agent_team_campaign_service import agent_team_campaign_service
+from app.services.campaign_reading_job import CampaignReadingJob
 from app.services.github_offline import OfflineCampaignClient
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,7 @@ class TestInstanceCampaignPoller:
                  session_factory=AsyncSessionLocal):
         self.config = config
         self.campaign = campaign
+        self.reader = CampaignReadingJob(interval_seconds=60, every_scope=True)
         self.session_factory = session_factory
         self._task = None
         self._client = None
@@ -42,6 +44,8 @@ class TestInstanceCampaignPoller:
                 scopes = (await db.scalars(select(TeamGithubScope).order_by(TeamGithubScope.id))).all()
                 for scope in scopes:
                     await self.campaign.refresh_scope(db, scope, self._client)
+            # The stored readings that the pages move to with #2916. The cache above serves them until then.
+            await self.reader.poll_once(client=self._client, sessions=self.session_factory)
         except Exception:
             # Do not expose seed paths or request data in logs.
             logger.warning("Test-instance campaign poll unavailable")
