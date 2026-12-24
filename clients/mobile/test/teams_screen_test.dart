@@ -7,7 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/read_components.dart';
-import 'package:synth_mobile/relative_time.dart' show RelativeEventTime, compactLocalTime;
+import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
+import 'package:synth_mobile/terminal_screen.dart';
 import 'package:synth_mobile/teams_screen.dart';
 
 import 'factory_fixture.dart' show fixture;
@@ -1060,7 +1061,28 @@ void main() {
       expect(find.text('State: Running'), findsOneWidget);
       expect(find.text('Role: $shown'), findsOneWidget);
       expect(find.text('Waiting for input · question'), findsOneWidget);
-      expect(find.byType(RelativeEventTime), findsWidgets);
+      final since = compactLocalTime(
+        t.element(find.text('State: Running')),
+        DateTime.utc(2026, 12, 23, 10),
+      );
+      expect(find.text('Since $since'), findsOneWidget);
+    });
+  }
+
+  for (final (state, offered) in [('running', 1), ('stopped', 0)]) {
+    testWidgets('a $state session offers $offered terminal to watch', (t) async {
+      await openTeam(t, [
+        answer([console({'state': state})]),
+        answer(console({'state': state})),
+      ]);
+
+      expect(find.text('Watch terminal'), findsNWidgets(offered));
+      if (offered == 0) return;
+      await t.ensureVisible(find.text('Watch terminal'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Watch terminal'));
+      await t.pumpAndSettle();
+      expect(find.byType(TerminalScreen), findsOneWidget);
     });
   }
 
