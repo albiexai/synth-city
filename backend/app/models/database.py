@@ -563,6 +563,20 @@ class CampaignBacklogReading(Base):
     missing: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class GithubRepositoryName(Base):
+    """GitHub's number for a repository name (#2688). The number stays when the repository gets another name.
+
+    ``conflict``: the name had two numbers, so records under it can belong to either repository. That is final.
+    """
+
+    __tablename__ = "github_repository_names"
+
+    name: Mapped[str] = mapped_column(String, primary_key=True)  # "owner/name" in lower case
+    repository_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)  # None: GitHub does not show it
+    conflict: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    checked_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
 class GithubIssueClosure(Base):
     """Durable post-merge closure of one already-delivered work item."""
 
