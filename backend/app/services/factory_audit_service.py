@@ -248,6 +248,10 @@ def project_snapshot(snapshot: dict[str, Any] | None) -> dict[str, Any] | None:
             if isinstance(value, (list, tuple)) and len(value) <= len(fields):
                 safe[key] = sorted({name for name in value if isinstance(name, str) and name in fields})
             continue
+        if key == "merge_commit_sha":
+            if commit_sha(value) is not None:
+                safe[key] = value
+            continue
         keep, projected = _safe_primitive(value)
         if keep:
             safe[key] = projected
@@ -733,19 +737,22 @@ def commit_sha(value: Any) -> str | None:
     return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) else None
 
 
-def _merged_pull_commit(pull: dict[str, Any], *, number: int | None, repository: str | None) -> str | None:
+def _merged_pull_commit(pull: dict[str, Any], *, number: int | None, repository: str | None) -> Any:
     """#2686: the merge commit of this pull request, only once it is merged: an open one names a test merge."""
     base = pull.get("base")
     repo = base.get("repo") if isinstance(base, dict) else None
     name = repo.get("full_name") if isinstance(repo, dict) else None
-    if (number is None or pull.get("number") != number
+    # Python reads True and 1.0 as equal to 1: only two positive integers name the same pull request.
+    if any(type(each) is not int or each <= 0 for each in (pull.get("number"), number)):
+        return None
+    if (pull.get("number") != number
             or repository is None or not isinstance(name, str) or name.lower() != repository.lower()):
         return None
     if pull.get("merged") is not True:
         return None
     if _parse_time(pull.get("merged_at")) is None:
         return None
-    return commit_sha(pull.get("merge_commit_sha"))
+    return pull.get("merge_commit_sha")
 
 
 async def record_merged_delivery(
@@ -787,11 +794,10 @@ async def record_merged_delivery(
     snapshot: dict[str, Any] = {}
     if isinstance(version, str) and version:
         snapshot["artifact_version"] = version
-    merge_commit = commit_sha(confirmed_merge_sha) if confirmed_merge_sha is not None else _merged_pull_commit(
-        pull, number=verified_pr_number or item.pr_number,
+    # The snapshot projection keeps it only when it is a commit id.
+    snapshot["merge_commit_sha"] = confirmed_merge_sha if confirmed_merge_sha is not None else _merged_pull_commit(
+        pull, number=item.pr_number if verified_pr_number is None else verified_pr_number,
         repository=f"{scope.repo_owner}/{scope.repo_name}" if scope is not None else None)
-    if merge_commit is not None:
-        snapshot["merge_commit_sha"] = merge_commit
     # T04: a later fact keeps the original attempt's type and lifetime keys.
     original = original_context or {}
     issue_type = original.get("issue_type") or item.issue_type

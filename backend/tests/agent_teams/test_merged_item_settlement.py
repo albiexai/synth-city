@@ -1360,15 +1360,33 @@ async def test_success_answer_without_merged_true_is_no_delivery(db, monkeypatch
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", [
-    {"merged": False}, {"merged_at": None}, {"number": 6}, {"base": {"repo": {"full_name": "o/fork"}}},
-    {"merge_commit_sha": "C" * 40}, {"merge_commit_sha": "c" * 39},
-], ids=["not merged", "no merge time", "another pull", "another repository", "upper case", "short"])
-async def test_test_merge_commit_is_not_recorded(db, change):
+@pytest.mark.parametrize(("change", "ours"), [
+    ({"merged": False}, 5), ({"merged_at": None}, 5), ({"number": 6}, 5), ({"base": {"repo": {"full_name": "o/fork"}}}, 5),
+    ({"number": True}, 1), ({"number": 1.0}, 1), ({"number": 1}, True), ({"number": 1}, 1.0), ({"number": -1}, -1),
+], ids=["not merged", "no merge time", "another pull", "another repository",
+        "boolean", "float", "our boolean", "our float", "negative"])
+async def test_test_merge_commit_is_not_recorded(db, change, ours):
+    from app.services import factory_audit_service as audit
+
     item = await _item(db, await _scope(db), dispatch_status="verifying", pr_number=5)
     pull = {**_Client().pull, **WITH_COMMIT, **change}
-    await github_verification_service._mark_merged_with_fact(db, item, pull, source="commit-test")
+    await audit.record_merged_delivery(db, item, pull, source="commit-test", verified_pr_number=ours)
     assert await _delivered(db) == [("commit-test", None)]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit", [MERGE_SHA, "c" * 39, "C" * 40, 7, False, None],
+                         ids=["valid", "short", "upper case", "integer", "false", "null"])
+async def test_every_delivery_writer_stores_a_commit_id_or_nothing(db, commit):
+    from app.services import factory_audit_service as audit
+
+    item = await _item(db, await _scope(db), dispatch_status="verifying", pr_number=5)
+    fact = await audit.record_delivery_fact(
+        db, item_id=item.id, delivery_outcome="delivered", completion_kind="merged_code",
+        fact_source="github_pull_request_merged", fact_time=None, snapshot={"merge_commit_sha": commit})
+    kept = {key: value for key, value in fact.context_snapshot.items() if key == "merge_commit_sha"}
+    assert kept == ({"merge_commit_sha": MERGE_SHA} if commit == MERGE_SHA else {})
 
 
 @pytest.mark.invariant
