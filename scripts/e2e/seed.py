@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -96,6 +97,18 @@ async def create_schema() -> None:
     await init_db()
 
 
+def make_supervisor_repo(repo: Path) -> None:
+    """A Supervisor checkout needs a base commit and the scope's origin. Nothing is fetched."""
+    git = ["git", "-C", str(repo), "-c", "user.name=E2E", "-c", "user.email=e2e@example.invalid",
+           "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+    for args in (
+        ["commit", "-q", "--allow-empty", "-m", "Synthetic base"],
+        ["remote", "add", "origin", f"https://github.com/example-org/{repo.name}.git"],
+        ["update-ref", "refs/remotes/origin/main", "HEAD"],
+    ):
+        subprocess.run([*git, *args], check=True)
+
+
 async def seed_signin_users() -> None:
     import httpx
 
@@ -145,6 +158,7 @@ def main() -> int:
     finally:
         conn.close()
     if args.signin_users:
+        make_supervisor_repo(args.root.resolve() / "repos" / "quiet-lib")
         asyncio.run(seed_signin_users())
     print(f"seed: wrote {db_path}", file=sys.stderr)
     return 0
