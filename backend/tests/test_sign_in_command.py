@@ -236,7 +236,7 @@ def test_a_refusal_changes_nothing(factory, case, args):
     else:  # a restored copy, for example: the next start of the controller moves it
         old = factory.database.rename(factory.backend / upgrade.OLD_NAME)
         factory.configure(f"{ON}DATABASE_URL=sqlite+aiosqlite:///{old}\n")
-        message = "has not moved this older installation yet"
+        message = "still has to move files"
     before = factory.files()
     refused(factory.run(*args, first=first), 2, message)
     # The set of files too: a read-only open of an idle database would leave two more.
@@ -266,18 +266,67 @@ def test_an_older_installation_is_not_moved(new_factory, configured):
     assert new_factory.files() == before
 
 
-def test_the_binding_of_an_upgraded_factory_is_followed(factory):
-    """After the upgrade, backend/.env can still name the old file. The controller then opens the new one."""
-    old = factory.backend / upgrade.OLD_NAME
-    factory.configure(f"{ON}DATABASE_URL=sqlite+aiosqlite:///{old}\n")
-    binding = factory.home / upgrade.NEW_HOME / upgrade.BINDING_NAME
-    binding.parent.mkdir(exist_ok=True)
-    binding.write_text(json.dumps({"version": 1, "resources": {"database": {
-        "old_path": str(old), "new_path": str(factory.database), "journal_id": str(uuid.uuid4()), "state": "active"}}}))
-    before = binding.read_bytes()
-    printed_code(factory.run())
-    assert binding.read_bytes() == before
-    assert not old.exists()
+PENDING = ("home folder", "home journal", "references", "attachment setting", "attachment binding", "database journal",
+           "old database", "database binding", "unreadable record")
+
+
+@pytest.mark.parametrize("args", [(), ("--end-all",)])
+@pytest.mark.parametrize("kind", PENDING)
+def test_a_pending_move_is_left_to_the_controller(factory, kind, args):
+    """The database is current, but the import of the application would still move or change a file."""
+    old_home, old_database = factory.home / upgrade.OLD_HOME, factory.backend / upgrade.OLD_NAME
+    record = factory.home / upgrade.NEW_HOME / upgrade.BINDING_NAME
+    identity, resources = str(uuid.uuid4()), {}
+    if kind == "home folder":
+        for name in ("backups/keep.zip", "bridge-attachments/keep.png"):
+            (old_home / name).parent.mkdir(parents=True)
+            (old_home / name).write_bytes(b"kept")
+    elif kind == "home journal":
+        (factory.home / f"{upgrade.HOME_JOURNAL_PREFIX}{identity}.json").write_text("{}")
+    elif kind == "references":
+        (factory.home / f"{upgrade.HOME_JOURNAL_PREFIX}{identity}.references.json").write_text("{}")
+    elif kind == "attachment setting":
+        factory.configure(f"{ON}BRIDGE_ATTACHMENT_DIR={old_home}/bridge-attachments\n")
+    elif kind == "attachment binding":
+        resources["attachments"] = {"old_path": f"{old_home}/bridge-attachments",
+                                    "new_path": str(record.parent / "bridge-attachments")}
+    elif kind == "database journal":
+        (factory.backend / f"{upgrade.JOURNAL_PREFIX}{identity}.json").write_text("{}")
+    elif kind == "old database":
+        old_database.write_bytes(b"")
+    elif kind == "database binding":  # backend/.env has named the new file since the last start
+        resources["database"] = {"old_path": str(old_database), "new_path": str(factory.database)}
+    if resources or kind == "unreadable record":
+        record.parent.mkdir(exist_ok=True)
+        for entry in resources.values():
+            entry.update(journal_id=identity, state="active")
+        record.write_text(json.dumps({"version": 1, "resources": resources}) if resources else "{")
+    before = factory.files()
+    hint = "" if kind == "unreadable record" else ", then run this command again. If it says this again, see"
+    refused(factory.run(*args), 2, START_FIRST + hint)
+    assert factory.files() == before
+
+
+@pytest.mark.parametrize("names_old_files", [False, True])
+def test_an_installation_that_the_controller_has_moved_works(started, new_factory, names_old_files):
+    """A real start moves the old files. backend/.env can still name them: the controller follows its own record."""
+    old_home, old_database = new_factory.home / upgrade.OLD_HOME, new_factory.backend / upgrade.OLD_NAME
+    if names_old_files:
+        new_factory.configure(f"{ON}DATABASE_URL=sqlite+aiosqlite:///{old_database}\n"
+                              f"BRIDGE_ATTACHMENT_DIR={old_home}/bridge-attachments\n")
+    shutil.copyfile(started.database, old_database)
+    for name in ("backups/keep.zip", "bridge-attachments/keep.png"):
+        (old_home / name).parent.mkdir(parents=True)
+        (old_home / name).write_bytes(b"kept")
+    refused(new_factory.run(), 2, START_FIRST)
+    start(new_factory)
+    assert not old_home.exists()
+    assert not old_database.exists()
+    before = new_factory.files()
+    printed_code(new_factory.run())
+    after = new_factory.files()
+    database = f"backend/{upgrade.NEW_NAME}"
+    assert after | {database: b""} == before | {database: b""}
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can read every file")

@@ -52,8 +52,6 @@ def _sqlite_file(configured: Path, *, explicit: bool) -> Path:
     entry = record["resources"].get("database")
     if entry and entry["state"] == "active" and configured == Path(entry["old_path"]):
         return Path(entry["new_path"])
-    if configured == Path.cwd().resolve() / upgrade.OLD_NAME:
-        raise _Refused(f"The controller has not moved this older installation yet. {_START_FIRST}")
     return configured
 
 
@@ -86,6 +84,18 @@ def _read_only_url(settings) -> str | URL:
         raise _Refused(f"The factory's database was not closed cleanly. {_START_FIRST}")
     # Even a read-only open of an idle WAL database creates both files and leaves them.
     return URL.create("sqlite+aiosqlite", database=str(file), query={} if wal else {"immutable": "1"})
+
+
+def _check_no_move_is_pending(settings) -> None:
+    from app.upgrade_bootstrap import moves_are_pending
+
+    if moves_are_pending(
+        settings.database_url, settings.bridge_attachment_dir, test_instance=settings.test_instance,
+        database_explicit="database_url" in settings.model_fields_set,
+        attachment_explicit="bridge_attachment_dir" in settings.model_fields_set,
+    ):
+        raise _Refused(f"The controller still has to move files of an older installation. {_START_FIRST} If it says "
+                       "this again, see \"From the factory's own computer\" in docs/guide/users-and-team-directors.md.")
 
 
 async def _first_admin(url: str | URL) -> int:
@@ -128,9 +138,15 @@ async def _run(args: argparse.Namespace) -> None:
     settings = _settings()
     if not settings.signin_required:
         raise _Refused("Required sign-in is off on this factory (SIGNIN_REQUIRED), so this command does nothing.")
-    user_id = await _first_admin(_read_only_url(settings))
+    try:
+        url = _read_only_url(settings)
+        _check_no_move_is_pending(settings)
+    except (OSError, RuntimeError) as exc:
+        raise _Refused(f"The files of this installation cannot be checked ({type(exc).__name__}). {_START_FIRST} "
+                       "Use the user that runs the controller.") from None
+    user_id = await _first_admin(url)
 
-    # From here on the application may be imported: a controller of this version has already moved every file.
+    # From here on the application may be imported: it has no file to move.
     from app import database
     from app.services.local_signin import issue_local_code
 
@@ -171,8 +187,8 @@ def main(argv: list[str] | None = None) -> int:
         print(exc, file=sys.stderr)
         return 2
     except Exception as exc:
-        print(f"The command did not finish ({type(exc).__name__}). Check that the controller runs, "
-              "and that you are the user that runs it.", file=sys.stderr)
+        print(f"The command did not finish ({type(exc).__name__}). Try again. If it fails again, check "
+              "that the controller runs, and that you are the user that runs it.", file=sys.stderr)
         return 2
     return 0
 
