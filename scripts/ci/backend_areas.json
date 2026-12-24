@@ -214,6 +214,7 @@
     "tests/test_sign_in_command.py": "resolves a path in scripts, the repository root",
     "tests/test_supervisor_audit_merges.py": "resolves a path in scripts, the repository root",
     "tests/test_supervisor_checkin.py": "resolves a path in scripts, the repository root",
+    "tests/test_supervisor_checkin_authority.py": "resolves a path in scripts, the repository root",
     "tests/test_supervisor_skill_paths.py": "resolves a path in docs, skills, the repository root",
     "tests/test_supervisor_split.py": "resolves a path in scripts, the repository root",
     "tests/test_team_supervisor.py": "resolves a path in scripts, the repository root"
