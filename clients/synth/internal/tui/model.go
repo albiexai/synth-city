@@ -895,9 +895,6 @@ func (m *model) schedule(now time.Time) tea.Cmd {
 	} else if m.campaigns != nil {
 		earliest(m.campaigns.due)
 		earliest(age(m.campaigns.lastGood, now).next) // the page shows the age of its reading
-		if m.campaigns.workErr != nil && !m.campaigns.workRead.IsZero() {
-			earliest(age(m.campaigns.workRead, now).next) // and the age of old rows
-		}
 	} else if !m.help && m.issue == nil {
 		_, seen := m.displayRead()
 		earliest(age(seen, now).next)

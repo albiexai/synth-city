@@ -143,7 +143,7 @@ func TestCampaignPageCutsListsAndKeepsTheOrderOfImportance(t *testing.T) {
 		{80, 24, 5, []string{"Under way · 5", "Next · 11", "+ 6 more"}, nil},
 		{80, 24, 60, []string{"Under way · 60", "+ 55 more"}, nil},
 		{80, 13, 5, []string{"Under way · 5", "+ 4 more"}, []string{"Next"}},
-		{80, 9, 5, []string{"Progress"}, []string{"Under way", "Next"}},
+		{80, 11, 5, []string{"Progress"}, []string{"Under way", "Next"}}, // two rows are too few for a pane
 		{120, 16, 5, []string{"#2633", "Changes asked in review", "#2632", "Checks running", "+ 3 more", "+ 7 more"}, []string{"#2680"}},
 	} {
 		s := campaignPageScreen(t, tc.w, tc.h)
