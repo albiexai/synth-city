@@ -32,6 +32,9 @@ settings.database_url, settings.bridge_attachment_dir = prepare_resource_locatio
     test_instance=settings.test_instance,
 )
 
+# hide_parameters covers SQLAlchemy only. At DEBUG the driver logs each call with its values, so also chat text.
+logging.getLogger("aiosqlite").setLevel(logging.WARNING)
+
 # Create async engine
 engine = create_async_engine(
     settings.database_url,
@@ -979,6 +982,9 @@ async def _run_sqlite_compat_migrations(conn) -> None:
                 "INTEGER REFERENCES supervisor_sessions (id)"
             ))
         await conn.execute(text(_SUPERVISOR_ATTACHMENT_INDEX))
+    supervisor_columns = await _sqlite_columns(conn, "supervisor_sessions")
+    if supervisor_columns and "chat_revision" not in supervisor_columns:
+        await conn.execute(text("ALTER TABLE supervisor_sessions ADD COLUMN chat_revision INTEGER"))
     reconcile_historical_approvals = (
         await _sqlite_approval_reconciliation_pending(conn)
     )
@@ -1739,6 +1745,9 @@ async def init_db() -> None:
                     "INTEGER REFERENCES supervisor_sessions (id)"
                 ))
                 await conn.execute(text(_SUPERVISOR_ATTACHMENT_INDEX))
+                await conn.execute(text(
+                    "ALTER TABLE supervisor_sessions ADD COLUMN IF NOT EXISTS chat_revision INTEGER"
+                ))
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS recovery_escalated_at TIMESTAMP"
                 ))
