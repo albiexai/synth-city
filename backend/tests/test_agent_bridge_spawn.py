@@ -1115,3 +1115,25 @@ def test_legacy_spawn_uses_an_unreserved_name_for_a_prefixed_workspace(monkeypat
     assert response.json()["tmux_target"] == f"{name}:0.0"
     [argv] = calls
     assert argv[:7] == ["tmux", "new-session", "-d", "-s", name, "-c", str(directory)]
+
+
+@pytest.mark.parametrize("outcome, uncertain", [("timeout", True), ("refused", False), ("missing", False)])
+def test_only_a_tmux_timeout_is_uncertain_and_names_its_session(monkeypatch, tmp_path, outcome, uncertain):
+    from app.services.agent_bridge import spawn
+    from app.services.providers.base import SpawnCommandOptions
+
+    names = []
+
+    def fake_run(args, **kwargs):
+        names.append(args[args.index("-s") + 1])
+        if outcome == "timeout":
+            raise spawn.subprocess.TimeoutExpired(args, kwargs["timeout"])
+        if outcome == "missing":
+            raise FileNotFoundError("tmux")
+        return SimpleNamespace(returncode=1, stdout="", stderr="no space for a new pane")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake_run)
+    with pytest.raises(spawn.SpawnSessionError) as caught:
+        spawn.spawn_session("claude-code", SpawnCommandOptions(directory=str(tmp_path)))
+    assert caught.value.outcome_uncertain is uncertain
+    assert caught.value.session_name == (names[0] if uncertain else None)

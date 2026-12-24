@@ -38,7 +38,7 @@ from app.models.schemas import AgentTeamLaunchRequest
 from app.models.schemas import MailMessageCreate
 from app.services.agent_mail_service import MailDeliveryIntegrityError, agent_mail_service
 from app.services.continuation_phase_guidance import PHASE_GUIDANCE
-from app.services.agent_team_service import agent_team_service
+from app.services.agent_team_service import LAUNCH_OUTCOME_UNKNOWN, agent_team_service
 from app.services.team_communication_policy import (
     HUMAN_REVIEW_SUMMARY_GUIDANCE,
     team_communication_guidance,
@@ -1749,6 +1749,17 @@ class GithubDispatchService:
             launch_item = next(iter(getattr(result, "items", []) or []), None)
             launch_status = getattr(launch_item, "status", None)
             tmux_target = getattr(launch_item, "tmux_target", None)
+            if getattr(launch_item, "block_code", None) == LAUNCH_OUTCOME_UNKNOWN:
+                # The session can be running in this workspace. Keep the lease, as for a launcher that raised.
+                launch_id = getattr(result, "launch_id", None)
+                if await self._update_current_item(db, item, prepared_identity, launch_id=launch_id):
+                    await self.escalate(
+                        db, item, "launch_outcome_unknown",
+                        f"{launch_item.error} Check it before you release the workspace.",
+                    )
+                    item.launch_id = launch_id  # a notice that failed rolled the row back
+                    await db.commit()
+                continue
             failed = launch_status in _LAUNCH_FAILED_STATUSES
             values = dict(launch_id=getattr(result, "launch_id", None),
                           dispatch_status="failed" if failed else "dispatched", pending_reason=None)
