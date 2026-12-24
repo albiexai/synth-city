@@ -189,7 +189,7 @@ def test_a_process_that_cannot_be_read_beats_every_other_result(factory, env):
     assert "COULD NOT TELL" in text and "READY" not in text
 
 
-def test_what_cannot_be_read_is_2_and_no_value_is_printed(factory, tmp_path, capsys):
+def test_what_cannot_be_read_is_2_and_no_value_is_printed(factory, tmp_path, capsys, monkeypatch):
     secret = "fake-private-value"
     code, report, text = factory(env={"MAIL_CAPABILITY_TOKENS_REQUIRED": secret})
     assert code == 2 and "MAIL_CAPABILITY_TOKENS_REQUIRED" in report["error"] and secret not in str(report) + text
@@ -197,6 +197,10 @@ def test_what_cannot_be_read_is_2_and_no_value_is_printed(factory, tmp_path, cap
                  ["--database", str(tmp_path / "absent.db")], ["--database", str(factory.env_file)]):
         assert factory(args=args)[0] == 2, args
     assert not (tmp_path / "absent.db").exists()
+    opened = []
+    with monkeypatch.context() as patch:
+        patch.setattr("aiosqlite.connect", lambda *args, **kwargs: opened.append(args))
+        assert (factory(args=["--database", str(tmp_path / "absent.db")])[0], opened) == (2, [])
     named = f"sqlite+aiosqlite:///file:{factory.database}?uri=true&x={secret}"  # opening it would add files
     for address in (secret, f"sqlite+aiosqlite:///./{secret}/a.db", named):
         factory.env_file.write_text(f"DATABASE_URL={address}\n")
@@ -229,6 +233,30 @@ def test_the_exit_code_survives_an_output_that_cannot_show_it(factory, monkeypat
     process.stdin.close()
     assert (process.stderr.read(), process.wait(timeout=60)) == ("", 2)  # nobody saw the answer
     process.stderr.close()
+    monkeypatch.setattr(sys, "stdout", None)
+    assert cli.main(args) == 2
+
+
+@pytest.mark.parametrize("change, more, code", [
+    ("SELECT 1", "", 0),
+    ("UPDATE agent_team_presets SET autonomy_enabled = 1", "", 1),
+    ("DROP TABLE factory_users", "", 2),  # the last query fails, after the others have worked
+    ("SELECT 1", "--env-file /absent", 2),
+    ("SELECT 1", "--database /absent", 2),
+    ("SELECT 1", "--unknown", 3),
+    ("SELECT 1", ">&-", 2),
+    ("UPDATE agent_team_presets SET autonomy_enabled = 1", ">&-", 2),
+])
+def test_every_exit_code_of_a_real_process(factory, change, more, code):
+    factory(TEAM, row(SCOPE, enabled=1))
+    with sqlite3.connect(factory.database) as db:
+        db.execute(change)
+    db.close()
+    command = f'exec "$0" -m app.cli.upgrade_check --database "$1" --env-file "$2" {more}'
+    result = subprocess.run(["sh", "-c", command, sys.executable, factory.database, factory.env_file], cwd=BACKEND,
+                            text=True, capture_output=True, timeout=60)
+    assert result.returncode == code, result.stderr
+    assert (result.stderr == "") == (code != 3) and "Traceback" not in result.stderr
 
 
 def test_a_running_controllers_newest_rows_are_read(factory):
