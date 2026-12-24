@@ -233,7 +233,7 @@ async def test_issue_without_a_factory_pull_has_none(store):
     assert await _candidates(store) == frozenset() and await _delivered(store) == ()
 
 
-async def test_index_sees_an_event_added_later(store, tmp_path):
+async def test_index_sees_an_event_added_later(store, tmp_path, monkeypatch):
     item_id = await _item(store, pull=7)
     await _fact(store, item_id, "unknown", "closed_unproven")
     assert await _candidates(store) == {7}
@@ -249,6 +249,29 @@ async def test_index_sees_an_event_added_later(store, tmp_path):
     assert len(await _delivered(store)) == 1
     assert await _delivered(copy) == () and await _candidates(copy) == {7}
     await engine.dispose()
+    # With concurrent writers, as on PostgreSQL, events with lower ids can be committed after one with a higher id.
+    monkeypatch.setattr(records, "_ONE_WRITER_DIALECTS", ())
+    engine, late = await _store(tmp_path / "late.db")
+    open_item, merged_item = await _item(late, pull=7), await _item(late, pull=9)
+    await _save(late, 5, CLOSED)
+    async with late.begin() as db:
+        await db.execute(text("UPDATE factory_audit_events SET id = 1000"))
+    assert await _delivered(late) == () and await _candidates(late) == {7, 9}
+    await _fact(late, open_item, "unknown", "closed_unproven")
+    await _merge(late, merged_item, 9, at=JANUARY)
+    async with late.begin() as db:
+        await db.execute(text("UPDATE factory_audit_events SET id = id - 900 WHERE id > 1000"))
+    await _delete_teams(late)
+    fresh_engine, fresh = await _store(tmp_path / "late.db")
+    for reader in (late, fresh):
+        assert [record.pr_number for record in await _delivered(reader)] == [9]
+        assert await _candidates(reader) == {7}
+    # A lower event that the index read before its writer rolled back must go too.
+    async with late.begin() as db:
+        await db.execute(text("DELETE FROM factory_audit_events WHERE delivery_outcome = 'delivered'"))
+    assert await _delivered(late) == ()
+    await engine.dispose()
+    await fresh_engine.dispose()
 
 
 @pytest.mark.parametrize("read_before_reuse", [False, True])
