@@ -97,11 +97,12 @@ class CampaignReadingJob:
     async def poller(self):
         async def run():
             while True:
+                # Wait first: a start that stops at once must not leave a cancelled query and changed database files.
+                await asyncio.sleep(_TICK_SECONDS)
                 try:
                     await self.poll_once(client=github_client, sessions=AsyncSessionLocal)
                 except Exception as error:  # noqa: BLE001  (the next round must still run)
                     logger.warning("Campaign reading round unavailable: %s", type(error).__name__)
-                await asyncio.sleep(_TICK_SECONDS)
 
         task = asyncio.create_task(run())
         try:
