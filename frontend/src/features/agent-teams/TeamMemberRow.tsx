@@ -82,7 +82,8 @@ export function TeamMemberRow({
         <span className="min-w-24 text-sm">{slot.role || 'Unassigned'}</span>
         {/* The reason makes the badge group wide. On its own last line it does not move the actions button, or its menu. */}
         <AgentStatusBadges status={status} compact={!mailGuidance} showToolCatalog className={cn(mailGuidance && 'order-last basis-full')} />
-        <div className="relative">
+        {/* ml-auto keeps the button at the right end of its line. The menu opens to the left of it, so it stays in the card. */}
+        <div className="relative ml-auto">
           <Button
             variant="outline"
             size="sm"
