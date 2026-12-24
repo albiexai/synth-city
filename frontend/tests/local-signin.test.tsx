@@ -29,6 +29,7 @@ function fakeBackend(status: object | null, complete: () => Answer | Promise<Ans
     calls.push({ path, credentials, body: init.body && JSON.parse(String(init.body)), address: window.location.href })
     const answers: Record<string, () => Answer | Promise<Answer>> = {
       'auth/status': () => status ? { body: status } : { status: 500 }, [COMPLETE]: complete, 'auth/me': () => ({ status: 500 }), 'auth/sign-out': () => ({}),
+      'auth/github/web/start': () => new Promise(() => {}),
     }
     const answer = credentials.includes('x-synth-city-operator-token')
       ? { status: 401, body: { detail: 'operator_token_invalid' } } : await answers[path]()
@@ -55,6 +56,8 @@ function open(address: string) {
   )
 }
 const fetchMock = () => vi.mocked(fetch).mock.calls as [string, RequestInit?][]
+const ended = () => fetchMock().filter(([url, init]) =>
+  url.endsWith('auth/sign-out') && new Headers(init?.headers).get('x-synth-city-user-session') === 'new-session')
 const signIn = () => screen.findByRole('button', { name: 'Sign in' })
 const redemptions = () => calls.filter(({ path }) => path === COMPLETE)
 const routerAddress = () => document.querySelector('output')!.textContent
@@ -144,11 +147,53 @@ describe('a sign-in link', () => {
     act(() => { window.history.pushState({}, '', '/work'); window.dispatchEvent(new PopStateEvent('popstate')) })
     if (button) await userEvent.click(await screen.findByRole('button', { name: button }))
     const at = routerAddress()
-    const ended = () => fetchMock().filter(([url, init]) => url.endsWith('auth/sign-out') && new Headers(init?.headers).get('x-synth-city-user-session') === 'new-session')
     await act(async () => { answer({ body: { session_token: 'new-session' } }) })
     await waitFor(() => expect(ended()).toHaveLength(1))
     expect(getUserSession()).toBeNull()
     expect(routerAddress()).toBe(at)
+  })
+
+  it.each([
+    ['forgets the key', async () => { await userEvent.click(screen.getByRole('button', { name: 'Forget key' })) }],
+    ['uses the emergency key', async () => {
+      await userEvent.click(screen.getByRole('button', { name: 'Use the emergency key' }))
+      await userEvent.type(screen.getByLabelText(/^Director key/, { selector: 'input' }), 'another-key')
+      await userEvent.click(screen.getByRole('button', { name: 'Use key' }))
+      await screen.findByText('That key was rejected. Check it and try again.')
+      await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    }],
+    ['starts with GitHub', async () => { await userEvent.click(screen.getByRole('button', { name: 'Sign in with GitHub' })) }],
+  ])('a person who %s on the page cancels a running sign-in, and can try again', async (_name, choose) => {
+    let answer: (value: Answer) => void = () => {}
+    setOperatorToken('a-key')
+    resetAuthState()
+    fakeBackend({ ...LOCAL, github_signin_available: true }, () => new Promise((resolve) => { answer = resolve }))
+    open(`/sign-in?returnTo=%2Fteams#code=${CODE}`)
+    await userEvent.click(await signIn())
+    await waitFor(() => expect(redemptions()).toHaveLength(1))
+    await choose()
+    const key = getOperatorToken()
+    // The form does not wait for the old answer.
+    expect(screen.getByText('This sign-in was cancelled. Run synth-city sign-in for a new code.')).toBeInTheDocument()
+    await userEvent.type(screen.getByLabelText('Code or link'), 'new-code')
+    expect(await signIn()).toBeEnabled()
+    await act(async () => { answer({ body: { session_token: 'new-session' } }) })
+    await waitFor(() => expect(ended()).toHaveLength(1))
+    expect(getUserSession()).toBeNull()
+    expect(getOperatorToken()).toBe(key)
+    expect(routerAddress()).toBe('/sign-in?returnTo=%2Fteams')
+    expect(screen.getByLabelText('Code or link')).toHaveValue('new-code')
+  })
+
+  it('a click on Forget key before the sign-in keeps the code from the link', async () => {
+    setOperatorToken('a-key')
+    resetAuthState()
+    fakeBackend(LOCAL)
+    open(`/sign-in#code=${CODE}`)
+    await userEvent.click(await screen.findByRole('button', { name: 'Forget key' }))
+    expect(getOperatorToken()).toBeNull()
+    await userEvent.click(await signIn())
+    await waitFor(() => expect(getUserSession()).toBe('new-session'))
   })
 
   it('a sign-in request from before a sign-out is refused when it answers, whichever page made it', async () => {

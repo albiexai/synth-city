@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { type FormEvent, type Ref, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -10,7 +10,10 @@ import { finishSignin, useAuthState } from './useSession'
 
 const codeIn = (hash: string) => new URLSearchParams(hash.replace(/^#/, '')).get('code')
 
-export function LocalSignIn({ returnTo, signingOut }: { returnTo: string; signingOut: boolean }) {
+/** Cancels a sign-in that is still running. Without one it does nothing, so a code from the link stays. */
+export type LocalSignInHandle = { cancel: () => void }
+
+export function LocalSignIn({ returnTo, signingOut, ref }: { returnTo: string; signingOut: boolean; ref?: Ref<LocalSignInHandle> }) {
   const navigate = useNavigate()
   const { pathname, search, hash } = useLocation()
   const { status } = useAuthState()
@@ -20,12 +23,19 @@ export function LocalSignIn({ returnTo, signingOut }: { returnTo: string; signin
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  // Whoever leaves the page, by Back, "Sign out" or "Forget key", no longer wants the answer of a sign-in still running.
-  const left = useRef(false)
-  useEffect(() => {
-    left.current = false
-    return () => { left.current = true }
-  }, [])
+  // The sign-in whose answer may still be used. Whoever leaves the page, or chooses something else on it, wants it no more.
+  const running = useRef<symbol | null>(null)
+  useEffect(() => () => { running.current = null }, [])
+  useImperativeHandle(ref, () => ({
+    cancel: () => {
+      if (running.current === null) return
+      running.current = null
+      setLinkCode(null)
+      setTyped('')
+      setBusy(false)
+      setError('This sign-in was cancelled. Run synth-city sign-in for a new code.')
+    },
+  }), [])
 
   // The code leaves the address before the page sends a request: a layout effect runs before every effect, and those send
   // them. It follows the hash, because a link opened in a tab that already shows this page does not load it again.
@@ -50,14 +60,18 @@ export function LocalSignIn({ returnTo, signingOut }: { returnTo: string; signin
   const code = linkCode ?? (typed.includes('#') ? codeIn(typed.slice(typed.indexOf('#'))) ?? '' : typed).trim()
   const submit = async (event: FormEvent) => {
     event.preventDefault()
+    const attempt = Symbol('sign-in')
+    running.current = attempt
     setBusy(true)
     setError(null)
     try {
       const { session_token } = await completeLocalSignin(code)
-      if (left.current) return discardSession(session_token)
+      if (running.current !== attempt) return discardSession(session_token)
       finishSignin(session_token)
       void navigate(returnTo, { replace: true })
     } catch (failure) {
+      if (running.current !== attempt) return
+      running.current = null
       const refused = failure instanceof ApiHttpError && failure.status < 500
       // A refused code is of no more use. Without an answer the same code may still work.
       if (refused) {

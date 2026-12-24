@@ -1,11 +1,11 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { ApiHttpError, apiErrorMessage, isSigningOut, SIGNING_OUT_EVENT } from '@/lib/api'
 import { fetchMe, sameOriginPath, startWebSignin } from './api'
-import { LocalSignIn } from './LocalSignIn'
+import { LocalSignIn, type LocalSignInHandle } from './LocalSignIn'
 import { refreshCredentials, useAuthState } from './useSession'
 
 // #2088 (S2-d1): the sign-in page (mockups sign-in.html, sign-in-phone.html and sign-in-states.html). It names the
@@ -78,6 +78,7 @@ export function SignInPage() {
   const notice = noticeFor(params.get('error'), params.get('reason'))
   const [starting, setStarting] = useState(false)
   const [startError, setStartError] = useState<string | null>(null)
+  const localSignIn = useRef<LocalSignInHandle>(null)
   const [keyOpen, setKeyOpen] = useState(false)
   const [keyValue, setKeyValue] = useState('')
   const [keyError, setKeyError] = useState<string | null>(null)
@@ -90,6 +91,7 @@ export function SignInPage() {
   if (status && !status.signin_enabled) return <Navigate replace to={returnTo} />
 
   const github = async (selectAccount = false) => {
+    localSignIn.current?.cancel()
     setStarting(true)
     setStartError(null)
     try {
@@ -101,6 +103,7 @@ export function SignInPage() {
   }
 
   const submitKey = async () => {
+    localSignIn.current?.cancel()
     setKeyError(null)
     setOperatorToken(keyValue)
     try {
@@ -151,7 +154,7 @@ export function SignInPage() {
               <p className="mt-1.5 text-sm text-muted-foreground">Use the GitHub account an admin added for you.</p>
             )}
           </div>
-          <LocalSignIn returnTo={returnTo} signingOut={signingOut} />
+          <LocalSignIn ref={localSignIn} returnTo={returnTo} signingOut={signingOut} />
           {status && !withGitHub && !local && <p className="text-sm">This address needs GitHub sign-in or an SSH tunnel.</p>}
           {!status && statusFailed && <p role="alert" className="text-sm text-destructive">The factory did not answer. Reload the page to try again.</p>}
           {local && <Or />}
@@ -164,7 +167,7 @@ export function SignInPage() {
           {key && !keyOpen && (
             <p className="flex items-center justify-between gap-2 text-sm text-muted-foreground">
               This tab holds an emergency key.
-              <Button variant="outline" size="sm" onClick={() => { clearOperatorToken(); refreshCredentials() }}>Forget key</Button>
+              <Button variant="outline" size="sm" onClick={() => { localSignIn.current?.cancel(); clearOperatorToken(); refreshCredentials() }}>Forget key</Button>
             </p>
           )}
           <p className="text-[13px] text-muted-foreground sm:text-xs">
