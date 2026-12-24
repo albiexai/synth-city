@@ -137,15 +137,18 @@ async def test_a_lost_reply_is_repeated_by_the_same_process(client, db, maker, h
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("headers,pane,start,status,detail", [
-    ({}, "mail-0", "500", 409, "token_required_for_rebind"),
-    ({"proposed": OTHER_VALUE}, "mail-0", "500", 401, "session_token_invalid"),
-    ({"proposed": VALUE}, "child-0", "500", 401, "session_token_stale"),
-    ({"token": VALUE}, "child-0", "500", 401, "session_token_stale"),
-    ({"proposed": VALUE}, "mail-0", "501", 401, "session_token_stale"),
-], ids=["no value", "another value", "copy in another child", "copy as the token", "reused process id"])
+@pytest.mark.parametrize("headers,pane,start,status,detail,warning", [
+    ({}, "mail-0", "500", 409, "token_required_for_rebind", "mail_token_missing"),
+    ({"proposed": OTHER_VALUE}, "mail-0", "500", 401, "session_token_invalid", "mail_token_missing"),
+    # Another process says nothing about the member: its own Mail server is the one on record.
+    ({}, "child-0", "500", 409, "token_required_for_rebind", None),
+    ({"proposed": VALUE}, "child-0", "500", 401, "session_token_stale", None),
+    ({"token": VALUE}, "child-0", "500", 401, "session_token_stale", None),
+    ({"proposed": VALUE}, "mail-0", "501", 401, "session_token_stale", None),
+], ids=["no value", "another value", "another child", "copy in another child", "copy as the token",
+        "reused process id"])
 async def test_another_process_is_refused_before_and_after_recovery(
-    client, db, maker, host, slot, headers, pane, start, status, detail,
+    client, db, maker, host, slot, headers, pane, start, status, detail, warning,
 ):
     await bind(db, slot)
     await register(client, body(slot), proposed=VALUE)
@@ -156,7 +159,9 @@ async def test_another_process_is_refused_before_and_after_recovery(
             assert (await register(client, body(slot), proposed=VALUE)).status_code == 200
         host.starts[3001] = start
         refused = await register(client, body(slot), pane=pane, **headers)
+        marked = await warning_of(maker, slot)
         host.starts[3001] = "500"
+        assert marked == warning
 
         assert (refused.status_code, refused.json()["detail"]) == (status, detail)
         assert "capability_token" not in refused.text
@@ -195,6 +200,11 @@ async def wake(maker, slot):
         return status.wake_state, status.wake_reason
 
 
+async def warning_of(maker, slot):
+    reason = (await wake(maker, slot))[1]
+    return reason if reason and reason.startswith("mail_") else None
+
+
 @pytest.mark.asyncio
 async def test_after_a_restart_recovery_is_refused_and_the_member_shows_no_mail(client, db, maker, host, slot):
     await bind(db, slot)
@@ -213,6 +223,42 @@ async def test_after_a_restart_recovery_is_refused_and_the_member_shows_no_mail(
     await register(client, body(slot), proposed=VALUE)
     assert (await register(client, body(slot), token=VALUE)).status_code == 200
     assert (await wake(maker, slot))[1] != "mail_token_missing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers,warning", [
+    ({"proposed": VALUE}, "mail_retry_unverified"),  # It holds no token yet.
+    ({"token": VALUE}, None),  # It holds one, so nothing is known to be missing.
+], ids=["retry of a lost reply", "holds its token"])
+async def test_a_repeat_that_cannot_be_verified_is_not_called_a_missing_token(
+    client, db, maker, host, slot, headers, warning,
+):
+    await bind(db, slot)
+    await register(client, body(slot), proposed=VALUE)
+    del host.starts[3001]  # The start time of the Mail server's process cannot be read.
+
+    refused = await register(client, body(slot), **headers)
+
+    assert (refused.status_code, refused.json()["detail"]) == (401, "session_token_stale")
+    assert await warning_of(maker, slot) == warning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_key,pane", [("mcp:older", "mail-0"), ("mcp:lost", "mail-1")],
+                         ids=["an older registration", "another pane"])
+async def test_a_refusal_that_is_not_about_the_current_registration_marks_nobody(
+    client, db, maker, host, slot, session_key, pane,
+):
+    await bind(db, slot)
+    await bind(db, slot, 1)
+    assert (await register(client, body(slot, "mcp:older"), proposed=OTHER_VALUE)).status_code == 200
+    assert (await register(client, body(slot), proposed=VALUE)).status_code == 200
+    agent_mail_service._registration_proofs.clear()  # No process record narrows it, as after a restart.
+
+    refused = await register(client, body(slot, session_key), pane=pane)
+
+    assert (refused.status_code, refused.json()["detail"]) == (409, "token_required_for_rebind")
+    assert await warning_of(maker, slot) is None
 
 
 @pytest.mark.asyncio

@@ -1181,8 +1181,10 @@ async def register_agent(
         return await _register_agent(
             http_request, request, x_synth_city_session_token, x_synth_city_proposed_session_token, db)
     except HTTPException as exc:
-        if exc.detail in {"token_required_for_rebind", "session_token_invalid"}:
-            await agent_mail_service.note_refused_registration(db, resolve_request_pane(http_request))
+        if exc.detail in {"token_required_for_rebind", "session_token_invalid", "session_token_stale"}:
+            await agent_mail_service.note_refused_registration(
+                db, request.session_key, resolve_request_pane(http_request),
+                proposed=x_synth_city_proposed_session_token is not None)
         raise
 
 
