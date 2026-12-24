@@ -269,9 +269,13 @@ async def list_team_directors(preset_id: PathId, db: Database):
 
 @router.post("/agent-teams/presets/{preset_id}/directors", response_model=DirectorRead, status_code=201)
 async def add_team_director(preset_id: PathId, payload: DirectorCreate, principal: UserPrincipal, db: Database):
-    return await _apply(users.add_director(db, principal, preset_id, payload.user_id))
+    director = await _apply(users.add_director(db, principal, preset_id, payload.user_id))
+    # get_db commits only after the answer is sent, and the page reads the list again at once.
+    await db.commit()
+    return director
 
 
 @router.delete("/agent-teams/presets/{preset_id}/directors/{user_id}", status_code=204)
 async def remove_team_director(preset_id: PathId, user_id: PathId, principal: UserPrincipal, db: Database):
     await _apply(users.remove_director(db, principal, preset_id, user_id))
+    await db.commit()
