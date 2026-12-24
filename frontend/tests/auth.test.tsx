@@ -8,7 +8,7 @@ import { SessionHeader } from '../src/features/auth/SessionHeader'
 import { PermissionsProvider } from '../src/features/auth/usePermissions'
 import { UsersPage } from '../src/features/users/UsersPage'
 import { SignInPage } from '../src/features/auth/SignInPage'
-import { base64url, challengeOf, sameOriginPath } from '../src/features/auth/api'
+import { base64url, challengeOf, fetchAuthStatus, sameOriginPath } from '../src/features/auth/api'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { subscribeRecent } from '../src/components/layout/recentPages'
@@ -134,6 +134,10 @@ describe('the GitHub callback', () => {
     await waitFor(() => expect(where()).toBe('/teams?tab=x'))
     expect(getUserSession()).toBe('sess-1')
     expect(getOperatorToken()).toBeNull()
+    // A key the factory no longer knows would be refused on these open routes, so they carry none (#2642).
+    for (const { path, headers } of calls.filter((call) => call.path !== 'auth/me')) {
+      expect(Object.keys(headers), path).toEqual(['content-type'])
+    }
     // A caller that still hands in the key beside the session is refused before anything is sent (#2089, R1).
     const before = calls.length
     await expect(apiClient('agent-teams/presets', { method: 'POST', headers: { 'X-Synth-City-Operator-Token': 'director-key-123' } }))
@@ -179,10 +183,10 @@ describe('the session gate and the header', () => {
     expect(screen.getByRole('alert')).toHaveTextContent("You've been signed out")
   })
 
-  it('an ended session on any read redirects too', async () => {
+  it.each(['user_session_invalid', 'local_session_requires_local_request'])('a session refused with %s on any read redirects too', async (detail) => {
     setUserSession('sess-1')
     resetAuthState()
-    fakeBackend({ 'auth/status': ON, 'auth/me': { body: ME }, 'factory/work-items': { status: 401, body: { detail: 'user_session_invalid' } } })
+    fakeBackend({ 'auth/status': ON, 'auth/me': { body: ME }, 'factory/work-items': { status: 401, body: { detail } } })
     renderAt('/work')
     await screen.findByRole('group', { name: 'Signed in as mpatel, member' })
     await act(async () => { await apiClient('factory/work-items').catch(() => undefined) })
@@ -325,11 +329,14 @@ describe('the sign-in page', () => {
     const assign = vi.fn()
     vi.stubGlobal('location', { ...window.location, assign, origin: window.location.origin })
     fakeBackend({ 'auth/status': ON, 'auth/github/web/start': { body: { authorize_url: 'https://github.test/login/oauth/authorize?x=1', state: 's' } } })
+    setOperatorToken('removed-key')
     renderAt('/sign-in?returnTo=%2Fteams')
     await userEvent.click(await screen.findByRole('button', { name: 'Sign in with GitHub' }))
     await waitFor(() => expect(assign).toHaveBeenCalledWith('https://github.test/login/oauth/authorize?x=1'))
     const stored = JSON.parse(sessionStorage.getItem(pending)!)
-    const sent = calls.find((call) => call.path === 'auth/github/web/start')!.body as Record<string, unknown>
+    const { body: sent, headers } = calls.find((call) => call.path === 'auth/github/web/start')!
+    expect(headers).toEqual({ 'content-type': 'application/json' })
+    clearOperatorToken()
     expect(sent).toEqual({ nonce: stored.nonce, code_challenge: await challengeOf(stored.verifier), select_account: false })
     expect(stored.verifier).toMatch(/^[A-Za-z0-9_-]{64}$/)
     expect(stored.nonce).toMatch(/^[A-Za-z0-9_-]{32}$/)
@@ -596,14 +603,18 @@ describe('sign-out keeps its order whatever the page is doing (#2202)', () => {
 
   it('while the revoke is pending, a new request is refused without the network and the page says Signing out', async () => {
     const revoke = deferred()
-    await signedInOnTeams({ 'auth/sign-out': () => revoke.promise as never })
+    await signedInOnTeams({ 'auth/status': { body: { ...ON.body, local_signin_available: true } }, 'auth/sign-out': () => revoke.promise as never })
     // A synchronous click: the handler runs before anything else can start a request.
     act(() => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })) })
     await waitFor(() => expect(calls.at(-1)!.path).toBe('auth/sign-out'))
+    fireEvent.change(screen.getByLabelText('Code or link'), { target: { value: 'a-code' } })
     const from = calls.length
     await expect(apiClient('factory/work-items')).rejects.toBeInstanceOf(SignedOutError)
+    await expect(fetchAuthStatus()).rejects.toBeInstanceOf(SignedOutError)
     expect(calls.length).toBe(from)
-    expect(screen.getByRole('button', { name: /Signing out/ })).toBeDisabled()
+    const buttons = screen.getAllByRole('button', { name: /Signing out/ })
+    expect(buttons).toHaveLength(2)
+    for (const button of buttons) expect(button).toBeDisabled()
     revoke.resolve(json(204))
     expect(await screen.findByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled()
   })
