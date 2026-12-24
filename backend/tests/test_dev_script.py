@@ -189,7 +189,7 @@ def test_the_link_appears_after_the_web_app_answers(installation, waits, args):
     assert installation.ran() == [f"sign-in --port {installation.port['web']}"]
 
 
-@pytest.mark.parametrize("instance", [FACTORY, OTHER_FACTORY])
+@pytest.mark.parametrize("instance", [FACTORY, OTHER_FACTORY], ids=["same-id", "other-id"])
 def test_another_program_on_the_port_gets_no_link(installation, other_program, instance):
     """Vite moved to the next free port. The other program can even give our controller's id."""
     other_program(answer=status(instance))
