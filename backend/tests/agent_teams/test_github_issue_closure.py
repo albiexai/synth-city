@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import update
+from sqlalchemy import event, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
@@ -25,6 +25,17 @@ async def _closure_job(tmp_path, monkeypatch):
 
     monkeypatch.setattr(github_issue_closure_service, "hold_code", lambda: None)
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'issue-closure.db'}")
+
+    # An explicit BEGIN keeps one snapshot until the transaction ends. The driver's default hides an open read.
+    @event.listens_for(engine.sync_engine, "connect")
+    def use_wal(connection, _):
+        connection.isolation_level = None
+        connection.execute("PRAGMA journal_mode=WAL")
+
+    @event.listens_for(engine.sync_engine, "begin")
+    def begin(connection):
+        connection.exec_driver_sql("BEGIN")
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -66,14 +77,20 @@ class Github:
         self.lose = lose
         self.post_started = None
         self.allow_post = None
+        self.sessions = []
+
+    def outside_transaction(self):
+        assert not any(db.in_transaction() for db in self.sessions), "GitHub was called inside a transaction"
 
     async def get_issue(self, owner, repo, number):
+        self.outside_transaction()
         assert (owner, repo, number) == ("o", "r", 94)
         self.reads += 1
         reason = {} if self.state_reason is MISSING else {"state_reason": self.state_reason}
         return {"number": number, "state": self.issue_state, **reason}
 
     async def last_reopened_at(self, owner, repo, number):
+        self.outside_transaction()
         assert (owner, repo, number) == ("o", "r", 94)
         if isinstance(self.reopened_at, Exception):
             raise self.reopened_at
@@ -83,15 +100,18 @@ class Github:
         self.issue_state, self.state_reason, self.reopened_at = "open", reason, at
 
     async def get_pull(self, owner, repo, number):
+        self.outside_transaction()
         assert (owner, repo, number) == ("o", "r", 5)
         return {"number": 5, "state": "closed", "merged": True, "merged_at": "2026-11-26T07:00:00Z",
             "merge_commit_sha": "a" * 40, "base": {"repo": {"full_name": "o/r"}}}
 
     async def list_issue_comments(self, owner, repo, number, *, since):
+        self.outside_transaction()
         assert since == "2026-11-26T06:59:59Z"
         return list(self.comments)
 
     async def create_issue_comment(self, owner, repo, number, body):
+        self.outside_transaction()
         if self.post_started is not None:
             self.post_started.set()
             await self.allow_post.wait()
@@ -101,6 +121,7 @@ class Github:
         return {"id": 1, "body": body}
 
     async def close_issue(self, owner, repo, number):
+        self.outside_transaction()
         self.closed += 1
         self.issue_state, self.state_reason = "closed", "completed"
         if self.lose == "close":
@@ -111,6 +132,7 @@ async def poll(sessions, scope_id, client):
     from app.services.github_issue_closure_service import process_issue_closures
 
     async with sessions() as db:
+        client.sessions.append(db)
         await process_issue_closures(db, scope_id, client)
 
 
@@ -197,6 +219,7 @@ async def test_a_change_before_the_comment_blocks_writes(tmp_path_factory):
     for changed in (
         "item",
         "scope",
+        "scope during the reopening read",
         "hold",
         "disabled",
         "different_pr",
@@ -213,7 +236,17 @@ async def _assert_a_change_before_the_comment_blocks_writes(job, monkeypatch, ch
     sessions, scope_id, item_id = job
 
     class StateChange(Github):
+        async def last_reopened_at(self, owner, repo, number):
+            await self.change()
+            return await super().last_reopened_at(owner, repo, number)
+
         async def list_issue_comments(self, owner, repo, number, *, since):
+            comments = await super().list_issue_comments(owner, repo, number, since=since)
+            if self.state_reason is None:
+                await self.change()
+            return comments
+
+        async def change(self):
             if changed == "hold":
                 monkeypatch.setattr(github_issue_closure_service, "hold_code", lambda: "hold")
             else:
@@ -232,9 +265,10 @@ async def _assert_a_change_before_the_comment_blocks_writes(job, monkeypatch, ch
                             scope.repo_name = "other"
                         else:
                             scope.merge_policy = "human"
-            return []
 
     remote = StateChange()
+    if changed == "scope during the reopening read":
+        remote.reopen(MERGED_AT - timedelta(days=1))
     await poll(sessions, scope_id, remote)
     assert remote.comments == []
     assert remote.closed == 0
