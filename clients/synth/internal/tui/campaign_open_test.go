@@ -218,7 +218,7 @@ func TestCampaignPageDropsTheAnswerOfASupersededKey(t *testing.T) {
 
 func TestCampaignPageReturnsFromAChangedBoard(t *testing.T) {
 	m, _, _ := openPage(t, 0)
-	pressOpen(m, "esc", "L") // an Agent pane that the board had open before the page
+	pressOpen(m, "esc", "L", "tab", "f") // the board had an Agent pane that filled the screen
 	board := m.panes
 	m.receiveCampaigns(m.key("p", epoch)().(campaignResult), epoch)
 	// Closing Details returns, as Esc does, and puts the board back.
