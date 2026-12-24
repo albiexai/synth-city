@@ -226,7 +226,8 @@ describe("Settings in force", () => { // invariant
     fireEvent.click(await screen.findByRole("button", { name: "Copy .env line for OPERATOR_TOKEN (secret value omitted)" }));
     const fallback = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "OPERATOR_TOKEN .env line" });
     expect(fallback).toHaveValue("OPERATOR_TOKEN=");
-    expect(fallback).toHaveFocus();
+    // The page focuses the field in an effect. The field can be in the document before that effect runs.
+    await waitFor(() => expect(fallback).toHaveFocus());
     expect(fallback.selectionStart).toBe(0);
     expect(fallback.selectionEnd).toBe("OPERATOR_TOKEN=".length);
     expect(fallback).toHaveAttribute("readonly");
