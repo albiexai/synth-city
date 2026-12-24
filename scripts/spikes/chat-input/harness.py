@@ -19,6 +19,8 @@ TMUX = "/usr/bin/tmux"
 _OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ESCAPE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b[()][0-9A-B]|[\x0e\x0f]")
 _BORDERS = "│┃║|"
+# A full rule closes the row above and below it. It is never part of a path, and it shows where the input line is.
+_RULE = "─"
 _GAP = re.compile(rf"[\s{_BORDERS}]+")
 # A path can contain spaces, so the rest of its line is hidden. A letter before it can end the row above.
 _PRIVATE = [re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), re.compile(rf"(?:\w+://|~/|/(?=[^/\n]*[^/\s]/)).*[^\s{_BORDERS}]")]
@@ -71,7 +73,7 @@ class Mask:
             text = "".join(screen[index] for index in shown)
             for match in (match for pattern in patterns for match in pattern.finditer(text)):
                 for index in shown[match.start():match.end()]:
-                    if screen[index] not in _BORDERS:
+                    if screen[index] not in _BORDERS + _RULE:
                         result[index] = "x" * _columns(screen[index])
 
         visible = [index for index in range(len(screen)) if index not in colours]
@@ -86,16 +88,17 @@ class Mask:
     def _logical_lines(screen: str, visible: list[int], width: int) -> list[int]:
         """Join a line to the next one when the first word of the next one did not fit on it."""
         shown: list[int] = []
-        position, room = 0, width
+        position, room, after_rule = 0, width, False
         for line in "".join(screen[index] for index in visible).split("\n"):
             text = line.strip(_BORDERS + " ")
             start = position + line.find(text)
-            if position and (not text or _width(text.split(" ")[0]) + 3 <= room):
+            rule = _RULE * 10 in line
+            if position and (not text or rule or after_rule or _width(text.split(" ")[0]) + 3 <= room):
                 shown.append(visible[position - 1])
             shown += visible[start:start + len(text)]
             edge = _width(line.rstrip()) if line.rstrip().endswith(tuple(_BORDERS)) else width
             room = edge - _width(line[:start - position + len(text)])
-            position += len(line) + 1
+            position, after_rule = position + len(line) + 1, rule
         return shown
 
 

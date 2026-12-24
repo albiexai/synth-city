@@ -5,12 +5,6 @@
  Type to search
 
   [1;7m› [0;7m3s ago      [1mMOCK slow 0                                                                                                                                                                           [0m
-    28s ago     [38;5;147mMOCK plan[39m
-    35s ago     [38;5;147mMOCK write[39m
-    42s ago     [38;5;224mMOCK tool 200 touch approved[39m
-    48s ago     [38;5;224mMOCK ask[39m
-    54s ago     [38;5;111mMOCK slow 7[39m
-    1m ago      [38;5;211mMOCK slow 7[39m
 
 
 
@@ -44,7 +38,13 @@
 
 
 
-[2m─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m 1 xxxxxxxxxxx[2mx
-[0m [1mxxxxx[0mxxxxxxxxxx[1mxx[0mxxxxxxxxxxx[1mxxx[0mxxxxxxxxxxxxx[1mxx[0mxxxxxxxx[1mxxx[0mxxxxxxxxxxxxxxxxxxxxx[1mxxx[0mxxxxxxxxxxxxxx
+
+
+
+
+
+
+[2m─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m 1 / 1 · 100% [2m─
+[0m [1menter[0m resume   [1m^a[0m archive   [1mesc[0m start new   [1m^c[0m quit   [1mtab[0m focus sortxxxxxxxxxx[1mxxx[0mxxxxxxxxxxxxxx
  [1m^o[0m comfortable view   [1m^t[0m transcript   [1m^e[0m expand   [1m↑/↓[0m browse
 

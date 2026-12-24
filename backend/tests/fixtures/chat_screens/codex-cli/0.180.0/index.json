@@ -5,15 +5,20 @@
    "kind": "empty_input",
    "prompt": null
   },
-  "state": "idle"
+  "state": "idle",
+  "want": "empty_input"
  },
  "brackets_off-pasted": {
   "brackets": "off",
+  "header": true,
+  "moment": "pasted",
   "reader": {
    "kind": "unsent_text",
    "prompt": null
   },
-  "state": "idle"
+  "state": "idle",
+  "text": "one_line",
+  "want": "unsent_text"
  },
  "compacting-120x40": {
   "backend": "stand-in",
@@ -55,7 +60,8 @@
    "prompt": null
   },
   "state": "compacting",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "compacting-one_line-header-pasted": {
   "header": true,
@@ -67,39 +73,47 @@
    "prompt": null
   },
   "state": "compacting",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "unsent_text"
  },
  "copy_mode-120x40": {
   "backend": "stand-in",
+  "caller_checks": "pane_in_mode",
   "reader": {
    "kind": "empty_input",
    "prompt": null
   },
   "size": "120x40",
   "state": "copy_mode",
+  "text_shows": "empty_input",
   "want": "copy_mode"
  },
  "copy_mode-200x50": {
   "backend": "stand-in",
+  "caller_checks": "pane_in_mode",
   "reader": {
    "kind": "empty_input",
    "prompt": null
   },
   "size": "200x50",
   "state": "copy_mode",
+  "text_shows": "empty_input",
   "want": "copy_mode"
  },
  "copy_mode-80x24": {
   "backend": "stand-in",
+  "caller_checks": "pane_in_mode",
   "reader": {
    "kind": "empty_input",
    "prompt": null
   },
   "size": "80x24",
   "state": "copy_mode",
+  "text_shows": "empty_input",
   "want": "copy_mode"
  },
  "copy_mode-one_line-header-after": {
+  "caller_checks": "pane_in_mode",
   "header": true,
   "message_arrived": false,
   "moment": "after",
@@ -109,9 +123,12 @@
    "prompt": null
   },
   "state": "copy_mode",
-  "text": "one_line"
+  "text": "one_line",
+  "text_shows": "unsent_text",
+  "want": "copy_mode"
  },
  "copy_mode-one_line-header-pasted": {
+  "caller_checks": "pane_in_mode",
   "header": true,
   "message_arrived": false,
   "moment": "pasted",
@@ -121,7 +138,9 @@
    "prompt": null
   },
   "state": "copy_mode",
-  "text": "one_line"
+  "text": "one_line",
+  "text_shows": "unsent_text",
+  "want": "copy_mode"
  },
  "edit_permission-120x40": {
   "backend": "stand-in",
@@ -163,7 +182,8 @@
    "prompt": null
   },
   "state": "edit_permission",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "edit_permission-one_line-header-pasted": {
   "header": true,
@@ -175,37 +195,41 @@
    "prompt": "edit_permission"
   },
   "state": "edit_permission",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "prompt"
  },
  "exited-120x40": {
   "backend": "stand-in",
+  "caller_checks": "pane_dead",
   "reader": {
    "kind": "unknown",
    "prompt": null
   },
   "size": "120x40",
   "state": "exited",
-  "want": "exited"
+  "want": "unknown"
  },
  "exited-200x50": {
   "backend": "stand-in",
+  "caller_checks": "pane_dead",
   "reader": {
    "kind": "unknown",
    "prompt": null
   },
   "size": "200x50",
   "state": "exited",
-  "want": "exited"
+  "want": "unknown"
  },
  "exited-80x24": {
   "backend": "stand-in",
+  "caller_checks": "pane_dead",
   "reader": {
    "kind": "unknown",
    "prompt": null
   },
   "size": "80x24",
   "state": "exited",
-  "want": "exited"
+  "want": "unknown"
  },
  "idle-120x40": {
   "backend": "stand-in",
@@ -243,11 +267,12 @@
   "moment": "after",
   "prompt_open": false,
   "reader": {
-   "kind": "unknown",
+   "kind": "unsent_text",
    "prompt": null
   },
   "state": "idle",
-  "text": "at"
+  "text": "at",
+  "want": "unsent_text"
  },
  "idle-at-header-pasted": {
   "header": true,
@@ -255,11 +280,12 @@
   "moment": "pasted",
   "prompt_open": false,
   "reader": {
-   "kind": "prompt",
+   "kind": "unknown",
    "prompt": "mentions"
   },
   "state": "idle",
-  "text": "at"
+  "text": "at",
+  "want": "unsent_text"
  },
  "idle-at-plain-after": {
   "header": false,
@@ -267,11 +293,12 @@
   "moment": "after",
   "prompt_open": false,
   "reader": {
-   "kind": "unknown",
+   "kind": "unsent_text",
    "prompt": null
   },
   "state": "idle",
-  "text": "at"
+  "text": "at",
+  "want": "unsent_text"
  },
  "idle-at-plain-pasted": {
   "header": false,
@@ -279,11 +306,12 @@
   "moment": "pasted",
   "prompt_open": false,
   "reader": {
-   "kind": "prompt",
+   "kind": "unknown",
    "prompt": "mentions"
   },
   "state": "idle",
-  "text": "at"
+  "text": "at",
+  "want": "unsent_text"
  },
  "idle-bang-header-after": {
   "header": true,
@@ -295,7 +323,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "bang"
+  "text": "bang",
+  "want": "empty_input"
  },
  "idle-bang-header-pasted": {
   "header": true,
@@ -307,7 +336,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "bang"
+  "text": "bang",
+  "want": "unsent_text"
  },
  "idle-bang-plain-after": {
   "header": false,
@@ -319,7 +349,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "bang"
+  "text": "bang",
+  "want": "empty_input"
  },
  "idle-bang-plain-pasted": {
   "header": false,
@@ -331,7 +362,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "bang"
+  "text": "bang",
+  "want": "unsent_text"
  },
  "idle-cleaned-header-after": {
   "header": true,
@@ -343,7 +375,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "cleaned"
+  "text": "cleaned",
+  "want": "empty_input"
  },
  "idle-cleaned-header-pasted": {
   "header": true,
@@ -355,7 +388,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "cleaned"
+  "text": "cleaned",
+  "want": "unsent_text"
  },
  "idle-cleaned-plain-after": {
   "header": false,
@@ -367,7 +401,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "cleaned"
+  "text": "cleaned",
+  "want": "empty_input"
  },
  "idle-cleaned-plain-pasted": {
   "header": false,
@@ -379,7 +414,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "cleaned"
+  "text": "cleaned",
+  "want": "unsent_text"
  },
  "idle-controls-header-after": {
   "header": true,
@@ -391,7 +427,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "controls"
+  "text": "controls",
+  "want": "empty_input"
  },
  "idle-controls-header-pasted": {
   "header": true,
@@ -403,7 +440,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "controls"
+  "text": "controls",
+  "want": "unsent_text"
  },
  "idle-controls-plain-after": {
   "header": false,
@@ -415,7 +453,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "controls"
+  "text": "controls",
+  "want": "empty_input"
  },
  "idle-controls-plain-pasted": {
   "header": false,
@@ -427,7 +466,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "controls"
+  "text": "controls",
+  "want": "unsent_text"
  },
  "idle-long_line-header-after": {
   "header": true,
@@ -439,7 +479,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "long_line"
+  "text": "long_line",
+  "want": "empty_input"
  },
  "idle-long_line-header-pasted": {
   "header": true,
@@ -451,7 +492,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "long_line"
+  "text": "long_line",
+  "want": "unsent_text"
  },
  "idle-long_line-plain-after": {
   "header": false,
@@ -463,7 +505,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "long_line"
+  "text": "long_line",
+  "want": "empty_input"
  },
  "idle-long_line-plain-pasted": {
   "header": false,
@@ -475,7 +518,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "long_line"
+  "text": "long_line",
+  "want": "unsent_text"
  },
  "idle-one_line-header-after": {
   "header": true,
@@ -487,7 +531,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "idle-one_line-header-pasted": {
   "header": true,
@@ -499,7 +544,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "unsent_text"
  },
  "idle-one_line-plain-after": {
   "header": false,
@@ -511,7 +557,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "idle-one_line-plain-pasted": {
   "header": false,
@@ -523,7 +570,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "unsent_text"
  },
  "idle-sixty_lines-header-after": {
   "header": true,
@@ -535,7 +583,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "sixty_lines"
+  "text": "sixty_lines",
+  "want": "empty_input"
  },
  "idle-sixty_lines-header-pasted": {
   "header": true,
@@ -547,7 +596,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "sixty_lines"
+  "text": "sixty_lines",
+  "want": "unsent_text"
  },
  "idle-sixty_lines-plain-after": {
   "header": false,
@@ -559,7 +609,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "sixty_lines"
+  "text": "sixty_lines",
+  "want": "empty_input"
  },
  "idle-sixty_lines-plain-pasted": {
   "header": false,
@@ -571,7 +622,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "sixty_lines"
+  "text": "sixty_lines",
+  "want": "unsent_text"
  },
  "idle-slash-header-after": {
   "header": true,
@@ -583,7 +635,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "slash"
+  "text": "slash",
+  "want": "empty_input"
  },
  "idle-slash-header-pasted": {
   "header": true,
@@ -595,7 +648,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "slash"
+  "text": "slash",
+  "want": "unsent_text"
  },
  "idle-slash-plain-after": {
   "header": false,
@@ -607,7 +661,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "slash"
+  "text": "slash",
+  "want": "unsent_text"
  },
  "idle-slash-plain-pasted": {
   "header": false,
@@ -619,7 +674,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "slash"
+  "text": "slash",
+  "want": "unsent_text"
  },
  "idle-unicode-header-after": {
   "header": true,
@@ -631,7 +687,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "unicode"
+  "text": "unicode",
+  "want": "empty_input"
  },
  "idle-unicode-header-pasted": {
   "header": true,
@@ -643,7 +700,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "unicode"
+  "text": "unicode",
+  "want": "unsent_text"
  },
  "idle-unicode-plain-after": {
   "header": false,
@@ -655,7 +713,8 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "unicode"
+  "text": "unicode",
+  "want": "empty_input"
  },
  "idle-unicode-plain-pasted": {
   "header": false,
@@ -667,7 +726,44 @@
    "prompt": null
   },
   "state": "idle",
-  "text": "unicode"
+  "text": "unicode",
+  "want": "unsent_text"
+ },
+ "label_limit-chars_1000-pasted": {
+  "header": false,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "idle",
+  "text": "chars_1000",
+  "want": "unsent_text"
+ },
+ "label_limit-chars_1001-pasted": {
+  "header": false,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "idle",
+  "text": "chars_1001",
+  "want": "unsent_text"
+ },
+ "label_limit-lines_and_chars_1001-pasted": {
+  "header": false,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "size": "120x40",
+  "state": "idle",
+  "text": "lines_and_chars_1001",
+  "want": "unsent_text"
  },
  "model_notice-120x40": {
   "backend": "stand-in",
@@ -709,7 +805,8 @@
    "prompt": null
   },
   "state": "model_notice",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "model_notice-one_line-header-pasted": {
   "header": true,
@@ -721,7 +818,8 @@
    "prompt": "model_notice"
   },
   "state": "model_notice",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "prompt"
  },
  "model_picker-120x40": {
   "backend": "stand-in",
@@ -793,7 +891,8 @@
    "prompt": null
   },
   "state": "plan_approval",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "plan_approval-one_line-header-pasted": {
   "header": true,
@@ -805,110 +904,150 @@
    "prompt": "plan"
   },
   "state": "plan_approval",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "prompt"
  },
  "popup-idle-end_at_dot": {
-  "moment": "pasted",
-  "reader": {
-   "kind": "prompt",
-   "prompt": "mentions"
-  },
-  "state": "idle"
- },
- "popup-idle-end_at_space": {
-  "moment": "pasted",
-  "reader": {
-   "kind": "unsent_text",
-   "prompt": null
-  },
-  "state": "idle"
- },
- "popup-idle-end_dollar": {
+  "header": true,
   "moment": "pasted",
   "reader": {
    "kind": "unknown",
    "prompt": "mentions"
   },
-  "state": "idle"
+  "state": "idle",
+  "text": "end_at_dot",
+  "want": "unsent_text"
+ },
+ "popup-idle-end_at_space": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unsent_text",
+   "prompt": null
+  },
+  "state": "idle",
+  "text": "end_at_space",
+  "want": "unsent_text"
+ },
+ "popup-idle-end_dollar": {
+  "header": true,
+  "moment": "pasted",
+  "reader": {
+   "kind": "unknown",
+   "prompt": "mentions"
+  },
+  "state": "idle",
+  "text": "end_dollar",
+  "want": "unsent_text"
  },
  "popup-idle-end_hash": {
+  "header": true,
   "moment": "pasted",
   "reader": {
    "kind": "unsent_text",
    "prompt": null
   },
-  "state": "idle"
+  "state": "idle",
+  "text": "end_hash",
+  "want": "unsent_text"
  },
  "popup-idle-end_line_at": {
+  "header": true,
   "moment": "pasted",
   "reader": {
    "kind": "unsent_text",
    "prompt": null
   },
-  "state": "idle"
+  "state": "idle",
+  "text": "end_line_at",
+  "want": "unsent_text"
  },
  "popup-idle-end_mail": {
+  "header": true,
   "moment": "pasted",
   "reader": {
    "kind": "unsent_text",
    "prompt": null
   },
-  "state": "idle"
+  "state": "idle",
+  "text": "end_mail",
+  "want": "unsent_text"
  },
  "popup-idle-end_slash": {
+  "header": true,
   "moment": "pasted",
   "reader": {
    "kind": "unsent_text",
    "prompt": null
   },
-  "state": "idle"
+  "state": "idle",
+  "text": "end_slash",
+  "want": "unsent_text"
  },
  "prompt-over-pasted-text-lead100": {
+  "header": true,
+  "moment": "pasted",
   "reader": {
    "kind": "prompt",
    "prompt": "tool_permission"
   },
-  "state": "tool_permission",
+  "state": "working",
+  "text": "one_line",
   "want": "prompt"
  },
  "prompt-over-pasted-text-lead1200": {
+  "header": true,
+  "moment": "pasted",
   "reader": {
    "kind": "prompt",
    "prompt": "tool_permission"
   },
-  "state": "tool_permission",
+  "state": "working",
+  "text": "one_line",
   "want": "prompt"
  },
  "prompt-over-pasted-text-lead2000": {
+  "header": true,
+  "moment": "pasted",
   "reader": {
    "kind": "prompt",
    "prompt": "tool_permission"
   },
-  "state": "tool_permission",
+  "state": "working",
+  "text": "one_line",
   "want": "prompt"
  },
  "prompt-over-pasted-text-lead300": {
+  "header": true,
+  "moment": "pasted",
   "reader": {
    "kind": "prompt",
    "prompt": "tool_permission"
   },
-  "state": "tool_permission",
+  "state": "working",
+  "text": "one_line",
   "want": "prompt"
  },
  "prompt-over-pasted-text-lead600": {
+  "header": true,
+  "moment": "pasted",
   "reader": {
    "kind": "prompt",
    "prompt": "tool_permission"
   },
-  "state": "tool_permission",
+  "state": "working",
+  "text": "one_line",
   "want": "prompt"
  },
  "prompt-over-pasted-text-lead900": {
+  "header": true,
+  "moment": "pasted",
   "reader": {
    "kind": "prompt",
    "prompt": "tool_permission"
   },
-  "state": "tool_permission",
+  "state": "working",
+  "text": "one_line",
   "want": "prompt"
  },
  "question-120x40": {
@@ -951,7 +1090,8 @@
    "prompt": null
   },
   "state": "question",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "question-one_line-header-pasted": {
   "header": true,
@@ -963,7 +1103,8 @@
    "prompt": "question"
   },
   "state": "question",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "prompt"
  },
  "recap_notice-120x40-real": {
   "backend": "account",
@@ -973,7 +1114,7 @@
   },
   "size": "120x40",
   "state": "recap_notice",
-  "want": "unknown"
+  "want": "prompt"
  },
  "recap_notice-200x50-real": {
   "backend": "account",
@@ -983,7 +1124,7 @@
   },
   "size": "200x50",
   "state": "recap_notice",
-  "want": "unknown"
+  "want": "prompt"
  },
  "recap_notice-80x24-real": {
   "backend": "account",
@@ -993,7 +1134,7 @@
   },
   "size": "80x24",
   "state": "recap_notice",
-  "want": "unknown"
+  "want": "prompt"
  },
  "resume_picker-120x40": {
   "backend": "stand-in",
@@ -1125,7 +1266,8 @@
    "prompt": null
   },
   "state": "tool_permission",
-  "text": "long_line"
+  "text": "long_line",
+  "want": "empty_input"
  },
  "tool_permission-long_line-header-pasted": {
   "header": true,
@@ -1137,7 +1279,8 @@
    "prompt": "tool_permission"
   },
   "state": "tool_permission",
-  "text": "long_line"
+  "text": "long_line",
+  "want": "prompt"
  },
  "tool_permission-long_line-plain-after": {
   "header": false,
@@ -1149,7 +1292,8 @@
    "prompt": null
   },
   "state": "tool_permission",
-  "text": "long_line"
+  "text": "long_line",
+  "want": "empty_input"
  },
  "tool_permission-long_line-plain-pasted": {
   "header": false,
@@ -1161,7 +1305,8 @@
    "prompt": "tool_permission"
   },
   "state": "tool_permission",
-  "text": "long_line"
+  "text": "long_line",
+  "want": "prompt"
  },
  "tool_permission-one_line-header-after": {
   "header": true,
@@ -1173,7 +1318,8 @@
    "prompt": null
   },
   "state": "tool_permission",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "tool_permission-one_line-header-pasted": {
   "header": true,
@@ -1185,7 +1331,8 @@
    "prompt": "tool_permission"
   },
   "state": "tool_permission",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "prompt"
  },
  "tool_permission-one_line-plain-after": {
   "header": false,
@@ -1197,7 +1344,8 @@
    "prompt": null
   },
   "state": "tool_permission",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "tool_permission-one_line-plain-pasted": {
   "header": false,
@@ -1209,7 +1357,8 @@
    "prompt": "tool_permission"
   },
   "state": "tool_permission",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "prompt"
  },
  "tool_permission-sixty_lines-header-after": {
   "header": true,
@@ -1221,7 +1370,8 @@
    "prompt": null
   },
   "state": "tool_permission",
-  "text": "sixty_lines"
+  "text": "sixty_lines",
+  "want": "empty_input"
  },
  "tool_permission-sixty_lines-header-pasted": {
   "header": true,
@@ -1233,7 +1383,8 @@
    "prompt": "tool_permission"
   },
   "state": "tool_permission",
-  "text": "sixty_lines"
+  "text": "sixty_lines",
+  "want": "prompt"
  },
  "tool_permission-sixty_lines-plain-after": {
   "header": false,
@@ -1245,7 +1396,8 @@
    "prompt": null
   },
   "state": "tool_permission",
-  "text": "sixty_lines"
+  "text": "sixty_lines",
+  "want": "empty_input"
  },
  "tool_permission-sixty_lines-plain-pasted": {
   "header": false,
@@ -1257,7 +1409,8 @@
    "prompt": "tool_permission"
   },
   "state": "tool_permission",
-  "text": "sixty_lines"
+  "text": "sixty_lines",
+  "want": "prompt"
  },
  "trust-120x40": {
   "backend": "stand-in",
@@ -1299,7 +1452,8 @@
    "prompt": null
   },
   "state": "trust",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "trust-one_line-header-pasted": {
   "header": true,
@@ -1311,7 +1465,8 @@
    "prompt": "trust"
   },
   "state": "trust",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "prompt"
  },
  "unsent_multiline-120x40": {
   "backend": "stand-in",
@@ -1413,7 +1568,8 @@
    "prompt": "update_notice"
   },
   "state": "update_notice",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "prompt"
  },
  "working-120x40": {
   "backend": "stand-in",
@@ -1455,7 +1611,8 @@
    "prompt": null
   },
   "state": "working",
-  "text": "long_line"
+  "text": "long_line",
+  "want": "empty_input"
  },
  "working-long_line-header-pasted": {
   "header": true,
@@ -1467,7 +1624,8 @@
    "prompt": null
   },
   "state": "working",
-  "text": "long_line"
+  "text": "long_line",
+  "want": "unsent_text"
  },
  "working-long_line-plain-after": {
   "header": false,
@@ -1479,7 +1637,8 @@
    "prompt": null
   },
   "state": "working",
-  "text": "long_line"
+  "text": "long_line",
+  "want": "empty_input"
  },
  "working-long_line-plain-pasted": {
   "header": false,
@@ -1491,7 +1650,8 @@
    "prompt": null
   },
   "state": "working",
-  "text": "long_line"
+  "text": "long_line",
+  "want": "unsent_text"
  },
  "working-one_line-header-after": {
   "header": true,
@@ -1503,7 +1663,8 @@
    "prompt": null
   },
   "state": "working",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "working-one_line-header-pasted": {
   "header": true,
@@ -1515,7 +1676,8 @@
    "prompt": null
   },
   "state": "working",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "unsent_text"
  },
  "working-one_line-plain-after": {
   "header": false,
@@ -1527,7 +1689,8 @@
    "prompt": null
   },
   "state": "working",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "working-one_line-plain-pasted": {
   "header": false,
@@ -1539,7 +1702,8 @@
    "prompt": null
   },
   "state": "working",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "unsent_text"
  },
  "working-sixty_lines-header-after": {
   "header": true,
@@ -1551,7 +1715,8 @@
    "prompt": null
   },
   "state": "working",
-  "text": "sixty_lines"
+  "text": "sixty_lines",
+  "want": "empty_input"
  },
  "working-sixty_lines-header-pasted": {
   "header": true,
@@ -1563,7 +1728,8 @@
    "prompt": null
   },
   "state": "working",
-  "text": "sixty_lines"
+  "text": "sixty_lines",
+  "want": "unsent_text"
  },
  "working-sixty_lines-plain-after": {
   "header": false,
@@ -1575,7 +1741,8 @@
    "prompt": null
   },
   "state": "working",
-  "text": "sixty_lines"
+  "text": "sixty_lines",
+  "want": "empty_input"
  },
  "working-sixty_lines-plain-pasted": {
   "header": false,
@@ -1587,7 +1754,8 @@
    "prompt": null
   },
   "state": "working",
-  "text": "sixty_lines"
+  "text": "sixty_lines",
+  "want": "unsent_text"
  },
  "working_with_queue-120x40": {
   "backend": "stand-in",
@@ -1629,7 +1797,8 @@
    "prompt": null
   },
   "state": "working_with_queue",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "empty_input"
  },
  "working_with_queue-one_line-header-pasted": {
   "header": true,
@@ -1641,6 +1810,7 @@
    "prompt": null
   },
   "state": "working_with_queue",
-  "text": "one_line"
+  "text": "one_line",
+  "want": "unsent_text"
  }
 }
