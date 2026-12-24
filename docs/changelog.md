@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The campaign count uses the last complete GitHub reading, which the factory now stores.** A restart, a GitHub outage or a switched-off repository no longer makes the total unknown. A reading older than three poll intervals shows its time. [#2916](https://github.com/albiexai/synth-city/issues/2916)
+- **The Android factory list says "Needs attention".** The chip shows the factory's attention count, not your own Inbox, so it now uses the words of the Overview tile. [#2988](https://github.com/albiexai/synth-city/issues/2988)
 - **The administrator's scripts work with required sign-in.** `productctl`, the factory supervisors and the check scripts say when the operator key is missing, and `productctl sign-in` shows a sign-in link. The check scripts take the key from `--operator-token-file` (mode 600); `attempt-recovery-preflight.sh` no longer reads `SYNTH_CITY_OPERATOR_TOKEN`. [#2975](https://github.com/albiexai/synth-city/issues/2975)
 - **The terminal client's campaign page opens the selected row.** `Enter` shows the work item, `i` the issue, `D` the pull request and `L` the agent, and `o` opens the browser. `Esc` returns to the same campaign, list and row. A missing target gives a short notice. [#2948](https://github.com/albiexai/synth-city/issues/2948)
 - **The terminal client's campaign page selects rows.** `Tab` and `Shift+Tab` move between Needs you, Under way and Next, and `↑/↓` or `j/k` selects a row with an issue. A refresh keeps the list and the issue, and a long list scrolls to the selected row. [#2947](https://github.com/albiexai/synth-city/issues/2947)
