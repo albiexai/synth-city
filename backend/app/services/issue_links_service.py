@@ -5,6 +5,7 @@ neither is ever the same as "no links".
 """
 from __future__ import annotations
 
+import re
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -14,11 +15,15 @@ from typing import Literal
 import httpx
 
 from app.services.campaign_progress_service import IssueKey
-from app.services.github_client import MAX_BLOCKED_BY_ISSUES, GithubClient, GithubClientResponseError
+from app.services.github_client import (
+    MAX_BLOCKED_BY_ISSUES, GithubClient, GithubClientResponseError, is_positive_int,
+)
 from app.services.github_rate_limit_service import GithubRateLimited
 
 # Enough to find one bad issue among 100, which needs 14. It also bounds what an outage can cost.
 MAX_EXTRA_REQUESTS = 16
+# "owner/name" in GitHub's characters. A part of dots only is a path, not a name.
+_REPOSITORY = re.compile(r"(?!\.+/)[A-Za-z0-9_.-]+/(?!\.+\Z)[A-Za-z0-9_.-]+")
 
 
 @dataclass(frozen=True)
@@ -57,9 +62,9 @@ def blocker_from(repository: str, repository_id: int | None, issue: dict) -> Blo
     # An issue without the field is refused: a reopened blocker must not look like one that stayed open.
     reason = issue.get("stateReason", issue.get("state_reason", False))
     if not (
-        isinstance(repository, str) and repository.count("/") == 1 and all(repository.split("/"))
-        and (repository_id is None or type(repository_id) is int)
-        and type(number) is int and number > 0 and isinstance(title, str)
+        isinstance(repository, str) and _REPOSITORY.fullmatch(repository)
+        and (repository_id is None or is_positive_int(repository_id))
+        and is_positive_int(number) and isinstance(title, str)
         and isinstance(state, str) and state.lower() in ("open", "closed")
         and (reason is None or isinstance(reason, str))
     ):
@@ -101,16 +106,18 @@ async def read_links(
 ) -> dict[int, IssueLinks]:
     """Read the links of the issues in ``totals``, which has the REST count of each one (``total_blocked_by``).
 
-    A confirmed count of 0 needs no request. An unknown count is asked like any other. Every batch is asked once; then
-    the failed ones are halved, because GitHub refuses a whole query for one issue that it cannot find.
+    A confirmed count of 0 needs no request. An unknown count is asked like any other. A key that is no issue number
+    stays unread and is not asked. Every batch is asked once; then the failed ones are halved, because GitHub refuses a
+    whole query for one issue that it cannot find.
     """
     repository, started_at = f"{owner}/{repo}".lower(), datetime.utcnow()
     links = {
-        number: IssueLinks((repository, number), "read", True, 0, (), started_at) if _count(total) == 0
+        number: IssueLinks((repository, number), "read", True, 0, (), started_at)
+        if is_positive_int(number) and _count(total) == 0
         else IssueLinks((repository, number), "unread", False, _count(total), (), None)
         for number, total in totals.items()
     }
-    asked = [number for number, value in links.items() if value.status == "unread"]
+    asked = [number for number, value in links.items() if value.status == "unread" and is_positive_int(number)]
     batches = deque(asked[start:start + MAX_BLOCKED_BY_ISSUES] for start in range(0, len(asked), MAX_BLOCKED_BY_ISSUES))
     requests_left = len(batches) + MAX_EXTRA_REQUESTS
     while batches and requests_left:

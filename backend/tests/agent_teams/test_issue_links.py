@@ -163,24 +163,28 @@ async def test_rate_limit_leaves_the_rest_unread(github, monkeypatch):
     answer(1, node(2), node(3, state="MERGED")),
     answer(1, node(2), {key: value for key, value in node(3).items() if key != "stateReason"}),
     answer(1, node(2), node(3, repository=None)),
+    *(answer(1, node(2), node(3, repository={"databaseId": 7, "nameWithOwner": name}))
+      for name in (" / ", "o/r\n", "o\x00/r", "o/r/x", "o", "../r", "o/..")),
+    *(answer(1, node(2), node(3, repository={"databaseId": value, "nameWithOwner": "o/r"})) for value in (0, -1, True)),
     answer(1, node(2), node(2, repository={"databaseId": 7, "nameWithOwner": "o/r"})),
     answer(1, node(2), summary=2),
     answer(1, node(2), count=2),
-], ids=["fewer-nodes", "next-page", "null-node", "unknown-state", "no-reason-field", "no-repository", "same-blocker-twice",
-        "higher-summary", "higher-count"])
+], ids=["fewer-nodes", "next-page", "null-node", "unknown-state", "no-reason-field", "no-repository",
+        "blank-name", "newline", "control", "three-parts", "one-part", "dots-owner", "dots-name", "zero-id", "negative-id",
+        "bool-id", "same-blocker-twice", "higher-summary", "higher-count"])
 async def test_incomplete_connection_is_not_complete(github, issue):
     github.issues[1] = issue
 
     links = await read_links(github.client, "O", "R", {1: 1})
 
     assert (links[1].status, links[1].complete) == ("read", False)
-    assert links[1].blockers[0].number == 2
+    assert {blocker.number for blocker in links[1].blockers} == {2}
 
 
 async def test_closed_blocker_is_kept_with_its_reason(github):
     github.issues[1] = answer(
         1, node(2, state="CLOSED", stateReason="NOT_PLANNED"), node(3, state="CLOSED", stateReason="COMPLETED"),
-        node(2, stateReason="REOPENED", repository={"databaseId": 8, "nameWithOwner": "Other/Repo"}))
+        node(2, stateReason="REOPENED", repository={"databaseId": None, "nameWithOwner": "Other-1/.Repo_x"}))
 
     links = await read_links(github.client, "O", "R", {1: 3})
 
@@ -188,7 +192,7 @@ async def test_closed_blocker_is_kept_with_its_reason(github):
     assert links[1].blockers == (
         Blocker("o/r", 7, 2, "issue 2", "closed", "NOT_PLANNED"),
         Blocker("o/r", 7, 3, "issue 3", "closed", "COMPLETED"),
-        Blocker("other/repo", 8, 2, "issue 2", "open", "REOPENED"),
+        Blocker("other-1/.repo_x", None, 2, "issue 2", "open", "REOPENED"),
     )
 
 
@@ -214,3 +218,13 @@ async def test_bad_numbers_never_reach_the_query(github, numbers):
     with pytest.raises(ValueError):
         await github.client.read_blocked_by("O", "R", numbers)
     assert github.asked == []
+
+
+async def test_bad_number_does_not_stop_the_others(github):
+    totals = {**dict.fromkeys(range(101), 1), 150: 0, -3: 0, "7": 1}
+
+    links = await read_links(github.client, "O", "R", totals)
+
+    assert unread(links) == {0, -3, "7"}
+    assert github.asked == [list(range(1, 101))]
+    assert links[150].complete
