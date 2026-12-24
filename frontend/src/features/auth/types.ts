@@ -1,6 +1,12 @@
 // #2088 (S2-d1): the shapes of the step 2 sign-in routes, as backend/app/api/v1/auth_sessions.py and auth_github.py
 // return them.
-export type AuthStatus = { signin_enabled: boolean; device_flow_enabled: boolean }
+export type AuthStatus = {
+  signin_enabled: boolean
+  device_flow_enabled: boolean
+  // Left out by a controller that does not require sign-in, and by an older one.
+  github_signin_available?: boolean
+  local_signin_available?: boolean
+}
 
 export type UserIdentity = {
   user_id: number

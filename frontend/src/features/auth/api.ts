@@ -1,11 +1,11 @@
-import { apiClient } from '@/lib/api'
+import { anonymousApiClient, apiClient } from '@/lib/api'
 import type { AuthStatus, PendingSignin, UserIdentity, WebSession, WebStart } from './types'
 
 // #2088 (S2-d1): the browser half of the web flow (step 2 plan R3). The browser makes the PKCE verifier and a nonce and
 // keeps both in this tab; the server signs the state and checks the verifier before it calls GitHub.
 const PENDING_KEY = 'synthCitySigninPending'
 
-export const fetchAuthStatus = () => apiClient<AuthStatus>('auth/status')
+export const fetchAuthStatus = () => anonymousApiClient<AuthStatus>('auth/status')
 export const fetchMe = () => apiClient<UserIdentity>('auth/me')
 
 export function base64url(bytes: Uint8Array): string {
@@ -56,7 +56,7 @@ export async function startWebSignin(returnTo: string, selectAccount = false): P
   const nonce = random(24)
   const challenge = await challengeOf(verifier)
   window.sessionStorage.setItem(PENDING_KEY, JSON.stringify({ verifier, nonce, challenge, returnTo: sameOriginPath(returnTo) }))
-  const { authorize_url } = await apiClient<WebStart>('auth/github/web/start', {
+  const { authorize_url } = await anonymousApiClient<WebStart>('auth/github/web/start', {
     method: 'POST', body: JSON.stringify({ nonce, code_challenge: challenge, select_account: selectAccount }),
   })
   window.location.assign(authorize_url)
@@ -75,4 +75,8 @@ export function stateClaims(state: string): { nonce: string; challenge: string }
 }
 
 export const completeWebSignin = (code: string, state: string, verifier: string) =>
-  apiClient<WebSession>('auth/github/web/complete', { method: 'POST', body: JSON.stringify({ code, state, code_verifier: verifier }) })
+  anonymousApiClient<WebSession>('auth/github/web/complete', { method: 'POST', body: JSON.stringify({ code, state, code_verifier: verifier }) })
+
+/** Exchange a one-time code from the factory's own computer for a session. */
+export const completeLocalSignin = (code: string) =>
+  anonymousApiClient<WebSession>('auth/local/complete', { method: 'POST', body: JSON.stringify({ code, client: 'browser' }) })

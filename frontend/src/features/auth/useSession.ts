@@ -1,7 +1,7 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { getOperatorToken, subscribeOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { ApiHttpError, clearUserSession, getUserSession, setSigninEnabled, SIGNIN_REQUIRED_EVENT } from '@/lib/api'
+import { clearOperatorToken, getOperatorToken, subscribeOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { ApiHttpError, clearUserSession, getUserSession, setSigninEnabled, signedIn, SIGNIN_REQUIRED_EVENT } from '@/lib/api'
 import { storedCredential } from '@/lib/authHeaders'
 import { fetchAuthStatus, fetchMe, sameOriginPath } from './api'
 import type { AuthStatus, UserIdentity } from './types'
@@ -44,6 +44,13 @@ export function refreshCredentials(): void {
   const credential = heldCredential()
   // A different credential (even of the same kind) makes the identity unknown until it is read for that credential.
   update({ session, key, credential, ...(credential !== state.credential ? { me: null, known: false, identityReadFinished: false } : {}) })
+}
+
+/** The last step of every way to sign in: act as this person, and forget a Director key stored in this tab earlier (R9). */
+export function finishSignin(session: string): void {
+  signedIn(session)
+  clearOperatorToken()
+  refreshCredentials()
 }
 
 /** Take a fresh /auth/status: a session from when sign-in was on is never sent to a factory that has it off. */
