@@ -157,7 +157,7 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 		Description    string
 		ParentIssueURL string `json:"parent_issue_url"`
 		Campaign       *struct {
-			Status        *string    `json:"campaign_status"`
+			Status        *string `json:"campaign_status"`
 			Selector      string
 			Closed        *int       `json:"closed_without_delivery_count"`
 			Done          *int       `json:"done_count"`
