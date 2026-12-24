@@ -506,7 +506,9 @@ async def test_secondary_limit_stops_both(limit_api, source, answer, shared, own
 @pytest.mark.parametrize("resource", ["core", "graphql"])
 async def test_quota_is_unknown_after_the_reset(limit_api, resource):
     async def observe(remaining, reset, limit=None):
-        headers = {"x-ratelimit-remaining": str(remaining), "x-ratelimit-reset": str(int(reset.timestamp()))}
+        headers = {"x-ratelimit-remaining": str(remaining)}
+        if reset is not None:
+            headers["x-ratelimit-reset"] = str(int(reset.timestamp()))
         if limit is not None:
             headers["x-ratelimit-limit"] = str(limit)
         limit_api.rest = limit_api.graphql = (200, headers, {})
@@ -525,6 +527,9 @@ async def test_quota_is_unknown_after_the_reset(limit_api, resource):
     # A new window does not inherit the limit of the expired one.
     later = LIMIT_RESET + timedelta(hours=1)
     assert await observe(40, later) is None
+    # A late answer without a reset time does not name its window, so it adds nothing to this one.
+    for late in (39, 4499):
+        assert await observe(late, None, 5000) is None
     assert await observe(41, later, 60) == Quota(60, 40, later)
 
 

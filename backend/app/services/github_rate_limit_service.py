@@ -263,12 +263,12 @@ class GithubRateLimitService:
             retry_at = max(previous.retry_at, retry_at) if retry_at else previous.retry_at
         # The limit, the remaining count and the reset time always come from one window.
         if previous and previous.reset_at is not None:
-            if reset_at is not None and reset_at < previous.reset_at:
-                # Quota headers can arrive out of order across requests and reset windows.
+            if (previous.reset_at > now) if reset_at is None else (reset_at < previous.reset_at):
+                # Quota headers can arrive out of order across requests and reset windows. Without a reset
+                # time an answer does not name its window, so it changes no quota field of a current one.
                 limit, remaining = previous.limit, previous.remaining
                 reset_at, observed_at = previous.reset_at, previous.observed_at
-            elif reset_at == previous.reset_at or (reset_at is None and previous.reset_at > now):
-                reset_at = previous.reset_at
+            elif reset_at == previous.reset_at:
                 if remaining is None or (previous.remaining is not None and previous.remaining <= remaining):
                     limit = limit if previous.limit is None else previous.limit
                     remaining, observed_at = previous.remaining, previous.observed_at
