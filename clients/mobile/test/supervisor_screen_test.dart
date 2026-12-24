@@ -137,12 +137,13 @@ void main() {
     final feeds = await _watch(tester);
     await _send(tester, feeds, [
       _attached,
-      _output,
+      _pipeClosed,
       const SupervisorEnded(4401, 'access_ended'),
     ]);
 
     expect(find.text('Your access to this terminal ended.'), findsOneWidget);
     expect(find.text('Not allowed'), findsOneWidget);
+    expect(find.text(_unavailable), findsNothing);
     expect(find.text('Reconnect'), findsNothing);
     expect(_view, findsNothing);
   });
@@ -171,14 +172,16 @@ void main() {
     tester,
   ) async {
     final feeds = await _watch(tester);
-    await _send(tester, feeds, [_attached, _output, _dropped]);
+    [_attached, _pipeClosed, _dropped].forEach(feeds.send);
+    unawaited(feeds.open.last.close()); // As the real watch does.
+    await _send(tester, feeds, const []);
 
     expect(find.text('Ended'), findsOneWidget);
     expect(feeds.cancelled, 1);
     await tester.tap(find.text('Reconnect'));
     await tester.pumpAndSettle();
     expect(feeds.open, hasLength(2));
-    expect(find.text('Connecting'), findsOneWidget);
+    expect(find.text(_unavailable), findsNothing);
   });
 
   testWidgets('a failed connection offers Reconnect', (tester) async {

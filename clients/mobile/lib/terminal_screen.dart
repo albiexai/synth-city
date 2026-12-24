@@ -202,8 +202,6 @@ class _TerminalScreenState extends State<TerminalScreen>
             case TerminalNotice(:final message):
               setState(() => _notice = message);
             case TerminalStopped(:final message, :final refused):
-              // The end of this feed has nothing more to say.
-              _generation++;
               _feed?.cancel().ignore();
               _feed = null;
               setState(() {
