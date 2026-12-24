@@ -129,6 +129,13 @@ def test_shard_records_the_real_exit_and_stops_on_pytest_harness_failure(tmp_pat
         result = subprocess.run(["bash", "-e", "-c", stub + run], cwd=tmp_path)
         assert result.returncode == (0 if code <= 1 else code)
         assert (tmp_path / "backend-shard-1-pytest-exit.txt").read_text(encoding="utf-8") == f"{code}\n"
+    # The workflow comes from the merge, the packages from the pull request head. A head without pytest-xdist
+    # must still run, on one process (#2781).
+    for has_xdist, flags in ((0, True), (1, False)):
+        stub = (f'python() {{ if [ "$1" = "-c" ]; then return {has_xdist}; fi; '
+                'if [ "$1" = "-m" ]; then echo "$@" > args.txt; fi; return 0; }\n')
+        subprocess.run(["bash", "-e", "-c", stub + run], cwd=tmp_path, check=True)
+        assert ("-n 4 --dist loadfile" in (tmp_path / "args.txt").read_text(encoding="utf-8")) is flags
 
 
 def _prepare_local_shard_workflow(tmp_path):
@@ -158,10 +165,24 @@ def _prepare_local_shard_workflow(tmp_path):
         "        raise TimeoutError('operation did not respond')\n"
         "    return case\n"
         "def test_operation(scenario):\n"
-        "    if scenario == 'registered':\n"
+        "    if scenario == 'crash':\n"
+        "        os._exit(1)\n"
+        "    if scenario.startswith('registered'):\n"
         "        raise TimeoutError('operation did not respond')\n"
         "    if scenario == 'unmatched':\n"
         "        raise TimeoutError('operation did not respond (different)')\n",
+        encoding="utf-8",
+    )
+    # A run guard, as in the test tree: it only sets the exit status (#2781).
+    (backend / "conftest.py").write_text(
+        "import os\n"
+        "def pytest_sessionfinish(session):\n"
+        "    case = os.environ['SHARD_TEST_CASE']\n"
+        "    worker = hasattr(session.config, 'workerinput')\n"
+        "    if (('guard in the failed worker' in case and worker and session.testsfailed)\n"
+        "            or ('guard in another worker' in case and worker and not session.testsfailed)\n"
+        "            or 'guard in one process' in case):\n"
+        "        session.exitstatus = 1\n",
         encoding="utf-8",
     )
     (backend / "backend-shard-files.txt").write_text("test_example.py\n", encoding="utf-8")
@@ -184,6 +205,8 @@ def local_shard_workflow(tmp_path):
 def _run_local_shard(root, fixture, case, attempt):
     backend, env = fixture
     run = _shard_run()["run"].replace("${{ matrix.shard }}", "1")
+    if "one process" in case:   # as for a head without pytest-xdist
+        run = 'python() { if [ "$1" = "-c" ]; then return 1; fi; command python "$@"; }\n' + run
     result = subprocess.run(
         ["bash", "-e", "-c", run], cwd=backend, env=env | {"SHARD_TEST_CASE": case},
         capture_output=True, text=True, timeout=60,
@@ -207,14 +230,17 @@ def _run_local_gate(root, fixture):
 
 @pytest.mark.invariant
 def test_producer_and_aggregate_agree_on_pytest_failures(tmp_path_factory):
-    cases = [("registered", 0), ("unmatched", 1), ("fixture", 1)]
-    for case, expected in cases:
+    # A dead worker in the one registered test: the known-flake entry must not hide it (#2781).
+    cases = [("registered", 0, 0), ("unmatched", 1, 1), ("fixture", 1, 1), ("crash", 3, 1)]
+    # A failed run guard fails the shard and the gate, also when the only failed test is registered.
+    cases += [(f"registered, guard in {place}", 3, 1) for place in ("the failed worker", "another worker", "one process")]
+    for case, expected, gated in cases:
         tmp_path = tmp_path_factory.mktemp("shard-workflow")
         workflow = _prepare_local_shard_workflow(tmp_path)
         producer = _run_local_shard(tmp_path, workflow, case, attempt=1)
         assert producer.returncode == expected, producer.stdout + producer.stderr
         gate = _run_local_gate(tmp_path, workflow)
-        assert gate.returncode == expected, gate.stdout + gate.stderr
+        assert gate.returncode == gated, gate.stdout + gate.stderr
 
 
 @pytest.mark.invariant
