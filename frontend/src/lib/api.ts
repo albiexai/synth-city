@@ -178,6 +178,7 @@ const operatorErrorMessages: Record<string, string> = {
   access_denied: 'GitHub device sign-in was denied.',
   slow_down: 'Wait before checking GitHub sign-in again.',
   too_many_signin_attempts: 'Too many device sign-in attempts. Try again later.',
+  remember_browser_only: 'Only a browser can stay signed in.',
   user_session_invalid: 'Your session has ended. Sign in again.',
   user_session_not_found: 'That session could not be found.',
   user_session_revoke_forbidden: 'You can only end your own sessions.',

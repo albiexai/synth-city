@@ -1123,6 +1123,8 @@ class UserSession(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
     user_agent: Mapped[str | None] = mapped_column(String(200))
+    sign_in_method: Mapped[str] = mapped_column(String, default="github", server_default="github", nullable=False)
+    remembered: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
 
 
 class SigninAttempt(Base):
