@@ -1,0 +1,218 @@
+"""The chat classifier, over the screens that CV-X1b captured from the real harnesses (CV-R3, #2744)."""
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from app.services.supervisor_sessions.chat_screen import (
+    MEASURED_VERSIONS, box_holds, read_chat_screen, sent_after_enter,
+)
+
+ROOT = Path(__file__).parents[1] / "fixtures" / "chat_screens"
+TEXTS = json.loads((ROOT / "texts.json").read_text(encoding="utf-8"))
+CAPTURES = {
+    (provider, name): entry
+    for provider, version in MEASURED_VERSIONS.items()
+    for name, entry in json.loads((ROOT / provider / version / "index.json").read_text(encoding="utf-8")).items()
+}
+PROMPTS = {
+    "tool_permission": "permission", "edit_permission": "permission", "plan_approval": "plan",
+    "recap_notice": "notice", "working": "permission", "idle": "menu",
+}
+# The line does not show the pasted text: a menu took it over, it is shell mode, or it was not cleaned.
+NOT_HELD = {
+    ("claude-code", "idle-bang-plain-pasted"), ("claude-code", "idle-controls-header-pasted"),
+    ("codex-cli", "idle-bang-plain-pasted"), ("codex-cli", "idle-controls-header-pasted"),
+    ("codex-cli", "idle-controls-plain-pasted"), ("codex-cli", "idle-at-header-pasted"),
+    ("codex-cli", "idle-at-plain-pasted"), ("codex-cli", "popup-idle-end_at_dot"),
+    ("codex-cli", "popup-idle-end_dollar"),
+}
+BOTH = pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+GLYPH = {"claude-code": "❯\xa0", "codex-cli": "› "}
+
+
+def screen(provider: str, name: str) -> str:
+    return (ROOT / provider / MEASURED_VERSIONS[provider] / f"{name}.ansi").read_bytes().decode()
+
+
+def text_of(entry: dict) -> str:
+    return (TEXTS["header"] if entry.get("header") else "") + TEXTS["texts"][entry["text"]]
+
+
+HELLO = TEXTS["header"] + TEXTS["texts"]["one_line"]
+
+
+def lines_of(provider: str, name: str) -> list[str]:
+    return screen(provider, name).rstrip("\n").split("\n")
+
+
+def rules(lines: list[str]) -> list[int]:
+    return [i for i, line in enumerate(lines) if re.search(r"(^|m)─{20,}", line)][-2:]
+
+
+def above_line(provider: str, name: str, added: list[str]) -> str:
+    """The capture with more lines directly above its input line."""
+    lines = lines_of(provider, name)
+    top = rules(lines)[0]
+    return "\n".join(lines[:top] + ["\x1b[0m" + added[0], *added[1:]] + lines[top:])
+
+
+@pytest.mark.parametrize(("provider", "name"), CAPTURES)
+def test_every_capture(provider, name):
+    entry, shown = CAPTURES[provider, name], screen(provider, name)
+    result = read_chat_screen(provider, shown)
+    # Copy mode is not in the text. The caller asks tmux for it.
+    want = entry["text_shows"] if entry["want"] == "copy_mode" else entry["want"]
+    assert result.kind == want
+    if want == "prompt" and entry["state"] != "plan_approval" and name != "idle-slash-plain-after":
+        assert result.prompt == PROMPTS.get(entry["state"], entry["state"])
+    if entry.get("moment") == "pasted":
+        held = want == "unsent_text" and (provider, name) not in NOT_HELD
+        assert box_holds(provider, shown, text_of(entry), line_was_empty=True) is held
+
+
+@BOTH
+def test_unknown_screen_is_never_empty(provider):
+    lines = lines_of(provider, "idle-80x24")
+    top, bottom = rules(lines)
+    variants = {
+        "nothing": "",
+        "other program": "user@host:~$ ",
+        "too long": screen(provider, "idle-80x24") + " " * 70000,
+        "other glyph": "\n".join(lines).replace(GLYPH[provider][0], ">"),
+        "rules of different length": "\n".join(lines[:top] + [lines[top] + "─"] + lines[top + 1:]),
+        "text below that is not a status line": "\n".join([*lines, "user@host:~$ "]),
+        "too many lines below": "\n".join([*lines, "  a", "  b", "  c"]),
+        "box without a status line": "\n".join(lines[:bottom + 1]),
+        "line in the box without its indent": "\n".join(lines[:bottom] + ["\x1b[0mx"] + lines[bottom:]),
+    }
+    assert {name: read_chat_screen(provider, shown).kind for name, shown in variants.items()} == dict.fromkeys(
+        variants, "unknown"
+    )
+    assert read_chat_screen("gemini-cli", "\n".join(lines)).kind == "unknown"
+    # Text that is not dimmed was typed. 38;5;2 is a colour: the 2 in it does not mean dimmed.
+    for code in ("0", "0;38;5;2", "0;38;2;2;2;2", "0;2;22"):
+        typed = re.sub(r"\x1b\[(0;)?2m", f"\x1b[{code}m", "\n".join(lines))
+        assert typed != "\n".join(lines) and read_chat_screen(provider, typed).kind == "unsent_text"
+
+
+@BOTH
+def test_prompt_in_scrollback_is_not_active(provider):
+    marker = {"claude-code": "● Done.", "codex-cli": "• Done."}[provider]
+    old = [" Do you want to proceed?", " 1. Yes", "  2. No", " esc to cancel", ""]
+    assert read_chat_screen(provider, above_line(provider, "idle-80x24", [*old, marker, ""])).kind == "empty_input"
+    # Without later output of the harness, the same lines are an open prompt. A queued message is no output.
+    for below in ([], ["❯ a queued message", ""]):
+        assert read_chat_screen(provider, above_line(provider, "idle-80x24", old + below)).kind == "prompt"
+
+
+@BOTH
+def test_box_with_extra_text_does_not_match(provider):
+    shown = screen(provider, "unsent_multiline-80x24")
+    draft = "draft one\ndraft two\ndraft three"
+    assert box_holds(provider, shown, draft) and box_holds(provider, shown, draft + " ")
+    for other in (
+        "draft one\ndraft two", "draft two\ndraft three", draft + " more", "draft one draft two draft three",
+        "draft one\n\ndraft two\ndraft three", "draft onedraft two\ndraft three", "draft  one\ndraft two\ndraft three", "",
+    ):
+        assert not box_holds(provider, shown, other, line_was_empty=True), other
+    # Shell mode: Enter runs the line as a command.
+    shell = screen(provider, "idle-bang-plain-pasted")
+    assert read_chat_screen(provider, shell).box == "ls" and not box_holds(provider, shell, "ls")
+
+
+def test_label_with_wrong_count_does_not_match():
+    claude, codex = screen("claude-code", "idle-one_line-header-pasted"), screen("codex-cli", "label_limit-chars_1001-pasted")
+    assert box_holds("claude-code", claude, "a\nb\nc\nd", line_was_empty=True)
+    assert box_holds("codex-cli", codex, "é" * 1001, line_was_empty=True)
+    for text in ("a\nb\nc", "a\nb\nc\nd\ne", "a"):
+        assert not box_holds("claude-code", claude, text, line_was_empty=True)
+    for count in (1000, 1002):
+        assert not box_holds("codex-cli", codex, "é" * count, line_was_empty=True)
+    # A text that is too short for a label does not match one.
+    assert not box_holds("codex-cli", codex.replace("1001 chars", "1000 chars"), "é" * 1000, line_was_empty=True)
+    one = screen("claude-code", "label_limit-chars_801-pasted")
+    assert box_holds("claude-code", one, "w" * 801, line_was_empty=True)
+    assert not box_holds("claude-code", one, "w" * 800, line_was_empty=True)
+
+
+@pytest.mark.parametrize(("provider", "name"), [
+    ("claude-code", "idle-one_line-header-pasted"), ("codex-cli", "label_limit-chars_1001-pasted"),
+    ("codex-cli", "idle-sixty_lines-plain-pasted"),
+])
+def test_label_or_cut_text_needs_a_line_that_was_empty(provider, name):
+    before, text = screen(provider, name), text_of(CAPTURES[provider, name])
+    after = screen(provider, "idle-120x40")
+    assert box_holds(provider, before, text, line_was_empty=True)
+    assert sent_after_enter(provider, before, after, text, line_was_empty=True)
+    assert not box_holds(provider, before, text)
+    assert not sent_after_enter(provider, before, after, text)
+
+
+def test_end_of_a_tall_codex_text():
+    shown, text = screen("codex-cli", "idle-sixty_lines-plain-pasted"), TEXTS["texts"]["sixty_lines"]
+    lines = shown.rstrip("\n").split("\n")
+    top, bottom = rules(lines)
+    short = "\n".join([*lines[: top + 4], *lines[bottom:]])
+    for other, held in ((shown, text), (short, text[: text.index("\nline 40")])):
+        assert box_holds("codex-cli", other, held, line_was_empty=True) is (other is shown)
+    # An arrow that is not dimmed was typed.
+    assert read_chat_screen("codex-cli", re.sub(r"\x1b\[2m↑", "↑", shown)).kind == "unknown"
+
+
+def test_matching_label_under_a_prompt_does_not_match():
+    names = [name for provider, name in CAPTURES if provider == "claude-code" and (
+        name.startswith("prompt-over-pasted-text") or name == "plan_approval-one_line-header-pasted")]
+    assert len(names) == 7
+    for name in names:
+        shown = screen("claude-code", name)
+        assert "[Pasted text #1 +3 lines]" in shown
+        assert not box_holds("claude-code", shown, HELLO, line_was_empty=True)
+    # The slash menu can cover the sign. The option above the line is then the only one.
+    shown = screen("claude-code", "prompt-over-pasted-text-lead100")
+    covered = re.sub(r"Send or clear your message[^\x1b]*", "/add-dir  Add a working directory", shown)
+    assert covered != shown and read_chat_screen("claude-code", covered).kind == "prompt"
+
+
+@BOTH
+def test_unchanged_screen_after_enter_is_not_sent(provider):
+    before = screen(provider, "idle-one_line-header-pasted")
+    prompt, empty = screen(provider, "tool_permission-120x40"), screen(provider, "idle-120x40")
+    assert sent_after_enter(provider, before, empty, HELLO, line_was_empty=True)
+    for after in (before, prompt, ""):
+        assert not sent_after_enter(provider, before, after, HELLO, line_was_empty=True)
+    # An empty line is no sign when the line did not hold this text before.
+    for held in (empty, prompt, screen(provider, "unsent_text-120x40")):
+        assert not sent_after_enter(provider, held, empty, HELLO, line_was_empty=True)
+
+
+@pytest.mark.parametrize("state", ["idle", "working"])
+def test_late_redraw_after_enter(state):
+    still, sent = (screen("claude-code", f"{state}-late_redraw-{part}") for part in ("1-still-there", "2-sent"))
+    assert not sent_after_enter("claude-code", still, still, HELLO, line_was_empty=True)
+    assert sent_after_enter("claude-code", still, sent, HELLO, line_was_empty=True)
+
+
+@BOTH
+def test_cut_screen_is_unknown(provider):
+    lines = lines_of(provider, "idle-80x24")
+    for end in range(rules(lines)[1] + 2):
+        assert read_chat_screen(provider, "\n".join(lines[:end])).kind == "unknown"
+    lines = lines_of(provider, "unsent_text-80x24")
+    assert read_chat_screen(provider, "\n".join(lines[:rules(lines)[1] + 1])).kind == "unknown"
+    lines = lines_of(provider, "tool_permission-80x24")
+    for end in range(len(lines)):
+        assert read_chat_screen(provider, "\n".join(lines[:end])).kind in ("unknown", "prompt")
+
+
+@BOTH
+def test_text_that_looks_like_an_empty_box_in_output(provider):
+    lines = lines_of(provider, "idle-80x24")
+    box = lines[rules(lines)[0]:]
+    assert read_chat_screen(provider, "\n".join(box)).kind == "empty_input"
+    prompt = screen(provider, "tool_permission-80x24")
+    assert read_chat_screen(provider, "\n".join([*box, prompt])).kind == "prompt"
+    assert read_chat_screen(provider, "\n".join([*box, "\x1b[0m", "  some output", "  more output"])).kind == "unknown"
+    # Harnesses indent the output of tools and of the model.
+    assert read_chat_screen(provider, "\n".join("  " + line for line in box)).kind == "unknown"
