@@ -1,0 +1,18 @@
+# SI-C5: Teams. Test files that still run with sign-in off. Paths are relative to backend/.
+tests/agent_teams/test_agent_team_api.py
+tests/agent_teams/test_agent_team_summary.py
+tests/agent_teams/test_agent_team_supervisor.py
+tests/agent_teams/test_campaign_design_review.py
+tests/agent_teams/test_campaign_finish.py
+tests/agent_teams/test_campaign_start_adjustment.py
+tests/agent_teams/test_effort_exposure.py
+tests/agent_teams/test_factory_campaign_list.py
+tests/agent_teams/test_github_coordination.py
+tests/agent_teams/test_github_recovery_gate.py
+tests/agent_teams/test_github_workspace_api.py
+tests/agent_teams/test_initial_approval_diagnostics.py
+tests/agent_teams/test_operator_auth.py
+tests/agent_teams/test_team_idle.py
+tests/agent_teams/test_team_work_settings.py
+tests/agent_teams/test_uncovered_team_findings.py
+tests/agent_teams/test_waits_on_someone.py
