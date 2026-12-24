@@ -2,8 +2,8 @@
 
 The real GitHub client reads a fake transport, and the readings are stored in a database file.
 
-The two-session case also runs on PostgreSQL. It is opt-in: set SYNTH_CITY_TEST_POSTGRES_URL to an isolated,
-disposable database (postgresql+asyncpg://...). Hosted CI has no PostgreSQL server, so it skips that case.
+The campaign start and the two-session case also run on PostgreSQL. It is opt-in: set SYNTH_CITY_TEST_POSTGRES_URL to
+an isolated, disposable database (postgresql+asyncpg://...). Hosted CI has no PostgreSQL server, so it skips them.
 """
 import os
 from datetime import datetime, timedelta, timezone
@@ -12,15 +12,15 @@ from uuid import uuid4
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
-from app.models.database import AgentTeamPreset, Campaign, TeamGithubScope
+from app.models.database import AgentTeamPreset, Campaign, FactoryAuditEvent, TeamGithubScope
 from app.services import campaign_reading_service as readings
 from app.services import campaign_record_service as campaigns
-from app.services.factory_audit_service import context_key_for, derive_actor
+from app.services.factory_audit_service import derive_actor
 from app.services.github_client import GithubClient
 from app.services.github_rate_limit_service import GithubRateLimited
 
@@ -398,14 +398,21 @@ async def select_milestone(db, campaign_id, title):
 
 
 @pytest.mark.asyncio
+async def test_a_campaign_starts_and_records_its_event(two_sessions):
+    """#2840: PostgreSQL refused the start, because the event's time had a zone."""
+    async with two_sessions[0]() as db:
+        _, _, campaign = await team(db, selector="milestone:v4.7")
+        await db.commit()
+        assert campaign.started_at == T1.replace(tzinfo=None)
+        assert await db.scalar(select(FactoryAuditEvent.occurred_at).where(
+            FactoryAuditEvent.event_kind == "campaign_started"))
+
+
+@pytest.mark.asyncio
 async def test_the_target_cannot_change_between_its_check_and_the_write(two_sessions, monkeypatch):
     first, second = two_sessions
     async with first() as db, second() as other:
-        preset, scope, _ = await team(db)
-        # The row only: ``campaigns.start`` also writes an audit event that PostgreSQL refuses today.
-        campaign = Campaign(preset_id=preset.id, team_context_key=await context_key_for(db, "team", preset.id),
-                            selector="milestone:v4.7", started_at=datetime(2026, 12, 1, 10))
-        db.add(campaign)
+        preset, scope, campaign = await team(db, selector="milestone:v4.7")
         await db.commit()
         preset_id, scope_id, campaign_id = preset.id, scope.id, campaign.id
         value = await only_target(db, scope)

@@ -201,6 +201,21 @@ async def test_observed_snapshot_keeps_fact_time_distinct(db):
 
 
 @pytest.mark.invariant
+@pytest.mark.parametrize("given", [
+    datetime(2026, 12, 1, 12, 30, tzinfo=timezone(timedelta(hours=2, minutes=30))),
+    datetime(2026, 12, 1, 10),
+], ids=["another zone", "naive"])
+async def test_an_event_time_is_stored_as_utc_without_a_zone(db, given):
+    """#2840: the columns have no zone, and PostgreSQL refuses a time that has one."""
+    event = await audit.record_event(
+        db, event_kind="work_lifecycle", source="test", occurred_at=given, fact_time=given,
+        actor=audit.derive_actor(actor_kind="system"))
+    await db.commit()
+    await db.refresh(event)
+    assert (event.occurred_at, event.fact_time) == (datetime(2026, 12, 1, 10),) * 2
+
+
+@pytest.mark.invariant
 async def test_context_keys_survive_numeric_id_reuse(db):
     """A16/A21: reused numeric IDs never attach old events to new records."""
     key_a = await audit.context_key_for(db, "team", 1)
