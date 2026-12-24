@@ -18,7 +18,7 @@ from app.models.database import AgentTeamPreset, MailAgentSession, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
 from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
 from app.services.team_targets import team_for_route
-from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
+from app.services.user_sessions import USER_SESSION_HEADER, required_signin, signin_enabled
 from app.utils import peer_process
 from app.utils.path_utils import resolve_scope_user, set_scope_home, _scope_home
 
@@ -348,7 +348,7 @@ async def _authorize_user_route(
     holder = authority.holder
     if authority.allow_user_session and signin_enabled() and USER_SESSION_HEADER in request.headers:
         holder = "any_user"
-    if holder == "settings" and not settings.operator_token:
+    if holder == "settings" and not settings.operator_token and not required_signin():
         return None
     session_token = request.headers.get("x-synth-city-session-token")
     if SESSION_HEADER not in request.headers and session_token and (

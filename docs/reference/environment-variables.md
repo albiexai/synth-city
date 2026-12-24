@@ -82,14 +82,17 @@ These four process-local controls govern the shared cached Factory read projecti
 | Variable | Type | Default | Notes |
 |---|---|---|---|
 | `OPERATOR_TOKEN` | `str` | `""` | Shared host Director key sent in `X-Synth-City-Operator-Token`; hidden from `repr`. Empty disables optional settings-write/file-read gates and causes strict `require_operator` routes to fail closed with `503 operator_token_unconfigured`. With sign-in on, this key is the emergency key and acts as the bootstrap admin. Sign-in requires it |
-| `MAIL_CAPABILITY_TOKENS_REQUIRED` | `bool` | `true` | Requires per-session Agent Mail capability tokens (`X-Synth-City-Session-Token`) and Linux `/proc` pane liveness checks on slot-bound sessions. Sign-in requires it to be `true` |
+| `MAIL_CAPABILITY_TOKENS_REQUIRED` | `bool` | `true` | Requires per-session Agent Mail capability tokens (`X-Synth-City-Session-Token`) and Linux `/proc` pane liveness checks on slot-bound sessions. Sign-in requires it to be `true`. `SIGNIN_REQUIRED=true` forces it to `true` |
 
 ### GitHub sign-in and user sessions
 
 Sign-in is off by default. It turns on only when `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `OPERATOR_TOKEN` and `SYNTH_CITY_PUBLIC_URL` are all set and `MAIL_CAPABILITY_TOKENS_REQUIRED` is `true`. See [Users and team Directors](/guide/users-and-team-directors).
 
+`SIGNIN_REQUIRED=true` requires sign-in without any other setting. GitHub sign-in is then available when the client ID and the client secret are not blank and `SYNTH_CITY_PUBLIC_URL` is a plain HTTPS address, with no user name, query or fragment.
+
 | Variable | Type | Default | Bounds / Notes |
 |---|---|---|---|
+| `SIGNIN_REQUIRED` | `bool` | `false` | Temporary switch for the v4.7 sign-in work. Leave it off on a real factory: until local sign-in exists, nobody can sign in without the GitHub settings |
 | `GITHUB_OAUTH_CLIENT_ID` | `str` | `""` | Client ID of the GitHub OAuth App used for browser and device sign-in |
 | `GITHUB_OAUTH_CLIENT_SECRET` | `str` | `""` | Client secret of the GitHub OAuth App, used for the browser code exchange; hidden from `repr` |
 | `GITHUB_OAUTH_BASE_URL` | `str` | `"https://github.com"` | Base URL for the GitHub authorize, token and device-code endpoints |

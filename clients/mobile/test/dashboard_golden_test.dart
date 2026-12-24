@@ -395,7 +395,7 @@ void main() {
           }
           if (screen == 'console') {
             await t.scrollUntilVisible(find.text('Role: Owner'), 200);
-            await t.ensureVisible(find.text('Waiting for input · question'));
+            await t.ensureVisible(find.text('Watch terminal'));
             await t.pumpAndSettle();
           }
           if (screen == 'overview' || screen == 'supervisor') {

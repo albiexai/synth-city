@@ -1204,3 +1204,213 @@ async def test_a_skipped_verifying_item_with_an_open_pr_is_still_skipped(db):
     assert item.dispatch_status == "verifying" and _row_values(revision) == revision_before
     assert item.id in github_verification_service.skipped_item_ids  # still a stuck item for #941
     assert await _settlements(db) == []
+
+
+# --- #2686: only a merge that GitHub confirmed is a delivery, and its record keeps the merge commit ---------------
+
+TEST_MERGE = "7" * 40  # GitHub's test merge of an open pull request
+WITH_COMMIT = dict(MERGED, merge_commit_sha=MERGE_SHA)
+
+
+async def _delivered(db):
+    """The call site and the commit of every recorded delivery."""
+    rows = (await db.scalars(select(FactoryAuditEvent).where(FactoryAuditEvent.delivery_outcome == "delivered"))).all()
+    return [(row.source, row.context_snapshot.get("merge_commit_sha")) for row in rows]
+
+
+async def _reconcile_pulls(db, monkeypatch, **pull):
+    from app.services.github_app_auth_service import github_app_auth_service
+    from tests.agent_teams.test_github_verification_service import _attempt_pull, _pr_ready_item, _PrReadyClient
+
+    monkeypatch.setattr(settings, "github_app_bot_login", "deck[bot]")
+    monkeypatch.setattr(github_app_auth_service, "require_configuration", lambda **_kwargs: None)
+    monkeypatch.setattr(github_app_auth_service, "mint_repository_token", AsyncMock(return_value="fake"))
+    scope, _, item = await _pr_ready_item(db)
+    client = _PrReadyClient(scope, item, pulls=[[{**_attempt_pull(scope, item, 33), **pull}]])
+    await github_verification_service.report_pr_ready(db, item, scope, item.dispatch_head_ref, "lease", client)
+
+
+async def _automatic(db, monkeypatch):
+    from tests.agent_teams.test_merge_attempts import _enable_ordinary_merge, _ordinary
+
+    _enable_ordinary_merge(monkeypatch)
+    scope, item, client = await _ordinary(db)
+    client.pull["merge_commit_sha"] = TEST_MERGE
+    client.merge_result = {"merged": True, "sha": MERGE_SHA}
+    return scope, item, client
+
+
+async def _accepted(db, monkeypatch, tmp_path):
+    from app.services import factory_audit_service as audit
+    from app.services.github_accepted_delivery_service import merge_accepted_delivery
+    from tests.agent_teams.test_scope_amendments import green_runs
+
+    a, _, client, *_ = await stopped_accepted_delivery(db, monkeypatch, tmp_path)
+    client.check_runs = green_runs(a.head, ["required"])
+    client.pull["merge_commit_sha"] = TEST_MERGE
+    client.merge_result = {"merged": True, "sha": MERGE_SHA}
+
+    async def deliver():
+        await merge_accepted_delivery(
+            db, a.item, a.scope, client, head=a.head, actor=audit.derive_actor(actor_kind="operator"))
+    return a.item, client, deliver
+
+
+async def _polled(db, path):
+    """A pull request that somebody else merged, read by the poll in the state each path starts from."""
+    from tests.agent_teams.test_github_verification_service import _diagnostic_revision
+
+    if path == "_reconcile_escalated_merge":
+        scope, _, _, client = await _escalated_merge_fixture(db)
+    elif path == "_verify_item.settled":
+        scope, _, _, _, client = await _submitted(db, unacknowledged_amendment=False)
+    else:
+        scope, client = await _scope(db), _Client(pull={"number": 5, "merged": True, "head": {"sha": "a" * 40}})
+        slot, member = await _owner(db, scope)
+        diagnostic = path == "_observe_diagnostic_checks"
+        item = await _item(
+            db, scope, pr_number=5, owner_slot_id=slot.id, dispatch_nonce="attempt-1", ack_received_at=datetime.utcnow(),
+            active_scope_revision=int(diagnostic), attempt_phase="diagnostic" if diagnostic else "implementation",
+            dispatch_status={"_verify_item": "verifying", "_process_review_item": "ready_for_review"}.get(path, "dispatched"))
+        if diagnostic:
+            await _diagnostic_revision(db, scope, item, slot, member)
+        await db.commit()
+    client.pull.update(WITH_COMMIT)
+    if path == "_record_selected_pull":
+        await github_verification_service.report_pr_opened(db, item, scope, 5, client)
+    else:
+        await github_verification_service.process_scope(db, scope, client=client)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "commit"), [
+    ("_reconcile_attempt_pulls", MERGE_SHA),
+    ("_reconcile_attempt_pulls.list", None),  # GitHub's list answer has no `merged`: it proves no commit
+    ("_record_selected_pull", MERGE_SHA),
+    ("_reconcile_escalated_merge", MERGE_SHA),
+    ("_verify_item.settled", MERGE_SHA),
+    ("_observe_diagnostic_checks", MERGE_SHA),
+    ("_verify_item", MERGE_SHA),
+    ("_process_review_item", MERGE_SHA),
+    ("_process_review_item.auto_merge", MERGE_SHA),
+    ("accepted_delivery", MERGE_SHA),
+    ("finalize_merged_item", MERGE_SHA),
+])
+async def test_each_merge_path_records_its_commit(db, monkeypatch, tmp_path, path, commit):
+    """The recovery merge and the watcher have their cases in test_recovery_merge and test_pull_request_facts."""
+    if path == "_reconcile_attempt_pulls":
+        await _reconcile_pulls(db, monkeypatch, **WITH_COMMIT)
+    elif path == "_reconcile_attempt_pulls.list":
+        await _reconcile_pulls(db, monkeypatch, **{key: value for key, value in WITH_COMMIT.items() if key != "merged"})
+    elif path == "_process_review_item.auto_merge":
+        scope, _, client = await _automatic(db, monkeypatch)
+        await github_verification_service.process_scope(db, scope, client=client)
+    elif path == "accepted_delivery":
+        _, _, deliver = await _accepted(db, monkeypatch, tmp_path)
+        await deliver()
+    elif path == "finalize_merged_item":
+        scope, item, _, _, client = await _submitted(db, unacknowledged_amendment=True)
+        await _finalize(db, scope, item, client)
+    else:
+        await _polled(db, path)
+    ((source, recorded),) = await _delivered(db)
+    call_site = path.removesuffix(".list").removesuffix(".settled")
+    assert source.endswith(call_site) or call_site == "accepted_delivery"
+    assert recorded == commit
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [{}, {"merged": False}, {"merged": None}], ids=["missing", "false", "null"])
+@pytest.mark.parametrize("path", ["automatic", "accepted"])
+async def test_success_answer_without_merged_true_is_no_delivery(db, monkeypatch, tmp_path, path, answer):
+    from app.models.database import GithubMergeAttempt
+    from app.services.github_approval_service import GithubApprovalError
+    from app.services.github_client import GithubClient, GithubClientResponseError
+
+    def github(request):
+        assert request.method == "PUT" and request.url.path.endswith("/merge")
+        return httpx.Response(200, json={"sha": MERGE_SHA, **answer})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(github), base_url="https://api.github.com") as http:
+        merge_pull = GithubClient(http=http, token="fake").merge_pull
+        if path == "automatic":
+            scope, item, client = await _automatic(db, monkeypatch)
+            client.merge_pull = merge_pull
+            await github_verification_service.process_scope(db, scope, client=client)  # the poll goes on
+            before, outcome = "ready_for_review", "uncertain"
+        else:
+            item, client, deliver = await _accepted(db, monkeypatch, tmp_path)
+            client.merge_pull = merge_pull
+            declined = answer.get("merged") is False
+            with pytest.raises(GithubApprovalError if declined else GithubClientResponseError) as refused:
+                await deliver()
+            if declined:
+                assert refused.value.detail == "accepted_delivery_merge_refused"
+            before, outcome = "escalated", "refused" if declined else "uncertain"
+    await db.refresh(item)
+    assert item.dispatch_status == before and item.auto_merged_at is None and await _delivered(db) == []
+    assert (await db.scalars(select(GithubMergeAttempt.status))).all() == [outcome]
+    if path == "automatic":  # the next poll reads the pull request and finds the merge
+        client.pull.update(WITH_COMMIT)
+        await github_verification_service.process_scope(db, scope, client=client)
+        assert await _delivered(db) == [("github_verification_service._process_review_item", MERGE_SHA)]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("change", "ours"), [
+    ({"merged": False}, 5), ({"merged_at": None}, 5), ({"number": 6}, 5), ({"base": {"repo": {"full_name": "o/fork"}}}, 5),
+    ({"number": True}, 1), ({"number": 1.0}, 1), ({"number": 1}, True), ({"number": 1}, 1.0), ({"number": -1}, -1),
+], ids=["not merged", "no merge time", "another pull", "another repository",
+        "boolean", "float", "our boolean", "our float", "negative"])
+async def test_test_merge_commit_is_not_recorded(db, change, ours):
+    from app.services import factory_audit_service as audit
+
+    item = await _item(db, await _scope(db), dispatch_status="verifying", pr_number=5)
+    pull = {**_Client().pull, **WITH_COMMIT, **change}
+    await audit.record_merged_delivery(db, item, pull, source="commit-test", verified_pr_number=ours)
+    assert await _delivered(db) == [("commit-test", None)]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit", [MERGE_SHA, "c" * 39, "C" * 40, 7, False, None],
+                         ids=["valid", "short", "upper case", "integer", "false", "null"])
+async def test_every_delivery_writer_stores_a_commit_id_or_nothing(db, commit):
+    from app.services import factory_audit_service as audit
+
+    item = await _item(db, await _scope(db), dispatch_status="verifying", pr_number=5)
+    fact = await audit.record_delivery_fact(
+        db, item_id=item.id, delivery_outcome="delivered", completion_kind="merged_code",
+        fact_source="github_pull_request_merged", fact_time=None, snapshot={"merge_commit_sha": commit})
+    kept = {key: value for key, value in fact.context_snapshot.items() if key == "merge_commit_sha"}
+    assert kept == ({"merge_commit_sha": MERGE_SHA} if commit == MERGE_SHA else {})
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_replayed_delivery_with_a_commit_matches_the_first_record(db):
+    from app.services import factory_audit_service as audit
+
+    item = await _item(db, await _scope(db), dispatch_status="verifying", pr_number=5)
+    first = await audit.record_merged_delivery(db, item, {"number": 5}, source="replay-test")
+    await db.commit()
+    again = await audit.record_merged_delivery(
+        db, item, {"number": 5}, source="replay-test", confirmed_merge_sha=MERGE_SHA)
+    assert again.id == first.id and await _delivered(db) == [("replay-test", None)]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["squash", "rebase"])
+async def test_squash_and_rebase_record_the_commit_on_the_branch(db, method):
+    """Neither method puts the pull request's head on the branch: the record keeps both, each in its own field."""
+    scope, _, _, _, client = await _submitted(db, unacknowledged_amendment=False)
+    on_the_branch = {"squash": "5" * 40, "rebase": "6" * 40}[method]
+    client.pull.update(merge_commit_sha=on_the_branch)
+    await github_verification_service.process_scope(db, scope, client=client)
+    snapshot = await db.scalar(select(FactoryAuditEvent.context_snapshot).where(
+        FactoryAuditEvent.delivery_outcome == "delivered"))
+    assert (snapshot["merge_commit_sha"], snapshot["artifact_version"]) == (on_the_branch, "sha")
