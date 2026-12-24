@@ -745,7 +745,8 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 			return m.openOverview(now)
 		}
 	case "p":
-		m.takeOverlay() // a new page ends the way back to an old one
+		// A new page ends the way back to an old one. The way back to Needs you or find stays.
+		m.returns = slices.DeleteFunc(m.returns, func(rp returnPoint) bool { return rp.page != nil })
 		m.campaigns = &campaignPanel{team: m.query.Team, name: m.teamName}
 		return m.readCampaigns()
 	case "i", "o", "y":

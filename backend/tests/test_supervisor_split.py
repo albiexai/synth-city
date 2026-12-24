@@ -227,10 +227,12 @@ def test_control_characters_in_a_title_never_reach_the_terminal(tmp_path):
 
 
 @pytest.mark.invariant
-def test_the_end_stopped_command_has_the_ids_and_no_token_value(tmp_path):
+def test_the_end_stopped_request_has_the_ids_and_names_no_credential(tmp_path):
     _, out, _ = go(tmp_path, FakeGh(), env={"SYNTH_CITY_OPERATOR_TOKEN": TOKEN})
-    assert "/presets/9/work-items/349/end-stopped" in out and '"outcome":"superseded"' in out
-    assert "$SYNTH_CITY_OPERATOR_TOKEN" in out and "<SUPERSEDING_PR_NUMBER>" in out and "a" * 64 in out and TOKEN not in out
+    assert "POST /api/v1/agent-teams/presets/9/work-items/349/end-stopped" in out and '"outcome":"superseded"' in out
+    assert "<SUPERSEDING_PR_NUMBER>" in out and "a" * 64 in out and "mcp_shim.supervisor_api" in out and "admin" in out
+    for gone in (TOKEN, "OPERATOR_TOKEN", "operator-token", "curl"):
+        assert gone not in out, gone
     _, bare, _ = go(tmp_path, FakeGh(), plan={k: v for k, v in PLAN.items() if k != "end_stopped"})
     assert "<PRESET_ID>" in bare and "<ITEM_ID>" in bare and "<EXPECTED_DISPATCH_GENERATION>" in bare and "<EXPECTED_SCOPE_REVISION>" in bare
 

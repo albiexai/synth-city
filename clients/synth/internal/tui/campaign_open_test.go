@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"synth.local/client/internal/factory"
@@ -164,7 +165,7 @@ func TestCampaignPageSaysWhichTargetIsMissing(t *testing.T) {
 		{"undecided", "i o", noRepo, func(o *openScript) { o.repos[0].ID = 8 }},
 		{"undecided", "i o", noRepo, func(o *openScript) { o.repos[0].Name = "docs" }},
 		{"undecided", "i o", "Read failed: sign in first", func(o *openScript) { o.reposErr = errors.New("sign in first") }},
-		{"need", "enter D L i o", "Read failed: gone", func(o *openScript) { o.showErr = errors.New("gone") }},
+		{"need", "enter D L i o", "Read failed: go ne", func(o *openScript) { o.showErr = errors.New("go\x1b[2J\u202ene") }},
 		{"need", "enter D L i o", "The work item does not match this row", func(o *openScript) { o.details[105] = openWorkOf(105, 9, 55, 3, "web") }},
 		{"need", "o", "The work item does not match this row", func(o *openScript) { w := o.details[105]; w.TeamID = 2; o.details[105] = w }},
 		{"queued", "enter D L", "Several work items match · use / on the board", func(o *openScript) { o.searchMatches[0].GitHubRepo = "APP" }},
@@ -238,6 +239,26 @@ func TestCampaignPageReturnsFromAChangedBoard(t *testing.T) {
 	if m.campaigns.due.IsZero() {
 		t.Fatal("the page does not read again")
 	}
+	// Nor does one that answers during the visit stop the next read.
+	late = m.key("r", epoch)
+	pressOpen(m, "enter")
+	m.Update(late())
+	pressOpen(m, "esc")
+	again := m.key("r", epoch)
+	if again == nil {
+		t.Fatal("the page cannot read again")
+	}
+	m.receiveCampaigns(again().(campaignResult), epoch) // the next read is now scheduled
+	// A board that was frozen during the visit does not let the page read.
+	// shift+tab moves the focus from Details to the list, where space freezes.
+	pressOpen(m, "enter", "shift+tab", " ", "esc")
+	if !m.frozen || m.campaigns == nil || !m.campaigns.due.IsZero() {
+		t.Fatalf("frozen %t, with a read due:\n%s", m.frozen, m.view())
+	}
+	pressOpen(m, "enter", "shift+tab", " ", "esc")
+	if m.frozen || m.campaigns.due.IsZero() {
+		t.Fatal("the page does not read again")
+	}
 	pressOpen(m, "shift+tab")
 	// A new list on the board ends the way back.
 	pressOpen(m, "enter", "tab", "tab", "c", "esc")
@@ -249,6 +270,45 @@ func TestCampaignPageReturnsFromAChangedBoard(t *testing.T) {
 	pressOpen(m, "enter", "p", "esc", "esc")
 	if m.campaigns != nil {
 		t.Fatalf("the old page came back:\n%s", m.view())
+	}
+}
+
+func TestCampaignPageKeepsTheWayBackToNeedsYouAndFind(t *testing.T) {
+	needs := func(m *model) { m.receiveInbox(m.key("n", epoch)().(inboxResult), epoch) }
+	find := func(m *model) {
+		m.key("/", epoch)
+		m.Update(tea.PasteMsg{Content: "21"})
+		m.receiveSearch(m.key("enter", epoch)().(searchResult), epoch)
+	}
+	for _, tc := range []struct {
+		panel, title string
+		open         func(*model)
+		visit        []string // keys on the page before it is left
+	}{
+		{"Needs you", "Needs you", needs, nil},
+		{"find", "Find GitHub issue", find, nil},
+		{"Needs you, after a row of the page", "Needs you", needs, []string{"tab", "enter", "esc"}},
+	} {
+		t.Run(tc.panel, func(t *testing.T) {
+			m, _, _ := openPage(t, 0)
+			pressOpen(m, "esc")
+			tc.open(m)
+			m.key("enter", epoch)
+			if !m.overlayHidden {
+				t.Fatalf("Enter did not jump:\n%s", m.view())
+			}
+			m.receiveCampaigns(m.key("p", epoch)().(campaignResult), epoch)
+			pressOpen(m, tc.visit...)
+			pressOpen(m, "esc")
+			if m.campaigns != nil || !m.overlayHidden {
+				t.Fatalf("Esc did not leave the page for the jumped item:\n%s", m.view())
+			}
+			pressOpen(m, "esc")
+			if m.overlayHidden {
+				t.Fatalf("the panel stayed out of sight:\n%s", m.view())
+			}
+			assertText(t, m.view(), []string{tc.title}, nil)
+		})
 	}
 }
 
