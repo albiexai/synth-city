@@ -70,8 +70,8 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("POST", "/users"): Authority("admin", reason="Factory user management."),
     ("PATCH", "/users/{user_id}"): Authority("admin", reason="Factory user management."),
     ("DELETE", "/users/{user_id}"): Authority("admin", reason="Factory user management."),
-    ("POST", "/users/bootstrap/claim"): Authority("admin", reason="Bootstrap claim also requires the emergency key."),
-    ("DELETE", "/users/bootstrap/claim"): Authority("admin", reason="Bootstrap unclaim also requires the emergency key."),
+    ("POST", "/users/bootstrap/claim"): Authority("admin", reason="Bootstrap claim also requires the emergency key or a local session."),
+    ("DELETE", "/users/bootstrap/claim"): Authority("admin", reason="Bootstrap unclaim also requires the emergency key or a local session."),
 
     # config
     ("PUT", "/config/settings"): _SETTINGS,
