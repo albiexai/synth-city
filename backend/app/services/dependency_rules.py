@@ -45,6 +45,7 @@ class BlockerFacts:
     unresolved_pulls: frozenset[int]  # factory pull requests without a known outcome
     contained: bool | None  # is the merge commit in the head of the target; None: not known
     repository_unresolved: bool  # records with this number exist under an unresolved name
+    link_unverified: bool = False  # each unresolved one is merged, but no exact record links it to the issue
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ class BlockerResult:
     reason: HoldReason | None
     rule: Rule
     required_sha: str | None  # the merge that the prepared workspace must contain
+    link_unverified: bool = False  # why the merge is not proven: no verified link from the issue to a pull request
 
 
 @dataclass(frozen=True)
@@ -158,8 +160,10 @@ def evaluate(
     """
     results = []
     for blocker, from_mark in (*((link, False) for link in links.blockers), *(((mark, True),) if mark else ())):
-        rule, reason, sha = _judge(blocker, facts[blocker.repository, blocker.number], target)
-        results.append(BlockerResult(blocker, from_mark, reason is None, reason, rule, sha))
+        known = facts[blocker.repository, blocker.number]
+        rule, reason, sha = _judge(blocker, known, target)
+        results.append(BlockerResult(blocker, from_mark, reason is None, reason, rule, sha,
+                                     reason == "merge_unproven" and known.link_unverified))
     return Evaluation(issue, target, started, links, mark_event_id, tuple(results), observed_at)
 
 

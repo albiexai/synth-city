@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
@@ -49,6 +49,16 @@ class PullOutcome:
     state: Literal["merged", "closed_unmerged", "open", "unreadable"]
     merge_commit_sha: str | None
     merged_at: datetime | None
+
+
+@dataclass(frozen=True)
+class PullFacts:
+    """The factory's pull requests for one issue. Each is in at most one of the records, candidates and closed ones."""
+
+    records: tuple[DeliveryRecord, ...]  # the newest first
+    candidates: frozenset[int]  # without a known outcome, or with reports of two different merges
+    unlinked: frozenset[int]  # the candidates that are merged, but that no exact record links to the issue
+    closed: frozenset[int]  # seen closed without a merge, which can be out of date
 
 
 @dataclass(frozen=True)
@@ -239,61 +249,92 @@ def _record(issue: IssueKey, pull: int, proofs: list[_Proof], *, superseded: boo
         next((each.merged_at for each in proofs if each.merged_at), None), proofs[0].observed_at, superseded)
 
 
-def _settle(index: _Index, issue: IssueKey, current: set[int]) -> tuple[list[DeliveryRecord], set[int], set[int]]:
-    """Put each pull request of the issue in at most one group: a record, a candidate, or closed without a merge.
-
-    One that was accepted as a design is in none.
-    """
-    repository, number = issue
-    stored = _stored_name(repository), number
-    # Two repositories can have the same redacted name. Then the ledger's facts can belong to the other one: they name
-    # pull requests to read, but they prove nothing. Only a current row has the full name, so only it links the issue to
-    # a pull request that was read as merged. Without that link the pull request stays a candidate.
-    exact = stored[0] == repository
-    own = index.named.get(stored, set()) | current
-    ended = index.superseded.get(stored, {})
-    records, candidates, closed = [], set(), set()
-    for pull in own | index.read_for.get(issue, set()) | ended.keys():
-        state, outcome = index.outcomes.get((repository, pull), (None, None))
-        read = [outcome] if state == "merged" and (exact or pull in current) else []
-        merged = index.merged.get((repository, pull), {}) if exact and pull in own else {}
-        if merged:  # a real delivery wins over a superseded end for the same pull request
-            records.append(_record(issue, pull, [merged[key] for key in sorted(merged)] + read, superseded=False))
-        elif pull in ended and (exact or read):
-            proofs = [ended[pull][key] for key in sorted(ended[pull])] if exact else []
-            records.append(_record(issue, pull, proofs + read, superseded=True))
-        elif read:
-            records.append(_record(issue, pull, read, superseded=False))
-        elif exact and (issue, pull) in index.accepted_designs:
+def _settle(
+    index: _Index, issue: IssueKey, names: Collection[str], current: Mapping[IssueKey, set[int]],
+    read: Mapping[_PullKey, PullOutcome],
+) -> PullFacts:
+    """Put each pull request of the issue in at most one group. One that was accepted as a design is in none."""
+    number = issue[1]
+    seen, linked, unproven, exact = set(), set(), set(), set()
+    delivered, ended = defaultdict(list), defaultdict(list)
+    for name in sorted(names):
+        stored = _stored_name(name), number
+        own = index.named.get(stored, set()) | current.get((name, number), set())
+        ends, read_for = index.superseded.get(stored, {}), index.read_for.get((name, number), set())
+        seen |= own | ends.keys() | read_for
+        linked |= current.get((name, number), set())
+        for pull in ends:
+            ended[pull] += []
+        # Two repositories can have the same redacted name. Then the ledger's facts can belong to the other one: they
+        # name pull requests to read, but they prove nothing. Only a current row has the full name, so only it links
+        # the issue to a pull request that was read as merged. Without that link the pull request stays a candidate.
+        if stored[0] != name:
+            unproven |= own | ends.keys() | read_for
             continue
-        elif state == "closed_unmerged" or exact and (repository, pull) in index.closed:
+        exact.add(name)
+        linked |= own | ends.keys()
+        for pull in own:
+            delivered[pull] += index.merged.get((name, pull), {}).values()
+        for pull, proofs in ends.items():
+            ended[pull] += proofs.values()
+    # An outcome names the issue for which it was read, and that can come from a redacted fact under another name.
+    linked |= seen - unproven
+    records, candidates, unlinked, closed = [], set(), set(), set()
+    for pull in seen:
+        outcomes = [index.outcomes[name, pull] for name in sorted(names) if (name, pull) in index.outcomes]
+        outcomes += [(read[name, pull].state, _Proof(index.last[0] + 1 if index.last else 1, datetime.utcnow(),
+                                                     read[name, pull].merge_commit_sha, read[name, pull].merged_at))
+                     for name in sorted(names) if (name, pull) in read]
+        merges = [proof for state, proof in outcomes if state == "merged"]
+        # A real delivery wins over a superseded end for the same pull request.
+        proofs = sorted(delivered[pull] or ended.get(pull, []), key=lambda each: each.event_id)
+        proofs += merges if pull in linked else []
+        if len({each.merge_commit_sha for each in proofs if each.merge_commit_sha}) > 1:
+            candidates.add(pull)  # a pull request has one merge, so one of the two reports is wrong
+        elif proofs:
+            records.append(_record(issue, pull, proofs, superseded=not delivered[pull] and pull in ended))
+        elif merges:
+            candidates.add(pull)
+            unlinked.add(pull)
+        elif any(((name, number), pull) in index.accepted_designs for name in exact):
+            continue
+        elif (any((name, pull) in index.closed for name in exact)
+              or any(state == "closed_unmerged" for state, _ in outcomes)):
             closed.add(pull)
         else:
             candidates.add(pull)
-    return records, candidates, closed
+    records.sort(key=lambda each: (each.merged_at or each.observed_at, each.event_id), reverse=True)
+    return PullFacts(tuple(records), frozenset(candidates), frozenset(unlinked), frozenset(closed))
 
 
-async def _settle_all(
-    db: AsyncSession, issues: Collection[IssueKey],
-) -> dict[IssueKey, tuple[list, set[int], set[int]]]:
-    lower = {issue: (issue[0].lower(), issue[1]) for issue in issues}
-    current = await _current_pulls(db, lower.values())
+async def pull_facts(
+    db: AsyncSession, issues: Mapping[IssueKey, Collection[str]], read: Mapping[_PullKey, PullOutcome] | None = None,
+) -> dict[IssueKey, PullFacts]:
+    """The facts of each issue, from one state of the ledger. Every issue asked for is in the result.
+
+    ``issues`` has all names, in lower case, of the repository of each issue: what is known under one of them counts for
+    all. ``read`` has outcomes that are perhaps not stored. As for stored ones, a merge wins over a close.
+    """
+    current = await _current_pulls(db, {(name, issue[1]) for issue, names in issues.items() for name in names})
     index = await _current_index(db)
-    return {issue: _settle(index, key, current.get(key, set())) for issue, key in lower.items()}
+    return {issue: _settle(index, (issue[0].lower(), issue[1]), names, current, read or {})
+            for issue, names in issues.items()}
+
+
+async def _own_facts(db: AsyncSession, issues: Collection[IssueKey]) -> dict[IssueKey, PullFacts]:
+    return await pull_facts(db, {issue: {issue[0].lower()} for issue in issues})
 
 
 async def delivery_records(
     db: AsyncSession, issues: Collection[IssueKey],
 ) -> dict[IssueKey, tuple[DeliveryRecord, ...]]:
     """The merged pull requests of each issue, the newest first. Every issue asked for is in the result."""
-    return {issue: tuple(sorted(records, key=lambda each: (each.merged_at or each.observed_at, each.event_id),
-                                reverse=True))
-            for issue, (records, _, _) in (await _settle_all(db, issues)).items()}
+    return {issue: facts.records for issue, facts in (await _own_facts(db, issues)).items()}
 
 
 async def candidate_pulls(db: AsyncSession, issues: Collection[IssueKey]) -> dict[IssueKey, frozenset[int]]:
     """The factory's pull requests for each issue whose outcome is not known. Every issue asked for is in the result."""
-    return {issue: frozenset(candidates) for issue, (_, candidates, _) in (await _settle_all(db, issues)).items()}
+    return {issue: facts.candidates for issue, facts in (await _own_facts(db, issues)).items()}
 
 
 async def closed_pulls(db: AsyncSession, issues: Collection[IssueKey]) -> dict[IssueKey, frozenset[int]]:
@@ -301,7 +342,7 @@ async def closed_pulls(db: AsyncSession, issues: Collection[IssueKey]) -> dict[I
 
     That can be out of date. Read them again before a decision depends on them.
     """
-    return {issue: frozenset(closed) for issue, (_, _, closed) in (await _settle_all(db, issues)).items()}
+    return {issue: facts.closed for issue, facts in (await _own_facts(db, issues)).items()}
 
 
 async def read_pull_outcome(client: GithubClient, repository: str, number: int, *, token: str | None) -> PullOutcome:
