@@ -111,6 +111,14 @@ def session_has_ended(row, now: datetime) -> bool:
     return idle_minutes is not None and row.last_used_at < now - timedelta(minutes=idle_minutes)
 
 
+async def live_session_method(db: AsyncSession, session_id: int | None, user_id: int | None) -> SignInMethod | None:
+    """How this user's session was made, or None when it has ended."""
+    session = (await db.execute(
+        select(*SESSION_END_COLUMNS).where(UserSession.id == session_id, UserSession.user_id == user_id)
+    )).one_or_none()
+    return None if session is None or session_has_ended(session, _utc_now()) else session.sign_in_method
+
+
 def _token_digest(token: str, method: SignInMethod) -> str:
     """The stored form of a token. v4.6 compares 64 hex characters, so no header can match a local session there."""
     digest = sha256(token.encode()).hexdigest()
