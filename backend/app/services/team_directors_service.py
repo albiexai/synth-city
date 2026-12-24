@@ -290,7 +290,7 @@ async def removed_user_history(db: AsyncSession, limit: int, before: tuple[datet
         (conflicting, None),
         ((event.actor_credential == "emergency_key") & (event.actor_reference == "shared-operator-credential"),
          "Emergency key"),
-        ((event.actor_credential == "session") &
+        (event.actor_credential.in_(("session", "local_signin")) &
          (event.actor_reference == literal("user:") + cast(actor.id, String)),
          func.coalesce(actor.github_login, actor.display_name)),
     ).label("removed_by")
@@ -341,7 +341,11 @@ async def create_user(
     db: AsyncSession, principal: "Principal", *, github_login: str,
     display_name: str, role: str, profile: GithubUserProfile | None = None,
 ) -> FactoryUser:
-    await serialize_policy_write(db)
+    if required_signin():
+        # The request to GitHub held no lock, so the caller can have lost the right to do this.
+        await _serialize_for_admin(db, principal)
+    else:
+        await serialize_policy_write(db)
     if await db.scalar(select(FactoryUser.id).where(_active_login(github_login)).limit(1)) is not None:
         raise UserPolicyError(409, "user_exists")
 
@@ -366,13 +370,19 @@ async def create_user(
     return user
 
 
+async def _first_admin_for_claim(db: AsyncSession, principal: "Principal") -> FactoryUser:
+    """The first admin, under the policy lock, for a caller who may link and unlink that person's GitHub login."""
+    method = await _serialize_for_caller(db, principal)
+    user = await db.get(FactoryUser, principal.user_id, populate_existing=True)
+    if method == "github" or user is None or not user.is_bootstrap or user.removed_at is not None:
+        raise UserPolicyError(403, "emergency_key_required")
+    return user
+
+
 async def claim_bootstrap(
     db: AsyncSession, principal: "Principal", login: str, profile: GithubUserProfile | None,
 ) -> FactoryUser:
-    await serialize_policy_write(db)
-    user = await db.get(FactoryUser, principal.user_id, populate_existing=True)
-    if user is None or not user.is_bootstrap or user.removed_at is not None:
-        raise UserPolicyError(403, "emergency_key_required")
+    user = await _first_admin_for_claim(db, principal)
     if user.github_user_id is not None or user.github_login is not None:
         raise UserPolicyError(409, "bootstrap_already_claimed")
     conflict = _active_login(login)
@@ -390,11 +400,9 @@ async def claim_bootstrap(
 
 
 async def unclaim_bootstrap(db: AsyncSession, principal: "Principal") -> None:
-    await serialize_policy_write(db)
-    user = await db.get(FactoryUser, principal.user_id, populate_existing=True)
-    if user is None or not user.is_bootstrap or user.removed_at is not None:
-        raise UserPolicyError(403, "emergency_key_required")
-    await end_all_access(db, user.id, reason="bootstrap_unclaimed")
+    user = await _first_admin_for_claim(db, principal)
+    # The local session that asks stays signed in: it does not depend on the GitHub login.
+    await end_all_access(db, user.id, reason="bootstrap_unclaimed", keep_session_id=principal.session_id)
     user.github_login = None
     user.github_user_id = None
     user.github_avatar_url = None
