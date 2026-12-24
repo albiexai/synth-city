@@ -519,12 +519,13 @@ async def test_quota_is_unknown_after_the_reset(limit_api, resource):
     assert limit_api.store.quota("Bearer fixture-graphql-limit", resource=other) is None
     # A late answer from an earlier window changes no part of the current one.
     assert await observe(4, LIMIT_NOW + timedelta(seconds=30), 60) == current
+    assert await observe(4100, LIMIT_RESET) == Quota(5000, 4100, LIMIT_RESET)
     limit_api.now = LIMIT_RESET
     assert limit_api.store.quota("Bearer fixture-graphql-limit", resource=resource) is None
     # A new window does not inherit the limit of the expired one.
     later = LIMIT_RESET + timedelta(hours=1)
     assert await observe(40, later) is None
-    assert await observe(39, later, 60) == Quota(60, 39, later)
+    assert await observe(41, later, 60) == Quota(60, 40, later)
 
 
 @pytest.mark.invariant
