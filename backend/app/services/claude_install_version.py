@@ -206,8 +206,8 @@ def proven_launch(tmux: str | None, agent_user: str) -> tuple[str, pwd.struct_pa
 def agent_can_run(path: Path, agent: pwd.struct_passwd) -> bool | None:
     """Whether the agent user can execute the file at this absolute path. None when mode bits cannot settle it.
 
-    It judges each folder that the path searches, also through links, and then the file. An access control list,
-    or anything that the controller cannot read, gives None. A missing file is False: a PATH search passes over it.
+    It judges each folder that the path searches, also through links, and then the file and its mount. An access control
+    list, or anything that the controller cannot read, gives None. A missing file is False: a PATH search passes over it.
     """
     if agent.pw_uid == 0:                      # mode bits do not limit root
         return None
@@ -223,22 +223,29 @@ def agent_can_run(path: Path, agent: pwd.struct_passwd) -> bool | None:
 
         current, pending, links = Path(path.anchor), deque(path.parts[1:]), 0
         while pending:
-            if (searched := allows(current, os.stat(current))) is not True:
+            info = os.stat(current)
+            if not stat.S_ISDIR(info.st_mode):
+                return False
+            if (searched := allows(current, info)) is not True:
                 return searched
             part = pending.popleft()
+            if part in ("", "."):              # from "//", "/." or a final "/" in a link
+                continue
             if part == "..":
                 current = current.parent
             elif stat.S_ISLNK(os.lstat(current / part).st_mode):
                 if (links := links + 1) > 40:  # the kernel's limit
                     return None
-                target = Path(os.readlink(current / part))
-                if target.is_absolute():
-                    current = Path(target.anchor)
-                pending.extendleft(reversed(target.parts[1 if target.is_absolute() else 0:]))
+                target = os.readlink(current / part)
+                if target.startswith("/"):
+                    current = Path("/")
+                pending.extendleft(reversed(target.split("/")))     # Path would drop a final "/"
             else:
                 current = current / part
         info = os.stat(current)
-        return allows(current, info) if stat.S_ISREG(info.st_mode) else False
+        if not stat.S_ISREG(info.st_mode) or os.statvfs(current).f_flag & os.ST_NOEXEC:
+            return False
+        return allows(current, info)
     except (FileNotFoundError, NotADirectoryError):
         return False
     except (OSError, AttributeError):          # AttributeError: a system without extended attributes
