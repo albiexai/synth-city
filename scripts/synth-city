@@ -15,13 +15,21 @@ case "${1:-}" in
     export PYTHONPATH="$ROOT/backend${PYTHONPATH:+:$PYTHONPATH}"
     exec "$ROOT/backend/venv/bin/python" -m app.cli.agent_mail "$@"
     ;;
+  upgrade-check)
+    shift
+    # A path in the arguments starts in the caller's folder, so stay there. -P keeps that folder off the import path.
+    export PYTHONPATH="$ROOT/backend"
+    exec "$ROOT/backend/venv/bin/python" -P -m app.cli.upgrade_check "$@"
+    ;;
   -h|--help)
     printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' \
-      '       synth-city agent-mail apply <harness> --url URL'
+      '       synth-city agent-mail apply <harness> --url URL' \
+      '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]'
     ;;
   *)
     printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' \
-      '       synth-city agent-mail apply <harness> --url URL' >&2
+      '       synth-city agent-mail apply <harness> --url URL' \
+      '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]' >&2
     exit 3
     ;;
 esac
