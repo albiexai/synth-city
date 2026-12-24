@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **With required sign-in, a refused terminal says why.** An unusable ticket on a bridge terminal, and ended access or a page of another origin on the Supervisor terminal, now close with their code and reason. A browser saw only a dropped connection. With sign-in optional or off, the answers are unchanged. [#2872](https://github.com/albiexai/synth-city/issues/2872)
 - **A campaign's excluded label now matches in any capitals.** With `-label:hold`, an issue labelled `Hold` is no longer counted, as GitHub ignores the case of a label name. [#2919](https://github.com/albiexai/synth-city/issues/2919)
 - **Finalizing a merged item that has no pull request is refused cleanly.** The operator and Leader requests answer `finalize_merged_pr_required` instead of an internal error, read nothing from GitHub and keep no operation id. [#2889](https://github.com/albiexai/synth-city/issues/2889)
 - **The web Supervisor terminal clears an old "Live output is unavailable" banner.** When live output returns, each open viewer gets the current screen and then the live output. A failed or cancelled attach no longer leaves the stream open without output. [#2588](https://github.com/albiexai/synth-city/issues/2588)

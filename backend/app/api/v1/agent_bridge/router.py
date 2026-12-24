@@ -31,6 +31,7 @@ from app.services.agent_bridge.terminal_access import (
     allow_legacy_terminal,
     authorize_terminal_ticket,
     close_not_local,
+    close_refused,
     refuse_supervisor_pane,
     discovered_pane,
     require_preview_pane_id,
@@ -414,7 +415,7 @@ async def session_terminal(
     token = token_from_protocol_header(websocket.headers.get("sec-websocket-protocol", ""))
     grant = _terminal_tokens.consume_grant(token, target, mode) if mode in ("readonly", "interactive") else None
     if grant is None:
-        await websocket.close(code=access_revocation.AUTHORITY_ENDED, reason="Invalid or expired token")
+        await close_refused(websocket, token, access_revocation.AUTHORITY_ENDED, "Invalid or expired token")
         return
     if refused_as_not_local(grant.principal, websocket):
         await close_not_local(websocket, token)
