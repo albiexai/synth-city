@@ -539,6 +539,29 @@ class GithubMilestoneWait(Base):
     repository: Mapped[str | None] = mapped_column(String)
 
 
+class CampaignBacklogReading(Base):
+    """#2798: the last complete reading of a campaign's selection in one repository scope, for display only.
+
+    ``campaign_key`` is the campaign id, or 0 for a team without a campaign record, so a finished campaign keeps its
+    reading. ``observed_at`` belongs to ``issues``; ``attempted_at`` belongs to ``outcome`` and ``missing``.
+    """
+
+    __tablename__ = "campaign_backlog_readings"
+    __table_args__ = (UniqueConstraint("scope_id", "campaign_key", name="uix_campaign_reading_scope_campaign"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scope_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("team_github_scopes.id", ondelete="CASCADE"), nullable=False,
+    )
+    campaign_key: Mapped[int] = mapped_column(Integer, nullable=False)
+    target: Mapped[str] = mapped_column(Text, nullable=False)
+    issues: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    attempted_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    outcome: Mapped[str] = mapped_column(String, nullable=False)
+    missing: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
 class GithubIssueClosure(Base):
     """Durable post-merge closure of one already-delivered work item."""
 
