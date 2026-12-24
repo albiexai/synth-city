@@ -472,3 +472,55 @@ def test_the_command_reports_malformed_executed_lines(tmp_path):
     path.write_text(path.read_text(encoding="utf-8") + "not json\n", encoding="utf-8")
     done = _run(tmp_path)
     assert done.returncode != 0 and "is not JSON" in done.stdout
+
+
+SAMPLE_TESTS = """import os
+import pytest
+
+CASE = os.environ["SHARD_CASE"]
+
+
+@pytest.fixture(scope="session")
+def session_resource():
+    yield
+    if CASE == "dies after the last test":
+        os._exit(1)
+
+
+def test_one(session_resource):
+    pass
+
+
+def test_two():
+    if CASE == "dies in a test":
+        os._exit(1)
+"""
+SAMPLE_GUARD = """import os
+
+
+def pytest_sessionfinish(session):
+    if os.environ["SHARD_CASE"] == "run guard" and hasattr(session.config, "workerinput"):
+        session.exitstatus = 1
+        print("stray child processes left by this test run: sleep pid 1")
+"""
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("case,expected,said", [
+    ("clean", 0, ""),
+    ("dies in a test", 3, "a test worker died"),
+    ("dies after the last test", 3, "a test worker died"),   # xdist alone exits 0 here
+    ("run guard", 1, "stray child processes left by this test run"),
+])
+def test_a_run_on_several_processes_fails_on_a_dead_worker_or_a_run_guard(tmp_path, case, expected, said):
+    (tmp_path / "test_sample.py").write_text(SAMPLE_TESTS, encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(SAMPLE_GUARD, encoding="utf-8")
+    env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(ROOT / "backend"), "SHARD_CASE": case}
+    done = subprocess.run(   # xdist replaces a dead worker by default; the run must fail all the same
+        [sys.executable, "-m", "pytest", "test_sample.py", "-n", "2", "-p", "tests.ci_shard_identity",
+         "--identity-out=executed.jsonl", "-p", "no:cacheprovider", "--rootdir", str(tmp_path)],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert done.returncode == expected, done.stdout + done.stderr
+    assert said in done.stdout
+    assert (tmp_path / "executed.jsonl").is_file()

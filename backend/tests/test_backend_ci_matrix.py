@@ -158,6 +158,8 @@ def _prepare_local_shard_workflow(tmp_path):
         "        raise TimeoutError('operation did not respond')\n"
         "    return case\n"
         "def test_operation(scenario):\n"
+        "    if scenario == 'crash':\n"
+        "        os._exit(1)\n"
         "    if scenario == 'registered':\n"
         "        raise TimeoutError('operation did not respond')\n"
         "    if scenario == 'unmatched':\n"
@@ -207,14 +209,15 @@ def _run_local_gate(root, fixture):
 
 @pytest.mark.invariant
 def test_producer_and_aggregate_agree_on_pytest_failures(tmp_path_factory):
-    cases = [("registered", 0), ("unmatched", 1), ("fixture", 1)]
-    for case, expected in cases:
+    # A dead worker in the one registered test: the known-flake entry must not hide it (#2781).
+    cases = [("registered", 0, 0), ("unmatched", 1, 1), ("fixture", 1, 1), ("crash", 3, 1)]
+    for case, expected, gated in cases:
         tmp_path = tmp_path_factory.mktemp("shard-workflow")
         workflow = _prepare_local_shard_workflow(tmp_path)
         producer = _run_local_shard(tmp_path, workflow, case, attempt=1)
         assert producer.returncode == expected, producer.stdout + producer.stderr
         gate = _run_local_gate(tmp_path, workflow)
-        assert gate.returncode == expected, gate.stdout + gate.stderr
+        assert gate.returncode == gated, gate.stdout + gate.stderr
 
 
 @pytest.mark.invariant
