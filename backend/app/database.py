@@ -1845,6 +1845,11 @@ async def init_db() -> None:
         async with engine.begin() as conn:
             await install_slot_change_coverage(conn)
         complete_reference_upgrade(phase.database, phase.records, home=phase.home, ops=phase.ops)
+        # Every start, not once: v4.6.1 may have worked on this database after a downgrade (#2695).
+        from app.services.start_evidence import record_existing_starts
+
+        async with AsyncSession(engine) as db, db.begin():
+            await record_existing_starts(db)
         if settings.database_url.startswith("sqlite"):
             from app.services.github_terminal_revision_service import supersede_stale_revisions_at_upgrade
 
