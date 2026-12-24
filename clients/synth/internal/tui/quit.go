@@ -81,8 +81,14 @@ func (m *model) quit() tea.Cmd {
 	return tea.Quit
 }
 
-// takesText is true while the finder is open: it takes every key as text, q included.
-func (m *model) takesText() bool { return m.search != nil && !m.overlayHidden }
+// takesText is true while the finder is open or a local code is typed: each
+// takes every key as text, q included.
+func (m *model) takesText() bool {
+	if m.signIn != nil {
+		return m.signIn.phase == "local"
+	}
+	return m.search != nil && !m.overlayHidden
+}
 
 // quitKey answers the confirmation. y and Enter quit; any other key closes it and does nothing else.
 func (m *model) quitKey(key string) tea.Cmd {

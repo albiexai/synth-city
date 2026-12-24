@@ -910,9 +910,11 @@ async def test_factory_gets_do_not_write_or_call_runtime_mutations(factory_clien
     monkeypatch.setattr(discovery, "discover_agent_sessions", forbidden)
     monkeypatch.setattr(discovery, "capture_pane_preview", forbidden)
     for provider in projection.get_providers():
-        monkeypatch.setattr(provider, "get_status", forbidden)
-        monkeypatch.setattr(provider, "get_version", forbidden)
-        monkeypatch.setattr(provider, "build_spawn_command", forbidden)
+        # Patch the class. Undoing a patch of the shared instance leaves an instance attribute there, which
+        # hides every later class patch in the same process (#2781).
+        monkeypatch.setattr(type(provider), "get_status", forbidden)
+        monkeypatch.setattr(type(provider), "get_version", forbidden)
+        monkeypatch.setattr(type(provider), "build_spawn_command", forbidden)
     for name in ("send_message", "register_session"):
         monkeypatch.setattr(agent_mail_service, name, AsyncMock(side_effect=forbidden))
     monkeypatch.setattr(github_dispatch_service, "prepare_attempt", AsyncMock(side_effect=forbidden))
