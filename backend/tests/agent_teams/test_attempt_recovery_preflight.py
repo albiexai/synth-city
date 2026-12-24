@@ -191,6 +191,7 @@ def _run_preflight(
     authenticated: bool = False,
     signin: bool | None = None,
     key_mode: int = 0o600,
+    factory_key: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     fixture_dir, _ = _fixtures(tmp_path)
     (fixture_dir / "team.json").write_text(json.dumps(team))
@@ -208,7 +209,7 @@ def _run_preflight(
         """#!/usr/bin/env bash
 set -euo pipefail
 url=${!#}
-if [[ ${PREFLIGHT_AUTHENTICATED:-} == yes ]]; then
+if [[ ${PREFLIGHT_AUTHENTICATED:-} == yes && $url != *:8000/health && $url != */auth/status ]]; then
   [[ " $* " == *" --header @- "* ]] || exit 22
   IFS= read -r one_header
   [[ $one_header == "X-Synth-City-Operator-Token: fixture-operator-key" ]] || exit 22
@@ -239,8 +240,10 @@ cat "$PREFLIGHT_FIXTURE_DIR/$file"
         key_file.write_text("fixture-operator-key\n")
         key_file.chmod(key_mode)
         key_arguments = ["--operator-token-file", str(key_file)]
-    elif signin:
+    elif signin or factory_key:
         env["SYNTH_CITY_OPERATOR_TOKEN"] = "fixture-operator-key"  # no longer read
+        if factory_key:
+            env["PREFLIGHT_AUTHENTICATED"] = "yes"  # protected reads need the key although sign-in is off
     return subprocess.run(
         [str(PREFLIGHT), *key_arguments, "http://127.0.0.1:8000", "2", "1", "23"],
         cwd=REPO_ROOT,
@@ -261,14 +264,18 @@ def test_preflight_sends_operator_key_on_reads_and_uses_protected_health_details
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("given", ["environment only", "file open to others"])
-def test_preflight_with_sign_in_on_takes_the_key_only_from_a_protected_file(tmp_path: Path, given: str) -> None:
+@pytest.mark.parametrize("given", ["environment only", "file open to others", "factory key with sign-in off"])
+def test_preflight_takes_the_key_only_from_a_protected_file(tmp_path: Path, given: str) -> None:
     _, team = _fixtures(tmp_path / "source")
     with_file = given == "file open to others"
 
-    result = _run_preflight(tmp_path / "run", team, authenticated=with_file, signin=True, key_mode=0o644)
+    signin = given != "factory key with sign-in off"
 
-    assert result.returncode == 64 and result.stdout == ""
+    result = _run_preflight(
+        tmp_path / "run", team, authenticated=with_file, signin=signin, key_mode=0o644, factory_key=not signin
+    )
+
+    assert result.returncode == (64 if signin else 22) and result.stdout == ""
     assert ("mode 600" if with_file else "--operator-token-file") in result.stderr
     assert "fixture-operator-key" not in result.stderr
 

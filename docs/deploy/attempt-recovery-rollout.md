@@ -80,10 +80,10 @@ scripts/attempt-recovery-preflight.sh \
   23
 ```
 
-With sign-in on, the command needs the operator key. Put it on one line in a file with mode 600, readable by the
+With sign-in on, or when the factory has an operator key, the command needs that key. Put it on one line in a file with mode 600, readable by the
 person who runs the preflight, and add `--operator-token-file <file>`. The script reads that file itself and does not
-read `SYNTH_CITY_OPERATOR_TOKEN`. Without the file it stops before it reads anything protected. With sign-in off, no
-file is needed. Remove a file that you made only for this run.
+read `SYNTH_CITY_OPERATOR_TOKEN`. With sign-in on and no file it stops before it reads anything protected. No file is
+needed only when sign-in is off and the factory has no operator key. Remove a file that you made only for this run.
 
 The command must report autonomy and continuation off, the expected item/PR identity, a
 preserved workspace, finite caps, at least one fresh authenticated MCP registration for the

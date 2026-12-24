@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -32,6 +33,7 @@ class Stub:
         self.requests: list[tuple[str, str, bool]] = []  # method, path, whether the key was sent
         self.signin = True
         self.broken: set[str] = set()
+        self.cut_off: set[str] = set()  # the answer ends before its announced length
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -49,7 +51,7 @@ class Stub:
                     status, body = (500 if path in stub.broken else 200), {"autonomy_enabled": False, "slots": []}
                 data = json.dumps(body).encode()
                 self.send_response(status)
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Length", str(len(data) + (5 if path in stub.cut_off else 0)))
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -95,15 +97,19 @@ def _productctl(tmp_path, monkeypatch, stub, command):
     return 0
 
 
-@pytest.mark.parametrize("key,problem", [(KEY, None), (None, "no operator key"), ("synthetic-wrong-key", "refused")])
+@pytest.mark.parametrize("key,signin,problem", [
+    (KEY, True, None), (None, True, "no operator key"), ("", True, "no operator key"),
+    ("synthetic-wrong-key", True, "refused"), ("", False, None),  # a factory without a key, as before
+])
 def test_productctl_sends_the_key_from_the_settings_file_and_says_when_it_is_unusable(
-        tmp_path, monkeypatch, stub, key, problem):
+        tmp_path, monkeypatch, stub, key, signin, problem):
+    stub.signin = signin
     _settings(tmp_path, key)
 
     result = _productctl(tmp_path, monkeypatch, stub, "pause")
 
     if problem is None:
-        assert result == 0 and stub.requests == [("PATCH", "/api/v1/agent-teams/presets/1", True)]
+        assert result == 0 and stub.requests == [("PATCH", "/api/v1/agent-teams/presets/1", key == KEY)]
     else:
         assert problem in result and "synthetic-wrong-key" not in result
 
@@ -169,7 +175,7 @@ SUPERVISORS = [(_team_supervisor, "supervision_URLError"), (_product_supervisor,
 
 
 @pytest.mark.parametrize("supervise,controller_gone", SUPERVISORS)
-@pytest.mark.parametrize("key,armed", [(None, True), ("synthetic-wrong-key", True), (None, False)])
+@pytest.mark.parametrize("key,armed", [(None, True), ("", True), ("synthetic-wrong-key", True), (None, False)])
 def test_a_supervisor_without_a_usable_key_freezes_an_armed_team_and_records_autonomy_unverified(
         tmp_path, monkeypatch, stub, capsys, supervise, controller_gone, key, armed):
     recorded = supervise(tmp_path, monkeypatch, stub.url, key, armed)
@@ -178,6 +184,18 @@ def test_a_supervisor_without_a_usable_key_freezes_an_armed_team_and_records_aut
     assert ("GET", "/health", False) in stub.requests  # liveness needs no key
     said = capsys.readouterr()
     assert "operator key" in said.err and "synthetic-wrong-key" not in said.out + said.err
+
+
+@pytest.mark.parametrize("supervise,controller_gone", SUPERVISORS)
+def test_a_supervisor_with_an_empty_key_and_sign_in_off_works_as_before(
+        tmp_path, monkeypatch, stub, capsys, supervise, controller_gone):
+    stub.signin = False
+
+    recorded = supervise(tmp_path, monkeypatch, stub.url, "", True)
+
+    assert (recorded or ("",))[0] != "operator_key_unavailable"
+    assert any(path.startswith("/api/v1/agent-teams/presets/") for _, path, _ in stub.requests)
+    assert "operator key" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("supervise,controller_gone", SUPERVISORS)
@@ -196,32 +214,53 @@ def _key_file(tmp_path, text=KEY + "\n", mode=0o600):
     return path
 
 
-def _commands_api(stub, *arguments, base_url=None):
-    env = {name: value for name, value in os.environ.items() if name.lower() not in ("http_proxy", "no_proxy")}
-    env["BASE_URL"] = base_url or stub.url + "/api/v1"
+def _commands_api(stub, *arguments, base_url=None, bash=("bash",), extra=None):
+    env = {name: value for name, value in os.environ.items()
+           if name.lower() not in ("http_proxy", "no_proxy", "curl_home", "xdg_config_home")}
+    env.update(extra or {}, BASE_URL=base_url or stub.url + "/api/v1")
     if arguments:
         env["http_proxy"] = "http://127.0.0.1:9"  # a request with the key must not go to a proxy
     # -x: a trace must not print the key either.
-    return subprocess.run(["bash", "-x", str(ROOT / "backend" / "test_commands_api.sh"), *arguments],
+    return subprocess.run([*bash, "-x", str(ROOT / "backend" / "test_commands_api.sh"), *arguments],
                           env=env, capture_output=True, text=True, timeout=60)
 
 
-@pytest.mark.parametrize("signin,with_file", [(True, True), (True, False), (False, False)])
+@pytest.mark.parametrize("signin,with_file", [(True, True), (True, False), (False, False), (None, False)])
 def test_the_commands_api_script_needs_the_key_file_only_when_sign_in_is_on(tmp_path, stub, signin, with_file):
-    stub.signin = signin
+    stub.signin = bool(signin)
+    if signin is None:  # unreadable: what did arrive says "off", but the request failed
+        stub.cut_off = {"/api/v1/auth/status"}
+    (tmp_path / ".curlrc").write_text("verbose\n")  # it would print the key header if curl read it
 
-    result = _commands_api(stub, *(["--operator-token-file", str(_key_file(tmp_path))] if with_file else []))
+    result = _commands_api(stub, *(["--operator-token-file", str(_key_file(tmp_path))] if with_file else []),
+                           extra={"HOME": str(tmp_path)})
 
     protected = [keyed for _, path, keyed in stub.requests if path.startswith("/api/v1/commands")]
     assert KEY not in result.stdout + result.stderr
-    if signin and not with_file:
+    if signin is None:
+        assert result.returncode != 0 and "could not read" in result.stderr and protected == []
+    elif signin and not with_file:
         assert result.returncode != 0 and "--operator-token-file" in result.stderr and protected == []
     else:
         assert result.returncode == 0, result.stderr
         assert protected and set(protected) == {with_file}
 
 
-@pytest.mark.parametrize("problem", ["open mode", "link", "missing", "empty", "two lines", "plain http elsewhere"])
+@pytest.mark.parametrize("bash,extra", [(("bash",), {"operator_token": "exported"}), (("bash", "-a"), {})])
+def test_the_key_never_reaches_a_child_process(tmp_path, stub, bash, extra):
+    seen = tmp_path / "seen-by-curl"
+    (tmp_path / "curl").write_text(f'#!/bin/sh\n{{ env; echo "$@"; }} >> "{seen}"\nexec {shutil.which("curl")} "$@"\n')
+    (tmp_path / "curl").chmod(0o755)
+
+    result = _commands_api(stub, "--operator-token-file", str(_key_file(tmp_path)), bash=bash, extra={
+        **extra, "PATH": f"{tmp_path}:{os.environ['PATH']}", "no_proxy": "factory.invalid"})
+
+    assert result.returncode == 0 and KEY not in seen.read_text()
+    assert "::1,factory.invalid" in seen.read_text()  # the person's own proxy exceptions are kept
+
+
+@pytest.mark.parametrize("problem", ["open mode", "link", "missing", "empty", "two lines", "plain http elsewhere",
+                                     "a name that starts like loopback"])
 def test_an_unsafe_key_file_or_address_is_refused_before_any_request(tmp_path, stub, problem):
     path, base_url = _key_file(tmp_path), None
     if problem == "open mode":
@@ -234,7 +273,7 @@ def test_an_unsafe_key_file_or_address_is_refused_before_any_request(tmp_path, s
     elif problem in ("empty", "two lines"):
         path = _key_file(tmp_path, "" if problem == "empty" else f"{KEY}\nsecond\n")
     else:
-        base_url = "http://192.0.2.1:9/api/v1"
+        base_url = ("http://192.0.2.1:9" if problem == "plain http elsewhere" else "http://127.0.0.1.invalid") + "/api/v1"
 
     result = _commands_api(stub, "--operator-token-file", str(path), base_url=base_url)
 
