@@ -184,6 +184,19 @@ def test_a_link_and_the_mark_hold_when_one_of_them_is_undone():
     assert [item.blocker.number for item in chain.outside] == [90, 91]
 
 
+def test_a_reopened_delivered_blocker_holds_without_an_evaluation():
+    reopened, open_again = link(1, "open", "REOPENED"), link(2, "open")
+    outside = link(90, "open", "REOPENED")
+    chain = build_chain([issue(1, done=True), issue(2, done=True), issue(3, reopened, open_again, outside)], [])
+    assert station(chain, 3).waits_for == (1,)
+    assert [(item.blocker.number, item.reason) for item in chain.outside] == [(90, "blocked")]
+
+
+@pytest.mark.parametrize("issues", [[], [issue(1, 2), issue(2, 1)]], ids=["empty", "all_in_a_cycle"])
+def test_without_lane_labels_there_is_one_lane(issues):
+    assert build_chain(issues, []).lanes == ("Other",)
+
+
 def test_unread_links_and_unknown_blockers_stay_visible():
     unreadable_mark = decision(4, mark_event_id=7)
     read_mark = decision(5, (link(90), "blocked", True), mark_event_id=7)
