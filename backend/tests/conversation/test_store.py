@@ -5,9 +5,11 @@ import traceback
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.ext.asyncio import AsyncConnection
 
-from app.models.database import ConversationConfirmation, ConversationLink, ConversationMessage, ConversationPart
+from app.models.database import (
+    ConversationConfirmation, ConversationLink, ConversationMessage, ConversationPart, MailExternalActor)
 from app.services.conversation import channels, signals, store
 from tests.conversation.conftest import ACTOR, NOW, link
 
@@ -20,6 +22,12 @@ async def receive(db, link_id=1, **columns):
     """One stored message of the owner, in the caller's transaction."""
     return await store.add_message(db, await db.get(ConversationLink, link_id), now=NOW, **{
         "direction": "in", "speaker": "owner", "kind": "text", "state": "waiting", "body": WORDS, **columns})
+
+
+def assert_no_words_logged(caplog):
+    for record in caplog.records:
+        error = traceback.format_exception(record.exc_info[1]) if record.exc_info else []
+        assert WORDS not in " ".join([record.getMessage(), repr(record.args), *error])
 
 
 @pytest.mark.parametrize("second, allowed", [
@@ -58,15 +66,22 @@ async def test_same_external_id_is_stored_once(sessions, column):
     async with sessions.begin() as db:
         for columns in ({column: "synthetic-1"}, {}, {}):
             await receive(db, **columns)
-    async with sessions() as db:
-        with pytest.raises(IntegrityError):
+    async with sessions.begin() as db:
+        with pytest.raises(store.MessageExists):
             await receive(db, **{column: "synthetic-1"})
+        assert (await receive(db, **{column: "synthetic-2"})).seq == 4
 
 
 async def test_same_id_in_another_chat_is_another_message(sessions):
     async with sessions.begin() as db:
+        db.add(MailExternalActor(id=8, actor_key="chat-2", display_name="Second", token_hash="y"))
+        await db.flush()
+        db.add(link(3, actor_id=8))
         for number in (1, 2):
             await receive(db, number, external_message_id="1.1")
+        await db.flush()
+        for number in (1, 3):  # a reply key belongs to one Supervisor
+            await receive(db, number, idempotency_key="key")
 
 
 async def test_receipt_order_across_two_conversations(sessions):
@@ -166,12 +181,59 @@ async def test_no_text_in_driver_logs(sessions, caplog):
         await receive(db, external_message_id="1.1")
     async with sessions() as db:
         assert (await store.next_waiting(db, ACTOR)).body == WORDS
-        with pytest.raises(IntegrityError) as refused:
+        with pytest.raises(store.MessageExists) as refused:
             await receive(db, external_message_id="1.1")
     assert WORDS not in "".join(traceback.format_exception(refused.value))
-    for record in caplog.records:
-        error = traceback.format_exception(record.exc_info[1]) if record.exc_info else []
-        assert WORDS not in " ".join([record.getMessage(), repr(record.args), *error])
+    assert_no_words_logged(caplog)
+
+
+@pytest.mark.parametrize("columns, reaches_the_database", [
+    ({"kind": None}, False), ({"state": None}, False), ({"body": [WORDS]}, False), ({"body": WORDS.encode()}, False),
+    ({"body": b""}, False),
+    ({"content_kind": None}, True),  # PostgreSQL prints the whole row
+    ({}, True),  # the driver's error is made here, because hosted CI has no PostgreSQL
+], ids=["kind", "state", "list", "bytes", "empty", "database", "driver"])
+async def test_refused_write_has_no_text(sessions, caplog, monkeypatch, columns, reaches_the_database):
+    caplog.set_level(logging.DEBUG)
+    scalar, inserts = AsyncConnection.scalar, []
+
+    async def watched(connection, statement, *args, **kwargs):
+        if statement.is_insert:
+            inserts.append(statement)
+            if not columns:
+                raise DBAPIError("INSERT", {}, Exception(f"invalid input for query argument $9: '{WORDS}'"))
+        return await scalar(connection, statement, *args, **kwargs)
+
+    async with sessions.begin() as db:
+        linked = await db.get(ConversationLink, 1)  # stays loaded, so only add_message can cause a flush
+        first = await receive(db)
+        # Text that the caller has not written yet. The database cannot store it, so a flush would quote it.
+        pending = ConversationConfirmation(
+            message_id=first.id, state="open", action=[WORDS], target=WORDS, created_at=NOW)
+        db.add(pending)
+        db.sync_session.autoflush = True
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncConnection, "scalar", watched)
+            with pytest.raises(store.MessageNotStored) as refused:
+                await receive(db, **columns)
+        assert bool(inserts) is reaches_the_database
+        # Not even hidden behind the error, where a logger can find it.
+        assert refused.value.__context__ is None and refused.value.__cause__ is None
+        assert WORDS not in "".join(traceback.format_exception(refused.value)) + repr(refused.value)
+        assert (await receive(db)).seq == 2  # the transaction goes on
+        assert pending in db.new and linked in db
+        db.expunge(pending)
+    async with sessions() as db:
+        assert (await db.scalars(select(ConversationMessage.seq).order_by(ConversationMessage.id))).all() == [1, 2]
+    assert_no_words_logged(caplog)
+
+
+async def test_characters_that_the_database_cannot_store_are_replaced(sessions):
+    """Half an emoji and NUL. One for one, so that the positions of the parts stay right."""
+    async with sessions.begin() as db:
+        stored = (await receive(db, body="a\ud83d\ud83d b\0 c\ude00 \U0001f600\n")).id
+    async with sessions() as db:
+        assert (await db.get_one(ConversationMessage, stored)).body == "a\ufffd\ufffd b\ufffd c\ufffd \U0001f600\n"
 
 
 async def test_nothing_is_set_up_until_it_registers(monkeypatch):
