@@ -106,6 +106,7 @@ type Work struct {
 	IssueNumber, PR                                                           int64 // PR is zero when the item has no valid pull request.
 	Title, Category, Team, Repository, Owner, Waiting, Actor, Status, Session string
 	RawCategory                                                               string // set only when the controller sent a category this client does not know; Category is then "unknown"
+	Reason                                                                    string // the controller's code for the wait
 }
 
 // Plain neutralizes control characters (including bidi controls) in a single
