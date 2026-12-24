@@ -61,7 +61,7 @@ func selectablePage(t *testing.T) (*model, *workLists, func()) {
 func TestCampaignPageSelectionKeys(t *testing.T) {
 	m, _, _ := selectablePage(t)
 	wantChosen(t, "open", m.view(), "Needs you", "First need")
-	assertText(t, m.view(), []string{"Waiting for input", "No issue", "↑/↓ select  Tab pane  r reload  Esc back"}, nil)
+	assertText(t, m.view(), []string{"Waiting for input", "No issue", "↑/↓ select  Tab pane  Enter open  i issue  L agent  r reload  ? help  Esc back"}, nil)
 	for i, step := range []struct{ key, pane, row string }{
 		{"down", "Needs you", "Second need"}, // the row without an issue is skipped
 		{"down", "Needs you", "Second need"},
@@ -243,7 +243,7 @@ func TestCampaignPageWithoutIssueRowsHasNoSelection(t *testing.T) {
 	c.progress = []factory.CampaignProgress{{Team: factory.Team{ID: 1}, ID: 10, Status: "active", BacklogKnown: true, Next: []factory.QueuedIssue{}}}
 	m.receiveCampaigns(m.key("p", epoch)().(campaignResult), epoch)
 	before := m.view()
-	assertText(t, before, []string{"Waiting for input", "Nothing is queued.", "r reload  Esc back"}, []string{"▶", "┃", "select", "Tab pane"})
+	assertText(t, before, []string{"Waiting for input", "Nothing is queued.", "r reload  ? help  Esc back"}, []string{"▶", "┃", "select", "Tab pane"})
 	for _, key := range []string{"tab", "shift+tab", "up", "down", "j", "k"} {
 		m.key(key, epoch)
 	}
