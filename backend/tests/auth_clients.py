@@ -17,7 +17,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app import database, main
 from app.config import settings
-from app.models.database import AgentTeamSlot, FactoryUser, MailAgentSession, MailTeamMember, TeamDirector
+from app.models.database import AgentTeamSlot, FactoryUser, MailAgentSession, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from app.utils import peer_process
@@ -101,18 +101,16 @@ def _made_up_pane_is_alive(real):
 
 @asynccontextmanager
 async def agent(app, db, *, slot_id):
-    """An agent's Mail token, bound to this slot by a live pane. It carries no user credential."""
+    """An agent's Mail token, bound to this slot by a live pane. It carries no user credential.
+
+    It is a new session of the slot's own Mail member, so it reads the Mail sent to the slot.
+    """
     slot = await db.get_one(AgentTeamSlot, slot_id)
-    name = f"auth-client-{next(_serial)}"
-    mate = MailTeamMember(
-        identity_key=name, display_name=slot.display_name, repo_id=slot.repo_id, repo_path=slot.repo_path,
-        repo_name=slot.repo_name, team_preset_id=slot.preset_id, team_slot_id=slot.id, role=slot.role,
-    )
-    db.add(mate)
-    await db.flush()
+    mate = await agent_mail_service.get_or_create_slot_member(db, slot)
     token = token_urlsafe(32)
     db.add(MailAgentSession(
-        member_id=mate.id, source="mcp", session_key=name, team_preset_id=slot.preset_id, team_slot_id=slot.id,
+        member_id=mate.id, source="mcp", session_key=f"auth-client-{next(_serial)}", team_preset_id=slot.preset_id,
+        team_slot_id=slot.id,
         capability_token_hash=agent_mail_service.hash_capability_token(token),
         bound_pane_pid=_PANE[0], bound_pane_proc_start=_PANE[1],
     ))
