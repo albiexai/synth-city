@@ -1007,7 +1007,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case agentDetached:
 		if m.agents == msg.picker {
 			m.agents.err = nil
-			if msg.err != nil {
+			if errors.Is(msg.err, factory.ErrTerminalRefused) {
+				m.agents.err = factory.ErrTerminalRefused // also ends a session, so no "Attach failed"
+			} else if msg.err != nil {
 				m.agents.err = fmt.Errorf("Attach failed: %w", msg.err)
 			}
 		}

@@ -68,6 +68,9 @@
     "backend/app/services/providers/pi_cli.py": "imported by tests/upgrade",
     "backend/app/api/v1/router.py": "imported by tests/upgrade",
     "backend/app/utils/path_utils.py": "imported by tests/upgrade",
+    "backend/app/cli/doctor.py": "imported by tests/upgrade",
+    "backend/app/cli/upgrade_check.py": "imported by tests/upgrade",
+    "backend/app/services/supervisor_sessions/tmux.py": "imported by tests/upgrade",
     "backend/app/services/public_url.py": "imported by the upgrade code",
     "backend/app/services/user_sessions.py": "imported by the upgrade code",
     "backend/app/api/v1/agent_teams.py": "imported by tests/agent_mail/test_api.py, which an upgrade test imports",
@@ -129,6 +132,7 @@
     "LICENSE": "licence text"
   },
   "project_wide": {
+    "tests/upgrade/test_upgrade_check.py": "reads scripts/synth-city and the v4.6.1 source",
     "tests/upgrade/test_opaque_constants.py": "the opaque-constants check",
     "tests/upgrade/test_database_startup.py": "reads current files: scripts/dev.sh and the service file, through the startup harness",
     "tests/upgrade/test_home_startup.py": "reads current files: scripts/install.sh and the startup harness files",
