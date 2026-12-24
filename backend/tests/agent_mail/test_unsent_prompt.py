@@ -2,7 +2,8 @@
 
 The screens in tests/fixtures/native_screens are real idle captures (Claude Code 2.1.292, Codex 0.159.2).
 The *unsent* and *in-history* screens are DERIVED from them: the wake text is inserted into the input box,
-wrapped as the real box wraps. They are not live captures of an unsent prompt.
+wrapped as the real box wraps. They are not live captures of an unsent prompt. The Codex 0.180.0 screen below is
+the bottom of a live capture with the wake text typed and not sent (#2725), in a session that reached no model.
 """
 import inspect
 import subprocess
@@ -25,6 +26,21 @@ CLAUDE_UNSENT = screen("claude-unsent-wake-prompt.txt")
 CODEX_UNSENT = screen("codex-unsent-wake-prompt.txt")
 CLAUDE_IDLE = screen("claude-idle-after-declined-question.txt")
 CODEX_IDLE = screen("codex-idle-prompt.txt")
+
+# Codex 0.180.0: a rule above and below the composer, the footer directly under it, then a warning line.
+_RULE = "─" * 120
+_WARNING = " " * 95 + "⚠ 1 warning · f2 to view"
+_FOOTER = "  synthetic default · ~/work"
+_BOX = "\n".join([
+    "", _RULE,
+    "› Albiex Synth City Agent Mail: call `synth_city_check_inbox(unread_only=False)` now. Read task and review messages.",
+    "  Then answer pending context requests and handoffs. After Mail handling, continue your current unfinished authorized",
+    "  task. An empty inbox does not mean the assignment is complete. Check the current assignment before you declare idle.",
+    "  Respect the factory pause, HOLD, ownership, approval, and review gates. If blocked, report the specific blocker to",
+    "  your Leader. If no authorized work remains, report idle. This wake grants no new authority.",
+])
+CODEX_0180 = "\n".join([_BOX, _RULE, _FOOTER, _WARNING]) + "\n"
+CODEX_0180_NO_WARNING = "\n".join([_BOX, _RULE, _FOOTER]) + "\n"
 
 
 def with_ansi(text: str) -> str:
@@ -163,7 +179,10 @@ def never_typed_text(pane):
     return all("-l" not in call for call in pane.calls)
 
 
-@pytest.mark.parametrize("provider,text", [("claude-code", CLAUDE_UNSENT), ("codex-cli", CODEX_UNSENT)])
+@pytest.mark.parametrize("provider,text", [
+    ("claude-code", CLAUDE_UNSENT), ("codex-cli", CODEX_UNSENT), ("codex-cli", CODEX_0180),
+    ("codex-cli", CODEX_0180_NO_WARNING), ("codex-cli", CODEX_0180.replace("1 warning ·", "3 warnings ·")),
+], ids=["claude", "codex", "codex-0180", "codex-0180-no-warning", "codex-0180-two-or-more-warnings"])
 @pytest.mark.invariant
 def test_an_unsent_prompt_gets_exactly_one_enter_and_no_text(monkeypatch, provider, text):
     pane = FakePane(monkeypatch, [text, text])
@@ -205,12 +224,15 @@ def test_a_different_pane_gets_no_enter(monkeypatch):
     assert pane.keys == []
 
 
+@pytest.mark.parametrize("provider,text", [("claude-code", CLAUDE_UNSENT), ("codex-cli", CODEX_0180)],
+                         ids=["claude", "codex-0180"])
 @pytest.mark.invariant
-def test_a_new_process_in_the_pane_gets_no_enter(monkeypatch):
-    pane = FakePane(monkeypatch, [CLAUDE_UNSENT, CLAUDE_UNSENT])
+def test_a_new_process_in_the_pane_gets_no_enter(monkeypatch, provider, text):
+    pane = FakePane(monkeypatch, [text, text])
     pane.identity = "%8|52000"
+    session = SimpleNamespace(**{**vars(SESSION), "provider": provider})
 
-    assert submit_unsent_wake_prompt(SESSION, pane_start="27") is False
+    assert submit_unsent_wake_prompt(session, pane_start="27") is False
     assert pane.keys == []
 
 
@@ -345,10 +367,25 @@ def test_a_codex_screen_without_an_active_composer_is_not_detected():
     ("output after the box", CODEX_UNSENT.replace("\n\n  GPT-6-Astra", "\n\n• Working\n\n  GPT-6-Astra")),
     ("a footer that is not a status line", CODEX_UNSENT.replace("  GPT-6-Astra high · /home/…  ⚠ 1 warning · f2 to view", "just some text")),
     ("no blank line before the footer", CODEX_UNSENT.replace("\n\n  GPT-6-Astra", "\n  GPT-6-Astra")),
-], ids=["no-footer", "extra-line-after-footer", "output-after-box", "footer-not-a-status-line", "no-blank-before-footer"])
+    ("0.180: output after the warning", CODEX_0180 + "• Ran a command\n"),
+    ("0.180: composer in the scrollback", CODEX_0180 + "\n• Done.\n\n" + _FOOTER + "\n"),
+    ("0.180: unknown line after the footer", CODEX_0180_NO_WARNING + "  press enter to confirm\n"),
+    ("0.180: warning with other words", CODEX_0180.replace("f2 to view", "enter to allow")),
+    ("0.180: warning not right of the footer", CODEX_0180.replace(_WARNING, _WARNING.strip())),
+    ("0.180: two warning lines", CODEX_0180 + _WARNING + "\n"),
+    ("0.180: warning before the footer", "\n".join([_BOX, _RULE, _WARNING, _FOOTER]) + "\n"),
+    ("0.180: no footer", "\n".join([_BOX, _RULE, _WARNING]) + "\n"),
+    ("0.180: output where the rule below is", CODEX_0180.replace("authority.\n" + _RULE, "authority.\n• Done.")),
+    ("0.180: no rule above", CODEX_0180.replace(_RULE + "\n›", "›")),
+    ("0.180: a line between the rule and the composer", CODEX_0180.replace(_RULE + "\n›", _RULE + "\n  menu\n›")),
+    ("0.180: other text", CODEX_0180.replace("Albiex Synth City Agent Mail", "Something else entirely")),
+], ids=["no-footer", "extra-line-after-footer", "output-after-box", "footer-not-a-status-line", "no-blank-before-footer",
+        "0180-output-after", "0180-scrollback", "0180-unknown-line", "0180-other-warning", "0180-warning-at-the-left",
+        "0180-two-warnings", "0180-warning-first", "0180-no-footer", "0180-no-rule-below", "0180-no-rule-above",
+        "0180-line-above", "0180-other-text"])
 @pytest.mark.invariant
 def test_an_incomplete_or_unknown_codex_screen_fails_closed(name, screen_text):
-    assert screen_text != CODEX_UNSENT
+    assert screen_text not in (CODEX_UNSENT, CODEX_0180, CODEX_0180_NO_WARNING)
     assert unsent_wake_prompt_visible("codex-cli", screen_text) is False
 
 
