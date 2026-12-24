@@ -2,6 +2,7 @@
 import base64
 import json
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,11 +16,12 @@ from app.models import factory_schemas as wire
 from app.services import factory_projection_service as projection
 from app.services import shared_read_cache as cache_module
 from app.services.agent_team_campaign_service import AgentTeamCampaignService
+from app.services.agent_team_summary_service import agent_team_summary_service
 from app.services.factory_audit_service import context_key_for
 from app.services.github_dispatch_priority import dispatch_order_key
 from app.services.github_plan_refusal_service import record_plan_refusal
 from app.services.initial_path_wait import InitialPathReason
-from tests.agent_teams.test_agent_team_campaign import fill_cache
+from tests.agent_teams.test_agent_team_campaign import store_readings
 
 NOW = datetime(2026, 9, 30, 12, tzinfo=timezone.utc)
 PRIVATE = "synthetic-private-forbidden"
@@ -157,7 +159,10 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
         "labels": ["albiex-synth-city-ready", "lane:data"], "reason": "waiting_for_builder", "lanes": ["lane:data"],
     }
     async with factory_store.maker() as db:
-        await fill_cache(observed, db, scope_id, projection.github_client)
+        # A fake of the reading job's calls only: a call that is not faked never reaches GitHub.
+        await store_readings(db, SimpleNamespace(
+            list_milestones=projection.github_client.list_milestones, list_milestone_issues=milestone,
+            list_label_issues=label, label_exists=AsyncMock(return_value=True)), every_scope=False)
         summary = await observed.summary(db, team_id)
         assert summary.done_count == 2 and summary.not_started_count == 5
     reads_before = issue_read.await_count
@@ -185,6 +190,60 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
     expire_shared_reads()
     retired = await factory_client.get("/api/v1/factory/work-items", params=params)
     assert retired.status_code == 404 and retired.json()["detail"]["code"] == "resource_not_found"
+
+
+async def stored_campaign(factory_store, monkeypatch, *, status="active"):
+    """A campaign team whose readings the job stored, then fresh service objects and a GitHub that must not be read."""
+    async with factory_store.maker() as db:
+        team = AgentTeamPreset(name="Stored", backlog_milestone="current", autonomy_enabled=True)
+        db.add(team)
+        await db.flush()
+        campaign = Campaign(preset_id=team.id, team_context_key=await context_key_for(db, "team", team.id),
+                            selector="milestone:current", status=status, started_at=NOW.replace(tzinfo=None))
+        db.add_all([campaign, TeamGithubScope(preset_id=team.id, repo_owner="acme", repo_name="stored",
+                                              repo_path="/fake/stored", enabled=True)])
+        await db.commit()
+        team_id, campaign_id = team.id, campaign.id
+        issues = [{"number": number, "title": f"Stored {number}", "state": "open", "labels": []} for number in (1, 2)]
+        await store_readings(db, SimpleNamespace(
+            list_milestones=AsyncMock(return_value=[{"number": 7, "title": "current"}]),
+            list_milestone_issues=AsyncMock(return_value=issues)), every_scope=False)
+    github = AsyncMock(side_effect=AssertionError("a page must not read this campaign from GitHub"))
+    monkeypatch.setattr(projection.campaigns, "members", github)
+    monkeypatch.setattr(projection, "agent_team_campaign_service", AgentTeamCampaignService())
+    monkeypatch.setattr(agent_team_summary_service, "campaign", AgentTeamCampaignService())
+    return team_id, campaign_id, github
+
+
+async def overview_campaign(client, team_id):
+    response = await client.get(f"/api/v1/agent-teams/presets/{team_id}/summary")
+    assert response.status_code == 200, response.text
+    return response.json()["campaign"]
+
+
+@pytest.mark.invariant
+async def test_overview_and_work_answer_from_a_stored_reading(factory_client, factory_store, monkeypatch):
+    team_id, campaign_id, github = await stored_campaign(factory_store, monkeypatch)
+
+    overview = await overview_campaign(factory_client, team_id)
+    work = await get_ok(factory_client, "work-items", campaign_id=campaign_id)
+
+    assert (overview["backlog_state"], overview["in_scope_count"]) == ("available", 2)
+    assert work["campaign"]["in_scope"] == 2
+    assert github.await_count == 0
+
+
+@pytest.mark.invariant
+async def test_a_team_with_only_finished_campaigns_keeps_its_counts(factory_client, factory_store, monkeypatch):
+    team_id, campaign_id, github = await stored_campaign(factory_store, monkeypatch, status="finished")
+
+    overview = await overview_campaign(factory_client, team_id)
+
+    assert (overview["backlog_state"], overview["in_scope_count"]) == ("available", 2)
+    assert github.await_count == 0
+    # The finished campaign itself has no stored reading here: the Work page keeps its GitHub read until #2682.
+    await factory_client.get("/api/v1/factory/work-items", params={"campaign_id": campaign_id})
+    assert github.await_count == 1
 
 
 @pytest.mark.invariant
