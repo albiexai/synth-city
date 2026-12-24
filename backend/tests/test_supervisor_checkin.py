@@ -712,10 +712,28 @@ def test_a_pane_id_that_is_not_an_id_is_never_sent(serve, value):
     assert run(serve(summary=SIGN_IN), env=env)[0] == 2
 
 
+def in_two_parts(cut, pause=0.05, missing=0):
+    """The controller's 409 to a pane, with a pause before byte ``cut`` of its body. ``missing`` bytes never come."""
+    body = json.dumps(SIGN_OFF).encode()
+
+    def send(handler):
+        handler.send_response(409)
+        handler.send_header("Content-Length", str(len(body) + missing))
+        handler.end_headers()
+        for piece in (body[:cut], body[cut:]):
+            handler.wfile.write(piece)
+            handler.wfile.flush()
+            time.sleep(pause)
+
+    return send
+
+
 @pytest.mark.invariant
 @pytest.mark.parametrize("attention", [0, 2])
-def test_a_pane_that_outlives_sign_in_checks_in_as_before(serve, attention):
-    fake = serve(inbox=(409, SIGN_OFF), overview={"counts": {"total": 4, "attention": attention}})
+@pytest.mark.parametrize("cut", [None, 0, 12, 47])
+def test_a_pane_that_outlives_sign_in_checks_in_as_before(serve, attention, cut):
+    refusal = (409, SIGN_OFF) if cut is None else in_two_parts(cut)
+    fake = serve(inbox=refusal, overview={"counts": {"total": 4, "attention": attention}})
     in_pane = run(fake, env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": "101"})
     assert ROUTES["inbox"] in dict(fake.seen)
     assert in_pane == run(fake) and in_pane[0] == (1 if attention else 0) and "skip inbox" in in_pane[1]
@@ -729,6 +747,21 @@ def test_a_pane_that_outlives_sign_in_checks_in_as_before(serve, attention):
 def test_every_other_refusal_of_the_pane_at_the_inbox_is_an_error(serve, status, answer):
     code, out, _ = run(serve(inbox=(status, answer)), env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": "101"})
     assert code == 2 and f"error inbox: HTTP {status}" in out and "skip inbox" not in out
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("refusal", "limits"), [
+    (in_two_parts(12, pause=0.5), {"TIMEOUT_SECONDS": 0.4}),
+    (in_two_parts(12), {"MAX_BYTES": 40}),
+    (in_two_parts(12, missing=1), {}),
+], ids=["too slow", "too large", "incomplete"])
+def test_a_refusal_that_is_not_read_completely_has_no_reason(serve, monkeypatch, refusal, limits):
+    for name, value in limits.items():
+        monkeypatch.setattr(_common, name, value)
+    client = _common.Client(serve(inbox=refusal).url, _common.Redactor())
+    with pytest.raises(_common.StepError, match="^HTTP 409$") as refused:
+        client.get(ROUTES["inbox"])
+    assert refused.value.reason is None
 
 
 @pytest.mark.invariant

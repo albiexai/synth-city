@@ -135,11 +135,25 @@ def supervisor_session(env):
     return value if re.fullmatch(r"[1-9][0-9]{0,18}", value) else None
 
 
-def _reason(refusal):
-    """The controller's code in a refused answer, from one short read. None when there is none."""
+def _body(answer, started):
+    """The whole body, within the limits of size and total time. It can arrive in any number of parts."""
+    chunks, size = [], 0
+    while chunk := answer.read1(8192):
+        size += len(chunk)
+        if size > MAX_BYTES:
+            raise StepError(f"the answer is larger than {MAX_BYTES} bytes")
+        if time.monotonic() - started > TIMEOUT_SECONDS:
+            raise StepError(f"the answer took longer than {TIMEOUT_SECONDS} seconds")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _reason(refusal, started):
+    """The controller's code in a refused answer. None when there is none, or when the answer is not complete."""
     try:
-        return json.loads(refusal.read1(4096))["detail"]
-    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RecursionError):
+        body = _body(refusal, started)
+        return None if refusal.length else json.loads(body)["detail"]  # The standard library accepts a cut body.
+    except (StepError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RecursionError):
         return None
 
 
@@ -165,22 +179,16 @@ class Client:
     def get(self, path, headers=None, params=None):
         url = self.base_url + path + ("?" + urllib.parse.urlencode(params) if params else "")
         request = urllib.request.Request(url, headers=headers or {}, method="GET")
-        started, chunks, size = time.monotonic(), [], 0
+        started = time.monotonic()
         try:
             with self._opener.open(request, timeout=TIMEOUT_SECONDS) as answer:
-                while chunk := answer.read1(8192):
-                    size += len(chunk)
-                    if size > MAX_BYTES:
-                        raise StepError(f"the answer is larger than {MAX_BYTES} bytes")
-                    if time.monotonic() - started > TIMEOUT_SECONDS:
-                        raise StepError(f"the answer took longer than {TIMEOUT_SECONDS} seconds")
-                    chunks.append(chunk)
+                body = _body(answer, started)
         except urllib.error.HTTPError as error:
-            raise StepError(f"HTTP {error.code}", error.code, _reason(error)) from None
+            raise StepError(f"HTTP {error.code}", error.code, _reason(error, started)) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
             raise StepError(self._redact(f"cannot read the answer ({type(error).__name__})")) from None
         try:
-            return self._scrub(json.loads(b"".join(chunks)))
+            return self._scrub(json.loads(body))
         except ValueError:
             raise StepError("the answer is not JSON") from None
 
