@@ -13,7 +13,7 @@ import { deleteBridgeAttachment } from '../src/features/cc-bridge/api'
 import { useTerminal } from '../src/features/cc-bridge/useTerminal'
 import { anonymousApiClient, apiFetch, clearUserSession, getUserSession, isSigningOut, resetRequestTracking, setSigninEnabled, stopSending } from '../src/lib/api'
 import { migrateBrowserStorage, PRODUCT_STORAGE_KEYS } from '../src/lib/browserStorageMigration'
-import { isBlocked, loadsWhenRestored, offerRemembered, sessionToRevoke } from '../src/lib/pageCredential'
+import { isBlocked, loadsWhenRestored, offerRemembered, sessionAnswered, sessionToRevoke, setUserSession, signOutEnded } from '../src/lib/pageCredential'
 import { loadPage } from '../src/lib/pageLoad'
 
 // SI-A10 (#2643): a session that the browser keeps for all tabs. The backend is faked at fetch. The other tab is a change
@@ -141,8 +141,7 @@ describe('tabs that share the remembered session', () => {
     await click('Sign out')
     await waitFor(() => expect(isSigningOut()).toBe(false))
     otherTab('ben-newer')
-    expect(sessionStorage.getItem(OWN.ask)).toBeNull()
-    expect(window.location.search).toBe('?returnTo=%2Fteams') // The end of the sign-out does not move the person again.
+    expect([sessionStorage.getItem(OWN.ask), window.location.search]).toEqual([null, '?returnTo=%2Fteams']) // The end of the sign-out does not move the person again.
     expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeVisible()
     expect(loadPage).not.toHaveBeenCalled()
     expect(screen.queryByRole('alert')).toBeNull()
@@ -254,21 +253,24 @@ describe('the end of a remembered session', () => {
 })
 
 describe('a page that must not send', () => {
-  it.each([['403', () => json(403), OLGA], ['no answer', () => Promise.reject(new Error('down')), ANA], ['401', () => json(401, { detail: 'user_session_invalid' }), OLGA]])('a blocked page only signs out, until the factory confirms it: %s', async (name, answer, who) => {
+  it.each([['403', () => json(403), OLGA], ['no answer', () => Promise.reject(new Error('down')), ANA], ['401', () => json(401, { detail: 'user_session_invalid' }), OLGA], ['403 before the status', () => json(403), OLGA], ['200 before the status', () => json(200), OLGA]])('a blocked page only signs out, until the factory confirms it: %s', async (name, answer, who) => {
     ;(who === OLGA ? sessionStorage : localStorage).setItem(who === OLGA ? OWN.session : REMEMBERED, who)
+    if (name.endsWith('status')) answers['auth/status'] = () => json(500)
     await load()
     refuse('removeItem', (_area, key) => !key.includes('actor'))
     answers['auth/sign-out'] = answer
     if (name === '401') await act(async () => { answers.teams = answer; await apiFetch('teams') }) // This blocks the page. It does not say that the session has ended.
     await click('Sign out')
-    expect(await screen.findByText(/You asked to sign out\. The factory did not confirm it, so/, {}, { timeout: 4_000 })).toBeVisible()
-    act(() => { offerRemembered(false) }) // A status that the page had asked for before it was blocked.
-    answers['auth/sign-out'] = () => json(200)
-    await click('Sign out')
+    if (name.endsWith('status')) await waitFor(() => expect(isSigningOut()).toBe(false)).then(() => { delete answers['auth/status']; return act(() => requestAuthRefresh()) })
+    if (!name.startsWith('200')) {
+      expect(await screen.findByText(/You asked to sign out\. The factory did not confirm it, so/, {}, { timeout: 4_000 })).toBeVisible()
+      act(() => { offerRemembered(false) }) // A status that the page had asked for before it was blocked.
+      answers['auth/sign-out'] = () => json(200)
+      await click('Sign out')
+    }
     expect(await screen.findByText('The factory has ended your session.')).toBeVisible()
     expect(screen.queryByRole('button')).toBeNull()
-    expect(new Set(calls.filter(({ path }) => path === 'auth/sign-out').map(({ credential }) => credential))).toEqual(new Set([who]))
-    expect([loadsWhenRestored(), vi.mocked(loadPage).mock.calls]).toEqual([false, []])
+    expect([new Set(calls.filter(({ path }) => path === 'auth/sign-out').map(({ credential }) => credential)), loadsWhenRestored(), vi.mocked(loadPage).mock.calls]).toEqual([new Set([who]), false, []])
   })
 
   const stops = { works: () => {}, blocked: () => { refuse('removeItem', (_area, key) => !key.includes('actor')); clearOperatorToken() }, 'about to load': stopSending }
@@ -344,19 +346,27 @@ describe('a page that must not send', () => {
     refuse('getItem', (_area, key) => key === OWN.session && ++reads === refused)
     await click('Sign out')
     await waitFor(() => expect(isSigningOut()).toBe(false))
-    expect(calls.filter(({ path }) => path === 'auth/sign-out').map(({ credential }) => credential)).toEqual(revoked)
-    expect([sessionStorage.getItem(OWN.session), sessionStorage.getItem(OWN.ask)]).toEqual(left)
+    expect([calls.filter(({ path }) => path === 'auth/sign-out').map(({ credential }) => credential), sessionStorage.getItem(OWN.session), sessionStorage.getItem(OWN.ask)]).toEqual([revoked, ...left])
   })
 
-  it('does not say "signed out" when it could never read its session', async () => {
+  it.each([null, BEN])('does not say "signed out" when it could never read its session; it can still revoke one that it has stored itself: %s', async (stored) => {
     refuse('getItem', (_area, key) => key === OWN.session)
     answers['auth/status'] = () => json(500)
     await load('/sign-in?reason=signed_out')
     expect(screen.getByText(/The browser did not let this page read .* that session may still be valid\./)).toBeVisible()
     expect(screen.queryByText("You've been signed out")).toBeNull()
+    if (stored) act(() => finishSignin(stored, '/teams', vi.fn()))
     answers = {}
     await act(() => requestAuthRefresh())
-    expect([isBlocked(), screen.queryAllByText(/that session may still be valid\./).length]).toEqual([true, 1])
+    expect([isBlocked(), screen.queryAllByText(/that session may still be valid\./).length]).toEqual([true, stored ? 0 : 1])
+    if (stored) await click('Sign out').then(() => waitFor(() => expect(calls.at(-1)).toEqual({ path: 'auth/sign-out', credential: stored })))
+  })
+
+  it('the answer to a sign-out does not count for the next session', () => {
+    resetAuthState()
+    sessionAnswered(OLGA, true)
+    setUserSession(BEN)
+    expect([getUserSession(), signOutEnded(), sessionToRevoke()]).toEqual([BEN, undefined, BEN])
   })
 
   it('blocks when the old name of the key could not be converted', async () => {

@@ -15,7 +15,6 @@ const LOCK_WAIT_MS = 5_000
 
 /** `remembered` is read only without own entries. Undefined: the browser refused, and this page neither shares nor follows. */
 type Page = { state: 'live' } | { state: 'decided'; own: Own; remembered: string | null | undefined } | { state: 'blocked' }
-export type SignOutAnswer = 'ended' | 'not confirmed'
 
 const START = {
   page: { state: 'live' } as Page,
@@ -26,7 +25,7 @@ const START = {
   // The session this page last read or used and that has not ended, only for the revocation. Null: there is none.
   // Undefined: the browser never let this page read it.
   lastSession: undefined as string | null | undefined,
-  answer: null as SignOutAnswer | null,
+  answered: null as { session: string; ended: boolean } | null,  // The last sign-out. It counts also if the browser kept the entry.
 }
 let my = { ...START }
 /** Only for tests: what loading the page does to this module. */
@@ -125,7 +124,7 @@ export function offerRemembered(offer: boolean): boolean {
   if (!offer) { become({ state: 'live' }); return false }
   if (my.page.state === 'decided') return rememberedChanged()
   const own = readOwn()
-  if (own) my.lastSession = own.session
+  if (own && own.session !== my.answered?.session) my.lastSession = own.session
   if (!own || my.unconfirmed) { block(); return false }
   if (my.decidedBefore && !own.session && !own.key) return true
   my.decidedBefore = true
@@ -138,7 +137,7 @@ export function getUserSession(): string | null {
   const { page } = my
   const session = page.state === 'live' ? readLive('session')
     : page.state === 'decided' ? page.own.session ?? (isEmpty(page.own) ? page.remembered ?? null : null) : null
-  if (session) Object.assign(my, { lastSession: session, answer: null })
+  if (session && session !== my.answered?.session) Object.assign(my, { lastSession: session, answered: null })
   else if (page.state === 'live' && session === null) my.lastSession = null
   return session ?? null
 }
@@ -169,6 +168,7 @@ export function rememberedChanged(): boolean {
 /** Store the session a sign-in returned, in this tab. False: the page is blocked, and the caller ends the session. */
 export function setUserSession(token: string): boolean {
   if (my.page.state !== 'live') return change({ session: token })
+  my.lastSession = token  // The browser may refuse the next read.
   changeLive('session', token)
   return true
 }
@@ -213,11 +213,11 @@ export const setKey = (key: string) => my.page.state === 'live' ? changeLive('ke
 export const clearKey = () => my.page.state === 'live' ? endLive('key') : getKey() !== null && change({ key: null, ask: '1' })
 
 /** What the factory said about the session that this page last used. */
-export function sessionAnswered(answer: SignOutAnswer): void {
-  my.answer = answer
-  if (answer === 'ended') my.lastSession = null
+export function sessionAnswered(session: string, ended: boolean): void {
+  my.answered = { session, ended }
+  if (ended) my.lastSession = null
   become(my.page)
 }
-export const signOutAnswer = () => my.answer
+export const signOutEnded = () => my.answered?.ended
 /** On a blocked page and before the first status: the session that a sign-out can still end at the factory. See `lastSession`. */
 export const sessionToRevoke = () => isBlocked() || my.offered === undefined ? my.lastSession : null
