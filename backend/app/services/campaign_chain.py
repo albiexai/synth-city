@@ -104,6 +104,8 @@ def _judged(issue: ChainIssue, campaign: dict[IssueKey, ChainIssue]) -> Judged:
         inside = campaign.get(key)
         if closed_as in ("NOT_PLANNED", "DUPLICATE"):
             reason = "blocker_cancelled"
+        elif inside and inside.done and blocker.state == "open" and blocker.state_reason == "REOPENED":  # rule 2a
+            reason = "blocker_reopened"
         elif inside.done if inside else closed_as == "COMPLETED":
             reason = None
         else:
@@ -194,7 +196,7 @@ def build_chain(issues: Sequence[ChainIssue], lanes: Sequence[str]) -> Chain:
     for key in order:
         columns[key] = max((columns[item] + 1 for item in before[key]), default=0)
 
-    names = list(dict.fromkeys(lanes))
+    names = list(dict.fromkeys(lanes)) or [OTHER_LANE]  # without lane labels there is one lane
     lane_of = {key: next((name for name in names if name in campaign[key].labels), OTHER_LANE) for key in columns}
     if OTHER_LANE in lane_of.values() and OTHER_LANE not in names:
         names.append(OTHER_LANE)
