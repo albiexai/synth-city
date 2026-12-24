@@ -15,6 +15,7 @@ from app.models.database import AgentTeamPreset, Campaign, TeamGithubScope
 from app.services import campaign_reading_job as job_module
 from app.services import campaign_reading_service as readings
 from app.services.github_client import GithubClient
+from app.services.github_rate_limit_service import GithubRateLimited
 from tests.agent_teams.test_campaign_reading import T1, Github, _issue, database, team  # noqa: F401  (a fixture)
 
 MINUTE = timedelta(minutes=1)
@@ -119,7 +120,7 @@ async def test_shared_answer_is_read_once_and_filtered_twice(sessions):
 
 @pytest.mark.asyncio
 async def test_one_failing_scope_does_not_stop_the_others(sessions, monkeypatch):
-    monkeypatch.setattr(job_module, "READ_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(job_module, "READ_TIMEOUT_SECONDS", 0.5)
     async with sessions() as db:
         _, slow, _ = await team(db, selector="milestone:v4.7")
         _, other, _ = await team(db, selector="milestone:v4.7", name="other")
@@ -128,10 +129,10 @@ async def test_one_failing_scope_does_not_stop_the_others(sessions, monkeypatch)
 
     async def handler(request):
         if request.url.path.startswith("/repos/o/slow/"):
-            await asyncio.sleep(5)
+            await asyncio.Event().wait()  # never answers
         return github(request)
 
-    await poll(job(), handler, sessions)
+    await asyncio.wait_for(poll(job(), handler, sessions), 10)
 
     assert (await stored(sessions, slow.id), await stored(sessions, other.id)) == ("failed", [2])
 
@@ -167,21 +168,25 @@ async def test_a_target_is_read_again_only_after_one_interval(sessions):
 
 
 @pytest.mark.asyncio
-async def test_a_rate_limit_ends_the_round_and_keeps_the_readings(sessions):
+async def test_a_rate_limit_ends_the_round_and_keeps_the_readings(sessions, monkeypatch):
     async with sessions() as db:
         _, first, _ = await team(db, selector="milestone:v4.7")
         _, second, _ = await team(db, selector="milestone:v4.7", name="second")
     await switch(sessions, second, repo_name="second")
-    await poll(job(), lambda request: Github([_issue(2)])(request) if "/o/r/" in request.url.path
-               else httpx.Response(404), sessions)
+
+    def both_repositories(request):
+        return Github([_issue(2)])(request) if "/o/r/" in request.url.path else httpx.Response(404)
+
+    await poll(job(), both_repositories, sessions)
     before = (await stored(sessions, first.id), await stored(sessions, second.id))
-    requests = []
+    started = []
 
-    def limited(request):
-        requests.append(request.url.path)
-        return httpx.Response(429, headers={"Retry-After": "60"})
+    async def limited(client, target):
+        started.append(target.scope_id)
+        raise GithubRateLimited(T1 + MINUTE, httpx.Request("GET", "https://api.github.com"))
 
-    await poll(job([T1 + 2 * MINUTE]), limited, sessions)
+    monkeypatch.setattr(job_module, "fetch_selected", limited)
+    await poll(job([T1 + 2 * MINUTE]), both_repositories, sessions)
 
-    assert len(requests) == 1
+    assert started == [first.id]
     assert (await stored(sessions, first.id), await stored(sessions, second.id)) == before
