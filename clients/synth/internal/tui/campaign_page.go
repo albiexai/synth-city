@@ -41,9 +41,9 @@ func campaignGroups(row factory.CampaignProgress) (groups []campaignGroup, total
 	for _, g := range groups {
 		total += g.n
 	}
-	// Deferred, split and waiting items are in scope and in no group above.
+	// Items on hold, split or waiting are in scope and in no group above.
 	if row.BacklogKnown && row.InScope > total {
-		groups = append(groups, campaignGroup{row.InScope - total, "·", "other", quiet})
+		groups = append(groups, campaignGroup{row.InScope - total, "·", "on hold, split or waiting", quiet})
 		total = row.InScope
 	}
 	return groups, total
