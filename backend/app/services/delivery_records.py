@@ -25,6 +25,7 @@ from app.services.campaign_progress_service import IssueKey
 OUTCOME_KIND = "delivery_commit"
 _ENDED_KIND = "stopped_work_item_ended"
 _FINAL = ("merged", "closed_unmerged")  # the outcomes that are stored
+_ONE_WRITER_DIALECTS = ("sqlite",)  # here events are committed in the order of their ids
 _PullKey = tuple[str, int]  # the repository and the pull request number
 
 
@@ -65,6 +66,7 @@ class _Index:
     """
 
     last: tuple | None = None
+    seen: frozenset[int] = frozenset()  # the ids up to ``last``, only where writers are concurrent
     named: dict[IssueKey, set[int]] = field(default_factory=lambda: defaultdict(set))
     merged: dict[_PullKey, dict[int, _Proof]] = field(default_factory=lambda: defaultdict(dict))
     superseded: dict[IssueKey, dict[int, dict[int, _Proof]]] = field(
@@ -145,29 +147,37 @@ def _apply(index: _Index, names: list, facts: list) -> None:
 
 
 async def _current_index(db: AsyncSession) -> _Index:
-    """Add the events after the last known one. The caller must use the result before it awaits anything."""
+    """Add the events that the index does not have. The caller must use the result before it awaits anything."""
     event = FactoryAuditEvent
     mark = select(event.id, event.recorded_at, event.event_kind, event.operation_id)
     engine = db.get_bind().engine
     while True:
         index = _INDEXES.setdefault(engine, _Index())
-        last = index.last
+        last, after = index.last, index.last[0] if index.last else 0
+        found = (await db.execute(mark.where(event.id == after))).one_or_none() if last else None
+        newest = (await db.execute(mark.order_by(event.id.desc()).limit(1))).one_or_none()
         # SQLite gives the id of an event that was rolled back to the next one. If the last known event is not there
         # any more, or is another one, the index holds an event that never was committed.
-        if last is not None:
-            found = (await db.execute(mark.where(event.id == last[0]))).one_or_none()
-            if found is None or tuple(found) != last:
-                if _INDEXES.get(engine) is index and index.last == last:
-                    _INDEXES[engine] = _Index()
-                continue
-        newest = (await db.execute(mark.order_by(event.id.desc()).limit(1))).one_or_none()
-        if newest is None:
-            return _Index()
-        rows = await _read_after(db, last[0] if last else 0, newest.id)
-        # Another session can have changed the index meanwhile, also with events that it has not committed.
-        if _INDEXES.get(engine) is index and index.last == last:
+        stale = last is not None and (found is None or tuple(found) != last)
+        visible = index.seen
+        if newest is not None and not stale and engine.dialect.name not in _ONE_WRITER_DIALECTS:
+            # With concurrent writers, a lower id can be committed after a higher one. Compare the ids, and read again
+            # from the lowest new one. The ids come before the events, so an event between the two reads stays new.
+            visible = frozenset((await db.scalars(select(event.id).where(event.id <= newest.id))).all())
+            stale = not index.seen <= visible
+            after = min(visible - index.seen, default=after + 1) - 1
+        rows = await _read_after(db, after, newest.id) if newest is not None and not stale else None
+        # Every change makes a new ``last``. So this is false if another session changed the index meanwhile, also with
+        # events that it has not committed.
+        if _INDEXES.get(engine) is not index or index.last is not last:
+            continue
+        if stale:
+            _INDEXES[engine] = _Index()
+        elif rows is None:
+            return index
+        else:
             _apply(index, *rows)
-            index.last = tuple(newest)
+            index.last, index.seen = tuple(newest), visible
             return index
 
 
