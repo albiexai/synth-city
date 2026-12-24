@@ -8,7 +8,7 @@ from collections import deque
 from datetime import datetime, timedelta
 from typing import Deque, Literal
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,7 +31,7 @@ from app.models.schemas import (
 )
 from app.services import access_revocation, decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
-from app.services.agent_mail_service import ActorSendScopeError, agent_mail_service
+from app.services.agent_mail_service import ActorSendScopeError, agent_mail_service, is_browser_actor
 from app.services.sqlite_busy_retry import retry_when_busy
 from app.services.supervisor_ownership import lock_owned_actor, teams_acting
 from app.services.team_directors_service import (
@@ -41,7 +41,9 @@ from app.services.team_directors_service import (
     retire_stale_browser_actors,
     serialize_policy_write,
 )
-from app.services.user_sessions import SESSION_END_COLUMNS, session_has_ended, signin_enabled
+from app.services.user_sessions import (
+    SESSION_END_COLUMNS, live_session_method, required_signin, session_has_ended, signin_enabled,
+)
 
 ACTOR_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{2,80}$")
 EXTERNAL_RATE_LIMIT_MAX_MESSAGES = 30
@@ -85,6 +87,16 @@ class ExternalAgentMailService:
 
     def _hash_token(self, token: str) -> str:
         return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def _stored_hash(self, token: str, *, browser: bool) -> str:
+        """The stored form of a token. v4.6 compares 64 hex characters, so it never matches a browser's token."""
+        digest = self._hash_token(token)
+        return f"browser:{digest}" if browser and required_signin() else digest
+
+    @staticmethod
+    async def _session_method(db: AsyncSession, actor) -> str | None:
+        """How the session behind a browser's row was made, or None when it has ended."""
+        return await live_session_method(db, actor.browser_session_id, actor.browser_user_id)
 
     def actor_response(self, actor: MailExternalActor) -> MailExternalActorResponse:
         return MailExternalActorResponse(
@@ -194,7 +206,7 @@ class ExternalAgentMailService:
         profile = self._actor_profile(request)
         tab_key = profile.pop("actor_key")
         token = secrets.token_urlsafe(32)
-        token_hash = self._hash_token(token)
+        token_hash = self._stored_hash(token, browser=True)
 
         async def provision() -> MailExternalActorResponse:
             # One transaction serializes admission changes, reuse and capacity.
@@ -220,7 +232,7 @@ class ExternalAgentMailService:
             if actor is None:
                 actor = MailExternalActor(
                     **profile, actor_key=actor_key, token_hash=token_hash,
-                    browser_user_id=user_id, browser_admission=admission,
+                    browser_user_id=user_id, browser_admission=admission, browser_session_id=session_id,
                 )
                 try:
                     async with db.begin_nested():
@@ -242,6 +254,7 @@ class ExternalAgentMailService:
                 actor.kind = profile["kind"]
                 actor.description = profile["description"]
                 actor.token_hash = token_hash
+                actor.browser_session_id = session_id
                 actor.revoked_at = None
                 actor.revoked_by = None
                 await db.flush()
@@ -278,7 +291,12 @@ class ExternalAgentMailService:
             conditions.append(MailExternalActor.actor_key == values.pop("actor_key"))
         token = None if revoke else secrets.token_urlsafe(32)
         if token is not None:
-            values["token_hash"] = self._hash_token(token)
+            # A browser's row keeps its session, so the new token ends with that session too.
+            values["token_hash"] = case(
+                (or_(MailExternalActor.browser_user_id.is_not(None), MailExternalActor.browser_admission.is_not(None)),
+                 self._stored_hash(token, browser=True)),
+                else_=self._stored_hash(token, browser=False),
+            )
         if revoke or restore:
             values.update(revoked_at=now if revoke else None, revoked_by=director["actor_reference"] if revoke else None)
 
@@ -308,15 +326,25 @@ class ExternalAgentMailService:
             raise
         return MailExternalActorCreateResponse(actor=response, token=token) if token is not None else response
 
-    async def authenticate_actor(self, db: AsyncSession, token: str | None) -> MailExternalActor:
+    async def authenticate_actor(self, db: AsyncSession, token: str | None, *, local: bool) -> MailExternalActor:
         if not token:
             raise ExternalAgentMailAuthError("Missing bearer token")
-        hashed = self._hash_token(token)
-        result = await db.execute(select(MailExternalActor.id, MailExternalActor.token_hash).where(
-            MailExternalActor.token_hash == hashed, MailExternalActor.revoked_at.is_(None),
+        stored = {browser: self._stored_hash(token, browser=browser) for browser in (False, True)}
+        result = await db.execute(select(
+            MailExternalActor.id, MailExternalActor.token_hash, MailExternalActor.browser_user_id,
+            MailExternalActor.browser_admission, MailExternalActor.browser_session_id,
+        ).where(
+            or_(*(MailExternalActor.token_hash == value for value in sorted(set(stored.values())))),
+            MailExternalActor.revoked_at.is_(None),
         ).limit(1))
         match = result.first()
-        if match is not None and hmac.compare_digest(match.token_hash, hashed):
+        browser = match is not None and is_browser_actor(match)
+        hashed = stored[browser]
+        allowed = match is not None and hmac.compare_digest(match.token_hash, hashed)
+        if allowed and browser and required_signin():
+            method = await self._session_method(db, match)
+            allowed = method is not None and (local or method != "local")
+        if allowed:
             # The last-use write must see the same live credential after any concurrent change.
             statement = update(MailExternalActor).where(
                 MailExternalActor.id == match.id, MailExternalActor.token_hash == hashed,
@@ -590,6 +618,9 @@ class ExternalAgentMailService:
             if actor.revoked_at is not None or not hmac.compare_digest(actor.token_hash, credential_digest):
                 raise PermissionError("external_actor_credential_changed")
             status = await self.request_status(db, actor, message_id)
+            # After the read, so that an answer never follows the end of the session.
+            if is_browser_actor(actor) and required_signin() and await self._session_method(db, actor) is None:
+                raise PermissionError("external_actor_credential_changed")
         return status
 
     async def acknowledge_external_request(
