@@ -721,6 +721,13 @@ async def test_failed_pipe_with_a_viewer_leaves_no_half_open_stream(harness, lay
     assert first in harness.hub._subscribers.values()
 
 
+async def test_pane_lost_during_attach_removes_the_new_stream(harness, layout):
+    harness.tmux.exit_code = 1
+    with pytest.raises(pane_hub.PaneGone):
+        await harness.hub.subscribe("watcher")
+    assert not list(layout.supervisor_stream_dir.iterdir())
+
+
 @pytest.mark.parametrize("unread", [False, True])
 async def test_existing_viewers_are_told_when_output_returns(harness, layout, monkeypatch, unread):
     first = await _refused_viewer(harness, layout)
