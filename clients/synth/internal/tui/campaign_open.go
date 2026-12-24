@@ -170,8 +170,6 @@ func (m *model) openWork(key string, work factory.Work, at, now time.Time) tea.C
 		return issueLink(key, work, nil)
 	case key == "i":
 		return m.readIssue(work) // the full-screen reader: Esc is back on the page
-	case work.ID <= 0:
-		p.note = noWorkItem
 	case key == "D" && work.PR <= 0:
 		p.note = "No pull request for this item"
 	case key == "L" && (work.TeamID <= 0 || work.OwnerSlotID <= 0):
