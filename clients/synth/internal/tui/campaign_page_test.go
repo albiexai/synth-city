@@ -43,6 +43,13 @@ func TestCampaignPageGoldens(t *testing.T) {
 	}
 }
 
+// The approved picture has no held items, so their line has its own golden.
+func TestCampaignPageNamesTheItemsOutsideTheOtherGroups(t *testing.T) {
+	s := campaignPageScreen(t, 48, 24)
+	s.campaigns.rows[0].InScope += 3
+	assertGolden(t, "campaign_page_held_48", render(s))
+}
+
 func TestCampaignPageSaysWhyThereIsNoFinishDay(t *testing.T) {
 	if v := render(campaignPageScreen(t, 100, 20)); !strings.Contains(v, "At this pace: Sat 26 Dec") {
 		t.Fatalf("no finish day:\n%s", v)
@@ -82,9 +89,9 @@ func TestCampaignPageGroupsAddUpAndMissingFieldsStayHidden(t *testing.T) {
 	}{
 		{"all groups", func(r *factory.CampaignProgress) { r.Attention, r.InScope = 2, 180 },
 			// 27 + 5 + 2 + 11 + 132 + 3 = 180.
-			[]string{"of 180 issues", "█ 27 delivered", "▓ 5 under way", "! 2 need you", "▒ 11 queued", "░ 132 not started", "· 3 other", "17 closed without delivery, not counted"}, nil},
+			[]string{"of 180 issues", "█ 27 delivered", "▓ 5 under way", "! 2 need you", "▒ 11 queued", "░ 132 not started", "· 3 on hold, split or waiting", "17 closed without delivery, not counted"}, nil},
 		{"older answer", func(r *factory.CampaignProgress) { r.Selector, r.InScope, r.Closed = "", 0, 0 },
-			[]string{"of 175 issues", "active"}, []string{"closed without", "Milestone", "v4.7", "other", "need you"}},
+			[]string{"of 175 issues", "active"}, []string{"closed without", "Milestone", "v4.7", "on hold", "need you"}},
 		{"unknown backlog", func(r *factory.CampaignProgress) { r.BacklogKnown, r.ToDo, r.InScope = false, 11, 0 },
 			[]string{"27 done", "▒ 11 queued", "backlog unknown"}, []string{"%", "not started", "of 43"}},
 		{"old backlog", func(r *factory.CampaignProgress) { r.BacklogStale = true },
