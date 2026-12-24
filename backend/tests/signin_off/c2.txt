@@ -1,0 +1,1 @@
+# SI-C2: Mail hooks, shims and outside tools. Test files that still run with sign-in off. Paths are relative to backend/.

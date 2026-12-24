@@ -4,6 +4,7 @@ import atexit
 from functools import cache
 import json
 import os
+from pathlib import Path
 import subprocess
 import tempfile
 from collections import OrderedDict
@@ -87,8 +88,21 @@ def pytest_sessionfinish(session, exitstatus):
         print(f"\nSynth City real-home paths changed or could not be checked during this test run: {', '.join(changed)}")
 
 
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+# #2651 (SI-C0): one list for each SI C item, until SI-D1 deletes them. New test files run with sign-in required.
+SIGNIN_OFF_DIR = BACKEND_DIR / "tests" / "signin_off"
+
+
+def listed_paths(one_list):
+    lines = (line.strip() for line in one_list.read_text(encoding="utf-8").splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+SIGNIN_OFF = frozenset(path for one_list in SIGNIN_OFF_DIR.glob("*.txt") for path in listed_paths(one_list))
+
+
 @pytest.fixture(autouse=True)
-def isolated_settings(monkeypatch):
+def isolated_settings(monkeypatch, request):
     names = {name.casefold() for name in Settings.model_fields}
     for name in tuple(os.environ):
         if name.casefold() in names:
@@ -97,6 +111,8 @@ def isolated_settings(monkeypatch):
     defaults = Settings()
     for name in Settings.model_fields:
         monkeypatch.setattr(settings, name, copy.deepcopy(getattr(defaults, name)))
+    test_file = Path(request.node.path).resolve().relative_to(BACKEND_DIR).as_posix()
+    monkeypatch.setattr(settings, "signin_required", test_file not in SIGNIN_OFF)
 
 
 @pytest.fixture(autouse=True)
