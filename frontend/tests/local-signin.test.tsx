@@ -4,10 +4,11 @@ import { StrictMode } from 'react'
 import { BrowserRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
+import { completeLocalSignin } from '../src/features/auth/api'
 import { SessionHeader } from '../src/features/auth/SessionHeader'
 import { SignInPage } from '../src/features/auth/SignInPage'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
-import { getUserSession, resetRequestTracking, setSigninEnabled, setUserSession } from '../src/lib/api'
+import { endSession, getUserSession, resetRequestTracking, setSigninEnabled, setUserSession, SignedOutError } from '../src/lib/api'
 
 // SI-A9 (#2642): signing in with a one-time code on the factory's own computer. The backend is faked at fetch.
 
@@ -20,17 +21,17 @@ const invalid = 'This code does not work. It may be used, expired or replaced by
 let calls: Call[] = []
 
 /** The gate refuses a sent key that it does not know on every route, open ones too. */
-function fakeBackend(status: object | null, complete: () => Answer = () => ({ body: { session_token: 'new-session' } })) {
+function fakeBackend(status: object | null, complete: () => Answer | Promise<Answer> = () => ({ body: { session_token: 'new-session' } })) {
   calls = []
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
     const path = url.replace(/^\/api\/v1\//, '')
     const credentials = [...new Headers(init.headers).keys()].filter((name) => name.startsWith('x-synth-city-'))
     calls.push({ path, credentials, body: init.body && JSON.parse(String(init.body)), address: window.location.href })
-    const answers: Record<string, () => Answer> = {
-      'auth/status': () => status ? { body: status } : { status: 500 }, [COMPLETE]: complete, 'auth/me': () => ({ status: 500 }),
+    const answers: Record<string, () => Answer | Promise<Answer>> = {
+      'auth/status': () => status ? { body: status } : { status: 500 }, [COMPLETE]: complete, 'auth/me': () => ({ status: 500 }), 'auth/sign-out': () => ({}),
     }
     const answer = credentials.includes('x-synth-city-operator-token')
-      ? { status: 401, body: { detail: 'operator_token_invalid' } } : answers[path]()
+      ? { status: 401, body: { detail: 'operator_token_invalid' } } : await answers[path]()
     return new Response(JSON.stringify(answer.body ?? {}), { status: answer.status ?? 200 })
   }))
 }
@@ -53,6 +54,7 @@ function open(address: string) {
     </StrictMode>,
   )
 }
+const fetchMock = () => vi.mocked(fetch).mock.calls as [string, RequestInit?][]
 const signIn = () => screen.findByRole('button', { name: 'Sign in' })
 const redemptions = () => calls.filter(({ path }) => path === COMPLETE)
 const routerAddress = () => document.querySelector('output')!.textContent
@@ -123,6 +125,42 @@ describe('a sign-in link', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(sentence)
     expect(screen.queryByLabelText('Code or link') === null).toBe(kept)
     expect(getUserSession()).toBeNull()
+  })
+
+  it.each([
+    ['signs out', () => setUserSession('old-session'), 'Sign out'],
+    ['forgets the key', () => setOperatorToken('a-key'), 'Forget key'],
+    ['only leaves', () => undefined, null],
+  ])('an answer that comes after the person %s is not used, and its session is ended', async (_name, store, button) => {
+    let answer: (value: Answer) => void = () => {}
+    store()
+    resetAuthState()
+    fakeBackend(LOCAL, () => new Promise((resolve) => { answer = resolve }))
+    open('/teams')
+    await waitFor(() => expect(calls.length).toBeGreaterThan(0))
+    act(() => { window.history.pushState({}, '', `/sign-in#code=${CODE}`); window.dispatchEvent(new PopStateEvent('popstate')) })
+    await userEvent.click(await signIn())
+    await waitFor(() => expect(redemptions()).toHaveLength(1))
+    act(() => { window.history.pushState({}, '', '/work'); window.dispatchEvent(new PopStateEvent('popstate')) })
+    if (button) await userEvent.click(await screen.findByRole('button', { name: button }))
+    const at = routerAddress()
+    const ended = () => fetchMock().filter(([url, init]) => url.endsWith('auth/sign-out') && new Headers(init?.headers).get('x-synth-city-user-session') === 'new-session')
+    await act(async () => { answer({ body: { session_token: 'new-session' } }) })
+    await waitFor(() => expect(ended()).toHaveLength(1))
+    expect(getUserSession()).toBeNull()
+    expect(routerAddress()).toBe(at)
+  })
+
+  it('a sign-in request from before a sign-out is refused when it answers, whichever page made it', async () => {
+    let answer: (value: Answer) => void = () => {}
+    setUserSession('old-session')
+    fakeBackend(LOCAL, () => new Promise((resolve) => { answer = resolve }))
+    const redeemed = completeLocalSignin(CODE)
+    const refused = expect(redeemed).rejects.toBeInstanceOf(SignedOutError)
+    await endSession()
+    answer({ body: { session_token: 'new-session' } })
+    await refused
+    expect(calls.filter(({ path }) => path === 'auth/sign-out')).toHaveLength(2)
   })
 
   it('says why it cannot be used when this browser is not on the factory\'s computer', async () => {

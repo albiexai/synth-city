@@ -540,13 +540,25 @@ export function apiFetch(endpoint: string, options?: RequestInit): Promise<Respo
 
 /**
  * A sign-in request (#2642). It carries no stored credential and is never repeated with one: the controller refuses a key
- * it does not know on open routes too, so an old key would lock the person out of signing in.
+ * it does not know on open routes too, so an old key would lock the person out of signing in. As in sendOnce, an answer to
+ * a sign-in from before a sign-out no longer acts on this tab.
  */
 export async function anonymousApiClient<T>(endpoint: string, options?: Pick<RequestInit, 'method' | 'body'>): Promise<T> {
   if (signingOut) throw new SignedOutError()
+  const generation = sessionGeneration
   const response = await fetch(`${API_BASE_URL}${endpoint}`, { ...options, headers: { 'Content-Type': 'application/json' } })
   if (!response.ok) throw await errorFromResponse(response)
-  return response.json()
+  const answer = await response.json()
+  if (options?.method === 'POST' && generation !== sessionGeneration) {
+    discardSession(answer?.session_token)
+    throw new SignedOutError()
+  }
+  return answer
+}
+
+/** End a new session that this tab will not use. One try: if it fails, the session ends at its idle limit. */
+export function discardSession(session: unknown): void {
+  if (typeof session === 'string') void revokeSession(session).catch(() => undefined)
 }
 
 export async function apiClient<T>(endpoint: string, options?: RequestInit): Promise<T> {

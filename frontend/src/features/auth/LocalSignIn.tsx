@@ -1,8 +1,8 @@
-import { type FormEvent, useEffect, useLayoutEffect, useState } from 'react'
+import { type FormEvent, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { ApiHttpError, apiErrorMessage } from '@/lib/api'
+import { ApiHttpError, apiErrorMessage, discardSession } from '@/lib/api'
 import { completeLocalSignin } from './api'
 import { finishSignin, useAuthState } from './useSession'
 
@@ -19,6 +19,13 @@ export function LocalSignIn({ returnTo, signingOut }: { returnTo: string; signin
   const [typed, setTyped] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  // Whoever leaves the page, by Back, "Sign out" or "Forget key", no longer wants the answer of a sign-in still running.
+  const left = useRef(false)
+  useEffect(() => {
+    left.current = false
+    return () => { left.current = true }
+  }, [])
 
   // The code leaves the address before the page sends a request: a layout effect runs before every effect, and those send
   // them. It follows the hash, because a link opened in a tab that already shows this page does not load it again.
@@ -46,7 +53,9 @@ export function LocalSignIn({ returnTo, signingOut }: { returnTo: string; signin
     setBusy(true)
     setError(null)
     try {
-      finishSignin((await completeLocalSignin(code)).session_token)
+      const { session_token } = await completeLocalSignin(code)
+      if (left.current) return discardSession(session_token)
+      finishSignin(session_token)
       void navigate(returnTo, { replace: true })
     } catch (failure) {
       const refused = failure instanceof ApiHttpError && failure.status < 500
