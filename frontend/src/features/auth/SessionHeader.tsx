@@ -18,9 +18,9 @@ export function SessionHeader() {
   const navigate = useNavigate()
   const location = useLocation()
   const { status, statusFailed, me, session, key } = useAuthState()
-  // #2284: a stored session keeps its way out when /auth/status failed. While the status is still pending nothing shows,
+  // #2284, #2642: a stored session or key keeps its way out when /auth/status failed. While the status is still pending nothing shows,
   // so a factory with sign-in off never flashes the header.
-  if (!status?.signin_enabled && !(statusFailed && session)) return null
+  if (!status?.signin_enabled && !(statusFailed && (session || key))) return null
 
   // #2284: a stored session always has its way out, also when /auth/me failed and the name and role are not known.
   if (session) {

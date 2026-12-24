@@ -46,7 +46,7 @@ export function operatorWriteHeaders(method = 'GET', endpoint?: string): Record<
 
 /** Sent on this window when a request needs sign-in: the session (if any) has already been cleared. */
 export const SIGNIN_REQUIRED_EVENT = 'synth-city:signin-required'
-const SIGNIN_REQUIRED_CODES = new Set(['signin_required', 'user_session_invalid'])
+const SIGNIN_REQUIRED_CODES = new Set(['signin_required', 'user_session_invalid', 'local_session_requires_local_request'])
 /** Sent on this window on a 403: the person's permissions may have changed, so whoever holds them reads them again (R4). */
 export const PERMISSIONS_REFRESH_EVENT = 'synth-city:permissions-refresh'
 
@@ -179,6 +179,9 @@ const operatorErrorMessages: Record<string, string> = {
   slow_down: 'Wait before checking GitHub sign-in again.',
   too_many_signin_attempts: 'Too many device sign-in attempts. Try again later.',
   remember_browser_only: 'Only a browser can stay signed in.',
+  local_code_invalid: 'This code does not work. It may be used, expired or replaced by a newer one. Run synth-city sign-in again.',
+  local_signin_requires_local_request: "Local sign-in works only on the factory's own computer, at localhost, or through an SSH tunnel.",
+  local_session_requires_local_request: "This session works only on the factory's own computer. Sign in again.",
   user_session_invalid: 'Your session has ended. Sign in again.',
   user_session_not_found: 'That session could not be found.',
   user_session_revoke_forbidden: 'You can only end your own sessions.',
@@ -533,6 +536,29 @@ export async function apiDownload(endpoint: string, fallbackName: string): Promi
 /** The raw Response of an API request made with this tab's credential, for a caller that reads a status or a blob. */
 export function apiFetch(endpoint: string, options?: RequestInit): Promise<Response> {
   return sendWithCredentials(endpoint, options)
+}
+
+/**
+ * A sign-in request (#2642). It carries no stored credential and is never repeated with one: the controller refuses a key
+ * it does not know on open routes too, so an old key would lock the person out of signing in. As in sendOnce, an answer to
+ * a sign-in from before a sign-out no longer acts on this tab.
+ */
+export async function anonymousApiClient<T>(endpoint: string, options?: Pick<RequestInit, 'method' | 'body'>): Promise<T> {
+  if (signingOut) throw new SignedOutError()
+  const generation = sessionGeneration
+  const response = await fetch(`${API_BASE_URL}${endpoint}`, { ...options, headers: { 'Content-Type': 'application/json' } })
+  if (!response.ok) throw await errorFromResponse(response)
+  const answer = await response.json()
+  if (options?.method === 'POST' && generation !== sessionGeneration) {
+    discardSession(answer?.session_token)
+    throw new SignedOutError()
+  }
+  return answer
+}
+
+/** End a new session that this tab will not use. One try: if it fails, the session ends at its idle limit. */
+export function discardSession(session: unknown): void {
+  if (typeof session === 'string') void revokeSession(session).catch(() => undefined)
 }
 
 export async function apiClient<T>(endpoint: string, options?: RequestInit): Promise<T> {
