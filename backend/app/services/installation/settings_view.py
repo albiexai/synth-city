@@ -16,7 +16,7 @@ from pydantic import BaseModel, ValidationError, model_serializer
 from pydantic_settings import DotEnvSettingsSource, EnvSettingsSource, SettingsError
 from pydantic_settings.sources.utils import parse_env_vars
 
-from app.config import Settings
+from app.config import BUILT_IN_SESSION_LIMITS, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +206,11 @@ def _after_restart(
         return None, []
 
 
+def _in_force(name: str, value: Any) -> Any:
+    """An unset session limit is shown as the number that applies."""
+    return BUILT_IN_SESSION_LIMITS.get(name) if value is None else value
+
+
 def _render(value: Any) -> str | None:
     if value is None:
         return None
@@ -248,7 +253,7 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
     rows: list[SettingRow] = []
     for name in settings_cls.model_fields:
         secret = name in SECRET_SETTINGS
-        current = getattr(settings, name)
+        current = _in_force(name, getattr(settings, name))
         candidates = env_source.names_for(name)
         env_name = candidates[0] if env_source.case_sensitive else candidates[0].upper()
         if any(candidate in env_source.env_vars for candidate in candidates):
@@ -265,8 +270,10 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
         )
         # An environment value wins over .env. With no usable prediction there is no restart claim.
         if source != "environment" and after is not None:
-            predicted = getattr(after, name)
-            if predicted != current:
+            predicted = _in_force(name, getattr(after, name))
+            # With SIGNIN_REQUIRED on, setting the built-in number is a change: it then limits remembered sessions too.
+            newly_set = after.signin_required and (getattr(after, name) is None) != (getattr(settings, name) is None)
+            if predicted != current or newly_set:
                 row.restart_needed = True
                 if secret:
                     row.pending_change = True

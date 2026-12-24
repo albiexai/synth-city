@@ -53,8 +53,9 @@ async def user_session_source(request: Request, db: AsyncSession) -> Principal |
     resolved = await resolve_session_identity(db, token, datetime.now(timezone.utc))
     if resolved is None:
         raise HTTPException(401, detail="user_session_invalid")
-    user, session_id = resolved
-    return Principal(user.id, cast(Literal["admin", "member"], user.role), "session", "api", session_id=session_id)
+    user = resolved.user
+    return Principal(user.id, cast(Literal["admin", "member"], user.role), "session", "api",
+                     session_id=resolved.session_id)
 
 
 PRINCIPAL_SOURCES: list[PrincipalSource] = [operator_key_source, user_session_source]
