@@ -13,7 +13,7 @@ from app.services.github_device_signin import (
     DeviceProgress, SigninStartLimiter, check_device_start_rate_limit, poll_device_signin, start_device_signin,
 )
 from app.services.github_signin import SigninError
-from app.services.user_sessions import DeviceClient, device_flow_enabled
+from app.services.user_sessions import DeviceClient, device_flow_enabled, required_signin
 
 _NO_STORE = {"Cache-Control": "no-store"}
 _DEVICE_START_MAX_BYTES = 1024
@@ -29,6 +29,12 @@ def _require_device_flow(response: Response) -> None:
 router = APIRouter(prefix="/auth/github/device", dependencies=[Depends(_require_device_flow)])
 # #2280: GitHub asks for a poll every 5 seconds or more, about 12 a minute for one sign-in.
 _poll_limiter = SigninStartLimiter(per_minute=30, per_hour=600)
+
+
+def _refuse_remember(payload) -> None:
+    """Only a browser session can be remembered. With the switch off, the field is ignored as in v4.6."""
+    if required_signin() and isinstance(payload, dict) and "remember" in payload:
+        raise HTTPException(422, detail="remember_browser_only", headers=_NO_STORE)
 
 
 class DeviceSession(BaseModel):
@@ -53,6 +59,7 @@ async def start(request: Request, db: Database) -> dict[str, str | int]:
                 payload = json.loads(body)
             except (ValueError, RecursionError):
                 payload = None
+            _refuse_remember(payload)
             requested = payload.get("client", "device") if isinstance(payload, dict) else None
             if requested not in ("device", "mobile"):
                 raise HTTPException(400, detail="github_state_invalid", headers=_NO_STORE)
@@ -74,6 +81,7 @@ async def poll(request: Request, response: Response, db: Database) -> DeviceSess
         payload = await request.json()
     except ValueError:
         payload = None
+    _refuse_remember(payload)
     handle = payload.get("handle") if isinstance(payload, dict) else None
     if not isinstance(handle, str):
         raise HTTPException(400, detail="github_state_invalid", headers=_NO_STORE)
