@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { ApiHttpError, apiErrorMessage, isSigningOut, SIGNING_OUT_EVENT } from '@/lib/api'
+import { ApiHttpError, apiErrorMessage, endSession, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
+import { isBlocked, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
 import { fetchMe, sameOriginPath, startWebSignin } from './api'
 import { LocalSignIn, type LocalSignInHandle } from './LocalSignIn'
-import { refreshCredentials, useAuthState } from './useSession'
+import { goAsNewPerson, refreshCredentials, useAuthState } from './useSession'
 
 // #2088 (S2-d1): the sign-in page (mockups sign-in.html, sign-in-phone.html and sign-in-states.html). It names the
 // product only, never the factory (R13).
@@ -14,6 +15,8 @@ const PRODUCT = 'Albiex Synth City'
 const signInAction = 'h-12 w-full rounded-lg text-[15px] max-sm:shadow-none sm:h-11 sm:rounded-md sm:text-sm'
 
 type Notice = { title: string; text: string; retry?: 'again' | 'different'; keyFirst?: boolean }
+
+const NEVER_READ = 'If you were signed in, that session may still be valid.'
 
 /** The plain-words state for a refusal code or a reason. A code the page does not know reads as "start again". */
 function noticeFor(error: string | null, reason: string | null): Notice | null {
@@ -43,6 +46,7 @@ function noticeFor(error: string | null, reason: string | null): Notice | null {
     const known = apiErrorMessage({ detail: error }, '')
     return { title: "Sign-in didn't finish", text: known && known !== error ? known : 'This sign-in is no longer valid. Start again.' }
   }
+  if (sessionToRevoke() === undefined) return null  // The page could never read its session, so it does not know that.
   if (reason === 'signed_out') {
     return { title: "You've been signed out", text: 'Your session ended. Sign in again to continue where you were.' }
   }
@@ -70,6 +74,28 @@ function subscribeSigningOut(listener: () => void): () => void {
   return () => window.removeEventListener(SIGNING_OUT_EVENT, listener)
 }
 
+/** The pages, or only this message when the browser refused a change of the stored sign-in (#2643). Nothing here ends that state. */
+export function UnlessBlocked({ children }: { children: ReactNode }) {
+  const blocked = useSyncExternalStore(subscribePage, isBlocked, () => false)
+  return blocked ? <Blocked /> : children
+}
+function Blocked() {
+  const session = useSyncExternalStore(subscribePage, sessionToRevoke, () => null)
+  const ended = useSyncExternalStore(subscribePage, signOutEnded, () => undefined)
+  const signingOut = useSyncExternalStore(subscribeSigningOut, signOutRunning, () => false)
+  return (
+    <main className="flex min-h-dvh items-center justify-center bg-background px-4 text-foreground">
+      <div role="alert" className="w-full space-y-3 sm:max-w-105">
+        <h1 className="text-xl font-bold">Close this tab</h1>
+        <p className="text-sm text-muted-foreground">The browser did not let this page read or change the stored sign-in, so the page has stopped.</p>
+        {!signingOut && ended !== undefined && <p className="text-sm">{ended ? 'The factory has ended your session.' : 'You asked to sign out. The factory did not confirm it, so the session may still be valid there.'}</p>}
+        {session === undefined && <p className="text-sm">{NEVER_READ}</p>}
+        {session && <Button className={signInAction} disabled={signingOut} onClick={() => void endSession()}>{signingOut ? 'Signing out…' : 'Sign out'}</Button>}
+      </div>
+    </main>
+  )
+}
+
 export function SignInPage() {
   const navigate = useNavigate()
   const [params] = useSearchParams()
@@ -85,7 +111,7 @@ export function SignInPage() {
 
   useEffect(() => { document.title = `Sign in · ${PRODUCT}` }, [])
   // #2202: while this tab signs out, no request may start, so the page waits with its buttons off.
-  const signingOut = useSyncExternalStore(subscribeSigningOut, isSigningOut, () => false)
+  const signingOut = useSyncExternalStore(subscribeSigningOut, signOutRunning, () => false)
 
   // With sign-in off there is nothing to sign in to: every page works as before.
   if (status && !status.signin_enabled) return <Navigate replace to={returnTo} />
@@ -111,7 +137,7 @@ export function SignInPage() {
       setKeyOpen(false)
       setKeyValue('')
       refreshCredentials()
-      navigate(returnTo, { replace: true })
+      goAsNewPerson(returnTo, navigate)
     } catch (error) {
       clearOperatorToken()
       setKeyError(error instanceof ApiHttpError && error.status === 401
@@ -157,6 +183,7 @@ export function SignInPage() {
           <LocalSignIn ref={localSignIn} returnTo={returnTo} signingOut={signingOut} />
           {status && !withGitHub && !local && <p className="text-sm">This address needs GitHub sign-in or an SSH tunnel.</p>}
           {!status && statusFailed && <p role="alert" className="text-sm text-destructive">The factory did not answer. Reload the page to try again.</p>}
+          {!status && statusFailed && sessionToRevoke() === undefined && <p className="text-sm">The browser did not let this page read the stored sign-in. {NEVER_READ}</p>}
           {local && <Or />}
           {notice?.keyFirst ? keyButton : withGitHub && githubButton}
           {startError && <p role="alert" className="text-sm text-destructive">{startError}</p>}

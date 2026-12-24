@@ -8,6 +8,10 @@ export const PRODUCT_STORAGE_KEYS = {
   navRecent: 'albiex-synth-city:nav-recent',
   // #2088: the step 2 plan names this sessionStorage key. It is new, so it has no legacy name to convert.
   userSession: 'synthCityUserSession',
+  // #2643, both new too. The session that all tabs of this browser share (localStorage), and the mark of a tab whose own
+  // credential has ended (sessionStorage): it does not use the shared one.
+  rememberedSession: 'synthCityRememberedSession',
+  askFirst: 'synthCityAskFirst',
 } as const
 
 const LEGACY_STORAGE_KEYS = {
