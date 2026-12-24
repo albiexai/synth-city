@@ -45,7 +45,7 @@ Keep `HOST=127.0.0.1` (the default in `backend/app/config.py`). Keeping the cont
 Terminate HTTPS in front of `http://127.0.0.1:8000` with a reverse proxy on a private network, using a valid TLS certificate for that private hostname. Configure the proxy to:
 
 - preserve the incoming `Host` header (live terminal WebSockets and attachment endpoints check that the browser `Origin` matches the request `Host` header);
-- send the visitor's original address in `X-Forwarded-For`. Local sign-in is only for a browser on the factory's own computer. A proxy on that computer that adds no such header can make a visitor from elsewhere look local. The installation check `signin.local_not_public` warns when it sees this, but it cannot confirm that a proxy is set up correctly, so check this setting in the proxy yourself;
+- send the visitor's original address in `X-Forwarded-For`. Local sign-in is only for a browser on the factory's own computer. A proxy on that computer that adds no such header can make a visitor from elsewhere look local;
 - forward WebSocket upgrades for live sessions and Supervisor terminals.
 
 As one example, on a Tailscale tailnet you can expose the local controller over HTTPS inside your tailnet with `tailscale serve`:
@@ -55,6 +55,16 @@ tailscale serve --bg http://127.0.0.1:8000
 ```
 
 This serves the factory at a private HTTPS address such as `https://factory.example-tailnet.ts.net` with a valid certificate for that hostname, while the backend stays bound to `127.0.0.1:8000`. Any other reverse proxy on a private network works the same way as long as clients trust its TLS certificate.
+
+To check this by hand, look at the forwarding settings of the proxy: it must keep the public `Host` and send the original address in `X-Forwarded-For`. To see that the address arrives, run this on another computer:
+
+```bash
+curl https://<your address>/proxy-check
+```
+
+The page does not have to exist. Then look for `GET /proxy-check` in the backend's log. With a correct proxy, the line shows the address that the request came from. If it shows `127.0.0.1` or `::1`, the proxy does not send the original address: set `X-Forwarded-For` in the proxy.
+
+With required sign-in on, the installation check `signin.local_not_public` also looks at the public address. It warns when it sees that visitors look local. **With a correct proxy it still says "unknown". This is expected:** its one request cannot show whether the proxy sends the original address.
 
 ### 3. Register a GitHub OAuth App
 
