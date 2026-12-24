@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Providers shows the Claude Code version that an agent launch starts.** On a dedicated factory, the version and path for the agent user come from the first copy on the launch `PATH` that this user can run. A note names a different copy in that user's home. When the factory cannot determine the copy, the page says that the version is unknown. [#2876](https://github.com/albiexai/synth-city/issues/2876)
 - **The terminal client's campaign page lists the work.** An Under way pane shows each item's owner and what it waits for. A Next pane shows the dispatch order. The panes are side by side from 100 columns and stacked below that. A failed work list keeps the last rows and says how old they are. [#2883](https://github.com/albiexai/synth-city/issues/2883)
 - **`synth sign in` takes a one-time local code on the factory's own computer.** It needs a `localhost` or loopback server address and a terminal, and it does not show the code. The workboard panel still uses GitHub only. [#2645](https://github.com/albiexai/synth-city/issues/2645)
 - **The terminal client's campaign page has the board's pane layout.** With one campaign, `p` shows its name, its age and a Progress pane. Queued and not started issues are now two groups. A finish day appears from five deliveries, otherwise the page says why there is none. Several campaigns keep the list. [#2867](https://github.com/albiexai/synth-city/issues/2867)

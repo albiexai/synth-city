@@ -271,15 +271,16 @@ async def test_a_script_that_cannot_run_does_not_hide_the_launcher_behind_it(sco
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_an_npm_launcher_that_resolves_into_another_package_is_unknown(scoped, client):
+@pytest.mark.parametrize("name", ["some-other-tool", "@anthropic-ai/sdk"])
+async def test_an_npm_launcher_that_resolves_into_another_package_is_unknown(scoped, client, name):
     """The launcher must lead into the claude-code package; another package's version says nothing about it."""
-    other = scoped.agent / ".npm-global" / "lib" / "node_modules" / "some-other-tool"
+    other = scoped.agent / ".npm-global" / "lib" / "node_modules" / name
     other.mkdir(parents=True)
     program(other / "cli.js", b"#!/usr/bin/env node\n")
-    (other / "package.json").write_text(json.dumps({"name": "some-other-tool", "version": "1.2.3"}), encoding="utf-8")
+    (other / "package.json").write_text(json.dumps({"name": name, "version": "1.2.3"}), encoding="utf-8")
     launcher = scoped.agent / ".npm-global" / "bin" / "claude"
     launcher.parent.mkdir(parents=True)
-    launcher.symlink_to(Path("..") / "lib" / "node_modules" / "some-other-tool" / "cli.js")
+    launcher.symlink_to(Path("..") / "lib" / "node_modules" / name / "cli.js")
 
     assert (await claude_status(client))["version_unknown_reason"] == UNKNOWN_TEXT
 
