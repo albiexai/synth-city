@@ -21,6 +21,7 @@ from app.utils.peer_process import process_is_confirmed_dead, read_proc_stat
 DEFAULT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
 TERMINAL_ITEMS = ("merged", "completed", "closed", "cancelled", "withdrawn")
 ACTIVE_SUPERVISORS = ("running", "starting", "stopping", "lost")
+OLD_DATABASE_NAME = "claude_registry.db"
 BROWSER_TAB_KEYS = ("deck-ui-", "browser-")
 GITHUB_SETTINGS = ("github_oauth_client_id", "github_oauth_client_secret", "synth_city_public_url")
 
@@ -94,11 +95,16 @@ def database_address(settings: V46Settings, env_file: Path | None, database: Pat
             raise CannotTell("v4.6 cannot read the value of DATABASE_URL.") from None
     if url.get_backend_name() != "sqlite":
         return url
-    if not url.database or url.database.startswith((":memory:", "file:")):
-        raise CannotTell("DATABASE_URL does not name an ordinary file. Give the file with --database.")
+    # Only a plain address surely names the file that v4.6 opens. Options change how SQLite reads the name.
+    unsure = CannotTell("DATABASE_URL does not surely name the file that v4.6 opens. Give the file with --database.")
+    name = url.database or ":memory:"
+    if url != URL.create(url.drivername, database=name) or name.startswith((":memory:", "file:")):
+        raise unsure
     # v4.6 runs in the folder of its .env file, and a relative address starts there.
     folder = Path.cwd() if database is not None else (env_file or DEFAULT_ENV_FILE).absolute().parent
-    path = (folder / url.database).resolve()
+    path = (folder / name).resolve()
+    if database is None and path.name == OLD_DATABASE_NAME:
+        raise unsure  # v4.6 follows its own record from the old name to the file that it has moved
     url = url.set(database=str(path))
     wal, shm, journal = (Path(f"{path}{end}") for end in ("-wal", "-shm", "-journal"))
     if wal.exists() and shm.exists():

@@ -271,6 +271,16 @@ def test_a_running_controllers_newest_rows_are_read(factory):
         factory.env_file.write_text("")
         assert cli.main(["--database", str(factory.database), "--env-file", str(factory.env_file)]) == 1
         assert factory.database.read_bytes() == before
+        # Only a plain address surely names the file that v4.6 has open. The old name holds a clean copy.
+        factory.database.with_name("claude_registry.db").write_bytes(before)
+        factory.database.with_name("link.db").symlink_to("claude_registry.db")
+        files = set(factory.database.parent.iterdir())
+        for name, code in {"synth_city.db": 1, "synth_city.db?immutable=1": 2, "synth_city.db?uri=true&cache=shared": 2,
+                           "synth_city.db?mode=memory": 2, "synth_city.db?timeout=9": 2, "claude_registry.db": 2,
+                           "link.db": 2}.items():
+            factory.env_file.write_text(f"DATABASE_URL=sqlite+aiosqlite:///./{name}\n")
+            result = cli.main(["--env-file", str(factory.env_file)])
+            assert (result, set(factory.database.parent.iterdir())) == (code, files), name
         # A copy that lost its -shm file: reading it would add a file, so the answer is "could not tell".
         copy = factory.database.with_name("copy.db")
         copy.write_bytes(before)
