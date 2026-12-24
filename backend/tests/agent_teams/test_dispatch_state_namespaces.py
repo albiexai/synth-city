@@ -30,6 +30,7 @@ APP_ROOT = Path(__file__).resolve().parents[2] / "app"
 # literals below checks that production still writes every one.
 PENDING_REASONS = frozenset(
     {
+        "brief_not_stored",
         "dispatch_paused",
         "queued_repo_cap",
         "queued_low_memory",

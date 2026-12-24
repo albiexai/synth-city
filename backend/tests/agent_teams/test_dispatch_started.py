@@ -1,0 +1,289 @@
+"""DP-D7a (#2694): an item is started when its assignment Mail is committed, whatever the launch does afterwards."""
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
+
+from app.models.database import (
+    AgentTeamLaunchItem, AgentTeamPreset, AgentTeamSlot, GithubWorkItem, GithubWorkspace, MailMessage, TeamGithubScope,
+)
+from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_team_service import agent_team_service
+from app.services.github_dispatch_service import BriefNotStored, _item_identity, github_dispatch_service
+from app.services.github_watcher_service import defer_milestone_exit, github_watcher_service
+from app.services.github_workspace_service import github_workspace_service
+from tests.agent_teams.test_agent_team_service import _provider, _ready_install_status
+from tests.agent_teams.test_github_dispatch_service import (  # noqa: F401  (two autouse fixtures)
+    _pending_item, _team, _wal_dispatch_sessions, host_has_enough_memory, no_discovered_panes,
+)
+from tests.agent_teams.test_github_watcher_service import _FakeClient, _milestone_issue
+
+pytestmark = [pytest.mark.invariant, pytest.mark.asyncio]
+
+
+class ControllerStopped(BaseException):
+    """The process ends here: no handler of the dispatch code may catch it."""
+
+
+def _locked():
+    return OperationalError("INSERT", {}, Exception("database is locked"))
+
+
+async def _break_session(db, preset_id):
+    """A failed write: without a rollback, the session refuses every later statement."""
+    db.add(AgentTeamPreset(id=preset_id, name="duplicate", description="", created_by="t"))
+    await db.flush()
+
+
+@pytest_asyncio.fixture
+async def factory(tmp_path, monkeypatch):
+    """A team with one ready item in a database file, so that another session sees only what was committed."""
+    wake = AsyncMock()
+    monkeypatch.setattr(agent_mail_service, "auto_nudge_members", wake)
+    async with _wal_dispatch_sessions(tmp_path) as maker:
+        async with maker() as db:
+            _, _, scope = await _team(db)
+            item = await _pending_item(db, scope, 2694)
+            ids = SimpleNamespace(item=item.id, scope=scope.id, preset=scope.preset_id)
+        launcher = AsyncMock(return_value=SimpleNamespace(launch_id=None, items=[
+            SimpleNamespace(status="reused", tmux_target="deck:0.0", pane_pid=None)]))
+
+        async def poll(launcher=launcher):
+            async with maker() as db:
+                scope = await db.get(TeamGithubScope, ids.scope)
+                slots = list((await db.scalars(select(AgentTeamSlot).order_by(AgentTeamSlot.position))).all())
+                await github_dispatch_service.dispatch_pending(
+                    db, scope, slots, launcher=launcher, issue_labels_by_number={2694: ["area:backend"]})
+
+        async def seen():
+            async with maker() as db:
+                item = await db.get(GithubWorkItem, ids.item)
+                lease = await db.scalar(select(GithubWorkspace).where(GithubWorkspace.leased_item_id == item.id))
+                mails = list((await db.scalars(select(MailMessage).where(
+                    MailMessage.subject == "Autonomous dispatch: issue #2694").order_by(MailMessage.id))).all())
+                return SimpleNamespace(item=item, lease=lease, mails=mails)
+
+        yield SimpleNamespace(maker=maker, ids=ids, poll=poll, seen=seen, launcher=launcher, wake=wake)
+
+
+def _fail_store_commit(monkeypatch, *, committed):
+    """Let the commit of the assignment fail, before it is written or after it."""
+    original = agent_mail_service.send_message
+
+    async def send(db, *args, **kwargs):
+        message, commit = await original(db, *args, **kwargs), db.commit
+
+        async def failing_commit():
+            db.commit = commit
+            if committed:
+                await commit()
+            raise _locked()
+
+        db.commit = failing_commit
+        return message
+
+    monkeypatch.setattr(agent_mail_service, "send_message", send)
+
+
+def _assert_started(state):
+    assert state.item.first_brief_at is not None
+    assert [mail.id for mail in state.mails] == [state.item.brief_message_id]
+    assert state.lease is not None
+
+
+def _assert_not_started(state):
+    assert (state.item.first_brief_at, state.item.brief_message_id, state.mails) == (None, None, [])
+
+
+async def test_mail_and_moment_are_one_commit(factory, monkeypatch):
+    original = agent_mail_service.send_message
+
+    async def stop_before_the_commit(db, *args, **kwargs):
+        await original(db, *args, **kwargs)
+        _assert_not_started(await factory.seen())  # nothing is visible while the transaction is open
+        raise ControllerStopped
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_mail_service, "send_message", stop_before_the_commit)
+        with pytest.raises(ControllerStopped):
+            await factory.poll()
+    state = await factory.seen()
+    _assert_not_started(state)
+    assert state.item.unstarted_attempt == state.item.dispatch_attempt == 1
+
+
+@pytest.mark.parametrize("error", [_locked(), RuntimeError("no Mail")], ids=["database", "ordinary"])
+async def test_failed_mail_launches_nothing_and_frees_the_reservation(factory, monkeypatch, error):
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_mail_service, "send_message", AsyncMock(side_effect=error))
+        await factory.poll()  # the launcher would report success for the reusable pane
+    state = await factory.seen()
+    _assert_not_started(state)
+    assert (state.item.dispatch_status, state.item.pending_reason) == ("pending", "brief_not_stored")
+    assert state.lease is None
+    factory.launcher.assert_not_awaited()
+    factory.wake.assert_not_awaited()
+
+    nonce = state.item.dispatch_nonce
+    await factory.poll()
+    state = await factory.seen()
+    _assert_started(state)
+    assert (state.item.dispatch_status, state.item.pending_reason) == ("dispatched", None)
+    assert state.item.dispatch_nonce == nonce
+    factory.launcher.assert_awaited_once()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_error_of_the_commit_is_settled_by_the_row(factory, monkeypatch, committed):
+    _fail_store_commit(monkeypatch, committed=committed)
+    await factory.poll()
+    state = await factory.seen()
+    if committed:
+        _assert_started(state)
+    else:
+        _assert_not_started(state)
+        assert state.item.pending_reason == "brief_not_stored" and state.lease is None
+    assert factory.launcher.await_count == int(committed)
+
+
+@pytest.mark.parametrize("error", [_locked(), RuntimeError("no pane")], ids=["database", "ordinary"])
+async def test_failed_wake_after_the_commit_still_launches(factory, error):
+    factory.wake.side_effect = error
+    await factory.poll()
+    state = await factory.seen()
+    _assert_started(state)
+    assert state.item.dispatch_status == "dispatched"
+    factory.launcher.assert_awaited_once()
+
+
+async def test_same_attempt_never_gets_two_mails(factory):
+    await factory.poll()
+    before = await factory.seen()
+    async with factory.maker() as db:
+        item = await db.get(GithubWorkItem, factory.ids.item)
+        slots = list((await db.scalars(select(AgentTeamSlot))).all())
+        arguments = dict(preset_slots=slots, owner_slot_id=item.owner_slot_id, brief="The same attempt again.")
+        await github_dispatch_service.store_assignment(db, item, identity=_item_identity(item), **arguments)
+        factory.wake.assert_awaited_once()
+        # A start that was ended or replaced in the meantime is refused, with and without a stored Mail.
+        for field, value in (("dispatch_status", "cancelled"), ("dispatch_nonce", "another-start")):
+            stale = _item_identity(item)
+            setattr(item, field, value)
+            await db.commit()
+            with pytest.raises(BriefNotStored):
+                await github_dispatch_service.store_assignment(db, item, identity=stale, **arguments)
+    after = await factory.seen()
+    _assert_started(after)
+    assert after.item.first_brief_at == before.item.first_brief_at
+
+
+async def test_stop_between_mail_and_launch_is_started(factory):
+    factory.wake.side_effect = ControllerStopped
+    with pytest.raises(ControllerStopped):
+        await factory.poll()
+    factory.wake.side_effect = None
+    await factory.poll()
+    state = await factory.seen()
+    _assert_started(state)
+    assert state.item.dispatch_status == "dispatched"
+    factory.launcher.assert_not_awaited()
+
+
+@pytest.mark.parametrize("broken_session", [False, True])
+async def test_unknown_launch_is_started_and_not_sent_again(factory, broken_session):
+    async def unknown(db, preset_id, _request):
+        if broken_session:
+            await _break_session(db, preset_id)
+        raise RuntimeError("no answer")
+
+    launcher = AsyncMock(side_effect=unknown)
+    with pytest.raises(Exception):  # noqa: B017  (the poll reports either error)
+        await factory.poll(launcher)
+    await factory.poll(launcher)
+    state = await factory.seen()
+    _assert_started(state)
+    assert (state.item.dispatch_status, state.item.escalation_reason) == ("escalated", "launch_outcome_unknown")
+    launcher.assert_awaited_once()
+
+
+@pytest.mark.parametrize("broken_session", [False, True])
+async def test_binding_failure_after_the_spawn_keeps_the_lease(factory, monkeypatch, tmp_path, broken_session):
+    async with factory.maker() as db:
+        for slot in (await db.scalars(select(AgentTeamSlot))).all():
+            slot.repo_path = str(tmp_path)
+        for workspace in (await db.scalars(select(GithubWorkspace))).all():
+            workspace.path = str(tmp_path / f"ws-{workspace.id}")
+            (tmp_path / f"ws-{workspace.id}").mkdir()
+        await db.commit()
+    spawned = {"session_name": "ws-abcd", "tmux_target": "ws-abcd:0.0", "pane_pid": 4242}
+    launch_module = "app.services.agent_team_service"
+    monkeypatch.setattr(f"{launch_module}.agent_mail_install_service.get_install_status",
+                        AsyncMock(return_value=_ready_install_status()))
+    monkeypatch.setattr(f"{launch_module}.get_provider", lambda _provider_id: _provider())
+    monkeypatch.setattr(f"{launch_module}.discover_agent_sessions", lambda: [])
+    monkeypatch.setattr(f"{launch_module}.spawn_session", lambda *_args, **_kwargs: spawned)
+
+    async def no_binding(db, **_kwargs):
+        if broken_session:
+            await _break_session(db, factory.ids.preset)
+        raise RuntimeError("no binding")
+
+    monkeypatch.setattr(agent_team_service, "_write_pane_binding", no_binding)
+    results = []
+
+    async def launch(*args):
+        results.append(await agent_team_service.launch(*args))
+        return results[-1]
+
+    await factory.poll(launch)
+    state = await factory.seen()
+    _assert_started(state)
+    assert state.item.dispatch_status == "failed"
+    result = results[0].items[0]
+    assert result.status == "failed" and result.error
+    assert (result.session_name, result.tmux_target, result.pane_pid) == ("ws-abcd", "ws-abcd:0.0", 4242)
+    async with factory.maker() as db:
+        assert await db.scalar(select(AgentTeamLaunchItem.tmux_target)) == "ws-abcd:0.0"
+
+
+async def test_retry_keeps_started(factory):
+    await factory.poll()
+    first = await factory.seen()
+    async with factory.maker() as db:
+        await github_workspace_service.release(db, factory.ids.item)
+        item = await db.get(GithubWorkItem, factory.ids.item)
+        item.first_brief_at -= timedelta(hours=1)
+        started_at = item.first_brief_at
+        await db.commit()
+        await github_dispatch_service.reset_for_retry(db, item)
+        await db.commit()
+    assert (await factory.seen()).item.first_brief_at == started_at
+    await factory.poll()
+    second = await factory.seen()
+    assert second.item.first_brief_at == started_at
+    assert [mail.id for mail in second.mails] == [first.item.brief_message_id, second.item.brief_message_id]
+    assert second.item.unstarted_attempt == second.item.dispatch_attempt == 2
+
+
+async def test_new_item_after_a_milestone_return_is_not_started(factory):
+    await factory.poll()
+    async with factory.maker() as db:
+        await github_workspace_service.release(db, factory.ids.item)
+        scope = await db.get(TeamGithubScope, factory.ids.scope)
+        preset = await db.get(AgentTeamPreset, factory.ids.preset)
+        preset.backlog_milestone = "V1"
+        item = await db.get(GithubWorkItem, factory.ids.item)
+        item.dispatch_status, item.escalation_reason = "escalated", "owner_offline"
+        await db.commit()
+        await defer_milestone_exit(db, scope, item, "V2")
+        returned_at = datetime.utcnow() + timedelta(minutes=1)
+        home = {**_milestone_issue(scope, "V1", returned_at.strftime("%Y-%m-%dT%H:%M:%SZ")), "number": 2694}
+        await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[home], by_number={2694: home}))
+        items = list((await db.scalars(select(GithubWorkItem).order_by(GithubWorkItem.id))).all())
+        assert [entry.dispatch_status for entry in items] == ["cancelled", "pending"]
+        assert items[0].first_brief_at is not None
+        assert (items[1].first_brief_at, items[1].unstarted_attempt) == (None, None)
