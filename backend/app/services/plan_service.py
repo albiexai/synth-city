@@ -1,12 +1,39 @@
 """Service for browsing Claude Code plan files."""
 import json
+import os
 import re
+from collections.abc import Collection
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.services.config_service import ConfigService
+from app.services.supervisor_sessions.private_folders import is_private_folder
 from app.utils.path_utils import get_claude_plans_dir, get_claude_projects_dir, get_project_display_name
+
+
+def _slugs_in(transcript: Path) -> set[str]:
+    """The plan names that a transcript gives."""
+    slugs = set()
+    try:
+        with open(transcript, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if '"slug"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict) and isinstance(entry.get("slug"), str) and entry["slug"]:
+                    slugs.add(entry["slug"])
+    except FileNotFoundError:
+        pass  # removed since the folder was listed
+    return slugs
+
+
+def _unless_gone(error: OSError) -> None:
+    if not isinstance(error, FileNotFoundError):
+        raise error
 
 
 class PlanService:
@@ -34,6 +61,36 @@ class PlanService:
             return plans_path
 
         return get_claude_plans_dir()
+
+    @classmethod
+    def supervisor_slugs(cls, private: Collection[str]) -> frozenset[str]:
+        """The plan names in the transcripts of the ``private`` project folders, those of subagents too.
+
+        A folder or file that cannot be read raises: the answer must not show a plan that it may name.
+        """
+        projects_dir = get_claude_projects_dir()
+        if not private or not projects_dir.exists():
+            return frozenset()
+        slugs: set[str] = set()
+        for folder in projects_dir.iterdir():
+            if not is_private_folder(folder.name, private) or not folder.is_dir():
+                continue
+            # os.walk, because rglob passes over a folder that it cannot read.
+            for root, _, files in os.walk(folder, onerror=_unless_gone):
+                for name in files:
+                    if name.endswith(".jsonl"):
+                        slugs |= _slugs_in(Path(root) / name)
+        return frozenset(slugs)
+
+    @staticmethod
+    def _is_hidden(plan_file: Path, hidden: Collection[str]) -> bool:
+        """Whether the file, or the file it links to, is a ``hidden`` plan or one of its subagents' plans."""
+        names = {plan_file.stem, plan_file.resolve().stem}
+        return any(name == slug or name.startswith(f"{slug}-agent-") for name in names for slug in hidden)
+
+    @classmethod
+    def _plan_files(cls, plans_dir: Path, hidden: Collection[str]) -> List[Path]:
+        return [path for path in plans_dir.glob("*.md") if not cls._is_hidden(path, hidden)]
 
     @classmethod
     def _extract_title(cls, content: str) -> str:
@@ -104,14 +161,14 @@ class PlanService:
         return count
 
     @classmethod
-    def list_plans(cls, plans_dir: Path) -> List[Dict[str, Any]]:
+    def list_plans(cls, plans_dir: Path, *, hidden: Collection[str]) -> List[Dict[str, Any]]:
         """List all plan files sorted by modification time (newest first)."""
         plans = []
 
         if not plans_dir.exists():
             return plans
 
-        for plan_file in plans_dir.glob("*.md"):
+        for plan_file in cls._plan_files(plans_dir, hidden):
             try:
                 stat = plan_file.stat()
                 content = plan_file.read_text(encoding="utf-8")
@@ -133,10 +190,10 @@ class PlanService:
         return plans
 
     @classmethod
-    def get_plan(cls, plans_dir: Path, filename: str) -> Optional[Dict[str, Any]]:
+    def get_plan(cls, plans_dir: Path, filename: str, *, hidden: Collection[str]) -> Optional[Dict[str, Any]]:
         """Get full plan content and metadata."""
         plan_file = plans_dir / filename
-        if not plan_file.exists() or not plan_file.suffix == ".md":
+        if not plan_file.exists() or not plan_file.suffix == ".md" or cls._is_hidden(plan_file, hidden):
             return None
 
         try:
@@ -158,7 +215,7 @@ class PlanService:
             return None
 
     @classmethod
-    def search_plans(cls, plans_dir: Path, query: str) -> List[Dict[str, Any]]:
+    def search_plans(cls, plans_dir: Path, query: str, *, hidden: Collection[str]) -> List[Dict[str, Any]]:
         """Search plans by title and content (case-insensitive)."""
         results = []
         query_lower = query.lower()
@@ -166,7 +223,7 @@ class PlanService:
         if not plans_dir.exists():
             return results
 
-        for plan_file in plans_dir.glob("*.md"):
+        for plan_file in cls._plan_files(plans_dir, hidden):
             try:
                 content = plan_file.read_text(encoding="utf-8")
                 content_lower = content.lower()
@@ -214,12 +271,12 @@ class PlanService:
         }
 
     @classmethod
-    def get_plan_stats(cls, plans_dir: Path) -> Dict[str, Any]:
+    def get_plan_stats(cls, plans_dir: Path, *, hidden: Collection[str]) -> Dict[str, Any]:
         """Get plan statistics."""
         if not plans_dir.exists():
             return cls._empty_stats()
 
-        plan_files = list(plans_dir.glob("*.md"))
+        plan_files = cls._plan_files(plans_dir, hidden)
         if not plan_files:
             return cls._empty_stats()
 

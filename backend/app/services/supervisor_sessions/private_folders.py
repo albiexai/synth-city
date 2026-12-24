@@ -1,6 +1,7 @@
-"""The Claude project folders of factory-launched Supervisors. The Sessions pages leave them out."""
+"""The folders of factory-launched Supervisors. The Sessions and Plans pages leave them out."""
 
 from collections.abc import Collection
+import os
 from pathlib import Path
 import re
 
@@ -37,6 +38,19 @@ async def supervisor_checkouts(db: AsyncSession) -> frozenset[Path]:
 async def supervisor_project_folders(db: AsyncSession) -> frozenset[str]:
     """Claude project folder names of every checkout a factory-launched Supervisor ever had."""
     return frozenset(claude_project_folder(checkout) for checkout in await supervisor_checkouts(db))
+
+
+def in_supervisor_checkout(directory: str | None, checkouts: Collection[Path]) -> bool:
+    """Whether a working directory is a Supervisor checkout or inside one. ``checkouts`` is supervisor_checkouts().
+
+    A directory that is unknown or relative could be any of them, so it counts as one when there are any.
+    """
+    if not checkouts:
+        return False
+    if not directory or not os.path.isabs(directory):
+        return True
+    resolved = Path(directory).resolve()
+    return any(resolved.is_relative_to(checkout) for checkout in checkouts)
 
 
 def is_private_folder(folder: str, private: Collection[str]) -> bool:
