@@ -1045,6 +1045,8 @@ class MailExternalActor(Base):
     was_bound_as_supervisor: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
     browser_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id", ondelete="SET NULL"))
     browser_admission: Mapped[int | None] = mapped_column(Integer)
+    # The session that made the token (v4.7). A row from v4.6 has none.
+    browser_session_id: Mapped[int | None] = mapped_column(Integer)
     owner_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("factory_users.id", ondelete="SET NULL"), index=True,
     )
