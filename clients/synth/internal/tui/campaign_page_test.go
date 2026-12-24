@@ -53,7 +53,7 @@ func campaignPageScreen(t *testing.T, w, h int) screen {
 		item("B5", "independent_acceptance_required", 2797, 2861, "CI: use the test selection in the backend workflow, with a fuller name"),
 	}
 	return screen{Width: w, Height: h, Host: "main factory", Now: now, campaigns: &campaignPanel{rows: []factory.CampaignProgress{row},
-		lastGood: now.Add(-4 * time.Second), work: work, workTotal: 5, workOf: 7, workRead: now.Add(-4 * time.Second)}}
+		lastGood: now.Add(-4 * time.Second), work: work, workTotal: 5, workOf: 7, workRead: now.Add(-4 * time.Second), needsRead: now.Add(-4 * time.Second)}}
 }
 
 // needing adds rows for Needs you, with the counts of the approved picture.
@@ -183,12 +183,6 @@ func TestCampaignPageShowsNeedsYouOnlyWhenSomethingNeedsTheReader(t *testing.T) 
 	assertText(t, read("r"), nil, []string{"Needs you"})
 	if want := []int64{4, 4, 4, 5, 5, 5}; !reflect.DeepEqual(lists.teams, want) {
 		t.Errorf("read Needs you for %v, want %v", lists.teams, want)
-	}
-	// The list of several campaigns has no pane, so it reads none.
-	c.progress, lists.teams = []factory.CampaignProgress{row, row}, nil
-	m.receiveCampaigns(m.key("r", now)().(campaignResult), now)
-	if len(lists.teams) != 0 {
-		t.Errorf("read for the list: %v", lists.teams)
 	}
 }
 
@@ -349,6 +343,7 @@ func TestCampaignPageNeverShowsAnotherTeamsPageForATeamItCannotRead(t *testing.T
 func TestCampaignPageGoldens(t *testing.T) {
 	for _, size := range [][2]int{{120, 36}, {80, 24}, {48, 24}} {
 		for name, s := range map[string]screen{
+			fmt.Sprintf("campaign_page_tabs_%d", size[0]):  tabbed(campaignPageScreen(t, size[0], size[1]), 3),
 			fmt.Sprintf("campaign_page_%d", size[0]):       campaignPageScreen(t, size[0], size[1]),
 			fmt.Sprintf("campaign_page_needs_%d", size[0]): needing(campaignPageScreen(t, size[0], size[1])),
 		} {

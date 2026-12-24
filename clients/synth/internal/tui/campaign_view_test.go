@@ -69,7 +69,7 @@ func TestCampaignLedgerAttributesCountsAndQualifiesRemainingWork(t *testing.T) {
 		{Team: factory.Team{ID: 3, Name: "Build"}, Status: "observed", Done: 11, UnderWay: 0, ToDo: 0, Attention: 2},
 		{Team: factory.Team{ID: 4, Name: "Infra"}, Err: errors.New("summary timed out")},
 	}}}
-	v := renderCampaigns(s, false)
+	v := renderCampaignRows(s, false)
 	for _, want := range []string{
 		"All teams", "active", "Cutover", "Release (#1)", "19 done", "2 under way", "6 to do", "backlog known",
 		"finishing", "Docs (#2)", "13 done", "1 under way", "4 to do", "backlog stale",
@@ -99,7 +99,7 @@ func TestCampaignLedgerSeparatesLoadingEmptyAndFailedReads(t *testing.T) {
 		{campaignPanel{lastGood: at, err: err, rows: []factory.CampaignProgress{{Status: "active", Done: 42, BacklogKnown: true}, {Status: "active"}}}, []string{"42 done", "Refresh failed: team roster offline", "2026-08-24 08:43"}, "No active"},
 	} {
 		tc.panel.team = 91
-		v := renderCampaigns(screen{Width: 80, Height: 10, campaigns: &tc.panel}, false)
+		v := renderCampaignRows(screen{Width: 80, Height: 10, campaigns: &tc.panel}, false)
 		for _, text := range append(tc.want, "Team #91") {
 			if !strings.Contains(v, text) {
 				t.Errorf("missing %q in:\n%s", text, v)
@@ -116,7 +116,7 @@ func TestCampaignEndShowsFinalTeamAndWrapsCountsInsteadOfDroppingThem(t *testing
 		{Team: factory.Team{ID: 1, Name: "Previous"}, Status: "active"},
 		{Team: factory.Team{ID: 2, Name: "Final"}, Status: "observed", Done: 12345, UnderWay: 678, ToDo: 994, Attention: 55},
 	}}}
-	v := renderCampaigns(s, false)
+	v := renderCampaignRows(s, false)
 	for _, want := range []string{"Final", "12345 done", "678 under way", "994+ to do", "55 need attention", "backlog unknown", "queued only"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("last campaign missing %q in clipped view:\n%s", want, v)
@@ -129,7 +129,7 @@ func TestCampaignEndShowsFinalTeamAndWrapsCountsInsteadOfDroppingThem(t *testing
 	s.campaigns.rows[1].Name = "\x1b[2J\n\u202e" + strings.Repeat("界", 100)
 	for _, size := range [][2]int{{0, 4}, {8, 0}, {1, 1}, {3, 2}, {12, 3}, {21, 6}, {80, 14}} {
 		s.Width, s.Height = size[0], size[1]
-		v := renderCampaigns(s, false)
+		v := renderCampaignRows(s, false)
 		if s.Width == 0 || s.Height == 0 {
 			if v != "" {
 				t.Fatalf("nonempty frame at %v: %q", size, v)

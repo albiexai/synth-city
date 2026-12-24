@@ -29,7 +29,7 @@ from app.models.schemas import (
 )
 from app.services import access_revocation, factory_audit_service as audit
 from app.services.agent_bridge.attachments import AttachmentNotFound, agent_bridge_attachment_service as attachments
-from app.services.agent_bridge.terminal_access import user_ticket_principal
+from app.services.agent_bridge.terminal_access import refusal_protocol, user_ticket_principal
 from app.services.bridge_terminal_tokens import (
     LOCAL_REQUEST_REQUIRED, TERMINAL_PROTOCOL_PREFIX, SupervisorTerminalPurpose, TerminalTokenStore, TicketPrincipal,
     refused_as_not_local, token_from_protocol_header,
@@ -603,12 +603,12 @@ async def paste_attachment(
 
 @router.websocket("/{session_id}/terminal")
 async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch"):
+    token = token_from_protocol_header(websocket.headers.get("sec-websocket-protocol", ""))
     origin = websocket.headers.get("origin", "")
     if origin and not _is_same_origin(origin, websocket):
-        await websocket.accept()
+        await websocket.accept(subprotocol=refusal_protocol(token))
         await _close_terminal(websocket, 4403, "invalid_origin")
         return
-    token = token_from_protocol_header(websocket.headers.get("sec-websocket-protocol", ""))
     async with database.AsyncSessionLocal() as db:
         session = await db.get(SupervisorSession, session_id)
         grant = _terminal_tickets.consume_grant(
@@ -631,7 +631,7 @@ async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch"
             await websocket.accept(subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
             await _close_terminal(websocket, 4403, LOCAL_REQUEST_REQUIRED)
             return
-        await websocket.accept()
+        await websocket.accept(subprotocol=refusal_protocol(token))
         await _close_terminal(websocket, access_revocation.AUTHORITY_ENDED, "access_ended")
         return
     await websocket.accept(subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")

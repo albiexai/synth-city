@@ -283,9 +283,10 @@ async def test_a_new_team_lifetime_does_not_inherit_the_old_campaign(db, world):
 # Membership across the team's repositories
 @pytest.mark.invariant
 async def test_a_label_campaign_has_members_from_every_repository_the_team_watches(db, world):
-    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+    campaign = await campaigns.start(db, world.team, "label:v4.4 -label:hold", started_at=T0, actor=OPERATOR)
     github = FakeGithub(labelled={"a1": [_issue("a1", 1), _issue("a1", 2, state="closed"),
-                                         _issue("a1", 4, labels=("other",))],
+                                         _issue("a1", 4, labels=("other",)),
+                                         _issue("a1", 5, labels=("v4.4", "Hold"))],  # GitHub ignores a label's capitals
                                   "a2": [_issue("a2", 3)], "b1": [_issue("b1", 9)]})
     membership = await campaigns.members(db, campaign, github)
     assert [(m.repo, m.issue_number, m.state) for m in membership.members] == [
