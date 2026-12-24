@@ -8,6 +8,8 @@ from app.services.agent_config_settings import AgentConfigSettings, load_agent_c
 
 
 DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com"
+# What an unset limit means for a session that is not remembered. See user_sessions.browser_session_limits.
+BUILT_IN_SESSION_LIMITS = {"user_session_max_hours": 168, "user_session_idle_minutes": 720}
 
 
 class Settings(BaseSettings):
@@ -113,8 +115,8 @@ class Settings(BaseSettings):
     github_device_flow_enabled: bool = False
     synth_city_public_url: str = ""
 
-    user_session_idle_minutes: int = Field(
-        default=720,
+    user_session_idle_minutes: int | None = Field(
+        default=None,
         ge=15,
         description=(
             "Idle expiry in minutes since recorded activity. Activity is recorded at most once every five minutes. "
@@ -122,7 +124,7 @@ class Settings(BaseSettings):
             "Actual inactivity above the limit always triggers it. In between, expiry may be up to five minutes early."
         ),
     )
-    user_session_max_hours: int = Field(default=168, ge=1)
+    user_session_max_hours: int | None = Field(default=None, ge=1)
     mobile_session_max_hours: int = Field(default=30 * 24, ge=1)
     mobile_session_idle_minutes: int = Field(default=7 * 24 * 60, ge=15)
 
