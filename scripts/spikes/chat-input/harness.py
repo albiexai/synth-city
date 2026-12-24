@@ -21,6 +21,7 @@ _ESCAPE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b[()][0-9A-B]|[\x0e\x0f]")
 _BORDERS = "│┃║|"
 # A full rule closes the row above and below it. It is never part of a path, and it shows where the input line is.
 _RULE = "─"
+_RULE_ROW = re.compile(rf"\s*{_RULE}{{10,}}(?: \d+ / \d+(?: · \d+%)?(?: {_RULE}+)?)?\s*")
 _GAP = re.compile(rf"[\s{_BORDERS}]+")
 # A path can contain spaces, so the rest of its line is hidden. A letter before it can end the row above.
 _PRIVATE = [re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), re.compile(rf"(?:\w+://|~/|/(?=[^/\n]*[^/\s]/)).*[^\s{_BORDERS}]")]
@@ -92,7 +93,7 @@ class Mask:
         for line in "".join(screen[index] for index in visible).split("\n"):
             text = line.strip(_BORDERS + " ")
             start = position + line.find(text)
-            rule = _RULE * 10 in line
+            rule = _RULE_ROW.fullmatch(line) is not None
             if position and (not text or rule or after_rule or _width(text.split(" ")[0]) + 3 <= room):
                 shown.append(visible[position - 1])
             shown += visible[start:start + len(text)]
