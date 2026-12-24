@@ -1,21 +1,26 @@
 """#2676 and #2798: one reading of what a campaign selects in one repository, and its stored copy.
 
 The real GitHub client reads a fake transport, and the readings are stored in a database file.
+
+The two-session case also runs on PostgreSQL. It is opt-in: set SYNTH_CITY_TEST_POSTGRES_URL to an isolated,
+disposable database (postgresql+asyncpg://...). Hosted CI has no PostgreSQL server, so it skips that case.
 """
+import os
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
-from app.models.database import AgentTeamPreset, TeamGithubScope
+from app.models.database import AgentTeamPreset, Campaign, TeamGithubScope
 from app.services import campaign_reading_service as readings
 from app.services import campaign_record_service as campaigns
-from app.services.factory_audit_service import derive_actor
+from app.services.factory_audit_service import context_key_for, derive_actor
 from app.services.github_client import GithubClient
 from app.services.github_rate_limit_service import GithubRateLimited
 
@@ -194,9 +199,8 @@ async def database(tmp_path):
     """Opens a new engine on one database file each time, as a restarted controller does."""
     engines = []
 
-    async def open_sessions(timeout=5):
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'readings.db'}",
-                                     connect_args={"timeout": timeout})
+    async def open_sessions():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'readings.db'}")
         engines.append(engine)
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
@@ -358,28 +362,84 @@ async def test_reading_for_another_target_is_never_returned(db, change):
     assert (reading.issues, reading.observed_at, reading.attempted_at) == (None, None, T1)
 
 
+@pytest_asyncio.fixture(params=["sqlite", "postgresql"])
+async def two_sessions(request, tmp_path):
+    """Two session makers on one empty store. The second gives up at once on a lock that the first holds."""
+    if request.param == "sqlite":
+        url = f"sqlite+aiosqlite:///{tmp_path / 'locks.db'}"
+        engines = [create_async_engine(url), create_async_engine(url, connect_args={"timeout": 0.1})]
+        schema = None
+    else:
+        url = os.environ.get("SYNTH_CITY_TEST_POSTGRES_URL", "")
+        if not url:
+            pytest.skip("Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated PostgreSQL database")
+        schema = f"t2798_{uuid4().hex}"
+        admin = create_async_engine(url)
+        async with admin.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+        engines = [create_async_engine(url, connect_args={"server_settings": {"search_path": schema, **more}})
+                   for more in ({}, {"lock_timeout": "200"})]
+    try:
+        async with engines[0].begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        yield [async_sessionmaker(engine, expire_on_commit=False) for engine in engines]
+    finally:
+        for engine in engines:
+            await engine.dispose()
+        if schema:
+            async with admin.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+            await admin.dispose()
+
+
+async def select_milestone(db, campaign_id, title):
+    await db.execute(update(Campaign).where(Campaign.id == campaign_id).values(selector=f"milestone:{title}"))
+    await db.commit()
+
+
 @pytest.mark.asyncio
-async def test_the_target_cannot_change_between_its_check_and_the_write(database, monkeypatch):
-    async with (await database())() as db, (await database(timeout=0.1))() as other:
+async def test_the_target_cannot_change_between_its_check_and_the_write(two_sessions, monkeypatch):
+    first, second = two_sessions
+    async with first() as db, second() as other:
         preset, scope, _ = await team(db)
+        # The row only: ``campaigns.start`` also writes an audit event that PostgreSQL refuses today.
+        campaign = Campaign(preset_id=preset.id, team_context_key=await context_key_for(db, "team", preset.id),
+                            selector="milestone:v4.7", started_at=datetime(2026, 12, 1, 10))
+        db.add(campaign)
+        await db.commit()
+        preset_id, scope_id, campaign_id = preset.id, scope.id, campaign.id
         value = await only_target(db, scope)
+        # Every row that the target comes from: the team, its campaign and the scope.
+        writes = [
+            update(AgentTeamPreset).where(AgentTeamPreset.id == preset_id).values(parent_issue_url=PARENT),
+            update(Campaign).where(Campaign.id == campaign_id).values(selector="milestone:v4.8"),
+            update(TeamGithubScope).where(TeamGithubScope.id == scope_id).values(repo_name="moved"),
+        ]
         check, refused = readings.current_targets, []
 
         async def change_after_the_check(session, scope_ids=None):
             found = await check(session, scope_ids)
-            try:
-                await other.execute(update(AgentTeamPreset).where(AgentTeamPreset.id == preset.id)
-                                    .values(backlog_milestone="v4.8"))
-                await other.commit()
-            except OperationalError:
-                refused.append(True)
-                await other.rollback()
+            for write in writes:
+                try:
+                    await other.execute(write)
+                    await other.commit()
+                except DBAPIError:
+                    refused.append(write.table.name)
+                    await other.rollback()
             return found
 
         monkeypatch.setattr(readings, "current_targets", change_after_the_check)
         assert await readings.store_result(db, value, complete(2), started_at=T1)
+        monkeypatch.setattr(readings, "current_targets", check)
 
-    assert refused == [True]
+        # A change that is committed before the comparison keeps the last complete reading.
+        await select_milestone(db, campaign_id, "v4.8")
+        later = await only_target(db, scope)
+        await select_milestone(db, campaign_id, "v4.7")
+        assert not await readings.store_result(db, later, FAILED, started_at=T2)
+        assert [issue.number for issue in (await stored(db, value)).issues] == [2]
+
+    assert refused == ["agent_team_presets", "campaigns", "team_github_scopes"]
 
 
 @pytest.mark.asyncio

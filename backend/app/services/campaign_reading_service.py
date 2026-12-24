@@ -14,7 +14,7 @@ from typing import Literal
 
 from sqlalchemy import select, update
 
-from app.models.database import CampaignBacklogReading, TeamGithubScope
+from app.models.database import AgentTeamPreset, Campaign, CampaignBacklogReading, TeamGithubScope
 from app.services import campaign_record_service as campaigns
 from app.services.campaign_progress_service import IssueKey
 from app.services.github_client import GithubCampaignPaginationError
@@ -199,11 +199,29 @@ def select_issues(raw: RawReading, target: ReadingTarget) -> ReadingResult:
     return ReadingResult("failed" if issues is None else "complete", issues, None)
 
 
+async def _lock_target(db, scope_id: int) -> None:
+    """Hold until the commit every row that the scope's target comes from.
+
+    SQLite has one writer, so one write holds them all. Elsewhere the team, its open campaign and the scope are locked,
+    in the order that the other writers use: a campaign start takes the team first, and design review takes the
+    campaign before the scope.
+    """
+    if db.get_bind().dialect.name == "sqlite":
+        await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id)
+                         .values(id=TeamGithubScope.id).execution_options(synchronize_session=False))
+        return
+    preset_id = await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope_id))
+    for rows in (
+        select(AgentTeamPreset.id).where(AgentTeamPreset.id == preset_id),
+        select(Campaign.id).where(Campaign.preset_id == preset_id, Campaign.status.in_(campaigns.OPEN_STATUSES)),
+        select(TeamGithubScope.id).where(TeamGithubScope.id == scope_id),
+    ):
+        await db.execute(rows.with_for_update())
+
+
 async def store_result(db, target: ReadingTarget, result: ReadingResult, *, started_at: datetime) -> bool:
     """Store one attempt if the scope still selects its target. Commits. False when nothing was stored."""
-    # A write takes SQLite's writer lock, and elsewhere the scope's row lock, before the target is read again.
-    await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == target.scope_id)
-                     .values(id=TeamGithubScope.id).execution_options(synchronize_session=False))
+    await _lock_target(db, target.scope_id)  # before the target is read again
     current = await current_targets(db, [target.scope_id])
     stored = False
     # The campaign is compared too: a new one may select what the team already selected without it.
