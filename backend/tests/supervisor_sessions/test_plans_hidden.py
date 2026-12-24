@@ -212,14 +212,28 @@ async def test_team_and_project_plans_stay_visible(factory):
     factory.transcript(team, "team-plan")
     factory.transcript(project, "project-plan")
     factory.transcript(factory.ended, "quiet-owl")
+    loop = factory.work.parent / "loop"  # no spaces to tidy, so the project filter meets the loop
+    loop.symlink_to(loop)  # a link to itself: nobody can tell where it leads
+    factory.thread("looped", loop)
+    factory.thread("below-loop", loop / "inside")
+    (factory.claude / "plans" / "loop.md").symlink_to(factory.claude / "plans" / "loop.md")
 
+    visible = {"team-plan", "project-plan", "no-session", "quiet-owl-2"}
     assert await factory.listed(CODEX) == {"codex-team", "codex-project"}
-    assert await factory.listed() == {"team-plan", "project-plan", "no-session", "quiet-owl-2"}
+    assert await factory.listed(f"{CODEX}&project_path={project}") == {"codex-project"}
+    assert await factory.listed() == visible
+    assert {found["slug"] for found in (await factory.get("/plans/search?q=common"))["results"]} == visible
+    assert (await factory.get("/plans/stats"))["total_plans"] == 4
+    assert (await factory.get("/plans/team-plan.md"))["plan"]["slug"] == "team-plan"
+    await factory.get("/plans/loop.md", 404)
 
 
 async def test_ended_supervisor_stays_hidden(factory):
     _one_hidden_one_visible(factory)
     factory.ended.rmdir()
 
-    assert await factory.listed(CODEX) == {"codex-open"}
-    assert await factory.listed() == {"open-plan"}
+    for _ in ("gone", "now a link to itself"):
+        assert await factory.listed(CODEX) == {"codex-open"}
+        assert await factory.listed() == {"open-plan"}
+        if not factory.ended.is_symlink():
+            factory.ended.symlink_to(factory.ended)
