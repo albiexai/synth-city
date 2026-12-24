@@ -92,8 +92,10 @@ def database_address(settings: V46Settings, env_file: Path | None, database: Pat
             url = make_url(settings.database_url)
         except (ArgumentError, ValueError):
             raise CannotTell("v4.6 cannot read the value of DATABASE_URL.") from None
-    if url.get_backend_name() != "sqlite" or not url.database or url.database.startswith((":memory:", "file:")):
+    if url.get_backend_name() != "sqlite":
         return url
+    if not url.database or url.database.startswith((":memory:", "file:")):
+        raise CannotTell("DATABASE_URL does not name an ordinary file. Give the file with --database.")
     # v4.6 runs in the folder of its .env file, and a relative address starts there.
     folder = Path.cwd() if database is not None else (env_file or DEFAULT_ENV_FILE).absolute().parent
     path = (folder / url.database).resolve()

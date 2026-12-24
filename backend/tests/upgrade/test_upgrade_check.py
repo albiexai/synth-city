@@ -129,6 +129,7 @@ def test_each_row_is_in_the_way_only_without_sign_in(factory, name, rows, item):
     [TEAM, row(PANE, pane_pid=4243)],
     [TEAM, row(PANE, pane_proc_start="76")],  # the number now belongs to another process
     [TEAM, SCOPE, USER, ACTOR, row(SUPERVISOR, state="stopped", ended_at=T)],
+    [TEAM, SCOPE, USER, ACTOR, row(SUPERVISOR, state="lost", ended_at=T)],
 ])
 def test_finished_or_switched_off_is_not_in_the_way(factory, rows):
     code, report, _ = factory(*rows)
@@ -196,11 +197,13 @@ def test_what_cannot_be_read_is_2_and_no_value_is_printed(factory, tmp_path, cap
                  ["--database", str(tmp_path / "absent.db")], ["--database", str(factory.env_file)]):
         assert factory(args=args)[0] == 2, args
     assert not (tmp_path / "absent.db").exists()
-    for address in (secret, f"sqlite+aiosqlite:///./{secret}/a.db"):
+    named = f"sqlite+aiosqlite:///file:{factory.database}?uri=true&x={secret}"  # opening it would add files
+    for address in (secret, f"sqlite+aiosqlite:///./{secret}/a.db", named):
         factory.env_file.write_text(f"DATABASE_URL={address}\n")
         assert cli.main(["--env-file", str(factory.env_file)]) == 2
         printed = capsys.readouterr()
-        assert secret not in printed.out + printed.err
+        assert secret not in printed.out + printed.err and (address == secret or "--database" in printed.out)
+    assert not list(tmp_path.glob("*-shm"))
     assert cli.main(["--scope", secret]) == 3
     assert secret not in capsys.readouterr().err
 
@@ -210,6 +213,22 @@ def test_setting_values_and_control_characters_never_reach_the_output(factory):
                               env=SIGN_IN | {"MAIL_CAPABILITY_TOKENS_REQUIRED": "0"})
     assert not [value for value in SIGN_IN.values() if value in text or value in json.dumps(report)]
     assert report["in_the_way"][0]["items"] == ["team 1 (A?[2Jb?): o/r"] and "\x1b" not in text
+
+
+def test_the_exit_code_survives_an_output_that_cannot_show_it(factory, monkeypatch):
+    factory(row(TEAM, name="Team \N{ROCKET}", autonomy_enabled=1), row(SCOPE, enabled=1))
+    args = ["--database", str(factory.database), "--env-file", str(factory.env_file)]
+    ascii_only = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+    monkeypatch.setattr(sys, "stdout", ascii_only)
+    assert cli.main(args) == 1
+    assert b"team 1 (Team \\U0001f680): o/r" in ascii_only.buffer.getvalue()
+    process = subprocess.Popen([sys.executable, "-c", "import sys; from app.cli.upgrade_check import main;"
+                                "sys.stdin.read(); sys.exit(main(sys.argv[1:]))", *args], cwd=BACKEND, text=True,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process.stdout.close()
+    process.stdin.close()
+    assert (process.stderr.read(), process.wait(timeout=60)) == ("", 2)  # nobody saw the answer
+    process.stderr.close()
 
 
 def test_a_running_controllers_newest_rows_are_read(factory):
