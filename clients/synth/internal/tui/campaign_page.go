@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,11 +32,11 @@ func campaignGroups(row factory.CampaignProgress) (groups []campaignGroup, total
 	groups = []campaignGroup{
 		{row.Done, "█", "delivered", ready},
 		{row.UnderWay, "▓", "under way", accent},
-		{row.Attention, "!", "need you", alert},
+		{row.Attention, "!", "need attention", alert},
 		{row.Queued, "▒", "queued", heading},
 	}
 	if row.Attention == 1 {
-		groups[2].label = "needs you"
+		groups[2].label = "needs attention"
 	}
 	if row.BacklogKnown {
 		groups = append(groups, campaignGroup{row.ToDo - row.Queued, "░", "not started", quiet})
@@ -380,6 +381,30 @@ func deliveredPane(s screen, p ink, width, room int) []string {
 	return listPane(p, "Just delivered", notes, items, len(done), width, room, -1)
 }
 
+// versionPart is a leading version in a group name, such as "v47-" or "v4.7-".
+var versionPart = regexp.MustCompile(`^v[0-9]+(\.[0-9]+)*-`)
+
+// areaNames drops the leading version of a group name, when a name is left and
+// no other group has it, in full or in short.
+func areaNames(areas []factory.AreaCount) []string {
+	full, short := make([]string, len(areas)), make([]string, len(areas))
+	for i, a := range areas {
+		full[i] = plain(a.Area)
+		short[i] = versionPart.ReplaceAllString(full[i], "")
+	}
+	names := slices.Clone(full)
+	for i, name := range short {
+		taken := name == ""
+		for j := range areas {
+			taken = taken || j != i && (name == short[j] || name == full[j])
+		}
+		if !taken {
+			names[i] = name
+		}
+	}
+	return names
+}
+
 // notStartedPane is one line for each area: its count and a bar against the largest area.
 func notStartedPane(s screen, p ink, width, room int) []string {
 	row := s.campaigns.current()
@@ -387,20 +412,21 @@ func notStartedPane(s screen, p ink, width, room int) []string {
 		return nil
 	}
 	total, most, names := 0, 0, 0
-	for _, a := range row.NotStarted {
+	areas := areaNames(row.NotStarted)
+	for i, a := range row.NotStarted {
 		total, most = total+a.Count, max(most, a.Count)
-		names = max(names, ansi.StringWidth(plain(a.Area)))
+		names = max(names, ansi.StringWidth(areas[i]))
 	}
 	names = min(names, width/2)
 	digits := len(strconv.Itoa(most))
 	cells := max(0, width-names-digits-8) // the frame, the margins and two gaps
 	var items [][]string
-	for _, a := range row.NotStarted {
+	for i, a := range row.NotStarted {
 		filled := 0
 		if cells > 0 {
 			filled = max(1, int(float64(a.Count)/float64(most)*float64(cells)))
 		}
-		items = append(items, []string{" " + pad(clip(plain(a.Area), names), names) + "  " + fmt.Sprintf("%*d", digits, a.Count) +
+		items = append(items, []string{" " + pad(clip(areas[i], names), names) + "  " + fmt.Sprintf("%*d", digits, a.Count) +
 			"  " + p.apply(quiet, strings.Repeat("█", filled))})
 	}
 	var notes []string

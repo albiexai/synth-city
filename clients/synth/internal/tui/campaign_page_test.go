@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"synth.local/client/internal/factory"
 )
@@ -191,10 +193,10 @@ func TestCampaignPageShowsTheLatestDeliveriesAndWhatIsNotStarted(t *testing.T) {
 	s.campaigns.rows[0].Delivered[1].At = time.Time{} // no merge time
 	v := render(s)
 	assertText(t, v, []string{"Just delivered", " 39 min  ✓ [DP-D7c]", "         ✓ PostgreSQL", "    1 h  ✓ [DP-C2a]",
-		"Not started · 132", "v47-core     72  ██", "v47-general  37  ██", "Other        23  ██"}, []string{"old backlog", "0 s"})
+		"Not started · 132", "core     72  ██", "general  37  ██", "Other    23  ██"}, []string{"old backlog", "0 s"})
 	var bars []int
 	for line := range strings.SplitSeq(v, "\n") {
-		if strings.Contains(line, "v47-") || strings.Contains(line, "Other ") {
+		if strings.Contains(line, "core ") || strings.Contains(line, "general ") || strings.Contains(line, "Other ") {
 			bars = append(bars, strings.Count(line, "█")) // no other pane on these lines has one
 		}
 	}
@@ -404,9 +406,9 @@ func TestCampaignPageGroupsAddUpAndMissingFieldsStayHidden(t *testing.T) {
 	}{
 		{"all groups", func(r *factory.CampaignProgress) { r.Attention, r.InScope = 2, 180 },
 			// 27 + 5 + 2 + 11 + 132 + 3 = 180.
-			[]string{"of 180 issues", "█ 27 delivered", "▓ 5 under way", "! 2 need you", "▒ 11 queued", "░ 132 not started", "· 3 on hold, split or waiting", "17 closed without delivery, not counted"}, nil},
+			[]string{"of 180 issues", "█ 27 delivered", "▓ 5 under way", "! 2 need attention", "▒ 11 queued", "░ 132 not started", "· 3 on hold, split or waiting", "17 closed without delivery, not counted"}, nil},
 		{"older answer", func(r *factory.CampaignProgress) { r.Selector, r.InScope, r.Closed = "", 0, 0 },
-			[]string{"of 175 issues", "active"}, []string{"closed without", "Milestone", "v4.7", "on hold", "need you"}},
+			[]string{"of 175 issues", "active"}, []string{"closed without", "Milestone", "v4.7", "on hold", "need attention"}},
 		{"unknown backlog", func(r *factory.CampaignProgress) { r.BacklogKnown, r.ToDo, r.InScope = false, 11, 0 },
 			[]string{"27 done", "▒ 11 queued", "backlog unknown"}, []string{"%", "not started", "of 43"}},
 		{"old backlog", func(r *factory.CampaignProgress) { r.BacklogStale = true },
@@ -499,5 +501,39 @@ func TestCampaignPageShowsNoTotalThatTheControllerCannotCount(t *testing.T) {
 				t.Errorf("total %q: %q shown is not %v:\n%s", total, claim, known, v)
 			}
 		}
+	}
+}
+
+// The campaign count can have attention items while the reader's own Inbox is empty.
+func TestCampaignPageWordsAttentionAsTheStateOfTheItems(t *testing.T) {
+	for _, tc := range []struct {
+		count int
+		want  string
+	}{{1, "! 1 needs attention"}, {3, "! 3 need attention"}} {
+		s := campaignPageScreen(t, 48, 60)
+		s.campaigns.rows[0].Attention = tc.count
+		assertText(t, render(s), []string{tc.want}, []string{"need you", "needs you", "Needs you"})
+	}
+}
+
+func TestCampaignPageDropsAVersionFromAGroupNameThatStaysUnique(t *testing.T) {
+	s := campaignPageScreen(t, 48, 60)
+	s.campaigns.rows[0].NotStarted = []factory.AreaCount{
+		{Area: "v47-core", Count: 90}, {Area: "v47-api", Count: 80}, {Area: "v48-api", Count: 70},
+		{Area: "v47-docs", Count: 60}, {Area: "docs", Count: 50}, {Area: "v47-", Count: 40},
+		{Area: "v4.7-web", Count: 30}, {Area: "v1-v2-db", Count: 20}, {Area: "v2-db", Count: 10},
+		{Area: "preview-v47-x", Count: 9},
+	}
+	_, pane, _ := strings.Cut(ansi.Strip(render(s)), "Not started · ")
+	var got []string
+	for _, line := range strings.Split(pane, "\n") {
+		if f := strings.Fields(strings.Trim(line, "│┃ ")); len(f) == 3 && strings.HasPrefix(f[2], "█") {
+			got = append(got, f[0]+" "+f[1])
+		}
+	}
+	want := []string{"core 90", "v47-api 80", "v48-api 70", "v47-docs 60", "docs 50", "v47- 40",
+		"web 30", "v1-v2-db 20", "db 10", "preview-v47-x 9"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q:\n%s", got, want, pane)
 	}
 }
