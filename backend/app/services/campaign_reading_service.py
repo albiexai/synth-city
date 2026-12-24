@@ -1,15 +1,20 @@
-"""#2676 (DP-C1): what a campaign selects in one repository, as one reading of GitHub.
+"""#2676 and #2798 (DP-C1, DP-C1b): what a campaign selects in one repository, as one reading of GitHub.
 
 ``fetch_selected`` returns GitHub's answer and ``select_issues`` takes one scope's result from it, so scopes with the
-same selection can share the answer. A reading is for display only: no hold or dispatch decision uses it.
+same selection can share the answer. ``store_result`` keeps the last complete result for the scope's current target.
+A reading is for display only: no hold or dispatch decision uses it.
 """
 from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from typing import Literal
 
+from sqlalchemy import select, update
+
+from app.models.database import AgentTeamPreset, Campaign, CampaignBacklogReading, TeamGithubScope
 from app.services import campaign_record_service as campaigns
 from app.services.campaign_progress_service import IssueKey
 from app.services.github_client import GithubCampaignPaginationError
@@ -47,6 +52,10 @@ class ReadingTarget:
         return json.dumps({"repository": f"{self.owner}/{self.repo}".lower(), "selector": self.selector,
                            "parent": self.parent}, sort_keys=True)
 
+    @property
+    def campaign_key(self) -> int:
+        return self.campaign_id or 0
+
 
 @dataclass(frozen=True)
 class RawReading:
@@ -60,6 +69,16 @@ class ReadingResult:
     outcome: Outcome
     issues: tuple[StoredIssue, ...] | None
     missing: str | None  # "milestone 'v4.7'" or "label 'x'"
+
+
+@dataclass(frozen=True)
+class StoredReading:
+    target: str
+    issues: tuple[StoredIssue, ...] | None
+    observed_at: datetime | None  # start of the complete reading that gave the issues
+    attempted_at: datetime  # start of the last attempt, which gave the outcome
+    outcome: Outcome
+    missing: str | None
 
 
 def _total_blocked_by(issue: dict) -> int | None:
@@ -96,6 +115,29 @@ def parse_issues(issues, *, repository: str, parent: IssueKey | None,
             return None
         observed[number] = value
     return tuple(observed[number] for number in sorted(observed))
+
+
+async def current_targets(db, scope_ids=None) -> list[ReadingTarget]:
+    """What each scope selects as the records are now. A scope with nothing to select has no target."""
+    from app.services.agent_team_campaign_service import _parent, agent_team_campaign_service
+
+    targets = []
+    for scope in await agent_team_campaign_service._scopes(db):
+        if scope_ids is not None and scope.id not in scope_ids:
+            continue
+        url = _parent(scope.parent_issue_url)
+        parent = (f"{url[0]}/{url[1]}".lower(), url[2]) if url else None
+        if scope.campaign_selector:
+            selected = campaigns.parse_selector(scope.campaign_selector)
+            selector = f"{selected.kind}:{selected.value}"
+            if selected.excluded_label is not None:
+                selector += f" -label:{selected.excluded_label}"
+        else:
+            selector = f"milestone:{scope.backlog_milestone}" if scope.backlog_milestone else ""
+        if selector or parent:
+            targets.append(ReadingTarget(scope.id, scope.campaign_id, scope.repo_owner, scope.repo_name, selector,
+                                         parent))
+    return targets
 
 
 def _selection(target: ReadingTarget) -> campaigns.CampaignSelector | None:
@@ -155,3 +197,71 @@ def select_issues(raw: RawReading, target: ReadingTarget) -> ReadingResult:
     issues = parse_issues(raw.issues, repository=f"{target.owner}/{target.repo}", parent=target.parent,
                           selector=_selection(target))
     return ReadingResult("failed" if issues is None else "complete", issues, None)
+
+
+async def _lock_target(db, scope_id: int) -> None:
+    """Hold until the commit every row that the scope's target comes from.
+
+    SQLite has one writer, so one write holds them all. Elsewhere the team, its open campaign and the scope are locked,
+    in the order that the other writers use: a campaign start takes the team first, and design review takes the
+    campaign before the scope.
+    """
+    if db.get_bind().dialect.name == "sqlite":
+        await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id)
+                         .values(id=TeamGithubScope.id).execution_options(synchronize_session=False))
+        return
+    preset_id = await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope_id))
+    for rows in (
+        select(AgentTeamPreset.id).where(AgentTeamPreset.id == preset_id),
+        select(Campaign.id).where(Campaign.preset_id == preset_id, Campaign.status.in_(campaigns.OPEN_STATUSES)),
+        select(TeamGithubScope.id).where(TeamGithubScope.id == scope_id),
+    ):
+        await db.execute(rows.with_for_update())
+
+
+async def store_result(db, target: ReadingTarget, result: ReadingResult, *, started_at: datetime) -> bool:
+    """Store one attempt if the scope still selects its target. Commits. False when nothing was stored."""
+    await _lock_target(db, target.scope_id)  # before the target is read again
+    current = await current_targets(db, [target.scope_id])
+    stored = False
+    # The campaign is compared too: a new one may select what the team already selected without it.
+    if current and (current[0].campaign_id, current[0].identity) == (target.campaign_id, target.identity):
+        row = await db.scalar(select(CampaignBacklogReading).where(
+            CampaignBacklogReading.scope_id == target.scope_id,
+            CampaignBacklogReading.campaign_key == target.campaign_key,
+        ).execution_options(populate_existing=True))
+        if row is None:
+            row = CampaignBacklogReading(scope_id=target.scope_id, campaign_key=target.campaign_key)
+            db.add(row)
+        if row.target != target.identity:
+            row.target = target.identity
+            row.issues = row.observed_at = row.attempted_at = None
+        started = started_at.astimezone(timezone.utc).replace(tzinfo=None)
+        # The complete observation and the last attempt are each ordered by their own start times.
+        if result.outcome == "complete" and (row.observed_at is None or started > row.observed_at):
+            row.issues = [asdict(issue) for issue in result.issues]
+            row.observed_at = started
+            stored = True
+        if row.attempted_at is None or started > row.attempted_at:
+            row.attempted_at, row.outcome, row.missing = started, result.outcome, result.missing
+            stored = True
+    await db.commit()
+    return stored
+
+
+def _stored_reading(row: CampaignBacklogReading) -> StoredReading:
+    issues = None if row.issues is None else tuple(
+        StoredIssue(**{**issue, "labels": tuple(issue["labels"])}) for issue in row.issues)
+    observed_at = None if row.observed_at is None else row.observed_at.replace(tzinfo=timezone.utc)
+    return StoredReading(row.target, issues, observed_at, row.attempted_at.replace(tzinfo=timezone.utc),
+                         row.outcome, row.missing)
+
+
+async def load_readings(db, targets) -> dict[tuple[int, int], StoredReading]:
+    """The stored readings of exactly these targets, by (scope_id, campaign_key)."""
+    wanted = {(target.scope_id, target.campaign_key): target.identity for target in targets}
+    rows = await db.scalars(select(CampaignBacklogReading).where(
+        CampaignBacklogReading.scope_id.in_({scope_id for scope_id, _ in wanted})
+    ).execution_options(populate_existing=True))
+    return {(row.scope_id, row.campaign_key): _stored_reading(row) for row in rows
+            if wanted.get((row.scope_id, row.campaign_key)) == row.target}
