@@ -1,6 +1,6 @@
 // Command whatsapp-spike is the throwaway WhatsApp spike (CV-X2a). W1 deletes it.
 //
-// This part has the fake library only, so give -dry. CV-X2a2 adds the phone.
+// This part has the fake library only, so give -dry. CV-X2a3 adds the phone.
 // The result file holds ids and times. It never holds message text, a phone
 // number or an account id.
 //
@@ -14,7 +14,7 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -83,6 +83,7 @@ type spike struct {
 	die    func()
 	lib    library
 	found  chan struct{} // closed when the peer is known
+	kind   string        // "dry=true" or "dry=false", from the first run here
 
 	mu         sync.Mutex
 	file       *os.File
@@ -90,17 +91,30 @@ type spike struct {
 	ours       map[string]int // ids we chose, saved before each send
 	done, seen map[string]bool
 	last       int
+	torn       bool // the result file does not end with a line end
+}
+
+// resolve follows links in the part of a path that exists.
+func resolve(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	for rest := ""; ; {
+		at, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			return filepath.Join(at, rest), nil
+		}
+		if !os.IsNotExist(err) || path == filepath.Dir(path) {
+			return "", err
+		}
+		rest, path = filepath.Join(filepath.Base(path), rest), filepath.Dir(path)
+	}
 }
 
 // open makes the state folder private and reads what earlier runs recorded.
 func open(dir string, own bool) (*spike, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	dir, err := filepath.Abs(dir)
-	if err == nil {
-		dir, err = filepath.EvalSymlinks(dir)
-	}
+	dir, err := resolve(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -111,6 +125,9 @@ func open(dir string, own bool) (*spike, error) {
 		if at == filepath.Dir(at) {
 			break
 		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return nil, err
@@ -125,9 +142,14 @@ func open(dir string, own bool) (*spike, error) {
 	if err != nil {
 		return nil, err
 	}
-	for lines := bufio.NewScanner(s.file); lines.Scan(); {
+	data, err := os.ReadFile(filepath.Join(dir, resultFile))
+	if err != nil {
+		return nil, err
+	}
+	s.torn = len(data) > 0 && data[len(data)-1] != '\n'
+	for _, line := range bytes.Split(data, []byte("\n")) {
 		var r record
-		if json.Unmarshal(lines.Bytes(), &r) != nil {
+		if json.Unmarshal(line, &r) != nil {
 			continue // a line cut by a kill
 		}
 		switch r.Event {
@@ -137,11 +159,15 @@ func open(dir string, own bool) (*spike, error) {
 			s.done[r.ID] = true
 		case "input":
 			s.seen[r.ID] = true
+		case "run":
+			s.kind, _, _ = strings.Cut(r.Detail, " ")
 		}
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, peerFile)); err == nil {
-		s.peer = strings.Fields(string(data))
-		close(s.found)
+		if peer := strings.Fields(string(data)); len(peer) > 0 {
+			s.peer = peer
+			close(s.found)
+		}
 	}
 	return s, nil
 }
@@ -153,7 +179,13 @@ func (s *spike) write(r record) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.file.Write(append(line, '\n')); err != nil {
+	line = append(line, '\n')
+	if s.torn {
+		line = append([]byte("\n"), line...) // end the cut line first
+	}
+	_, err = s.file.Write(line)
+	s.torn = err != nil
+	if err != nil {
 		return err
 	}
 	return s.file.Sync()
@@ -174,31 +206,32 @@ func (s *spike) reach(point string) {
 }
 
 // refuse says why a message is not input. In separate mode the first
-// numbered message chooses the peer.
-func (s *spike) refuse(m incoming) string {
+// numbered message chooses the peer. An error means that the choice is not saved.
+func (s *spike) refuse(m incoming) (string, error) {
 	server := m.Chat[strings.LastIndexByte(m.Chat, '@')+1:]
 	switch {
 	case m.Group || (server != "s.whatsapp.net" && server != "lid"):
-		return "not_one_to_one"
+		return "not_one_to_one", nil
 	case s.own:
 		if !m.FromMe || !slices.Contains(s.lib.Own(), m.Chat) {
-			return "other_chat"
+			return "other_chat", nil
 		}
 	case m.FromMe:
-		return "from_me"
+		return "from_me", nil
 	case s.peer == nil:
 		if !numbered.MatchString(m.Text) {
-			return "no_peer_yet"
+			return "no_peer_yet", nil
 		}
-		s.peer = strings.Fields(m.Chat + " " + m.Alt)
-		if err := os.WriteFile(filepath.Join(s.dir, peerFile), []byte(strings.Join(s.peer, " ")), 0o600); err != nil {
-			log.Print("peer not saved: ", scrub(err.Error()))
+		peer := strings.Fields(m.Chat + " " + m.Alt)
+		if err := os.WriteFile(filepath.Join(s.dir, peerFile), []byte(strings.Join(peer, " ")), 0o600); err != nil {
+			return "", err
 		}
+		s.peer = peer
 		close(s.found)
 	case !slices.Contains(s.peer, m.Chat) && !slices.Contains(s.peer, m.Alt):
-		return "other_chat"
+		return "other_chat", nil
 	}
-	return ""
+	return "", nil
 }
 
 // message is the handler. False means: send no receipt to WhatsApp.
@@ -211,7 +244,12 @@ func (s *spike) message(m incoming) bool {
 	if _, ok := s.ours[m.ID]; ok {
 		return s.write(record{Event: "own_reply_dropped", ID: m.ID}) == nil
 	}
-	if reason := s.refuse(m); reason != "" {
+	reason, err := s.refuse(m)
+	if err != nil {
+		log.Print("peer not saved: ", scrub(err.Error()))
+		return false
+	}
+	if reason != "" {
 		return s.write(record{Event: "dropped", Detail: reason}) == nil
 	}
 	form := m.Chat[strings.LastIndexByte(m.Chat, '@')+1:]
@@ -295,7 +333,10 @@ func (s *spike) run(ctx context.Context, count int, twice bool, every time.Durat
 	for i := 0; i < count && ctx.Err() == nil; i++ {
 		s.last++
 		s.send(ctx, to, s.lib.NewID(), s.last)
-		time.Sleep(every)
+		select {
+		case <-ctx.Done():
+		case <-time.After(every):
+		}
 	}
 	if twice {
 		s.last++
@@ -332,6 +373,11 @@ func (f *fake) Send(_ context.Context, to, id, text string) (time.Time, error) {
 	return now, nil
 }
 
+// openReal opens the real library, which arrives with CV-X2a3. Tests replace it.
+var openReal = func(context.Context, *spike) (library, error) {
+	return nil, errors.New("the real library arrives with CV-X2a3: give -dry")
+}
+
 func run(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("whatsapp-spike", flag.ContinueOnError)
 	home, err := os.UserHomeDir()
@@ -352,12 +398,15 @@ func run(ctx context.Context, args []string) error {
 	if !slices.Contains([]string{"", "before-send", "after-send", "in-handler"}, *kill) {
 		return errors.New("unknown kill point")
 	}
-	if !*dry {
-		return errors.New("the real library arrives with CV-X2a2: give -dry")
-	}
-	// A dry run saves a fake peer. A later real run must not find it.
-	if at, err := filepath.Abs(*dir); err != nil || at == usual {
-		return errors.New("-dry needs its own -state folder")
+	// A dry run saves a fake peer. A real run must not find it.
+	if *dry {
+		at, err := resolve(*dir)
+		if err != nil {
+			return err
+		}
+		if usual, err = resolve(usual); err != nil || at == usual {
+			return errors.New("-dry needs its own -state folder")
+		}
 	}
 	syscall.Umask(0o077)
 	s, err := open(*dir, *own)
@@ -365,8 +414,20 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	defer s.file.Close()
-	s.killAt, s.lib = *kill, &fake{spike: s}
-	s.note("run", "", fmt.Sprintf("dry=%v own=%v kill=%s", *dry, *own, *kill))
+	kind := "dry=" + strconv.FormatBool(*dry)
+	if s.kind != "" && s.kind != kind {
+		return errors.New("this state folder belongs to the other kind of run, dry or real")
+	}
+	s.killAt = *kill
+	if *dry {
+		s.lib = &fake{spike: s}
+	} else if s.lib, err = openReal(ctx, s); err != nil {
+		return err
+	}
+	// This record marks the folder as dry or real. Without it, nothing is sent.
+	if err := s.write(record{Event: "run", Detail: fmt.Sprintf("%s own=%v kill=%s", kind, *own, *kill)}); err != nil {
+		return err
+	}
 	log.Print("results: ", filepath.Join(s.dir, resultFile))
 	return s.run(ctx, *count, *twice, *every)
 }
