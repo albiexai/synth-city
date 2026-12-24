@@ -7,11 +7,12 @@ from hashlib import sha256
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select, text, update
+from sqlalchemy import event, func, select, text, update
+from sqlalchemy.dialects import postgresql
 
 from app.config import settings
 from app.database import _run_sqlite_compat_migrations
-from app.models.database import AgentTeamSlot, MailExternalActor, MailMessage, MailReceipt, UserSession
+from app.models.database import AgentTeamSlot, FactoryUser, MailExternalActor, MailMessage, MailReceipt, UserSession
 from app.models.schemas import MailMessageCreate
 from app.services import external_agent_mail_service as external_mail
 from app.services.agent_mail_service import agent_mail_service
@@ -265,6 +266,41 @@ async def test_sign_out_before_a_send_stores_nothing(session_maker, monkeypatch)
             await tab.session(revoked_at=None)
             assert (await tab.mail("POST", f"{MAIL}/{path}", json={**message, **target})).status_code == 200, path
             before = await stored()
+
+
+@pytest.mark.parametrize("other_call", ["new tab", "own rotate"])
+async def test_a_send_cannot_deadlock_with(other_call, session_maker):  # noqa: F811
+    """PostgreSQL shows the deadlocks, SQLite does not. So this reads the statements that PostgreSQL would get."""
+    statements = []
+
+    def record(_connection, statement, *_):
+        statements.append(" ".join(str(statement.compile(dialect=postgresql.dialect())).split()))
+
+    def first(*starts, end=""):
+        return next(i for i, sql in enumerate(statements) if sql.startswith(starts) and sql.endswith(end))
+
+    async with session_maker.begin() as db:  # the policy lock takes the oldest user, and that is not this tab's
+        db.add(FactoryUser(display_name="Oldest", role="admin"))
+    async with open_tab(session_maker) as tab:
+        engine = session_maker.kw["bind"].sync_engine
+        event.listen(engine, "before_execute", record)
+        try:
+            # The other call locks a row that a send needs too. Then its insert checks the user row (a foreign key).
+            if other_call == "new tab":
+                assert (await tab.provision("new-tab")).status_code == 200
+                assert first("SELECT", end="FOR UPDATE OF user_sessions") < first("INSERT INTO mail_external_actors")
+            else:
+                assert (await tab.person.post(f"{MAIL}/actors/{tab.id}/rotate")).status_code == 200
+                assert first("UPDATE mail_external_actors") < first("INSERT INTO factory_audit_events")
+            statements.clear()
+            async with session_maker() as db:
+                await agent_mail_service.lock_actor_send_scope(db, tab.id)
+        finally:
+            event.remove(engine, "before_execute", record)
+    # The send locks the user row first, for the policy lock, and lets that check pass.
+    assert first("SELECT factory_users") < first("UPDATE user_sessions") < first("UPDATE mail_external_actors")
+    of_the_user = [sql for sql in statements if sql.startswith("SELECT factory_users")]
+    assert len(of_the_user) == 2 and all(sql.endswith("FOR NO KEY UPDATE") for sql in of_the_user)
 
 
 async def test_only_the_session_that_made_the_token_counts(session_maker, monkeypatch):  # noqa: F811

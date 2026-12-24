@@ -1766,7 +1766,7 @@ class AgentMailService:
         actor = MailExternalActor
         await db.execute(select(FactoryUser.id).where(
             FactoryUser.id == select(actor.browser_user_id).where(actor.id == actor_id).scalar_subquery(),
-        ).with_for_update())
+        ).with_for_update(key_share=True))
         own = select(actor.id).where(
             actor.id == actor_id, actor.browser_session_id == UserSession.id, actor.browser_user_id == UserSession.user_id,
         ).correlate(UserSession).exists()
@@ -1781,7 +1781,9 @@ class AgentMailService:
         """Lock the send authority through receipt creation. None preserves legacy sends."""
         from app.services.supervisor_ownership import teams_acting
 
-        # The user, the session, the actor: a new tab takes these locks in the same order, so the two never deadlock.
+        # The user, the session, the actor. The policy lock can be this user's row, and it comes before the session.
+        # For another user, a new tab or an audit event needs this row last, for its foreign key. A key-share lock lets
+        # that check pass, and a role change or a removal still waits.
         # A sign-out waits for the receipts or comes before them.
         live_session_id = await self._lock_browser_session(db, actor_id) if required_signin() else None
         # An update takes a SQLite write lock and also serializes PostgreSQL sends
@@ -1817,7 +1819,7 @@ class AgentMailService:
         role = await db.scalar(select(FactoryUser.role).where(
             FactoryUser.id == actor.browser_user_id, FactoryUser.removed_at.is_(None),
             FactoryUser.browser_actor_admission == actor.browser_admission,
-        ).with_for_update())
+        ).with_for_update(key_share=True))
         if role == "admin":
             return tool_scope or ActorSendScope(None, browser_refusal)
         if role != "member":
