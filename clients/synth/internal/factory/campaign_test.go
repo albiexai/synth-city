@@ -23,7 +23,7 @@ func TestCampaignsReadRosterAndIsolateFailures(t *testing.T) {
 		case presets:
 			io.WriteString(w, `{"presets":[{"id":8,"name":"\u001b[33mRelease"},{"id":9,"name":"Old"},{"id":2,"name":"Docs"},{"id":3,"name":"Ops"}]}`)
 		case presets + "/8/summary":
-			io.WriteString(w, `{"preset_id":8,"description":"\u001b[32mShip\nnext","parent_issue_url":"https://github.com/acme/release/issues/720","campaign":{"selector":"milestone:\u001b[32mv2","in_scope_count":29,"closed_without_delivery_count":4,"campaign_status":"finishing","done_count":12,"under_way_count":3,"attention_count":1,"queued_count":5,"not_started_count":7,"backlog_state":"available","backlog_stale":true}}`)
+			io.WriteString(w, `{"preset_id":8,"description":"\u001b[32mShip\nnext","parent_issue_url":"https://github.com/acme/release/issues/720","campaign":{"selector":"milestone:\u001b[32mv2","in_scope_count":29,"closed_without_delivery_count":4,"campaign_status":"finishing","done_count":12,"under_way_count":3,"attention_count":1,"queued_count":5,"not_started_count":7,"backlog_state":"available","backlog_stale":true},"attention":[],"human_actions":[{"kind":"review_pr","state":"requested","scope_id":1,"issue_number":5},{"kind":"merge_pr","state":"requested","scope_id":1,"issue_number":6}]}`)
 		case "/api/v1/factory/campaigns?limit=1&status=live&team_id=8":
 			// Timing and progress are independent reads.
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
@@ -42,7 +42,7 @@ func TestCampaignsReadRosterAndIsolateFailures(t *testing.T) {
 	if err != nil || len(rows) != 3 {
 		t.Fatalf("Campaigns: %+v, %v", rows, err)
 	}
-	if want := (CampaignProgress{Team: Team{ID: 8, Name: "Release"}, Name: "Ship next", ParentIssue: "acme/release#720", Status: "finishing", Selector: "milestone:v2", Done: 12, UnderWay: 3, Attention: 1, Queued: 5, ToDo: 12, InScope: 29, Closed: 4, BacklogKnown: true, BacklogStale: true}); !reflect.DeepEqual(rows[0], want) {
+	if want := (CampaignProgress{Team: Team{ID: 8, Name: "Release"}, Name: "Ship next", ParentIssue: "acme/release#720", Status: "finishing", Selector: "milestone:v2", Done: 12, UnderWay: 3, Attention: 1, Queued: 5, ToDo: 12, InScope: 29, Closed: 4, BacklogKnown: true, BacklogStale: true, NeedsYou: 2}); !reflect.DeepEqual(rows[0], want) {
 		t.Errorf("known backlog: got %+v, want %+v", rows[0], want)
 	}
 	var he *HTTPError

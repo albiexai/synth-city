@@ -34,6 +34,7 @@ type CampaignProgress struct {
 	Next                            []QueuedIssue
 	Delivered                       []Delivery  // newest first, at most three; nil when the answer has none
 	NotStarted                      []AreaCount // largest first
+	NeedsYou                        int         // the rows of Needs you in the same summary
 	Err                             error
 }
 
@@ -117,6 +118,7 @@ func (c *Client) readCampaign(ctx context.Context, team Team) CampaignProgress {
 		return CampaignProgress{Team: team, Err: err}
 	}
 	row := decodeCampaign(raw, team)
+	row.NeedsYou = len(decodeInbox(raw, team).Rows)
 	if row.Status == "active" || row.Status == "finishing" {
 		c.readCampaignClock(ctx, &row)
 	}
