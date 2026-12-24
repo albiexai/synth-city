@@ -33,6 +33,7 @@ type campaignPanel struct {
 	needsOf      int64 // the team that the rows belong to
 	needsRead    time.Time
 	needsErr     error
+	sel          campaignSelection
 }
 
 // paged says the panel draws the pane page: one campaign with a reading, or
@@ -110,7 +111,7 @@ func (m *model) showCampaign(step int) tea.Cmd {
 		p.cancel()
 		p.cancel = nil
 	}
-	p.offset = next
+	p.offset, p.sel = next, campaignSelection{}
 	p.work, p.workTotal, p.workOf, p.workRead, p.workErr = nil, 0, 0, time.Time{}, nil
 	p.needs, p.needsPartial, p.needsOf, p.needsRead, p.needsErr = nil, false, 0, time.Time{}, nil
 	return m.readCampaigns()
@@ -168,6 +169,7 @@ func (m *model) receiveCampaigns(msg campaignResult, now time.Time) {
 				if p.needsErr = msg.needsErr; msg.needsErr == nil {
 					p.needs, p.needsPartial, p.needsRead = msg.needs.Rows, len(msg.needs.Warnings) > 0, now
 				}
+				p.settle()
 			}
 		}
 	}
@@ -193,6 +195,8 @@ func (m *model) campaignKey(key string) tea.Cmd {
 		return m.showCampaign(-1)
 	case "right":
 		return m.showCampaign(1)
+	case "tab", "shift+tab", "up", "down", "j", "k":
+		m.campaigns.selectKey(key)
 	}
 	return nil
 }
