@@ -20,6 +20,7 @@ from app.models.factory_schemas import (
 from app.models.schemas import PlannedCampaignDecision
 from app.services import campaign_progress_service as progress
 from app.services import campaign_record_service as campaigns
+from app.services.campaign_reading_service import parse_issues
 from app.services import factory_audit_service as audit
 from app.services.github_client import GithubCampaignPaginationError
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
@@ -145,29 +146,12 @@ class AgentTeamCampaignService:
             issues = await self._milestone_backlog(scope, client, parent, milestone)
             if issues is None:
                 return None
-        observed = {}
-        parent_number = parent[2] if parent and (parent[0].lower(), parent[1].lower()) == (owner.lower(), repo.lower()) else None
-        for issue in issues:
-            if not isinstance(issue, dict):
-                return None
-            if "pull_request" in issue:
-                continue
-            number, labels, state = issue.get("number"), issue.get("labels"), issue.get("state")
-            if (type(number) is not int or number <= 0 or state not in ("open", "closed") or not isinstance(labels, list)
-                    or not all(isinstance(label, dict) and isinstance(label.get("name"), str) for label in labels)):
-                return None
-            if number == parent_number or (selector is not None and selector.excludes(labels)):
-                continue
-            title = issue.get("title")
-            state_reason = issue.get("state_reason")
-            value = BacklogIssue(state, title if isinstance(title, str) else f"#{number}",
-                                 tuple(sorted({label["name"] for label in labels})),
-                                 state_reason if isinstance(state_reason, str) else None,
-                                 campaigns.milestone_title(issue))
-            if number in observed and observed[number] != value:
-                return None
-            observed[number] = value
-        return tuple(sorted(observed.items()))
+        parsed = parse_issues(issues, repository=f"{owner}/{repo}", selector=selector,
+                              parent=(f"{parent[0]}/{parent[1]}".lower(), parent[2]) if parent else None)
+        if parsed is None:
+            return None
+        return tuple((issue.number, BacklogIssue(issue.state, issue.title, issue.labels, issue.state_reason,
+                                                 issue.milestone)) for issue in parsed)
 
     @staticmethod
     async def _milestone_backlog(scope, client, parent, selector):

@@ -1,6 +1,7 @@
 // Command whatsapp-spike is the throwaway WhatsApp spike (CV-X2a). W1 deletes it.
 //
-// This part has the fake library only, so give -dry. CV-X2a3 adds the phone.
+// This part has the fake library only, so give -dry. CV-X2a4 adds the phone.
+// README.md has the commands of the trial.
 // The result file holds ids and times. It never holds message text, a phone
 // number or an account id.
 //
@@ -20,6 +21,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -74,6 +76,7 @@ type library interface {
 	Own() []string // our chat, in each id form
 	NewID() string
 	Send(ctx context.Context, to, id, text string) (time.Time, error)
+	Unlink(context.Context) error // log out and delete the session
 }
 
 type spike struct {
@@ -223,7 +226,13 @@ func (s *spike) refuse(m incoming) (string, error) {
 			return "no_peer_yet", nil
 		}
 		peer := strings.Fields(m.Chat + " " + m.Alt)
-		if err := os.WriteFile(filepath.Join(s.dir, peerFile), []byte(strings.Join(peer, " ")), 0o600); err != nil {
+		// Write, then rename: a restart never reads a cut id.
+		file := filepath.Join(s.dir, peerFile)
+		err := os.WriteFile(file+".tmp", []byte(strings.Join(peer, " ")), 0o600)
+		if err == nil {
+			err = os.Rename(file+".tmp", file)
+		}
+		if err != nil {
 			return "", err
 		}
 		s.peer = peer
@@ -327,8 +336,8 @@ func (s *spike) run(ctx context.Context, count int, twice bool, every time.Durat
 			return nil
 		}
 	}
-	for _, id := range pending {
-		s.send(ctx, to, id, s.ours[id])
+	for i := 0; i < len(pending) && ctx.Err() == nil; i++ {
+		s.send(ctx, to, pending[i], s.ours[pending[i]])
 	}
 	for i := 0; i < count && ctx.Err() == nil; i++ {
 		s.last++
@@ -338,7 +347,7 @@ func (s *spike) run(ctx context.Context, count int, twice bool, every time.Durat
 		case <-time.After(every):
 		}
 	}
-	if twice {
+	if twice && ctx.Err() == nil {
 		s.last++
 		id := s.lib.NewID()
 		s.send(ctx, to, id, s.last)
@@ -359,8 +368,10 @@ func (f *fake) Connect(context.Context) error {
 	}
 	return nil
 }
-func (f *fake) Own() []string { return []string{fakeSelf} }
-func (f *fake) NewID() string { return fmt.Sprintf("dry-%d", time.Now().UnixNano()) }
+func (f *fake) Own() []string                { return []string{fakeSelf} }
+func (f *fake) NewID() string                { return fmt.Sprintf("dry-%d", time.Now().UnixNano()) }
+func (f *fake) Unlink(context.Context) error { return nil }
+
 func (f *fake) Send(_ context.Context, to, id, text string) (time.Time, error) {
 	f.sent = append(f.sent, id)
 	now := time.Now().UTC()
@@ -373,10 +384,9 @@ func (f *fake) Send(_ context.Context, to, id, text string) (time.Time, error) {
 	return now, nil
 }
 
-// openReal opens the real library, which arrives with CV-X2a3. Tests replace it.
-var openReal = func(context.Context, *spike) (library, error) {
-	return nil, errors.New("the real library arrives with CV-X2a3: give -dry")
-}
+// openReal opens the real library. It is nil until CV-X2a4. It must not connect:
+// run calls Connect after the folder is marked.
+var openReal func(ctx context.Context, s *spike, eventBuffer bool) (library, error)
 
 func run(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("whatsapp-spike", flag.ContinueOnError)
@@ -385,18 +395,27 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	usual := filepath.Join(home, ".local", "state", "synth-whatsapp-spike")
-	dir := flags.String("state", usual, "private folder for the results")
+	dir := flags.String("state", usual, "private folder for the session and the results")
 	own := flags.Bool("own", false, `use the owner's "message yourself" chat`)
 	dry := flags.Bool("dry", false, "use a fake library; needs its own -state folder")
 	count := flags.Int("send", 0, "send this many numbered messages")
 	twice := flags.Bool("twice", false, "send one message twice with one id")
-	every := flags.Duration("every", 0, "pause between sends")
+	every := flags.Duration("every", 2*time.Second, "pause between sends")
 	kill := flags.String("kill", "", "SIGKILL this program at: before-send, after-send or in-handler")
+	buffer := flags.Bool("event-buffer", false, "EXPERIMENT, test accounts and numbered messages only: the session file holds message text until the handler succeeds")
+	unlink := flags.Bool("unlink", false, "log out and delete the session")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if !slices.Contains([]string{"", "before-send", "after-send", "in-handler"}, *kill) {
 		return errors.New("unknown kill point")
+	}
+	if *buffer && *own {
+		return errors.New("-event-buffer is for test accounts only, not for an owner's own number")
+	}
+	// Refuse before the state folder exists.
+	if !*dry && openReal == nil {
+		return errors.New("the real library arrives with CV-X2a4: give -dry")
 	}
 	// A dry run saves a fake peer. A real run must not find it.
 	if *dry {
@@ -419,17 +438,31 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("this state folder belongs to the other kind of run, dry or real")
 	}
 	s.killAt = *kill
+	// This record marks the folder as dry or real. It is saved before the real
+	// library opens. Without it, nothing connects.
+	mark := fmt.Sprintf("%s own=%v kill=%s event_buffer=%v", kind, *own, *kill, *buffer)
+	if err := s.write(record{Event: "run", Detail: mark}); err != nil {
+		return err
+	}
 	if *dry {
 		s.lib = &fake{spike: s}
-	} else if s.lib, err = openReal(ctx, s); err != nil {
+	} else if s.lib, err = openReal(ctx, s, *buffer); err != nil {
 		return err
 	}
-	// This record marks the folder as dry or real. Without it, nothing is sent.
-	if err := s.write(record{Event: "run", Detail: fmt.Sprintf("%s own=%v kill=%s", kind, *own, *kill)}); err != nil {
-		return err
+	if c, ok := s.lib.(io.Closer); ok {
+		defer c.Close()
+	}
+	if *unlink {
+		return s.lib.Unlink(ctx)
 	}
 	log.Print("results: ", filepath.Join(s.dir, resultFile))
-	return s.run(ctx, *count, *twice, *every)
+	if err := s.run(ctx, *count, *twice, *every); err != nil {
+		return err
+	}
+	if !*dry {
+		<-ctx.Done() // a real run stays connected until Ctrl-C
+	}
+	return nil
 }
 
 func main() {
