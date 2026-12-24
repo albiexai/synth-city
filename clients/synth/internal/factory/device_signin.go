@@ -47,7 +47,6 @@ type Challenge struct {
 	Interval  time.Duration // the controller's polling interval
 	ExpiresIn time.Duration
 	handle    string
-	instance  string
 }
 
 // Identity is the signed-in user, as /auth/me reports it.
@@ -74,42 +73,13 @@ type PollOutcome struct {
 	Reason   string
 }
 
-// BeginSignIn reads the controller's sign-in state, then starts the device flow.
-func (c *Client) BeginSignIn(ctx context.Context) (Challenge, error) {
-	raw, err := c.getJSON(ctx, statusPath, nil, false)
+// StartDevice asks for a code for GitHub's device flow.
+func (c *Client) StartDevice(ctx context.Context, o SignInOptions) (Challenge, error) {
+	raw, _, err := c.postJSON(ctx, "/api/v1/auth/github/device/start", map[string]string{"client": "device"}, false)
 	if err != nil {
 		return Challenge{}, err
 	}
 	var ch Challenge
-	err = guard("sign-in status", func() {
-		status, ok := decodeObject(raw)
-		if !ok {
-			reject()
-		}
-		enabled, device := status["signin_enabled"], status["device_flow_enabled"]
-		on, isBool := enabled.(bool)
-		deviceOn, isDeviceBool := device.(bool)
-		id, isString := status["instance_id"].(string)
-		if !isBool || !isDeviceBool || !isString || !instanceID.MatchString(id) {
-			reject()
-		}
-		if on && deviceOn {
-			ch.instance = strings.ToLower(id)
-		}
-	})
-	if err != nil {
-		return Challenge{}, err
-	}
-	if ch.instance == "" {
-		return Challenge{}, ErrSignInOff
-	}
-	if c.expectedID != "" && ch.instance != c.expectedID {
-		return Challenge{}, ErrWrongFactory
-	}
-	raw, _, err = c.postJSON(ctx, "/api/v1/auth/github/device/start", map[string]string{"client": "device"}, false)
-	if err != nil {
-		return Challenge{}, err
-	}
 	err = guard("sign-in code", func() {
 		start, ok := decodeObject(raw)
 		if !ok {
@@ -200,10 +170,10 @@ func retryAfter(v string) time.Duration {
 	return min(time.Duration(n)*time.Second, maxRetry)
 }
 
-// FinishSignIn checks that the new session belongs to the factory the code
-// described, then saves it. On a different factory it signs the session out
+// FinishSignIn checks that the new session belongs to the factory that offered
+// the sign-in, then saves it. On a different factory it signs the session out
 // (best effort) and saves nothing.
-func (c *Client) FinishSignIn(ctx context.Context, ch Challenge, s NewSession) (Identity, error) {
+func (c *Client) FinishSignIn(ctx context.Context, offered string, s NewSession) (Identity, error) {
 	id, instance, err := c.readIdentity(ctx, s.token)
 	if err != nil {
 		var he *HTTPError
@@ -212,7 +182,7 @@ func (c *Client) FinishSignIn(ctx context.Context, ch Challenge, s NewSession) (
 		}
 		return Identity{}, err
 	}
-	if instance != ch.instance {
+	if instance != offered {
 		c.DiscardSession(ctx, s)
 		return Identity{}, ErrWrongFactory
 	}

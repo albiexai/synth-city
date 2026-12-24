@@ -110,11 +110,20 @@ func newDevice(t *testing.T) (*Client, *deviceController, SessionStore) {
 	return c, d, store
 }
 
+// beginSignIn reads the options, then starts the device flow, as a client with that one way does.
+func beginSignIn(ctx context.Context, c *Client) (Challenge, error) {
+	o, err := c.SignInOptions(ctx)
+	if err != nil {
+		return Challenge{}, err
+	}
+	return c.StartDevice(ctx, o)
+}
+
 func TestDeviceSignInFlowSavesSessionAfterInstanceCheck(t *testing.T) {
 	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", "operator-secret")
 	c, d, store := newDevice(t)
 	d.polls = []reply{{code: 202, body: `{"status":"pending"}`}, {code: 200, body: `{"session_token":"` + newSession + `","user":{}}`}}
-	ch, err := c.BeginSignIn(t.Context())
+	ch, err := beginSignIn(t.Context(), c)
 	if err != nil || ch.Code != "WDJB-MJHT" || ch.Interval != 5*time.Second || ch.ExpiresIn != 900*time.Second {
 		t.Fatalf("challenge: %+v %v", ch, err)
 	}
@@ -135,7 +144,7 @@ func TestDeviceSignInFlowSavesSessionAfterInstanceCheck(t *testing.T) {
 	if _, found, _ := store.Load(c.origin); found {
 		t.Fatal("saved before the instance check")
 	}
-	id, err := c.FinishSignIn(t.Context(), ch, out.Session)
+	id, err := c.FinishSignIn(t.Context(), factoryA, out.Session)
 	if err != nil || id.Name != "Ada" || id.Role != "member" || id.Login != "ada" {
 		t.Fatalf("identity: %+v %v", id, err)
 	}
@@ -170,7 +179,7 @@ func TestBeginSignInRefusesWhatItCannotUse(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c, d, _ := newDevice(t)
 			d.status, d.start = tc.status, reply{code: 200, body: tc.start}
-			if _, err := c.BeginSignIn(t.Context()); !errors.Is(err, tc.want) {
+			if _, err := beginSignIn(t.Context(), c); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v", err)
 			}
 		})
@@ -200,7 +209,7 @@ func TestPollIntervalRules(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c, d, _ := newDevice(t)
 			d.polls = []reply{tc.poll}
-			ch, _ := c.BeginSignIn(t.Context())
+			ch, _ := beginSignIn(t.Context(), c)
 			out, err := c.PollSignIn(t.Context(), ch, tc.start)
 			if err != nil || out.Kind != PollPending || out.Interval != tc.interval || out.Wait != tc.wait {
 				t.Fatalf("got %+v %v; want interval %v wait %v", out, err, tc.interval, tc.wait)
@@ -213,13 +222,13 @@ func TestPollKeepsTheCodeOnServerAndNetworkErrors(t *testing.T) {
 	for _, status := range []int{500, 502, 503} {
 		c, d, _ := newDevice(t)
 		d.polls = []reply{{code: status, body: "bad gateway"}}
-		ch, _ := c.BeginSignIn(t.Context())
+		ch, _ := beginSignIn(t.Context(), c)
 		if out, err := c.PollSignIn(t.Context(), ch, 5*time.Second); err != nil || out.Kind != PollPending || out.Wait != 5*time.Second {
 			t.Errorf("%d: %+v %v", status, out, err)
 		}
 	}
 	c, _, _ := newDevice(t)
-	ch, _ := c.BeginSignIn(t.Context())
+	ch, _ := beginSignIn(t.Context(), c)
 	c.http.Transport = transportFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("connection reset") })
 	if out, err := c.PollSignIn(t.Context(), ch, 5*time.Second); err != nil || out.Kind != PollPending {
 		t.Errorf("network error: %+v %v", out, err)
@@ -241,14 +250,14 @@ func TestPollStopsWithAReason(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c, d, _ := newDevice(t)
 			d.polls = []reply{tc.poll}
-			ch, _ := c.BeginSignIn(t.Context())
+			ch, _ := beginSignIn(t.Context(), c)
 			if out, err := c.PollSignIn(t.Context(), ch, 5*time.Second); err != nil || out.Kind != PollStopped || out.Reason != tc.reason {
 				t.Fatalf("got %+v %v", out, err)
 			}
 		})
 	}
 	c, _, _ := newDevice(t)
-	ch, _ := c.BeginSignIn(t.Context())
+	ch, _ := beginSignIn(t.Context(), c)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := c.PollSignIn(ctx, ch, 5*time.Second); !errors.Is(err, context.Canceled) {
@@ -259,8 +268,7 @@ func TestPollStopsWithAReason(t *testing.T) {
 func TestWrongFactorySavesNothingAndSignsOut(t *testing.T) {
 	c, d, store := newDevice(t)
 	d.me[newSession] = reply{code: 200, body: meJSON(factoryB)}
-	ch, _ := c.BeginSignIn(t.Context())
-	if _, err := c.FinishSignIn(t.Context(), ch, NewSession{newSession}); !errors.Is(err, ErrWrongFactory) {
+	if _, err := c.FinishSignIn(t.Context(), factoryA, NewSession{newSession}); !errors.Is(err, ErrWrongFactory) {
 		t.Fatalf("got %v", err)
 	}
 	if _, found, _ := store.Load(c.origin); found {
@@ -278,8 +286,7 @@ func TestSessionIsSignedOutWhenItCannotBeSaved(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.sessions = FileSessionStore(filepath.Join(blocked, "sessions.json")) // its parent is a file
-	ch, _ := c.BeginSignIn(t.Context())
-	if _, err := c.FinishSignIn(t.Context(), ch, NewSession{newSession}); err == nil || strings.Contains(err.Error(), newSession) {
+	if _, err := c.FinishSignIn(t.Context(), factoryA, NewSession{newSession}); err == nil || strings.Contains(err.Error(), newSession) {
 		t.Fatalf("got %v", err)
 	}
 	if out := d.calls("/api/v1/auth/sign-out"); len(out) != 1 || out[0].session != newSession {
@@ -297,8 +304,7 @@ func TestFinishSavesNothingWhenTheIdentityReadFails(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c, d, store := newDevice(t)
 			d.me[newSession] = me
-			ch, _ := c.BeginSignIn(t.Context())
-			if _, err := c.FinishSignIn(t.Context(), ch, NewSession{newSession}); err == nil {
+			if _, err := c.FinishSignIn(t.Context(), factoryA, NewSession{newSession}); err == nil {
 				t.Fatal("finished")
 			}
 			if _, found, _ := store.Load(c.origin); found {
@@ -377,8 +383,7 @@ func TestIdentityFailureSignsOutTheNewSessionExceptOn401(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c, d, _ := newDevice(t)
 			d.me[newSession] = tc.me
-			ch, _ := c.BeginSignIn(t.Context())
-			if _, err := c.FinishSignIn(tc.ctx, ch, NewSession{newSession}); err == nil {
+			if _, err := c.FinishSignIn(tc.ctx, factoryA, NewSession{newSession}); err == nil {
 				t.Fatal("finished")
 			}
 			out := d.calls("/api/v1/auth/sign-out")
@@ -422,7 +427,6 @@ func (c closeHook) Close() error { c.then(); return nil }
 
 func TestEscWhileTheIdentityIsReadKeepsNoSession(t *testing.T) {
 	c, d, store := newDevice(t)
-	ch, _ := c.BeginSignIn(t.Context())
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	c.http.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
@@ -437,7 +441,7 @@ func TestEscWhileTheIdentityIsReadKeepsNoSession(t *testing.T) {
 		}
 		return resp, nil
 	})
-	if _, err := c.FinishSignIn(ctx, ch, NewSession{newSession}); !errors.Is(err, context.Canceled) {
+	if _, err := c.FinishSignIn(ctx, factoryA, NewSession{newSession}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v", err)
 	}
 	if _, found, _ := store.Load(c.origin); found {
@@ -517,8 +521,7 @@ func TestNewSessionNeverPrints(t *testing.T) {
 	}
 	c, d, _ := newDevice(t)
 	d.me[newSession] = reply{code: 500, body: newSession}
-	ch, _ := c.BeginSignIn(t.Context())
-	if _, err := c.FinishSignIn(t.Context(), ch, s); err == nil || strings.Contains(err.Error(), newSession) {
+	if _, err := c.FinishSignIn(t.Context(), factoryA, s); err == nil || strings.Contains(err.Error(), newSession) {
 		t.Errorf("error text: %v", err)
 	}
 }

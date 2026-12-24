@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`synth sign in` takes a one-time local code on the factory's own computer.** It needs a `localhost` or loopback server address and a terminal, and it does not show the code. The workboard panel still uses GitHub only. [#2645](https://github.com/albiexai/synth-city/issues/2645)
 - **The terminal client's campaign page has the board's pane layout.** With one campaign, `p` shows its name, its age and a Progress pane. Queued and not started issues are now two groups. A finish day appears from five deliveries, otherwise the page says why there is none. Several campaigns keep the list. [#2867](https://github.com/albiexai/synth-city/issues/2867)
 
 ### Fixed
