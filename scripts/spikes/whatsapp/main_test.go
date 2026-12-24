@@ -12,6 +12,21 @@ import (
 
 const other = "15550009999@s.whatsapp.net"
 
+// No test connects. A test of a real run sets its own library.
+func TestMain(m *testing.M) {
+	openReal = func(context.Context, *spike, bool) (library, error) { return nil, errors.New("no phone in tests") }
+	os.Exit(m.Run())
+}
+
+// linked gives a folder the session file that an unlink needs.
+func linked(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, sessionFile), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func start(t *testing.T, dir string, own bool) (*spike, *fake) {
 	t.Helper()
 	s, err := open(dir, own)
@@ -173,7 +188,6 @@ func TestUnsafeSetupIsRefused(t *testing.T) {
 		"unknown kill point":     {"-dry", "-state", t.TempDir(), "-kill", "nowhere"},
 		"for test accounts only": {"-own", "-event-buffer", "-state", t.TempDir()},
 		"its own -state folder":  {"-dry"},
-		"the real library":       {}, // no -dry, in the usual folder
 	} {
 		if err := run(context.Background(), args); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%v: got %v, want %q", args, err, want)
@@ -181,6 +195,16 @@ func TestUnsafeSetupIsRefused(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, ".local")); err == nil {
 		t.Error("a refused run wrote in the usual folder")
+	}
+	// An unlink without a session would start a new link.
+	fresh := filepath.Join(home, "fresh")
+	for _, args := range [][]string{{"-unlink", "-state", fresh}, {"-dry", "-unlink", "-state", fresh}} {
+		if err := run(context.Background(), args); err == nil || !strings.Contains(err.Error(), "no session") {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	if _, err := os.Stat(fresh); err == nil {
+		t.Error("an unlink without a session created its folder")
 	}
 }
 
@@ -267,7 +291,10 @@ type spy struct {
 	*fake
 	connected, unlinked, closed int
 	fail                        error // of the logout
+	bare                        bool  // a session file without a linked device
 }
+
+func (s *spy) Linked() bool { return !s.bare }
 
 func (s *spy) Connect(ctx context.Context) error { s.connected++; return s.fake.Connect(ctx) }
 func (s *spy) Close() error                      { s.closed++; return nil }
@@ -304,7 +331,7 @@ func TestRealRunLifecycle(t *testing.T) {
 	if !buffered || lib.closed != 1 {
 		t.Errorf("event buffer %v, closed %d", buffered, lib.closed)
 	}
-	err := run(soon(), []string{"-state", t.TempDir(), "-unlink", "-send", "3", "-every", "0"})
+	err := run(soon(), []string{"-state", linked(t, t.TempDir()), "-unlink", "-send", "3", "-every", "0"})
 	if err == nil || lib.unlinked != 1 || len(lib.sent) != 0 {
 		t.Errorf("unlink: %v, called %d, sent %d", err, lib.unlinked, len(lib.sent))
 	}
@@ -426,6 +453,7 @@ func TestOwnModeStaysWithItsFolder(t *testing.T) {
 		}
 	}
 	// An unlink needs no -own. It keeps the folder's mode and opens no buffer.
+	linked(t, mine)
 	if err := do("-unlink", "-event-buffer", "-state", mine); err != nil || !lib.spike.own || *buffered {
 		t.Errorf("unlink: %v, own %v, buffer %v", err, lib.spike.own, *buffered)
 	}
@@ -437,7 +465,7 @@ func TestOwnModeStaysWithItsFolder(t *testing.T) {
 func TestUnlinkRemovesTheChatOnlyAfterLogout(t *testing.T) {
 	fail := errors.New("offline")
 	do, lib, _ := realRuns(t, &fail)
-	dir := t.TempDir()
+	dir := linked(t, t.TempDir())
 	peer := filepath.Join(dir, peerFile)
 	for _, name := range []string{peer, peer + ".tmp"} {
 		if err := os.WriteFile(name, []byte(other), 0o600); err != nil {
@@ -464,5 +492,12 @@ func TestUnlinkRemovesTheChatOnlyAfterLogout(t *testing.T) {
 	}
 	if err := do("-unlink", "-state", dir); err == nil {
 		t.Error("a chat file that stays was not reported")
+	}
+	openReal = func(_ context.Context, s *spike, _ bool) (library, error) {
+		*lib = spy{fake: &fake{spike: s}, bare: true}
+		return lib, nil
+	}
+	if err := do("-unlink", "-state", dir); err == nil || lib.connected != 0 {
+		t.Errorf("a session without a device was connected: it starts a new link: %v", err)
 	}
 }
