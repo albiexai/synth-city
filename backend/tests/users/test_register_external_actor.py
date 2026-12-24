@@ -4,7 +4,9 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import event as sql_event
 from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models.database import FactoryAuditEvent, FactoryUser, MailExternalActor, UserSession
@@ -95,6 +97,34 @@ async def test_access_that_ends_while_the_request_waits(session_maker, monkeypat
             monkeypatch.setattr(external_mail, "serialize_policy_write", after_the_change)
             assert answer(await admin.post(ACTORS, json=BODY)) == refusal
     assert await actors(session_maker) == []
+
+
+@pytest.mark.parametrize("method", ["local", "github"])
+async def test_session_that_expires_while_its_row_is_locked(session_maker, monkeypatch, method):  # noqa: F811
+    """PostgreSQL can wait for the session's row after the policy lock. The time must be read after that wait."""
+    waited = []
+
+    class Clock(datetime):
+        @classmethod
+        def utcnow(cls):
+            return user_sessions._utc_now() + timedelta(days=400 * len(waited))
+
+    def wait_for_the_row(execution):
+        locks = getattr(execution.statement, "_for_update_arg", None)
+        if locks is not None and [table.name for table in locks.of or []] == ["user_sessions"]:
+            waited.append(execution)
+
+    monkeypatch.setattr(external_mail, "datetime", Clock)
+    sql_event.listen(Session, "do_orm_execute", wait_for_the_row)
+    try:
+        with callers.gated_app(session_maker) as app:
+            async with session_maker() as db, person(app, db, method=method) as admin:
+                assert answer(await admin.post(ACTORS, json=BODY)) == (401, {"detail": "user_session_invalid"})
+    finally:
+        sql_event.remove(Session, "do_orm_execute", wait_for_the_row)
+    assert len(waited) == 1 and await actors(session_maker) == []
+    assert await rows(session_maker, select(FactoryAuditEvent.id).where(
+        FactoryAuditEvent.event_kind == "external_actor_registered")) == []
 
 
 async def test_existing_key_is_refused_and_keeps_its_token(session_maker):  # noqa: F811
