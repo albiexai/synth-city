@@ -130,6 +130,11 @@ async def _candidates(store, issue=ISSUE):
         return (await records.candidate_pulls(db, [issue]))[issue]
 
 
+async def _closed(store, issue=ISSUE):
+    async with store() as db:
+        return (await records.closed_pulls(db, [issue]))[issue]
+
+
 async def test_record_survives_the_deletion_of_its_team(store):
     item_id = await _item(store, pull=7)
     fact_id = await _merge(store, item_id, 7, at=JANUARY, commit=SHA)
@@ -161,6 +166,7 @@ async def test_repositories_with_the_same_redacted_name_stay_apart(store):
         await _save(store, pull, outcome, repository)
     assert await _delivered(store, (second, 40)) == () and await _candidates(store, (second, 40)) == {7}
     assert await _delivered(store, (first, 40)) == () and await _candidates(store, (first, 40)) == {7, 9}
+    assert await _closed(store, (first, 40)) == frozenset() and await _closed(store, (second, 40)) == {9}
     # A current work item has the full name, so it links the issue to its pull request.
     await _item(store, pull=7, repository=first)
     record, = await _delivered(store, (first, 40))
@@ -239,6 +245,29 @@ async def test_closed_unmerged_pull_is_no_candidate(store):
     await _fact(store, await _item(store, pull=7, number=41), "unknown", "closed_unproven")
     assert await _candidates(store) == {8} and await _candidates(store, ("acme/app", 41)) == {7}
     assert await _delivered(store) == ()
+    # A closed pull request can reopen, so the caller can ask which ones to read again before it depends on them. The
+    # accepted design does not depend on its pull request. For the other issue, that one is only closed.
+    await _save(store, 7, CLOSED)
+    assert await _closed(store) == {5, 6} and await _closed(store, ("acme/app", 41)) == {7}
+    await _save(store, 5, MERGED)
+    assert await _closed(store) == {6} and [record.pr_number for record in await _delivered(store)] == [5]
+
+
+@pytest.mark.parametrize("outcomes", [
+    pytest.param((CLOSED, MERGED), id="closed, then merged"), pytest.param((MERGED, CLOSED), id="merged, then closed"),
+])
+async def test_a_merge_wins_over_a_close(store, tmp_path, outcomes):
+    await _fact(store, await _item(store, pull=7), "unknown", "closed_unproven")
+    for outcome in outcomes:
+        await _save(store, 7, outcome)
+        assert await _candidates(store) == frozenset()
+        assert await _closed(store) == ({7} if outcomes[0] is outcome is CLOSED else frozenset())
+    engine, restarted = await _store(tmp_path / "records.db")
+    for reader in (store, restarted):
+        record, = await _delivered(reader)
+        assert (record.pr_number, record.merge_commit_sha, record.merged_at) == (7, SHA, JANUARY)
+        assert await _candidates(reader) == await _closed(reader) == frozenset()
+    await engine.dispose()
 
 
 @pytest.mark.parametrize(("answer", "outcome"), [
@@ -323,23 +352,22 @@ async def test_outcome_is_stored_once(store, monkeypatch):
     with pytest.raises(IntegrityError):
         await _save(store, 7, MERGED)
     first, = await _stored(store)
-    assert first.operation_id == "delivery_commit:acme/app/pull/7"
+    assert first.operation_id == "delivery_commit:acme/app/pull/7/merged"
     # A repeat, also with GitHub's spelling, in one transaction, or for another issue of the pull request.
     async with store.begin() as db:
         for repository, number in (("Acme/App", 40), ("acme/app", 40), ("acme/app", 41)):
             await records.store_pull_outcome(db, repository, number, 7, MERGED)
-    # The first observation stays. Another outcome is a conflict that the caller sees.
+    # A merge is final, so a second one with another commit is a conflict that the caller sees. The first one stays.
     with pytest.raises(audit.ReplayConflictError):
-        await _save(store, 7, CLOSED)
+        await _save(store, 7, PullOutcome("merged", OTHER_SHA, JANUARY))
     assert [each.id for each in await _stored(store)] == [first.id]
     for number in (40, 41):
         record, = await _delivered(store, ("acme/app", number))
         assert (record.pr_number, record.merge_commit_sha, record.merged_at) == (7, SHA, JANUARY)
-    await _save(store, 8, CLOSED)
-    with pytest.raises(audit.ReplayConflictError):
-        await _save(store, 8, MERGED)
-    assert [each.after_values for each in await _stored(store)] == [
-        {"outcome": "merged"}, {"outcome": "closed_unmerged"}]
+    for _ in range(2):
+        await _save(store, 7, CLOSED)
+    assert [each.operation_id for each in await _stored(store)] == [
+        "delivery_commit:acme/app/pull/7/merged", "delivery_commit:acme/app/pull/7/closed_unmerged"]
 
 
 async def test_issue_without_a_factory_pull_has_none(store):
