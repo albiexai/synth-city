@@ -74,6 +74,8 @@ from app.services.github_workspace_service import (
 
 LEASE_RELEASE_REMINDER_CAP = 4
 HANDOFF_QUEUE_TTL = timedelta(minutes=30)
+# The release of an unstarted reservation failed (DP-D7c). Such an item is released before anything may send it.
+WORKSPACE_NOT_RELEASED = "workspace_not_released"
 _DATETIME_TYPE = datetime
 
 _BUSY_STATUSES = ("dispatched", "verifying")
@@ -1347,6 +1349,26 @@ class GithubDispatchService:
             return None
         return int(raw)
 
+    async def _retry_failed_releases(self, db: AsyncSession, scope: TeamGithubScope) -> list[int]:
+        """Release first, launch later: this poll sends none of the returned items, whatever the release did."""
+        from app.services.github_coordination_service import hold_code
+        from app.services.unstarted_release import release_unstarted, reservation_of
+
+        items = (await db.scalars(select(GithubWorkItem).where(
+            GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status == "pending",
+            GithubWorkItem.pending_reason == WORKSPACE_NOT_RELEASED,
+        ).order_by(GithubWorkItem.id).execution_options(populate_existing=True))).all()
+        handled = [item.id for item in items]
+        if hold_code():
+            return handled
+        for item in items:
+            workspace = await github_workspace_service.get_leased_workspace(db, item.id)
+            await release_unstarted(
+                db, scope, reservation_of(item, workspace),
+                then=dict(dispatch_status="pending", pending_reason=None, status_note=None),
+            )
+        return handled
+
     async def dispatch_pending(
         self,
         db: AsyncSession,
@@ -1369,20 +1391,23 @@ class GithubDispatchService:
         if leader is not None:
             await github_workspace_service.reclaim_stale(db, scope)
             await self._advance_queued_handoffs(db, scope, require_autonomy=require_autonomy)
+        # Before the pause and Leader checks: this only gives back, and those must not hide the reason.
+        release_retried = await self._retry_failed_releases(db, scope)
+        still_reserved = GithubWorkItem.pending_reason.is_not_distinct_from(WORKSPACE_NOT_RELEASED)
         pause = select(AgentTeamPreset.id).where(
             AgentTeamPreset.id == scope.preset_id, AgentTeamPreset.dispatch_paused.is_(True),
         )
         if await db.scalar(pause):
             await db.execute(update(GithubWorkItem).where(
                 GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status == "pending",
-                GithubWorkItem.pending_reason.is_distinct_from("dispatch_paused"), pause.exists(),
+                GithubWorkItem.pending_reason.is_distinct_from("dispatch_paused"), ~still_reserved, pause.exists(),
             ).values(pending_reason="dispatch_paused", updated_at=datetime.utcnow()))
             await db.commit()
             return
         if leader is None:
             for item in (await db.execute(select(GithubWorkItem).where(
                 GithubWorkItem.scope_id == scope.id,
-                GithubWorkItem.dispatch_status == "pending",
+                GithubWorkItem.dispatch_status == "pending", ~still_reserved,
             ))).scalars().all():
                 await self._update_current_item(db, item, _item_identity(item), pending_reason="leader_unavailable")
             await db.commit()
@@ -1398,7 +1423,7 @@ class GithubDispatchService:
                 select(GithubWorkItem).where(
                     GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.dispatch_status == "pending",
-                    pending_dispatch_allowed(),
+                    pending_dispatch_allowed(), ~still_reserved, GithubWorkItem.id.not_in(release_retried),
                 ).order_by(GithubWorkItem.issue_number, GithubWorkItem.id)
                 .execution_options(populate_existing=True)
             )
@@ -1687,13 +1712,22 @@ class GithubDispatchService:
                     ),
                 )
             except (BriefNotStored, ValueError) as error:
-                if isinstance(error, BriefNotStored):
+                if isinstance(error, BriefNotStored) and item.first_brief_at is None:
+                    from app.services.unstarted_release import Reservation, release_unstarted
+
+                    await release_unstarted(db, scope, Reservation(
+                        item_id=item.id, identity=prepared_identity, owner_slot_id=attempt.owner_slot_id,
+                        mark_event_id=None, acquisition=(acquisition[0], *acquisition[2:]), own_claim=True,
+                    ), then=dict(dispatch_status="pending", pending_reason="brief_not_stored"))
+                    continue
+                if isinstance(error, BriefNotStored):  # a retry of started work keeps its attempt
                     current = await self._update_current_item(
                         db, item, prepared_identity, dispatch_status="pending", pending_reason="brief_not_stored",
                     )
                 else:
                     current = await self._escalate_current_item(db, item, prepared_identity, "plan_blocked")
                 if current:
+                    note = None
                     try:
                         await github_workspace_service.force_release_acquisition(
                             db, actor_kind="scheduler", actor_scheduler="github_dispatch_scheduler",
@@ -1701,7 +1735,10 @@ class GithubDispatchService:
                             expected_leased_at=acquisition[2], lease_token=acquisition[3],
                         )
                     except GithubWorkspaceCredentialRevokeError as exc:
-                        item.status_note = str(exc)
+                        note = str(exc)
+                    # A release that was refused rolled back and expired every loaded row. The next item needs them.
+                    await recover_session(db, error, discard=True)
+                    item.status_note = note or item.status_note
                 await db.commit()
                 continue
             except Exception as error:
