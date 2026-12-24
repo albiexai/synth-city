@@ -10,6 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, settings
 from app.models.database import FactoryUser, UserSession
+from app.services.github_offline import is_test_github_base
+from app.services.public_url import public_https_url
 
 USER_SESSION_HEADER = "x-synth-city-user-session"
 DeviceClient = Literal["device", "mobile"]
@@ -32,12 +34,39 @@ def missing_signin_settings(config: Settings | None = None) -> tuple[str, ...]:
     )
 
 
+def required_signin() -> bool:
+    """Do the v4.7 rules apply?"""
+    return settings.signin_required
+
+
 def signin_enabled() -> bool:
-    return not missing_signin_settings()
+    """Must a person sign in?"""
+    return required_signin() or not missing_signin_settings()
+
+
+def unusable_github_settings(config: Settings | None = None) -> tuple[str, ...]:
+    """The settings that keep GitHub sign-in off. With the switch off, these are v4.6's five."""
+    if config is None:
+        config = settings
+    if not config.signin_required:
+        return missing_signin_settings(config)
+    address = config.synth_city_public_url
+    usable = {
+        "github_oauth_client_id": bool(config.github_oauth_client_id.strip()),
+        "github_oauth_client_secret": bool(config.github_oauth_client_secret.strip()),
+        # A test instance has a loopback address. The same rule admits its fake GitHub.
+        "synth_city_public_url": public_https_url(address) is not None or is_test_github_base(address, config),
+    }
+    return tuple(name for name, ok in usable.items() if not ok)
+
+
+def github_signin_available() -> bool:
+    """Can a person sign in with GitHub?"""
+    return not unusable_github_settings()
 
 
 def device_flow_enabled() -> bool:
-    return signin_enabled() and bool(getattr(settings, "github_device_flow_enabled", False))
+    return github_signin_available() and bool(getattr(settings, "github_device_flow_enabled", False))
 
 
 def _utc_now() -> datetime:

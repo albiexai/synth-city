@@ -186,7 +186,7 @@ ensure_port_available() {
 
 wait_for_backend() {
     local host="$1"
-    local url="http://${host}:${BACKEND_PORT}/api/v1/health"
+    local url="http://${host}:${BACKEND_PORT}/health" # answers without a credential, also with sign-in on
     local attempts=60
 
     if ! command -v curl >/dev/null 2>&1; then

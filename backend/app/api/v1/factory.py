@@ -38,6 +38,7 @@ from app.services import milestone_state_service
 from app.services.principal import Principal
 from app.services.retro_bottleneck_service import CampaignBottleneckResponse
 from app.services.shared_read_cache import shared_read_cache
+from app.services.user_sessions import required_signin
 from app.utils.repo_utils import is_primary_github_checkout
 
 
@@ -299,8 +300,11 @@ async def setup_preflight(
             code="polling_credential_configured" if settings.github_token else "polling_credential_missing",
         ),
         "operator_credential": SetupPreflightCheck(
-            status="ready" if settings.operator_token else "blocked",
-            code="operator_token_configured" if settings.operator_token else "operator_token_missing",
+            status="ready" if settings.operator_token or required_signin() else "blocked",
+            code=(
+                "operator_token_configured" if settings.operator_token
+                else "operator_token_not_required" if required_signin() else "operator_token_missing"
+            ),
         ),
         "repository_read": repository_status,
         "labels": labels_status,

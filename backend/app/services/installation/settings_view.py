@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, model_serializer
 from pydantic_settings import DotEnvSettingsSource, EnvSettingsSource, SettingsError
 from pydantic_settings.sources.utils import parse_env_vars
 
@@ -54,6 +54,7 @@ DISPLAYABLE_SETTINGS: frozenset[str] = frozenset({
     "factory_read_burst",
     "factory_read_overload_factor",
     "harness_agent_user",
+    "signin_required",
     "team_workspace_trust_helper_enabled",
     "bridge_attachment_dir",
     "bridge_attachment_agent_root",
@@ -114,6 +115,14 @@ class SettingRow(BaseModel):
     restart_needed: bool
     pending_value: str | None = None  # a non-secret whose .env value differs from the value in force
     pending_change: bool = False  # a secret whose .env value differs; the value is never shown
+    forced_by: str | None = None  # the setting that decides this value, whatever .env says; left out when there is none
+
+    @model_serializer(mode="wrap")
+    def _leave_out_no_force(self, handler):
+        row = handler(self)
+        if self.forced_by is None:
+            del row["forced_by"]
+        return row
 
 
 class SettingsReport(BaseModel):
@@ -252,6 +261,7 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
         row = SettingRow(
             name=name, env_name=env_name, env_line=_env_line(env_name, value), secret=secret, value=value,
             is_set=current not in (None, "", [], {}), source=source, restart_needed=False,
+            forced_by="SIGNIN_REQUIRED" if name == "mail_capability_tokens_required" and settings.signin_required else None,
         )
         # An environment value wins over .env. With no usable prediction there is no restart claim.
         if source != "environment" and after is not None:
