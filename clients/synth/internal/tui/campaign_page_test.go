@@ -214,6 +214,9 @@ func TestCampaignPageShowsTheLatestDeliveriesAndWhatIsNotStarted(t *testing.T) {
 	assertText(t, render(s), []string{"╭ Under way"}, []string{"Just delivered", "Not started"})
 	s.campaigns.rows[0].Delivered = []factory.Delivery{}
 	assertText(t, render(s), []string{"Just delivered", "Nothing is delivered yet."}, []string{"Not started"})
+	// The controller also sends an empty list when it cannot know the deliveries.
+	s.campaigns.rows[0].BacklogKnown = false
+	assertText(t, render(s), []string{"Just delivered", "No known delivery: the backlog is unknown."}, []string{"Nothing is delivered yet."})
 }
 
 // Needs you comes first, then Progress, Under way, Next, Just delivered and Not started.
