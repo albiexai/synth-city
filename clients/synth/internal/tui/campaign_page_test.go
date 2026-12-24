@@ -3,6 +3,9 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -137,6 +140,35 @@ func TestCampaignPageKeepsTheLastReadingWhenTheSummaryReadFails(t *testing.T) {
 	for _, want := range []string{"Cached · read 2 min ago", "Refresh failed: summary timed out", "of 27 issues"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("missing %q:\n%s", want, v)
+		}
+	}
+}
+
+// A null total says the controller cannot count it. An older answer has no total.
+func TestCampaignPageShowsNoTotalThatTheControllerCannotCount(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for total, known := range map[string]bool{`"in_scope_count":null,`: false, "": true} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/agent-teams/presets/1/summary" {
+				http.NotFound(w, r)
+				return
+			}
+			io.WriteString(w, `{"preset_id":1,"campaign":{"campaign_status":"active",`+total+`"done_count":27,"under_way_count":0,"attention_count":0,"queued_count":0,"not_started_count":0,"backlog_state":"available"}}`)
+		}))
+		defer server.Close()
+		c, err := factory.New(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := c.Campaigns(t.Context(), 1)
+		if err != nil || len(rows) != 1 || rows[0].Err != nil {
+			t.Fatalf("Campaigns: %+v, %v", rows, err)
+		}
+		v := render(screen{Width: 100, Height: 20, Now: epoch, campaigns: &campaignPanel{rows: rows, lastGood: epoch}})
+		for _, claim := range []string{"100%", "No work remaining"} {
+			if strings.Contains(v, claim) != known {
+				t.Errorf("total %q: %q shown is not %v:\n%s", total, claim, known, v)
+			}
 		}
 	}
 }
