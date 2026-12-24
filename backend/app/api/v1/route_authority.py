@@ -57,6 +57,7 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("GET", "/auth/status"): Authority("open", reason="Public sign-in availability."),
     ("GET", "/auth/me"): Authority("any_user"),
     ("POST", "/auth/sign-out"): Authority("any_user"),
+    ("POST", "/auth/sign-out-everywhere"): Authority("any_user"),
     ("GET", "/auth/sessions"): Authority("any_user"),
     ("DELETE", "/auth/sessions/{id}"): Authority("any_user"),
     ("POST", "/auth/github/web/start"): Authority("open", reason="Start a configured browser sign-in."),
@@ -430,7 +431,8 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     # external agent mail
     ("POST", "/external/agent-mail/actors"): Authority(
         "settings", allow_user_session=True,
-        reason="A signed-in user can provision their own tab actor. Other registration uses settings authority.",
+        reason="A signed-in user can provision their own tab actor, and an admin on the factory's computer can register "
+               "an outside tool. Other registration uses settings authority.",
     ),
     ("PUT", "/external/agent-mail/actors/{actor_id}/owner"): Authority(
         "admin", reason="Assign a Supervisor actor to a user.",

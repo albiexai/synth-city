@@ -5,6 +5,7 @@ import hmac
 import re
 import secrets
 from collections import deque
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Deque, Literal
 
@@ -142,23 +143,77 @@ class ExternalAgentMailService:
         """Insert a fresh identity. A competing insert never grants rotation authority."""
         profile = self._actor_profile(request)
         token = secrets.token_urlsafe(32)
+        return await self._commit_new_actor(db, profile["actor_key"], token, lambda: self._insert_actor(db, profile, token))
 
-        async def insert_actor():
-            actor = MailExternalActor(**profile, token_hash=self._hash_token(token))
-            db.add(actor)
-            await db.flush()
+    async def register_owned_actor(
+        self, db: AsyncSession, request: MailExternalActorCreate,
+        user_id: int, session_id: int | None, acting_user: dict,
+    ) -> MailExternalActorCreateResponse:
+        """Insert an outside tool that belongs to the signed-in admin. An existing key is never rotated here."""
+        profile = self._actor_profile(request)
+        token = secrets.token_urlsafe(32)
+
+        async def register():
+            await serialize_policy_write(db)
+            if (await self._live_session_under_lock(db, user_id, session_id)).role != "admin":
+                raise ExternalAgentMailCredentialError("admin_required", 403)
+            actor = await self._insert_actor(db, profile, token, owner_user_id=user_id)
+            # The acting user is the owner.
+            await audit.record_event(
+                db, event_kind="external_actor_registered", source="external_agent_mail.register_actor",
+                occurred_at=datetime.utcnow(), actor=acting_user, context_snapshot={"external_actor_id": actor.id},
+                after_values={"kind": actor.kind}, action_outcome="applied",
+            )
             return actor
 
+        return await self._commit_new_actor(db, profile["actor_key"], token, register)
+
+    async def _insert_actor(
+        self, db: AsyncSession, profile: dict, token: str, *, owner_user_id: int | None = None,
+    ) -> MailExternalActor:
+        actor = MailExternalActor(
+            **profile, token_hash=self._stored_hash(token, browser=False), owner_user_id=owner_user_id)
+        db.add(actor)
+        await db.flush()
+        return actor
+
+    async def _commit_new_actor(
+        self, db: AsyncSession, key: str, token: str, create: Callable[[], Awaitable[MailExternalActor]],
+    ) -> MailExternalActorCreateResponse:
         try:
-            actor = await retry_when_busy(db, insert_actor, route="external_actor_create")
+            actor = await retry_when_busy(db, create, route="external_actor_create")
         except IntegrityError:
             await db.rollback()
-            if await self.actor_id_for_key(db, profile["actor_key"]) is not None:
+            if await self.actor_id_for_key(db, key) is not None:
                 raise ExternalAgentMailCredentialError("external_actor_key_exists", 409) from None
+            raise
+        except Exception:
+            await db.rollback()
             raise
         response = MailExternalActorCreateResponse(actor=self.actor_response(actor), token=token)
         await db.commit()
         return response
+
+    @staticmethod
+    async def _live_session_under_lock(
+        db: AsyncSession, user_id: int, session_id: int | None, now: datetime | None = None,
+    ):
+        """The person's role and admission. The caller holds the policy lock, and this locks the session.
+
+        Without ``now``, the time is read after the wait for the session's row, so a session that ends meanwhile is
+        refused. A new tab passes the time from before it, as in v4.6: its token ends with the session anyway.
+        """
+        session = (await db.execute(
+            select(FactoryUser.role, FactoryUser.browser_actor_admission, *SESSION_END_COLUMNS)
+            .join(UserSession, UserSession.user_id == FactoryUser.id)
+            .where(
+                FactoryUser.id == user_id, FactoryUser.removed_at.is_(None),
+                UserSession.id == session_id,
+            ).with_for_update(of=UserSession)
+        )).one_or_none()
+        if session is None or session_has_ended(session, now or datetime.utcnow()):
+            raise ExternalAgentMailCredentialError("user_session_invalid", 401)
+        return session
 
     @staticmethod
     def _active_admission():
@@ -207,19 +262,7 @@ class ExternalAgentMailService:
             # One transaction serializes admission changes, reuse and capacity.
             await serialize_policy_write(db)
             now = datetime.utcnow()
-            session = (await db.execute(
-                select(FactoryUser.browser_actor_admission, *SESSION_END_COLUMNS)
-                .join(UserSession, UserSession.user_id == FactoryUser.id)
-                .where(
-                    FactoryUser.id == user_id, FactoryUser.removed_at.is_(None),
-                    UserSession.id == session_id,
-                ).with_for_update(of=UserSession)
-            )).one_or_none()
-            if session is None:
-                raise ExternalAgentMailCredentialError("user_session_invalid", 401)
-            if session_has_ended(session, now):
-                raise ExternalAgentMailCredentialError("user_session_invalid", 401)
-            admission = session.browser_actor_admission
+            admission = (await self._live_session_under_lock(db, user_id, session_id, now)).browser_actor_admission
             actor_key = f"browser-{hashlib.sha256(f'{user_id}:{admission}:{tab_key}'.encode()).hexdigest()}"
             actor = await db.scalar(select(MailExternalActor).where(
                 MailExternalActor.actor_key == actor_key,

@@ -6,9 +6,11 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select, text
 
-from app.models.database import AgentTeamPreset, MailAgentSession, MailTeamMember, TeamDirector
+from app import main
+from app.models.database import AgentTeamPreset, AgentTeamSlot, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
+from tests import auth_clients as callers
 from tests.users.test_users_api import (
     OPERATOR, USERS, acting_as, policy_events, refusal, seed_user, user_client, user_store,
 )
@@ -66,21 +68,18 @@ async def test_admin_exception_is_limited_to_adding_directors(user_client, user_
 
 
 async def test_mail_refusal_precedes_director_add_authority(user_client, user_store):
-    token = "synthetic-task-six-mail-token"
     async with user_store.begin() as db:
-        actor = MailTeamMember(identity_key="task-six-fixture", display_name="Fixture Mail",
-                               repo_path="/fixture", repo_id="fixture", repo_name="fixture")
-        db.add(actor)
-        await db.flush()
-        db.add(MailAgentSession(member_id=actor.id, source="mcp", session_key="task-six-fixture",
-                                capability_token_hash=agent_mail_service.hash_capability_token(token)))
         director = await seed_user(db, "director")
         team = await seed_directed_team(db, director)
-    response = await user_client.post(
-        f"{PRESETS}/{team.id}/directors",
-        headers={**OPERATOR, "X-Synth-City-Session-Token": token},
-        json={"user_id": director.id},
-    )
+        slot = AgentTeamSlot(preset_id=team.id, display_name="Fixture slot", provider="codex-cli",
+                             repo_path="/fixture", repo_id="fixture", repo_name="fixture")
+        db.add(slot)
+    async with user_store() as db, callers.agent(main.app, db, slot_id=slot.id) as agent:
+        response = await user_client.post(
+            f"{PRESETS}/{team.id}/directors",
+            headers={**OPERATOR, "X-Synth-City-Session-Token": agent.headers["X-Synth-City-Session-Token"]},
+            json={"user_id": director.id},
+        )
     assert refusal(response) == (403, "director_action_not_via_mail")
 
 
