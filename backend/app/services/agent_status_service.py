@@ -140,9 +140,10 @@ class AgentStatusService:
                 status.wake_state = "can_wake"
                 status.wake_reason = None
             # #2777: the pane can be woken, but its Mail server holds no token, so Mail does not reach the agent.
-            if agent_mail_service.refused_registration(member.team_slot_id):
+            refused = agent_mail_service.refused_registration(selected)
+            if refused:
                 status.wake_state = "cannot_wake"
-                status.wake_reason = "mail_token_missing"
+                status.wake_reason = refused
             result[member.id] = status
         return result
 

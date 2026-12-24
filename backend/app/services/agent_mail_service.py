@@ -165,8 +165,8 @@ class AgentMailService:
         self._last_auto_nudge_at: dict[int, datetime] = {}
         # #2777, both in memory only. (session_key, token hash) -> the process that registered it.
         self._registration_proofs: dict[tuple[str, str], tuple[int, str, int, str]] = {}
-        # Slot id -> the pane whose Mail server was refused for a missing or wrong token.
-        self._refused_registrations: dict[int, tuple[int, str]] = {}
+        # (session_key, token hash) -> pane pid, pane start and wake reason: its own Mail server was refused.
+        self._refused_registrations: dict[tuple[str, str | None], tuple[int, str, str]] = {}
 
     @staticmethod
     def is_proposed_token(value: str) -> bool:
@@ -207,23 +207,46 @@ class AgentMailService:
             await db.rollback()
             raise MailAuthorityError(refusal[0], status_code=refusal[1])
 
-    async def note_refused_registration(self, db: AsyncSession, pane: Optional[peer_process.PeerPane]) -> None:
-        """#2777: remember a bound pane whose Mail server was refused for its token, for the team page."""
-        if pane is None:
-            return
-        slot_id = await db.scalar(select(AgentPaneBinding.slot_id).where(
-            AgentPaneBinding.pane_pid == pane.pane_pid,
-            AgentPaneBinding.pane_proc_start == pane.pane_proc_start,
-        ))
-        if slot_id is not None:
-            self._refused_registrations[slot_id] = (pane.pane_pid, pane.pane_proc_start)
+    async def note_refused_registration(
+        self, db: AsyncSession, session_key: str, pane: Optional[peer_process.PeerPane], *, proposed: bool,
+    ) -> None:
+        """#2777: remember that a registration's own Mail server was refused, for the team page.
 
-    def refused_registration(self, slot_id: int | None) -> bool:
-        pane = self._refused_registrations.get(slot_id)
-        if pane is not None and peer_process.pane_is_alive(*pane) is False:
-            del self._refused_registrations[slot_id]
-            return False
-        return pane is not None
+        Only the pane the registration is bound to counts. While its process is on record, a refusal of any other
+        process says nothing about the member. A repeat that cannot be verified proves no token missing.
+        """
+        session = await self.peek_session_by_key(db, session_key) if pane is not None else None
+        if session is None or (session.bound_pane_pid, session.bound_pane_proc_start) != (
+            pane.pane_pid, pane.pane_proc_start,
+        ):
+            return
+        key = (session.session_key, session.capability_token_hash)
+        proof = self._registration_proofs.get(key)
+        reason = "mail_token_missing"
+        if proof is not None:
+            process = self._registering_process(pane)
+            if pane.peer_pid != proof[2] or (process is not None and process != proof):
+                return
+            if process is None:
+                if not proposed:
+                    return  # It presents a token, so nothing is known to be missing.
+                reason = "mail_retry_unverified"
+        self._refused_registrations[key] = (pane.pane_pid, pane.pane_proc_start, reason)
+
+    def refused_registration(self, sessions: list[MailAgentSession]) -> str | None:
+        """The wake reason when the member's current registration was refused, else None."""
+        if not self._refused_registrations:
+            return None
+        current = max((s for s in sessions if s.source == "mcp" and s.closed_at is None),
+                      key=lambda s: s.id, default=None)
+        key = (current.session_key, current.capability_token_hash) if current is not None else None
+        entry = self._refused_registrations.get(key)
+        if entry is None:
+            return None
+        if peer_process.pane_is_alive(entry[0], entry[1]) is False:
+            del self._refused_registrations[key]
+            return None
+        return entry[2]
 
     def _repo_member_values(self, cwd: str) -> dict[str, str | int | None]:
         ident = derive_repo_identity(cwd)
@@ -490,7 +513,7 @@ class AgentMailService:
             if len(self._registration_proofs) > _MAX_REGISTRATION_PROOFS:
                 del self._registration_proofs[next(iter(self._registration_proofs))]
         if request.source == "mcp":  # A hook registers without the Mail server, so it clears nothing.
-            self._refused_registrations.pop(session.team_slot_id, None)
+            self._refused_registrations.pop((session.session_key, session.capability_token_hash), None)
         await db.refresh(member)
         await db.refresh(session)
         return member, session
