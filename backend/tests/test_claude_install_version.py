@@ -10,6 +10,7 @@ import os
 import pwd
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +18,7 @@ import pytest
 
 from app.config import settings
 from app.services import claude_install_version as reader
-from app.services.claude_install_version import UNKNOWN, agent_launch_path, proven_launch, read_installed_version
+from app.services.claude_install_version import UNKNOWN, agent_can_run, agent_launch_path, proven_launch, read_installed_version
 from app.utils import path_utils
 
 from tests.test_harness_scope import AGENT, HEADER, client, homes  # noqa: F401  (fixtures)
@@ -416,6 +417,7 @@ WRAPPER_EDITS = {   # one change each to an installed wrapper; every one can sta
     "wrapper_has_another_interpreter": ("#!/usr/bin/python3\n", "#!/usr/bin/other\n"),
     "wrapper_never_runs": ('"__main__"', '"never"'),
     "wrapper_changes_another_environment_value": ('"xterm-256color"', '"other"'),
+    "wrapper_declares_a_coding": ("#!/usr/bin/python3\n", "#!/usr/bin/python3\n# -*- coding: utf-7 -*-\n"),
 }
 
 
@@ -431,7 +433,7 @@ def installed(tmp_path, monkeypatch):
 
 
 def prove(installed):
-    return proven_launch(installed.tmux and str(installed.tmux), AGENT, installed.home)
+    return proven_launch(installed.tmux and str(installed.tmux), AGENT)
 
 
 @pytest.mark.invariant
@@ -441,7 +443,8 @@ def test_the_installed_pair_proves_the_launch_path_and_names_the_account(install
 
 @pytest.mark.invariant
 @pytest.mark.parametrize("case", ["no_tmux", "tmux_is_a_program", "another_shell", "a_second_command", "sudo_to_another_user",
-                                  "no_wrapper", "tmux_too_large", "tmux_is_a_fifo", "a_command_after_exec", *WRAPPER_EDITS])
+                                  "no_wrapper", "tmux_too_large", "tmux_is_a_fifo", "a_command_after_exec",
+                                  "tmux_has_windows_line_ends", "wrapper_has_windows_line_ends", *WRAPPER_EDITS])
 def test_an_unproven_launch_contract_proves_nothing(installed, case):
     wrapper, tmux = installed.root / "agent-tmux", installed.tmux
     text = tmux.read_text()
@@ -462,6 +465,9 @@ def test_an_unproven_launch_contract_proves_nothing(installed, case):
         os.mkfifo(tmux)
     elif case == "a_command_after_exec":
         tmux.write_text(text + 'exec /usr/bin/tmux "$@"\n')
+    elif case.endswith("_has_windows_line_ends"):     # the kernel would read the interpreter's name with the CR
+        file = tmux if case.startswith("tmux") else wrapper
+        file.write_bytes(file.read_bytes().replace(b"\n", b"\r\n"))
     elif case == "no_wrapper":
         wrapper.rename(installed.root / "moved")
     else:
@@ -487,7 +493,8 @@ def test_the_shipped_wrapper_pair_proves_its_own_launch_path(tmp_path):
 
 @pytest.mark.invariant
 @pytest.mark.parametrize(("shell", "known"), [("/bin/sh", True), ("/usr/bin/dash", True), ("/bin/bash", True),
-                                              ("/usr/bin/zsh", False), ("/usr/bin/fish", False), ("", False)])
+                                              ("/usr/bin/zsh", False), ("/usr/bin/fish", False), ("", False),
+                                              ("/opt/other/bash", False), ("/usr/local/bin/sh", False), ("bash", False)])
 def test_only_a_shell_without_a_startup_file_proves_the_path(installed, shell, known):
     installed.account.pw_shell = shell
 
@@ -514,4 +521,111 @@ def test_a_tmux_configuration_that_exists_or_may_exist_proves_nothing(installed,
 def test_a_user_that_does_not_exist_proves_nothing(installed):
     tmux = wrapper_pair(installed.root, installed.root / "bin", user="nobody-2705")
 
-    assert proven_launch(str(tmux), "nobody-2705", installed.home) is None
+    assert proven_launch(str(tmux), "nobody-2705") is None
+
+
+# ---- what the agent user can run (#2865) -------------------------------------------------------------------------------------------
+
+
+def other_user(uid=None, gid=None):
+    """An agent account that does not own the files, unless its ids are given."""
+    return SimpleNamespace(pw_name="nobody-2865", pw_uid=os.getuid() + 1 if uid is None else uid,
+                           pw_gid=os.getgid() + 1 if gid is None else gid)
+
+
+@pytest.fixture
+def shared():
+    """A program in folders that every user can search. pytest's own folders are closed to other users."""
+    with tempfile.TemporaryDirectory(dir="/tmp") as made:
+        root = Path(made)
+        folder = root / "bin"
+        folder.mkdir()
+        (folder / "claude").write_bytes(b"\x7fELF not a real binary\n")
+        for entry, mode in ((root, 0o755), (folder, 0o755), (folder / "claude", 0o755)):
+            entry.chmod(mode)
+        yield SimpleNamespace(root=root, folder=folder, program=folder / "claude")
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("mode", "ids", "runs"), [(0o755, {}, True), (0o700, {"uid": os.getuid()}, True),
+                                                   (0o710, {"gid": os.getgid()}, True), (0o700, {}, False),
+                                                   (0o701, {"gid": os.getgid()}, False), (0o601, {"uid": os.getuid()}, False)])
+def test_the_file_is_judged_with_the_agent_users_own_rights(shared, mode, ids, runs):
+    shared.program.chmod(mode)
+
+    assert agent_can_run(shared.program, other_user(**ids)) is runs
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("case", "runs"), [("closed_folder", False), ("link_into_a_closed_folder", False),
+                                            ("relative_link", True), ("missing", False), ("dangling_link", False),
+                                            ("a_folder", False), ("link_loop", None), ("root_agent", None),
+                                            ("a_file_as_a_folder", False), ("link_through_a_file", False),
+                                            ("link_with_a_slash_after_a_file", False)])
+def test_each_folder_and_link_on_the_way_is_judged(shared, case, runs):
+    program, agent = shared.program, other_user()
+    link = shared.root / "claude"
+    if case == "closed_folder":
+        shared.folder.chmod(0o700)
+    elif case == "link_into_a_closed_folder":
+        link.symlink_to(program)
+        shared.folder.chmod(0o700)
+        program = link
+    elif case == "relative_link":
+        link.symlink_to(Path("bin") / ".." / "bin" / "claude")
+        program = link
+    elif case == "missing":
+        program = shared.folder / "no-such-file"
+    elif case == "dangling_link":
+        link.symlink_to(shared.root / "gone")
+        program = link
+    elif case == "a_folder":
+        program = shared.folder
+    elif case == "link_loop":
+        link.symlink_to(link)
+        program = link
+    elif case == "a_file_as_a_folder":
+        program = program / ".." / "claude"
+    elif case.startswith("link_"):        # the kernel wants a folder before "/.." and before a final "/"
+        link.symlink_to("bin/claude/../claude" if case == "link_through_a_file" else "bin/claude/")
+        program = link
+    else:
+        agent = other_user(uid=0)             # mode bits do not limit root
+
+    assert agent_can_run(program, agent) is runs
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("case", ["acl_on_the_file", "acl_on_a_folder", "attributes_unreadable", "controller_cannot_search"])
+def test_evidence_that_mode_bits_cannot_settle_is_unknown(shared, monkeypatch, case):
+    if case == "controller_cannot_search":
+        if os.geteuid() == 0:
+            pytest.skip("root can read everywhere")
+        shared.folder.chmod(0o011)       # the agent user may search it; the owner, who runs this, may not
+    else:
+        marked = shared.program if case == "acl_on_the_file" else shared.root
+
+        def attributes(path, *args, **kwargs):
+            if case == "attributes_unreadable":
+                raise OSError("not supported")
+            return ["system.posix_acl_access"] if Path(path) == marked else []
+
+        monkeypatch.setattr(reader.os, "listxattr", attributes)
+
+    try:
+        assert agent_can_run(shared.program, other_user()) is None
+    finally:
+        shared.folder.chmod(0o755)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("case", "runs"), [("noexec", False), ("flags_unreadable", None)])
+def test_a_mount_that_forbids_programs_is_not_runnable(shared, monkeypatch, case, runs):
+    def flags(path):
+        if case == "flags_unreadable":
+            raise OSError("not supported")
+        return SimpleNamespace(f_flag=os.ST_NOEXEC if Path(path) == shared.program else 0)
+
+    monkeypatch.setattr(reader.os, "statvfs", flags)
+
+    assert agent_can_run(shared.program, other_user()) is runs
