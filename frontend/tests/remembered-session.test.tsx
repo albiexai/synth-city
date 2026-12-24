@@ -83,13 +83,13 @@ function holdLocks() {
   } } }))
   return { release: () => held.shift()!(), names }
 }
-/** Storage that refuses what `refuses` says, as a full one does. */
-function refuseWrites(refuses: (area: Storage, key: string) => boolean) {
-  const setItem = Storage.prototype.setItem
-  return vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
-    if (refuses(this, key)) throw new DOMException('full', 'QuotaExceededError')
-    setItem.call(this, key, value)
-  })
+/** Storage that refuses what `refuses` says, as a full or blocked one does. */
+function refuse(method: 'getItem' | 'setItem' | 'removeItem', refuses: (area: Storage, key: string) => boolean) {
+  const works = Storage.prototype[method] as (...args: string[]) => string | null
+  vi.spyOn(Storage.prototype, method).mockImplementation(function (this: Storage, ...args: string[]) {
+    if (refuses(this, args[0])) throw new DOMException('refused', 'QuotaExceededError')
+    return works.apply(this, args)
+  } as never)
 }
 const signedInAs = (name: string) => screen.findByRole('group', { name: `Signed in as ${name}, member` })
 const click = async (name: string | RegExp) => userEvent.click(await screen.findByRole('button', { name }))
@@ -101,6 +101,10 @@ describe('tabs that share the remembered session', () => {
     expect(loadPage).toHaveBeenCalledExactlyOnceWith(opens)
     await follow()
     await signedInAs('ana')
+    refuse('getItem', (area) => area === localStorage)
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(loadPage).not.toHaveBeenCalled() // Refused is not signed out.
+    vi.restoreAllMocks()
     otherTab(null)
     expect(loadPage).toHaveBeenCalledExactlyOnceWith(undefined)
     await follow()
@@ -208,7 +212,7 @@ describe('a tab with a credential of its own', () => {
     localStorage.setItem(REMEMBERED, 'ana-session')
     const key = PRODUCT_STORAGE_KEYS[kind === 'key' ? 'operator' : 'userSession']
     sessionStorage.setItem(key, kind === 'key' ? 'the-key' : 'own-session')
-    refuseWrites((area) => area === sessionStorage && (full === 'always' || area.getItem(key) !== null))
+    refuse('setItem', (area) => area === sessionStorage && (full === 'always' || area.getItem(key) !== null))
     await load()
     await apiFetch('teams')
     expect(calls.some(({ credential }) => credential === 'ana-session')).toBe(false)
@@ -228,9 +232,24 @@ describe('a tab with a credential of its own', () => {
     localStorage.setItem(REMEMBERED, 'ana-session')
     await load()
     expect(getUserSession()).toBe('ana-session')
-    refuseWrites((area) => area === sessionStorage)
+    refuse('setItem', (area) => area === sessionStorage)
     void own[kind]()
     expect(getUserSession()).toBeNull()
+  })
+
+  it.each(['session', 'key'] as const)('its %s that cannot be read does not count as missing', async (kind) => {
+    localStorage.setItem(REMEMBERED, 'ana-session')
+    void own[kind]()
+    refuse('getItem', (area) => area === sessionStorage)
+    await load()
+    await apiFetch('teams')
+    expect(calls.at(-1)).toEqual({ path: 'teams', credential: null })
+    if (kind === 'key') clearOperatorToken()
+    else void own.session()
+    expect(getUserSession()).toBe(kind === 'key' ? null : 'own-session') // What this page has just stored, it knows.
+    expect(safeToLoad()).toBe(kind === 'session') // Nobody can tell whether the next page would still ask.
+    vi.restoreAllMocks()
+    expect(getUserSession()).toBe(kind === 'key' ? null : 'own-session') // A key that was forgotten unread: the tab asks.
   })
 
   it.each(['code', 'key'])('asks also after the factory refused its key, and someone else can sign in with a %s', async (way) => {
@@ -301,16 +320,12 @@ describe('the end of a remembered session', () => {
     else expect(screen.queryByRole('alert')).toBeNull()
   })
 
-  it.each(['another tab holds the lock', 'the browser refuses to remove it'])(
+  it.each(['another tab holds the lock', 'the browser refuses to remove it', 'the browser refuses to read it'])(
     'a sign-out that cannot clear the browser says so, and this tab does not use the session again: %s', async (why) => {
       localStorage.setItem(REMEMBERED, 'ana-session')
       await load()
       const locks = why.includes('lock') ? holdLocks() : null
-      const removeItem = Storage.prototype.removeItem
-      if (!locks) vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (this: Storage, key) {
-        if (this === localStorage) throw new DOMException('refused')
-        removeItem.call(this, key)
-      })
+      if (!locks) refuse(why.includes('read') ? 'getItem' : 'removeItem', (area) => area === localStorage)
       answers['auth/sign-out'] = () => json(403)
       vi.useFakeTimers({ shouldAdvanceTime: true })
       screen.getByRole('button', { name: 'Sign out' }).click()
@@ -322,12 +337,29 @@ describe('the end of a remembered session', () => {
       expect(loadPage).not.toHaveBeenCalled()
       expect(getUserSession()).toBeNull()
       expect(screen.queryByRole('button', { name: /Continue as/ })).toBeNull()
+      vi.restoreAllMocks()
       // Loading the page by hand does not bring the person back either: the tab asks.
       await load(window.location.pathname + window.location.search)
       expect(await screen.findByRole('button', { name: 'Continue as ana' })).toBeInTheDocument()
       locks?.release()
       if (locks) expect(localStorage.getItem(REMEMBERED)).toBeNull()
     })
+
+  it.each([
+    ['removeItem', true, 204], ['removeItem', true, 403], ['removeItem', false, 204], ['getItem', true, 403], ['getItem', false, 204],
+  ] as const)('a refused %s for its own session does not stop the sign-out (offered: %s, answer %i)', async (method, offered, code) => {
+    status = { ...ON, remembered_sessions: offered }
+    void setUserSession('own-session')
+    await load()
+    refuse(method, (area, key) => area === sessionStorage && key === PRODUCT_STORAGE_KEYS.userSession)
+    answers['auth/sign-out'] = () => new Response(null, { status: code })
+    await click('Sign out')
+    expect(await screen.findByRole('alert')).toHaveTextContent(/could not be removed from this browser/)
+    expect(calls.at(-1)).toEqual({ path: 'auth/sign-out', credential: 'own-session' })
+    await apiFetch('teams')
+    expect(calls.at(-1)).toEqual({ path: 'teams', credential: null })
+    expect(loadPage).not.toHaveBeenCalled()
+  })
 
   it.each([['Ben signs in in another tab', 'ben-session'], ['the lock comes late', null]])(
     'what counts is what the browser keeps when the factory has answered: %s', async (_name, left) => {
@@ -390,11 +422,12 @@ describe('what the browser keeps', () => {
     expect(getUserSession()).toBe('ana-session')
   })
 
-  it('nothing when it refuses the write: the session stays in this tab, and the caller learns it', async () => {
+  it.each(['setItem', 'getItem'] as const)('nothing when it refuses %s: the session stays in this tab, and the caller learns it', async (method) => {
     allowRemembered(true)
-    refuseWrites((area) => area === localStorage)
+    refuse(method, (area) => area === localStorage)
     await expect(setUserSession('ana-session', { remember: true })).resolves.toBe('tab')
+    vi.restoreAllMocks()
     expect(getUserSession()).toBe('ana-session')
-    expect(sessionStorage.getItem(PRODUCT_STORAGE_KEYS.userSession)).toBe('ana-session')
+    expect({ ...localStorage }).toEqual({})
   })
 })

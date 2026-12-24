@@ -45,11 +45,12 @@ const USER_SESSION_KEY = PRODUCT_STORAGE_KEYS.userSession
 const REMEMBERED_KEY = PRODUCT_STORAGE_KEYS.rememberedSession
 const LOCK_WAIT_MS = 5_000
 
-function read(area: 'sessionStorage' | 'localStorage', key: string): string | null {
+/** The stored value, or null when there is none. Undefined when the browser refuses to say: that never counts as none. */
+function read(area: 'sessionStorage' | 'localStorage', key: string): string | null | undefined {
   try {
     return typeof window === 'undefined' ? null : window[area].getItem(key)?.trim() || null
   } catch {
-    return null
+    return undefined
   }
 }
 
@@ -59,8 +60,9 @@ const rememberedNow = () => read('localStorage', REMEMBERED_KEY)
 // changed it still goes out as the person whose page this is. The change itself loads the page again (useSession.ts).
 let pageSession: string | null | undefined
 let allowed = false  // Until /auth/status says that this factory keeps people signed in, the session is not used.
-// The remembered session this page signed out of, while it is not certain that the browser has dropped it.
+// The session this page signed out of, while it is not certain that the browser has dropped it. It is not used here again.
 let notRemoved: string | null = null
+let lastOwn: string | null = null  // This tab's own session as it was last read or written.
 
 export function allowRemembered(allow: boolean): void {
   allowed = allow
@@ -71,17 +73,23 @@ export function resetPageSession(): void {
   pageSession = undefined
   allowed = false
   notRemoved = null
+  lastOwn = null
   resetAsking()
 }
 
-const holdsOwn = () => read('sessionStorage', USER_SESSION_KEY) !== null || getOperatorToken() !== null
+function ownSession(): string | null {
+  const stored = read('sessionStorage', USER_SESSION_KEY)
+  if (stored !== undefined) lastOwn = stored
+  return lastOwn === notRemoved ? null : lastOwn
+}
+const holdsOwn = () => ownSession() !== null || getOperatorToken() !== null
 /** A tab with a credential of its own never takes the remembered session by itself, also after that credential has ended. */
 const mayShare = () => !holdsOwn() && !asksFirst()
 
 /** This tab's own session; else none while it holds the Director key or must ask first; else the remembered one. */
 export function getUserSession(): string | null {
-  if (pageSession === undefined) pageSession = rememberedNow()
-  return read('sessionStorage', USER_SESSION_KEY) ?? (allowed && mayShare() ? pageSession : null)
+  if (pageSession === undefined) pageSession = rememberedNow() ?? null
+  return ownSession() ?? (allowed && mayShare() ? pageSession : null)
 }
 
 /** Whether this page would use a remembered session if the factory allows it. */
@@ -89,12 +97,13 @@ export const wouldShare = () => mayShare() && Boolean(pageSession)
 
 /** Whether the session this page works with is no longer the one the browser remembers. */
 export function rememberedSessionChanged(): boolean {
-  return mayShare() && pageSession !== undefined && rememberedNow() !== pageSession
+  const now = rememberedNow()
+  return mayShare() && pageSession !== undefined && now !== undefined && now !== pageSession
 }
 
 /** The remembered session that this tab may use only after the person agreed: its own credential has ended. */
 export function sessionToAskAbout(): string | null {
-  const session = rememberedNow()
+  const session = rememberedNow() ?? null
   return !holdsOwn() && asksFirst() && session !== notRemoved ? session : null
 }
 
@@ -106,7 +115,7 @@ export function agreeToRemembered(session: string): boolean {
   return true
 }
 
-/** Whether the browser may still remember this session, although this page signed out of it. */
+/** Whether the browser may still hold this session, although this page signed out of it. */
 export const mayBeRemembered = (session: string) => notRemoved === session
 
 /** Whether loading the page again keeps this tab from a session it must not take by itself. */
@@ -126,8 +135,10 @@ export async function setUserSession(token: string, { remember = false } = {}): 
   const kept = remember && allowed && await withRememberedLock(() => {
     try {
       window.localStorage.setItem(REMEMBERED_KEY, token)
+      if (rememberedNow() === token) return true
+      window.localStorage.removeItem(REMEMBERED_KEY)  // Not confirmed, so the session must not stay here unnoticed.
     } catch { /* Storage can be unavailable for this browser. */ }
-    return rememberedNow() === token
+    return false
   })
   try {
     if (kept) {
@@ -138,6 +149,7 @@ export async function setUserSession(token: string, { remember = false } = {}): 
       setAskFirst(false)
     } else {
       window.sessionStorage.setItem(USER_SESSION_KEY, token)
+      lastOwn = token
     }
   } catch {
     setAskFirst(true)  // Refused: the tab must not go on as the remembered person instead.
@@ -154,7 +166,8 @@ export async function forgetRemembered(session: string): Promise<boolean> {
     try {
       if (rememberedNow() === session) window.localStorage.removeItem(REMEMBERED_KEY)
     } catch { /* Storage can be unavailable for this browser. */ }
-    const gone = rememberedNow() !== session
+    const now = rememberedNow()
+    const gone = now !== undefined && now !== session
     if (gone && notRemoved === session) notRemoved = null
     return gone
   }).catch(() => false)
@@ -170,13 +183,17 @@ export async function forgetRemembered(session: string): Promise<boolean> {
 export async function clearUserSession(): Promise<void> {
   const session = getUserSession()
   if (session === null) return
-  if (read('sessionStorage', USER_SESSION_KEY) !== null) {
-    window.sessionStorage.removeItem(USER_SESSION_KEY)
+  const own = ownSession() !== null
+  notRemoved = session
+  if (own) {
+    try {
+      window.sessionStorage.removeItem(USER_SESSION_KEY)
+    } catch { /* The next line sees it. */ }
+    if (read('sessionStorage', USER_SESSION_KEY) === null) notRemoved = null
     setAskFirst(true)
     return
   }
   pageSession = null
-  notRemoved = session
   setAskFirst(true)
   if (await forgetRemembered(session)) setAskFirst(false)
 }

@@ -45,7 +45,8 @@ function storage(): Storage | null {
 // written when the credential has gone, because that frees the space for it. If it is refused even then, only this page knows.
 const ASK_FIRST_KEY = PRODUCT_STORAGE_KEYS.askFirst
 let askingHere = false
-const marked = () => { try { return storage()?.getItem(ASK_FIRST_KEY) != null } catch { return false } }
+/** Null when the storage cannot be read: then a credential of its own cannot be ruled out either, so the tab asks. */
+const marked = () => { try { return window.sessionStorage.getItem(ASK_FIRST_KEY) !== null } catch { return null } }
 
 /** From now on this tab asks first, or no longer does. */
 export function setAskFirst(ask: boolean): void {
@@ -57,9 +58,9 @@ export function setAskFirst(ask: boolean): void {
 }
 /** Only for tests: what loading the page forgets. */
 export const resetAsking = () => { askingHere = false }
-export const asksFirst = () => askingHere || marked()
+export const asksFirst = () => askingHere || marked() !== false
 /** Whether this tab still asks after its page is loaded again, if it asks now. */
-export const askingIsSaved = () => !askingHere || marked()
+export const askingIsSaved = () => !askingHere || marked() === true
 
 export function getOperatorToken(): string | null {
   try {
@@ -85,7 +86,7 @@ export function setOperatorToken(token: string): void {
 }
 
 export function clearOperatorToken(): void {
-  const held = getOperatorToken() !== null
+  const held = getOperatorToken() !== null || marked() === null
   try {
     clearSessionStorageValue('operator')
   } catch {

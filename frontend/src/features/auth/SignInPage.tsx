@@ -49,7 +49,7 @@ function noticeFor(error: string | null, reason: string | null): Notice | null {
     return { title: "You've been signed out", text: 'Your session ended. Sign in again to continue where you were.' }
   }
   if (reason === 'signout_kept') {
-    return { title: 'Signed out in this tab.', text: 'The session could not be removed from this browser, so other tabs may still be signed in. Sign out there too.' }
+    return { title: 'Signed out on this page.', text: 'The session could not be removed from this browser. If this or another tab still shows you as signed in, sign out there too.' }
   }
   if (reason === 'signout_unreachable' || reason === 'signout_refused') {
     const why = reason === 'signout_refused' ? 'did not confirm it' : 'could not be reached'

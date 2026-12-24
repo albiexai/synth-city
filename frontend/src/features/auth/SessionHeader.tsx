@@ -34,7 +34,7 @@ export function SessionHeader() {
       clearNavStorage()
       recentsCleared()
       const result = await endSession()
-      if (status?.remembered_sessions) goAsNewPerson(result === 'ended' ? '/sign-in' : signInPath('/', `signout_${result}`), navigate)
+      if (status?.remembered_sessions || result === 'kept') goAsNewPerson(result === 'ended' ? '/sign-in' : signInPath('/', `signout_${result}`), navigate)
       refreshCredentials()
     }
     return (
