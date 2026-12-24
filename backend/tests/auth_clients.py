@@ -46,8 +46,9 @@ def gated_app(session_maker):
 
 
 @asynccontextmanager
-async def _caller(app, headers=None):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=headers) as caller:
+async def _caller(app, headers=None, *, address="127.0.0.1", base_url="http://test"):
+    transport = ASGITransport(app=app, client=(address, 50000))
+    async with AsyncClient(transport=transport, base_url=base_url, headers=headers) as caller:
         yield caller
 
 
@@ -59,16 +60,16 @@ async def anonymous(app):
 
 
 @asynccontextmanager
-async def _person(app, db, role, *, directs=None):
+async def _person(app, db, role, *, directs=None, method="github", **connection):
     number = next(_serial)
     user = FactoryUser(github_login=f"fixture-{role}-{number}", display_name=f"Fixture {role} {number}", role=role)
     db.add(user)
     await db.flush()
     if directs is not None:
         db.add(TeamDirector(preset_id=directs, user_id=user.id))
-    token = await create_session(db, user.id, "browser", None)
+    token = await create_session(db, user.id, "browser", None, method=method)
     await db.commit()
-    async with _caller(app, {USER_SESSION_HEADER: token}) as caller:
+    async with _caller(app, {USER_SESSION_HEADER: token}, **connection) as caller:
         yield caller
 
 
@@ -85,6 +86,11 @@ def director(app, db, preset_id):
 def admin(app, db):
     """Signed in, role admin, directs nothing: an admin is not a Director."""
     return _person(app, db, "admin")
+
+
+def local_person(app, db, role, *, directs=None, address="127.0.0.1"):
+    """Signed in with a local session, at ``localhost``. Another ``address`` is another computer."""
+    return _person(app, db, role, directs=directs, method="local", address=address, base_url="http://localhost:8000")
 
 
 @asynccontextmanager
