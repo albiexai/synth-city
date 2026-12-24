@@ -11,6 +11,11 @@ final class SupervisorAttached extends SupervisorTerminalEvent {
   const SupervisorAttached();
 }
 
+/// A frame arrived a full silent period after the attach. This comes once.
+final class SupervisorStayedUp extends SupervisorTerminalEvent {
+  const SupervisorStayedUp();
+}
+
 final class SupervisorOutput extends SupervisorTerminalEvent {
   const SupervisorOutput(this.text);
   final String text;
@@ -65,7 +70,7 @@ final class _SupervisorWatch {
   final int id;
 
   /// The controller sends a ping every 20 seconds. A connection with no frame
-  /// for this long is dead.
+  /// for this long is dead. One with a frame this late has stayed up.
   final Duration silence;
   Timer? _quiet;
   final events = StreamController<SupervisorTerminalEvent>();
@@ -143,10 +148,16 @@ final class _SupervisorWatch {
     }
 
     if (accepted) heard();
+    final up = Stopwatch()..start();
+    var stayedUp = false;
     _frames = socket.listen(
       (Object? frame) {
         if (!accepted) return;
         heard();
+        if (!stayedUp && up.elapsed >= silence) {
+          stayedUp = true;
+          events.add(const SupervisorStayedUp());
+        }
         if (frame is String) {
           _control(socket, frame);
         } else if (frame is List<int> && frame.length <= _maxSupervisorFrame) {

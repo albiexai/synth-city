@@ -370,6 +370,48 @@ void main() {
     expect(events.last, isA<SupervisorEnded>());
   });
 
+  test('a silent watch after the snapshot never stayed up', () async {
+    controller.serve = (socket) async {
+      socket.listen((_) {});
+      socket.add(utf8.encode('snapshot'));
+    };
+
+    await expectLater(
+      controller.client.watchSupervisor(
+        controller.origin,
+        7,
+        silence: const Duration(milliseconds: 200),
+      ),
+      emitsInOrder([
+        isA<SupervisorAttached>(),
+        isA<SupervisorOutput>(),
+        emitsError(isA<TerminalWatchUnavailable>()),
+        emitsDone,
+      ]),
+    );
+  });
+
+  test('a late frame says once that the watch stayed up', () async {
+    controller.serve = (socket) async {
+      socket.listen((_) {});
+      for (var i = 0; i < 8; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        socket.add('{"type":"ping"}');
+      }
+      await socket.close(1000);
+    };
+
+    final events = await controller.client
+        .watchSupervisor(
+          controller.origin,
+          7,
+          silence: const Duration(milliseconds: 400),
+        )
+        .toList();
+
+    expect(events.whereType<SupervisorStayedUp>(), hasLength(1));
+  });
+
   test('a watch that is left keeps no silence timer', () async {
     const silence = Duration(seconds: 90);
     final timers = <Timer>[];

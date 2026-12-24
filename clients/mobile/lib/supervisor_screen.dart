@@ -7,9 +7,6 @@ import 'terminal_screen.dart';
 
 const _delays = [1, 2, 5, 10, 30]; // seconds
 
-// A connection that stayed up this long starts the delays again.
-const _stayedUp = Duration(seconds: 60);
-
 void openSupervisorWatch(
   BuildContext context, {
   required FactoryClient client,
@@ -38,12 +35,10 @@ Stream<TerminalWatchEvent> keepWatching(
   late final void Function() connect;
   StreamSubscription<SupervisorTerminalEvent>? feed;
   Timer? wait;
-  Timer? steady;
   var failures = 0;
 
   void drop() {
     wait?.cancel();
-    steady?.cancel();
     feed?.cancel().ignore();
     feed = null;
   }
@@ -69,8 +64,9 @@ Stream<TerminalWatchEvent> keepWatching(
       (event) {
         switch (event) {
           case SupervisorAttached():
-            steady = Timer(_stayedUp, () => failures = 0);
             out.add(const TerminalConnected());
+          case SupervisorStayedUp():
+            failures = 0;
           case SupervisorOutput(:final text):
             out.add(TerminalOutput(text));
           case SupervisorNotice(kind: SupervisorNoticeKind.mode):
