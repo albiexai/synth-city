@@ -166,6 +166,7 @@ func TestCampaignPageSaysWhichTargetIsMissing(t *testing.T) {
 		{"undecided", "i o", "Read failed: sign in first", func(o *openScript) { o.reposErr = errors.New("sign in first") }},
 		{"need", "enter D L i o", "Read failed: gone", func(o *openScript) { o.showErr = errors.New("gone") }},
 		{"need", "enter D L i o", "The work item does not match this row", func(o *openScript) { o.details[105] = openWorkOf(105, 9, 55, 3, "web") }},
+		{"need", "o", "The work item does not match this row", func(o *openScript) { w := o.details[105]; w.TeamID = 2; o.details[105] = w }},
 		{"queued", "enter D L", "Several work items match · use / on the board", func(o *openScript) { o.searchMatches[0].GitHubRepo = "APP" }},
 	} {
 		for _, key := range strings.Fields(tc.keys) {
