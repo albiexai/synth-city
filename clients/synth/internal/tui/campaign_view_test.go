@@ -96,7 +96,7 @@ func TestCampaignLedgerSeparatesLoadingEmptyAndFailedReads(t *testing.T) {
 		{campaignPanel{cancel: func() {}}, []string{"Reading campaigns…"}, "No active"},
 		{campaignPanel{lastGood: at}, []string{"No active campaigns.", "2026-08-24 08:43"}, "failed"},
 		{campaignPanel{err: err}, []string{"Refresh failed: team roster offline"}, "No active"},
-		{campaignPanel{lastGood: at, err: err, rows: []factory.CampaignProgress{{Status: "active", Done: 42, BacklogKnown: true}}}, []string{"42 done", "Refresh failed: team roster offline", "2026-08-24 08:43"}, "No active"},
+		{campaignPanel{lastGood: at, err: err, rows: []factory.CampaignProgress{{Status: "active", Done: 42, BacklogKnown: true}, {Status: "active"}}}, []string{"42 done", "Refresh failed: team roster offline", "2026-08-24 08:43"}, "No active"},
 	} {
 		tc.panel.team = 91
 		v := renderCampaigns(screen{Width: 80, Height: 10, campaigns: &tc.panel}, false)
