@@ -70,24 +70,48 @@ def _is_observed_response(response: httpx.Response) -> bool:
     return resource is not None and response.headers.get("x-ratelimit-resource", resource) == resource
 
 
-def _is_secondary_limit_message(message: object) -> bool:
-    return (isinstance(message, str)
-            and message.partition(".")[0].strip().casefold() == "you have exceeded a secondary rate limit")
+def _error_rows(payload: dict) -> list[dict]:
+    errors = payload.get("errors")
+    return [error for error in errors if isinstance(error, dict)] if isinstance(errors, list) else []
+
+
+def _reports_secondary_limit(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    messages = [source.get("message") for source in (payload, *_error_rows(payload))]
+    return any(isinstance(message, str)
+               and message.partition(".")[0].strip().casefold() == "you have exceeded a secondary rate limit"
+               for message in messages)
+
+
+def _body_reports_secondary_limit(body: bytes) -> bool:
+    if len(body) > _MAX_ERROR_JSON_BYTES:
+        return False
+    try:
+        return _reports_secondary_limit(json.loads(body))
+    except (ValueError, RecursionError):
+        return False
 
 
 def _has_secondary_limit_message(response: httpx.Response) -> bool:
     # Inspect bytes HTTPX already read. Streaming callers own their response body.
     try:
-        body = response.content
+        return _body_reports_secondary_limit(response.content)
     except httpx.ResponseNotRead:
         return False
-    if len(body) > _MAX_ERROR_JSON_BYTES:
-        return False
+
+
+async def _read_refused_body(response: httpx.Response) -> bytes:
+    """Read the inspected size of a refusal. No caller receives this response, so no caller owns its body."""
+    body = bytearray()
     try:
-        payload = json.loads(body)
-    except (ValueError, RecursionError):
-        return False
-    return isinstance(payload, dict) and _is_secondary_limit_message(payload.get("message"))
+        async for chunk in response.aiter_bytes():
+            body += chunk
+            if len(body) > _MAX_ERROR_JSON_BYTES:
+                break
+    except (httpx.HTTPError, httpx.StreamError):
+        return b""
+    return bytes(body)
 
 
 @dataclass(frozen=True)
@@ -153,8 +177,18 @@ class GithubRateLimitService:
             self.require_available(request.headers.get("authorization"), request, resource=resource)
 
     async def _after_response(self, response: httpx.Response) -> None:
-        if _is_observed_response(response):
+        if not _is_observed_response(response):
+            return
+        try:
             self._observe_response(response)
+        except GithubRateLimited:
+            # The headers name only the primary limit, and its pause is stored. The body can still name a secondary one.
+            headers = response.headers
+            if (_unsigned(headers.get("x-ratelimit-remaining")) == 0
+                    and _retry_time(headers.get("retry-after"), self._now()) is None
+                    and _body_reports_secondary_limit(await _read_refused_body(response))):
+                self._observe_response(response, message_rate_error=True)
+            raise
 
     def raise_for_status(self, response: httpx.Response) -> None:
         if (response.status_code == 403 and _is_observed_response(response)
@@ -164,11 +198,9 @@ class GithubRateLimitService:
 
     def raise_for_graphql_limit(self, response: httpx.Response, body: dict) -> None:
         """Observe a limit that GitHub reports in the body of an HTTP 200 GraphQL answer."""
-        errors = body.get("errors")
-        rows = [error for error in errors if isinstance(error, dict)] if isinstance(errors, list) else []
-        if any(_is_secondary_limit_message(source.get("message")) for source in (body, *rows)):
+        if _reports_secondary_limit(body):
             self._observe_response(response, message_rate_error=True)
-        elif any(row.get("type") == "RATE_LIMITED" for row in rows):
+        elif any(row.get("type") == "RATE_LIMITED" for row in _error_rows(body)):
             self._observe_response(response, graphql_exhausted=True)
 
     def _observe_response(
@@ -196,7 +228,9 @@ class GithubRateLimitService:
         shared_retry_at = None
         if rate_error and (message_rate_error or not exhausted or retry_after is not None):
             shared_deadline = retry_after or now + _FALLBACK
-            shared_retry_at = shared_deadline if shared_deadline > now else None
+            if shared_deadline > now:
+                shared_retry_at = shared_deadline
+                retry_at = max(retry_at or shared_deadline, shared_deadline)
 
         authorization = request.headers.get("authorization")
         key, core_key = self._key(authorization, resource), self._key(authorization)
@@ -227,16 +261,19 @@ class GithubRateLimitService:
         if previous and previous.retry_at and previous.retry_at > now:
             # A response from a request already in flight cannot shorten an observed pause.
             retry_at = max(previous.retry_at, retry_at) if retry_at else previous.retry_at
-        if previous and limit is None:
-            limit = previous.limit
+        # The limit, the remaining count and the reset time always come from one window.
         if previous and previous.reset_at is not None:
             if reset_at is not None and reset_at < previous.reset_at:
                 # Quota headers can arrive out of order across requests and reset windows.
-                remaining, reset_at, observed_at = previous.remaining, previous.reset_at, previous.observed_at
+                limit, remaining = previous.limit, previous.remaining
+                reset_at, observed_at = previous.reset_at, previous.observed_at
             elif reset_at == previous.reset_at or (reset_at is None and previous.reset_at > now):
                 reset_at = previous.reset_at
                 if remaining is None or (previous.remaining is not None and previous.remaining <= remaining):
+                    limit = limit if previous.limit is None else previous.limit
                     remaining, observed_at = previous.remaining, previous.observed_at
+                elif limit is None:
+                    limit = previous.limit
         self._observations[key] = _Observation(limit, remaining, reset_at, retry_at, observed_at, history_resets)
         self._observations.move_to_end(key)
         if shared_retry_at is not None:
