@@ -50,7 +50,7 @@ python3 -B scripts/supervisor/checkin.py --preset PRESET_ID \
 python3 -B scripts/supervisor/checkin.py --preset PRESET_ID --base-url http://127.0.0.1:PORT
 ```
 
-The script uses the authority that the Supervisor already has, on its own team. A managed Supervisor needs no token: its pane holds the session id `SYNTH_CITY_SUPERVISOR_SESSION_ID`, and the controller checks the pane itself. Give the base URL with the address `127.0.0.1`: the controller refuses `localhost` from a pane. When you also give a token file, the script uses only the file.
+The script uses the authority that the Supervisor already has, on its own team. A managed Supervisor needs no token: its pane holds the session id `SYNTH_CITY_SUPERVISOR_SESSION_ID`, and the controller checks the pane itself. Give the base URL with the address `127.0.0.1`: the controller refuses `localhost` from a pane. When you also give a token file, the script uses only the file. In a pane that is older than a switch to "sign-in off", the inbox step is skipped.
 
 | Option | Meaning |
 |---|---|

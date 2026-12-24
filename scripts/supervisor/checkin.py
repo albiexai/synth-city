@@ -23,6 +23,8 @@ import _common as common  # noqa: E402
 
 INBOX_LIMIT = 50
 FINISHED_ACTIONS = ("historical", "resolved")
+SIGNIN_OFF = (409, "supervisor_identity_signin_required")  # The controller's answer to a pane.
+NO_INBOX = ("detail", "skip inbox: skipped, give --supervisor-token-file to read the supervisor inbox")
 NO_AUTHORITY = "give --supervisor-token-file, or run it in the pane of a managed Supervisor"
 
 
@@ -176,6 +178,8 @@ def step(client, name, path, headers, params, read, args):
     try:
         return read(client.get(path, headers, params), args)
     except common.StepError as error:
+        if name == "inbox" and common.SESSION_HEADER in headers and (error.status, error.reason) == SIGNIN_OFF:
+            return [NO_INBOX]  # The pane is from before sign-in was switched off.
         if error.status != 401 or headers:
             return [("error", str(error))]
     except (AttributeError, TypeError, ValueError, KeyError):
@@ -219,7 +223,7 @@ def run(argv, env=None, stdout=None, stderr=None, prompt=common.hidden_prompt):
             print(common.printable(redact(text if level == "detail" else f"{level} {name}: {text}")), file=stdout)
             worst = max(worst, {"attention": 1, "error": 2}.get(level, 0))
     if not headers["inbox"]:
-        print("skip inbox: skipped, give --supervisor-token-file to read the supervisor inbox", file=stdout)
+        print(NO_INBOX[1], file=stdout)
     return worst
 
 

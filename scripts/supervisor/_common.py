@@ -28,11 +28,12 @@ class ConfigError(Exception):
 
 
 class StepError(Exception):
-    """One read failed. The text holds no answer body and no token. ``status`` is the HTTP status of a refusal."""
+    """One read failed. The text holds no answer body and no token. ``status`` is the HTTP status of a refusal and
+    ``reason`` the controller's code for it. The reason is only for a comparison: never print it."""
 
-    def __init__(self, text, status=None):
+    def __init__(self, text, status=None, reason=None):
         super().__init__(text)
-        self.status = status
+        self.status, self.reason = status, reason
 
 
 class Redactor:
@@ -130,10 +131,16 @@ def operator_token(ask, prompt):
 
 def supervisor_session(env):
     """The id of the managed Supervisor whose pane this is, or None. It is no secret: the controller proves the pane."""
-    value = env.get(SESSION_ENV)
-    if value and not re.fullmatch(r"[1-9][0-9]{0,18}", value):
-        raise ConfigError(f"{SESSION_ENV} is not a session id")
-    return value or None
+    value = env.get(SESSION_ENV) or ""
+    return value if re.fullmatch(r"[1-9][0-9]{0,18}", value) else None
+
+
+def _reason(refusal):
+    """The controller's code in a refused answer, from one short read. None when there is none."""
+    try:
+        return json.loads(refusal.read1(4096))["detail"]
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RecursionError):
+        return None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -169,7 +176,7 @@ class Client:
                         raise StepError(f"the answer took longer than {TIMEOUT_SECONDS} seconds")
                     chunks.append(chunk)
         except urllib.error.HTTPError as error:
-            raise StepError(f"HTTP {error.code}", error.code) from None
+            raise StepError(f"HTTP {error.code}", error.code, _reason(error)) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
             raise StepError(self._redact(f"cannot read the answer ({type(error).__name__})")) from None
         try:

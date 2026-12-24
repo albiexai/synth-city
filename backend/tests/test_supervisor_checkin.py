@@ -659,6 +659,7 @@ def test_a_stale_request_alone_is_never_called_act_now(serve):
 # --- Required sign-in (#2647) ---
 
 SIGN_IN = (401, {"detail": "signin_required"})
+SIGN_OFF = {"detail": "supervisor_identity_signin_required"}  # The controller's 409 to a pane while sign-in is off.
 
 
 @pytest.mark.invariant
@@ -701,11 +702,39 @@ def test_an_operator_token_and_a_pane_never_go_in_one_request(serve):
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("value", ["0", "-1", "1 ", "1\nX: y", "\u0661", "9" * 20, "abc"])
-def test_a_pane_id_that_is_not_an_id_is_a_setup_error_and_no_request(serve, value):
+@pytest.mark.parametrize("value", ["", "0", "-1", "1 ", "1\nX: y", "\u0661", "9" * 20, "abc"])
+def test_a_pane_id_that_is_not_an_id_is_never_sent(serve, value):
+    env = {"SYNTH_CITY_SUPERVISOR_SESSION_ID": value}
     fake = serve()
-    code, _, err = run(fake, env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": value})
-    assert code == 2 and fake.seen == [] and "SYNTH_CITY_SUPERVISOR_SESSION_ID" in err
+    assert run(fake, env=env)[:2] == run(fake)[:2]  # With sign-in off it changes nothing.
+    assert ROUTES["inbox"] not in dict(fake.seen)
+    assert all("x-synth-city-supervisor-session" not in headers for _, headers in fake.seen)
+    assert run(serve(summary=SIGN_IN), env=env)[0] == 2
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("attention", [0, 2])
+def test_a_pane_that_outlives_sign_in_checks_in_as_before(serve, attention):
+    fake = serve(inbox=(409, SIGN_OFF), overview={"counts": {"total": 4, "attention": attention}})
+    in_pane = run(fake, env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": "101"})
+    assert ROUTES["inbox"] in dict(fake.seen)
+    assert in_pane == run(fake) and in_pane[0] == (1 if attention else 0) and "skip inbox" in in_pane[1]
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("status", "answer"), [
+    (401, SIGN_OFF), (403, SIGN_OFF), (500, SIGN_OFF),
+    (409, {"detail": "supervisor_binding_changed"}), (409, {"detail": [SIGN_OFF]}), (409, []), (409, {}), (409, b"no JSON"), (409, b"[" * 4000),
+])
+def test_every_other_refusal_of_the_pane_at_the_inbox_is_an_error(serve, status, answer):
+    code, out, _ = run(serve(inbox=(status, answer)), env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": "101"})
+    assert code == 2 and f"error inbox: HTTP {status}" in out and "skip inbox" not in out
+
+
+@pytest.mark.invariant
+def test_a_conflict_for_the_token_file_is_an_error(serve, token_file):
+    code, out, _ = run(serve(inbox=(409, SIGN_OFF)), "--supervisor-token-file", str(token_file))
+    assert code == 2 and "error inbox: HTTP 409" in out and "skip inbox" not in out
 
 
 @pytest.mark.invariant
