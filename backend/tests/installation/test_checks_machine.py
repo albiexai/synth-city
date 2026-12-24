@@ -340,6 +340,35 @@ async def test_operator_key_file_checks_mode_without_revealing_value(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("layout_mode", ["dedicated", "quick_start"])
+@pytest.mark.parametrize(("mode", "owner_offset", "last_line", "required"), [
+    (0o600, 0, "OPERATOR_TOKEN=\n", "pass"),
+    (0o644, 0, "OPERATOR_TOKEN=\n", "fail"),
+    (0o600, 1, "OPERATOR_TOKEN=\n", "fail"),
+    (0o644, 0, "OPERATOR_TOKEN='unfinished\n", "unknown"),
+])
+async def test_a_later_empty_line_does_not_hide_a_stored_key(
+    machine, monkeypatch, tmp_path, layout_mode, mode, owner_offset, last_line, required,
+):
+    machine.layout.layout.mode = layout_mode
+    settings_file = tmp_path / "fixture.env"
+    settings_file.write_text(f"OPERATOR_TOKEN=synthetic-operator-key\n{last_line}", encoding="utf-8")
+    settings_file.chmod(mode)
+    owner = settings_file.stat().st_uid + owner_offset
+    monkeypatch.setattr(secrets_env, "DOTENV", settings_file)
+    monkeypatch.setattr(secrets_env.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=owner))
+    as_v46 = "unknown" if required == "unknown" else "fail" if layout_mode == "dedicated" else "warn"
+
+    for signin_required, state in ((False, as_v46), (True, required)):
+        monkeypatch.setattr(settings, "signin_required", signin_required)
+        row = await check(machine, "secrets.operator_key_file")
+        assert row.state == state
+        assert "synthetic-operator-key" not in row.model_dump_json()
+        if state != "unknown":
+            assert row.evidence["key_present"] == str(signin_required).lower()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("file", "off", "required"), [
     ("no key", "fail", "pass"), ("absent", "unknown", "pass"),
     ("unreadable", "unknown", "unknown"), ("behind a closed folder", "unknown", "unknown"),

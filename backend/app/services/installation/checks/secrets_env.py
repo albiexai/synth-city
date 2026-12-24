@@ -187,7 +187,8 @@ def _inspect_operator_file(ctx: CheckContext) -> Reading:
                 if binding.error:
                     return Reading("unknown", "The backend settings file could not be parsed")
                 if (binding.key or "").upper() == "OPERATOR_TOKEN":
-                    present = bool(binding.value)
+                    # v4.6 judged the last line only. The file still holds a key that a later empty line follows.
+                    present = bool(binding.value) or (present and ctx.settings.signin_required)
     finally:
         os.close(fd)
 
