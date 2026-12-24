@@ -65,6 +65,9 @@ MCP_HEARTBEAT_TTL_SECONDS = 3600
 OBSERVED_TTL_SECONDS = 300
 STALE_REQUEST_MINUTES = 15
 AUTO_NUDGE_COOLDOWN_SECONDS = 30
+# #2777: a Mail server's own proposal for its token, at least 256 bits (43 URL-safe characters).
+_PROPOSED_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43,128}")
+_MAX_REGISTRATION_PROOFS = 4096
 TMUX_ENTER_DELAY_SECONDS = 0.25
 TMUX_WAKE_PROVIDERS = {"claude-code", "codex-cli", "copilot-cli", "opencode-cli", "pi-cli", "muse-cli", "antigravity-cli", "omp-cli"}
 LEGACY_SYSTEM_PAYLOAD_KINDS = {
@@ -160,6 +163,67 @@ class AgentMailService:
 
     def __init__(self) -> None:
         self._last_auto_nudge_at: dict[int, datetime] = {}
+        # #2777, both in memory only. (session_key, token hash) -> the process that registered it.
+        self._registration_proofs: dict[tuple[str, str], tuple[int, str, int, str]] = {}
+        # Slot id -> the pane whose Mail server was refused for a missing or wrong token.
+        self._refused_registrations: dict[int, tuple[int, str]] = {}
+
+    @staticmethod
+    def is_proposed_token(value: str) -> bool:
+        return _PROPOSED_TOKEN_RE.fullmatch(value) is not None
+
+    @staticmethod
+    def _registering_process(pane: Optional[peer_process.PeerPane]) -> tuple[int, str, int, str] | None:
+        """The kernel-resolved caller: its pane, process id and start time. None when any part is unproven."""
+        stat = peer_process.read_proc_stat(pane.peer_pid) if pane is not None else None
+        return (pane.pane_pid, pane.pane_proc_start, pane.peer_pid, stat[1]) if stat is not None else None
+
+    async def _require_registering_process(
+        self, db: AsyncSession, session: MailAgentSession,
+        pane: Optional[peer_process.PeerPane], proposed_token: str | None,
+    ) -> None:
+        """#2777: while the registering process is on record, only that process may repeat the registration.
+
+        A proposal is the repeat of a lost reply, so it needs the record. Without one, as after a restart, a repeat
+        that presents the token behaves as before.
+        """
+        stored = session.capability_token_hash
+        proof = self._registration_proofs.get((session.session_key, stored)) if stored else None
+        refusal = None
+        if proposed_token is not None and not (
+            stored and hmac.compare_digest(stored, self.hash_capability_token(proposed_token))
+        ):
+            refusal = ("session_token_invalid", 401)
+        elif proof is None:
+            if proposed_token is not None:
+                refusal = ("token_required_for_rebind", 409)
+        else:
+            process = self._registering_process(pane)
+            if process is None or process[:3] != proof[:3]:
+                refusal = ("session_token_stale", 401)
+            elif process[3] != proof[3]:
+                refusal = ("session_token_stale", 401)
+        if refusal is not None:
+            await db.rollback()
+            raise MailAuthorityError(refusal[0], status_code=refusal[1])
+
+    async def note_refused_registration(self, db: AsyncSession, pane: Optional[peer_process.PeerPane]) -> None:
+        """#2777: remember a bound pane whose Mail server was refused for its token, for the team page."""
+        if pane is None:
+            return
+        slot_id = await db.scalar(select(AgentPaneBinding.slot_id).where(
+            AgentPaneBinding.pane_pid == pane.pane_pid,
+            AgentPaneBinding.pane_proc_start == pane.pane_proc_start,
+        ))
+        if slot_id is not None:
+            self._refused_registrations[slot_id] = (pane.pane_pid, pane.pane_proc_start)
+
+    def refused_registration(self, slot_id: int | None) -> bool:
+        pane = self._refused_registrations.get(slot_id)
+        if pane is not None and peer_process.pane_is_alive(*pane) is False:
+            del self._refused_registrations[slot_id]
+            return False
+        return pane is not None
 
     def _repo_member_values(self, cwd: str) -> dict[str, str | int | None]:
         ident = derive_repo_identity(cwd)
@@ -277,6 +341,7 @@ class AgentMailService:
         self, db: AsyncSession, request: MailAgentRegisterRequest,
         *, pane: Optional[peer_process.PeerPane] = None,
         require_existing_token: bool = False, capability_token: str | None = None,
+        proposed_token: str | None = None,
     ) -> tuple[MailTeamMember, MailAgentSession]:
         if pane is not None:
             await db.execute(sqlite_insert(MailPaneLifecycle).values(
@@ -331,6 +396,7 @@ class AgentMailService:
                 ):
                     await db.rollback()
                     raise MailAuthorityError("session_token_stale", status_code=401)
+                await self._require_registering_process(db, session, pane, proposed_token)
         is_new_session = session is None
         old_member_id = session.member_id if session is not None else None
         old_provider = session.provider if session is not None else None
@@ -401,11 +467,30 @@ class AgentMailService:
         if pane is not None:
             session.bound_pane_pid = pane.pane_pid
             session.bound_pane_proc_start = pane.pane_proc_start
+        adopted = None
+        if is_new_session and proposed_token is not None:
+            # #2777: the hash is committed with the row, so the process that proposed it can always repeat.
+            adopted = session.capability_token_hash = self.hash_capability_token(proposed_token)
+        process = self._registering_process(pane) if adopted else None
         try:
+            if adopted:
+                await db.flush()  # Takes SQLite's writer lock, so no other insert can slip past the check below.
+                if await db.scalar(select(MailAgentSession.id).where(
+                    MailAgentSession.capability_token_hash == adopted, MailAgentSession.id != session.id,
+                ).limit(1)):
+                    await db.rollback()
+                    raise MailAuthorityError("session_token_invalid", status_code=401)
             await db.commit()
         except IntegrityError as exc:
             await db.rollback()
             raise MailAuthorityError("session_key_conflict", status_code=409) from exc
+        if process is not None:
+            # Recorded only after the commit, so a registration that lost cannot replace another one's record.
+            self._registration_proofs[(request.session_key, adopted)] = process
+            if len(self._registration_proofs) > _MAX_REGISTRATION_PROOFS:
+                del self._registration_proofs[next(iter(self._registration_proofs))]
+        if request.source == "mcp":  # A hook registers without the Mail server, so it clears nothing.
+            self._refused_registrations.pop(session.team_slot_id, None)
         await db.refresh(member)
         await db.refresh(session)
         return member, session
