@@ -7,6 +7,7 @@ safe thread metadata needed for filtering and sorting.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from collections.abc import Collection
@@ -436,10 +437,7 @@ class CodexPlanService:
         return self._normalized_path(cwd) == self._normalized_path(project_path)
 
     def _normalized_path(self, path: str) -> str:
-        try:
-            return str(Path(path).expanduser().resolve(strict=False))
-        except OSError:
-            return str(Path(path).expanduser())
+        return os.path.realpath(os.path.expanduser(path))  # Path.resolve() raises on a link that loops
 
     def _is_update_plan_call(self, record: dict[str, Any]) -> bool:
         payload = record.get("payload")

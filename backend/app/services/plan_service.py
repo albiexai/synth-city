@@ -85,12 +85,10 @@ class PlanService:
     @staticmethod
     def _is_hidden(plan_file: Path, hidden: Collection[str]) -> bool:
         """Whether the file, or the file it links to, is a ``hidden`` plan or one of its subagents' plans."""
-        names = {plan_file.stem, plan_file.resolve().stem}
+        if not hidden:
+            return False
+        names = {plan_file.stem, Path(os.path.realpath(plan_file)).stem}  # resolve() raises on a link that loops
         return any(name == slug or name.startswith(f"{slug}-agent-") for name in names for slug in hidden)
-
-    @classmethod
-    def _plan_files(cls, plans_dir: Path, hidden: Collection[str]) -> List[Path]:
-        return [path for path in plans_dir.glob("*.md") if not cls._is_hidden(path, hidden)]
 
     @classmethod
     def _extract_title(cls, content: str) -> str:
@@ -168,7 +166,9 @@ class PlanService:
         if not plans_dir.exists():
             return plans
 
-        for plan_file in cls._plan_files(plans_dir, hidden):
+        for plan_file in plans_dir.glob("*.md"):
+            if cls._is_hidden(plan_file, hidden):
+                continue
             try:
                 stat = plan_file.stat()
                 content = plan_file.read_text(encoding="utf-8")
@@ -193,7 +193,9 @@ class PlanService:
     def get_plan(cls, plans_dir: Path, filename: str, *, hidden: Collection[str]) -> Optional[Dict[str, Any]]:
         """Get full plan content and metadata."""
         plan_file = plans_dir / filename
-        if not plan_file.exists() or not plan_file.suffix == ".md" or cls._is_hidden(plan_file, hidden):
+        if not plan_file.exists() or not plan_file.suffix == ".md":
+            return None
+        if cls._is_hidden(plan_file, hidden):
             return None
 
         try:
@@ -223,7 +225,9 @@ class PlanService:
         if not plans_dir.exists():
             return results
 
-        for plan_file in cls._plan_files(plans_dir, hidden):
+        for plan_file in plans_dir.glob("*.md"):
+            if cls._is_hidden(plan_file, hidden):
+                continue
             try:
                 content = plan_file.read_text(encoding="utf-8")
                 content_lower = content.lower()
@@ -272,23 +276,17 @@ class PlanService:
 
     @classmethod
     def get_plan_stats(cls, plans_dir: Path, *, hidden: Collection[str]) -> Dict[str, Any]:
-        """Get plan statistics."""
-        if not plans_dir.exists():
+        """Get statistics of the plans that the list shows."""
+        plans = cls.list_plans(plans_dir, hidden=hidden)
+        if not plans:
             return cls._empty_stats()
 
-        plan_files = cls._plan_files(plans_dir, hidden)
-        if not plan_files:
-            return cls._empty_stats()
-
-        stats = [f.stat() for f in plan_files]
-        mtimes = [s.st_mtime for s in stats]
-        sizes = [s.st_size for s in stats]
-
+        dates = [plan["modified_at"] for plan in plans]
         return {
-            "total_plans": len(plan_files),
-            "oldest_date": datetime.fromtimestamp(min(mtimes)).isoformat(),
-            "newest_date": datetime.fromtimestamp(max(mtimes)).isoformat(),
-            "total_size_bytes": sum(sizes),
+            "total_plans": len(plans),
+            "oldest_date": min(dates),
+            "newest_date": max(dates),
+            "total_size_bytes": sum(plan["size_bytes"] for plan in plans),
         }
 
     @classmethod
