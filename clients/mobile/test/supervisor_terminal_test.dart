@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
+import 'package:synth_mobile/supervisor_screen.dart';
 
 /// A loopback controller: Supervisor reads, tickets and a real WebSocket.
 final class _Controller {
@@ -327,6 +328,105 @@ void main() {
 
     expect(events, isEmpty);
     await closed.future.timeout(const Duration(seconds: 2));
+  });
+
+  test('ends a watch after a silent period', () async {
+    controller.serve = (socket) async {
+      socket.listen((_) {});
+    };
+
+    await expectLater(
+      controller.client.watchSupervisor(
+        controller.origin,
+        7,
+        silence: const Duration(milliseconds: 200),
+      ),
+      emitsInOrder([
+        isA<SupervisorAttached>(),
+        emitsError(isA<TerminalWatchUnavailable>()),
+        emitsDone,
+      ]),
+    );
+  });
+
+  test('a frame starts the silent period again', () async {
+    controller.serve = (socket) async {
+      socket.listen((_) {});
+      for (var i = 0; i < 6; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        socket.add('{"type":"ping"}');
+      }
+      await socket.close(1000);
+    };
+
+    final events = await controller.client
+        .watchSupervisor(
+          controller.origin,
+          7,
+          silence: const Duration(milliseconds: 400),
+        )
+        .toList();
+
+    expect(events.last, isA<SupervisorEnded>());
+  });
+
+  test('a watch that is left keeps no silence timer', () async {
+    const silence = Duration(seconds: 90);
+    final timers = <Timer>[];
+    controller.serve = (socket) async {
+      socket.listen((_) {});
+    };
+
+    await runZoned(
+      () async {
+        final attached = Completer<void>();
+        final watch = controller.client
+            .watchSupervisor(controller.origin, 7, silence: silence)
+            .listen((_) => attached.complete());
+        await attached.future.timeout(const Duration(seconds: 2));
+        await watch.cancel();
+      },
+      zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, duration, run) {
+          final timer = parent.createTimer(zone, duration, run);
+          if (duration == silence) timers.add(timer);
+          return timer;
+        },
+      ),
+    );
+
+    expect(timers, isNotEmpty);
+    expect(timers.where((timer) => timer.isActive), isEmpty);
+  });
+
+  test('comes back in watch', () async {
+    var sockets = 0;
+    controller.serve = (socket) async {
+      socket.listen((_) {});
+      if (sockets++ == 0) await socket.close(1001, 'disconnect');
+    };
+
+    await keepWatching(watch)
+        .where((event) => event is TerminalConnected)
+        .take(2)
+        .drain<void>()
+        .timeout(const Duration(seconds: 5));
+
+    expect(
+      [
+        for (final read in controller.reads)
+          read.uri.queryParameters['purpose'],
+      ],
+      ['watch', 'watch'],
+    );
+    expect({
+      for (final upgrade in controller.upgrades)
+        upgrade.headers.value('sec-websocket-protocol'),
+    }, hasLength(2));
+    expect(controller.upgrades.map((u) => u.uri.queryParameters['purpose']), [
+      'watch',
+      'watch',
+    ]);
   });
 
   test('ends on a frame above the controller limit', () async {

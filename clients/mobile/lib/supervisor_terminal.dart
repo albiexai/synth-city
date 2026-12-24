@@ -55,7 +55,7 @@ const _supervisorNotices = {
 
 /// One watch connection with one owner. It has no way to send input.
 final class _SupervisorWatch {
-  _SupervisorWatch(this.client, this.origin, this.id) {
+  _SupervisorWatch(this.client, this.origin, this.id, this.silence) {
     events.onListen = _run;
     events.onCancel = stop;
   }
@@ -63,6 +63,11 @@ final class _SupervisorWatch {
   final FactoryClient client;
   final Uri origin;
   final int id;
+
+  /// The controller sends a ping every 20 seconds. A connection with no frame
+  /// for this long is dead.
+  final Duration silence;
+  Timer? _quiet;
   final events = StreamController<SupervisorTerminalEvent>();
   _UpgradeClient? _upgrade;
   WebSocket? _socket;
@@ -132,9 +137,16 @@ final class _SupervisorWatch {
       if (!end.isCompleted) end.completeError(_relayFailed);
     }
 
+    void heard() {
+      _quiet?.cancel();
+      _quiet = Timer(silence, fail);
+    }
+
+    if (accepted) heard();
     _frames = socket.listen(
       (Object? frame) {
         if (!accepted) return;
+        heard();
         if (frame is String) {
           _control(socket, frame);
         } else if (frame is List<int> && frame.length <= _maxSupervisorFrame) {
@@ -185,6 +197,7 @@ final class _SupervisorWatch {
   void stop() {
     if (_stopped) return;
     _stopped = true;
+    _quiet?.cancel();
     _upgrade?.close(force: true);
     unawaited(_frames?.cancel());
     unawaited(_socket?.close());

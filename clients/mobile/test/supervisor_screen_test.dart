@@ -34,7 +34,16 @@ class _Feeds {
     return feed.stream;
   }
 
-  void send(SupervisorTerminalEvent event) => open.last.add(event);
+  // The real watch closes its stream after an end or an error.
+  void send(SupervisorTerminalEvent event) {
+    open.last.add(event);
+    if (event is SupervisorEnded) unawaited(open.last.close());
+  }
+
+  void fail(Object error) {
+    open.last.addError(error);
+    unawaited(open.last.close());
+  }
 }
 
 Future<_Feeds> _watch(
@@ -55,7 +64,7 @@ Future<_Feeds> _watch(
       theme: blueHourTheme(mode),
       home: TerminalScreen(
         memberName: 'Supervisor',
-        connect: () => supervisorFeed(feeds.call()),
+        connect: () => keepWatching(feeds.call),
         onSignInRequired: signIn ?? () => fail('Unexpected sign-in request.'),
       ),
     ),
@@ -133,10 +142,11 @@ void main() {
     });
   }
 
-  testWidgets('clears the terminal when access ends', (tester) async {
+  testWidgets('stops reconnecting when access ends', (tester) async {
     final feeds = await _watch(tester);
     await _send(tester, feeds, [
       _attached,
+      _output,
       _pipeClosed,
       const SupervisorEnded(4401, 'access_ended'),
     ]);
@@ -146,6 +156,8 @@ void main() {
     expect(find.text(_unavailable), findsNothing);
     expect(find.text('Reconnect'), findsNothing);
     expect(_view, findsNothing);
+    await tester.pump(const Duration(minutes: 5));
+    expect(feeds.open, hasLength(1));
   });
 
   for (final (code, message) in [
@@ -154,7 +166,11 @@ void main() {
   ]) {
     testWidgets('close code $code stops for good', (tester) async {
       final feeds = await _watch(tester);
-      await _send(tester, feeds, [_attached, SupervisorEnded(code, '')]);
+      await _send(tester, feeds, [_attached, _output]);
+      expect(_text(tester), contains('supervisor output'));
+      await _send(tester, feeds, [SupervisorEnded(code, '')]);
+      // A gone pane keeps the last screen. A refusal clears it.
+      expect(_view, code == 4403 ? findsNothing : findsOneWidget);
       for (final state in [
         AppLifecycleState.inactive,
         AppLifecycleState.resumed,
@@ -165,35 +181,102 @@ void main() {
 
       expect(find.text(message), findsOneWidget);
       expect(find.text('Reconnect'), findsNothing);
+      await tester.pump(const Duration(minutes: 5));
+      expect(feeds.open, hasLength(1));
     });
   }
 
-  testWidgets('a lost connection offers Reconnect, which watches anew', (
+  testWidgets('waits 1, 2, 5, 10 and 30 seconds, then offers Reconnect', (
     tester,
   ) async {
     final feeds = await _watch(tester);
-    [_attached, _pipeClosed, _dropped].forEach(feeds.send);
-    unawaited(feeds.open.last.close()); // As the real watch does.
-    await _send(tester, feeds, const []);
+    var attempts = 1;
+    for (final seconds in [1, 2, 5, 10, 30]) {
+      // An attach that drops at once does not start the delays again.
+      await _send(tester, feeds, [_attached, _output, _pipeClosed]);
+      expect(find.text(_unavailable), findsOneWidget);
+      await _send(tester, feeds, [_dropped]);
+      expect(find.text('Connecting'), findsOneWidget);
+      expect(find.text(_unavailable), findsNothing);
+      expect(_view, findsNothing);
+      await tester.pump(Duration(milliseconds: seconds * 1000 - 100));
+      expect(feeds.open, hasLength(attempts));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(feeds.open, hasLength(++attempts));
+    }
+    await _send(tester, feeds, [_attached, _output, _pipeClosed, _dropped]);
 
     expect(find.text('Ended'), findsOneWidget);
-    expect(feeds.cancelled, 1);
+    expect(find.text(_unavailable), findsNothing);
+    await tester.pump(const Duration(minutes: 5));
+    expect(feeds.open, hasLength(6));
     await tester.tap(find.text('Reconnect'));
     await tester.pumpAndSettle();
-    expect(feeds.open, hasLength(2));
-    expect(find.text(_unavailable), findsNothing);
+    expect(feeds.open, hasLength(7));
   });
 
-  testWidgets('a failed connection offers Reconnect', (tester) async {
+  testWidgets('a connection that dropped soon keeps the delays', (
+    tester,
+  ) async {
     final feeds = await _watch(tester);
-    feeds.open.last.addError(const FactoryReadException());
-    await tester.pump();
-    await tester.pump();
-
-    expect(find.text('Failed'), findsOneWidget);
-    expect(find.text('Unable to watch this terminal.'), findsOneWidget);
-    expect(find.text('Reconnect'), findsOneWidget);
+    await _send(tester, feeds, [_attached, _dropped]);
+    await tester.pump(const Duration(seconds: 1));
+    // The next attempt waits long for its answer. The first attach is old now.
+    await tester.pump(const Duration(seconds: 90));
+    await _send(tester, feeds, [_dropped]);
+    await tester.pump(const Duration(seconds: 1));
+    expect(feeds.open, hasLength(2));
+    await tester.pump(const Duration(seconds: 1));
+    expect(feeds.open, hasLength(3));
   });
+
+  testWidgets('the delays start again after a connection that stayed up', (
+    tester,
+  ) async {
+    final feeds = await _watch(tester);
+    await _send(tester, feeds, [_dropped]);
+    await tester.pump(const Duration(seconds: 1));
+    await _send(tester, feeds, [_attached]);
+    await tester.pump(const Duration(seconds: 60));
+    await _send(tester, feeds, [_dropped]);
+    await tester.pump(const Duration(seconds: 1));
+
+    expect(feeds.open, hasLength(3));
+  });
+
+  for (final error in <FactoryReadException>[
+    const FactoryReadException(),
+    FactoryRateLimited(DateTime.utc(2026, 12, 24)),
+  ]) {
+    testWidgets('${error.runtimeType} is tried again', (tester) async {
+      final feeds = await _watch(tester);
+      feeds.fail(error);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(feeds.open, hasLength(2));
+    });
+  }
+
+  for (final (moment, events) in [
+    ('while live', [_attached, _output]),
+    ('while it waits', [_attached, _output, _dropped]),
+  ]) {
+    testWidgets('background $moment leaves a manual Reconnect', (tester) async {
+      final feeds = await _watch(tester);
+      await _send(tester, feeds, events);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump(const Duration(minutes: 5));
+      expect(feeds.open, hasLength(1));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(minutes: 5));
+      expect(feeds.open, hasLength(1));
+      expect(_view, findsNothing);
+      await tester.tap(find.text('Reconnect'));
+      await tester.pumpAndSettle();
+      expect(feeds.open, hasLength(2));
+    });
+  }
 
   for (final (error, message) in <(FactoryReadException, String)>[
     (
@@ -205,28 +288,30 @@ void main() {
       'Turn on sign-in on the controller. Then sign in on this phone.',
     ),
   ]) {
-    testWidgets('${error.runtimeType} offers no Reconnect', (tester) async {
+    testWidgets('${error.runtimeType} is not tried again', (tester) async {
       final feeds = await _watch(tester);
-      feeds.open.last.addError(error);
+      feeds.fail(error);
       await tester.pump();
-      await tester.pump();
+      await tester.pump(const Duration(minutes: 5));
 
       expect(find.text(message), findsOneWidget);
       expect(find.text('Reconnect'), findsNothing);
+      expect(feeds.open, hasLength(1));
     });
   }
 
   testWidgets('a 401 goes to the app', (tester) async {
     var asked = 0;
     final feeds = await _watch(tester, signIn: () => asked++);
-    feeds.open.last.addError(const SignInRequired());
+    feeds.fail(const SignInRequired());
     await tester.pump();
-    await tester.pump();
+    await tester.pump(const Duration(minutes: 5));
 
     expect(asked, 1);
+    expect(feeds.open, hasLength(1));
   });
 
-  testWidgets('a stream that ends without an event says it stopped', (
+  testWidgets('a stream that ends without an event is not a reconnect', (
     tester,
   ) async {
     final feeds = await _watch(tester);
@@ -237,16 +322,26 @@ void main() {
 
     expect(find.text('The watch stopped.'), findsOneWidget);
     expect(find.text('Ended'), findsOneWidget);
-    expect(find.text('Reconnect'), findsNothing);
+    await tester.pump(const Duration(minutes: 5));
+    expect(feeds.open, hasLength(1));
   });
 
-  testWidgets('leaving the screen cancels the watch', (tester) async {
-    final feeds = await _watch(tester);
-    await _send(tester, feeds, [_attached]);
-    await tester.pumpWidget(const SizedBox.shrink());
+  testWidgets('leaving cancels the watch and a pending reconnect', (
+    tester,
+  ) async {
+    final live = _Feeds();
+    final watch = keepWatching(live.call).listen((_) {});
+    unawaited(watch.cancel());
     await tester.pump();
+    expect(live.cancelled, 1);
 
-    expect(feeds.cancelled, 1);
+    final waiting = _Feeds();
+    final retry = keepWatching(waiting.call).listen((_) {});
+    await tester.pump();
+    waiting.send(_dropped);
+    unawaited(retry.cancel());
+    await tester.pump(const Duration(minutes: 5));
+    expect(waiting.open, hasLength(1));
   });
 
   for (final mode in Brightness.values) {
