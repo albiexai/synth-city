@@ -34,7 +34,7 @@ func TestCampaignsReadRosterAndIsolateFailures(t *testing.T) {
 		case presets + "/3/summary":
 			io.WriteString(w, `{"preset_id":3,"description":null,"campaign":{"campaign_status":null,"done_count":6,"under_way_count":0,"attention_count":0,"queued_count":2,"not_started_count":null,"backlog_state":"backlog unavailable"},"attention":[],"human_actions":[]}`)
 		case presets + "/4/summary":
-			io.WriteString(w, `{"preset_id":4,"campaign":{}}`)
+			io.WriteString(w, `{"preset_id":4,"campaign":{"done_count":1,"under_way_count":0,"attention_count":0,"queued_count":0}}`)
 		default:
 			t.Errorf("unexpected request %s", r.URL)
 			http.NotFound(w, r)
@@ -55,7 +55,7 @@ func TestCampaignsReadRosterAndIsolateFailures(t *testing.T) {
 		t.Errorf("unknown backlog: got %+v, want %+v", rows[2], want)
 	}
 	// Needs you that cannot be read is not the same as nothing to do.
-	if !rows[3].NeedsUnknown {
+	if !rows[3].NeedsUnknown || rows[3].Err != nil {
 		t.Errorf("unreadable Needs you: %+v", rows[3])
 	}
 }
