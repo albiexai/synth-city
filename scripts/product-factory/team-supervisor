@@ -262,9 +262,10 @@ class Supervisor:
             cfg = dict(line.split('=', 1) for line in pathlib.Path(source).read_text().splitlines() if '=' in line)
         except OSError:
             cfg = {}
-        key = cfg.get('OPERATOR_TOKEN', '')
-        if not key.strip():
-            raise OperatorKeyUnavailable(f'There is no operator key in {source}. Set OPERATOR_TOKEN there.')
+        key = cfg.get('OPERATOR_TOKEN')
+        missing = f'There is no operator key in {source}. Set OPERATOR_TOKEN there.'
+        if key is None:
+            raise OperatorKeyUnavailable(missing)
         request = urllib.request.Request(self.config['api'] + path, data=None if body is None else json.dumps(body).encode(), method=method, headers={'Content-Type': 'application/json', 'X-Synth-City-Operator-Token': key})
         try:
             with urllib.request.urlopen(request, timeout=8) as response:
@@ -272,7 +273,8 @@ class Supervisor:
         except urllib.error.HTTPError as exc:
             if exc.code != 401:
                 raise
-            raise OperatorKeyUnavailable(f'The controller refused the operator key from {source}.') from None
+            refused = f'The controller refused the operator key from {source}.'
+            raise OperatorKeyUnavailable(refused if key.strip() else missing) from None
 
     def health(self):
         """Is the controller running? This needs no key."""

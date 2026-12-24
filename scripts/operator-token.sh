@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Sourced by the administrator's test and check scripts (#2975). The emergency operator key comes from a protected
 # file and stays in this shell: it is never an argument, an environment variable or a line of output.
-set +x  # a trace would print the key
+set +ax  # a trace would print the key; allexport would hand it to every child process
+unset operator_token operator_token_file  # the caller's shell may have exported these names
 
 operator_token=""
 operator_token_file=""
@@ -43,9 +44,14 @@ read_operator_token() {
 # curl, with the key on standard input when there is one. A loopback request with the key never goes to a proxy.
 operator_curl() {
   if [[ -n $operator_token ]]; then
-    curl --disable --noproxy localhost,127.0.0.1,::1 --header @- "$@" <<<"X-Synth-City-Operator-Token: $operator_token"
+    local direct=${no_proxy:-${NO_PROXY:-}}
+    curl --disable --noproxy "localhost,127.0.0.1,::1${direct:+,$direct}" --header @- "$@" \
+      <<<"X-Synth-City-Operator-Token: $operator_token"
   else
-    curl "$@"
+    local code=0
+    curl "$@" || code=$?
+    ((code != 22)) || echo "if the controller answered 401, give --operator-token-file <file>" >&2
+    return "$code"
   fi
 }
 
