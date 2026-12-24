@@ -185,6 +185,21 @@ describe('a sign-in link', () => {
     expect(screen.getByLabelText('Code or link')).toHaveValue('new-code')
   })
 
+  it('a late refusal of a cancelled sign-in leaves the next code alone', async () => {
+    let answer: (value: Answer) => void = () => {}
+    setOperatorToken('a-key')
+    resetAuthState()
+    fakeBackend(LOCAL, () => new Promise((resolve) => { answer = resolve }))
+    open(`/sign-in#code=${CODE}`)
+    await userEvent.click(await signIn())
+    await waitFor(() => expect(redemptions()).toHaveLength(1))
+    await userEvent.click(screen.getByRole('button', { name: 'Forget key' }))
+    await userEvent.type(screen.getByLabelText('Code or link'), 'new-code')
+    await act(async () => { answer({ status: 400, body: { detail: 'local_code_invalid' } }); await new Promise((resolve) => setTimeout(resolve, 20)) })
+    expect(screen.getByLabelText('Code or link')).toHaveValue('new-code')
+    expect(screen.getByRole('alert')).toHaveTextContent('This sign-in was cancelled.')
+  })
+
   it('a click on Forget key before the sign-in keeps the code from the link', async () => {
     setOperatorToken('a-key')
     resetAuthState()
