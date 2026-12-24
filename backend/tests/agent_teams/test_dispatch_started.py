@@ -353,6 +353,40 @@ async def test_tmux_timeout_keeps_the_workspace_and_is_not_sent_again(
         assert await github_workspace_service.reclaim_stale(db, await db.get(TeamGithubScope, factory.ids.scope)) == 0
 
 
+@pytest.mark.parametrize("tmux", [True, False], ids=["timeout", "launcher-raised"])
+@pytest.mark.parametrize("nudge_error", [None, _locked(), RuntimeError("no pane")], ids=["sent", "database", "ordinary"])
+async def test_decision_after_the_escalation_wins_also_when_its_nudge_fails(
+    factory, monkeypatch, tmp_path, nudge_error, tmux,
+):
+    """The notice is stored before the nudge. So another writer can end the item while the nudge runs."""
+    await _prepare_real_launch(factory, monkeypatch, tmp_path)
+    _fake_tmux(monkeypatch, "timeout")
+    columns = [column.key for column in GithubWorkItem.__table__.columns]
+    decided = []
+
+    async def nudge(*_args, **_kwargs):
+        if factory.wake.await_count == 1:
+            return  # the assignment
+        async with factory.maker() as db:
+            item = await db.get(GithubWorkItem, factory.ids.item)
+            assert (item.dispatch_status, item.escalation_reason) == ("escalated", "launch_outcome_unknown")
+            assert (item.launch_id is not None) is tmux
+            await github_workspace_service.release(db, item.id)
+            await defer_milestone_exit(db, await db.get(TeamGithubScope, factory.ids.scope), item, "V2")
+            await db.refresh(item)
+            decided.append({name: getattr(item, name) for name in columns})
+        if nudge_error is not None:
+            raise nudge_error
+
+    factory.wake.side_effect = nudge
+    with nullcontext() if tmux else pytest.raises(RuntimeError, match="no answer"):
+        await factory.poll(agent_team_service.launch if tmux else AsyncMock(side_effect=RuntimeError("no answer")))
+    state = await factory.seen()
+    assert len(decided) == 1 and decided[0]["dispatch_status"] == "cancelled"
+    assert {name: getattr(state.item, name) for name in columns} == decided[0]
+    assert state.lease is None
+
+
 @pytest.mark.parametrize("outcome, trust_changed", [("refused", True), ("missing", False)])
 async def test_definite_tmux_error_releases_the_workspace(factory, monkeypatch, tmp_path, outcome, trust_changed):
     await _prepare_real_launch(factory, monkeypatch, tmp_path)
