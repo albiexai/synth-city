@@ -6,10 +6,14 @@ import time
 from dataclasses import dataclass
 from typing import Literal
 
+from starlette.requests import HTTPConnection
+
+from app.services.request_locality import is_local_request
 
 TerminalPurpose = Literal["readonly", "interactive", "attachment"]
 SupervisorTerminalPurpose = Literal["supervisor_watch", "supervisor_type"]
 TERMINAL_PROTOCOL_PREFIX = "deck-terminal."
+LOCAL_REQUEST_REQUIRED = "local_session_requires_local_request"
 
 
 def token_from_protocol_header(value: str) -> str:
@@ -24,6 +28,8 @@ class TicketPrincipal:
     user_id: int
     session_id: int | None
     emergency_key: bool
+    # The ticket of a local session: it works only on this computer, like the session.
+    local_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -42,6 +48,11 @@ class ActorTicketPrincipal:
 
 
 TerminalPrincipal = TicketPrincipal | MailTicketPrincipal | ActorTicketPrincipal
+
+
+def refused_as_not_local(principal: TerminalPrincipal | None, connection: HTTPConnection) -> bool:
+    """Every consumer of a ticket asks this first, before it looks up a pane or an attachment."""
+    return isinstance(principal, TicketPrincipal) and principal.local_only and not is_local_request(connection)
 
 
 @dataclass(frozen=True)
