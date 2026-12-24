@@ -53,7 +53,7 @@ func campaignPageScreen(t *testing.T, w, h int) screen {
 		item("B5", "independent_acceptance_required", 2797, 2861, "CI: use the test selection in the backend workflow, with a fuller name"),
 	}
 	return screen{Width: w, Height: h, Host: "main factory", Now: now, campaigns: &campaignPanel{rows: []factory.CampaignProgress{row},
-		lastGood: now.Add(-4 * time.Second), work: work, workTotal: 5, workOf: 7, workRead: now.Add(-4 * time.Second)}}
+		lastGood: now.Add(-4 * time.Second), work: work, workTotal: 5, workOf: 7, workRead: now.Add(-4 * time.Second), needsRead: now.Add(-4 * time.Second)}}
 }
 
 // needing adds rows for Needs you, with the counts of the approved picture.
