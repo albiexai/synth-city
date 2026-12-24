@@ -2661,3 +2661,28 @@ async def test_supervisor_writer_reservations_arrive_with_their_live_writer_inde
                 await conn.execute(text(row), {"ref": "second-live", "released": None})
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_conversation_tables_and_chat_revision_reach_an_older_database():
+    """#2739: a database from before v4.7 gets the five tables, and a session that was there has no chat."""
+    tables = [f"conversation_{name}" for name in ("confirmations", "parts", "messages", "link_codes", "links")]
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            for table in tables:
+                await conn.execute(text(f"DROP TABLE {table}"))
+            await conn.execute(text("ALTER TABLE supervisor_sessions DROP COLUMN chat_revision"))
+            await conn.execute(text(
+                "INSERT INTO supervisor_sessions (id, actor_id, owner_user_id, preset_id, scope_id, provider, state, "
+                "launch_mode, created_at) VALUES (4, 1, 1, 1, 1, 'codex_cli', 'running', 'plain', CURRENT_TIMESTAMP)"
+            ))
+            for _ in range(2):  # startup: create missing tables, then the compat migrations; twice is a no-op
+                await conn.run_sync(Base.metadata.create_all)
+                await _run_sqlite_compat_migrations(conn)
+            present = set((await conn.scalars(text("SELECT name FROM sqlite_master WHERE type = 'table'"))).all())
+            assert set(tables) <= present
+            assert (await conn.execute(text("SELECT id, chat_revision FROM supervisor_sessions"))).all() == [(4, None)]
+    finally:
+        await engine.dispose()

@@ -1,0 +1,293 @@
+"""One lock order for policy writes: the session's own write first and alone, then the policy lock (v4.7, #2885).
+
+SQLite has one writer, so it shows the transactions but no deadlock. The races at the end need PostgreSQL. They and the
+PostgreSQL half of the other cases are opt-in: set SYNTH_CITY_TEST_POSTGRES_URL to an isolated, disposable database
+(postgresql+asyncpg://...). Hosted CI has no PostgreSQL server, so it skips them; the PR records the local run.
+"""
+# ruff: noqa: F811  (shared pytest fixtures are imported)
+
+import asyncio
+import os
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import func, select, text, update
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.config import settings
+from app.models.database import (
+    AgentTeamPreset, Base, FactoryAuditEvent, FactoryUser, MailExternalActor, TeamDirector, UserSession,
+)
+from app.models.schemas import MailExternalActorCreate
+from app.services import team_directors_service as policy
+from app.services.agent_team_service import agent_team_service
+from app.services.external_agent_mail_service import external_agent_mail_service as external_mail
+from app.services.factory_audit_service import derive_actor
+from app.services.principal import Principal
+from app.services.user_sessions import USER_SESSION_HEADER, _utc_now, create_session, revoke_user_sessions
+from tests import auth_clients as callers
+from tests.test_auth_clients import TEAM_ID, session_maker as session_maker
+from tests.users.test_user_sessions import signin_config as signin_config
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+
+POSTGRES = os.environ.get("SYNTH_CITY_TEST_POSTGRES_URL", "")
+API = settings.api_v1_prefix
+USERS, TEAMS = f"{API}/users", f"{API}/agent-teams/presets"
+OLDEST, CALLER, TARGET = 1, 2, 3
+WRITES = {
+    "update a user": ("PATCH", f"{USERS}/{TARGET}", {"role": "admin"}, 200),
+    "remove a user": ("DELETE", f"{USERS}/{TARGET}", None, 204),
+    "add a Director": ("POST", f"{TEAMS}/{TEAM_ID}/directors", {"user_id": TARGET}, 201),
+    "remove a Director": ("DELETE", f"{TEAMS}/{TEAM_ID}/directors/{OLDEST}", None, 204),
+    "create a team": ("POST", TEAMS, {"name": "Late team", "slots": []}, 200),
+}
+needs_postgres = pytest.mark.skipif(
+    not POSTGRES, reason="Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated PostgreSQL database")
+ENDED = (401, {"detail": "user_session_invalid"})
+
+
+@pytest.fixture(params=[True, False], ids=["required", "switch-off"])
+def required(request, signin_config, monkeypatch):
+    """Sign-in is on in both cases. ``False`` is a v4.6 factory with GitHub sign-in."""
+    signin_config.signin_required = request.param
+    monkeypatch.setattr(settings, "signin_required", request.param)
+    return request.param
+
+
+async def seed(maker):
+    """Three invented people. The first two are admins and direct the team."""
+    async with maker.begin() as db:
+        db.add_all([
+            FactoryUser(id=OLDEST, display_name="Oldest", github_login="oldest", github_user_id=4242, role="admin",
+                        is_bootstrap=True),
+            FactoryUser(id=CALLER, display_name="Caller", github_login="caller", role="admin"),
+            FactoryUser(id=TARGET, display_name="Target", github_login="target", role="member"),
+        ])
+        await db.flush()
+        db.add_all([TeamDirector(preset_id=TEAM_ID, user_id=user) for user in (OLDEST, CALLER)])
+
+
+@asynccontextmanager
+async def on_postgres():
+    pytest.importorskip("asyncpg")
+    schema = f"t2885_{uuid4().hex}"
+    server = create_async_engine(POSTGRES)
+    async with server.begin() as connection:
+        await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+    engine = create_async_engine(POSTGRES, connect_args={"server_settings": {"search_path": schema}})
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        async with maker.begin() as db:
+            db.add(AgentTeamPreset(id=TEAM_ID, name="Fixture team", created_by="fixture", autonomy_enabled=False))
+            for table in ("factory_users", "agent_team_presets"):  # A new row must not get an id of the fixture.
+                await db.execute(text(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), 100)"))
+        yield maker
+    finally:
+        await engine.dispose()
+        async with server.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        await server.dispose()
+
+
+@pytest_asyncio.fixture
+async def postgres():
+    async with on_postgres() as maker:
+        await seed(maker)
+        yield maker
+
+
+@pytest_asyncio.fixture(params=["sqlite", pytest.param("postgresql", marks=needs_postgres)])
+async def store(request, session_maker):
+    if request.param == "postgresql":
+        async with on_postgres() as maker:
+            await seed(maker)
+            yield maker
+    else:
+        await seed(session_maker)
+        yield session_maker
+
+
+async def sign_in(maker, user_id, *, renews=False):
+    """A new session. With ``renews`` its next request writes the last use."""
+    async with maker.begin() as db:
+        token = await create_session(db, user_id, "browser", None)
+        if renews:
+            await db.execute(update(UserSession).where(UserSession.user_id == user_id)
+                             .values(last_used_at=_utc_now() - timedelta(minutes=10)))
+    return token
+
+
+async def last_use(maker):
+    async with maker() as db:
+        return await db.scalar(select(UserSession.last_used_at))
+
+
+async def policy_state(maker):
+    """Everything that a policy write could change."""
+    async with maker() as db:
+        return [
+            (await db.execute(select(FactoryUser.id, FactoryUser.role, FactoryUser.removed_at)
+                              .order_by(FactoryUser.id))).all(),
+            (await db.execute(select(TeamDirector.preset_id, TeamDirector.user_id)
+                              .order_by(TeamDirector.preset_id, TeamDirector.user_id))).all(),
+            (await db.scalars(select(AgentTeamPreset.name))).all(),
+            await db.scalar(select(func.count()).select_from(FactoryAuditEvent)),
+        ]
+
+
+def before_the_lock(monkeypatch, write, action):
+    """Run ``action`` once, after the route admitted the caller and before the write has the policy lock.
+
+    A new team is in its transaction before the lock, so there it runs just before that insert.
+    """
+    owner, name = ((agent_team_service, "_ensure_preset_name_is_unique") if write == "create a team"
+                   else (policy, "serialize_policy_write"))
+    original = getattr(owner, name)
+
+    async def interrupted(*args, **options):
+        monkeypatch.setattr(owner, name, original)
+        await action()
+        return await original(*args, **options)
+
+    monkeypatch.setattr(owner, name, interrupted)
+
+
+async def call(app, token, write):
+    method, path, body, _ = WRITES[write]
+    async with callers._caller(app, {USER_SESSION_HEADER: token}) as caller:
+        return await caller.request(method, path, json=body)
+
+
+async def test_policy_lock_lets_a_foreign_key_check_pass():
+    """FOR UPDATE would stop an insert that names the oldest user. Two policy writes still exclude each other."""
+    db = AsyncMock()
+    db.get_bind = lambda: SimpleNamespace(dialect=postgresql.dialect())
+    await policy.serialize_policy_write(db)
+    sql = str(db.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
+    assert " ".join(sql.split()).endswith("FOR NO KEY UPDATE")
+
+
+# What the caller loses, and the answer with required sign-in. None: this write needs only what is left.
+@pytest.mark.parametrize("write, loss, refusal", [
+    *((write, "session", ENDED) for write in WRITES),
+    *((write, "role and team", (403, {"detail": {"code": "admin_required"}}))
+      for write in ("update a user", "remove a user")),
+    *((write, "role and team", (403, {"detail": {"code": "not_team_director"}}))
+      for write in ("add a Director", "remove a Director")),
+    ("add a Director", "team", None),  # An admin may add a Director to every team.
+    ("remove a Director", "team", (403, {"detail": {"code": "not_team_director"}})),
+])
+async def test_a_caller_who_lost_access_during_the_wait(write, loss, refusal, required, store, monkeypatch):
+    token = await sign_in(store, CALLER)
+
+    async def lose():
+        async with store.begin() as db:
+            if loss == "session":
+                await revoke_user_sessions(db, CALLER, reason="fixture")
+                return
+            if loss == "role and team":
+                await db.execute(update(FactoryUser).where(FactoryUser.id == CALLER).values(role="member"))
+            await db.delete(await db.get_one(TeamDirector, (TEAM_ID, CALLER)))
+            if write == "remove a Director":  # So the rule on the last Director does not refuse first.
+                db.add(TeamDirector(preset_id=TEAM_ID, user_id=TARGET))
+        seen.append(await policy_state(store))
+
+    seen = [await policy_state(store)]
+    before_the_lock(monkeypatch, write, lose)
+    with callers.gated_app(store) as app:
+        response = await call(app, token, write)
+    if refusal is None or not required:  # Without required sign-in the answer is the one of v4.6.1.
+        assert response.status_code == WRITES[write][3], response.json()
+        return
+    assert (response.status_code, response.json()) == refusal
+    assert await policy_state(store) == seen[-1]
+
+
+async def test_only_the_last_use_is_saved_before_the_handler_works(required, store, monkeypatch):
+    """The session's own write is over before the handler starts, and a late failure takes back only the handler's."""
+    token = await sign_in(store, CALLER, renews=True)
+    before, state = await last_use(store), await policy_state(store)
+    seen = []
+
+    async def look():
+        seen.append((await last_use(store), await policy_state(store)))
+        async with store.begin() as db:  # The request holds no lock: another connection can write.
+            await db.execute(update(FactoryUser).where(FactoryUser.id == TARGET).values(display_name="Changed"))
+
+    before_the_lock(monkeypatch, "create a team", look)
+    # The team, its Director and their audit events are written when this fails.
+    failure = AsyncMock(side_effect=ValueError("late failure"))
+    monkeypatch.setattr("app.services.factory_audit_service.context_key_for", failure)
+    with callers.gated_app(store) as app:
+        response = await call(app, token, "create a team")
+    assert (response.status_code, response.json()) == (400, {"detail": "late failure"})
+    [(saved, untouched)] = seen
+    assert saved > before and untouched == state
+    assert await last_use(store) == saved
+    assert await policy_state(store) == state
+
+
+@needs_postgres
+@pytest.mark.parametrize("renews", [True, False], ids=["renewed", "fresh"])
+@pytest.mark.parametrize("request_name", ["rotate", "revoke", *WRITES])
+@pytest.mark.parametrize("ending, user_id", [
+    ("all access", OLDEST), ("all access", CALLER), ("undo claim", OLDEST), ("removal", CALLER),
+])
+async def test_ending_access_never_deadlocks_with_a_request_of_that_person(
+    ending, user_id, request_name, renews, required, postgres, monkeypatch,
+):
+    """The end of access has the policy lock when the request arrives. Both finish, and no access is left."""
+    if request_name == "remove a Director" and user_id == OLDEST:
+        monkeypatch.setitem(WRITES, request_name, ("DELETE", f"{TEAMS}/{TEAM_ID}/directors/{CALLER}", None, 204))
+    token = await sign_in(postgres, user_id, renews=renews)
+    async with postgres() as db:
+        session_id = await db.scalar(select(UserSession.id))
+        tab = await external_mail.provision_browser_actor(
+            db, MailExternalActorCreate(actor_key="fixture-tab", display_name="Tab"), user_id, session_id,
+            derive_actor(actor_kind="operator"))
+    has_lock, take_lock = asyncio.Event(), policy.serialize_policy_write
+
+    async def hold(db):
+        await take_lock(db)
+        if not has_lock.is_set():
+            has_lock.set()
+            await asyncio.sleep(0.15)  # The request comes in now and takes what it can.
+
+    async def end():
+        key = Principal(OLDEST, "admin", "emergency_key", "api")
+        async with postgres.begin() as db:
+            if ending == "all access":
+                await policy.end_all_access(db, user_id, reason="fixture")
+            elif ending == "undo claim":
+                await policy.unclaim_bootstrap(db, key)
+            else:
+                await policy.remove_user(db, key, user_id)
+
+    async def request(app):
+        await asyncio.wait_for(has_lock.wait(), 5)
+        if request_name in WRITES:
+            return await call(app, token, request_name)
+        async with callers._caller(app, {USER_SESSION_HEADER: token}) as caller:
+            return await caller.post(f"{API}/external/agent-mail/actors/{tab.actor.id}/{request_name}")
+
+    monkeypatch.setattr(policy, "serialize_policy_write", hold)
+    with callers.gated_app(postgres) as app:  # A deadlock is an exception here, in one or the other.
+        _, response = await asyncio.wait_for(asyncio.gather(end(), request(app)), 20)
+    if request_name in WRITES and required:
+        assert (response.status_code, response.json()) == ENDED
+    elif response.status_code == 400:  # As in v4.6.1: the creator of a team was removed first.
+        assert (request_name, ending, response.json()) == ("create a team", "removal", {"detail": "User not found"})
+    else:  # The request finished first, or it found the credential already ended.
+        assert response.status_code in {200, 201, 204, 404, 409}, response.json()
+    async with postgres() as db:
+        assert not (await db.scalars(select(UserSession.id).where(UserSession.revoked_at.is_(None)))).all()
+        assert not (await db.scalars(select(MailExternalActor.id).where(MailExternalActor.revoked_at.is_(None)))).all()

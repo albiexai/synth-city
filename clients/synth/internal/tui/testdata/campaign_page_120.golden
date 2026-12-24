@@ -18,12 +18,12 @@ v4.7  Milestone   active                                                release-
 │ B5  #2797  CI: use the test selection in the backend workflow, with…│ │  9  #2658  [SI-C0b2] Test the least caller   │
 │     Waiting for review · PR #2861                                   │ │ 10  #2661  [DP-D9] One reader                │
 ╰─────────────────────────────────────────────────────────────────────╯ │ 11  #2664  [SI-B2] Upgrade notes             │
+╭ Just delivered ─────────────────────────────────────────────────────╮ ╰──────────────────────────────────────────────╯
+│ 39 min  ✓ [DP-D7c] Release an unstarted reservation in one step     │ ╭ Not started · 132 ───────────────────────────╮
+│ 49 min  ✓ PostgreSQL: starting a campaign fails, because an old row…│ │ v47-core     72  ███████████████████████████ │
+│    1 h  ✓ [DP-C2a] One job reads campaigns, and today's page shows …│ │ v47-general  37  █████████████               │
+╰─────────────────────────────────────────────────────────────────────╯ │ Other        23  ████████                    │
                                                                         ╰──────────────────────────────────────────────╯
-
-
-
-
-
 
 
 

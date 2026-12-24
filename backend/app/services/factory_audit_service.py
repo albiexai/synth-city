@@ -75,6 +75,8 @@ SAFE_VALUE_FIELDS = {
     "size_all_lines", "size_counted_lines", "size_excluded_lines", "size_filtered", "size_filter_reason",
     # #2374: Supervisor terminal access and its writer reservation, never console contents.
     "supervisor_session_id", "holder_kind", "user_id", "terminal_mode", "break_glass", "duration_seconds",
+    # #2740: the chat app of a link, never the chat, the sender or the code.
+    "channel",
 }
 
 # C10: typed, named fields for event-time snapshots. Values are primitive
@@ -85,8 +87,6 @@ SAFE_SNAPSHOT_FIELDS = {
     "team_created_at", "team_display_name", "slot_display_name",
     "issue_number", "pr_number", "issue_type", "artifact", "fact_source", "external_actor_id",
     "event_time_labels", "scope_changed_fields",
-    # #945: the session token on an operator write was not usable, so the write is unattributed (a flag, never the token).
-    "session_invalid",
     # C06/C12: stable non-secret attempt identities and the retry class.
     "attempt", "launch_attempt", "retry_class",
     # A20: native runtime observation results; no argument value is stored.
@@ -329,7 +329,8 @@ def derive_actor(
         if principal is not None:
             actor["actor_user_id"] = principal.user_id
             if principal.credential in {"session", "supervisor_pane"}:
-                actor["actor_credential"] = principal.credential
+                actor["actor_credential"] = (
+                    "local_signin" if principal.sign_in_method == "local" else principal.credential)
                 actor["actor_reference"] = f"user:{principal.user_id}"
             if principal.credential == "supervisor_pane":
                 actor["external_actor_id"] = principal.supervisor_actor_id

@@ -137,9 +137,14 @@ jobs:
         # The 30 slowest tests go to the log. The JUnit file keeps the time of every test case (#866). The
         # identity plugin records every executed test once, for the partition check of the gate (#1013).
         # Use the same evidence rules as the aggregate so failed-job reruns retry an affected shard.
+        # The workflow comes from the merge of the pull request, the packages from its head. A head without
+        # pytest-xdist runs on one process, as before (#2781). A file stays on one worker (loadfile). The first
+        # dead worker ends the run; the identity plugin makes it exit 3.
         run: |
           pytest_exit=0
-          python -m pytest $(cat backend-shard-files.txt) -q --tb=short -p tests.ci_shard_identity --identity-out=backend-shard-${{ matrix.shard }}-executed.jsonl --durations=30 --durations-min=1.0 --junitxml=backend-junit-${{ matrix.shard }}.xml || pytest_exit=$?
+          parallel=()
+          if python -c 'import xdist' 2>/dev/null; then parallel=(-n 4 --dist loadfile --max-worker-restart=0); fi
+          python -m pytest $(cat backend-shard-files.txt) "${parallel[@]}" -q --tb=short -p tests.ci_shard_identity --identity-out=backend-shard-${{ matrix.shard }}-executed.jsonl --durations=30 --durations-min=1.0 --junitxml=backend-junit-${{ matrix.shard }}.xml || pytest_exit=$?
           printf '%s\n' "$pytest_exit" > backend-shard-${{ matrix.shard }}-pytest-exit.txt
           if [ "$pytest_exit" -gt 1 ]; then
             exit "$pytest_exit"

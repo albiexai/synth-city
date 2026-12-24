@@ -199,14 +199,19 @@ func campaignLines(row factory.CampaignProgress, p ink, w int) []string {
 }
 
 func renderCampaigns(s screen, p ink) string {
+	if s.Width > 0 && s.Height > 0 && s.campaigns.paged() {
+		return renderCampaignPage(s, p)
+	}
+	return renderCampaignRows(s, p)
+}
+
+// renderCampaignRows is the list by team. It remains for the states that have no page.
+func renderCampaignRows(s screen, p ink) string {
 	w, h := s.Width, s.Height
 	if w < 1 || h < 1 {
 		return ""
 	}
 	panel := s.campaigns
-	if panel.single() {
-		return renderCampaignPage(s, p)
-	}
 	scope := "All teams"
 	if panel.team > 0 {
 		scope = plain(s.TeamLabel)
@@ -290,7 +295,7 @@ func renderCampaigns(s screen, p ink) string {
 			}
 			position += "/" + strconv.Itoa(len(panel.rows)) + "  "
 		}
-		lines = append(lines, commandBar(p, position+"Esc/p back  r reload  ↑/↓/j/k scroll  Home/End first/last", w))
+		lines = append(lines, commandBar(p, position+"Esc/p back  r reload", w))
 	}
 	return strings.Join(lines, "\n")
 }

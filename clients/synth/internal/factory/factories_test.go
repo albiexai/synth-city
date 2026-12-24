@@ -110,6 +110,30 @@ func TestFactoryListRefusesUnsafeAndCorruptFiles(t *testing.T) {
 	}
 }
 
+func TestFactoryListRefusesSymlink(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	row := KnownFactory{Origin: "https://north.example:443", Name: "North", ID: northID}
+	if err := row.Add(nil); err != nil {
+		t.Fatal(err)
+	}
+	path, target := factoryPath(), factoryPath()+".target"
+	if err := os.Rename(path, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := KnownFactories(); err != badList {
+		t.Error("followed a symbolic link:", err)
+	}
+	if row.Add(nil) != badList {
+		t.Error("changed a linked list")
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Error("replaced the link")
+	}
+}
+
 func TestFactoryListSerializesConcurrentWriters(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	var wg sync.WaitGroup

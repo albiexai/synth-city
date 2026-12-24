@@ -496,7 +496,7 @@ class GithubClient:
                     or issue.get("html_url") != f"https://github.com/{owner}/{repo}/issues/{number}"
                     or not isinstance(labels, list)
                     or not all(isinstance(value, dict) and isinstance(value.get("name"), str) for value in labels)
-                    or label not in {value["name"] for value in labels}):
+                    or label.casefold() not in {value["name"].casefold() for value in labels}):  # GitHub ignores case
                 raise GithubClientResponseError("GitHub campaign issue identity was invalid")
         if len({issue["number"] for issue in issues}) != len(issues):
             raise GithubClientResponseError("GitHub campaign pagination was inconsistent")

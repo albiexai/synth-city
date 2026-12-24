@@ -285,34 +285,74 @@ var (
 
 // Tests replace these: a local code is read from the terminal without echo.
 var (
-	isTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
-	readHidden = func() (string, error) { return readWithoutEcho(int(os.Stdin.Fd())) }
+	isTerminal  = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
+	readHidden  = func() (string, error) { return readWithoutEcho(os.Stdin) }
+	startReader = func(read func()) { go read() } // a test delays the start
 )
 
 // interrupts are what a person, or their terminal, sends to end the program.
 var interrupts = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
 
-// readWithoutEcho reads one line. By default an interrupt ends the process while
-// echo is off, and a shell such as sh leaves it off. So catch it and restore.
-func readWithoutEcho(fd int) (string, error) {
-	state, err := term.GetState(fd)
+// readWithoutEcho reads one line. An interrupt must not leave echo off, so only
+// this function changes the terminal. Echo is off before the reader starts, and
+// every way out restores it. A reader that starts late cannot undo that.
+func readWithoutEcho(tty *os.File) (line string, err error) {
+	ctx, stop := signal.NotifyContext(context.Background(), interrupts...)
+	defer stop()
+	fd := int(tty.Fd())
+	state, err := term.MakeRaw(fd)
 	if err != nil {
 		return "", err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), interrupts...)
-	defer stop()
-	var typed []byte
-	read := make(chan error, 1)
-	go func() {
-		var err error
-		typed, err = term.ReadPassword(fd) // it restores on its own return
-		read <- err
-	}()
+	defer func() { err = errors.Join(err, term.Restore(fd, state)) }()
+	type result struct {
+		line string
+		err  error
+	}
+	done := make(chan result, 1)
+	startReader(func() {
+		line, err := readTypedLine(tty)
+		done <- result{line, err}
+	})
 	select {
-	case err := <-read:
-		return string(typed), err
+	case r := <-done:
+		return r.line, r.err
 	case <-ctx.Done():
-		return "", errors.Join(ctx.Err(), term.Restore(fd, state))
+		return "", ctx.Err()
+	}
+}
+
+// readTypedLine reads one line from a terminal in raw mode. It never changes the
+// terminal, and the terminal does no line editing there.
+func readTypedLine(r io.Reader) (string, error) {
+	var line []byte
+	var key [1]byte
+	for {
+		n, err := r.Read(key[:])
+		if n == 0 {
+			if err != nil {
+				return "", err
+			}
+			continue
+		}
+		switch key[0] {
+		case '\r', '\n':
+			return string(line), nil
+		case 0x03, 0x1c: // Ctrl+C and Ctrl+\ arrive as bytes, not signals
+			return "", context.Canceled
+		case 0x04: // Ctrl+D
+			if len(line) == 0 {
+				return "", io.EOF
+			}
+		case 0x15: // Ctrl+U
+			line = line[:0]
+		case '\b', 0x7f:
+			line = line[:max(0, len(line)-1)]
+		default:
+			if key[0] >= ' ' {
+				line = append(line, key[0])
+			}
+		}
 	}
 }
 

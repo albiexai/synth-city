@@ -109,6 +109,7 @@ async def client(db, monkeypatch):
     async def user(acting=Depends(require_any_user())):
         return {"role": acting.role}
 
+    @app.get("/settings")
     @app.post("/settings")
     async def change_settings(acting=Depends(require_settings_admin())):
         return {"role": acting.role if acting is not None else None}
@@ -216,10 +217,19 @@ async def test_resolver_backed_guards_refuse_and_attribute_current_mail(client, 
     assert event.actor_member_id == (1 if actor == "member" else None)
 
 
-async def test_settings_without_an_operator_key_are_open(client, monkeypatch):
+async def test_settings_without_an_operator_key_are_open(client, db, monkeypatch):
     assert _failure(await client.post("/settings", headers=MEMBER)) == (403, "admin_required")
     monkeypatch.setattr(settings, "operator_token", "")
     assert (await client.post("/settings")).json() == {"role": None}
+    assert (await client.post("/settings", headers=MAIL)).json() == {"role": None}
+    assert (await db.scalars(select(FactoryAuditEvent))).all() == []
+    invalid_mail = {"x-synth-city-session-token": "fixture-invalid-mail"}
+    assert _failure(await client.post("/settings", headers=invalid_mail)) == (401, "session_token_invalid")
+    assert (await client.get("/settings", headers=invalid_mail)).json() == {"role": None}
+    event = (await db.scalars(select(FactoryAuditEvent))).one()
+    assert (event.source, event.actor_kind, event.actor_user_id, event.via, event.action_outcome,
+            event.sanitized_reason) == (
+        "director_action.change_settings", "operator", None, "api", "rejected", "session_token_invalid")
     assert _failure(await client.post("/admin")) == (503, "operator_token_unconfigured")
 
 

@@ -98,7 +98,9 @@ class CampaignSelector:
     excluded_label: str | None = None
 
     def excludes(self, labels: list[dict]) -> bool:
-        return self.excluded_label is not None and any(label["name"] == self.excluded_label for label in labels)
+        excluded = self.excluded_label
+        return excluded is not None and any(  # GitHub ignores the case of a label's name
+            label["name"].casefold() == excluded.casefold() for label in labels)
 
 
 def parse_selector(selector: str) -> CampaignSelector:

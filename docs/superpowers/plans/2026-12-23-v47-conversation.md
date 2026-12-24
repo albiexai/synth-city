@@ -505,6 +505,8 @@ What is lost in this mode, and is said in D2 and H4: the user's other MCP server
 
 **Codex.** The table turns the network on and removes extra writable folders of the user's configuration. The sandbox still refuses `git commit`: `.git` is read-only in it (measured with `codex sandbox` 0.179.0, also in a worktree). Two things remain from the user's side, because the interactive command has no option against them: command rules (`.rules` files), which can let a command run outside the sandbox, and other MCP servers, which never run in it. D2 says so.
 
+**Keep `--config` for these options** ([#2734](https://github.com/albiexai/synth-city/issues/2734), tested 2026-12-24). Codex 0.180.0 gave no deprecation warning for `sandbox_workspace_write.network_access`, but it ran without the shared background server. The trial did not check that this option takes effect, and it did not test `writable_roots`. See [Codex launch settings](../../features/agent-bridge.md#codex-launch-settings).
+
 **This is not a sandbox on Claude Code.** It only decides whether to run a command; it does not confine it. An allowed `git` or `gh` command can run other programs, for example through a hook, a pager or an option, and so can a file that the agent edits and `git` then runs.
 
 - [ ] Failing tests: `test_question_tool_is_not_in_the_list` (`AskUserQuestion`; `dontAsk` refuses it even when it is allowed), `test_list_has_no_general_shell`, `test_claude_unattended_command` (exact), `test_claude_unattended_loads_no_setting_sources`, `test_claude_unattended_gets_the_managed_mail_server_and_hooks` (equal to what the installer writes), `test_given_settings_hold_no_secret`, `test_codex_unattended_command` (exact), `test_ask_command_is_unchanged`, `test_resume_keeps_the_mode_options`.
