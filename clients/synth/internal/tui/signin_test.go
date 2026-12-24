@@ -249,8 +249,8 @@ func TestSignInCodeIsMaskedAndTakesPaste(t *testing.T) {
 	api := &signing{both: true, identity: ada()}
 	m := signingModel(t, api)
 	open(m)
-	m.search = &issueSearch{} // a finder under the panel must not get the paste
 	tap(m, "q", "K", "x", "backspace")
+	m.search = &issueSearch{} // a finder under the panel must not get the paste
 	m.Update(tea.PasteMsg{Content: "3Xv9\n"})
 	view := viewAt(m, epoch)
 	if m.quitAsk || m.search.input != "" || !strings.Contains(view, "Code: ••••••\n") {
