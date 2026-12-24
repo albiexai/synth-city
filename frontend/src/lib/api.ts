@@ -397,7 +397,6 @@ async function sendOnce(endpoint: string, options: RequestInit | undefined, gene
       && !signinRedirectSent) {
       signinRedirectSent = true
       await clearUserSession()
-      if (carried?.kind === 'session') sessionAnswered('ended')
       window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
     }
   } else if (response.status === 403) {
@@ -512,7 +511,7 @@ export async function endSession(revoke: (session: string, signal: AbortSignal) 
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const response = await revokeAttempt(revoke, session)
-        ended = response.ok || response.status === 401
+        ended = response.ok  // Not a 401: it can also mean that only this request was refused.
         if (response.status < 500) break
       } catch { /* The network failed, or the try did not answer in time: try once more. */ }
       if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, REVOKE_RETRY_MS))

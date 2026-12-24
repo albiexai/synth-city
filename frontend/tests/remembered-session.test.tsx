@@ -190,7 +190,6 @@ describe('a tab with a credential of its own', () => {
     await apiFetch('teams')
     expect(loadPage).not.toHaveBeenCalled()
     expect(calls.at(-1)!.credential).toBe(kind === 'key' ? KEY : OLGA)
-
     await click(kind === 'key' ? 'Forget key' : 'Sign out')
     await waitFor(() => expect(loadPage).toHaveBeenCalledOnce())
     await follow()
@@ -235,7 +234,6 @@ describe('the end of a remembered session', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     screen.getByRole('button', { name: 'Sign out' }).click()
     await act(async () => { await vi.advanceTimersByTimeAsync(12_000) })
-    vi.useRealTimers()
     expect(atRevoke).toBeNull()
     expect(loadPage).toHaveBeenCalledExactlyOnceWith('/sign-in')
   })
@@ -256,15 +254,16 @@ describe('the end of a remembered session', () => {
 })
 
 describe('a page that must not send', () => {
-  it.each([['403', () => json(403), 200, OLGA], ['no answer', () => Promise.reject(new Error('down')), 401, ANA]])('a blocked page only signs out, until the factory confirms it: %s, then %s', async (_name, answer, confirms, who) => {
+  it.each([['403', () => json(403), OLGA], ['no answer', () => Promise.reject(new Error('down')), ANA], ['401', () => json(401, { detail: 'user_session_invalid' }), OLGA]])('a blocked page only signs out, until the factory confirms it: %s', async (name, answer, who) => {
     ;(who === OLGA ? sessionStorage : localStorage).setItem(who === OLGA ? OWN.session : REMEMBERED, who)
     await load()
     refuse('removeItem', (_area, key) => !key.includes('actor'))
     answers['auth/sign-out'] = answer
+    if (name === '401') await act(async () => { answers.teams = answer; await apiFetch('teams') }) // This blocks the page. It does not say that the session has ended.
     await click('Sign out')
     expect(await screen.findByText(/You asked to sign out\. The factory did not confirm it, so/, {}, { timeout: 4_000 })).toBeVisible()
     act(() => { offerRemembered(false) }) // A status that the page had asked for before it was blocked.
-    answers['auth/sign-out'] = () => json(confirms)
+    answers['auth/sign-out'] = () => json(200)
     await click('Sign out')
     expect(await screen.findByText('The factory has ended your session.')).toBeVisible()
     expect(screen.queryByRole('button')).toBeNull()
@@ -291,8 +290,7 @@ describe('a page that must not send', () => {
         const { result } = renderHook(() => useTerminal(ref, ref))
         await act(async () => { result.current.attachTo({ onClose: () => {}, fetchTicket: async () => { stops[state](); return { token: 'ticket' } }, url: 'ws://factory.invalid/', noResize: true }); await turn() })
       }
-      const before = sender === 'Mail' || sender === 'attachment' ? 1 : 0
-      expect(vi.mocked(fetch).mock.calls.length + Socket.mock.calls.length).toBe(before + (state === 'works' ? 1 : 0))
+      expect(vi.mocked(fetch).mock.calls.length + Socket.mock.calls.length).toBe((sender === 'Mail' || sender === 'attachment' ? 1 : 0) + (state === 'works' ? 1 : 0))
     })
 
   it('a sign-in that is answered after the page was blocked is not used, and its session is ended', async () => {
@@ -317,9 +315,8 @@ describe('a page that must not send', () => {
 
   // The last column is who the page is after a load by hand. The accepted limits: the earlier entry, or without a mark Ana.
   it.each((['after the offer', 'before the status, which then comes', 'before the status, and the page is loaded'] as const).flatMap((when) => (['session', 'key'] as const).flatMap((kind) => ([
-    ['nothing', 'removeItem', 0, null], ['the removal', 'removeItem', 1, 'own'], ['the removal silently', 'removeItem', 2, 'own'], ['the first mark', 'setItem', 1, null], ['both marks', 'setItem', 2, ANA],
-  ] as const).map((row) => [when, kind, ...row] as const))))('%s: an own %s ends, and the browser refuses %s', async (when, kind, what, method, times, byHand) => {
-    const blocks = what.startsWith('the removal') || what === 'both marks'
+    ['nothing', 'removeItem', 0, false, null], ['the removal', 'removeItem', 1, true, 'own'], ['the removal silently', 'removeItem', 2, true, 'own'], ['the first mark', 'setItem', 1, false, null], ['both marks', 'setItem', 2, true, ANA], ['every read', 'getItem', Infinity, true, null],
+  ] as const).map((row) => [when, kind, ...row] as const))))('%s: an own %s ends, and the browser refuses %s', async (when, kind, what, method, times, blocks, byHand) => {
     localStorage.setItem(REMEMBERED, ANA)
     sessionStorage.setItem(OWN[kind], kind === 'key' ? KEY : OLGA)
     let answerStatus: (response: Response) => void = () => {}
@@ -332,6 +329,7 @@ describe('a page that must not send', () => {
     answers = {}
     if (when.endsWith('comes')) await act(async () => { answerStatus(json(200, ON)) })
     if (when.endsWith('comes')) expect([isBlocked(), getUserSession(), getOperatorToken()]).toEqual([blocks, null, null])
+    left = 0
     await load()
     expect(getUserSession() ?? getOperatorToken()).toBe(byHand === 'own' ? sessionStorage.getItem(OWN[kind]) ?? 'gone' : byHand)
   })
@@ -403,8 +401,7 @@ async function trial(own: (typeof ROWS)[number][1], remembered: boolean, step: s
   if (step !== 'decision') await load()
   if (step === 'other tab') localStorage.setItem(REMEMBERED, BEN)
   const seen: string[] = []
-  let ended = false
-  let marksRefused = 0
+  let [ended, marksRefused] = [false, 0]
   for (const method of ['getItem', 'setItem', 'removeItem'] as const) refuse(method, (area, key) => {
     if (/actor|provider|nav/.test(key)) return false
     const call = `${area === localStorage ? 'browser' : 'tab'} ${method}`
@@ -463,7 +460,7 @@ describe('every storage call of every step, refused', () => {
       // 2. A sign-out sends its revocation, and a session that nobody will use is ended.
       const ends = run.calls.filter(({ path }) => path === 'auth/sign-out').map(({ credential }) => credential)
       if (step === 'sign-out') expect(ends.filter((credential) => credential === before), where).toHaveLength(1)
-      if (step === 'a 401') expect(run.revocable, where).toBeNull()
+      if (step === 'a 401') expect(run.revocable, where).toBe(run.outcome === 'blocked' ? before : null)
       if (step === 'sign-in' && run.outcome === 'blocked') expect(ends, where).toContain(BEN)
       // 3. Nothing is stored for all tabs.
       expect(run.browser, where).toEqual([])

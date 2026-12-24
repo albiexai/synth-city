@@ -91,7 +91,7 @@ function changeLive(name: keyof Own, value: string | null): boolean {
 }
 /** Until the first status nothing blocks: the offer looks at `unconfirmed` and at the mark. */
 function endLive(name: 'session' | 'key'): boolean {
-  const asks = my.offered === undefined && readLive(name) !== null
+  const asks = my.offered === undefined && (readLive(name) !== null || my.unconfirmed)  // Refused: there may be one.
   const marked = asks && markFirst()
   const cleared = changeLive(name, null)
   if (asks && !marked) changeLive('ask', '1')
