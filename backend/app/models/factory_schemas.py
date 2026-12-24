@@ -226,6 +226,46 @@ class WorkProjection(FactoryModel):
     links: LinkHints
 
 
+# The same words as dependency_rules.HoldReason.
+DependencyReason = Literal[
+    "links_unread", "blocker_unknown", "repository_unresolved", "blocker_cancelled", "blocker_reopened",
+    "merge_unproven", "merge_not_in_base", "blocked",
+]
+
+
+class DependencyBlocker(FactoryModel):
+    """An undone blocker. One that the reader may not see is ``hidden`` and names nothing."""
+    repository: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    number: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
+    title: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    url: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    reason: DependencyReason
+    text: str
+    hidden: bool
+
+
+class DependencyInfo(FactoryModel):
+    """What an item waits for, for one reader. Only dependency_projection.py makes it."""
+    state: Literal["held", "warning"]
+    reason: DependencyReason
+    text: str
+    blockers: list[DependencyBlocker]
+    read_at: Timestamp | None  # None: the links could not be read
+
+
+class CycleIssue(FactoryModel):
+    repository: str
+    number: PositiveId
+    url: str
+
+
+class CycleInfo(FactoryModel):
+    """Issues that wait for each other. ``hidden``: there are more, which the reader may not see."""
+    text: str
+    issues: list[CycleIssue]
+    hidden: bool
+
+
 class IntakeProjection(FactoryModel):
     state: Eligibility
     reason_code: str
