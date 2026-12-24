@@ -1,11 +1,13 @@
 """One writer at a time per Supervisor pane, and the audit of terminal access. Never records console contents."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Literal
+import time
+from typing import Any, Literal, TypeVar
 
-from sqlalchemy import select, update
+from sqlalchemy import ColumnElement, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,21 +17,28 @@ from app.services import factory_audit_service as audit
 WRITER_HEARTBEAT_SECONDS = 15
 WRITER_TIMEOUT_SECONDS = 60
 WRITER_LOST = {"type": "writer_lost"}
+# One chat message holds the pane for a few seconds. The owner's input waits for it instead of being refused.
+CHAT_WAIT_SECONDS = 12
+CHAT_RETRY_SECONDS = 0.25
 
-HolderKind = Literal["terminal", "paste", "emergency"]
+HolderKind = Literal["terminal", "paste", "emergency", "chat"]
 ReleaseReason = Literal["detach", "disconnect", "revoked", "timeout", "done", "session_ended", "break_glass"]
 TerminalMode = Literal["type", "watch"]
-_HOLDER_TEXT = {"terminal": "the owner's terminal", "paste": "a paste", "emergency": "break-glass"}
+_HOLDER_TEXT = {"terminal": "the owner's terminal", "paste": "a paste", "emergency": "break-glass", "chat": "a chat message"}
+_Result = TypeVar("_Result")
+_clock, _pause = time.monotonic, asyncio.sleep
 
 
 class WriterBusy(Exception):
     status = 409
     code = "supervisor_writer_busy"
 
-    def __init__(self, holder: str):
-        super().__init__(holder)
+    def __init__(self, kind: str | None):
         # Who holds the pane, in words. Never an id, a reference or a user.
-        self.holder = holder
+        self.holder = _HOLDER_TEXT.get(kind, "another writer")
+        # None: the holder had already gone when the refused caller asked who it was.
+        self.kind = kind
+        super().__init__(self.holder)
 
 
 class WriterLost(Exception):
@@ -101,13 +110,37 @@ async def acquire(
         live = await db.scalar(select(Reservation.holder_kind).where(
             Reservation.supervisor_session_id == session_id, Reservation.released_at.is_(None)))
         await db.rollback()
-        raise WriterBusy(_HOLDER_TEXT.get(live, "another writer")) from None
+        raise WriterBusy(live) from None
     for kind, _ref, old_user, reason in ended:
         await _audit_writer(db, "release", session, actor, holder_kind=kind, reason=reason, user_id=old_user)
     await _audit_writer(db, "acquire", session, actor, holder_kind=holder_kind,
                         reason="break_glass" if holder_kind == "emergency" else None, user_id=user_id)
     await db.commit()
     return Acquired(reservation, tuple(ref for _kind, ref, _user, _reason in ended))
+
+
+async def wait_for_chat(attempt: Callable[[], Awaitable[_Result]]) -> _Result:
+    """Repeat ``attempt`` while a chat message holds the pane, for at most ``CHAT_WAIT_SECONDS``.
+
+    Any other holder is refused at once. ``attempt`` must leave no transaction open when it raises ``WriterBusy``.
+    """
+    deadline = _clock() + CHAT_WAIT_SECONDS
+    while True:
+        try:
+            return await attempt()
+        except WriterBusy as busy:
+            remaining = deadline - _clock()
+            if busy.kind not in ("chat", None) or remaining <= 0:
+                raise
+        await _pause(min(CHAT_RETRY_SECONDS, remaining))
+
+
+async def is_live(db: AsyncSession, reservation_id: int, *, holder_ref: str, now: datetime) -> bool:
+    """Not released, and its heartbeat is younger than ``WRITER_TIMEOUT_SECONDS``. Renews nothing."""
+    return await db.scalar(select(Reservation.id).where(
+        Reservation.id == reservation_id, Reservation.holder_ref == holder_ref,
+        Reservation.released_at.is_(None), Reservation.heartbeat_at >= _expired_before(now),
+    )) is not None
 
 
 async def hold(db: AsyncSession, reservation_id: int, *, holder_ref: str, now: datetime) -> bool:
@@ -126,9 +159,24 @@ async def release(
     db: AsyncSession, reservation_id: int, *, holder_ref: str, reason: ReleaseReason, now: datetime,
     actor: dict[str, Any],
 ) -> None:
+    await _release(db, Reservation.id == reservation_id, holder_ref=holder_ref, reason=reason, now=now, actor=actor)
+
+
+async def release_ref(
+    db: AsyncSession, session_id: int, *, holder_ref: str, reason: ReleaseReason, now: datetime, actor: dict[str, Any],
+) -> None:
+    """Release by reference, also when the caller was interrupted after the commit and never got the row."""
+    await _release(db, Reservation.supervisor_session_id == session_id, holder_ref=holder_ref, reason=reason, now=now,
+                   actor=actor)
+
+
+async def _release(
+    db: AsyncSession, which: ColumnElement[bool], *, holder_ref: str, reason: ReleaseReason, now: datetime,
+    actor: dict[str, Any],
+) -> None:
     row = (await db.execute(
         update(Reservation).where(
-            Reservation.id == reservation_id, Reservation.holder_ref == holder_ref, Reservation.released_at.is_(None),
+            which, Reservation.holder_ref == holder_ref, Reservation.released_at.is_(None),
         ).values(released_at=now, release_reason=reason)
         .returning(Reservation.supervisor_session_id, Reservation.holder_kind, Reservation.user_id)
         .execution_options(synchronize_session=False)
