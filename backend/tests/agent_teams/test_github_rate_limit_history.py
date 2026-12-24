@@ -39,7 +39,8 @@ async def table_exists(db):
 def response(status, headers, path="/repos/owner/a/pulls"):
     return httpx.Response(
         status, headers=headers, request=httpx.Request(
-            "GET", "https://api.github.com" + path, headers={"Authorization": "Bearer dummy-credential"},
+            "POST" if path == "/graphql" else "GET", "https://api.github.com" + path,
+            headers={"Authorization": "Bearer dummy-credential"},
         ),
     )
 
@@ -70,7 +71,10 @@ async def test_exhausted_windows_are_distinct_and_campaign_time_unions_overlaps(
     with pytest.raises(GithubRateLimited):
         await service._after_response(response(429, {"retry-after": "105", "x-ratelimit-remaining": "5"}))
     await service._after_response(response(403, {}))
-    await service._after_response(response(200, {"x-ratelimit-remaining": "0"}, "/graphql"))
+    # A primary GraphQL limit does not stop REST, so it is not part of this history.
+    await service._after_response(response(200, {
+        "x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int((NOW + 30 * MINUTE).timestamp())),
+    }, "/graphql"))
 
     await writer.drain()
     # Reobserving the known core reset after rebuilding the in-memory client keeps the durable row.
@@ -316,8 +320,10 @@ async def test_repeated_relative_retry_after_counts_one_window(history_database)
     service = GithubRateLimitService(now=lambda: now, window_observer=writer.observe)
     for attempt in range(6):
         now = NOW + timedelta(milliseconds=200 * attempt)
+        # Both resources report the same secondary limit.
+        path = "/graphql" if attempt % 2 else "/repos/owner/a/pulls"
         with pytest.raises(GithubRateLimited):
-            await service._after_response(response(429, {"retry-after": "60"}))
+            await service._after_response(response(429, {"retry-after": "60"}, path))
     await writer.drain()
     sample = await campaign_rate_limit_time(db, NOW, NOW + 10 * MINUTE)
     assert (sample.seconds, sample.sample_count) == (61, 1)

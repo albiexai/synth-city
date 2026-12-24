@@ -39,6 +39,16 @@ class GithubClientResponseError(RuntimeError):
     """GitHub returned a response Albiex Synth City cannot safely interpret."""
 
 
+class GithubGraphqlError(GithubClientResponseError):
+    """GitHub answered a GraphQL request with errors other than a rate limit."""
+
+    def __init__(self, errors: object, response: httpx.Response):
+        # The errors are GitHub text. They stay out of the message, which callers may log.
+        self.errors = errors
+        self.response = response
+        super().__init__("GitHub GraphQL answer contained errors")
+
+
 class GithubCampaignPaginationError(GithubClientResponseError):
     """A campaign page was refused for a reason safe to log."""
 
@@ -1178,6 +1188,25 @@ class GithubClient:
             repository_endpoint=repository,
         )
 
+    async def _graphql(self, query: str, variables: dict, *, token: str | None = None) -> dict:
+        """Send one GraphQL request and return the full answer, which has no errors."""
+        client = self._client()
+        try:
+            response = await client.post(
+                "/graphql", headers=self._headers(token), follow_redirects=False,
+                json={"query": query, "variables": variables},
+            )
+            github_rate_limit_service.raise_for_status(response)
+            self._require_expected_response(response, endpoint="/graphql", label="GraphQL")
+            body = self._json_object(response, "GraphQL")
+            github_rate_limit_service.raise_for_graphql_limit(response, body)
+            if body.get("errors"):
+                raise GithubGraphqlError(body["errors"], response)
+            return body
+        finally:
+            if self._http is None:
+                await client.aclose()
+
     async def get_commit_status_requirements(
         self, owner: str, repo: str, ref: str, pr_number: int, contexts: dict[str, str],
     ) -> dict[str, bool]:
@@ -1186,46 +1215,36 @@ class GithubClient:
         repository = f"{owner}/{repo}".casefold()
         node_ids = list(contexts)
         required = {}
-        client = self._client()
-        try:
-            for start in range(0, len(node_ids), 100):
-                batch = node_ids[start:start + 100]
-                response = await client.post(
-                    "/graphql", headers=self._headers(), follow_redirects=False,
-                    json={
-                        "query": (
-                            "query($ids: [ID!]!, $pr: Int!) { nodes(ids: $ids) { ... on StatusContext { "
-                            "id context isRequired(pullRequestNumber: $pr) "
-                            "commit { oid repository { nameWithOwner } } } } }"
-                        ),
-                        "variables": {"ids": batch, "pr": pr_number},
-                    },
-                )
-                github_rate_limit_service.raise_for_status(response)
-                self._require_expected_response(response, endpoint="/graphql", label="commit status classification")
-                body = self._json_object(response, "commit status classification")
-                data = body.get("data")
-                nodes = data.get("nodes") if isinstance(data, dict) else None
-                if body.get("errors") or not isinstance(nodes, list):
+        query = (
+            "query($ids: [ID!]!, $pr: Int!) { nodes(ids: $ids) { ... on StatusContext { "
+            "id context isRequired(pullRequestNumber: $pr) "
+            "commit { oid repository { nameWithOwner } } } } }"
+        )
+        for start in range(0, len(node_ids), 100):
+            batch = node_ids[start:start + 100]
+            try:
+                body = await self._graphql(query, {"ids": batch, "pr": pr_number})
+            except GithubGraphqlError:
+                continue
+            data = body.get("data")
+            nodes = data.get("nodes") if isinstance(data, dict) else None
+            if not isinstance(nodes, list):
+                continue
+            for node in nodes:
+                if not isinstance(node, dict):
                     continue
-                for node in nodes:
-                    if not isinstance(node, dict):
-                        continue
-                    node_id, flag = node.get("id"), node.get("isRequired")
-                    if not isinstance(node_id, str) or node_id not in batch or type(flag) is not bool:
-                        continue
-                    commit = node.get("commit")
-                    if (not isinstance(commit, dict) or commit.get("oid") != sha
-                            or node.get("context") != contexts[node_id]):
-                        continue
-                    source = commit.get("repository")
-                    source_name = source.get("nameWithOwner") if isinstance(source, dict) else None
-                    if isinstance(source_name, str) and source_name.casefold() == repository:
-                        required[node_id] = flag
-            return required
-        finally:
-            if self._http is None:
-                await client.aclose()
+                node_id, flag = node.get("id"), node.get("isRequired")
+                if not isinstance(node_id, str) or node_id not in batch or type(flag) is not bool:
+                    continue
+                commit = node.get("commit")
+                if (not isinstance(commit, dict) or commit.get("oid") != sha
+                        or node.get("context") != contexts[node_id]):
+                    continue
+                source = commit.get("repository")
+                source_name = source.get("nameWithOwner") if isinstance(source, dict) else None
+                if isinstance(source_name, str) and source_name.casefold() == repository:
+                    required[node_id] = flag
+        return required
 
     async def get_combined_status_for_ref(self, owner: str, repo: str, ref: str) -> dict:
         client = self._client()
@@ -1241,32 +1260,17 @@ class GithubClient:
                 await client.aclose()
 
     async def mark_pull_ready_for_review(self, pull_node_id: str) -> dict:
-        client = self._client()
         try:
-            resp = await client.post(
-                "/graphql",
-                headers=self._headers(),
-                json={
-                    "query": (
-                        "mutation($pullRequestId: ID!) { "
-                        "markPullRequestReadyForReview(input: { pullRequestId: $pullRequestId }) { "
-                        "pullRequest { id } } }"
-                    ),
-                    "variables": {"pullRequestId": pull_node_id},
-                },
+            return await self._graphql(
+                "mutation($pullRequestId: ID!) { "
+                "markPullRequestReadyForReview(input: { pullRequestId: $pullRequestId }) { "
+                "pullRequest { id } } }",
+                {"pullRequestId": pull_node_id},
             )
-            github_rate_limit_service.raise_for_status(resp)
-            body = self._json_object(resp, "GraphQL")
-            if body.get("errors"):
-                raise httpx.HTTPStatusError(
-                    str(body["errors"]),
-                    request=resp.request,
-                    response=resp,
-                )
-            return body
-        finally:
-            if self._http is None:
-                await client.aclose()
+        except GithubGraphqlError as exc:
+            raise httpx.HTTPStatusError(
+                str(exc.errors), request=exc.response.request, response=exc.response,
+            ) from exc
 
     async def list_issue_comments(
         self, owner: str, repo: str, number: int, *, token: str | None = None, since: str | None = None,
