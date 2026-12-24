@@ -188,6 +188,7 @@ func (m *model) jumpFromCampaigns(s sample, pane paneKind, now time.Time) tea.Cm
 	p.stop()
 	m.returns = append(m.returns, returnPoint{sel: m.selected, overlay: true, panes: m.panes, page: p})
 	m.campaigns = nil
+	m.panes.full = false // else the first Esc only leaves the full screen
 	cmd := m.showWork(s, now)
 	m.panes.show(pane)
 	m.panes.focus = int(pane)
