@@ -3,8 +3,12 @@
   "everything": {
     ".github/": "workflows and the known-flakes registry",
     "scripts/ci/": "the selector, its map and the shard tooling",
+    "requirements*": "requirements",
+    "*/requirements*": "requirements",
     "*requirements*.txt": "requirements",
     "*/*requirements*.txt": "requirements",
+    "*requirements*.in": "requirements",
+    "*/*requirements*.in": "requirements",
     "*requirements/*": "requirements",
     "conftest.py": "shared fixtures",
     "*/conftest.py": "shared fixtures",

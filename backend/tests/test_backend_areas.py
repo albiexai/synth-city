@@ -59,11 +59,15 @@ def test_each_area_selects_its_tests(rows, mode):
         "backend/tests/ci_shard_identity.py", "backend/tests/fixtures/ci/backend_area_replay.json",
         "backend/requirements.txt", "backend/uv.lock", "frontend/package-lock.json", "clients/mobile/pubspec.lock",
         "scripts/factory-check-requirements.txt", "docs/requirements.txt", "docs/requirements/base.in",
+        "backend/requirements.in", "backend/requirements-dev.in", "backend/requirements-dev.yml",
+        "docs/dev-requirements.in", "requirements.in",
         "frontend/conftest.py", "frontend/pnpm-lock.yaml", "clients/synth/go.sum", "docs/pytest.ini",
         "clients/tool/pyproject.toml",
         "new-top-level/thing.py")),                       # the last one: a path the map does not know
     [], [{"status": "modified"}], [change("docs/a.md", "renamed")],   # the last one: no old path
     [change("docs/a.md", "renamed", "docs/requirements.txt")],
+    [change("backend/app/a.py", "renamed", "backend/requirements.in")],
+    [change("backend/requirements-dev.in", "renamed", "backend/app/a.py")],
 ])
 def test_a_change_that_cannot_be_narrowed_runs_everything(rows):
     assert areas.select(rows, MAP)["mode"] == "all"
