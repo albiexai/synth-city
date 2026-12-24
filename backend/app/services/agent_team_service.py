@@ -49,7 +49,7 @@ from app.models.schemas import (
 )
 from app.services import agent_mail_install_service, opencode_version
 from app.services.agent_bridge.discovery import discover_agent_sessions
-from app.services.agent_bridge.spawn import spawn_session
+from app.services.agent_bridge.spawn import SpawnSessionError, spawn_session
 from app.services.session_recovery import recover_session
 from app.services.supervisor_sessions.tmux import is_supervisor_session
 from app.services.agent_config_client import (
@@ -129,6 +129,9 @@ def _validate_ack_windows(initial, maximum):
     maximum = maximum if maximum is not None else settings.github_leader_ack_max_wait_seconds
     if maximum < initial:
         raise ValueError("leader_ack_max_wait_seconds must be at least the effective initial window")
+
+
+LAUNCH_OUTCOME_UNKNOWN = "launch_outcome_unknown"  # the block code of a launch that can have started a session
 
 
 class AgentTeamService:
@@ -1356,6 +1359,9 @@ class AgentTeamService:
             )
         except Exception as exc:
             await recover_session(db, exc)
+            # tmux did not answer: the session can be running, and the caller must not give its folder away.
+            unknown = isinstance(exc, SpawnSessionError) and exc.outcome_uncertain
+            trust_changed = bool(prepared_trust or getattr(exc, "workspace_trust_changed", False))
             result = AgentTeamLaunchResultItem(
                 slot_id=slot.id,
                 slot_name=slot.display_name,
@@ -1364,15 +1370,16 @@ class AgentTeamService:
                 provider=slot.provider,
                 repo_path=repo_path_override or slot.repo_path,
                 # A session that was spawned before the error is running. Its target makes the caller keep the lease.
-                session_name=spawned.get("session_name"),
+                session_name=exc.session_name if unknown else spawned.get("session_name"),
                 tmux_target=spawned.get("tmux_target"),
                 pane_pid=spawned.get("pane_pid"),
-                block_code=(exc.code if isinstance(exc, AgentConfigError) else
+                block_code=(LAUNCH_OUTCOME_UNKNOWN if unknown else
+                            exc.code if isinstance(exc, AgentConfigError) else
                             exc.block_code if slot.provider == OMP_PROVIDER and isinstance(exc, ProviderLaunchError) else None),
-                error=str(exc),
-                workspace_trust_changed=bool(prepared_trust or getattr(exc, "workspace_trust_changed", False)),
-                message=("Workspace trust prepared. Session spawn failed."
-                         if prepared_trust or getattr(exc, "workspace_trust_changed", False) else None),
+                error=f"{exc}. The session {exc.session_name or '(name unknown)'} can be running." if unknown else str(exc),
+                workspace_trust_changed=trust_changed,
+                message=(f"Workspace trust prepared. Session spawn {'not confirmed' if unknown else 'failed'}."
+                         if trust_changed else None),
                 warnings=plan_item.warnings,
             )
         self._record_launch_item(db, launch_id, result)
