@@ -96,6 +96,8 @@ async def _deliver(db: AsyncSession, scope_id: int, item_id: int, retry_at: date
         GithubIssueClosure.next_attempt_at == retry_at)
     target = (await db.execute(claim.with_only_columns(GithubIssueClosure.repo_owner, GithubIssueClosure.repo_name,
         GithubIssueClosure.issue_number, GithubIssueClosure.pr_number))).one_or_none()
+    # End the read. An open one would span the GitHub calls and hide a later change from the checks below.
+    await db.commit()
     if target is None or hold_code():
         return False
     owner, repo, issue_number, pr_number = target
@@ -106,6 +108,12 @@ async def _deliver(db: AsyncSession, scope_id: int, item_id: int, retry_at: date
         if evidence is None:
             evidence = await _merge_evidence(client, owner, repo, pr_number)
         return evidence
+
+    async def may_write() -> bool:
+        """Check the claim and the hold again right before a write. The read ends before the GitHub call."""
+        current = await db.scalar(claim.with_only_columns(GithubIssueClosure.work_item_id))
+        await db.commit()
+        return current is not None and not hold_code()
 
     if await _closure_state(client, owner, repo, issue_number, merge) != "open":
         return True
@@ -121,14 +129,14 @@ async def _deliver(db: AsyncSession, scope_id: int, item_id: int, retry_at: date
             raise GithubClientResponseError("GitHub issue comments were incomplete for closure")
         if await _closure_state(client, owner, repo, issue_number, merge) != "open":
             return True
-        if await db.scalar(claim.with_only_columns(GithubIssueClosure.work_item_id)) is None or hold_code():
+        if not await may_write():
             return False
         body = f"Delivered in PR #{pr_number} at merge commit `{merge_sha}`.\n\n{marker}"
         await client.create_issue_comment(owner, repo, issue_number, body)
 
     if await _closure_state(client, owner, repo, issue_number, merge) != "open":
         return True
-    if await db.scalar(claim.with_only_columns(GithubIssueClosure.work_item_id)) is None or hold_code():
+    if not await may_write():
         return False
     await client.close_issue(owner, repo, issue_number)
     return True
