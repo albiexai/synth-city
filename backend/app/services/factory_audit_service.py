@@ -75,6 +75,8 @@ SAFE_VALUE_FIELDS = {
     "size_all_lines", "size_counted_lines", "size_excluded_lines", "size_filtered", "size_filter_reason",
     # #2374: Supervisor terminal access and its writer reservation, never console contents.
     "supervisor_session_id", "holder_kind", "user_id", "terminal_mode", "break_glass", "duration_seconds",
+    # #2740: the chat app of a link, never the chat, the sender or the code.
+    "channel",
 }
 
 # C10: typed, named fields for event-time snapshots. Values are primitive
