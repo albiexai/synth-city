@@ -47,5 +47,6 @@ describe('current models', () => {
     expect(new Set(families.map(getModelColor)).size).toBe(families.length)
     expect(shortenModelName('claude-haiku-4-5-20251001')).toBe('haiku-4-5')
     expect(shortenModelName('claude-sonnet-4-20250514')).toBe('sonnet-4')
+    expect(shortenModelName('claude-opus-4-5@20251101')).toBe('opus-4-5')
   })
 })
