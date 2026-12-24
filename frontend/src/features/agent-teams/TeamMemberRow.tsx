@@ -53,6 +53,7 @@ export function TeamMemberRow({
   const detailsId = `member-details-${slot.id}`
   const trustPending = slot.workspace_trust_status === 'pending'
   const trustFailed = slot.workspace_trust_status === 'failed'
+  const mailGuidance = expanded && MAIL_WAKE_REASONS.includes(status?.wake_reason ?? '')
   const choose = (action: () => void) => () => {
     if (permission && !permission.isAllowed()) return
     setMenuOpen(false)
@@ -79,7 +80,8 @@ export function TeamMemberRow({
         </div>
         <span className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{harness}{model ? ` · ${model}` : ''}{effort ? ` · ${effort} effort` : ''}</span>
         <span className="min-w-24 text-sm">{slot.role || 'Unassigned'}</span>
-        <AgentStatusBadges status={status} compact={!(expanded && MAIL_WAKE_REASONS.includes(status?.wake_reason ?? ''))} showToolCatalog />
+        {/* The reason makes the badge group wide. On its own last line it does not move the actions button, or its menu. */}
+        <AgentStatusBadges status={status} compact={!mailGuidance} showToolCatalog className={cn(mailGuidance && 'order-last basis-full')} />
         <div className="relative">
           <Button
             variant="outline"
