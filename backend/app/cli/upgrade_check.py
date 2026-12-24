@@ -5,6 +5,7 @@ import asyncio
 import io
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -19,6 +20,9 @@ async def _run(database: Path | None, env_file: Path | None) -> dict:
     settings = check.read_settings(env_file)
     engine = _read_only_engine(check.database_address(settings, env_file, database))
     try:
+        if engine.dialect.name == "sqlite":
+            # A file that aiosqlite cannot open leaves its thread behind, which can abort Python at the end.
+            sqlite3.connect(f"{engine.url.database}?mode=ro", uri=True).close()
         async with asyncio.timeout(60), engine.connect() as connection:
             rows = await check.read_factory(connection)
     except Exception as exc:
@@ -60,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code)
+    if sys.stdout is None:  # closed by the caller, so nobody reads the answer
+        return 2
     try:
         report = asyncio.run(_run(args.database, args.env_file)) | {"other_check": OTHER_CHECK}
         code = check.exit_code(report)
