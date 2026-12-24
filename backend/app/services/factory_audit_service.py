@@ -85,8 +85,6 @@ SAFE_SNAPSHOT_FIELDS = {
     "team_created_at", "team_display_name", "slot_display_name",
     "issue_number", "pr_number", "issue_type", "artifact", "fact_source", "external_actor_id",
     "event_time_labels", "scope_changed_fields",
-    # #945: the session token on an operator write was not usable, so the write is unattributed (a flag, never the token).
-    "session_invalid",
     # C06/C12: stable non-secret attempt identities and the retry class.
     "attempt", "launch_attempt", "retry_class",
     # A20: native runtime observation results; no argument value is stored.

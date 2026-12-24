@@ -300,13 +300,10 @@ class AgentTeamService:
         leader_ack_max_wait_seconds: int | None | object = _UNSET,
         work_settings: TeamWorkSettings | None = None,
         actor: dict | None = None,
-        session_invalid: bool = False,
     ) -> AgentTeamPresetResponse:
         from app.services import factory_audit_service as _audit
         # #945: the route says how the operator-key write arrived; a direct caller records the plain operator.
         audit_actor = actor or _audit.derive_actor(actor_kind="operator")
-        # The session token was unusable: the event is unattributed and says so (a flag, never the token).
-        audit_snapshot = {"session_invalid": True} if session_invalid else None
         campaign_changes = {}
         if backlog_milestone is not _UNSET:
             campaign_changes["backlog_milestone"] = backlog_milestone
@@ -344,7 +341,7 @@ class AgentTeamService:
             await _audit.record_event(
                 db, event_kind="policy_change", source=TEAM_WORK_SETTINGS_AUDIT_SOURCE,
                 occurred_at=datetime.utcnow(), actor=audit_actor, team_preset_id=preset.id,
-                before_values=before, after_values=after, context_snapshot=audit_snapshot,
+                before_values=before, after_values=after,
                 action_outcome="applied", sanitized_reason="team work settings changed",
             )
         if parent_issue_url is not _UNSET:
@@ -377,7 +374,6 @@ class AgentTeamService:
                 team_preset_id=preset.id,
                 before_values=campaign_before,
                 after_values=campaign_after,
-                context_snapshot=audit_snapshot,
                 sanitized_reason="team campaign change",
                 action_outcome="applied",
                 correlation_id=f"policy:campaign:{preset.id}",
@@ -407,7 +403,6 @@ class AgentTeamService:
                 occurred_at=datetime.utcnow(),
                 actor=audit_actor,
                 team_preset_id=preset.id,
-                context_snapshot=audit_snapshot,
                 before_values={"autonomy_enabled": preset.autonomy_enabled},
                 after_values={"autonomy_enabled": autonomy_enabled},
                 sanitized_reason="team autonomy policy change",
