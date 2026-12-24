@@ -12,12 +12,17 @@ import (
 // transport failure; these reads never change the workboard selection or filters.
 type campaignPanel struct {
 	team          int64
+	name          string // the selected team's name, when the board knows it
 	rows          []factory.CampaignProgress
 	offset        int
 	cancel        context.CancelFunc
 	err           error
 	lastGood, due time.Time
 }
+
+// single says the panel shows one readable campaign, so it has the pane page.
+// Several campaigns, and a team that cannot be read, stay in the list.
+func (p *campaignPanel) single() bool { return len(p.rows) == 1 && p.rows[0].Err == nil }
 
 type campaignResult struct {
 	panel *campaignPanel
@@ -42,8 +47,13 @@ func (m *model) receiveCampaigns(msg campaignResult, now time.Time) {
 		return
 	}
 	p.cancel()
-	p.cancel, p.err = nil, msg.err
-	if msg.err == nil {
+	err := msg.err
+	// The one-campaign page keeps its last reading when the summary read fails.
+	if err == nil && p.single() && len(msg.rows) == 1 && msg.rows[0].Team.ID == p.rows[0].Team.ID {
+		err = msg.rows[0].Err
+	}
+	p.cancel, p.err = nil, err
+	if err == nil {
 		// Retain the first visible team's position if the active roster changed.
 		if p.offset < len(p.rows) {
 			id := p.rows[p.offset].Team.ID
