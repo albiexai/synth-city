@@ -1,11 +1,11 @@
 // Command whatsapp-spike is the throwaway WhatsApp spike (CV-X2a). W1 deletes it.
 //
-// This part has the fake library only, so give -dry. CV-X2a5 adds the phone.
-// README.md has the commands of the trial.
+// README.md says how to run the trial with a phone.
+//
 // The result file holds ids and times. It never holds message text, a phone
 // number or an account id.
 //
-//	go run . -dry -state DIR -send 3              # separate number
+//	go run . -dry -state DIR -send 3              # fake library, no phone
 //	go run . -dry -state DIR -send 3 -own         # the "message yourself" chat
 //	go run . -dry -state DIR -send 3 -twice       # one more, sent twice with one id
 //	go run . -dry -state DIR -send 3 -kill before-send # also: after-send, in-handler
@@ -76,6 +76,7 @@ type library interface {
 	Own() []string // our chat, in each id form
 	NewID() string
 	Send(ctx context.Context, to, id, text string) (time.Time, error)
+	Linked() bool                 // false: Connect would start a new link
 	Unlink(context.Context) error // log out and delete the session
 }
 
@@ -364,12 +365,22 @@ func (s *spike) run(ctx context.Context, count int, twice bool, every time.Durat
 // unlink connects, logs out, then forgets the chosen chat. When the logout
 // fails, every file stays, so that you can try again.
 func (s *spike) unlink(ctx context.Context) error {
+	if !s.lib.Linked() {
+		return errors.New("not linked: nothing to unlink")
+	}
 	if err := s.lib.Connect(ctx); err != nil {
 		return err
 	}
 	if err := s.lib.Unlink(ctx); err != nil {
 		return err
 	}
+	return s.forgetPeer()
+}
+
+// forgetPeer removes the files that name the chosen chat.
+func (s *spike) forgetPeer() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, name := range []string{peerFile, peerFile + ".tmp"} {
 		if err := os.Remove(filepath.Join(s.dir, name)); err != nil && !os.IsNotExist(err) {
 			return err
@@ -392,6 +403,7 @@ func (f *fake) Connect(context.Context) error {
 }
 func (f *fake) Own() []string                { return []string{fakeSelf} }
 func (f *fake) NewID() string                { return fmt.Sprintf("dry-%d", time.Now().UnixNano()) }
+func (f *fake) Linked() bool                 { return true }
 func (f *fake) Unlink(context.Context) error { return nil }
 
 func (f *fake) Send(_ context.Context, to, id, text string) (time.Time, error) {
@@ -405,10 +417,6 @@ func (f *fake) Send(_ context.Context, to, id, text string) (time.Time, error) {
 	f.spike.message(incoming{ID: "group-" + id, Chat: "1@g.us", Group: true, Kind: "text"})
 	return now, nil
 }
-
-// openReal opens the real library. It is nil until CV-X2a5. It must not connect:
-// run calls Connect after the folder is marked.
-var openReal func(ctx context.Context, s *spike, eventBuffer bool) (library, error)
 
 func run(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("whatsapp-spike", flag.ContinueOnError)
@@ -435,9 +443,11 @@ func run(ctx context.Context, args []string) error {
 	if *buffer && *own {
 		return errors.New("-event-buffer is for test accounts only, not for an owner's own number")
 	}
-	// Refuse before the state folder exists.
-	if !*dry && openReal == nil {
-		return errors.New("the real library arrives with CV-X2a5: give -dry")
+	// An unlink needs a session. Without one, the library starts a new link.
+	if *unlink {
+		if _, err := os.Stat(filepath.Join(*dir, sessionFile)); err != nil {
+			return errors.New("no session in this state folder: nothing to unlink")
+		}
 	}
 	// A dry run saves a fake peer. A real run must not find it.
 	if *dry {
