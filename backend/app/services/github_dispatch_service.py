@@ -413,14 +413,27 @@ class GithubDispatchService:
 
     async def _escalate_current_item(
         self, db: AsyncSession, item: GithubWorkItem, identity: tuple,
-        reason: str, note: str | None = None,
+        reason: str, note: str | None = None, *, launch_id: int | None = None,
     ) -> bool:
-        # The conditional no-op takes the item writer lock before the existing
-        # escalation path can persist state or send its notice.
-        if not await self._update_current_item(db, item, identity):
+        """Escalate only the current start. A ``launch_id`` is saved with it.
+
+        The change is committed before its notice. From then on another writer can decide about the item, so a notice
+        that fails must not write the escalation again.
+        """
+        # The conditional update takes the item writer lock before the escalation can persist state.
+        launch_id = item.launch_id if launch_id is None else launch_id
+        if not await self._update_current_item(db, item, identity, launch_id=launch_id):
             return False
-        await self.escalate(db, item, reason, note)
+        owner_may_be_active = item.dispatch_status == "dispatched" and item.owner_slot_id is not None
+        applied = self._apply_escalation(item, reason, note)
         await db.commit()
+        if applied:
+            try:
+                await self._send_escalation_notice(db, item, reason, note, owner_may_be_active=owner_may_be_active)
+                await db.commit()
+            except Exception as error:
+                await recover_session(db, error, discard=True)
+                logger.exception("Failed to send autonomous dispatch escalation notification for item %s", item.id)
         return True
 
     @staticmethod
@@ -1751,14 +1764,11 @@ class GithubDispatchService:
             tmux_target = getattr(launch_item, "tmux_target", None)
             if getattr(launch_item, "block_code", None) == LAUNCH_OUTCOME_UNKNOWN:
                 # The session can be running in this workspace. Keep the lease, as for a launcher that raised.
-                launch_id = getattr(result, "launch_id", None)
-                if await self._update_current_item(db, item, prepared_identity, launch_id=launch_id):
-                    await self.escalate(
-                        db, item, "launch_outcome_unknown",
-                        f"{launch_item.error} Check it before you release the workspace.",
-                    )
-                    item.launch_id = launch_id  # a notice that failed rolled the row back
-                    await db.commit()
+                await self._escalate_current_item(
+                    db, item, prepared_identity, "launch_outcome_unknown",
+                    f"{launch_item.error} Check it before you release the workspace.",
+                    launch_id=getattr(result, "launch_id", None),
+                )
                 continue
             failed = launch_status in _LAUNCH_FAILED_STATUSES
             values = dict(launch_id=getattr(result, "launch_id", None),
@@ -4728,15 +4738,7 @@ class GithubDispatchService:
             # Keep escalation and supersession atomic before the notice can fail.
             await db.commit()
         try:
-            await self._send_escalation_broadcast(
-                db,
-                item,
-                reason,
-                note,
-                owner_may_be_active=owner_may_be_active,
-            )
-            if reason == "dispatch_label_removed":
-                await self._send_label_removed_owner_message(db, item)
+            await self._send_escalation_notice(db, item, reason, note, owner_may_be_active=owner_may_be_active)
         except Exception as caught_error:
             await recover_session(db, caught_error, discard=True)
             logger.exception(
@@ -4884,6 +4886,13 @@ class GithubDispatchService:
             body_markdown=body_markdown,
             payload=payload,
         )
+
+    async def _send_escalation_notice(
+        self, db: AsyncSession, item: GithubWorkItem, reason: str, note: str | None, *, owner_may_be_active: bool,
+    ) -> None:
+        await self._send_escalation_broadcast(db, item, reason, note, owner_may_be_active=owner_may_be_active)
+        if reason == "dispatch_label_removed":
+            await self._send_label_removed_owner_message(db, item)
 
     async def _send_escalation_broadcast(
         self,
