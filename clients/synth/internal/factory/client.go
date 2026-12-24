@@ -146,6 +146,11 @@ var messages = map[string]string{
 	"github_state_invalid":     "The sign-in code is not valid.",
 	"access_denied":            "Sign-in was denied on GitHub.",
 	"not_team_director":        "Read only: you do not direct this team.",
+
+	// Local sign-in's refusals.
+	"local_code_invalid":                  "The code is not valid. Run synth-city sign-in for a new code.",
+	"signin_not_configured":               "Local sign-in is off on this controller.",
+	"local_signin_requires_local_request": "Use localhost on the factory's computer.",
 }
 
 func (e *HTTPError) Error() string {
