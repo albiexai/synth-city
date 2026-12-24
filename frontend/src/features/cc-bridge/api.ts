@@ -1,4 +1,4 @@
-import { apiClient, buildEndpoint, errorFromResponse, notifyApiWrite } from '@/lib/api'
+import { apiClient, assertMaySend, buildEndpoint, errorFromResponse, notifyApiWrite } from '@/lib/api'
 import { API_BASE_URL } from '@/lib/constants'
 import { credentialHeaders, type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 import type { AgentProviderId } from '@/types/providers'
@@ -32,6 +32,7 @@ async function attachmentRequest<T>(
   const { token } = await fetchTerminalToken(target, 'attachment')
   const headers = new Headers(options.headers)
   headers.set('X-Synth-City-Terminal-Token', token)
+  assertMaySend()
   const response = await fetch(`${API_BASE_URL}${endpoint}`, {
     ...options,
     headers,

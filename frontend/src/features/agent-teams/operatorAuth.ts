@@ -1,7 +1,6 @@
 import { useSyncExternalStore } from 'react'
-import { clearSessionStorageValue, migrateBrowserStorage, PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
+import { clearKey, getKey, setKey } from '@/lib/pageCredential'
 
-const OPERATOR_TOKEN_KEY = PRODUCT_STORAGE_KEYS.operator
 // Sent on this window whenever the key is stored or cleared, so a control that shows only with a key can follow it.
 const OPERATOR_TOKEN_EVENT = 'synth-city:operator-token'
 
@@ -32,22 +31,7 @@ export function isOperatorTokenRequired(error: unknown): error is OperatorTokenR
   return error instanceof OperatorTokenRequiredError
 }
 
-function storage(): Storage | null {
-  migrateBrowserStorage()
-  try {
-    return typeof window === 'undefined' ? null : window.sessionStorage
-  } catch {
-    return null
-  }
-}
-
-export function getOperatorToken(): string | null {
-  try {
-    return storage()?.getItem(OPERATOR_TOKEN_KEY)?.trim() || null
-  } catch {
-    return null
-  }
-}
+export const getOperatorToken = getKey
 
 export function setOperatorToken(token: string): void {
   const normalized = token.trim()
@@ -55,19 +39,9 @@ export function setOperatorToken(token: string): void {
     clearOperatorToken()
     return
   }
-  try {
-    storage()?.setItem(OPERATOR_TOKEN_KEY, normalized)
-  } catch {
-    return
-  }
-  announce()
+  if (setKey(normalized)) announce()
 }
 
 export function clearOperatorToken(): void {
-  try {
-    clearSessionStorageValue('operator')
-  } catch {
-    return
-  }
-  announce()
+  if (clearKey()) announce()
 }

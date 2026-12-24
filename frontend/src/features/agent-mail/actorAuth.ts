@@ -1,6 +1,6 @@
 import { API_BASE_URL } from '@/lib/constants'
 import { ApiHttpError, apiFetch, isSigningOut, notifyApiWrite, SIGNING_OUT_EVENT, SIGNIN_REQUIRED_EVENT } from '@/lib/api'
-import { getUserSession } from '@/lib/authHeaders'
+import { getUserSession, maySend } from '@/lib/pageCredential'
 import { clearSessionStorageValue, migrateBrowserStorage, PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 
 const KEY_STORAGE_KEY = PRODUCT_STORAGE_KEYS.actorKey
@@ -112,7 +112,7 @@ export async function actorFetch<T>(path: string, init?: RequestInit, assertCanS
   }
   const actor = browserActor
   const assertCurrent = () => {
-    if (getUserSession() !== session || browserActor !== actor || isSigningOut()) {
+    if (getUserSession() !== session || browserActor !== actor || isSigningOut() || !maySend()) {
       throw new Error('The signed-in session changed. Reopen Agent Mail and try again.')
     }
   }
