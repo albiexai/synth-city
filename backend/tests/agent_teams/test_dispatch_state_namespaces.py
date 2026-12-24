@@ -40,6 +40,7 @@ PENDING_REASONS = frozenset(
         "queued_auth_mode_unresolved",
         "no_eligible_owner",
         "difficulty_above_tier",
+        "workspace_not_released",
     }
 )
 EXPECTED_DISPATCH_STATUSES = frozenset(
@@ -346,6 +347,32 @@ def _app_writes() -> list[Write]:
     return writes
 
 
+def _declared_value(field: str, value: ast.expr) -> str | None:
+    namespace = {
+        "dispatch_status": DISPATCH_STATUSES,
+        "escalation_reason": ESCALATION_REASONS | {None},
+        # Existing routing refusal; PR2 queues use PENDING_REASONS.
+        "pending_reason": PENDING_REASONS | {None, "leader_unavailable"},
+    }[field]
+    assert isinstance(value, ast.Constant), (field, ast.dump(value))
+    assert value.value in namespace, (field, value.value)
+    return value.value
+
+
+def _release_payload_writes(source: str) -> list[Write]:
+    """release_unstarted forwards `then` to the item, so each caller must spell it out in declared literals."""
+    writes: list[Write] = []
+    for node in ast.walk(ast.parse(source)):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "release_unstarted"):
+            continue
+        [then] = [keyword.value for keyword in node.keywords if keyword.arg == "then"]
+        assert isinstance(then, ast.Call) and isinstance(then.func, ast.Name) and then.func.id == "dict"
+        assert not then.args and all(entry.arg is not None for entry in then.keywords)
+        writes.extend(Write(Path("then"), node.lineno, entry.arg, _declared_value(entry.arg, entry.value), "then")
+                      for entry in then.keywords if entry.arg in _FIELDS)
+    return writes
+
+
 def _guarded_dispatch_write_lines(source: str | None = None) -> tuple[set[int], list[Write]]:
     """Check each payload before allowing the conditional SQL forwarding helper.
 
@@ -374,17 +401,9 @@ def _guarded_dispatch_write_lines(source: str | None = None) -> tuple[set[int], 
         if field not in _FIELDS:
             return
         choices = [value.body, value.orelse] if isinstance(value, ast.IfExp) else [value]
-        namespace = {
-            "dispatch_status": DISPATCH_STATUSES,
-            "escalation_reason": ESCALATION_REASONS | {None},
-            # Existing routing refusal; PR2 queues use PENDING_REASONS.
-            "pending_reason": PENDING_REASONS | {None, "leader_unavailable"},
-        }[field]
         for choice in choices:
-            assert isinstance(choice, ast.Constant), (field, ast.dump(choice))
-            assert choice.value in namespace, (field, choice.value)
             payload_writes.append(Write(Path("services/github_dispatch_service.py"),
-                                        choice.lineno, field, choice.value, "guarded_payload"))
+                                        choice.lineno, field, _declared_value(field, choice), "guarded_payload"))
 
     for method in methods:
         for node in ast.walk(method):
@@ -526,6 +545,12 @@ def test_whole_tree_writers_stay_inside_declared_namespaces():
     writes = _app_writes()
     guarded_lines, payload_writes = _guarded_dispatch_write_lines()
     writes.extend(payload_writes)
+    release_writes = [write for path in APP_ROOT.rglob("*.py") for write in _release_payload_writes(path.read_text())]
+    assert release_writes
+    writes.extend(release_writes)
+    forwarded = [write for write in writes if write.form == "values_splat"
+                 and write.path.as_posix() == "services/unstarted_release.py"]
+    assert len(forwarded) == 1
     forbidden = [
         write
         for write in writes
@@ -542,6 +567,7 @@ def test_whole_tree_writers_stay_inside_declared_namespaces():
         }
         and not (write.path.as_posix() == "services/github_dispatch_service.py"
                  and write.line in guarded_lines)
+        and write not in forwarded
     ]
     assert forbidden == []
 
@@ -653,6 +679,13 @@ def test_guarded_payload_audit_rejects_unknown_states_and_mappings(cases):
         assert changed != source
         with pytest.raises(AssertionError):
             _guarded_dispatch_write_lines(changed)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("then", ['dict(pending_reason="invented")', "dict(dispatch_status=status)", "values"])
+def test_release_payload_audit_rejects_unknown_states_and_mappings(then):
+    with pytest.raises(AssertionError):
+        _release_payload_writes(f"release_unstarted(db, scope, reservation, then={then})")
 
 
 @pytest.mark.invariant
