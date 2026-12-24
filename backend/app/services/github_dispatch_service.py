@@ -1727,6 +1727,7 @@ class GithubDispatchService:
                 else:
                     current = await self._escalate_current_item(db, item, prepared_identity, "plan_blocked")
                 if current:
+                    note = None
                     try:
                         await github_workspace_service.force_release_acquisition(
                             db, actor_kind="scheduler", actor_scheduler="github_dispatch_scheduler",
@@ -1734,7 +1735,10 @@ class GithubDispatchService:
                             expected_leased_at=acquisition[2], lease_token=acquisition[3],
                         )
                     except GithubWorkspaceCredentialRevokeError as exc:
-                        item.status_note = str(exc)
+                        note = str(exc)
+                    # A release that was refused rolled back and expired every loaded row. The next item needs them.
+                    await recover_session(db, error, discard=True)
+                    item.status_note = note or item.status_note
                 await db.commit()
                 continue
             except Exception as error:
