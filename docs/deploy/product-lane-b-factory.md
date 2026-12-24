@@ -30,6 +30,15 @@ Root state/manifest: `/opt/claude-deck-product/state/`. Shared dependency ledger
 
 The scripts and unit files beside this document are the installed operational source, not an unattended installer. Never check in `.env`, auth files, capability tokens, or private logs. Controller upgrades are a separate operation.
 
+## With required sign-in
+
+`productctl`, `product-supervisor` and `team-supervisor` keep reading `OPERATOR_TOKEN` from the protected settings file, inside their own process. They ask `/health` whether the controller runs, which needs no key.
+
+- Without a usable key they say so. `productctl` stops. A supervisor of an armed team freezes the team's agent processes and records `operator_key_unavailable`, with autonomy not verified off. A supervisor of an unarmed team only records the problem.
+- To sign in to the web app, run `productctl sign-in` with `sudo`. It runs the sign-in command as `deckproductctl` for the factory's port and shows a one-time link and code on your terminal. Do not pipe or log that output.
+
+Install the updated helpers from `scripts/product-factory/` together with the controller.
+
 ## Restricted workspace trust helper
 
 [#1262](https://github.com/albiexai/synth-city/issues/1262) adds the dedicated factory's first `agent-config` helper. It accepts one JSON request on standard input with `operation` set to `folder_trust`, `provider` set to `codex-cli` or `claude-code`, and `folder` set to a directory under the factory work root. The controller runs the helper as `deckproduct`. The helper takes zero command-line arguments and writes one JSON result.

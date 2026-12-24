@@ -70,6 +70,9 @@ For quick curl-based command API checks against a running backend:
 bash backend/test_commands_api.sh
 ```
 
+With sign-in on, or when the backend has an operator key, give that key in a file with mode 600: add `--operator-token-file <file>`. `BASE_URL` selects
+another backend. `scripts/e2e-agent-mail-same-repo-codex.sh` takes the same option.
+
 ### Frontend (`frontend/`)
 
 Install locked test dependencies with `npm ci` before running tests:

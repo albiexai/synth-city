@@ -8,7 +8,7 @@ v4.7  Milestone   active                                                release-
 ╭ Progress ────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ 15%  done   27 of 175 issues                                                                At this pace: Sat 26 Dec │
 │ █████████████████▓▓▓▓!▒▒▒▒▒▒▒░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ │
-│ █ 27 delivered   ▓ 5 under way   ! 2 need you   ▒ 11 queued   ░ 130 not started                                      │
+│ █ 27 delivered   ▓ 5 under way   ! 2 need attention   ▒ 11 queued   ░ 130 not started                                │
 │ 17 closed without delivery, not counted                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Under way · 5 ──────────────────────────────────────────────────────╮ ╭ Next · 11 ───────────────────────────────────╮
@@ -25,9 +25,9 @@ v4.7  Milestone   active                                                release-
 ╰─────────────────────────────────────────────────────────────────────╯ │ 11  #2664  [SI-B2] Upgrade notes             │
 ╭ Just delivered ─────────────────────────────────────────────────────╮ ╰──────────────────────────────────────────────╯
 │ 39 min  ✓ [DP-D7c] Release an unstarted reservation in one step     │ ╭ Not started · 130 ───────────────────────────╮
-│ 49 min  ✓ PostgreSQL: starting a campaign fails, because an old row…│ │ v47-core     72  ███████████████████████████ │
-│    1 h  ✓ [DP-C2a] One job reads campaigns, and today's page shows …│ │ v47-general  37  █████████████               │
-╰─────────────────────────────────────────────────────────────────────╯ │ Other        21  ███████                     │
+│ 49 min  ✓ PostgreSQL: starting a campaign fails, because an old row…│ │ core     72  ███████████████████████████████ │
+│    1 h  ✓ [DP-C2a] One job reads campaigns, and today's page shows …│ │ general  37  ███████████████                 │
+╰─────────────────────────────────────────────────────────────────────╯ │ Other    21  █████████                       │
                                                                         ╰──────────────────────────────────────────────╯
 
 

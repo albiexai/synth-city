@@ -9,11 +9,17 @@
 # - tmux, codex, curl, jq
 #
 # Usage:
-#   scripts/e2e-agent-mail-same-repo-codex.sh [/absolute/repo/path]
+#   scripts/e2e-agent-mail-same-repo-codex.sh [--operator-token-file FILE] [/absolute/repo/path]
+#
+# With sign-in on, give a file (mode 600) that holds the operator key.
 #
 # Set KEEP_E2E_SESSIONS=1 to preserve tmux sessions and the Agent Team preset.
 
 set -euo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/operator-token.sh"
+take_operator_token_file "$@" || exit 2
+set -- ${script_arguments[@]+"${script_arguments[@]}"}
 
 DECK_URL="${DECK_URL:-http://127.0.0.1:8000}"
 REPO_PATH="${1:-$(pwd)}"
@@ -50,11 +56,11 @@ api() {
   local path="$2"
   local body="${3:-}"
   if [ -n "$body" ]; then
-    curl -fsS -X "$method" "${DECK_URL%/}/api/v1${path}" \
+    operator_curl -fsS -X "$method" "${DECK_URL%/}/api/v1${path}" \
       -H 'Content-Type: application/json' \
       --data-binary "$body"
   else
-    curl -fsS -X "$method" "${DECK_URL%/}/api/v1${path}"
+    operator_curl -fsS -X "$method" "${DECK_URL%/}/api/v1${path}"
   fi
 }
 
@@ -203,6 +209,10 @@ fi
 REPO_PATH="$(cd "$REPO_PATH" && pwd -P)"
 
 curl -fsS "${DECK_URL%/}/health" >/dev/null
+if [[ -n $operator_token_file ]]; then
+  read_operator_token "$operator_token_file" "$DECK_URL" || exit 2
+fi
+require_operator_token_when_signin_is_on "${DECK_URL%/}" || exit 2
 
 echo "Creating temporary Agent Team: $PRESET_NAME"
 payload="$(
