@@ -24,6 +24,7 @@ function Note({ row }: { row: SettingRow }) {
       </span>
     )
   }
+  if (row.forced_by) return <span className="text-xs text-muted-foreground">Forced to true by {row.forced_by}</span>
   return row.secret ? <span className="text-xs text-muted-foreground">Secret: only whether it is set</span> : null
 }
 

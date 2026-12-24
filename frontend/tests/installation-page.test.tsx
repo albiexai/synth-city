@@ -248,6 +248,13 @@ describe("Settings in force", () => { // invariant
     expect(screen.getByText(/Showing 1 of 4 settings/)).toBeInTheDocument();
   });
 
+  it("says which setting forces a value", async () => {
+    open({ settings: { ...SETTINGS, rows: [
+      { ...SETTINGS.rows[1], name: "mail_capability_tokens_required", is_set: true, forced_by: "SIGNIN_REQUIRED" },
+    ] } }, "/installation?tab=settings");
+    expect(await screen.findByText("Forced to true by SIGNIN_REQUIRED")).toBeInTheDocument();
+  });
+
   // #2129: the server decides who may see the code and when. The page shows what it is given, and nothing else.
   describe("Connect a phone", () => {
     const PAYLOAD = "synth-city://factory?url=https%3A%2F%2Ffactory.invalid&id=7d444840-9dc0-4f2e-8d6a-1b3f5c9e0a11&v=1";

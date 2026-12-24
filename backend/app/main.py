@@ -34,7 +34,7 @@ from app.services.campaign_finish_service import poller as campaign_finish_polle
 from app.services.campaign_snapshot_service import stop_live_snapshot_reads
 from app.services.test_instance_campaign_service import test_instance_campaign_poller
 from app.services.supervisor_caller import supervisor_header_gate
-from app.services.user_sessions import missing_signin_settings, signin_enabled
+from app.services.user_sessions import signin_enabled, unusable_github_settings
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +56,7 @@ async def lifespan(app: FastAPI):
     warn_ignored_github_api_base(settings)
     history = GithubRateLimitHistory(AsyncSessionLocal)
     async with AsyncExitStack() as cleanup:
-        missing = missing_signin_settings()
+        missing = unusable_github_settings()
         if missing:
             logger.warning("GitHub sign-in is off. Missing or disabled settings: %s", ", ".join(missing))
         access_log = logging.getLogger("uvicorn.access")

@@ -49,6 +49,8 @@ export interface SettingRow {
   restart_needed: boolean
   pending_value: string | null
   pending_change: boolean
+  /** The setting that decides this value, whatever .env says. */
+  forced_by?: string
 }
 
 export interface InstallationSettings {
