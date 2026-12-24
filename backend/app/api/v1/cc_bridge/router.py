@@ -21,8 +21,10 @@ from app.services.user_sessions import signin_enabled
 from app.services.cc_bridge.discovery import discover_cc_sessions, capture_pane_preview
 from app.services.cc_bridge.pty_relay import PtyRelay
 from app.services.bridge_terminal_tokens import (
+    LOCAL_REQUEST_REQUIRED,
     TERMINAL_PROTOCOL_PREFIX,
     TerminalTokenStore,
+    refused_as_not_local,
     token_from_protocol_header,
 )
 
@@ -120,6 +122,9 @@ async def session_terminal(
     grant = _terminal_tokens.consume_grant(token, target, mode) if mode in ("readonly", "interactive") else None
     if grant is None:
         await websocket.close(code=access_revocation.AUTHORITY_ENDED, reason="Invalid or expired token")
+        return
+    if refused_as_not_local(grant.principal, websocket):
+        await websocket.close(code=4403, reason=LOCAL_REQUEST_REQUIRED)
         return
 
     read_only = mode != "interactive"
