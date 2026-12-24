@@ -77,7 +77,7 @@ func TestCampaignPageTabs(t *testing.T) {
 	}
 	// The footer drops hints from the right and keeps Esc.
 	s.campaigns.offset = 11 // a tab with no list to select; the loop above ends on a random tab
-	for width, want := range map[int]string{48: "←/→ campaign  r reload  Esc back", 30: "←/→ campaign  Esc back", 12: "Esc back"} {
+	for width, want := range map[int]string{48: "←/→ campaign  r reload  ? help  Esc back", 30: "←/→ campaign  Esc back", 12: "Esc back"} {
 		s.Width = width
 		lines := strings.Split(render(s), "\n")
 		if got := strings.TrimSpace(lines[len(lines)-1]); got != want {

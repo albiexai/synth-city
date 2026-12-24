@@ -34,6 +34,18 @@ type campaignPanel struct {
 	needsRead    time.Time
 	needsErr     error
 	sel          campaignSelection
+	open         *campaignOpen // the read that a key asked for
+	note         string        // why the last key opened nothing
+}
+
+// stop drops the reads that are running. Their late answers are ignored.
+func (p *campaignPanel) stop() {
+	if p.cancel != nil {
+		p.cancel()
+		p.cancel = nil
+		p.ticket++
+	}
+	p.dropOpen()
 }
 
 // paged says the panel draws the pane page: one campaign with a reading, or
@@ -107,10 +119,7 @@ func (m *model) showCampaign(step int) tea.Cmd {
 	if next == p.offset {
 		return nil
 	}
-	if p.cancel != nil {
-		p.cancel()
-		p.cancel = nil
-	}
+	p.stop()
 	p.offset, p.sel = next, campaignSelection{}
 	p.work, p.workTotal, p.workOf, p.workRead, p.workErr = nil, 0, 0, time.Time{}, nil
 	p.needs, p.needsPartial, p.needsOf, p.needsRead, p.needsErr = nil, false, 0, time.Time{}, nil
@@ -179,14 +188,26 @@ func (m *model) receiveCampaigns(msg campaignResult, now time.Time) {
 }
 
 func (m *model) closeCampaigns() {
-	if p := m.campaigns; p != nil && p.cancel != nil {
-		p.cancel()
+	if p := m.campaigns; p != nil {
+		p.stop()
 	}
 	m.campaigns = nil
 }
 
-func (m *model) campaignKey(key string) tea.Cmd {
+func (m *model) campaignKey(key string, now time.Time) tea.Cmd {
+	if m.help {
+		if key == "?" {
+			m.help, m.helpScroll = false, 0
+			return nil
+		}
+		return m.helpKey(key, now)
+	}
+	m.campaigns.dropOpen()
 	switch key {
+	case "?":
+		m.help, m.helpScroll = true, 0
+	case "enter", "i", "D", "L", "o":
+		return m.openRow(key, now)
 	case "esc", "p":
 		m.closeCampaigns()
 	case "r":

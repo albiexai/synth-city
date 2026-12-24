@@ -142,6 +142,9 @@ type returnPoint struct {
 	details bool // the Details pane was open before the jump
 	full    bool // a pane filled the screen before the jump
 	focus   int  // the pane that had focus, or focusList
+	// A jump from the campaign page keeps the page, and all the panes of the board.
+	page  *campaignPanel
+	panes paneSet
 }
 
 type bookmark struct {
@@ -515,6 +518,9 @@ func (m *model) back(now time.Time) tea.Cmd {
 		rp := m.returns[n-1]
 		m.returns[n-1] = returnPoint{}
 		m.returns = m.returns[:n-1]
+		if rp.page != nil {
+			return m.backToCampaigns(rp, now)
+		}
 		m.selected = rp.sel
 		m.paneScroll = [paneKinds]int{}
 		if rp.overlay {
@@ -668,7 +674,7 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 		return m.overviewKey(key, now)
 	}
 	if m.campaigns != nil {
-		return m.campaignKey(key)
+		return m.campaignKey(key, now)
 	}
 	if m.inbox != nil && !m.overlayHidden {
 		return m.inboxKey(key, now)
@@ -739,6 +745,7 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 			return m.openOverview(now)
 		}
 	case "p":
+		m.takeOverlay() // a new page ends the way back to an old one
 		m.campaigns = &campaignPanel{team: m.query.Team, name: m.teamName}
 		return m.readCampaigns()
 	case "i", "o", "y":
@@ -801,6 +808,12 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 		}
 		// d and Enter show or hide the Details pane.
 		if m.panes.open[paneDetails] {
+			if i := m.campaignReturn(); i >= 0 {
+				rp := m.returns[i]
+				clear(m.returns[i:])
+				m.returns = m.returns[:i]
+				return m.backToCampaigns(rp, now)
+			}
 			m.closeDetails()
 			return nil
 		}
@@ -957,8 +970,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.quitting || m.switchFactory {
 			return m, cmd
 		}
+	case campaignFound:
+		cmd = m.receiveFound(msg, now)
 	case issueLinkNotice:
-		if msg.reader == nil {
+		if msg.reader == nil && m.campaigns != nil {
+			m.campaigns.note = msg.text // the page shows its notices in its footer
+		} else if msg.reader == nil {
 			m.notice(msg.text, now)
 		} else if m.issue == msg.reader {
 			m.issue.linkNotice = msg.text
