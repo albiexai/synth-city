@@ -1,6 +1,7 @@
 """The chat classifier, over the screens that CV-X1b captured from the real harnesses (CV-R3, #2744)."""
 import json
 import re
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -51,6 +52,13 @@ def rules(lines: list[str]) -> list[int]:
     return [i for i, line in enumerate(lines) if re.search(r"(^|m)─{20,}", line)][-2:]
 
 
+def in_width(shown: str, width: int) -> str:
+    """A simulation of a narrower terminal, without colours. No real terminal below 80 columns was captured."""
+    plain = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]", "", shown)
+    return "\n".join(part for line in plain.rstrip("\n").split("\n") for part in (
+        ["─" * width] if re.fullmatch("─{20,}", line) else textwrap.wrap(line, width, subsequent_indent="  ") or [""]))
+
+
 def above_line(provider: str, name: str, added: list[str]) -> str:
     """The capture with more lines directly above its input line."""
     lines = lines_of(provider, name)
@@ -81,6 +89,7 @@ def test_unknown_screen_is_never_empty(provider):
         "other program": "user@host:~$ ",
         "too long": screen(provider, "idle-80x24") + " " * 70000,
         "other glyph": "\n".join(lines).replace(GLYPH[provider][0], ">"),
+        "narrower than any measured terminal": "\n".join(lines).replace("─" * 80, "─" * 79),
         "rules of different length": "\n".join(lines[:top] + [lines[top] + "─"] + lines[top + 1:]),
         "text below that is not a status line": "\n".join([*lines, "user@host:~$ "]),
         "too many lines below": "\n".join([*lines, "  a", "  b", "  c"]),
@@ -173,6 +182,28 @@ def test_matching_label_under_a_prompt_does_not_match():
     shown = screen("claude-code", "prompt-over-pasted-text-lead100")
     covered = re.sub(r"Send or clear your message[^\x1b]*", "/add-dir  Add a working directory", shown)
     assert covered != shown and read_chat_screen("claude-code", covered).kind == "prompt"
+
+
+def test_plan_prompt_in_a_narrow_terminal_is_not_missed():
+    """The only sign of this prompt is one long line. In a narrow terminal it takes two rows."""
+    shown = screen("claude-code", "plan_approval-one_line-header-pasted")
+    for width in range(20, 120):
+        narrow = in_width(shown, width)
+        assert read_chat_screen("claude-code", narrow).kind == ("unknown" if width < 80 else "prompt"), width
+        assert not box_holds("claude-code", narrow, HELLO, line_was_empty=True), width
+
+
+@pytest.mark.parametrize("sign", ["Send or clear your message to answer", "esc to cancel"])
+def test_one_sign_left_of_a_prompt_is_enough(sign):
+    """A low terminal can cut off the top of a prompt. Both screens are made from real captures."""
+    if sign == "esc to cancel":  # no capture has this line above an active input line
+        shown = above_line("claude-code", "idle-one_line-header-pasted", [" tab to amend · esc to cancel", ""])
+    else:
+        lines = lines_of("claude-code", "edit_permission-one_line-header-pasted")
+        shown = "\n".join(lines[next(i for i, line in enumerate(lines) if "1. Yes" in line) + 1:])
+    assert sign in shown and "1. Yes" not in shown
+    assert read_chat_screen("claude-code", shown).kind == "prompt"
+    assert not box_holds("claude-code", shown, HELLO, line_was_empty=True)
 
 
 @BOTH
