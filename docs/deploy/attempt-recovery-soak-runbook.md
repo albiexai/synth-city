@@ -59,6 +59,8 @@ and hashes only; never record credentials or lease material.
    scripts/attempt-recovery-preflight.sh http://127.0.0.1:8000 2 1 23
    ```
 
+   With sign-in on, add `--operator-token-file <file>`: a file with mode 600 that holds the operator key.
+
    On re-entry with continuation already on, this script intentionally refuses
    the policy state. Repeat its identity, session, scope, item, and Bridge reads
    without writes and record that substitution in the soak log.

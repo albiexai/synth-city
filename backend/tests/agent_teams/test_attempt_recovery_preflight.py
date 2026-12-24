@@ -189,6 +189,8 @@ def _run_preflight(
     bridge_sessions: dict[str, object] | None = None,
     *,
     authenticated: bool = False,
+    signin: bool | None = None,
+    key_mode: int = 0o600,
 ) -> subprocess.CompletedProcess[str]:
     fixture_dir, _ = _fixtures(tmp_path)
     (fixture_dir / "team.json").write_text(json.dumps(team))
@@ -197,6 +199,8 @@ def _run_preflight(
         (fixture_dir / "protected-health.json").write_text(json.dumps({"status": "ok", "version": "2.0.1"}))
     if bridge_sessions is not None:
         (fixture_dir / "bridge-sessions.json").write_text(json.dumps(bridge_sessions))
+    signin = authenticated if signin is None else signin
+    (fixture_dir / "auth-status.json").write_text(json.dumps({"signin_enabled": signin}, separators=(",", ":")))
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir(parents=True)
     curl = fake_bin / "curl"
@@ -215,6 +219,7 @@ case "$url" in
   */github-work-items*) file=items.json ;;
   */github-scopes*) file=scopes.json ;;
   */presets/2) file=preset.json ;;
+  */api/v1/auth/status) file=auth-status.json ;;
   */api/v1/health) file=protected-health.json ;;
   */health) file=health.json ;;
   *) exit 22 ;;
@@ -226,11 +231,18 @@ cat "$PREFLIGHT_FIXTURE_DIR/$file"
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}:{env['PATH']}"
     env["PREFLIGHT_FIXTURE_DIR"] = str(fixture_dir)
+    env.pop("SYNTH_CITY_OPERATOR_TOKEN", None)
+    key_arguments: list[str] = []
     if authenticated:
         env["PREFLIGHT_AUTHENTICATED"] = "yes"
-        env["SYNTH_CITY_OPERATOR_TOKEN"] = "fixture-operator-key"
+        key_file = tmp_path / "operator-key"
+        key_file.write_text("fixture-operator-key\n")
+        key_file.chmod(key_mode)
+        key_arguments = ["--operator-token-file", str(key_file)]
+    elif signin:
+        env["SYNTH_CITY_OPERATOR_TOKEN"] = "fixture-operator-key"  # no longer read
     return subprocess.run(
-        [str(PREFLIGHT), "http://127.0.0.1:8000", "2", "1", "23"],
+        [str(PREFLIGHT), *key_arguments, "http://127.0.0.1:8000", "2", "1", "23"],
         cwd=REPO_ROOT,
         env=env,
         text=True,
@@ -246,6 +258,19 @@ def test_preflight_sends_operator_key_on_reads_and_uses_protected_health_details
     assert result.returncode == 0, result.stderr
     assert "fixture-operator-key" not in result.stdout
     assert "2.0.1" in result.stdout
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("given", ["environment only", "file open to others"])
+def test_preflight_with_sign_in_on_takes_the_key_only_from_a_protected_file(tmp_path: Path, given: str) -> None:
+    _, team = _fixtures(tmp_path / "source")
+    with_file = given == "file open to others"
+
+    result = _run_preflight(tmp_path / "run", team, authenticated=with_file, signin=True, key_mode=0o644)
+
+    assert result.returncode == 64 and result.stdout == ""
+    assert ("mode 600" if with_file else "--operator-token-file") in result.stderr
+    assert "fixture-operator-key" not in result.stderr
 
 
 def test_preflight_counts_one_physical_agent_not_mcp_and_hook_rows(tmp_path: Path) -> None:

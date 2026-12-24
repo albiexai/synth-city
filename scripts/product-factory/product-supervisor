@@ -1,13 +1,26 @@
 #!/usr/bin/python3
 """Pause this product factory on recognised safety notices; never retry or change roster."""
-import datetime,json,pathlib,re,sqlite3,subprocess,urllib.request,urllib.error,os,signal,tempfile
+import datetime,json,pathlib,re,sqlite3,subprocess,sys,urllib.request,urllib.error,urllib.parse,os,signal,tempfile
 BASE=pathlib.Path('/opt/albiex-synth-city-product'); OPS=pathlib.Path('/home/deckproductctl/work/operations'); STATE=BASE/'state'; API='http://127.0.0.1:8011/api/v1'
 RULES={'cybersecurity_notice':re.compile(r'this content was flagged for possible cybersecurity risk',re.I),'cyber_authorization_notice':re.compile(r'to get authorized for security work.{0,100}trusted access for cyber',re.I|re.S),'cyber_safety_error':re.compile(r'cyber(?:security)?[_ -](?:safety[_ -])?(?:block(?:ed)?|restriction|content[_ -]filter)|content_policy_violation|safety[_ -]check[_ -]failed',re.I)}
 def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+class OperatorKeyUnavailable(Exception):
+ """The settings file gives no operator key that the controller accepts. The message never holds it."""
 def request(method,path,body=None):
- cfg=dict(l.split('=',1) for l in (BASE/'controller/backend/.env').read_text().splitlines() if '=' in l)
- req=urllib.request.Request(API+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={'Content-Type':'application/json','X-Synth-City-Operator-Token':cfg['OPERATOR_TOKEN']})
- with urllib.request.urlopen(req,timeout=8) as r:return json.load(r)
+ source=BASE/'controller/backend/.env'
+ try:cfg=dict(l.split('=',1) for l in source.read_text().splitlines() if '=' in l)
+ except OSError:cfg={}
+ key=cfg.get('OPERATOR_TOKEN','')
+ if not key.strip():raise OperatorKeyUnavailable(f'There is no operator key in {source}. Set OPERATOR_TOKEN there.')
+ req=urllib.request.Request(API+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={'Content-Type':'application/json','X-Synth-City-Operator-Token':key})
+ try:
+  with urllib.request.urlopen(req,timeout=8) as r:return json.load(r)
+ except urllib.error.HTTPError as exc:
+  if exc.code!=401:raise
+  raise OperatorKeyUnavailable(f'The controller refused the operator key from {source}.') from None
+def health():
+ """Is the controller running? This needs no key."""
+ with urllib.request.urlopen(urllib.parse.urljoin(API,'/health'),timeout=8) as r:r.read()
 def match(text):
  for key,pattern in RULES.items():
   if pattern.search(text):return key
@@ -92,11 +105,13 @@ def tick():
   try:request('PATCH','/agent-teams/presets/1',{'autonomy_enabled':False})
   except Exception:pass
   state['last_tick']=now();state['mode']='WAITING_FOR_USER';save(statefile,state);return
- try:preset=request('GET','/agent-teams/presets/1')
- except Exception:
-  # A known armed state or an arming marker must fail closed on controller loss.
-  if state.get('autonomy_enabled') or (STATE/'arming-requested').exists():pause('controller_unavailable')
-  state['last_tick']=now();state['mode']='CONTROLLER_UNAVAILABLE';save(statefile,state);return
+ try:health();preset=request('GET','/agent-teams/presets/1')
+ except Exception as exc:
+  no_key=isinstance(exc,OperatorKeyUnavailable)
+  if no_key:print(exc,file=sys.stderr,flush=True)
+  # A known armed state or an arming marker must fail closed on controller loss or without a usable key.
+  if state.get('autonomy_enabled') or (STATE/'arming-requested').exists():pause('operator_key_unavailable' if no_key else 'controller_unavailable')
+  state['last_tick']=now();state['mode']='OPERATOR_KEY_UNAVAILABLE' if no_key else 'CONTROLLER_UNAVAILABLE';save(statefile,state);return
  state['autonomy_enabled']=bool(preset['autonomy_enabled'])
  if state['autonomy_enabled']:
   try:
