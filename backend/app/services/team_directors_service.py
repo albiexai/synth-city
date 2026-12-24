@@ -9,12 +9,13 @@ from sqlalchemy.orm import aliased
 
 from app.models.database import (
     AgentTeamPreset, FactoryAuditEvent, FactorySupervisorBinding, FactoryUser, MailExternalActor, TeamDirector,
+    UserSession,
 )
 from app.services import access_revocation
 from app.services.factory_audit_service import derive_actor, record_event
 from app.services.github_client import GithubUserProfile
 from app.services.supervisor_ownership import unbind_teams_no_longer_directed
-from app.services.user_sessions import revoke_user_sessions
+from app.services.user_sessions import SESSION_END_COLUMNS, revoke_user_sessions, session_has_ended
 
 if TYPE_CHECKING:
     from app.services.principal import Principal
@@ -86,6 +87,56 @@ async def retire_stale_browser_actors(
     await db.execute(statement.values(
         revoked_at=now, revoked_by=_BROWSER_ACTOR_ADMISSION_RETIREMENT,
     ).execution_options(synchronize_session=False))
+
+
+async def end_all_access(
+    db: AsyncSession, user_id: int, *, reason: str, keep_session_id: int | None = None,
+) -> int:
+    """End every session, browser Mail credential and live terminal of one active user. Return the ended sessions.
+
+    The caller commits and writes the audit event. ``keep_session_id`` stays signed in, but its browser Mail
+    credential ends too, and the tab makes a new one.
+    """
+    from app.services.local_signin import delete_local_codes
+
+    await serialize_policy_write(db)
+    # First, because it locks the user's row: a sign-in that has not committed yet is then revoked below or comes later.
+    is_bootstrap = await db.scalar(
+        update(FactoryUser).where(FactoryUser.id == user_id, FactoryUser.removed_at.is_(None))
+        .values(browser_actor_admission=FactoryUser.browser_actor_admission + 1).returning(FactoryUser.is_bootstrap)
+    )
+    if is_bootstrap is None:
+        raise UserPolicyError(404, "User not found")
+    ended = await revoke_user_sessions(db, user_id, reason=reason, keep_session_id=keep_session_id)
+    await retire_stale_browser_actors(db, user_id, datetime.utcnow())
+    if is_bootstrap:
+        await delete_local_codes(db)
+    access_revocation.recheck_after_commit(db, user_id=user_id)
+    return ended
+
+
+async def sign_out_everywhere(db: AsyncSession, principal: "Principal") -> int:
+    """End all access of the caller's own user, and commit."""
+    # Finish the authentication write first. Its session row must not stay locked while this waits for the policy lock.
+    await db.commit()
+    await serialize_policy_write(db)
+    if principal.session_id is not None:
+        # This request can have waited. An ended session must not end one that the person made after it. The locks keep
+        # a sign-out and a sign-in out until the commit: the user's row first, then the session, as a Mail send does.
+        await db.execute(select(FactoryUser.id).where(FactoryUser.id == principal.user_id).with_for_update(key_share=True))
+        session = (await db.execute(
+            select(*SESSION_END_COLUMNS).where(UserSession.id == principal.session_id).with_for_update(key_share=True)
+        )).one_or_none()
+        if session is None or session_has_ended(session, datetime.utcnow()):
+            raise UserPolicyError(401, "user_session_invalid")
+    ended = await end_all_access(db, principal.user_id, reason="signed_out_everywhere")
+    await record_event(
+        db, event_kind="user_signed_out_everywhere", source="user_sessions", occurred_at=datetime.utcnow(),
+        actor=derive_actor(actor_kind="operator", via=principal.via), action_outcome="applied",
+        sanitized_reason=f"ended_sessions={ended}",
+    )
+    await db.commit()
+    return ended
 
 
 async def _active_user(db: AsyncSession, user_id: int) -> FactoryUser:
@@ -297,14 +348,11 @@ async def unclaim_bootstrap(db: AsyncSession, principal: "Principal") -> None:
     user = await db.get(FactoryUser, principal.user_id, populate_existing=True)
     if user is None or not user.is_bootstrap or user.removed_at is not None:
         raise UserPolicyError(403, "emergency_key_required")
+    await end_all_access(db, user.id, reason="bootstrap_unclaimed")
     user.github_login = None
     user.github_user_id = None
     user.github_avatar_url = None
-    user.browser_actor_admission += 1
-    await revoke_user_sessions(db, user.id, reason="bootstrap_unclaimed")
-    await retire_stale_browser_actors(db, user.id, datetime.utcnow())
     await _record_change(db, principal, "Unclaimed bootstrap", user.id)
-    access_revocation.recheck_after_commit(db, user_id=user.id)
 
 
 async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
