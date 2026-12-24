@@ -1061,6 +1061,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         if external_actor_columns and column not in external_actor_columns:
             await conn.execute(text(f"ALTER TABLE mail_external_actors ADD COLUMN {column} {sql_type}"))
 
+    wake_columns = await _sqlite_columns(conn, "mail_wake_attempts")
+    if wake_columns and "resubmitted_at" not in wake_columns:
+        await conn.execute(text("ALTER TABLE mail_wake_attempts ADD COLUMN resubmitted_at DATETIME"))
+
     result = await conn.execute(text("PRAGMA table_info(mail_agent_sessions)"))
     session_columns = {row[1] for row in result.fetchall()}
     if session_columns and "closed_at" not in session_columns:
@@ -1745,6 +1749,9 @@ async def init_db() -> None:
                     "INTEGER REFERENCES supervisor_sessions (id)"
                 ))
                 await conn.execute(text(_SUPERVISOR_ATTACHMENT_INDEX))
+                await conn.execute(text(
+                    "ALTER TABLE mail_wake_attempts ADD COLUMN IF NOT EXISTS resubmitted_at TIMESTAMP"
+                ))
                 await conn.execute(text(
                     "ALTER TABLE supervisor_sessions ADD COLUMN IF NOT EXISTS chat_revision INTEGER"
                 ))

@@ -1,0 +1,263 @@
+"""#2725: one Enter for a wake whose text stayed in the input line. tmux and the process table are fakes."""
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import time
+from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+
+from app.config import settings
+from app.models.database import (
+    AgentTeamPreset, AgentTeamSlot, GithubOwnerObservationPause, GithubWorkItem, MailAgentSession, MailMessage,
+    MailReceipt, MailTeamMember, MailWakeAttempt, TeamGithubScope,
+)
+from app.services import unsent_prompt_service as unsent
+from app.services.agent_mail_service import INBOX_CHECK_PROMPT, agent_mail_service
+from app.utils import peer_process
+
+pytestmark = [pytest.mark.invariant, pytest.mark.asyncio]
+
+FOLLOW_UP = unsent.follow_up_wake
+
+
+class Pane:
+    """A Claude Code pane. It swallows the wake's Enter unless `swallow` is off."""
+
+    def __init__(self, monkeypatch):
+        self.typed, self.swallow, self.busy = "", True, False
+        self.identity, self.start = "%8|41000", "27"
+        self.enters = self.typings = self.lookups = self.captures = 0
+        self.on_lookup = self.on_enter = None
+        monkeypatch.setattr(subprocess, "run", self.run)
+        monkeypatch.setattr(peer_process, "pane_is_alive",
+                            lambda pid, start: None if self.start is None else start == self.start)
+        monkeypatch.setattr(time, "sleep", lambda seconds: None)
+
+    def run(self, args, **options):
+        shown = ""
+        if args[1] == "display-message":
+            self.lookups += 1
+            if self.on_lookup:
+                self.on_lookup(self.lookups)
+            shown = self.identity + "\n"
+        elif args[1] == "capture-pane":
+            self.captures += 1
+            rule = "─" * 40
+            shown = f"{'* Working (esc to interrupt)' if self.busy else ''}\n{rule}\n❯ {self.typed}\n{rule}\n"
+        elif "-l" in args:
+            self.typed += args[-1]
+            self.typings += 1
+        elif args[-1] == "Enter":
+            self.enters += 1
+            if not self.swallow:
+                self.typed = ""
+            if self.on_enter:
+                self.on_enter()
+        return SimpleNamespace(returncode=0, stdout=shown)
+
+
+@pytest_asyncio.fixture
+async def world(db, monkeypatch):
+    preset = AgentTeamPreset(name="Team")
+    db.add(preset)
+    await db.flush()
+    where = {"repo_id": "r", "repo_path": "/tmp/r", "repo_name": "r"}
+    slot = AgentTeamSlot(preset_id=preset.id, display_name="b2", provider="claude-code", **where)
+    db.add(slot)
+    await db.flush()
+    member = MailTeamMember(identity_key="slot:b2", display_name="b2", participant_kind="team_slot",
+                            team_preset_id=preset.id, team_slot_id=slot.id, **where)
+    db.add(member)
+    await db.flush()
+    shared = {"member_id": member.id, "provider": "claude-code", "pid": 41000, "team_preset_id": preset.id,
+              "team_slot_id": slot.id}
+    observed = MailAgentSession(source="observed", session_key="tmux:%8", pane_id="%8", tmux_target="t:0.0",
+                                mailbox_status="observed", **shared)
+    mcp = MailAgentSession(source="mcp", session_key="mcp:b2", wake_enabled=True, capability_token_hash="synthetic",
+                           bound_pane_pid=41000, bound_pane_proc_start="27", **shared)
+    message = MailMessage(body_markdown="Approval decision.")
+    db.add_all([observed, mcp, message])
+    await db.flush()
+    receipt = MailReceipt(message_id=message.id, member_id=member.id)
+    db.add(receipt)
+    await db.commit()
+    scheduled = []
+
+    async def record(wake, *, session_factory, sleep=asyncio.sleep):
+        scheduled.append((wake, session_factory))
+
+    monkeypatch.setattr(unsent, "follow_up_wake", record)
+    return SimpleNamespace(db=db, preset=preset, slot=slot, member=member, mcp=mcp, observed=observed, receipt=receipt,
+                           pane=Pane(monkeypatch), scheduled=scheduled)
+
+
+async def wake(world, **options):
+    await agent_mail_service._wake_member(world.db, world.member.id, datetime.utcnow(), **options)
+    await asyncio.sleep(0)  # the recording task runs
+
+
+async def follow_up(world):
+    """Run the real follow-up for the one scheduled wake, without waiting."""
+    [(sent, session_factory)] = world.scheduled
+    slept = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    return await FOLLOW_UP(sent, session_factory=session_factory, sleep=sleep), slept
+
+
+async def test_text_left_in_box_gets_one_enter(world):
+    await wake(world)
+
+    pressed, slept = await follow_up(world)
+
+    assert pressed is True and slept == [2]
+    assert (world.pane.enters, world.pane.typings) == (2, 1)  # the wake's Enter and one more; nothing typed again
+
+
+async def test_sent_wake_gets_no_extra_enter(world):
+    world.pane.swallow = False
+    await wake(world)
+
+    pressed, _ = await follow_up(world)
+
+    assert pressed is False and world.pane.enters == 1
+
+
+@pytest.mark.parametrize("left", ["a note of my own", INBOX_CHECK_PROMPT + " and more", INBOX_CHECK_PROMPT[:20]])
+async def test_other_text_gets_no_enter(world, left):
+    await wake(world)
+    world.pane.typed = left
+
+    pressed, _ = await follow_up(world)
+
+    assert pressed is False and world.pane.enters == 1
+
+
+async def test_custom_prompt_is_compared(world):
+    await wake(world, nudge_prompt="Collect the dispatch brief.")
+
+    pressed, _ = await follow_up(world)
+
+    assert pressed is True and world.pane.enters == 2
+
+
+@pytest.mark.parametrize("change", ["another process in the pane", "restarted and bound again", "member moved"])
+async def test_replaced_pane_gets_no_enter(world, change):
+    await wake(world)
+    if change == "another process in the pane":
+        world.pane.identity = "%8|999"
+    elif change == "restarted and bound again":
+        world.pane.start = world.mcp.bound_pane_proc_start = "99"
+    else:
+        world.observed.pane_id = "%9"  # the old pane still shows the text
+    await world.db.commit()
+
+    pressed, slept = await follow_up(world)
+
+    assert pressed is False and world.pane.enters == 1
+    if change != "another process in the pane":
+        assert slept == [2]  # refused by the fresh read, before the pane is looked at
+
+
+async def test_no_start_time_no_follow_up(world):
+    world.pane.on_enter = lambda: setattr(world.pane, "start", None)  # the process can no longer be observed
+
+    await wake(world)
+
+    assert world.scheduled == [] and world.pane.enters == 1
+
+
+async def test_stops_after_three_checks(world):
+    await wake(world)
+    world.pane.busy = True
+
+    pressed, slept = await follow_up(world)
+
+    assert pressed is False and slept == [2, 3, 10]  # 2, 5 and 15 seconds after the wake
+    assert (world.pane.captures, world.pane.enters) == (3, 1)
+
+
+def _hold(tmp_path, monkeypatch):
+    marker = tmp_path / "HOLD.json"
+    monkeypatch.setattr(settings, "github_coordination_hold_paths", [str(marker)])
+    return marker
+
+
+@pytest.mark.parametrize("stop", ["newer wake", "HOLD"])
+async def test_newer_wake_stops_a_helper_that_is_already_in_its_thread(world, tmp_path, monkeypatch, stop):
+    marker = _hold(tmp_path, monkeypatch)
+    await wake(world)
+    last = world.pane.lookups + 3  # the helper's last tmux call before its Enter
+
+    def barrier(lookup):
+        if lookup == last:
+            if stop == "HOLD":
+                marker.write_text("{}")
+            else:
+                agent_mail_service._next_wake_generation("%8")
+
+    world.pane.on_lookup = barrier
+
+    pressed, _ = await follow_up(world)
+
+    assert world.pane.lookups >= last and pressed is False and world.pane.enters == 1
+
+
+@pytest.mark.parametrize("change", ["HOLD", "team paused", "observation pause", "wake switched off", "mail read"])
+async def test_refused_async_check_gets_no_enter(world, tmp_path, monkeypatch, change):
+    marker = _hold(tmp_path, monkeypatch)
+    world.preset.autonomy_enabled = True
+    await world.db.commit()
+    await wake(world)
+    if change == "HOLD":
+        marker.write_text("{}")
+    elif change == "team paused":
+        world.preset.autonomy_enabled = False
+    elif change == "wake switched off":
+        world.mcp.wake_enabled = False
+    elif change == "mail read":
+        world.receipt.read_at = world.receipt.acked_at = datetime.utcnow()
+    else:
+        scope = TeamGithubScope(preset_id=world.preset.id, repo_owner="o", repo_name="r", repo_path="/tmp/r")
+        world.db.add(scope)
+        await world.db.flush()
+        item = GithubWorkItem(scope_id=scope.id, issue_number=1, issue_title="t", issue_url="u",
+                              github_updated_at=datetime.utcnow(), owner_slot_id=world.slot.id)
+        world.db.add(item)
+        await world.db.flush()
+        world.db.add(GithubOwnerObservationPause(work_item_id=item.id, wait_key="k", authority_sha256="a",
+                                                 status="paused", deadline=datetime.utcnow()))
+    await world.db.commit()
+
+    pressed, _ = await follow_up(world)
+
+    assert pressed is False and (world.pane.captures, world.pane.enters) == (0, 1)
+
+
+async def test_resubmit_is_recorded(world):
+    await wake(world)
+
+    await follow_up(world)
+
+    [attempt] = (await world.db.scalars(select(MailWakeAttempt).execution_options(populate_existing=True))).all()
+    assert attempt.result == "delivered" and attempt.resubmitted_at is not None
+
+
+@pytest.mark.parametrize("guard", ["transport", "delivery", "expected session"])
+async def test_guarded_wake_gets_no_follow_up(world, guard):
+    async def allow():
+        return True
+
+    options = {"transport": {"transport_guard": lambda: True}, "delivery": {"delivery_guard": allow},
+               "expected session": {"expected_session_id": world.mcp.id, "delivery_guard": allow}}[guard]
+
+    await wake(world, **options)
+
+    assert world.scheduled == [] and world.pane.enters == 1

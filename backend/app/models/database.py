@@ -1036,6 +1036,8 @@ class MailWakeAttempt(Base):
     result: Mapped[str] = mapped_column(String, nullable=False)
     failure_code: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    # #2725: when a second Enter submitted the wake text that had stayed in the input line.
+    resubmitted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class MailExternalActor(Base):

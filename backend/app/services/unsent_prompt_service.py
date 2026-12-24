@@ -9,20 +9,40 @@ prompt. A partial text, the prompt plus other text, an empty box, a placeholder,
 prompt only in scrollback all answer False: a false negative costs nothing, an Enter on something else does.
 
 ``submit_unsent_wake_prompt`` sends one Enter after the same identity checks the wake transport makes, and
-never types text. It is not called by anything yet; wiring it into the follow-up is separate work.
+never types text.
+
+``follow_up_wake`` runs it after an ordinary wake that sent its Enter (#2725). Before each press it reads again,
+in a new database session, that the wake is still wanted: the same pane is still the member's wake target, there
+is still unread or pending Mail, and nothing pauses or holds the factory. A wake that came with its caller's own
+guard gets no follow-up, because that guard cannot be asked again later.
 
 Limits, point in time: the checks verify the pane's identity, not what is happening in it. The text can change
 between the last capture and the Enter. A paste placeholder is not recognized.
 """
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 import subprocess
 import time
+from dataclasses import dataclass
+from datetime import datetime
+from types import SimpleNamespace
 from typing import Callable
 
-from app.services.agent_mail_service import INBOX_CHECK_PROMPT
+from sqlalchemy import select
+
+from app.models.database import AgentTeamPreset, GithubWorkItem, MailTeamMember, MailWakeAttempt
+from app.services.agent_mail_service import INBOX_CHECK_PROMPT, MailWakeError, agent_mail_service
+from app.services.github_coordination_service import hold_code
+from app.services.owner_observation_pause import blocking_observation_wait
 from app.utils import peer_process
+
+logger = logging.getLogger(__name__)
+
+# Seconds after the wake at which the input line is read again.
+RESUBMIT_DELAYS_SECONDS = (2, 5, 15)
 
 SUPPORTED_PROVIDERS = {"claude-code", "codex-cli"}
 MAX_SCREEN_CHARS = 65536
@@ -139,7 +159,88 @@ def submit_unsent_wake_prompt(
         # A capture can take seconds. The pane and the guard are checked again right before the Enter.
         if not same_pane():
             return False
+        # The guard once more: nothing runs between this and the Enter.
+        if transport_guard is not None and not transport_guard():
+            return False
         _tmux(["send-keys", "-t", session.pane_id, "Enter"])
     except (OSError, subprocess.SubprocessError):
         return False
     return True
+
+
+@dataclass(frozen=True)
+class SentWake:
+    """Captured when the wake's Enter was sent."""
+
+    attempt_id: int
+    member_id: int
+    provider: str
+    pane_id: str
+    pane_pid: int
+    pane_start: str
+    prompt: str
+    generation: int
+    team_was_autonomous: bool = False
+
+
+async def _still_wanted(db, wake: SentWake) -> bool:
+    """Would this ordinary wake still be allowed now? Anything unclear answers no."""
+    now = datetime.utcnow()
+    member = await db.get(MailTeamMember, wake.member_id)
+    if member is None:
+        return False
+    try:
+        pane = await agent_mail_service._nudge_session_for_member(db, member.id, now)
+    except MailWakeError:
+        return False  # switched off, stale or ambiguous
+    if (pane.pane_id, pane.pid, pane.provider) != (wake.pane_id, wake.pane_pid, wake.provider):
+        return False
+    if await agent_mail_service._verified_pane_start(db, pane, now) != wake.pane_start:
+        return False
+    unread, pending = await agent_mail_service.counts_for_member(db, member.id)
+    if not (unread or pending) and not await agent_mail_service._has_pending_continuation_ack(db, member.id, now):
+        return False
+    if wake.team_was_autonomous:
+        preset = await db.get(AgentTeamPreset, member.team_preset_id)
+        if preset is None or not preset.autonomy_enabled:
+            return False
+    if member.team_slot_id is None:
+        return True
+    items = await db.scalars(select(GithubWorkItem).where(GithubWorkItem.owner_slot_id == member.team_slot_id))
+    for item in items.all():
+        if await db.scalar(select(blocking_observation_wait(item, now))):
+            return False
+    return True
+
+
+async def follow_up_wake(wake: SentWake, *, session_factory, sleep=asyncio.sleep) -> bool:
+    """Press Enter once if exactly this wake's text is still in the input line. Never types text."""
+
+    def current() -> bool:
+        # A newer wake to the pane, or a HOLD, stops this one, also when it already runs in its thread.
+        return agent_mail_service.wake_generation(wake.pane_id) == wake.generation and hold_code() is None
+
+    pane = SimpleNamespace(provider=wake.provider, pane_id=wake.pane_id, pid=wake.pane_pid, tmux_target=wake.pane_id)
+    waited = 0
+    try:
+        for due in RESUBMIT_DELAYS_SECONDS:
+            await sleep(due - waited)
+            waited = due
+            if not current():
+                return False
+            async with session_factory() as db:
+                if not await _still_wanted(db, wake):
+                    return False
+            if await asyncio.to_thread(
+                submit_unsent_wake_prompt, pane, pane_start=wake.pane_start, prompt=wake.prompt,
+                transport_guard=current,
+            ):
+                async with session_factory() as db:
+                    attempt = await db.get(MailWakeAttempt, wake.attempt_id)
+                    if attempt is not None:
+                        attempt.resubmitted_at = datetime.utcnow()
+                        await db.commit()
+                return True
+    except Exception as exc:  # a task nobody awaits; the type only, never a screen or a prompt
+        logger.warning("wake follow-up stopped: %s", type(exc).__name__)
+    return False

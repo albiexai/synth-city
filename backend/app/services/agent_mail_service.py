@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable, List, Optional
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.database import (
     AgentPaneBinding,
@@ -184,6 +184,9 @@ class AgentMailService:
 
     def __init__(self) -> None:
         self._last_auto_nudge_at: dict[int, datetime] = {}
+        # #2725, in memory only: the number of the latest wake per pane, and the follow-ups that wait.
+        self._wake_generations: dict[str, int] = {}
+        self._wake_follow_ups: set[asyncio.Task] = set()
         # #2777, both in memory only. (session_key, token hash) -> the process that registered it.
         self._registration_proofs: dict[tuple[str, str], tuple[int, str, int, str]] = {}
         # (session_key, token hash) -> pane pid, pane start and wake reason: its own Mail server was refused.
@@ -2750,6 +2753,57 @@ class AgentMailService:
         )
         return session_id is not None
 
+    def wake_generation(self, pane_id: str) -> int:
+        return self._wake_generations.get(pane_id, 0)
+
+    def _next_wake_generation(self, pane_id: str) -> int:
+        self._wake_generations[pane_id] = self.wake_generation(pane_id) + 1
+        return self._wake_generations[pane_id]
+
+    async def _verified_pane_start(self, db: AsyncSession, pane: MailAgentSession, now: datetime) -> str | None:
+        """The start time of the pane's process, from the fresh authenticated bindings of this pane, or None."""
+        starts = await db.scalars(select(MailAgentSession.bound_pane_proc_start).where(
+            MailAgentSession.member_id == pane.member_id,
+            MailAgentSession.provider == pane.provider,
+            MailAgentSession.source == "mcp",
+            MailAgentSession.mailbox_status == "connected",
+            MailAgentSession.closed_at.is_(None),
+            MailAgentSession.capability_token_hash.is_not(None),
+            MailAgentSession.last_seen_at >= now - timedelta(seconds=MCP_HEARTBEAT_TTL_SECONDS),
+            MailAgentSession.bound_pane_pid == pane.pid,
+            MailAgentSession.bound_pane_proc_start.is_not(None),
+        ))
+        live = [start for start in set(starts.all()) if peer_process.pane_is_alive(pane.pid, start) is True]
+        return live[0] if len(live) == 1 else None
+
+    async def _schedule_wake_follow_up(
+        self, db: AsyncSession, pane: MailAgentSession, *, attempt_id: int, member_id: int, prompt: str,
+        generation: int,
+    ) -> None:
+        """After a sent wake, look later whether its text stayed in the input line. This never fails the wake."""
+        try:
+            from app.services import unsent_prompt_service as unsent  # it imports this module
+
+            if pane.provider not in unsent.SUPPORTED_PROVIDERS:
+                return
+            pane_start = await self._verified_pane_start(db, pane, datetime.utcnow())
+            if pane_start is None:
+                return
+            member = await db.get(MailTeamMember, member_id)
+            preset = await db.get(AgentTeamPreset, member.team_preset_id) if member.team_preset_id else None
+            sent = unsent.SentWake(
+                attempt_id=attempt_id, member_id=member_id, provider=pane.provider, pane_id=pane.pane_id,
+                pane_pid=pane.pid, pane_start=pane_start, prompt=prompt, generation=generation,
+                team_was_autonomous=bool(preset and preset.autonomy_enabled),
+            )
+            factory = async_sessionmaker(db.bind, expire_on_commit=False)
+            task = asyncio.create_task(unsent.follow_up_wake(sent, session_factory=factory))
+        except Exception as exc:
+            logger.warning("wake follow-up not scheduled: %s", type(exc).__name__)
+            return
+        self._wake_follow_ups.add(task)
+        task.add_done_callback(self._wake_follow_ups.discard)
+
     def _send_tmux_inbox_check(
         self,
         session: MailAgentSession,
@@ -2963,6 +3017,8 @@ class AgentMailService:
             if session.provider == "opencode-cli":
                 # Check again after the awaited audit commit and guard, just before transport.
                 self._require_opencode_2_pane(session)
+            # Before any text is typed: an older follow-up for this pane must not press Enter from here on.
+            generation = self._next_wake_generation(session.pane_id)
             if expected_session_id is not None:
                 if delivery_guard is None:
                     raise MailWakeError("wake_session_mismatch")
@@ -2977,6 +3033,10 @@ class AgentMailService:
             raise
         audit.result = "delivered"
         await db.commit()
+        # A wake with its caller's own guard gets no follow-up: that guard cannot be asked again later.
+        if expected_session_id is None and delivery_guard is None and transport_guard is None:
+            await self._schedule_wake_follow_up(
+                db, session, attempt_id=audit.id, member_id=member_id, prompt=nudge_prompt, generation=generation)
         return {"method": "tmux", **result}
 
     async def auto_nudge_members(
