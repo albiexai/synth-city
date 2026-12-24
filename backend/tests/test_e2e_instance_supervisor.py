@@ -178,6 +178,8 @@ def test_supervisor_runs_on_its_own_server_with_the_instance_layout(instance, ro
     theirs = tmux(agents, "list-sessions", "-F", "#{session_name}").stdout.split()
     assert [name.startswith(PREFIX) for name in mine] == [True], mine
     assert theirs and not any(name.startswith(PREFIX) for name in theirs), theirs
+    # The Supervisor server gets no backend settings.
+    assert "OPERATOR_TOKEN" not in tmux(supervisors, "show-environment", "-g").stdout
     # An option of a command is not a socket override.
     assert tmux(supervisors, "capture-pane", "-p", "-S", "-5", "-t", mine[0]).returncode == 0
 
