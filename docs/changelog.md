@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The terminal client's campaign page selects rows.** `Tab` and `Shift+Tab` move between Needs you, Under way and Next, and `↑/↓` or `j/k` selects a row with an issue. A refresh keeps the list and the issue, and a long list scrolls to the selected row. [#2947](https://github.com/albiexai/synth-city/issues/2947)
 - **The terminal client shows one campaign page for each campaign.** With several campaigns, a line of tabs shows each team, its progress and how many things need you, and `←/→` changes the campaign. A team that cannot be read keeps its tab and shows the error. [#2868](https://github.com/albiexai/synth-city/issues/2868)
 - **Providers shows the Claude Code version that an agent launch starts.** On a dedicated factory, the version and path for the agent user come from the first copy on the launch `PATH` that this user can run. A note names a different copy in that user's home. When the factory cannot determine the copy, the page says that the version is unknown. [#2876](https://github.com/albiexai/synth-city/issues/2876)
 - **The terminal client's campaign page shows what needs you, what is delivered and what is not started.** A Needs you pane is there when something needs you, or when that cannot be read. Just delivered shows the latest three items with their age. Not started shows the count for each area. A small terminal keeps the most important panes. [#2884](https://github.com/albiexai/synth-city/issues/2884)
