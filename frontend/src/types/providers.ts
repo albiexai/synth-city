@@ -92,10 +92,6 @@ export interface AgentProviderStatus {
   version_source?: string | null
   /** The exact message to show when the scoped user's version cannot be read. */
   version_unknown_reason?: string | null
-  /** The file the scoped user's launch starts; `binary_path` stays the controller's (#2705). */
-  version_path?: string | null
-  /** Names a different copy in the scoped user's home. */
-  version_note?: string | null
   unavailable_reason?: string | null
   unavailable_code?: string | null
   capabilities: AgentProviderCapabilities

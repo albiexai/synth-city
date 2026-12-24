@@ -98,9 +98,8 @@ function TechnicalDetails({ id, metadata, mail }: { id: AgentProviderId; metadat
     <details className="rounded-lg border bg-card p-3">
       <summary className="cursor-pointer font-medium">Technical details</summary>
       <div className="space-y-3 pt-3">
-        <p>Binary: {metadata ? metadata.installed ? `installed${metadata.version_user ? "" : ` ${metadata.version ?? ""}`}${metadata.binary_path ? ` · ${metadata.binary_path}` : ""}` : "missing" : "not reported"}</p>
-        {scopedVersionLine(metadata) && <p>Selected user's Claude Code: {scopedVersionLine(metadata)}{metadata?.version_path ? ` · ${metadata.version_path}` : ""}</p>}
-        {metadata?.version_note && <p>{metadata.version_note}</p>}
+        <p>Binary: {metadata ? metadata.installed ? `installed ${metadata.version ?? ""}${metadata.binary_path ? ` · ${metadata.binary_path}` : ""}` : "missing" : "not reported"}</p>
+        {scopedVersionLine(metadata) && <p>Selected user's Claude Code: {scopedVersionLine(metadata)}</p>}
         <dl className="space-y-2 text-sm" aria-label={`${harnesses[id]} readiness`}>
           <div>
             <dt className="font-medium">Configuration</dt>
