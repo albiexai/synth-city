@@ -8,6 +8,11 @@ case "${1:-}" in
     cd "$ROOT/backend"
     exec "$ROOT/backend/venv/bin/python" -m app.cli.doctor "$@"
     ;;
+  sign-in)
+    shift
+    cd "$ROOT/backend"
+    exec "$ROOT/backend/venv/bin/python" -m app.cli.sign_in "$@"
+    ;;
   agent-mail)
     shift
     # The agent user runs this; outside backend/ it never reads the controller's protected .env (--url is required).
@@ -23,11 +28,13 @@ case "${1:-}" in
     ;;
   -h|--help)
     printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' \
+      '       synth-city sign-in [--port N | --end-all]' \
       '       synth-city agent-mail apply <harness> --url URL' \
       '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]'
     ;;
   *)
     printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' \
+      '       synth-city sign-in [--port N | --end-all]' \
       '       synth-city agent-mail apply <harness> --url URL' \
       '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]' >&2
     exit 3

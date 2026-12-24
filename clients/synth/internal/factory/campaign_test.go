@@ -21,10 +21,10 @@ func TestCampaignsReadRosterAndIsolateFailures(t *testing.T) {
 		}
 		switch r.URL.RequestURI() {
 		case presets:
-			io.WriteString(w, `{"presets":[{"id":8,"name":"\u001b[33mRelease"},{"id":9,"name":"Old"},{"id":2,"name":"Docs"},{"id":3,"name":"Ops"}]}`)
+			io.WriteString(w, `{"presets":[{"id":8,"name":"\u001b[33mRelease"},{"id":9,"name":"Old"},{"id":2,"name":"Docs"},{"id":3,"name":"Ops"},{"id":4,"name":"Web"}]}`)
 		case presets + "/8/summary":
-			io.WriteString(w, `{"preset_id":8,"description":"\u001b[32mShip\nnext","parent_issue_url":"https://github.com/acme/release/issues/720","campaign":{"selector":"milestone:\u001b[32mv2","in_scope_count":29,"closed_without_delivery_count":4,"campaign_status":"finishing","done_count":12,"under_way_count":3,"attention_count":1,"queued_count":5,"not_started_count":7,"backlog_state":"available","backlog_stale":true}}`)
-		case "/api/v1/factory/campaigns?limit=1&status=live&team_id=8":
+			io.WriteString(w, `{"preset_id":8,"description":"\u001b[32mShip\nnext","parent_issue_url":"https://github.com/acme/release/issues/720","campaign":{"selector":"milestone:\u001b[32mv2","in_scope_count":29,"closed_without_delivery_count":4,"campaign_status":"finishing","done_count":12,"under_way_count":3,"attention_count":1,"queued_count":5,"not_started_count":7,"backlog_state":"available","backlog_stale":true},"attention":[],"human_actions":[{"kind":"review_pr","state":"requested","scope_id":1,"issue_number":5},{"kind":"merge_pr","state":"requested","scope_id":1,"issue_number":6}],"coverage_complete":true,"reminder_attention_complete":true,"waiting_input":[],"reminder_attention":[]}`)
+		case "/api/v1/factory/campaigns?limit=1&status=live&team_id=8", "/api/v1/factory/campaigns?limit=1&status=live&team_id=4":
 			// Timing and progress are independent reads.
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		case presets + "/9/summary":
@@ -32,25 +32,31 @@ func TestCampaignsReadRosterAndIsolateFailures(t *testing.T) {
 		case presets + "/2/summary":
 			http.Error(w, "private upstream failure", http.StatusServiceUnavailable)
 		case presets + "/3/summary":
-			io.WriteString(w, `{"preset_id":3,"description":null,"campaign":{"campaign_status":null,"done_count":6,"under_way_count":0,"attention_count":0,"queued_count":2,"not_started_count":null,"backlog_state":"backlog unavailable"}}`)
+			io.WriteString(w, `{"preset_id":3,"description":null,"campaign":{"campaign_status":null,"done_count":6,"under_way_count":0,"attention_count":0,"queued_count":2,"not_started_count":null,"backlog_state":"backlog unavailable"},"attention":[],"human_actions":[]}`)
+		case presets + "/4/summary":
+			io.WriteString(w, `{"preset_id":4,"campaign":{"campaign_status":"active","done_count":1,"under_way_count":0,"attention_count":0,"queued_count":0,"backlog_state":"backlog unavailable"}}`)
 		default:
 			t.Errorf("unexpected request %s", r.URL)
 			http.NotFound(w, r)
 		}
 	})
 	rows, err := c.Campaigns(t.Context(), 0)
-	if err != nil || len(rows) != 3 {
+	if err != nil || len(rows) != 4 {
 		t.Fatalf("Campaigns: %+v, %v", rows, err)
 	}
-	if want := (CampaignProgress{Team: Team{ID: 8, Name: "Release"}, Name: "Ship next", ParentIssue: "acme/release#720", Status: "finishing", Selector: "milestone:v2", Done: 12, UnderWay: 3, Attention: 1, Queued: 5, ToDo: 12, InScope: 29, Closed: 4, BacklogKnown: true, BacklogStale: true}); !reflect.DeepEqual(rows[0], want) {
+	if want := (CampaignProgress{Team: Team{ID: 8, Name: "Release"}, Name: "Ship next", ParentIssue: "acme/release#720", Status: "finishing", Selector: "milestone:v2", Done: 12, UnderWay: 3, Attention: 1, Queued: 5, ToDo: 12, InScope: 29, Closed: 4, BacklogKnown: true, BacklogStale: true, NeedsYou: 2}); !reflect.DeepEqual(rows[0], want) {
 		t.Errorf("known backlog: got %+v, want %+v", rows[0], want)
 	}
 	var he *HTTPError
 	if rows[1].Team != (Team{ID: 2, Name: "Docs"}) || !errors.As(rows[1].Err, &he) || he.Status != http.StatusServiceUnavailable {
 		t.Errorf("unavailable summary lost: %+v", rows[1])
 	}
-	if want := (CampaignProgress{Team: Team{ID: 3, Name: "Ops"}, Name: "Ops", Status: "observed", Done: 6, Queued: 2, ToDo: 2}); !reflect.DeepEqual(rows[2], want) {
+	if want := (CampaignProgress{Team: Team{ID: 3, Name: "Ops"}, Name: "Ops", Status: "observed", Done: 6, Queued: 2, ToDo: 2, NeedsUnknown: true}); !reflect.DeepEqual(rows[2], want) {
 		t.Errorf("unknown backlog: got %+v, want %+v", rows[2], want)
+	}
+	// Needs you that cannot be read is not the same as nothing to do.
+	if !rows[3].NeedsUnknown || rows[3].Err != nil {
+		t.Errorf("unreadable Needs you: %+v", rows[3])
 	}
 }
 
@@ -66,7 +72,7 @@ func TestSelectedCampaignReadsItsRecordedStart(t *testing.T) {
 		io.WriteString(w, `{"preset_id":42,"campaign":{"campaign_status":"active","done_count":0,"under_way_count":0,"attention_count":0,"queued_count":0,"not_started_count":0,"backlog_state":"available"}}`)
 	})
 	rows, err := c.Campaigns(t.Context(), 42)
-	want := []CampaignProgress{{Team: Team{ID: 42, Name: "Team #42"}, Name: "Team #42", Status: "active", BacklogKnown: true,
+	want := []CampaignProgress{{Team: Team{ID: 42, Name: "Team #42"}, Name: "Team #42", Status: "active", BacklogKnown: true, NeedsUnknown: true,
 		StartedAt: time.Date(2026, 11, 30, 10, 55, 0, 0, time.UTC), AsOf: time.Date(2026, 12, 1, 10, 55, 0, 123000000, time.UTC)}}
 	if err != nil || !reflect.DeepEqual(rows, want) {
 		t.Fatalf("selected campaign: %+v, %v", rows, err)

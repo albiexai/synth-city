@@ -210,6 +210,7 @@
     "tests/test_productctl_credentials.py": "resolves a path in scripts, the repository root",
     "tests/test_provider_operations.py": "resolves a path in frontend, the repository root",
     "tests/test_release_v4.py": "resolves a path in CHANGELOG.md, VERSION, clients, frontend, the repository root",
+    "tests/test_sign_in_command.py": "resolves a path in scripts, the repository root",
     "tests/test_supervisor_audit_merges.py": "resolves a path in scripts, the repository root",
     "tests/test_supervisor_checkin.py": "resolves a path in scripts, the repository root",
     "tests/test_supervisor_skill_paths.py": "resolves a path in docs, skills, the repository root",

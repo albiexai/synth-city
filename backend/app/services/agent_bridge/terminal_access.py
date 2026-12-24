@@ -19,7 +19,7 @@ from app.services.bridge_terminal_tokens import LOCAL_REQUEST_REQUIRED, TERMINAL
 from app.services.principal import Principal
 from app.services.supervisor_sessions.tmux import SUPERVISOR_SESSION_PREFIX
 from app.services.user_bootstrap import bootstrap_user_id
-from app.services.user_sessions import signin_enabled
+from app.services.user_sessions import required_signin, signin_enabled
 from app.utils import peer_process
 
 
@@ -52,6 +52,20 @@ async def allow_legacy_terminal(websocket: WebSocket, target: str) -> bool:
         await websocket.close(code=4403, reason=_SUPERVISOR_FENCE)
         return False
     return True
+
+
+def refusal_protocol(token: str) -> str | None:
+    """The protocol a refused handshake returns under required sign-in: a browser drops a handshake without it and
+    reads no close code. None with the switch off, where a refusal is answered as before."""
+    return f"{TERMINAL_PROTOCOL_PREFIX}{token}" if token and required_signin() else None
+
+
+async def close_refused(websocket: WebSocket, token: str, code: int, reason: str) -> None:
+    """Refuse before any terminal access. Under required sign-in, complete the handshake first, so that the client can
+    read why. With the switch off, refuse the handshake itself: the client gets HTTP 403, as before."""
+    if required_signin():
+        await websocket.accept(subprotocol=refusal_protocol(token))
+    await websocket.close(code=code, reason=reason)
 
 
 async def close_not_local(websocket: WebSocket, token: str) -> None:
