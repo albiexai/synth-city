@@ -198,10 +198,8 @@ async def test_stop_at_each_step_leaves_both_or_neither(factory, reserved, monke
     assert await events() == 1
 
 
-@pytest_asyncio.fixture
-async def unreleased(factory, monkeypatch):  # noqa: F811
-    """A poll whose Mail failed and whose credential could not be revoked."""
-    github = SimpleNamespace(broken=True, attempts=0)
+def _fail_mail_and_revocation(monkeypatch, *, broken=True):
+    github = SimpleNamespace(broken=broken, attempts=0)
 
     async def revoke(*_args, **_kwargs):
         github.attempts += 1
@@ -211,6 +209,18 @@ async def unreleased(factory, monkeypatch):  # noqa: F811
 
     monkeypatch.setattr(github_workspace_service, "revoke_push_token", revoke)
     _fail_first(monkeypatch, agent_mail_service, "send_message", _locked())
+    return github
+
+
+async def _other_reason(factory):  # noqa: F811
+    async with factory.maker() as db:
+        return await db.scalar(select(GithubWorkItem.pending_reason).where(GithubWorkItem.issue_number == 2697))
+
+
+@pytest_asyncio.fixture
+async def unreleased(factory, monkeypatch):  # noqa: F811
+    """A poll whose Mail failed and whose credential could not be revoked."""
+    github = _fail_mail_and_revocation(monkeypatch)
     async with factory.maker() as db:
         await _pending_item(db, await db.get(TeamGithubScope, factory.ids.scope), 2697)
     await factory.poll()
@@ -231,11 +241,7 @@ async def test_failed_revocation_keeps_the_item_reserved_and_is_retried(
     assert first[:3] == ("pending", "workspace_not_released", "Unable to revoke the workspace push credential")
     assert first[4] is not None and unreleased.attempts == 1
 
-    async def other_reason():
-        async with factory.maker() as db:
-            return await db.scalar(select(GithubWorkItem.pending_reason).where(GithubWorkItem.issue_number == 2697))
-
-    assert await other_reason() == "queued_slot_busy"  # the poll went on, and the builder is not free
+    assert await _other_reason(factory) == "queued_slot_busy"  # the poll went on, and the builder is not free
 
     async with factory.maker() as db:
         preset = await db.get(AgentTeamPreset, factory.ids.preset)
@@ -269,3 +275,40 @@ async def test_failed_revocation_keeps_the_item_reserved_and_is_retried(
     assert (state.item.dispatch_status, state.item.dispatch_attempt) == ("dispatched", 2)
     assert state.item.dispatch_nonce != first[4] and state.lease.lease_token != first[6]
     factory.launcher.assert_awaited_once()
+
+
+@pytest.mark.parametrize("revocable", [True, False])
+async def test_failed_mail_of_a_started_retry_keeps_its_attempt(factory, monkeypatch, revocable):  # noqa: F811
+    """The exception for started work: the same builder gets the same attempt again, with the lease if it was kept."""
+    await factory.poll()
+    async with factory.maker() as db:
+        item = await db.get(GithubWorkItem, factory.ids.item)
+        await github_workspace_service.release(db, item.id)
+        await github_dispatch_service.reset_for_retry(db, item)
+        await _pending_item(db, await db.get(TeamGithubScope, factory.ids.scope), 2697)
+    leases, acquire = [], github_workspace_service.acquire
+
+    async def observed_acquire(*args, **kwargs):
+        workspace = await acquire(*args, **kwargs)
+        leases.append(workspace.lease_token)
+        return workspace
+
+    monkeypatch.setattr(github_workspace_service, "acquire", observed_acquire)
+    github = _fail_mail_and_revocation(monkeypatch, broken=not revocable)
+
+    await factory.poll()
+    state = await factory.seen()
+    kept = (state.item.owner_slot_id, state.item.dispatch_nonce, state.item.dispatch_attempt)
+    assert None not in kept and state.item.dispatch_attempt == 2
+    assert (state.item.dispatch_status, state.item.pending_reason) == ("pending", "brief_not_stored")
+    assert (state.lease and state.lease.lease_token) == (None if revocable else leases[0])
+    assert len(state.mails) == github.attempts == 1
+    factory.launcher.assert_awaited_once()  # only the first attempt
+    assert await _other_reason(factory) == "queued_slot_busy"  # the poll went on to the next item
+
+    await factory.poll()
+    state = await factory.seen()
+    assert (state.item.owner_slot_id, state.item.dispatch_nonce, state.item.dispatch_attempt) == kept
+    assert state.item.dispatch_status == "dispatched" and len(state.mails) == 2
+    assert (state.lease.lease_token == leases[0]) is not revocable
+    assert factory.launcher.await_count == 2
