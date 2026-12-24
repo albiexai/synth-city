@@ -60,7 +60,7 @@ Campaign services (`backend/app/services/campaign_*` and `retro_*`) track milest
 
 `backend/app/services/installation/` implements the installation layout loader (`layout.py`), concurrent check runner and cache (`engine.py`, `runner.py`), 43 checks across machine, repository, harness, team and multi-user areas (`checks/`), the fail-closed **Settings in force** view (`settings_view.py`), activation readiness classification (`readiness.py`), scoped Director warning acknowledgements (`acknowledgements.py`), and guarded preview-and-confirm controller fixes (`fixes.py`).
 
-The companion CLI (`backend/app/cli/`) provides `synth-city doctor` (which runs the check suite against a read-only database connection without starting the controller) and `synth-city agent-mail apply` (which repairs Agent Mail configuration inside the calling agent user's home directory). See [Installation health](/guide/installation-health).
+The companion CLI (`backend/app/cli/`) provides `synth-city doctor` (which runs the check suite against a read-only database connection without starting the controller), `synth-city sign-in` (which makes a one-time sign-in code for the first admin, or ends all of that person's access) and `synth-city agent-mail apply` (which repairs Agent Mail configuration inside the calling agent user's home directory). See [Installation health](/guide/installation-health).
 
 ## Backend layout
 
@@ -71,7 +71,7 @@ backend/app/
 ├── main.py          # FastAPI app, CORS, lifespan, static serving of frontend/dist
 ├── config.py        # pydantic-settings defaults (environment and backend/.env)
 ├── database.py      # Async SQLAlchemy engine, sessions, SQLite compatibility steps
-├── cli/             # synth-city doctor and agent-mail apply entry points
+├── cli/             # synth-city doctor, sign-in and agent-mail apply entry points
 ├── api/v1/          # Route modules, router.py mount table, route/read authority
 ├── models/          # database.py (SQLAlchemy ORM), schemas.py (Pydantic models)
 ├── services/        # Business logic grouped by domain (see below)
