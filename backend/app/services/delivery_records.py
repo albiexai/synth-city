@@ -2,7 +2,7 @@
 
 The audit events outlive the team, the scope and the work item, so they are the source. Each pull request that the
 factory names for an issue is exactly one of: a merged delivery, known without a delivery, or a candidate to read.
-This module only reads the database. It does not call GitHub.
+Reading a pull request from GitHub and storing its outcome are two steps, so no request runs in a transaction.
 """
 from __future__ import annotations
 
@@ -15,12 +15,14 @@ from functools import lru_cache
 from typing import Literal
 from weakref import WeakKeyDictionary
 
+import httpx
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import FactoryAuditEvent, GithubWorkItem, TeamGithubScope
 from app.services import factory_audit_service as audit
 from app.services.campaign_progress_service import IssueKey
+from app.services.github_client import GithubClient, GithubClientResponseError
 
 OUTCOME_KIND = "delivery_commit"
 _ENDED_KIND = "stopped_work_item_ended"
@@ -250,3 +252,54 @@ async def delivery_records(
 async def candidate_pulls(db: AsyncSession, issues: Collection[IssueKey]) -> dict[IssueKey, frozenset[int]]:
     """The factory's pull requests for each issue whose outcome is not known. Every issue asked for is in the result."""
     return {issue: frozenset(candidates) for issue, (_, candidates) in (await _settle_all(db, issues)).items()}
+
+
+async def read_pull_outcome(client: GithubClient, repository: str, number: int, *, token: str | None) -> PullOutcome:
+    """Ask GitHub what became of one pull request. Everything that is not a clear answer about it is ``unreadable``."""
+    unreadable = PullOutcome("unreadable", None, None)
+    owner, name = repository.split("/")
+    try:
+        pull = await client.get_pull(owner, name, number, token=token)
+    except (GithubClientResponseError, httpx.HTTPError):
+        return unreadable
+    base = pull.get("base")
+    repo = base.get("repo") if isinstance(base, dict) else None
+    full_name = repo.get("full_name") if isinstance(repo, dict) else None
+    if (type(pull.get("number")) is not int or pull["number"] != number
+            or not isinstance(full_name, str) or full_name.lower() != repository.lower()):
+        return unreadable
+    state, merged = pull.get("state"), pull.get("merged")
+    if state == "closed" and merged is True:
+        # A merge without its commit or time is asked again: only one outcome is stored, so it must be complete.
+        outcome = PullOutcome("merged", pull.get("merge_commit_sha"), audit._parse_time(pull.get("merged_at")))
+        return outcome if _is_complete(outcome) else unreadable
+    if state in ("open", "closed") and merged is False and pull.get("merged_at", "missing") is None:
+        # The commit that such an answer can name is a test merge.
+        return PullOutcome("open" if state == "open" else "closed_unmerged", None, None)
+    return unreadable
+
+
+def _is_complete(outcome: PullOutcome) -> bool:
+    return outcome.state == "closed_unmerged" or (
+        outcome.state == "merged" and audit.commit_sha(outcome.merge_commit_sha) is not None
+        and outcome.merged_at is not None)
+
+
+async def store_pull_outcome(
+    db: AsyncSession, repository: str, issue_number: int, number: int, outcome: PullOutcome,
+) -> None:
+    """Record a final outcome in the caller's transaction, once for each pull request. Others are not stored.
+
+    The first outcome stays. The same one again is a repeat, and another one raises ``ReplayConflictError``. If two
+    transactions store the first one at the same time, one of them fails, and its caller must roll back.
+    """
+    if not _is_complete(outcome):
+        return
+    owner, name = repository.lower().split("/")
+    artifact = f"{owner}/{name}/pull/{number}"
+    await audit.record_event(
+        db, event_kind=OUTCOME_KIND, source="delivery_records.store_pull_outcome", occurred_at=datetime.utcnow(),
+        actor=audit.derive_actor(actor_kind="scheduler", scheduler="github_watcher"), fact_time=outcome.merged_at,
+        operation_id=f"{OUTCOME_KIND}:{artifact}", after_values={"outcome": outcome.state},
+        context_snapshot={"repo_owner": owner, "repo_name": name, "issue_number": issue_number, "pr_number": number,
+                          "artifact": artifact, "merge_commit_sha": outcome.merge_commit_sha})
