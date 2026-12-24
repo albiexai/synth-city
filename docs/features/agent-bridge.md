@@ -80,6 +80,48 @@ The **New session** dialog starts with a provider choice (requires the Director 
 - **Antigravity CLI:** standalone new session or exact `--conversation <id>` resume with optional model, reasoning effort, and prompt seed in the UI dialog (`--dangerously-skip-permissions` is supported via `POST /api/v1/agent-bridge/sessions` rather than a standalone UI checkbox).
 - **oh-my-pi (isolated test instance only):** **New session** and **Resume a previous session** in the [isolated test instance](../guide/installation.md#oh-my-pi-isolated-test-setup), using the exact UUIDv7 or absolute session-file path for the same workspace, with the fixed stub model (`kitstub/stub`, read-only in the UI), optional reasoning effort, and a literal initial prompt (missing or mismatched files are refused, non-stub models fail with `omp_real_provider_unavailable`, and the stub rejects a leading `@`).
 
+## Codex launch settings
+
+Synth City passes some settings of a Codex session with `--config` (`-c`), for that launch only. It does not write them into the shared `config.toml`, because members of one account can need different settings.
+
+| Setting | When Synth City passes it |
+|---|---|
+| `model_provider="amazon-bedrock"` | The launch uses the Amazon Bedrock platform |
+| `model_reasoning_effort` | The launch sets a reasoning effort |
+| `env_vars` of the Agent Mail server, with the team variable names | A team member that is not a managed Supervisor starts with sign-in on and a complete team context |
+| `env_vars` of the Agent Mail server, with `SYNTH_CITY_SUPERVISOR_SESSION_ID` | A managed Supervisor starts with its session ID |
+
+### Tested Codex versions
+
+| Codex | Effort and `env_vars` with `--config` | Launch warnings about `--config` |
+|---|---|---|
+| 0.159.2 | Applied | Codex runs without the shared background server |
+| 0.170.0 | Applied | Codex runs without the shared background server |
+| 0.180.0 | Applied | The same, and `--config` is deprecated for `model_reasoning_effort` |
+
+On 0.180.0, `model_provider`, `sandbox_workspace_write.network_access` and `env_vars` gave no deprecation warning.
+
+The trial (2026-12-24) used a fake model endpoint on a host with no network. It did not use a real model. It did not test resume or fork. For `model_provider` and `network_access`, it read only the warnings.
+
+### Why Synth City keeps `--config`
+
+Codex has no dedicated flag for the effort or for `env_vars`. The other way is a profile file, `$CODEX_HOME/<name>.config.toml`, selected with `--profile`. The three versions applied the effort and `env_vars` from a profile file. A profile file has these limits:
+
+- Codex still runs without the shared background server (all three versions).
+- In a trusted project, `.codex/config.toml` overrides the effort of the profile. `--config` wins over the project file (0.180.0).
+- A missing profile file gives no error, and Codex starts without its settings (0.180.0).
+- Codex accepts `--profile` only once, and a launch can already use a member's own profile (0.180.0).
+
+### Before you upgrade Codex
+
+1. Make sure that `codex --help` of the new version lists `--config`.
+2. Start a team member with a reasoning effort.
+3. Make sure that the member keeps the effort and can call its Agent Mail tools.
+4. Press F2 and read the launch warnings.
+5. After CV-H3b adds the Codex network option, also make sure that a command of that Supervisor can use the network.
+
+Do not upgrade to a version without `--config`. Codex stops on an option that it does not know, so these launches fail. A replacement must keep the member's effort above the project file.
+
 ## Which sessions a terminal can open, and what it shows
 
 With sign-in on, a terminal ticket is issued only to a signed-in user or the operator key, and only for a session that Agent Bridge discovered: an agent pane in the session list. Discovery lists every pane running a recognized agent program, including sessions started by hand. So who may watch what depends on the caller:
