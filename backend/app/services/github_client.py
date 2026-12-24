@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 import json
 from dataclasses import dataclass
@@ -27,6 +28,12 @@ from app.services.github_offline import github_http_client
 from app.services.github_rate_limit_service import github_rate_limit_service
 
 _GITHUB_API = "https://api.github.com"
+MAX_BLOCKED_BY_ISSUES = 100
+_BLOCKED_BY_FIELDS = (
+    "number issueDependenciesSummary { totalBlockedBy } "
+    "blockedBy(first: 50) { totalCount pageInfo { hasNextPage } "
+    "nodes { number title state stateReason repository { databaseId nameWithOwner } } }"
+)
 _GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 _GITHUB_LOGIN_RE = re.compile(r"[a-zA-Z0-9-]{1,39}")
 _GIT_ENTRY_MODES = {
@@ -34,6 +41,11 @@ _GIT_ENTRY_MODES = {
     "tree": {"040000"},
     "commit": {"160000"},
 }
+
+
+def is_positive_int(value: object) -> bool:
+    """Whether this can be a GitHub issue number or database id. A bool is not one."""
+    return type(value) is int and value > 0
 
 
 class GithubClientResponseError(RuntimeError):
@@ -1234,6 +1246,23 @@ class GithubClient:
         finally:
             if self._http is None:
                 await client.aclose()
+
+    async def read_blocked_by(self, owner: str, repo: str, numbers: Sequence[int]) -> dict[int, dict | None]:
+        """Read the "blocked by" links of at most 100 issues. The answer is raw; ``None`` is an issue without one."""
+        if not 1 <= len(numbers) <= MAX_BLOCKED_BY_ISSUES or not all(map(is_positive_int, numbers)):
+            raise ValueError("Between 1 and 100 positive issue numbers are required")
+        # The numbers become part of the query text, so only checked integers get here.
+        issues = " ".join(f"i{number}: issue(number: {number}) {{ {_BLOCKED_BY_FIELDS} }}" for number in numbers)
+        body = await self._graphql(
+            f"query($o: String!, $n: String!) {{ repository(owner: $o, name: $n) {{ {issues} }} }}",
+            {"o": owner, "n": repo},
+        )
+        data = body.get("data")
+        repository = data.get("repository") if isinstance(data, dict) else None
+        if not isinstance(repository, dict):
+            raise GithubClientResponseError("GitHub issue links had no repository")
+        answers = {number: repository.get(f"i{number}") for number in numbers}
+        return {number: answer if isinstance(answer, dict) else None for number, answer in answers.items()}
 
     async def get_commit_status_requirements(
         self, owner: str, repo: str, ref: str, pr_number: int, contexts: dict[str, str],
