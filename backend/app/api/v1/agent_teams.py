@@ -2766,13 +2766,11 @@ async def update_preset(
     db: AsyncSession = Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
-    session_invalid = isinstance(write_context, dict) and write_context["session_invalid"]
     try:
         response = await agent_team_service.update_preset(
             db,
             preset_id,
             actor=_write_actor(write_context),
-            session_invalid=session_invalid,
             name=request.name,
             description=request.description,
             autonomy_enabled=request.autonomy_enabled,
@@ -2794,7 +2792,6 @@ async def update_preset(
                 source="agent_team_service.update_preset",
                 actor=_write_actor(write_context),
                 code="leader_assignment_required",
-                context_snapshot={"session_invalid": True} if session_invalid else None,
                 team_preset_id=preset_id,
             )
         raise _bad_request(exc) from exc
