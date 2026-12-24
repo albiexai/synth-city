@@ -57,6 +57,7 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("GET", "/auth/status"): Authority("open", reason="Public sign-in availability."),
     ("GET", "/auth/me"): Authority("any_user"),
     ("POST", "/auth/sign-out"): Authority("any_user"),
+    ("POST", "/auth/sign-out-everywhere"): Authority("any_user"),
     ("GET", "/auth/sessions"): Authority("any_user"),
     ("DELETE", "/auth/sessions/{id}"): Authority("any_user"),
     ("POST", "/auth/github/web/start"): Authority("open", reason="Start a configured browser sign-in."),

@@ -197,14 +197,16 @@ async def resolve_session(db: AsyncSession, token: str, now: datetime) -> Factor
     return resolved.user if resolved is not None else None
 
 
-async def revoke_user_sessions(db: AsyncSession, user_id: int, reason: str) -> int:
+async def revoke_user_sessions(
+    db: AsyncSession, user_id: int, reason: str, *, keep_session_id: int | None = None,
+) -> int:
     """Revoke a user's sessions in the transaction that made the policy change."""
     from app.services import access_revocation
 
-    revoked = await db.scalars(
-        update(UserSession).where(UserSession.user_id == user_id, UserSession.revoked_at.is_(None))
-        .values(revoked_at=_utc_now()).returning(UserSession.id)
-    )
+    statement = update(UserSession).where(UserSession.user_id == user_id, UserSession.revoked_at.is_(None))
+    if keep_session_id is not None:
+        statement = statement.where(UserSession.id != keep_session_id)
+    revoked = await db.scalars(statement.values(revoked_at=_utc_now()).returning(UserSession.id))
     count = len(revoked.all())
     if count:
         access_revocation.recheck_after_commit(db, user_id=user_id)
