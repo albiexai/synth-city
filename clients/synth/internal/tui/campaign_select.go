@@ -60,7 +60,7 @@ func (p *campaignPanel) issueRows(list int) (rows []issueRow) {
 		}
 	case listNext:
 		for i, q := range p.current().Next {
-			add(i, q.Number, "", "") // the client reads no repository for these rows yet
+			add(i, q.Number, q.Repository, "")
 		}
 	}
 	return rows
