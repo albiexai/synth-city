@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button'
 import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { ApiHttpError, apiErrorMessage, endSession, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
-import { isBlocked, sessionToRevoke, signOutAnswer, subscribePage } from '@/lib/pageCredential'
+import { isBlocked, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
 import { fetchMe, sameOriginPath, startWebSignin } from './api'
 import { LocalSignIn, type LocalSignInHandle } from './LocalSignIn'
 import { goAsNewPerson, refreshCredentials, useAuthState } from './useSession'
@@ -81,14 +81,14 @@ export function UnlessBlocked({ children }: { children: ReactNode }) {
 }
 function Blocked() {
   const session = useSyncExternalStore(subscribePage, sessionToRevoke, () => null)
-  const answer = useSyncExternalStore(subscribePage, signOutAnswer, () => null)
+  const ended = useSyncExternalStore(subscribePage, signOutEnded, () => undefined)
   const signingOut = useSyncExternalStore(subscribeSigningOut, signOutRunning, () => false)
   return (
     <main className="flex min-h-dvh items-center justify-center bg-background px-4 text-foreground">
       <div role="alert" className="w-full space-y-3 sm:max-w-105">
         <h1 className="text-xl font-bold">Close this tab</h1>
         <p className="text-sm text-muted-foreground">The browser did not let this page read or change the stored sign-in, so the page has stopped.</p>
-        {!signingOut && answer && <p className="text-sm">{answer === 'ended' ? 'The factory has ended your session.' : 'You asked to sign out. The factory did not confirm it, so the session may still be valid there.'}</p>}
+        {!signingOut && ended !== undefined && <p className="text-sm">{ended ? 'The factory has ended your session.' : 'You asked to sign out. The factory did not confirm it, so the session may still be valid there.'}</p>}
         {session === undefined && <p className="text-sm">{NEVER_READ}</p>}
         {session && <Button className={signInAction} disabled={signingOut} onClick={() => void endSession()}>{signingOut ? 'Signing out…' : 'Sign out'}</Button>}
       </div>

@@ -516,7 +516,7 @@ export async function endSession(revoke: (session: string, signal: AbortSignal) 
       } catch { /* The network failed, or the try did not answer in time: try once more. */ }
       if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, REVOKE_RETRY_MS))
     }
-    sessionAnswered(ended ? 'ended' : 'not confirmed')
+    sessionAnswered(session, ended)
   } finally {
     signingOut = false
     window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
