@@ -265,11 +265,19 @@ func TestStateFolderKinds(t *testing.T) {
 
 type spy struct {
 	*fake
-	unlinked, closed int
+	connected, unlinked, closed int
+	fail                        error // of the logout
 }
 
-func (s *spy) Unlink(context.Context) error { s.unlinked++; return errors.New("offline") }
-func (s *spy) Close() error                 { s.closed++; return nil }
+func (s *spy) Connect(ctx context.Context) error { s.connected++; return s.fake.Connect(ctx) }
+func (s *spy) Close() error                      { s.closed++; return nil }
+func (s *spy) Unlink(context.Context) error {
+	s.unlinked++
+	if s.connected == 0 {
+		return errors.New("not connected")
+	}
+	return s.fail
+}
 
 func TestRealRunLifecycle(t *testing.T) {
 	saved := openReal
@@ -281,7 +289,7 @@ func TestRealRunLifecycle(t *testing.T) {
 		if !strings.Contains(results(t, s), `"event":"run"`) {
 			t.Error("the library opened before the folder was marked")
 		}
-		lib = &spy{fake: &fake{spike: s}}
+		lib = &spy{fake: &fake{spike: s}, fail: errors.New("offline")}
 		return lib, nil
 	}
 	soon := func() context.Context {
@@ -367,5 +375,94 @@ func TestStopEndsThePause(t *testing.T) {
 	s.ours["unfinished"] = 9
 	if err := s.run(ctx, 0, false, 0); err != nil || len(f.sent) != 1 {
 		t.Errorf("a stopped run sent an unfinished message: %v %v", f.sent, err)
+	}
+}
+
+// stopper is stopped during a send.
+type stopper struct {
+	*fake
+	stop context.CancelFunc
+}
+
+func (s *stopper) Send(ctx context.Context, to, id, text string) (time.Time, error) {
+	s.stop()
+	return s.fake.Send(ctx, to, id, text)
+}
+
+func TestStopBetweenTheTwoSends(t *testing.T) {
+	s, f := start(t, t.TempDir(), true)
+	ctx, stop := context.WithCancel(context.Background())
+	s.lib = &stopper{fake: f, stop: stop}
+	if err := s.run(ctx, 0, true, 0); err != nil || len(f.sent) != 1 {
+		t.Errorf("sent %d times, want 1: %v", len(f.sent), err)
+	}
+}
+
+// realRuns runs the real-run path with a fake library, already stopped.
+func realRuns(t *testing.T, fail *error) (func(args ...string) error, *spy, *bool) {
+	t.Helper()
+	saved := openReal
+	t.Cleanup(func() { openReal = saved })
+	lib, buffered := &spy{}, new(bool)
+	openReal = func(_ context.Context, s *spike, eventBuffer bool) (library, error) {
+		*lib, *buffered = spy{fake: &fake{spike: s}, fail: *fail}, eventBuffer
+		return lib, nil
+	}
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	return func(args ...string) error { return run(stopped, args) }, lib, buffered
+}
+
+func TestOwnModeStaysWithItsFolder(t *testing.T) {
+	var fail error
+	do, lib, buffered := realRuns(t, &fail)
+	mine, theirs := t.TempDir(), t.TempDir()
+	if err := errors.Join(do("-own", "-state", mine), do("-state", theirs)); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"-state", mine, "-event-buffer"}, {"-own", "-state", theirs}} {
+		if err := do(args...); err == nil || !strings.Contains(err.Error(), "other -own setting") {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	// An unlink needs no -own. It keeps the folder's mode and opens no buffer.
+	if err := do("-unlink", "-event-buffer", "-state", mine); err != nil || !lib.spike.own || *buffered {
+		t.Errorf("unlink: %v, own %v, buffer %v", err, lib.spike.own, *buffered)
+	}
+	if err := do("-own", "-state", mine); err != nil {
+		t.Error("the unlink changed the folder's mode:", err)
+	}
+}
+
+func TestUnlinkRemovesTheChatOnlyAfterLogout(t *testing.T) {
+	fail := errors.New("offline")
+	do, lib, _ := realRuns(t, &fail)
+	dir := t.TempDir()
+	peer := filepath.Join(dir, peerFile)
+	for _, name := range []string{peer, peer + ".tmp"} {
+		if err := os.WriteFile(name, []byte(other), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kept := func() (n int) {
+		for _, name := range []string{peer, peer + ".tmp"} {
+			if _, err := os.Stat(name); err == nil {
+				n++
+			}
+		}
+		return n
+	}
+	if err := do("-unlink", "-state", dir); !errors.Is(err, fail) || kept() != 2 {
+		t.Errorf("a failed logout: %v, %d files kept", err, kept())
+	}
+	fail = nil
+	if err := do("-unlink", "-state", dir); err != nil || kept() != 0 || lib.connected != 1 {
+		t.Errorf("unlink: %v, %d files left", err, kept())
+	}
+	if err := os.MkdirAll(filepath.Join(peer+".tmp", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := do("-unlink", "-state", dir); err == nil {
+		t.Error("a chat file that stays was not reported")
 	}
 }
