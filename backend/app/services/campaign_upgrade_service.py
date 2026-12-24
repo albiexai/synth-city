@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import (
     AgentTeamPreset,
@@ -142,6 +143,16 @@ async def resolve_pending(db, preset_id: int, client: Any) -> str | None:
         logger.info("Upgrade campaign for team %s stays pending after a storage refusal", preset_id)
         return PENDING
     return CREATED
+
+
+async def resolve_upgrade_campaign(db, scope, client: Any) -> None:
+    """Resolve the scope's team in a session of its own, so that the caller's objects are never committed, rolled back
+    or expired (V1 review 6078808159). A failure stays pending for a later poll and never stops the caller."""
+    try:
+        async with AsyncSession(db.bind, expire_on_commit=False) as own:
+            await resolve_pending(own, scope.preset_id, client)
+    except Exception:  # noqa: BLE001  (the caller's read must run whatever happens here)
+        logger.info("Upgrade campaign unresolved for team %s", scope.preset_id)
 
 
 async def _selector(db, team: AgentTeamPreset, client: Any) -> str:
