@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
-from sqlalchemy import Row, func, inspect, null, select, update
+from sqlalchemy import Row, String, cast, func, inspect, null, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import AgentTeamLaunchItem, FactoryAuditEvent, GithubWorkItem, GithubWorkspace, MailMessage
@@ -87,12 +87,16 @@ async def read_start_evidence(db: AsyncSession) -> list[tuple[Row, StartEvidence
         return dict((await db.execute(select(item.id, func.min(moment)).join(source, conditions[0])
                                       .where(open_start, *conditions[1:]).group_by(item.id))).tuples().all())
 
+    # A payload is free text from its sender. So only the factory's own Mail counts; its old rows have no sender type.
+    # The ids are compared as text: PostgreSQL would stop at a stored value that is no integer.
     # SQLite can give the id of a deleted item to a new one. The Mail of the deleted item is older.
     mails = await first(
         MailMessage.created_at, MailMessage,
-        MailMessage.indexed_payload_key("work_item_id").as_integer() == item.id,
+        MailMessage.indexed_payload_key("work_item_id").as_string() == cast(item.id, String),
         MailMessage.indexed_payload_key("kind").as_string().in_(
             ("github_dispatch_assignment", "github_dispatch_handoff")),
+        MailMessage.sender_member_id.is_(None), MailMessage.sender_actor_id.is_(None),
+        or_(MailMessage.sender_type == "system", MailMessage.sender_type.is_(None)),
         MailMessage.created_at >= item.created_at)
     contacts = await first(
         GithubWorkspace.lease_last_owner_contact_at, GithubWorkspace, GithubWorkspace.leased_item_id == item.id,

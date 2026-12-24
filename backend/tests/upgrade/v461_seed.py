@@ -19,11 +19,12 @@ def refuse(*_args, **_kwargs):
 socket.socket.connect = socket.socket.connect_ex = refuse
 subprocess.Popen = asyncio.create_subprocess_exec = refuse
 
-from sqlalchemy import select, update  # noqa: E402
+from sqlalchemy import null, select, update  # noqa: E402
 
 from app.database import AsyncSessionLocal, engine, init_db  # noqa: E402
 from app.models.database import (  # noqa: E402
-    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubWorkItem, GithubWorkspace, TeamGithubScope,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubWorkItem, GithubWorkspace, MailExternalActor, MailMessage,
+    MailTeamMember, TeamGithubScope,
 )
 from app.models.schemas import AgentTeamLaunchPlan, AgentTeamLaunchPlanItem  # noqa: E402
 from app.services import agent_mail_service as mail_module, agent_team_service as team_module  # noqa: E402
@@ -172,6 +173,31 @@ async def retry(item_id):
         await db.commit()
 
 
+async def hand_over(item_id):
+    async with AsyncSessionLocal() as db:
+        item = await db.get(GithubWorkItem, item_id)
+        await dispatch._notify_handoff(db, item_id, await db.get(AgentTeamSlot, item.owner_slot_id), None)
+
+
+async def misleading_mail(item_id):
+    """Mail that others wrote with the payload of the factory's Mail, and the factory's Mail with a broken item id."""
+    async with AsyncSessionLocal() as db:
+        actor = MailExternalActor(actor_key="a", display_name="A", token_hash="none")
+        db.add(actor)
+        await db.flush()
+        member = await db.scalar(select(MailTeamMember.id).limit(1))
+        for kind in ("github_dispatch_assignment", "github_dispatch_handoff"):
+            for sender, stored_id in (
+                ({"sender_type": "member", "sender_member_id": member}, item_id),
+                ({"sender_type": "external_actor", "sender_actor_id": actor.id}, item_id),
+                ({"sender_type": "director"}, item_id),
+                ({"sender_type": null(), "sender_member_id": member}, item_id),
+                ({"sender_type": "system"}, "abc"), ({"sender_type": "system"}, 10 ** 20),
+            ):
+                db.add(MailMessage(body_markdown="b", payload={"kind": kind, "work_item_id": stored_id}, **sender))
+        await db.commit()
+
+
 async def first(items):
     """The cases of a v4.6.1 factory. ``items`` keeps the id of each one by its name."""
     async def case(name, *polls, then_retry=False, label="area:backend"):
@@ -191,8 +217,11 @@ async def first(items):
     await case("reused", reused, then_retry=True)
     await case("reused twice", reused, reused, then_retry=True)
     await case("refused", refused)
+    await misleading_mail(items["refused"])
     await case("refused after a reuse", reused, refused)
     await case("stopped in the launch", {"launch": "stop"})
+    await case("handed over", {"launch": "stop"})
+    await hand_over(items["handed over"])
     await case("failed spawn", {"launch": "spawn fails"})
     await case("mail only", {"brief": "stop after"})
     await case("delivered", {"brief": "stored"})

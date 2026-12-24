@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import event, null, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.models.database import Base, FactoryAuditEvent, GithubWorkItem, GithubWorkspace, MailMessage
@@ -73,6 +74,7 @@ def test_reused_pane_without_mail_is_not_started(starts):
 
 @pytest.mark.parametrize("name", ["refused", "refused after a reuse"])
 def test_prepared_without_a_result_is_escalated_and_keeps_its_lease(starts, name):
+    """The first item also has Mail that names it but is not the factory's, next to Mail with a broken item id."""
     before, after = _item(starts, starts.v461, name), _item(starts, starts.upgraded, name)
     assert _state(before) == ("pending", None, True)
     assert _state(after) == ("escalated", "launch_outcome_unknown", True)
@@ -101,7 +103,7 @@ def test_failed_spawn_is_uncertain(starts):
     assert after["first_brief_at"] is not None and _state(after) == _state(before) == ("failed", None, True)
 
 
-@pytest.mark.parametrize("name", ["mail only", "delivered"])
+@pytest.mark.parametrize("name", ["mail only", "handed over", "delivered"])
 def test_stored_mail_is_started(starts, name):
     mails = [mail for mail in _rows(starts.v461, "mail_messages").values()
              if json.loads(mail["payload"] or "{}").get("work_item_id") == starts.items[name]]
@@ -167,7 +169,8 @@ async def test_v461_database_gives_the_same_answers_before_the_upgrade(starts):
     await engine.dispose()
     names = {name: answers[item] for name, item in starts.items.items()}
     assert {name for name, answer in names.items() if answer == "not_started"} == WITHOUT_START
-    assert {name for name, answer in names.items() if answer == "started"} == {"spawned", "mail only", "delivered"}
+    assert {name for name, answer in names.items() if answer == "started"} == {
+        "spawned", "mail only", "handed over", "delivered"}
     assert "first_brief_at" not in _item(starts, starts.v461, "spawned")
 
 
@@ -196,9 +199,13 @@ def test_order_of_the_rules(launches, row, expected):
 
 
 FACTS = {
-    "assignment": (MailMessage, {"kind": "github_dispatch_assignment"}, "started"),
+    "assignment": (MailMessage, {}, "started"),
     "handoff": (MailMessage, {"kind": "github_dispatch_handoff"}, "started"),
     "other Mail": (MailMessage, {"kind": "github_dispatch_escalation"}, "not_started"),
+    "old Mail": (MailMessage, {"sender_type": null()}, "started"),
+    "old Mail of a member": (MailMessage, {"sender_type": null(), "sender_member_id": 1}, "not_started"),
+    "old Mail of an actor": (MailMessage, {"sender_type": null(), "sender_actor_id": 1}, "not_started"),
+    "Mail of a deleted member": (MailMessage, {"sender_type": "member"}, "not_started"),
     "contact": (GithubWorkspace, {"lease_last_owner_contact_at": datetime(2026, 1, 1)}, "started"),
     "lease": (GithubWorkspace, {}, "not_started"),
     "acknowledged": (GithubWorkItem, {"ack_received_at": datetime(2026, 1, 1)}, "started"),
@@ -217,7 +224,8 @@ async def test_each_fact_alone(factory):
     for number, (fact, (table, values, _)) in enumerate(FACTS.items()):
         items[fact] = item = await _pending_item(db, scope, number)
         if table is MailMessage:
-            db.add(MailMessage(kind="message", body_markdown="b", payload={**values, "work_item_id": item.id}))
+            payload = {"kind": values.get("kind", "github_dispatch_assignment"), "work_item_id": item.id}
+            db.add(MailMessage(**{**values, "kind": "message", "body_markdown": "b", "payload": payload}))
         elif table is FactoryAuditEvent:
             db.add(FactoryAuditEvent(occurred_at=datetime.utcnow(), event_kind="delivery_evidence", source="s",
                                      actor_kind="scheduler", item_id=item.id, context_snapshot=values))
@@ -234,6 +242,18 @@ async def test_each_fact_alone(factory):
     await record_existing_starts(db)
     await db.refresh(items["assignment"])
     assert items["assignment"].first_brief_at is not None and items["assignment"].dispatch_status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_no_value_of_a_payload_is_cast_to_a_number(factory):
+    """SQLite accepts such a cast. PostgreSQL refuses "abc" and 10 ** 20, and the factory would not start."""
+    db, _ = factory
+    queries = []
+    event.listen(db.bind.sync_engine, "before_execute", lambda _conn, clause, *_args: queries.append(clause))
+    await read_start_evidence(db)
+    compiled = [str(query.compile(dialect=postgresql.dialect())) for query in queries if hasattr(query, "compile")]
+    mails = [query for query in compiled if "mail_messages.payload" in query]
+    assert len(mails) == 1 and "AS INTEGER" not in mails[0]
 
 
 @pytest.mark.asyncio
