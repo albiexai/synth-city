@@ -844,6 +844,7 @@ async def test_browser_tab_rotation_preserves_only_the_verified_users_actor(clie
     stored = dict((await db.execute(select(MailExternalActor.id, MailExternalActor.token_hash))).all())
     for actor_id, token in ((first_actor["id"], renewed.token), (other_actor["id"], other_token)):
         assert stored[actor_id] == hashlib.sha256(token.encode()).hexdigest()
+    assert (await agent_mail_service.lock_actor_send_scope(db, first_actor["id"])).team_ids is None  # not refused
     await revoke_user_sessions(db, first_id, reason="fixture")
     await db.commit()
     asked = await client.post("/api/v1/external/agent-mail/context-requests", headers=_auth(renewed.token), json={

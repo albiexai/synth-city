@@ -31,7 +31,7 @@ from app.models.schemas import (
 )
 from app.services import access_revocation, decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
-from app.services.agent_mail_service import ActorSendScopeError, agent_mail_service, is_browser_actor
+from app.services.agent_mail_service import ActorCredential, ActorSendScopeError, agent_mail_service, is_browser_actor
 from app.services.sqlite_busy_retry import retry_when_busy
 from app.services.supervisor_ownership import lock_owned_actor, teams_acting
 from app.services.team_directors_service import (
@@ -92,11 +92,6 @@ class ExternalAgentMailService:
         """The stored form of a token. v4.6 compares 64 hex characters, so it never matches a browser's token."""
         digest = self._hash_token(token)
         return f"browser:{digest}" if browser and required_signin() else digest
-
-    @staticmethod
-    async def _session_method(db: AsyncSession, actor) -> str | None:
-        """How the session behind a browser's row was made, or None when it has ended."""
-        return await live_session_method(db, actor.browser_session_id, actor.browser_user_id)
 
     def actor_response(self, actor: MailExternalActor) -> MailExternalActorResponse:
         return MailExternalActorResponse(
@@ -342,7 +337,7 @@ class ExternalAgentMailService:
         hashed = stored[browser]
         allowed = match is not None and hmac.compare_digest(match.token_hash, hashed)
         if allowed and browser and required_signin():
-            method = await self._session_method(db, match)
+            method = await live_session_method(db, match.browser_session_id, match.browser_user_id)
             allowed = method is not None and (local or method != "local")
         if allowed:
             # The last-use write must see the same live credential after any concurrent change.
@@ -387,7 +382,9 @@ class ExternalAgentMailService:
         subject: str | None = None,
         body_markdown: str | None = None,
         payload: dict | None = None,
+        credential: ActorCredential | None = None,
     ) -> ExternalAgentMailSendResponse:
+        credential = credential or ActorCredential.of(actor)
         if kind != "broadcast" and (
             request.audience_type is not None or request.audience_id is not None
         ):
@@ -414,6 +411,7 @@ class ExternalAgentMailService:
                 message_request,
                 auto_nudge=False,
                 sender_actor_id=actor.id,
+                sender_credential=credential,
             )
         except PermissionError:
             await db.rollback()
@@ -510,12 +508,13 @@ class ExternalAgentMailService:
         root_id: int,
         request: ExternalAgentMailMessageRequest,
     ) -> ExternalAgentMailSendResponse:
+        credential = ActorCredential.of(actor)
         try:
             await self._lookup_thread(db, actor, root_id)
         except (PermissionError, ValueError, OverflowError) as exc:
             if isinstance(exc, PermissionError) and not signin_enabled():
                 raise
-            send_scope = await agent_mail_service.lock_actor_send_scope(db, actor.id)
+            send_scope = await agent_mail_service.lock_actor_send_scope(db, actor.id, credential)
             await db.rollback()
             if send_scope is not None:
                 if isinstance(exc, (ExternalThreadUnavailable, ExternalThreadMissing)):
@@ -532,6 +531,7 @@ class ExternalAgentMailService:
             subject=request.subject,
             body_markdown=request.body_markdown,
             payload=request.payload,
+            credential=credential,
         )
 
     async def thread(
@@ -603,8 +603,16 @@ class ExternalAgentMailService:
     ) -> ExternalAgentMailRequestStatus:
         timeout = max(0, min(timeout_seconds, EXTERNAL_WAIT_MAX_SECONDS))
         deadline = datetime.utcnow() + timedelta(seconds=timeout)
-        credential_digest = actor.token_hash
-        status = await self.request_status(db, actor, message_id)
+        credential = ActorCredential.of(actor)
+
+        async def read() -> ExternalAgentMailRequestStatus:
+            status = await self.request_status(db, actor, message_id)
+            # After each read, so that an answer never follows the end of the session.
+            if is_browser_actor(actor) and required_signin() and await credential.session_ended(db):
+                raise PermissionError("external_actor_credential_changed")
+            return status
+
+        status = await read()
         while (
             status.request_status == "pending"
             and not status.answered
@@ -615,12 +623,9 @@ class ExternalAgentMailService:
             await db.rollback()
             await asyncio.sleep(EXTERNAL_WAIT_POLL_SECONDS)
             await db.refresh(actor)
-            if actor.revoked_at is not None or not hmac.compare_digest(actor.token_hash, credential_digest):
+            if actor.revoked_at is not None or not hmac.compare_digest(actor.token_hash, credential.token_hash):
                 raise PermissionError("external_actor_credential_changed")
-            status = await self.request_status(db, actor, message_id)
-            # After the read, so that an answer never follows the end of the session.
-            if is_browser_actor(actor) and required_signin() and await self._session_method(db, actor) is None:
-                raise PermissionError("external_actor_credential_changed")
+            status = await read()
         return status
 
     async def acknowledge_external_request(

@@ -12,7 +12,7 @@ import secrets
 import subprocess
 import time
 from uuid import uuid4
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, List, Optional
 
@@ -53,7 +53,7 @@ from app.models.schemas import (
 )
 from app.services import decision_wait_service as decision_waits
 from app.services.agent_bridge.discovery import discover_agent_sessions
-from app.services.user_sessions import SESSION_END_COLUMNS, required_signin, session_has_ended, signin_enabled
+from app.services.user_sessions import live_session_method, required_signin, signin_enabled
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
 from app.utils.tmux_text import literal_send_commands
@@ -116,6 +116,21 @@ class MailAuthorityError(ValueError):
 def is_browser_actor(actor) -> bool:
     """Is this row a browser tab's? A deleted user leaves only the admission behind."""
     return actor.browser_user_id is not None or actor.browser_admission is not None
+
+
+@dataclass(frozen=True)
+class ActorCredential:
+    """What let a request in. The actor's row can get another token and session while the request runs."""
+    token_hash: str = field(repr=False)
+    session_id: int | None
+    user_id: int | None
+
+    @classmethod
+    def of(cls, actor) -> "ActorCredential":
+        return cls(actor.token_hash, actor.browser_session_id, actor.browser_user_id)
+
+    async def session_ended(self, db: AsyncSession) -> bool:
+        return await live_session_method(db, self.session_id, self.user_id) is None
 
 
 class ActorSendScopeError(PermissionError):
@@ -1340,6 +1355,7 @@ class AgentMailService:
         bypass_nudge_cooldown: bool = False,
         nudge_prompt: str = INBOX_CHECK_PROMPT,
         sender_actor_id: Optional[int] = None,
+        sender_credential: ActorCredential | None = None,
         authenticated_sender_member_id: Optional[int] = None,
         delivery_key: Optional[str] = None,
         operator_authorized: bool = False,
@@ -1355,6 +1371,7 @@ class AgentMailService:
             bypass_nudge_cooldown=bypass_nudge_cooldown,
             nudge_prompt=nudge_prompt,
             sender_actor_id=sender_actor_id,
+            sender_credential=sender_credential,
             authenticated_sender_member_id=authenticated_sender_member_id,
             delivery_key=delivery_key,
             operator_authorized=operator_authorized,
@@ -1396,6 +1413,7 @@ class AgentMailService:
         bypass_nudge_cooldown: bool = False,
         nudge_prompt: str = INBOX_CHECK_PROMPT,
         sender_actor_id: Optional[int] = None,
+        sender_credential: ActorCredential | None = None,
         authenticated_sender_member_id: Optional[int] = None,
         delivery_key: Optional[str] = None,
         authoritative_approval_round: int | None = None,
@@ -1476,6 +1494,7 @@ class AgentMailService:
                 db,
                 request,
                 sender_actor_id=sender_actor_id,
+                sender_credential=sender_credential,
                 sender_type=sender_type,
                 authenticated_sender_member_id=authenticated_sender_member_id,
                 authoritative_approval_round=authoritative_approval_round,
@@ -1490,6 +1509,7 @@ class AgentMailService:
                         db,
                         request,
                         sender_actor_id=sender_actor_id,
+                        sender_credential=sender_credential,
                         sender_type=sender_type,
                         authenticated_sender_member_id=authenticated_sender_member_id,
                         delivery_key=delivery_key,
@@ -1761,23 +1781,20 @@ class AgentMailService:
         return recipients
 
     @staticmethod
-    async def _lock_browser_session(db: AsyncSession, actor_id: int) -> int | None:
-        """Lock the user and the session of a browser's actor. None: the session has ended, or there is none."""
-        actor = MailExternalActor
+    async def _lock_browser_session(db: AsyncSession, credential: ActorCredential) -> None:
+        """Lock the user and the session that let a browser's request in."""
         await db.execute(select(FactoryUser.id).where(
-            FactoryUser.id == select(actor.browser_user_id).where(actor.id == actor_id).scalar_subquery(),
+            FactoryUser.id == credential.user_id,
         ).with_for_update(key_share=True))
-        own = select(actor.id).where(
-            actor.id == actor_id, actor.browser_session_id == UserSession.id, actor.browser_user_id == UserSession.user_id,
-        ).correlate(UserSession).exists()
         # An update that changes nothing locks the row on PostgreSQL and takes the write lock on SQLite.
-        session = (await db.execute(
-            update(UserSession).where(own).values(revoked_at=UserSession.revoked_at)
-            .returning(UserSession.id, *SESSION_END_COLUMNS).execution_options(synchronize_session=False)
-        )).one_or_none()
-        return None if session is None or session_has_ended(session, datetime.utcnow()) else session.id
+        await db.execute(
+            update(UserSession).where(UserSession.id == credential.session_id)
+            .values(revoked_at=UserSession.revoked_at).execution_options(synchronize_session=False)
+        )
 
-    async def lock_actor_send_scope(self, db: AsyncSession, actor_id: int) -> ActorSendScope | None:
+    async def lock_actor_send_scope(
+        self, db: AsyncSession, actor_id: int, credential: ActorCredential | None = None,
+    ) -> ActorSendScope | None:
         """Lock the send authority through receipt creation. None preserves legacy sends."""
         from app.services.supervisor_ownership import teams_acting
 
@@ -1785,7 +1802,8 @@ class AgentMailService:
         # For another user, a new tab or an audit event needs this row last, for its foreign key. A key-share lock lets
         # that check pass, and a role change or a removal still waits.
         # A sign-out waits for the receipts or comes before them.
-        live_session_id = await self._lock_browser_session(db, actor_id) if required_signin() else None
+        if required_signin() and credential is not None:
+            await self._lock_browser_session(db, credential)
         # An update takes a SQLite write lock and also serializes PostgreSQL sends
         # with changes to this actor's bindings until the receipts are committed.
         actor = (await db.execute(
@@ -1793,15 +1811,14 @@ class AgentMailService:
             .where(MailExternalActor.id == actor_id)
             .values(was_bound_as_supervisor=MailExternalActor.was_bound_as_supervisor)
             .returning(MailExternalActor.was_bound_as_supervisor, MailExternalActor.browser_user_id,
-                       MailExternalActor.browser_admission, MailExternalActor.browser_session_id)
+                       MailExternalActor.browser_admission, MailExternalActor.browser_session_id,
+                       MailExternalActor.token_hash)
         )).one_or_none()
         supervisor_refusal = "supervisor_actor_not_bound"
         browser_refusal = "external_actor_send_forbidden"
         if actor is None:
             return ActorSendScope(set(), supervisor_refusal)
-        if required_signin() and is_browser_actor(actor) and (
-            live_session_id is None or live_session_id != actor.browser_session_id
-        ):
+        if required_signin() and is_browser_actor(actor) and credential != ActorCredential.of(actor):
             return ActorSendScope(set(), browser_refusal)
         bound_teams = set(await db.scalars(
             select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
@@ -1869,6 +1886,7 @@ class AgentMailService:
         *,
         sender_type: str,
         sender_actor_id: Optional[int] = None,
+        sender_credential: ActorCredential | None = None,
         authenticated_sender_member_id: Optional[int] = None,
         delivery_key: Optional[str] = None,
         authoritative_approval_round: int | None = None,
@@ -1882,7 +1900,8 @@ class AgentMailService:
             raise ValueError("messages cannot have both sender_member_id and sender_actor_id")
         is_broadcast = request.recipient_member_id is None and request.thread_root_id is None
         send_scope = (
-            await self.lock_actor_send_scope(db, sender_actor_id) if sender_actor_id is not None else None
+            await self.lock_actor_send_scope(db, sender_actor_id, sender_credential)
+            if sender_actor_id is not None else None
         )
         try:
             if send_scope is not None and send_scope.team_ids is not None and request.thread_root_id is not None:
@@ -1958,6 +1977,10 @@ class AgentMailService:
                     authenticated_sender_member_id=authenticated_sender_member_id,
                 )
 
+        # The session can expire while the send waits for its locks, so this comes after them and before the first write.
+        if (required_signin() and sender_credential is not None and sender_credential.session_id is not None
+                and await sender_credential.session_ended(db)):
+            raise ActorSendScopeError(send_scope.refusal_code)
         message = MailMessage(
             thread_root_id=request.thread_root_id,
             kind=request.kind,
