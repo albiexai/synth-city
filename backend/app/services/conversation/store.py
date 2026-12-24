@@ -1,11 +1,13 @@
 """Write and read the messages of a conversation. Chat text must not reach a log, an error or a repr."""
 import re
 import secrets
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import TypeVar
 
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import and_, func, insert, or_, select
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.models.database import ConversationLink, ConversationMessage, ConversationPart
 from app.services.team_directors_service import serialize_policy_write
@@ -13,6 +15,16 @@ from app.services.team_directors_service import serialize_policy_write
 # 32 characters. The ones that look alike (0 and O, 1 and I) are left out.
 READABLE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+_NOT_STORABLE = re.compile(r"[\x00\ud800-\udfff]")  # NUL, and half of a surrogate pair
+T = TypeVar("T")
+
+
+class MessageNotStored(Exception):
+    """A refused write. It never has the error of the database, because that one can quote the text."""
+
+
+class MessageExists(MessageNotStored):
+    """This external id or reply key is stored already."""
 
 
 @dataclass(frozen=True)
@@ -27,6 +39,30 @@ class OutboundPart:
     created_at: datetime  # of the message
 
 
+def storable_text(text: str) -> str:
+    """The text with a mark for each character that the database cannot store. Its length stays the same.
+
+    A value that is not text raises ``TypeError``, so it does not reach the database.
+    """
+    return _NOT_STORABLE.sub("\ufffd", text)
+
+
+async def guarded_write(db: AsyncSession, write: Callable[[AsyncConnection], Awaitable[T]]) -> T:
+    """Write chat text, or raise ``MessageNotStored`` and leave the caller's transaction as it was.
+
+    The savepoint is one of the connection. One of the session first flushes what the caller has not written yet,
+    and after a failed flush each later use of the session quotes the first error again.
+    """
+    try:
+        connection = await db.connection()
+        async with connection.begin_nested():
+            return await write(connection)
+    except Exception as error:
+        refused = type(error).__name__
+    # Outside the except block, so that the new error does not hold the old one.
+    raise MessageNotStored(f"The message was not stored ({refused})")
+
+
 async def _free_reference(db: AsyncSession) -> str:
     while True:
         reference = "".join(secrets.choice(READABLE_ALPHABET) for _ in range(6))
@@ -36,24 +72,41 @@ async def _free_reference(db: AsyncSession) -> str:
 
 async def add_message(
     db: AsyncSession, link: ConversationLink, *,
-    direction: str, speaker: str, kind: str, state: str, now: datetime, **columns,
+    direction: str, speaker: str, kind: str, state: str, now: datetime, body: str | None = None, **columns,
 ) -> ConversationMessage:
     """Add the next message of the link's conversation, in the caller's transaction.
 
     The policy lock is held from here to the commit. So ``seq`` is unique, and ``id`` is the order of receipt.
+    ``MessageExists`` and ``MessageNotStored`` leave the transaction usable: the caller commits or rolls back.
     """
-    await serialize_policy_write(db)
-    last = await db.scalar(select(func.max(ConversationMessage.seq)).where(
-        ConversationMessage.conversation_id == link.conversation_id))
-    message = ConversationMessage(
-        link_id=link.id, actor_id=link.actor_id, conversation_id=link.conversation_id, seq=(last or 0) + 1,
-        channel=link.channel, account_key=link.account_key, chat_key=link.chat_key,
-        reference=await _free_reference(db), direction=direction, speaker=speaker, kind=kind,
-        state=state, state_changed_at=now, created_at=now, **columns,
-    )
-    db.add(message)
-    await db.flush()
-    return message
+    # PostgreSQL writes a refused row into its own log, so a known mistake must not get there.
+    if None in (direction, speaker, kind, state):
+        raise MessageNotStored("The message is not complete")
+    table = ConversationMessage
+    chat = {"channel": link.channel, "account_key": link.account_key, "chat_key": link.chat_key}
+    same = []
+    if (external_id := columns.get("external_message_id")) is not None:
+        same.append(and_(*(getattr(table, key) == value for key, value in chat.items()),
+                         table.external_message_id == external_id))
+    if (key := columns.get("idempotency_key")) is not None:
+        same.append(and_(table.actor_id == link.actor_id, table.idempotency_key == key))
+
+    async def write(connection: AsyncConnection) -> int | None:
+        if same and await connection.scalar(select(table.id).where(or_(*same)).limit(1)) is not None:
+            return None
+        return await connection.scalar(insert(table).values(
+            link_id=link.id, actor_id=link.actor_id, conversation_id=link.conversation_id, seq=(last or 0) + 1, **chat,
+            reference=reference, direction=direction, speaker=speaker, kind=kind, state=state, state_changed_at=now,
+            created_at=now, body=None if body is None else storable_text(body), **columns).returning(table.id))
+
+    with db.no_autoflush:
+        await serialize_policy_write(db)
+        last = await db.scalar(select(func.max(table.seq)).where(table.conversation_id == link.conversation_id))
+        reference = await _free_reference(db)
+        stored = await guarded_write(db, write)
+        if stored is None:
+            raise MessageExists("This external id or reply key is stored already")
+        return await db.get_one(table, stored)
 
 
 async def next_waiting(db: AsyncSession, actor_id: int) -> ConversationMessage | None:
