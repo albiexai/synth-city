@@ -48,13 +48,16 @@ async def new_code(sessions, user_id=1, actor_id=ACTOR, channel="slack", now=NOW
         return (await links.create_code(db, user_id=user_id, channel=channel, actor_id=actor_id, now=now))[0]
 
 
-async def send(sessions, text, chat="D1", event="1.1", now=NOW, sender="U1", **columns) -> int | None:
+async def send(sessions, text, chat="D1", event="1.1", now=NOW, sender="U1", roll_back=False,
+               **columns) -> int | None:
     """The chat sends one message. The answer is the id of the new link."""
     async with sessions.begin() as db:
         made = await links.redeem_code(db, text=text, now=now, **{
             "channel": "slack", "account_key": "T1:A1", "chat_key": chat, "sender_key": sender,
             "sender_alt_key": None, "external_message_id": event, "sent_at": now, "content_kind": "text",
             "entry_method": "typed", "forwarded": False, "edited": False, **columns})
+        if roll_back:
+            await db.rollback()
         return made and made.id
 
 
@@ -137,7 +140,8 @@ async def test_expired_and_cancelled_codes_fail(factory):
 ])
 async def test_forwarded_or_edited_code_fails(factory, columns):
     code = await new_code(factory)
-    assert await send(factory, code, **columns) is None
+    for _ in range(limits.LINK_ATTEMPTS_PER_SENDER):  # it is not an attempt
+        assert await send(factory, code, **columns) is None
     assert await send(factory, code)
 
 
@@ -220,16 +224,38 @@ async def test_dead_link_is_replaced_by_its_owner_only(factory):
     assert await send(factory, foreign, chat="D2", event="1.2")  # it still works in its own chat
 
 
-async def test_code_in_a_linked_chat_is_cancelled(factory):
-    """It was shown in the wrong place. The chat keeps its link."""
-    assert await send(factory, await new_code(factory))
+@pytest.mark.parametrize("columns, attempts_of", [
+    ({}, []), ({}, ["U1"] * limits.LINK_ATTEMPTS_PER_SENDER),
+    ({}, [f"S{number}" for number in range(limits.LINK_ATTEMPTS_PER_FACTORY)]),
+    ({"forwarded": True}, []), ({"edited": True}, []), ({"entry_method": "unknown"}, []),
+    ({"content_kind": "image"}, []),
+], ids=["plain", "sender limit", "factory limit", "forwarded", "edited", "not typed", "not text"])
+async def test_code_in_a_linked_chat_is_cancelled(factory, columns, attempts_of):
+    """It was shown in the wrong place. The chat keeps its link, and nothing there counts as an attempt."""
+    used = await new_code(factory)
+    assert await send(factory, used)
+    links._attempts.clear()
+    for number, sender in enumerate(attempts_of):
+        await send(factory, "link-22222222", chat="D3", event=f"3.{number}", sender=sender)
+    before = list(links._attempts)
+    assert len(before) == len(attempts_of)
     for number, (user, actor) in enumerate(((1, ACTOR), (2, OTHER_ACTOR))):
         code = await new_code(factory, user, actor)
-        assert await send(factory, code, event=f"2.{number}") is None
-        assert await send(factory, code, chat="D2", event=f"3.{number}") is None
-        stored = (await rows(factory, ConversationLinkCode))[-1]
-        assert (stored.used_at, stored.cancelled_at) == (None, NOW)
+        for text in ("link-22222222", used, code):
+            assert await send(factory, text, event=f"2.{number}", **columns) is None
+        first, *_, last = await rows(factory, ConversationLinkCode)
+        assert (first.used_at, first.cancelled_at, last.used_at, last.cancelled_at) == (NOW, None, None, NOW)
+    assert list(links._attempts) == before
     assert await live(factory) == [("D1", ACTOR)]
+
+
+async def test_cancelling_belongs_to_the_callers_transaction(factory):
+    assert await send(factory, await new_code(factory))
+    code = await new_code(factory)
+    assert await send(factory, code, event="1.2", roll_back=True) is None
+    assert (await rows(factory, ConversationLinkCode))[-1].cancelled_at is None
+    assert await send(factory, code, event="1.2") is None
+    assert (await rows(factory, ConversationLinkCode))[-1].cancelled_at == NOW
 
 
 async def test_replacing_a_link_and_marking_the_code_is_one_transaction(factory, monkeypatch):

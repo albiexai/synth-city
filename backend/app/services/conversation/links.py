@@ -104,31 +104,38 @@ async def redeem_code(
     external_message_id: str, sent_at: datetime, text: str, content_kind: str, entry_method: str, forwarded: bool,
     edited: bool, now: datetime,
 ) -> ConversationLink | None:
-    """Link the chat that sent a valid code. None for every failure."""
-    if content_kind != "text" or entry_method != "typed" or forwarded or edited or not is_code_text(text):
+    """Link the chat that sent a valid code. None for every failure.
+
+    Commit after None too: the code can be cancelled or used up.
+    """
+    if not is_code_text(text):
         return None
     await serialize_policy_write(db)
     chat = {"channel": channel, "account_key": account_key, "chat_key": chat_key}
     if await db.scalar(select(ConversationMessage.id).filter_by(**chat, external_message_id=external_message_id)):
         return None  # the channel repeats an event
-    names = frozenset((channel, account_key, key) for key in (sender_key, sender_alt_key) if key)
-    if not _count_attempt(names, now):
-        return None
 
     old = (await db.execute(select(
         ConversationLink.id, ConversationLink.actor_id, ConversationLink.owner_user_id,
     ).filter_by(**chat).where(ConversationLink.removed_at.is_(None)))).one_or_none()
-    old_works = old is not None and old.actor_id in await users_supervisors(db, old.owner_user_id)
     code = ConversationLinkCode
     valid = [code.code_sha256 == _digest(text), code.channel == channel, code.used_at.is_(None),
              code.cancelled_at.is_(None), code.expires_at > now]
-    if old is not None and not old_works:
-        valid.append(code.user_id == old.owner_user_id)
-    # A code that arrives in a linked chat was shown in the wrong place.
-    marked = {"cancelled_at": now} if old_works else {"used_at": now}
+    if old is not None and old.actor_id in await users_supervisors(db, old.owner_user_id):
+        # The code was shown in the wrong place. Its end gives nobody anything, so no limit applies.
+        await db.execute(update(code).where(*valid).values(cancelled_at=now))
+        return None
+
+    if content_kind != "text" or entry_method != "typed" or forwarded or edited:
+        return None
+    names = frozenset((channel, account_key, key) for key in (sender_key, sender_alt_key) if key)
+    if not _count_attempt(names, now):
+        return None
+    if old is not None:
+        valid.append(code.user_id == old.owner_user_id)  # only its owner replaces a dead link
     found = (await db.execute(
-        update(code).where(*valid).values(marked).returning(code.user_id, code.actor_id))).one_or_none()
-    if found is None or old_works or found.actor_id not in await users_supervisors(db, found.user_id):
+        update(code).where(*valid).values(used_at=now).returning(code.user_id, code.actor_id))).one_or_none()
+    if found is None or found.actor_id not in await users_supervisors(db, found.user_id):
         return None
 
     if old is not None:
