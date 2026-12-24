@@ -266,12 +266,13 @@ def _read(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, m
         usage.cache_read += tokens["cache_read"]
         usage.output += tokens["output"]
         price = pricing.dated_price(model)
-        if price is None or usage.cost_usd is None:
+        if price is None or usage.cost_usd is None or not price.keys() >= set(_FIELDS):
             usage.cost_usd = None
         else:  # the request's whole prompt picks its tier, and that tier prices every class, output included
             prompt = tokens["input"] + tokens["cache_creation"] + tokens["cache_read"]
             tier = "_above_200k" if prompt > PricingService.TIERED_THRESHOLD else ""
-            usage.cost_usd += sum(tokens[name] * price.get(f"{name}{tier}", price[name]) for name in _FIELDS)
+            rates = pricing.prompt_rates(price, prompt)
+            usage.cost_usd += sum(tokens[name] * rates.get(f"{name}{tier}", rates[name]) for name in _FIELDS)
     return sorted(by_model.values(), key=lambda usage: usage.model), owner
 
 
