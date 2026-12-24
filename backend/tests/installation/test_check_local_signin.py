@@ -23,6 +23,7 @@ CHECK = "signin.local_not_public"
 ADDRESS = "https://factory.invalid/deck"
 OTHER_FACTORY = "00000000-0000-4000-8000-000000000001"
 HIDDEN = "The public address accepts local sign-in. Make the proxy forward the original address."
+NOT_SEEN = "This check cannot see whether the proxy forwards the original address"
 
 
 class Body(httpx.AsyncByteStream):
@@ -86,7 +87,6 @@ def unreachable():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("answer", "state"), [
     pytest.param(lambda own: status(instance_id=own, local_signin_available=True), "warn", id="hidden-proxy"),
-    pytest.param(lambda own: status(instance_id=own, local_signin_available=False), "pass", id="proxy-shows-itself"),
     pytest.param(lambda own: status(instance_id=own), "unknown", id="no-answer-about-local"),
     pytest.param(lambda own: status(instance_id=OTHER_FACTORY, local_signin_available=True), "unknown", id="other"),
     pytest.param(lambda own: status(302, instance_id=own, local_signin_available=True), "unknown", id="redirect"),
@@ -103,9 +103,23 @@ async def test_the_public_address_must_not_accept_local_sign_in(factory, public_
 
     assert (result.state, result.severity) == (state, "recommended")
     assert (result.summary == HIDDEN) is (state == "warn")
+    assert result.observation_failed is (state == "unknown")
     assert [str(request.url) for request, _ in calls] == [f"{ADDRESS}/api/v1/auth/status"]
     for private in (own, OTHER_FACTORY, "private page", "elsewhere.invalid"):
         assert private not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_no_local_sign_in_for_this_request_says_nothing_about_the_proxy(factory, public_endpoint):
+    context, own = factory
+    calls = public_endpoint(lambda request: status(instance_id=own, local_signin_available=False))
+
+    [result] = await run_checks(context, ids={CHECK})
+
+    assert (result.state, result.summary, result.observation_failed) == ("unknown", NOT_SEEN, False)
+    assert "X-Forwarded-For" in result.fix.text
+    assert [(str(request.url), request.headers["host"]) for request, _ in calls] == [
+        (f"{ADDRESS}/api/v1/auth/status", "factory.invalid")]
 
 
 @pytest.mark.asyncio
@@ -122,7 +136,7 @@ async def test_the_request_carries_no_credential_and_uses_no_inherited_proxy(
     [result] = await run_checks(context, ids={CHECK})
 
     [(request, pool)] = calls
-    assert result.state == "pass"
+    assert result.summary == NOT_SEEN
     assert set(request.headers) == {"host", "accept", "accept-encoding", "connection", "user-agent"}
     assert (request.method, request.content) == ("GET", b"")
     assert not isinstance(pool, httpcore.AsyncHTTPProxy)
@@ -150,12 +164,12 @@ async def test_a_slow_or_endless_answer_is_unknown(factory, public_endpoint, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("proxy_headers", "state"), [
-    pytest.param({"Host": "localhost:8000"}, "warn", id="proxy-hides-itself"),
-    pytest.param({"Host": "factory.invalid"}, "pass", id="keeps-the-public-host"),
-    pytest.param({"Host": "localhost:8000", "X-Forwarded-For": "192.0.2.7"}, "pass", id="forwards-the-address"),
+@pytest.mark.parametrize(("proxy_headers", "summary"), [
+    pytest.param({"Host": "localhost:8000"}, HIDDEN, id="proxy-hides-itself"),
+    pytest.param({"Host": "factory.invalid"}, NOT_SEEN, id="keeps-the-public-host"),
+    pytest.param({"Host": "localhost:8000", "X-Forwarded-For": "192.0.2.7"}, NOT_SEEN, id="forwards-the-address"),
 ])
-async def test_the_real_status_route_behind_a_proxy_on_this_computer(factory, public_endpoint, proxy_headers, state):
+async def test_the_real_status_route_behind_a_proxy_on_this_computer(factory, public_endpoint, proxy_headers, summary):
     context, _ = factory
     with gated_app(context.session_factory) as app:
         controller = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
@@ -168,7 +182,7 @@ async def test_the_real_status_route_behind_a_proxy_on_this_computer(factory, pu
         public_endpoint(proxy)
         [result] = await run_checks(context, ids={CHECK})
 
-    assert result.state == state
+    assert result.summary == summary
 
 
 @pytest.mark.asyncio
