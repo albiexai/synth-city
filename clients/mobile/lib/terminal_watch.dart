@@ -18,6 +18,21 @@ final class TerminalOutput extends TerminalWatchEvent {
   final String text;
 }
 
+/// Something to know while the connection stays open. Null clears it.
+final class TerminalNotice extends TerminalWatchEvent {
+  const TerminalNotice(this.message);
+  final String? message;
+}
+
+/// The watch is over, and Reconnect cannot help.
+final class TerminalStopped extends TerminalWatchEvent {
+  const TerminalStopped(this.message, {this.refused = false});
+  final String message;
+
+  /// The viewer may no longer see the output.
+  final bool refused;
+}
+
 final class TerminalWatchUnavailable extends FactoryReadException {
   const TerminalWatchUnavailable()
     : this._('Could not connect to the terminal.');

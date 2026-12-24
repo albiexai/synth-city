@@ -1,15 +1,170 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
 var selfID = types.JID{User: "15550002222", Device: 7, Server: types.DefaultUserServer}
+
+// offline opens the real adapter with every call to WhatsApp replaced.
+func offline(t *testing.T, eventBuffer bool) *phone {
+	t.Helper()
+	s, _ := start(t, t.TempDir(), false)
+	p, err := openPhone(context.Background(), s, eventBuffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.db.Close() })
+	p.wait, p.show = 50*time.Millisecond, &bytes.Buffer{}
+	p.dial = func() error { p.handle(&events.Connected{}); return nil }
+	p.codes, p.deliver, p.logout = nil, nil, nil
+	return p
+}
+
+func TestPhoneOptions(t *testing.T) {
+	for _, buffer := range []bool{false, true} {
+		c := offline(t, buffer).client
+		if !c.SynchronousAck || !c.ManualHistorySyncDownload || c.EnableDecryptedEventBuffer != buffer {
+			t.Errorf("buffer %v: sync ack %v, manual history %v, buffer %v", buffer,
+				c.SynchronousAck, c.ManualHistorySyncDownload, c.EnableDecryptedEventBuffer)
+		}
+	}
+}
+
+func TestAFailedRecordHoldsTheReceipt(t *testing.T) {
+	p := offline(t, false)
+	p.spike.file.Close()
+	// The library's own dispatch: true means that it sends no receipt.
+	held := p.client.DangerousInternals().DispatchEvent(&events.Message{
+		Info:    types.MessageInfo{ID: "A", MessageSource: types.MessageSource{Chat: types.NewJID("15550001111", types.DefaultUserServer)}},
+		Message: &waE2E.Message{Conversation: new("spike-1")},
+	})
+	if !held {
+		t.Error("the receipt was not held")
+	}
+}
+
+func TestPhoneConnectWaitsForTheConnectedEvent(t *testing.T) {
+	codes := func(items ...whatsmeow.QRChannelItem) func(context.Context) (<-chan whatsmeow.QRChannelItem, error) {
+		return func(context.Context) (<-chan whatsmeow.QRChannelItem, error) {
+			out := make(chan whatsmeow.QRChannelItem, len(items))
+			for _, item := range items {
+				out <- item
+			}
+			close(out)
+			return out, nil
+		}
+	}
+	code := whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "fake-qr-code"}
+
+	p := offline(t, false) // a new link: the code goes to the terminal only
+	p.codes = codes(code, whatsmeow.QRChannelSuccess)
+	if err := p.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p.handle(&events.Connected{}) // a reconnect sends it again
+	if p.show.(*bytes.Buffer).Len() == 0 || strings.Contains(results(t, p.spike), "fake-qr") {
+		t.Error("the QR code was not shown, or it was recorded")
+	}
+
+	p = offline(t, false)
+	p.codes = codes(code, whatsmeow.QRChannelTimeout)
+	if err := p.Connect(context.Background()); err == nil || !strings.Contains(err.Error(), "link failed") {
+		t.Errorf("an expired code: %v", err)
+	}
+
+	p = offline(t, false) // linked, but WhatsApp never says that it is connected
+	p.client.Store.ID, p.dial = &selfID, func() error { return nil }
+	if err := p.Connect(context.Background()); err == nil {
+		t.Error("connected without the event")
+	}
+}
+
+func TestPhoneSendsAndNamesItsOwnChat(t *testing.T) {
+	p := offline(t, false)
+	p.client.Store.ID = &selfID
+	p.client.Store.LID = types.JID{User: "999", Device: 7, Server: types.HiddenUserServer}
+	if got := p.Own(); !slices.Equal(got, []string{fakeSelf, "999@lid"}) {
+		t.Errorf("own chat = %v, want both forms without the device", got)
+	}
+	when := time.Unix(1700000000, 0)
+	var sent string
+	p.deliver = func(_ context.Context, to types.JID, m *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		sent = strings.Join([]string{to.String(), m.GetConversation(), extra[0].ID}, " ")
+		return whatsmeow.SendResponse{Timestamp: when}, nil
+	}
+	at, err := p.Send(context.Background(), fakeOwner, "ID1", "spike-3")
+	if err != nil || !at.Equal(when) || sent != fakeOwner+" spike-3 ID1" {
+		t.Errorf("sent %q at %v, %v", sent, at, err)
+	}
+	p.spike.ours["mine"] = 1
+	p.handle(&events.Receipt{MessageIDs: []string{"mine", "theirs"}})
+	if got := results(t, p.spike); !strings.Contains(got, `"mine"`) || strings.Contains(got, "theirs") {
+		t.Errorf("receipts:\n%s", got)
+	}
+}
+
+func TestUnlinkKeepsTheSessionWhenLogoutFails(t *testing.T) {
+	p := offline(t, false)
+	if p.Linked() {
+		t.Error("a session without a device counts as linked")
+	}
+	p.client.Store.ID = &selfID
+	p.logout = func(context.Context) error { return errors.New("offline") }
+	session := filepath.Join(p.spike.dir, sessionFile)
+	if err := p.Unlink(context.Background()); err == nil || !p.Linked() {
+		t.Errorf("a failed logout: %v", err)
+	}
+	if _, err := os.Stat(session); err != nil {
+		t.Fatal("the session is gone after a failed logout")
+	}
+	p.logout = func(context.Context) error { return nil }
+	if err := p.Unlink(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(session); !os.IsNotExist(err) {
+		t.Error("the session is still there")
+	}
+}
+
+func TestOnlyARemovalOnThePhoneForgetsTheChat(t *testing.T) {
+	p := offline(t, false)
+	peer := filepath.Join(p.spike.dir, peerFile)
+	for _, name := range []string{peer, peer + ".tmp"} {
+		if err := os.WriteFile(name, []byte(other), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := func() (n int) {
+		for _, name := range []string{peer, peer + ".tmp"} {
+			if _, err := os.Stat(name); err == nil {
+				n++
+			}
+		}
+		return n
+	}
+	p.handle(&events.Disconnected{}) // a lost connection keeps the chat
+	if files() != 2 {
+		t.Errorf("%d chat files after a lost connection", files())
+	}
+	p.handle(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut})
+	if files() != 0 || !strings.Contains(results(t, p.spike), `"LoggedOut"`) {
+		t.Errorf("%d chat files after the phone removed the link", files())
+	}
+}
 
 func TestConvert(t *testing.T) {
 	protocol := func(kind waE2E.ProtocolMessage_Type) *waE2E.Message {
@@ -44,6 +199,17 @@ func TestConvert(t *testing.T) {
 		Chat: selfID, IsGroup: true, SenderAlt: types.NewJID("1", "lid"), RecipientAlt: types.NewJID("2", "lid")}}})
 	if got.ID != "A" || !got.Sent.Equal(when) || !got.Group || got.FromMe || got.Alt != "1@lid" {
 		t.Errorf("theirs: %+v", got)
+	}
+	// The first message usually has its text in this plain form.
+	if got = convert(&events.Message{Message: &waE2E.Message{Conversation: new("spike-1")}}); got.Kind != "text" || got.Text != "spike-1" {
+		t.Errorf("plain text: %q %q", got.Kind, got.Text)
+	}
+	if got = convert(&events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{SenderAlt: selfID}}}); got.Alt != fakeSelf {
+		t.Errorf("other form with a device: %q", got.Alt)
+	}
+	image := &waE2E.ImageMessage{ContextInfo: &waE2E.ContextInfo{IsForwarded: &yes}}
+	if got = convert(&events.Message{Message: &waE2E.Message{ImageMessage: image}}); !got.Forwarded {
+		t.Error("a forwarded image was not marked")
 	}
 	if got = convert(&events.Message{}); got.Alt != "" {
 		t.Errorf("no other form: %q", got.Alt)
