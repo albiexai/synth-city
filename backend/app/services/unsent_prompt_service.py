@@ -54,6 +54,8 @@ _CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _RULE = re.compile(r"^[─━]{10,}$")
 # The Codex footer: two spaces, then a status text with " · " in it (model and folder).
 _CODEX_FOOTER = re.compile(r"^ {2}\S.*\s·\s\S")
+# Codex 0.180.0 may add one line under the footer, further right: the number of its warnings.
+_CODEX_WARNING = re.compile(r"^ {3,}⚠ \d{1,3} warnings? · f2 to view$")
 # A working harness shows "esc to interrupt" near the input box. A busy screen is not read: fail closed.
 _BUSY = re.compile(r"esc to interrupt", re.IGNORECASE)
 _BUSY_LOOKBACK_LINES = 15
@@ -96,10 +98,16 @@ def _codex_box_text(lines: list[str]) -> str | None:
     end = start + 1
     while end < len(lines) and lines[end].strip() and lines[end].startswith("  "):
         end += 1
-    # Positive evidence of an active composer: the box, one blank line, one footer line, nothing else.
+    # Positive evidence of an active composer, in one of two shapes with nothing else below it. 0.159.2: the box,
+    # one blank line, one footer line. 0.180.0: a rule, the box, a rule, the footer, at most one warning line.
     # Anything else (history, output, a missing or unknown footer) is not an input box. Fail closed.
     tail = lines[end:]
-    if len(tail) != 2 or tail[0].strip() or not _CODEX_FOOTER.match(tail[1]):
+    blank_then_footer = len(tail) == 2 and not tail[0].strip() and _CODEX_FOOTER.match(tail[1])
+    between_rules = (  # for a box on the first line, lines[start - 1] is the last line, which is never a rule
+        _RULE.match(lines[start - 1]) and len(tail) in (2, 3) and _RULE.match(tail[0])
+        and _CODEX_FOOTER.match(tail[1]) and all(_CODEX_WARNING.match(line) for line in tail[2:])
+    )
+    if not (blank_then_footer or between_rules):
         return None
     return " ".join([lines[start][1:]] + [line.strip() for line in lines[start + 1:end]])
 
