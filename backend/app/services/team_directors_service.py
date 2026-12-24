@@ -14,8 +14,10 @@ from app.models.database import (
 from app.services import access_revocation
 from app.services.factory_audit_service import derive_actor, record_event
 from app.services.github_client import GithubUserProfile
-from app.services.supervisor_ownership import unbind_teams_no_longer_directed
-from app.services.user_sessions import SESSION_END_COLUMNS, revoke_user_sessions, session_has_ended
+from app.services.supervisor_ownership import (
+    is_active_admin, is_active_team_director, unbind_teams_no_longer_directed,
+)
+from app.services.user_sessions import SESSION_END_COLUMNS, required_signin, revoke_user_sessions, session_has_ended
 
 if TYPE_CHECKING:
     from app.services.principal import Principal
@@ -37,6 +39,8 @@ async def serialize_policy_write(db: AsyncSession) -> None:
     # Users are soft-deleted, so the oldest row is a stable common lock.
     # A SQLite write acquires its writer lock. On PostgreSQL, the row lock
     # serializes decisions even when the writes target different users.
+    # NO KEY UPDATE (key_share) still excludes another policy write. It lets the
+    # foreign-key check of an insert that names this user pass (#2885).
     anchor = select(FactoryUser.id).order_by(FactoryUser.id).limit(1)
     if db.get_bind().dialect.name == "sqlite":
         await db.execute(
@@ -44,7 +48,7 @@ async def serialize_policy_write(db: AsyncSession) -> None:
             .values(id=FactoryUser.id).execution_options(synchronize_session=False)
         )
     else:
-        await db.execute(anchor.with_for_update())
+        await db.execute(anchor.with_for_update(key_share=True))
 
 
 def browser_actor_admission_is_current():
@@ -115,20 +119,59 @@ async def end_all_access(
     return ended
 
 
+async def _check_live_session(db: AsyncSession, principal: "Principal") -> str | None:
+    """Refuse a caller whose session has ended. The caller holds the policy lock. Return how the session was made."""
+    if principal.session_id is None:
+        return None
+    # This request can have waited, and its session can have ended. The locks keep a sign-out and a sign-in out until
+    # the commit: the user's row first, then the session, as a Mail send does. The clock is read after the last wait.
+    await db.execute(select(FactoryUser.id).where(FactoryUser.id == principal.user_id).with_for_update(key_share=True))
+    session = (await db.execute(
+        select(*SESSION_END_COLUMNS).where(UserSession.id == principal.session_id).with_for_update(key_share=True)
+    )).one_or_none()
+    if session is None or session_has_ended(session, datetime.utcnow()):
+        raise UserPolicyError(401, "user_session_invalid")
+    return session.sign_in_method
+
+
+async def _serialize_for_caller(db: AsyncSession, principal: "Principal") -> str | None:
+    """Take the policy lock for a caller whose session is still live. Return how that session was made, if there is one."""
+    if principal.session_id is not None:
+        # Finish the authentication write first. Its session row must not stay locked while this waits for the policy lock.
+        await db.commit()
+    await serialize_policy_write(db)
+    return await _check_live_session(db, principal)
+
+
+def _lost_right(reason: str) -> UserPolicyError:
+    """The route guard admitted this caller, who lost the right during the wait. The answer reads like the guard's."""
+    refusal = UserPolicyError(403, reason)
+    refusal.detail = {"code": reason}
+    return refusal
+
+
+async def _serialize_for_admin(db: AsyncSession, principal: "Principal") -> None:
+    """Take the policy lock for a caller who is still an active admin. The emergency key has no session to check."""
+    await _serialize_for_caller(db, principal)
+    if principal.session_id is not None and not await is_active_admin(db, principal.user_id):
+        raise _lost_right("admin_required")
+
+
+async def _serialize_for_director(
+    db: AsyncSession, principal: "Principal", preset_id: int, *, or_admin: bool = False,
+) -> None:
+    """Take the policy lock for a caller who still directs this team, or with ``or_admin`` is still an active admin."""
+    await _serialize_for_caller(db, principal)
+    if principal.session_id is None or await is_active_team_director(db, preset_id, principal.user_id):
+        return
+    if not (or_admin and await is_active_admin(db, principal.user_id)):
+        raise _lost_right("not_team_director")
+
+
 async def sign_out_everywhere(db: AsyncSession, principal: "Principal") -> int:
     """End all access of the caller's own user, and commit."""
-    # Finish the authentication write first. Its session row must not stay locked while this waits for the policy lock.
-    await db.commit()
-    await serialize_policy_write(db)
-    if principal.session_id is not None:
-        # This request can have waited. An ended session must not end one that the person made after it. The locks keep
-        # a sign-out and a sign-in out until the commit: the user's row first, then the session, as a Mail send does.
-        await db.execute(select(FactoryUser.id).where(FactoryUser.id == principal.user_id).with_for_update(key_share=True))
-        session = (await db.execute(
-            select(*SESSION_END_COLUMNS).where(UserSession.id == principal.session_id).with_for_update(key_share=True)
-        )).one_or_none()
-        if session is None or session_has_ended(session, datetime.utcnow()):
-            raise UserPolicyError(401, "user_session_invalid")
+    # An ended session must not end one that the person made after it.
+    await _serialize_for_caller(db, principal)
     ended = await end_all_access(db, principal.user_id, reason="signed_out_everywhere")
     await record_event(
         db, event_kind="user_signed_out_everywhere", source="user_sessions", occurred_at=datetime.utcnow(),
@@ -198,6 +241,9 @@ async def assign_preset_creator(db: AsyncSession, preset: AgentTeamPreset, princ
     from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
 
     await serialize_policy_write(db)
+    if required_signin():
+        # No commit here: the new team is already in this transaction, and a refusal must take it back.
+        await _check_live_session(db, principal)
     creator = await _active_user(db, principal.user_id)
     preset.created_by_user_id = creator.id
     db.add(TeamDirector(preset_id=preset.id, user_id=creator.id, added_by_user_id=creator.id))
@@ -359,7 +405,10 @@ async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
                       role: str | None, display_name: str | None) -> FactoryUser:
     from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
 
-    await serialize_policy_write(db)
+    if required_signin():
+        await _serialize_for_admin(db, principal)
+    else:
+        await serialize_policy_write(db)
     user = await _active_user(db, user_id)
     changes = {}
     if display_name is not None and display_name != user.display_name:
@@ -401,7 +450,10 @@ async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) ->
     from app.services.factory_supervisor import sync_factory_supervisor
 
     # Take the user-policy lock, then actors by ID, then team rows by ID.
-    await serialize_policy_write(db)
+    if required_signin():
+        await _serialize_for_admin(db, principal)
+    else:
+        await serialize_policy_write(db)
     user = await _active_user(db, user_id)
     directorships = select(TeamDirector.preset_id).where(TeamDirector.user_id == user_id)
     await _lock_teams_for_role_removal(db, user_id, AgentTeamPreset.id.in_(directorships))
@@ -465,7 +517,10 @@ async def list_directors(db: AsyncSession, preset_id: int) -> dict:
 async def add_director(db: AsyncSession, principal: "Principal", preset_id: int, user_id: int) -> dict:
     from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
 
-    await serialize_policy_write(db)
+    if required_signin():
+        await _serialize_for_director(db, principal, preset_id, or_admin=True)
+    else:
+        await serialize_policy_write(db)
     await lock_registered_actor(db)
     await _team(db, preset_id, for_update=True)
     user = await _active_user(db, user_id)
@@ -483,7 +538,10 @@ async def remove_director(db: AsyncSession, principal: "Principal", preset_id: i
     from app.services.factory_supervisor import sync_factory_supervisor
 
     # Take the user-policy lock, then actors by ID, then team rows by ID.
-    await serialize_policy_write(db)
+    if required_signin():
+        await _serialize_for_director(db, principal, preset_id)
+    else:
+        await serialize_policy_write(db)
     await _lock_teams_for_role_removal(db, user_id, AgentTeamPreset.id == preset_id)
     await _team(db, preset_id)
     active_count = (

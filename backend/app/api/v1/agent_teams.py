@@ -374,6 +374,7 @@ from app.services.factory_delivery_policy import scope_policy
 
 from app.services.github_coordination_service import CoordinationError
 from app.services.github_issue_difficulty_service import set_issue_difficulty
+from app.services.team_directors_service import UserPolicyError
 
 router = APIRouter()
 
@@ -549,6 +550,8 @@ def _bad_request(exc: ValueError) -> HTTPException:
             status_code=422 if exc.block_code == "pi_platform_null" else 400,
             detail={"message": str(exc), "block_code": exc.block_code},
         )
+    if isinstance(exc, UserPolicyError) and exc.status == 401:
+        return HTTPException(status_code=401, detail=exc.detail)
     return HTTPException(status_code=400, detail=str(exc))
 
 
