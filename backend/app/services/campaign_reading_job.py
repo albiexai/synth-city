@@ -44,6 +44,7 @@ class CampaignReadingJob:
         self.every_scope = every_scope
         self.interval = timedelta(seconds=max(1, interval_seconds or settings.github_dispatch_interval_seconds))
         self.clock = clock
+        self._logged_pagination_refusals: set[int] = set()
 
     async def _due(self, db) -> list[ReadingTarget]:
         """The targets whose last attempt started more than one interval ago, oldest first.
@@ -78,7 +79,10 @@ class CampaignReadingJob:
                     answers[target.fetch_key] = started, raw
                 started, raw = answers[target.fetch_key]
                 async with sessions() as db:
-                    await store_result(db, target, select_issues(raw, target), started_at=started)
+                    stored = await store_result(db, target, select_issues(raw, target), started_at=started)
+                if stored and raw.refusal is not None and target.scope_id not in self._logged_pagination_refusals:
+                    self._logged_pagination_refusals.add(target.scope_id)
+                    logger.warning("GitHub campaign pagination refused for scope %s: %s", target.scope_id, raw.refusal)
             except GithubRateLimited:
                 return  # the stored readings stay; the next round tries again
             except Exception as error:  # noqa: BLE001  (one scope never stops the others; its text is never logged)

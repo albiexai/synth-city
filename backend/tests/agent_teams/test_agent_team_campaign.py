@@ -6,10 +6,10 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from app.models.database import AgentTeamSlot, GithubWorkItem
+from app.models.database import AgentTeamSlot, GithubWorkItem, TeamGithubScope
 from app.services import campaign_record_service as campaigns
 from app.services import factory_audit_service as audit
-from app.services.agent_team_campaign_service import AgentTeamCampaignService
+from app.services.agent_team_campaign_service import AgentTeamCampaignService, BacklogIssue, BacklogObservation
 from app.services.github_client import GithubClient
 from tests.agent_teams.test_agent_team_summary import Attention, seed, service
 
@@ -64,11 +64,22 @@ async def fixed_campaign(db, monkeypatch, statuses=("merged", "dispatched", "pen
     return team, scope, items, summary
 
 
+async def fill_cache(campaign, db, scope_id, client):
+    """One poll of one scope into the campaign cache. Tests of its consumers share it; #2916 replaces the cache."""
+    await campaign.refresh_scope(db, await db.get(TeamGithubScope, scope_id), client)
+
+
+def cache_backlog(campaign, scope, numbers, *, read_at, observed_at):
+    """The cache entry of one successful poll, written without a client."""
+    campaign._cache[campaign._key(scope)] = BacklogObservation(
+        read_at, tuple((number, BacklogIssue("open", f"Issue {number}", ())) for number in numbers), observed_at)
+
+
 async def observe_backlog(db, scope, summary, client):
     # The old summary has no campaign reader. Its response assertions fail first.
     campaign = getattr(summary, "campaign", None)
     if campaign is not None:
-        await campaign.refresh_scope(db, scope, client)
+        await fill_cache(campaign, db, scope.id, client)
 
 
 @pytest.mark.asyncio
