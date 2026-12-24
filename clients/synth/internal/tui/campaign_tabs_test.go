@@ -65,6 +65,8 @@ func TestCampaignPageTabs(t *testing.T) {
 	if want := "▶1 synth-city  v4.7  15%    2 team-2  v4.7  41%    3 docs  April  80%  ! 1    4 team-4  v4.7"; tabs != want {
 		t.Errorf("tabs %q, want %q", tabs, want)
 	}
+	s.campaigns.rows[1].NeedsUnknown, s.campaigns.rows[2].NeedsUnknown = true, true
+	assertText(t, render(s), []string{"2 team-2  v4.7  41%  ! ?", "3 docs  April  80%  ! 1+"}, nil)
 	s = tabbed(campaignPageScreen(t, 48, 30), 12)
 	for current, want := range map[int][2]bool{0: {false, true}, 5: {true, true}, 11: {true, false}} {
 		s.campaigns.offset = current
@@ -100,7 +102,7 @@ func TestCampaignPageChangesTheCampaignAndDropsTheLateAnswer(t *testing.T) {
 	}
 	second := m.key("right", epoch)
 	// The rows of the first campaign are gone before the new ones arrive.
-	assertText(t, m.view(), []string{"▶2 team-2", "of 2 issues", "Reading…"}, []string{"Of the first", "Needs the first"})
+	assertText(t, m.view(), []string{"▶2 team-2", "of 2 issues", "╭ Needs you", "Reading…"}, []string{"Of the first", "Needs the first"})
 	late := second().(campaignResult)
 	ctx := c.lastCtx
 	third := m.key("right", epoch)
@@ -139,16 +141,20 @@ func TestCampaignPageRefreshKeepsTheCampaignAndAnUnreadTeamItsTab(t *testing.T) 
 	}
 	// A team that was never read keeps its tab and shows the error.
 	read("p", team(1), failed)
-	assertText(t, read("right", team(1), failed), []string{"▶2 team-2", "Unavailable · team-2", "summary timed out"}, []string{"╭ Progress", "A row"})
+	assertText(t, read("right", team(1), failed), []string{"▶2 team-2  unavailable", "Not read", "Unavailable · team-2", "summary timed out"}, []string{"Cached", "╭ Progress", "A row"})
 	assertText(t, read("r", team(1), team(2)), []string{"▶2 team-2", "of 2 issues"}, []string{"Unavailable"})
-	// A campaign added before it does not move the page.
+	// A campaign added before it does not move the page, or the detailed read.
+	lists.teams = nil
 	assertText(t, read("r", team(3), team(1), team(2)), []string{"▶3 team-2", "of 2 issues"}, nil)
+	if !reflect.DeepEqual(lists.teams, []int64{2}) {
+		t.Errorf("read the details of %v", lists.teams)
+	}
 	// A failed read of the shown team keeps its last reading and says how old it is.
 	now = epoch.Add(time.Minute)
-	assertText(t, read("r", team(3), team(1), failed), []string{"▶3 team-2", "Cached · read 2 min ago", "Refresh failed: summary timed out", "of 2 issues", "A row"}, []string{"Unavailable"})
+	assertText(t, read("r", team(3), team(1), failed), []string{"▶3 team-2  100%  old", "Cached · read 2 min ago", "Refresh failed: summary timed out", "of 2 issues", "A row"}, []string{"Unavailable"})
 	// A tab with an old reading whose summary now fails has no work list to show.
 	read("left", team(3), team(1), failed)
-	assertText(t, read("right", team(3), team(1), failed), []string{"▶3 team-2", "Not read yet."}, []string{"No work is under way."})
+	assertText(t, read("right", team(3), team(1), failed), []string{"▶3 team-2", "╭ Needs you", "Not read yet."}, []string{"No work is under way."})
 	// With no campaign read at all, the list names only the keys that work.
 	only := screen{Width: 100, Height: 30, Now: now, campaigns: &campaignPanel{rows: []factory.CampaignProgress{failed}}}
 	assertText(t, render(only), []string{"Unavailable · team-2", "Esc/p back  r reload"}, []string{"scroll"})

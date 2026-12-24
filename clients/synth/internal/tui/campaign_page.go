@@ -287,10 +287,20 @@ func needsPane(s screen, p ink, width, room int) []string {
 		notes = readFailed(p, "what needs you", panel.needsErr, panel.needsRead, s.Now)
 	case panel.needsPartial:
 		notes = []string{p.apply(alert, " Some observations are unavailable.")}
+	case total == 0 && panel.needsRead.IsZero():
+		notes = unreadNote(p, panel.cancel != nil)
 	case total == 0:
 		return nil
 	}
 	return listPane(p, title, notes, items, total, width, room)
+}
+
+// unreadNote is for a pane that has no reading. Empty would look like nothing to show.
+func unreadNote(p ink, reading bool) []string {
+	if reading {
+		return []string{p.apply(quiet, " Reading…")}
+	}
+	return []string{p.apply(quiet, " Not read yet.")}
 }
 
 // underWayPane is absent when the answer names no campaign to list.
@@ -308,10 +318,8 @@ func underWayPane(s screen, p ink, two bool, width, room int) []string {
 		notes = readFailed(p, "the work list", err, panel.workRead, s.Now)
 	} else if known && panel.workTotal == 0 {
 		notes = []string{p.apply(quiet, " No work is under way.")}
-	} else if !known && panel.cancel != nil {
-		notes = []string{p.apply(quiet, " Reading…")}
 	} else if !known {
-		notes = []string{p.apply(quiet, " Not read yet.")}
+		notes = unreadNote(p, panel.cancel != nil)
 	}
 	return listPane(p, title, notes, underWayItems(panel.work, p, two), panel.workTotal, width, room)
 }
@@ -435,8 +443,19 @@ func tabLine(p ink, rows []factory.CampaignProgress, current, width int) string 
 		if _, total := campaignGroups(row); row.BacklogKnown && total > 0 {
 			parts = append(parts, strconv.Itoa(int(100*float64(row.Done)/float64(total)))+"%")
 		}
-		if row.NeedsYou > 0 {
+		switch {
+		case row.NeedsUnknown && row.NeedsYou == 0:
+			parts = append(parts, "! ?")
+		case row.NeedsUnknown:
+			parts = append(parts, "! "+strconv.Itoa(row.NeedsYou)+"+")
+		case row.NeedsYou > 0:
 			parts = append(parts, "! "+strconv.Itoa(row.NeedsYou))
+		}
+		switch {
+		case row.Err != nil && row.Status == "":
+			parts = append(parts, "unavailable")
+		case row.Err != nil:
+			parts = append(parts, "old")
 		}
 		tabs[i] = strings.Join(parts, "  ")
 	}
@@ -497,6 +516,9 @@ func campaignFreshness(s screen) (long, short string, style lipgloss.Style) {
 	row, at := s.campaigns.current(), s.campaigns.lastGood
 	if row.Err != nil && !s.campaigns.readAt[row.Team.ID].IsZero() {
 		at = s.campaigns.readAt[row.Team.ID]
+	}
+	if row.Status == "" {
+		return "Not read", "Not read", alert // there is no reading to give an age
 	}
 	switch {
 	case strings.HasPrefix(s.Status, "Frozen"):
