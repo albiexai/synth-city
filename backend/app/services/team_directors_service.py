@@ -14,8 +14,8 @@ from app.models.database import (
 from app.services import access_revocation
 from app.services.factory_audit_service import derive_actor, record_event
 from app.services.github_client import GithubUserProfile
-from app.services.supervisor_ownership import unbind_teams_no_longer_directed
-from app.services.user_sessions import SESSION_END_COLUMNS, revoke_user_sessions, session_has_ended
+from app.services.supervisor_ownership import is_active_admin, unbind_teams_no_longer_directed
+from app.services.user_sessions import SESSION_END_COLUMNS, required_signin, revoke_user_sessions, session_has_ended
 
 if TYPE_CHECKING:
     from app.services.principal import Principal
@@ -30,7 +30,8 @@ class UserPolicyError(ValueError):
     def __init__(self, status: int, reason: str, **detail):
         super().__init__(reason)
         self.status = status
-        self.detail = {"code": reason, **detail} if status == 409 else reason
+        # A late admin_required reads like the one of the route guard.
+        self.detail = {"code": reason, **detail} if status == 409 or reason == "admin_required" else reason
 
 
 async def serialize_policy_write(db: AsyncSession) -> None:
@@ -132,6 +133,13 @@ async def _serialize_for_caller(db: AsyncSession, principal: "Principal") -> str
     if session is None or session_has_ended(session, datetime.utcnow()):
         raise UserPolicyError(401, "user_session_invalid")
     return session.sign_in_method
+
+
+async def _serialize_for_admin(db: AsyncSession, principal: "Principal") -> None:
+    """Take the policy lock for a caller who is still an active admin. The emergency key has no session to check."""
+    await _serialize_for_caller(db, principal)
+    if principal.session_id is not None and not await is_active_admin(db, principal.user_id):
+        raise UserPolicyError(403, "admin_required")
 
 
 async def sign_out_everywhere(db: AsyncSession, principal: "Principal") -> int:
@@ -304,7 +312,11 @@ async def create_user(
     db: AsyncSession, principal: "Principal", *, github_login: str,
     display_name: str, role: str, profile: GithubUserProfile | None = None,
 ) -> FactoryUser:
-    await serialize_policy_write(db)
+    if required_signin():
+        # The request to GitHub held no lock, so the caller can have lost the right to do this.
+        await _serialize_for_admin(db, principal)
+    else:
+        await serialize_policy_write(db)
     if await db.scalar(select(FactoryUser.id).where(_active_login(github_login)).limit(1)) is not None:
         raise UserPolicyError(409, "user_exists")
 
