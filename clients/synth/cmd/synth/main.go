@@ -285,7 +285,7 @@ var (
 
 // Tests replace these: a local code is read from the terminal without echo.
 var (
-	isTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
+	isTerminal  = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
 	readHidden  = func() (string, error) { return readWithoutEcho(os.Stdin) }
 	startReader = func(read func()) { go read() } // a test delays the start
 )
