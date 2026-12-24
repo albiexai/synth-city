@@ -83,4 +83,7 @@ async def complete(request: Request, db: Annotated[AsyncSession, Depends(get_db)
             action_outcome="rejected", sanitized_reason=reason,
         )
         raise HTTPException(exc.status, detail=exc.code) from None
-    return WebSession(session_token=session_token, user=await read_user_identity(db, user))
+    answer = WebSession(session_token=session_token, user=await read_user_identity(db, user))
+    # Save the session before the client gets its token: get_db commits only after the answer is sent.
+    await db.commit()
+    return answer
