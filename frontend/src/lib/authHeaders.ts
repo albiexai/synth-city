@@ -1,5 +1,7 @@
 import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
+import { getUserSession } from '@/lib/pageCredential'
+
+export { clearUserSession, getUserSession, setUserSession } from '@/lib/pageCredential'
 
 // #2089 (S3-b1a, step 3 plan R1): the one place that names the person's credential headers. Every request that acts
 // as a Director carries exactly one credential, built here from a DirectorCredential: the Director key, or the
@@ -37,29 +39,6 @@ export function sentCredential(headers: Record<string, string>): DirectorCredent
 export function carriesBothCredentials(headers: Record<string, string>): boolean {
   const names = new Set(Object.keys(headers).map((name) => name.toLowerCase()))
   return names.has(USER_SESSION_HEADER.toLowerCase()) && names.has(OPERATOR_TOKEN_HEADER.toLowerCase())
-}
-
-// #2088 (S2-d1): a signed-in person's session. Like the Director key it lives in this tab's sessionStorage only.
-const USER_SESSION_KEY = PRODUCT_STORAGE_KEYS.userSession
-
-export function getUserSession(): string | null {
-  try {
-    return typeof window === 'undefined' ? null : window.sessionStorage.getItem(USER_SESSION_KEY)?.trim() || null
-  } catch {
-    return null
-  }
-}
-
-export function setUserSession(token: string): void {
-  try {
-    window.sessionStorage.setItem(USER_SESSION_KEY, token)
-  } catch { /* Storage can be unavailable for this tab. */ }
-}
-
-export function clearUserSession(): void {
-  try {
-    window.sessionStorage.removeItem(USER_SESSION_KEY)
-  } catch { /* Storage can be unavailable for this tab. */ }
 }
 
 /** The credential this tab holds now: the session when one is stored, else the stored Director key, else none. */
