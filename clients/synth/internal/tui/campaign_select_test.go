@@ -148,6 +148,11 @@ func TestCampaignPageTellsEqualIssueNumbersApart(t *testing.T) {
 	read("Second A", c, b, a)
 	// The row left: the same number of another repository is not it.
 	read("Third", a, c)
+	// An item that both reads return is two equal rows. Movement passes them.
+	press("Under way", "up", "First A")
+	read("First A", a, work("one", 11, "First A again"), c)
+	press("Under way", "down", "First A again")
+	press("Under way", "down", "Third")
 
 	// Next names no repository yet, so movement goes by the place of a row.
 	queued := func(number int64, title string) factory.QueuedIssue {
