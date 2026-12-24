@@ -45,6 +45,7 @@ Keep `HOST=127.0.0.1` (the default in `backend/app/config.py`). Keeping the cont
 Terminate HTTPS in front of `http://127.0.0.1:8000` with a reverse proxy on a private network, using a valid TLS certificate for that private hostname. Configure the proxy to:
 
 - preserve the incoming `Host` header (live terminal WebSockets and attachment endpoints check that the browser `Origin` matches the request `Host` header);
+- send the visitor's original address in `X-Forwarded-For`. Local sign-in is only for a browser on the factory's own computer. A proxy on that computer that adds no such header can make a visitor from elsewhere look local. The installation check `signin.local_not_public` warns when it sees this, but it cannot confirm that a proxy is set up correctly, so check this setting in the proxy yourself;
 - forward WebSocket upgrades for live sessions and Supervisor terminals.
 
 As one example, on a Tailscale tailnet you can expose the local controller over HTTPS inside your tailnet with `tailscale serve`:
