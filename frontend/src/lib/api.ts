@@ -494,7 +494,7 @@ async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => P
  */
 export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession): Promise<void> {
   const session = getUserSession() ?? sessionToRevoke()
-  if (session === null) return
+  if (!session) return
   signingOut = true
   sessionGeneration++
   window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
