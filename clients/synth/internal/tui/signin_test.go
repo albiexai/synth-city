@@ -23,11 +23,15 @@ type signing struct {
 	identity   factory.Identity
 	identityOK bool
 	needed     bool
+	localOnly  bool
 	calls      []string
 	pollIn     []time.Duration
 }
 
-func (s *signing) BeginSignIn(context.Context) (factory.Challenge, error) {
+func (s *signing) SignInOptions(context.Context) (factory.SignInOptions, error) {
+	return factory.SignInOptions{Device: !s.localOnly, Local: s.localOnly}, nil
+}
+func (s *signing) StartDevice(context.Context, factory.SignInOptions) (factory.Challenge, error) {
 	s.calls = append(s.calls, "begin")
 	return s.begin, s.beginErr
 }
@@ -39,7 +43,7 @@ func (s *signing) PollSignIn(_ context.Context, _ factory.Challenge, interval ti
 	}
 	return out, nil
 }
-func (s *signing) FinishSignIn(context.Context, factory.Challenge, factory.NewSession) (factory.Identity, error) {
+func (s *signing) FinishSignIn(context.Context, string, factory.NewSession) (factory.Identity, error) {
 	s.calls = append(s.calls, "finish")
 	return s.identity, s.finishErr
 }
@@ -173,6 +177,16 @@ func TestSignInWordsEachWayToFailToStart(t *testing.T) {
 				t.Errorf("view:\n%s", v)
 			}
 		})
+	}
+}
+
+func TestSignInSaysHowToUseALocalCode(t *testing.T) {
+	api := &signing{localOnly: true}
+	m := signingModel(t, api)
+	cmd := m.key("I", epoch)
+	m.receiveSignInStarted(cmd().(signInStarted), epoch)
+	if v := m.view(); m.signIn.phase != "failed" || !strings.Contains(v, "Run synth sign in") || len(api.calls) != 0 {
+		t.Errorf("calls %v, view:\n%s", api.calls, v)
 	}
 }
 

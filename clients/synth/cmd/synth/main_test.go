@@ -190,6 +190,60 @@ func fastClock(t *testing.T) {
 	t.Cleanup(func() { wait, now = oldWait, oldNow })
 }
 
+func TestSignInOffersALocalCodeOnlyAtATerminal(t *testing.T) {
+	const code = "K3Xv9q-Lm2Pz_7RtYbNc4Hd8Wf1Js0A"
+	for _, tc := range []struct {
+		name             string
+		device, terminal bool
+		typed, want      string // want is the request that made the session; empty when none may
+	}{
+		{"both, a typed code", true, true, code, "local/complete"},
+		{"both, Enter alone", true, true, "", "github/device/start"},
+		{"both, no terminal", true, false, code, "github/device/start"},
+		{"local only", false, true, code, "local/complete"},
+		{"local only, Enter alone", false, true, "", ""},
+		{"local only, no terminal", false, false, code, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastClock(t)
+			oldTerminal, oldRead := isTerminal, readHidden
+			t.Cleanup(func() { isTerminal, readHidden = oldTerminal, oldRead })
+			reads := 0
+			isTerminal = func() bool { return tc.terminal }
+			readHidden = func() (string, error) { reads++; return tc.typed, nil }
+			var made []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/auth/status":
+					fmt.Fprintf(w, `{"signin_enabled":true,"device_flow_enabled":%t,"local_signin_available":true,"instance_id":%q}`, tc.device, instance)
+				case "/api/v1/auth/local/complete":
+					made = append(made, "local/complete")
+					fmt.Fprintf(w, `{"session_token":%q,"user":{}}`, secret)
+				case "/api/v1/auth/github/device/start":
+					made = append(made, "github/device/start")
+					fmt.Fprint(w, `{"user_code":"WDJB-MJHT","handle":"h","interval":5,"expires_in":900}`)
+				case "/api/v1/auth/github/device/poll":
+					fmt.Fprintf(w, `{"session_token":%q,"user":{}}`, secret)
+				case "/api/v1/auth/me":
+					fmt.Fprintf(w, `{"display_name":"Ada","role":"admin","instance_id":%q}`, instance)
+				}
+			}))
+			defer server.Close()
+			var out bytes.Buffer
+			err := run(context.Background(), []string{"--server", server.URL, "sign", "in"}, &out)
+			if got := strings.Join(made, " "); got != tc.want || (err == nil) != (tc.want != "") {
+				t.Fatalf("made %q, want %q, error %v:\n%s", got, tc.want, err, out.String())
+			}
+			if (reads > 0) != tc.terminal || strings.Contains(out.String(), code) || strings.Contains(out.String(), secret) {
+				t.Errorf("reads %d, output:\n%s", reads, out.String())
+			}
+			if tc.terminal && !strings.Contains(out.String(), "Run synth-city sign-in on the factory's computer, then type the code.") {
+				t.Errorf("no instruction:\n%s", out.String())
+			}
+		})
+	}
+}
+
 func TestSignInAndOutWithoutEverPrintingTheSession(t *testing.T) {
 	fastClock(t)
 	server, seen := signInServer(t, instance)
