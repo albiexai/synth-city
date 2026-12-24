@@ -113,6 +113,9 @@
     "docs/guide/": "read by tests",
     "frontend/package.json": "toolchain floor check",
     "frontend/journeys.txt": "end-to-end shard identities",
+    "frontend/vite.config.ts": "run by tests/users/test_vite_locality.py",
+    "frontend/vite.remote-peer.ts": "run by tests/users/test_vite_locality.py",
+    "frontend/node_modules/vite/": "run by tests/users/test_vite_locality.py",
     "frontend/tests/audit-refusals.test.ts": "read by a test",
     "frontend/tests/fixtures/": "factory fixtures shared with the backend",
     "frontend/src/features/factory/": "compared with backend values"
