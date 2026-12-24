@@ -2,6 +2,7 @@ import base64
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -1280,3 +1281,29 @@ async def test_native_parent_read_keeps_the_repository_and_issue_identity(status
         else:
             parent = await client.get_issue_parent("o", "r", 7)
             assert parent is None if expected == "absent" else parent["number"] == 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,status,answer,expected", [
+    ("Delivery", 200, "delivery", True),
+    ("area/x y", 404, None, False),
+    ("delivery", 200, "shipping", "invalid"),
+])
+async def test_label_exists_only_for_the_requested_name(name, status, answer, expected):
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.raw_path)
+        return httpx.Response(status, json={"name": answer})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://api.github.com",
+    ) as http:
+        client = GithubClient(http=http)
+        if expected == "invalid":
+            with pytest.raises(GithubClientResponseError, match="label identity"):
+                await client.label_exists("o", "r", name)
+        else:
+            assert await client.label_exists("o", "r", name) is expected
+
+    assert seen == [f"/repos/o/r/labels/{quote(name, safe='')}".encode()]
