@@ -286,8 +286,8 @@ var (
 // Tests replace these: a local code is read from the terminal without echo.
 var (
 	isTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
-	readHidden = func() (string, error) { return readWithoutEcho(os.Stdin) }
-	readLine   = readTypedLine
+	readHidden  = func() (string, error) { return readWithoutEcho(os.Stdin) }
+	startReader = func(read func()) { go read() } // a test delays the start
 )
 
 // interrupts are what a person, or their terminal, sends to end the program.
@@ -309,11 +309,11 @@ func readWithoutEcho(tty *os.File) (line string, err error) {
 		line string
 		err  error
 	}
-	done, read := make(chan result, 1), readLine
-	go func() {
-		line, err := read(tty)
+	done := make(chan result, 1)
+	startReader(func() {
+		line, err := readTypedLine(tty)
 		done <- result{line, err}
-	}()
+	})
 	select {
 	case r := <-done:
 		return r.line, r.err

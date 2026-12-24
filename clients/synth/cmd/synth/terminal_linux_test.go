@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"reflect"
 	"syscall"
@@ -84,21 +83,23 @@ func TestHiddenReadLeavesTheTerminalAsItWas(t *testing.T) {
 }
 
 // The reader goroutine can start at any time, also after an interrupt has ended
-// the read. It must find echo already off and leave the terminal alone.
+// the read. Echo must be off before it exists, and it must leave the terminal alone.
 func TestALateReaderCannotLeaveEchoOff(t *testing.T) {
 	keys, tty := terminal(t)
 	before := state(t, tty)
-	read := readLine
-	t.Cleanup(func() { readLine = read })
+	start := startReader
+	t.Cleanup(func() { startReader = start })
 	release, done := make(chan struct{}), make(chan struct{})
-	readLine = func(r io.Reader) (string, error) {
-		defer close(done)
+	startReader = func(read func()) {
 		if reflect.DeepEqual(state(t, tty), before) {
 			t.Error("echo was still on when the reader started")
 		}
 		syscall.Kill(os.Getpid(), syscall.SIGINT)
-		<-release // held until the terminal is restored
-		return read(r)
+		go func() {
+			defer close(done)
+			<-release // the reader starts after the terminal is restored
+			read()
+		}()
 	}
 	if _, err := readWithoutEcho(tty); err == nil {
 		t.Error("the interrupt did not end the read")
