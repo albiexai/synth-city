@@ -456,7 +456,8 @@ async def test_the_least_caller_passes_and_the_nearest_are_refused(group, seeded
             before = await _everything(maker)
             response = await caller.request(method, url, json=body, params=case.query, headers=headers)
         if (response.status_code, _code(response)) != expected:
-            wrong.append(f"{name}: {response.status_code} {response.text[:160]}")
+            # Never the response text: a caller that wrongly gets through can be handed a new credential.
+            wrong.append(f"{name}: expected {expected}, got {response.status_code}")
         return before
 
     database = shutil.copy(seeded, tmp_path / "refused.db")
