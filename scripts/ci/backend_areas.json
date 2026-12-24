@@ -162,6 +162,7 @@
     "tests/agent_teams/test_supervisor_ownership.py": "imports tests.users.test_user_sessions, which leaves backend/",
     "tests/agent_teams/test_teams_acting.py": "imports tests.users.test_user_sessions, which leaves backend/",
     "tests/agent_teams/test_test_instance_campaign.py": "resolves a path in scripts, the repository root",
+    "tests/agent_teams/test_unstarted_release.py": "imports tests.agent_teams.test_dispatch_started, which leaves backend/",
     "tests/factory/test_factory_fixtures.py": "resolves a path in frontend, the repository root",
     "tests/factory/test_factory_pinned_campaign_snapshot.py": "imports tests.agent_teams.test_campaign_asks, which leaves backend/",
     "tests/factory/test_fixture_generator.py": "resolves a path in scripts, the repository root",
