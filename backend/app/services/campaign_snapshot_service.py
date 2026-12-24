@@ -993,8 +993,10 @@ def _campaign_readmissions(membership, collected, as_of, observed, by_milestone)
     readable = {row.repo.lower() for row in membership.repositories if row.complete}
     selected = {repo: {number for name, number in membership.departures_matching_selector if name == repo}
                 for repo in readable}
-    admissions = [(issue, item_id, collected.item_created[item_id])
-                  for item_id, issue in collected.item_identity.items() if item_id not in collected.unstable_items]
+    departed = campaign_membership.latest_departures(membership.departures, as_of)
+    admissions = [(issue, item_id, collected.item_created[item_id])  # admission times only for issues that left
+                  for item_id, issue in collected.item_identity.items()
+                  if issue in departed and item_id not in collected.unstable_items]
     result = campaign_membership.membership(membership.departures, admissions, selected,
                                             observed_at=observed, cutoff=as_of, by_milestone=by_milestone)
     restored = [membership.departures_matching_selector[key] for key in sorted(result.returned)]
