@@ -16,6 +16,11 @@ Date: 2026-12-24. Controller: `release/v4.7` at `fbeef4ac`, with no product chan
 - No harness answered 401, `bind_pending` or `bind_unverifiable` at its start in a team slot.
 - One item from dispatch to merge was **not tested**. See "The part that is still open".
 
+**Added by the Supervisor, from outside this trial.** Two running factories on v4.6.1 have GitHub sign-in on. Their
+Codex 0.180.0 agents have a team slot and use Mail, and their items go from dispatch to merge. So sign-in alone does
+not stop Codex. These factories do not answer the question of this spike completely: a Director and a Supervisor use
+them, and they run v4.6.1. SI-B1 must still run the full cycle with Codex on v4.7, with nobody signed in.
+
 ## Results
 
 All rows are for the relaunch with sign-in **on**. The words have these meanings:
