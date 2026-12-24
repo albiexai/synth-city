@@ -55,8 +55,9 @@ def signin_config(monkeypatch):
 @pytest_asyncio.fixture
 async def client(user_store, signin_config):
     async def fixture_db():
-        async with user_store.begin() as db:
+        async with user_store() as db:  # Like the app's own: the route guard may commit the session's last use.
             yield db
+            await db.commit()
 
     app = FastAPI()
     app.dependency_overrides[get_db] = fixture_db
