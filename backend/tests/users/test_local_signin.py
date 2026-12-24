@@ -163,11 +163,15 @@ async def test_a_failed_sign_in_leaves_the_code_usable(factory, monkeypatch):
 
 
 async def test_local_code_does_not_use_a_device_place(factory):
-    await issue(factory)
     now = local_signin._utc_now()
     async with factory.begin() as db:
         db.add_all(SigninAttempt(handle_sha256=f"{n:064}", flow="mobile" if n % 2 else "device", created_at=now,
-                                 expires_at=now + timedelta(minutes=5)) for n in range(199))
+                                 expires_at=now + timedelta(minutes=5)) for n in range(198))
+        # A device row is never a local code, even with the digest of one.
+        db.add(SigninAttempt(handle_sha256=local_signin._digest(UNKNOWN), flow="device", created_at=now,
+                             expires_at=now + timedelta(minutes=5)))
+    await issue(factory)  # keeps the 199 sign-ins that wait for GitHub
+    assert await refused(redeem(factory, UNKNOWN)) == INVALID
     async with factory() as db:
         await github_device_signin._reserve_start(db, "a" * 64, "device")
         with pytest.raises(SigninError, match="too_many_signin_attempts"):
@@ -211,12 +215,19 @@ async def test_remote_request_is_refused_and_does_not_use_up_the_code(factory):
             assert answer(await browser.post(COMPLETE, json={"code": code, "client": "browser"}))[0] == 200
 
 
-async def test_many_wrong_codes_do_not_block_the_right_one(factory):
+async def test_many_wrong_codes_do_not_block_the_right_one(factory, monkeypatch):
     code = await issue(factory)
+
+    async def lock(db):
+        raise AssertionError("a wrong code asked for the factory's write lock")
+
     with callers.gated_app(factory) as app:
         async with here(app) as browser:
-            for n in range(60):
-                assert answer(await browser.post(COMPLETE, json={"code": f"{n:032}", "client": "browser"})) == INVALID
+            with monkeypatch.context() as patch:
+                patch.setattr(local_signin, "serialize_policy_write", lock)
+                for n in range(60):
+                    wrong = {"code": f"{n:032}", "client": "browser"}
+                    assert answer(await browser.post(COMPLETE, json=wrong)) == INVALID
             assert answer(await browser.post(COMPLETE, json={"code": code, "client": "browser"}))[0] == 200
 
 
@@ -268,6 +279,9 @@ async def test_malformed_body_says_nothing_and_leaves_the_code_usable(factory):
             {**right, "code": [code]}, {**right, "code": code + "x"}, {**right, "code": code[:-1]},
             {**right, "code": code + "\n"}, {**right, "code": "é" * 32}, {**right, "padding": "x" * 1024})),
     ]
+    for bad in ("", code[:-1], code + "x", code + "\n", "é" * 32, code[:-1] + "."):
+        # Without a session: the format is checked before the database is used.
+        assert await refused(local_signin.redeem_local_code(None, bad, "browser", False, None)) == INVALID
     with callers.gated_app(factory) as app:
         async with here(app) as browser:
             for body in malformed:
