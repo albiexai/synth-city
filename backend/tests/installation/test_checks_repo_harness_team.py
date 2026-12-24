@@ -478,15 +478,25 @@ async def test_login_detection_limits_are_not_measurable(database, tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_dedicated_unreadable_agent_home_unknown(database, tmp_path, monkeypatch):
-    dedicated_agent(monkeypatch, tmp_path / "locked")
-    monkeypatch.setattr(harnesses.os, "access", lambda path, mode: False)
+@pytest.mark.skipif(__import__("os").geteuid() == 0, reason="root reads every mode")
+@pytest.mark.parametrize(("mode", "login", "agent_mail"), [
+    (0o100, ("pass", None), ("fail", "Claude Code Agent Mail MCP is not installed")),
+    (0o600, ("unknown", "agent home not readable"), ("unknown", "agent home not readable")),
+], ids=["traverse-only", "no-traverse"])
+async def test_dedicated_agent_home_needs_traverse_only(database, tmp_path, monkeypatch, mode, login, agent_mail):
+    """#2613: the checks open known files, so a 0710 home works. The owner's bits stand in for the group's here."""
+    agent = tmp_path / "agent"
+    (agent / ".claude").mkdir(parents=True)
+    (agent / ".claude" / ".credentials.json").write_text("{}", encoding="utf-8")
+    dedicated_agent(monkeypatch, agent)
     await team(database, ("claude-code", "builder", None))
-
-    [row] = await harnesses._agent_mail(context(database, tmp_path, "dedicated"))
-
-    assert (row.subject, row.state, row.evidence) == ("provider:claude-code", "unknown",
-                                                      {"reason": "agent home not readable"})
+    try:
+        agent.chmod(mode)
+        for check, expected in ((harnesses._login, login), (harnesses._agent_mail, agent_mail)):
+            [row] = await check(context(database, tmp_path, "dedicated"))
+            assert (row.subject, row.state, row.evidence.get("reason")) == ("provider:claude-code", *expected)
+    finally:
+        agent.chmod(0o700)
 
 
 def codex_login(home: Path, expires: datetime) -> str:

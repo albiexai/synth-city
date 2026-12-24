@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **The web Supervisor terminal clears an old "Live output is unavailable" banner.** When live output returns, each open viewer gets the current screen and then the live output. A failed or cancelled attach no longer leaves the stream open without output. [#2588](https://github.com/albiexai/synth-city/issues/2588)
+- **Installation checks work with a `0710` agent home.** On a dedicated factory, the harness checks no longer report `unknown` when the controller can traverse the agent user's home but cannot list it. Operations health is no longer `degraded` for that reason alone. [#2613](https://github.com/albiexai/synth-city/issues/2613)
 
 ## [4.6.1] - 2026-12-22
 
