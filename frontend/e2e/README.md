@@ -37,7 +37,7 @@ The instance sets `TEST_INSTANCE=1`. The backend does not start the dispatch sch
 
 All GitHub HTTP calls fail as connection errors and open no socket. A separate offline campaign client reads fixed milestones from the seed.
 
-Only the test-instance campaign poll fills the campaign cache. Observations expire after 60 seconds. The poll opens no socket and changes no stored rows.
+Only the test-instance campaign poll fills the campaign cache. Observations expire after 60 seconds. The poll also stores a reading for every seeded scope, idle ones too, which no page shows yet. It opens no socket and changes no other stored rows.
 
 The live duplicate-name `Retired crew` has one not-started milestone issue. `Release crew` has an unavailable backlog. `Quiet team` keeps its idle state.
 

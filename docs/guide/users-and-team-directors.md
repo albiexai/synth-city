@@ -18,6 +18,29 @@ Use this guide to decide who can sign in, what they can do, and how to recover w
 
 If you see **This GitHub account is not admitted**, ask an admin to add the account on **Users**, then start again. Choose **Sign in with a different account** if you picked the wrong account.
 
+### From the factory's own computer
+
+With `SIGNIN_REQUIRED` on, the first admin can sign in without GitHub. The command makes a one-time code, on the computer that runs the factory:
+
+```bash
+bash scripts/synth-city sign-in               # the link uses the controller's PORT
+bash scripts/synth-city sign-in --port 5173   # the web app is on another port
+bash scripts/synth-city sign-in --end-all     # end all access of the first admin
+```
+
+- **Run it as the user that runs the controller.** For another user, the command stops and names the right one. On a dedicated factory, use `sudo -u <controller user> bash scripts/synth-city sign-in`.
+- **Open the link on the same computer,** or type the code in `synth sign in`. The code works once, for 10 minutes, and a newer code cancels it. The command shows it only in a terminal, never in a pipe or a file.
+- **The controller must have started once with this version.** The command never upgrades or moves an installation. It says so when the controller has to start first, also when files of an older installation still wait to be moved.
+- **`--end-all`** ends every session and browser Mail credential of the first admin and cancels an unused code. A running controller closes the live terminals within 10 seconds. It needs no terminal, and the audit log records it as `user_signed_out_everywhere` with the actor `system`.
+
+The exit code is `0` for success, `2` when the factory is not ready or the user is wrong, and `3` for wrong arguments or no terminal.
+
+Whoever controls the controller's operating-system account can become the first admin this way. The audit log cannot tell which person it was.
+
+#### The command still says to start the controller first
+
+A factory that keeps its own database inside the old home folder gets this refusal after every start. Stop the controller. Move the database, with its `-wal` and `-shm` files if there are any, out of that folder. Set `DATABASE_URL` in `backend/.env` to the new path. Start the controller, and run the command again.
+
 ### Terminal app, devices and Android
 
 - **Device code.** If the factory's GitHub device flow is enabled and your client supports it, start sign-in in the client. Open its verification link in a browser, enter the displayed code, and approve with an admitted account. Leave the client open while it waits for approval. Start a fresh attempt if the code expires.
@@ -136,6 +159,7 @@ In the browser:
 | `director_action_not_via_mail` | Perform the human action from the signed-in UI or authorized operator path. A Mail session supplies agent authority. |
 | `not_team_member`, `supervisor_actor_not_bound`, `external_actor_send_forbidden` | Check the active team, Director assignment, or Supervisor binding. Select a target in the sender's current scope. |
 | `session_token_required` | Use a current Agent Mail session for the agent action. |
+| `session_token_invalid`, `session_token_closed`, `session_token_stale` | For a person's action, send the request without the Mail token. An agent reconnects Mail. |
 | `operator_global_forbidden` | Choose a broadcast audience within the sender's allowed scope. |
 | `Missing bearer token`, `Invalid bearer token`, `external_agent_mail_rate_limited` | Refresh the tab's Mail identity or ask the operator to check the tool credential. For a rate limit, wait for the requested interval. |
 

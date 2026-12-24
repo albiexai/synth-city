@@ -253,10 +253,15 @@ async def test_plan_api_dispatches_codex_provider(monkeypatch, tmp_path):
     monkeypatch.setattr(
         plans_api,
         "CodexPlanService",
-        lambda: CodexPlanService(codex_home=codex_home),
+        lambda **kwargs: CodexPlanService(codex_home=codex_home, **kwargs),
     )
 
-    response = await plans_api.list_plans(project_path=str(project), provider="codex-cli")
+    async def no_supervisor(db):
+        return frozenset()
+
+    monkeypatch.setattr(plans_api, "supervisor_checkouts", no_supervisor)
+
+    response = await plans_api.list_plans(project_path=str(project), provider="codex-cli", db=None)
 
     assert response["total"] == 1
     assert response["plans"][0]["source"] == "codex-cli"
@@ -277,5 +282,5 @@ async def test_plan_api_rejects_unknown_provider():
 def test_claude_plan_empty_state_still_works(tmp_path):
     from app.services.plan_service import PlanService
 
-    assert PlanService.list_plans(tmp_path) == []
-    assert PlanService.get_plan_stats(tmp_path)["total_plans"] == 0
+    assert PlanService.list_plans(tmp_path, hidden=()) == []
+    assert PlanService.get_plan_stats(tmp_path, hidden=())["total_plans"] == 0

@@ -108,6 +108,10 @@ REQUESTS = [
     ("key", "POST", "/users", _user("octo-fifth", github_user_id=75)),
     *((who, "GET", TICKET + use, None) for use in ("readonly", "interactive") for who in ("nobody", "key", "admin")),
     ("nobody", "GET", "/cc-bridge/token?target=deck:0.0", None),
+    # #1292: v4.6.1 accepted these writes. The answers were edited by hand: a write with an unusable Mail token is refused.
+    # Without a key (1), a settings write needs no credential. The Mail token refuses it there too.
+    ("key + unusable Mail token", "PUT", PAUSE, {"paused": False, "reason": "with an unusable Mail token"}),
+    ("unusable Mail token", "POST", "/projects", {"name": "Fixture project", "path": "/fixture"}),
 ]
 
 
@@ -179,6 +183,9 @@ async def _seed(sessions):
 def _headers(caller, session_tokens, mail_tokens):
     if caller == "key":
         return {"X-Synth-City-Operator-Token": KEY}
+    if caller.endswith("unusable Mail token"):
+        key = {"X-Synth-City-Operator-Token": KEY} if caller.startswith("key") else {}
+        return key | {"X-Synth-City-Session-Token": "synthetic-never-issued"}
     if caller in session_tokens:
         return {"X-Synth-City-User-Session": session_tokens[caller]}
     if caller in AGENT_TOKENS:

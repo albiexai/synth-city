@@ -19,6 +19,7 @@ from app.services.factory_audit_service import context_key_for
 from app.services.github_dispatch_priority import dispatch_order_key
 from app.services.github_plan_refusal_service import record_plan_refusal
 from app.services.initial_path_wait import InitialPathReason
+from tests.agent_teams.test_agent_team_campaign import fill_cache
 
 NOW = datetime(2026, 9, 30, 12, tzinfo=timezone.utc)
 PRIVATE = "synthetic-private-forbidden"
@@ -156,7 +157,7 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
         "labels": ["albiex-synth-city-ready", "lane:data"], "reason": "waiting_for_builder", "lanes": ["lane:data"],
     }
     async with factory_store.maker() as db:
-        await observed.refresh_scope(db, await db.get(TeamGithubScope, scope_id), projection.github_client)
+        await fill_cache(observed, db, scope_id, projection.github_client)
         summary = await observed.summary(db, team_id)
         assert summary.done_count == 2 and summary.not_started_count == 5
     reads_before = issue_read.await_count
@@ -910,9 +911,11 @@ async def test_factory_gets_do_not_write_or_call_runtime_mutations(factory_clien
     monkeypatch.setattr(discovery, "discover_agent_sessions", forbidden)
     monkeypatch.setattr(discovery, "capture_pane_preview", forbidden)
     for provider in projection.get_providers():
-        monkeypatch.setattr(provider, "get_status", forbidden)
-        monkeypatch.setattr(provider, "get_version", forbidden)
-        monkeypatch.setattr(provider, "build_spawn_command", forbidden)
+        # Patch the class. Undoing a patch of the shared instance leaves an instance attribute there, which
+        # hides every later class patch in the same process (#2781).
+        monkeypatch.setattr(type(provider), "get_status", forbidden)
+        monkeypatch.setattr(type(provider), "get_version", forbidden)
+        monkeypatch.setattr(type(provider), "build_spawn_command", forbidden)
     for name in ("send_message", "register_session"):
         monkeypatch.setattr(agent_mail_service, name, AsyncMock(side_effect=forbidden))
     monkeypatch.setattr(github_dispatch_service, "prepare_attempt", AsyncMock(side_effect=forbidden))

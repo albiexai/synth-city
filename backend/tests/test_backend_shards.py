@@ -7,6 +7,7 @@ ignored file stays out. The workflow is not touched here.
 from __future__ import annotations
 
 import importlib.util
+import os
 import statistics
 import subprocess
 import sys
@@ -99,3 +100,20 @@ def test_the_file_pattern_is_the_one_pytest_collects_by_default(tmp_path):
         (tests / name).write_text("", encoding="utf-8")
     assert shards.test_files(tests) == ["tests/sub/four_test.py", "tests/sub/test_three.py",
                                         "tests/test_one.py", "tests/two_test.py"]
+
+
+@pytest.mark.invariant
+def test_every_process_collects_the_same_test_names():
+    """Workers of one run compare their names and stop on a difference (#2781). A name must not come from a
+    random value, a clock or the order of a set."""
+    command = [sys.executable, "-m", "pytest", "tests", "--collect-only", "-q", "-p", "no:cacheprovider",
+               "--ignore=tests/test_cc_bridge_real_sudo.py"]
+    runs = [subprocess.Popen(command, cwd=ROOT / "backend", env={**os.environ, "PYTHONHASHSEED": seed},
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for seed in ("1", "2")]
+    names = []
+    for run in runs:
+        output = run.communicate(timeout=600)[0]
+        assert run.returncode == 0, output[-4000:]
+        names.append({line for line in output.splitlines() if "::" in line})
+    assert names[0], "nothing was collected"
+    assert sorted(names[0] ^ names[1])[:20] == []

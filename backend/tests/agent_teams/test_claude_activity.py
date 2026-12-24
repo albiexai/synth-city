@@ -324,7 +324,7 @@ def test_claude_long_turn_keeps_proven_start(tmp_path_factory):
 
 @pytest.mark.invariant
 @pytest.mark.parametrize("field,value", [
-    ("sessionId", str(uuid4())), ("cwd", "/different"),
+    pytest.param("sessionId", str(uuid4()), id="sessionId-other"), ("cwd", "/different"),
     ("timestamp", "2099-01-01T00:00:00Z"),
 ])
 def test_claude_lookback_start_must_keep_its_binding(native, field, value):

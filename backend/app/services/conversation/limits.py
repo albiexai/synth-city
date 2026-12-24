@@ -1,0 +1,47 @@
+"""The limits of the conversation route. The v4.7 conversation plan fixes them, and the docs quote them."""
+from datetime import timedelta
+
+# The owner's messages
+MESSAGE_MAX_CHARS = 4_000
+WAITING_MESSAGES_PER_SUPERVISOR = 20
+MESSAGES_PER_LINK_PER_MINUTE = 10
+MESSAGES_PER_LINK_PER_HOUR = 60
+MESSAGE_EXPIRY = timedelta(minutes=20)  # from the time it was sent
+CLOCK_AHEAD_ACCEPTED = timedelta(minutes=2)  # beyond it, the received time is used
+
+# Delivery to the terminal
+KEYSTROKE_PAUSE = timedelta(seconds=60)
+DELIVERY_WORK = timedelta(seconds=8)  # longer than the timeout of one tmux command
+DELIVERY_CLEAN_UP = timedelta(seconds=2)
+PASTE_VISIBLE_WAIT = timedelta(seconds=3)
+PASTE_READ_INTERVAL = timedelta(milliseconds=200)  # between two equal reads
+ABANDONED_SWEEP_INTERVAL = timedelta(seconds=15)
+WORKER_TICK = timedelta(seconds=2)
+
+# Notices
+WAITING_NOTICE_DELAY = timedelta(seconds=15)
+WAITING_NOTICES_PER_MESSAGE = 3
+
+# Replies
+REPLY_MAX_CHARS = 20_000
+PART_MAX_CHARS = 3_500
+SEND_ATTEMPTS_PER_PART = 5
+SEND_RETRY_DELAYS = tuple(timedelta(seconds=seconds) for seconds in (5, 30, 120, 420))
+UNSENT_PART_MAX_AGE = timedelta(minutes=30)  # from the creation of its message
+UNPROMPTED_PER_HOUR = 6
+UNPROMPTED_PER_DAY = 30
+IDEMPOTENCY_KEY_PATTERN = r"[A-Za-z0-9_-]{8,64}"
+
+# Links
+LINK_CODE_PREFIX = "link-"
+LINK_CODE_CHARS = 8
+LINK_CODE_EXPIRY = timedelta(minutes=10)
+LINK_ATTEMPT_WINDOW = timedelta(minutes=10)
+LINK_ATTEMPTS_PER_SENDER = 5
+LINK_ATTEMPTS_PER_FACTORY = 30
+
+# Confirmations and clean-up
+ACCEPTED_YES_PATTERN = r"\s*[Yy][Ee][Ss][.!]?\s*"  # the whole message
+CONFIRMATION_MAX_AGE = timedelta(minutes=10)
+CLAIM_DEADLINE = timedelta(minutes=30)  # after the "yes"
+RETENTION = timedelta(days=30)  # from the creation of the row

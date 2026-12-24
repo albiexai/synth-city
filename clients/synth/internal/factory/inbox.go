@@ -59,6 +59,11 @@ func (c *Client) readInbox(ctx context.Context, team Team) teamInbox {
 	if err != nil {
 		return teamInbox{err: fmt.Errorf("%s: %w", team.Name, err)}
 	}
+	return decodeInbox(raw, team)
+}
+
+// decodeInbox is what one team summary says needs the reader.
+func decodeInbox(raw json.RawMessage, team Team) teamInbox {
 	var s struct {
 		ID                int64 `json:"preset_id"`
 		Complete          bool  `json:"coverage_complete"`

@@ -83,6 +83,8 @@ On subsequent requests carrying `X-Synth-City-Session-Token` (when `MAIL_CAPABIL
 - Offline mailboxes or slot-bound sessions whose bound pane PID/start-time is no longer alive return `401 session_token_stale`.
 - Slot-restricted routes refuse unbound sessions with `403 session_not_slot_bound`.
 
+A person's write must not carry a Mail token. With a usable token, the answer is `403 director_action_not_via_mail`. With an unknown, closed or stale token, the answer is `401 session_token_invalid`, `session_token_closed` or `session_token_stale`. This applies with sign-in on and off, whatever `MAIL_CAPABILITY_TOKENS_REQUIRED` says, and also to Settings writes on a factory without a key. Nothing is written except one audit event with the reason. Reads are not affected.
+
 **Non-Linux caveat:** macOS and Windows do not expose Linux `/proc/net/tcp` or `/proc/<pid>/stat`. On those platforms, agents register unbound and `MAIL_CAPABILITY_TOKENS_REQUIRED=true` cannot authenticate slot-bound sessions. See [Supported platforms](./installation.md#supported-platforms).
 
 ## Managed Supervisors and phone sessions

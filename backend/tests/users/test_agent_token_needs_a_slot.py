@@ -147,11 +147,11 @@ async def test_an_audit_event_does_not_name_an_agent_without_a_slot(missing, ses
             async def context():
                 found = await operator_write_context(
                     origin=None, x_synth_city_session_token=agent.headers["X-Synth-City-Session-Token"], db=db)
-                return found["via"], found["session_id"] is not None, found["session_invalid"]
+                return found["via"], found["session_id"] is not None, found["session_problem"]
 
-            assert await context() == ("mail_tool", True, False)
+            assert await context() == ("mail_tool", True, None)
             await db.execute(update(MailAgentSession).values({missing: None}))
             await db.commit()
-            assert await context() == ("api", False, True)
+            assert await context() == ("api", False, "stale")
             monkeypatch.setattr(settings, "signin_required", False)
-            assert await context() == ("mail_tool", True, False)
+            assert await context() == ("mail_tool", True, None)

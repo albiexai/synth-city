@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chain view (v4.7 DP-V1 mockup)</title>
+<style>
+/* Tokens copied from frontend/src/index.css (Transit Enamel light, Blue-Hour dark). */
+:root{--background:43 27% 95%;--foreground:213 41% 11%;--card:0 0% 100%;--muted:44 24% 92%;--muted-foreground:214 12% 34%;--accent:41 22% 88%;--primary:14 78% 39%;--primary-foreground:0 0% 100%;--success:174 84% 24%;--success-foreground:0 0% 100%;--warning:36 92% 45%;--border:40 19% 83%;--ring:14 78% 39%;--warning-text:36 92% 28%}
+.dark{--background:214 47% 9%;--foreground:43 27% 95%;--card:213 44% 12%;--muted:213 36% 15%;--muted-foreground:211 28% 69%;--accent:213 35% 18%;--primary:14 86% 62%;--primary-foreground:214 47% 9%;--success:172 66% 50%;--success-foreground:214 47% 9%;--warning:40 90% 58%;--border:212 33% 21%;--ring:14 86% 62%;--warning-text:40 90% 58%}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{font:14px/1.45 ui-sans-serif,system-ui,sans-serif,'Apple Color Emoji','Segoe UI Emoji';background:hsl(var(--background));color:hsl(var(--foreground));-webkit-font-smoothing:antialiased}
+a{color:hsl(var(--primary));text-underline-offset:3px}
+button,select{font:inherit;color:inherit}
+:focus-visible{outline:2px solid hsl(var(--ring));outline-offset:2px}
+.muted{color:hsl(var(--muted-foreground))}
+svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+
+/* Mockup bar (not part of the product) */
+.mk{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:8px 16px;background:#1d2633;color:#e8ecf2;font-size:13px}
+.mk select,.mk button{background:#2c3747;border:1px solid #445166;border-radius:6px;padding:4px 8px}
+body.nochrome .mk{display:none}
+
+/* App shell and Work page */
+.hdr{display:flex;align-items:center;gap:10px;min-height:56px;padding:8px 24px;border-bottom:1px solid hsl(var(--border));font-weight:700;font-size:16px}
+.logo{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;background:hsl(var(--primary));color:hsl(var(--primary-foreground))}
+main{padding:20px 24px 40px;display:flex;flex-direction:column;gap:14px}
+h1{margin:0;font-size:24px;letter-spacing:-.01em}
+h2{margin:0;font-size:14px}
+.bar{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}
+.field{display:inline-flex;gap:6px;align-items:center;font-size:13px}
+.field select{height:34px;padding:0 8px;border:1px solid hsl(var(--border));border-radius:6px;background:hsl(var(--card))}
+.seg{display:inline-flex;gap:2px;padding:2px;border:1px solid hsl(var(--border));border-radius:8px;background:hsl(var(--card))}
+.seg button{border:0;background:none;border-radius:6px;padding:5px 12px;font-weight:500}
+.seg button[aria-pressed=true]{background:hsl(var(--accent));font-weight:700}
+.btn{border:1px solid hsl(var(--border));background:hsl(var(--card));border-radius:6px;min-height:34px;padding:0 12px;font-weight:500}
+.btn[aria-pressed=true]{background:hsl(var(--accent));font-weight:700}
+.card{background:hsl(var(--card));border:1px solid hsl(var(--border));border-radius:8px}
+.pad{padding:12px 14px}
+
+/* Problems and the longest chain: outside the graph's scroll box */
+.problems{border-color:hsl(var(--warning))}
+.problems h2{display:flex;gap:8px;align-items:center;color:hsl(var(--warning-text))}
+.problems ul{margin:8px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:6px}
+.strip{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
+.strip ol{display:flex;flex-wrap:wrap;gap:4px;margin:0;padding:0;list-style:none}
+.strip li{display:flex;gap:4px;align-items:center}
+.strip li+li::before{content:'→';color:hsl(var(--muted-foreground))}
+.key{display:inline-block;width:28px;height:0;border-top:4.5px solid hsl(var(--foreground));border-radius:2px}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:12px}
+.legend span{display:inline-flex;gap:6px;align-items:center}
+
+/* States: a symbol and a text for each; the colour is a third mark */
+.s-delivered,.s-under_way{color:hsl(var(--success))}
+.s-needs_attention{color:hsl(var(--warning-text))}
+.s-ready{color:hsl(var(--foreground))}
+.s-blocked,.s-label_missing{color:hsl(var(--muted-foreground))}
+
+/* Graph */
+.split{display:flex;gap:14px;align-items:flex-start}
+.scroll{flex:1;min-width:0;overflow-x:auto}
+.graph{position:relative;min-width:100%}
+.lane{position:absolute;left:0;right:0;border-top:1px solid hsl(var(--border))}
+.lane b{position:sticky;left:10px;display:inline-block;margin-top:4px;font-size:12px;color:hsl(var(--muted-foreground))}
+.graph svg.lines{position:absolute;left:0;top:0;pointer-events:none;overflow:visible}
+.ln{fill:none;stroke:hsl(var(--muted-foreground) / .7);stroke-width:1.5;marker-end:url(#a)}
+.ln.long{stroke:hsl(var(--foreground));stroke-width:4.5;marker-end:url(#al)}
+.ln.sel{stroke:hsl(var(--primary));marker-end:url(#as)}
+.ln.dim{opacity:.18}
+.count{fill:hsl(var(--card));stroke:hsl(var(--muted-foreground));stroke-width:1}
+.graph text{font-size:11px;fill:hsl(var(--foreground));text-anchor:middle;dominant-baseline:central}
+.st{position:absolute;display:flex;flex-direction:column;justify-content:space-between;width:188px;height:86px;padding:6px 9px;text-align:left;background:hsl(var(--card));border:1px solid hsl(var(--border));border-radius:8px;cursor:pointer;overflow:hidden}
+.st.delivered{border-color:hsl(var(--success));background:hsl(var(--success) / .08)}
+.st.under_way{border-color:hsl(var(--success))}
+.st.needs_attention{border-color:hsl(var(--warning));background:hsl(var(--warning) / .12)}
+.st.label_missing{border-style:dashed}
+.st[aria-pressed=true]{outline:3px solid hsl(var(--primary));outline-offset:1px}
+.st.dim{opacity:.35}
+.st .t{font-size:12.5px;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.st .n{font-weight:700;font-size:12px}
+.st .f{display:flex;gap:5px;align-items:center;font-size:12px;font-weight:600;white-space:nowrap}
+.st.out{width:150px;border-style:dashed;cursor:default}
+.st.out .n{font-size:11px;white-space:nowrap}
+
+/* Details of the selected station: beside the graph; a sheet at the bottom on a phone */
+.details{width:300px;flex:none;position:sticky;top:12px;display:flex;flex-direction:column;gap:10px}
+.details dl{margin:0;display:flex;flex-direction:column;gap:8px}
+.details dt{font-size:12px;color:hsl(var(--muted-foreground))}
+.details dd{margin:0}
+.details .head{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
+
+.empty{text-align:center;padding:48px 20px;display:flex;flex-direction:column;gap:12px;align-items:center}
+.empty .bar{justify-content:center}
+@media (max-width:900px){
+  main{padding:14px 12px 32px}
+  .hdr{padding:8px 12px}
+  .split{display:block}
+  .details{position:fixed;left:0;right:0;bottom:0;top:auto;width:auto;max-height:46vh;overflow:auto;border-radius:12px 12px 0 0;box-shadow:0 -8px 24px hsl(214 60% 3% / .3);z-index:5}
+  body.has-sheet main{padding-bottom:48vh}
+  .st{scroll-margin-top:16px}
+}
+</style>
+</head>
+<body>
+<div class="mk">
+  <b>Mockup bar</b>
+  <label>State <select id="state"></select></label>
+  <button id="theme" type="button">Dark mode</button>
+  <span>Not part of the product. All data is invented.</span>
+</div>
+<div class="hdr"><span class="logo" aria-hidden="true">A</span>Albiex Synth City</div>
+<main id="page"></main>
+<script>
+const STATES = [['lanes','12 issues in three lanes'],['large','60 issues'],['folded','Delivered issues folded'],['selected','A selected station'],['selected-pr','A selected station with a pull request'],['problems','Problems on top'],['outside','Outside blockers, one hidden'],['no-campaign','No campaign'],['choose-repository','Two repositories: choose one'],['old-reading','A reading with its age']];
+const ICONS = {
+  delivered:'<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
+  under_way:'<circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/>',
+  ready:'<circle cx="12" cy="12" r="9"/>',
+  blocked:'<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  label_missing:'<path d="M3 12V4h8l10 10-8 7z" stroke-dasharray="3 3"/>',
+  needs_attention:'<path d="M12 4 2 20h20z"/><path d="M12 10v4M12 17v.01"/>',
+  clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'
+};
+const LABELS = {delivered:'Delivered',under_way:'Under way',ready:'Ready',blocked:'Blocked',label_missing:'Label missing',needs_attention:'Needs attention'};
+const ORDER = Object.keys(LABELS);  // if several states apply, the later one is shown
+const icon = name => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+const link = n => `<a href="#">#${n}</a>`;
+const shown = issue => ORDER.filter(s => issue.states.includes(s)).pop();
+const done = issue => issue.states.includes('delivered');
+
+/* ---------- invented data ---------- */
+const I = (n, title, lane, states, deps = [], owner = '', pr = null) => ({n, title, lane, states:states.split(' '), deps, owner, pr});  // pr: [number, 'Open' or 'Merged']
+const LANES = ['area:api','area:web','area:docs'];
+const twelve = () => [
+  I(101,'Store carts on the server',LANES[0],'delivered',[],'',[125,'Merged']),
+  I(102,'Cart totals with tax rules',LANES[0],'delivered',[101],'',[127,'Merged']),
+  I(103,'Checkout page layout',LANES[1],'delivered',[],'',[128,'Merged']),
+  I(104,'Address form with validation',LANES[1],'under_way',[103],'B2',[131,'Open']),
+  I(105,'Payment intent endpoint',LANES[0],'under_way',[102],'B1'),
+  I(106,'Card entry on the checkout page',LANES[1],'blocked label_missing',[104,105]),
+  I(107,'Order confirmation email',LANES[0],'blocked needs_attention',[105]),
+  I(108,'Order history page',LANES[1],'blocked',[106]),
+  I(109,'Guest checkout',LANES[1],'ready',[103]),
+  I(110,'Checkout guide for the support team',LANES[2],'blocked',[107,108]),
+  I(111,'Refund policy text',LANES[2],'ready'),
+  I(112,'Error code reference',LANES[2],'ready')
+];
+function sixty() {
+  const lanes = ['area:api','area:web','area:data','area:docs','area:ops'];
+  const verbs = ['Add','Check','Show','Store','Export','Validate','Limit','Retry'];
+  const nouns = ['the cart','invoices','the address book','stock levels','price rules','the search index','audit entries','delivery slots'];
+  const issues = [];
+  let seed = 7;
+  const next = max => (seed = (seed * 48271) % 2147483647) % max;
+  for (let i = 0; i < 60; i++) {
+    const lane = lanes[i % 5];
+    const deps = i < 5 ? [] : [...new Set([i - 5, ...(next(3) ? [] : [i - 1 - next(9)])])].filter(d => d >= 0 && d < i).map(d => 201 + d);
+    const open = deps.some(d => !done(issues[d - 201]));
+    let states = i < 30 ? 'delivered' : open ? 'blocked' : 'under_way';
+    if (states === 'under_way' && next(2)) states = 'ready';
+    if (i === 41 || i === 52) states = 'blocked needs_attention';
+    if (i === 47) states = 'blocked label_missing';
+    issues.push(I(201 + i, `${verbs[next(8)]} ${nouns[next(8)]}`, lane, states, deps, states === 'under_way' ? 'B' + (1 + i % 3) : ''));
+  }
+  return {lanes, issues};
+}
+
+/* ---------- layout: a column is the longest path to the issue ---------- */
+function arrange(issues) {
+  const by = new Map(issues.map(i => [i.n, i]));
+  const column = new Map();
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const issue of issues) {
+      if (column.has(issue.n)) continue;
+      const deps = issue.deps.filter(d => by.has(d));
+      if (deps.every(d => column.has(d))) { column.set(issue.n, Math.max(0, ...deps.map(d => column.get(d) + 1))); grew = true; }
+    }
+  }
+  // The longest remaining chain: most issues that are not done; a tie takes the lowest numbers.
+  const best = new Map();
+  const better = (a, b) => b === undefined || a.count > b.count || (a.count === b.count && String(a.path) < String(b.path));
+  for (const issue of [...issues].filter(i => column.has(i.n)).sort((a, b) => column.get(b.n) - column.get(a.n))) {
+    let tail;
+    for (const after of issues) if (after.deps.includes(issue.n) && best.get(after.n)?.count && better(best.get(after.n), tail)) tail = best.get(after.n);
+    best.set(issue.n, {count:(tail?.count || 0) + !done(issue), path:[issue.n, ...(tail?.path || [])]});
+  }
+  let longest;
+  for (const issue of issues) if (!done(issue) && best.has(issue.n) && better(best.get(issue.n), longest)) longest = best.get(issue.n);
+  return {by, column, longest:longest || {count:0, path:[]}};
+}
+const reach = (start, step) => { const seen = new Set(), todo = [start]; while (todo.length) for (const n of step(todo.pop())) if (!seen.has(n)) { seen.add(n); todo.push(n); } return seen; };
+
+/* ---------- graph ---------- */
+const W = 188, H = 86, DX = 228, DY = 104, OUT = 190, TOP = 26, PEEK = 36;
+function graph(data) {
+  const {issues, lanes, outside = [], folded = false, selected = null} = data;
+  const {by, column, longest} = arrange(issues);
+  const visible = issues.filter(i => column.has(i.n) && !(folded && done(i)));
+  const columns = [...new Set(visible.map(i => column.get(i.n)))].sort((a, b) => a - b);
+  const left = outside.length ? OUT : 8;
+  const at = new Map();
+  const bands = [];
+  let y = 0;
+  for (const lane of lanes) {
+    const rows = columns.map(c => visible.filter(i => i.lane === lane && column.get(i.n) === c));
+    const height = TOP + DY * Math.max(1, ...rows.map(r => r.length));
+    rows.forEach((row, x) => row.forEach((issue, r) => at.set(issue.n, {x:left + x * DX, y:y + TOP + r * DY})));
+    bands.push(`<div class="lane" style="top:${y}px;height:${height}px"><b>${lane}</b></div>`);
+    y += height;
+  }
+  const marked = selected && new Set([selected,
+    ...reach(selected, n => by.get(n).deps.filter(d => by.has(d))),
+    ...reach(selected, n => issues.filter(i => i.deps.includes(n)).map(i => i.n))]);
+  const before = selected && new Set([selected, ...reach(selected, n => by.get(n).deps.filter(d => by.has(d)))]);
+  const after = selected && new Set([selected, ...reach(selected, n => issues.filter(i => i.deps.includes(n)).map(i => i.n))]);
+  const steps = new Set(longest.path.slice(1).map((n, i) => longest.path[i] + '>' + n));
+
+  // Links between the visible issues. A folded issue passes its links on, and the line says how many it hides.
+  const edges = [];
+  for (const issue of visible) {
+    const todo = issue.deps.filter(d => column.has(d)).map(d => [d, 0]), seen = new Set();
+    while (todo.length) {
+      const [n, hidden] = todo.pop();
+      if (at.has(n)) { if (!seen.has(n)) { seen.add(n); edges.push({from:n, to:issue.n, hidden}); } }
+      else by.get(n).deps.filter(d => column.has(d)).forEach(d => todo.push([d, hidden + 1]));
+    }
+  }
+  const path = (a, b, width) => {
+    const x1 = a.x + width, y1 = a.y + H / 2, x2 = b.x - 3, y2 = b.y + H / 2;
+    if (x2 - x1 < DX) { const m = (x1 + x2) / 2; return {d:`M${x1} ${y1}C${m} ${y1} ${m} ${y2} ${x2} ${y2}`, mx:m, my:(y1 + y2) / 2}; }
+    const gap = a.y + H + (DY - H) / 2, g = DX - W;  // a long link runs between two rows, never behind a station
+    return {d:`M${x1} ${y1}C${x1 + g / 2} ${y1} ${x1 + g / 3} ${gap} ${x1 + g} ${gap}L${x2 - g} ${gap}C${x2 - g / 3} ${gap} ${x2 - g / 2} ${y2} ${x2} ${y2}`, mx:(x1 + x2) / 2, my:gap};
+  };
+  const lineClass = (e, long) => ['ln', long ? 'long' : '', selected ? ((before.has(e.from) && before.has(e.to)) || (after.has(e.from) && after.has(e.to)) ? 'sel' : 'dim') : ''].join(' ');
+  const lines = edges.map(e => {
+    const p = path(at.get(e.from), at.get(e.to), W);
+    const long = longest.path.includes(e.from) && longest.path.includes(e.to) && (e.hidden ? true : steps.has(e.from + '>' + e.to));
+    return `<path class="${lineClass(e, long)}" d="${p.d}"/>` + (e.hidden ? `<circle class="count" cx="${p.mx}" cy="${p.my}" r="9"/><text x="${p.mx}" y="${p.my}">${e.hidden}</text>` : '');
+  });
+
+  const stations = visible.map(issue => {
+    const p = at.get(issue.n), state = shown(issue);
+    return `<button type="button" class="st ${state}${selected && !marked.has(issue.n) ? ' dim' : ''}" style="left:${p.x}px;top:${p.y}px" data-n="${issue.n}" aria-pressed="${selected === issue.n}">
+      <span class="n">#${issue.n}</span><span class="t">${issue.title}</span>
+      <span class="f s-${state}">${icon(state)}${LABELS[state]}${state === 'under_way' ? ' · ' + issue.owner : ''}</span></button>`;
+  });
+  let free = TOP;
+  for (const out of [...outside].sort((a, b) => at.get(a.holds[0]).y - at.get(b.holds[0]).y)) {
+    const p = {x:8, y:Math.max(free, at.get(out.holds[0]).y)};
+    free = p.y + DY;
+    stations.push(`<div class="st out" style="left:${p.x}px;top:${p.y}px"><span class="n">${out.hidden ? out.name : `<a href="#">${out.name}</a>`}</span><span class="t">${out.title}</span><span class="f ${out.note ? 's-needs_attention' : 's-blocked'}">${icon(out.note ? 'needs_attention' : 'blocked')}${out.note || 'Outside'}</span></div>`);
+    out.holds.forEach(n => lines.push(`<path class="${selected ? 'ln dim' : 'ln'}" d="${path(p, at.get(n), 150).d}"/>`));
+  }
+  const width = left + columns.length * DX;
+  // Where the graph opens: the first column with an issue that is not delivered. 0 when there is none, or it is the first.
+  const first = columns.findIndex(c => visible.some(i => column.get(i.n) === c && !done(i)));
+  const start = first > 0 ? left + first * DX : 0;
+  const marker = (id, colour) => `<marker id="${id}" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 8 4 0 8z" style="fill:${colour}"/></marker>`;
+  return `<div class="card scroll"><div class="graph" data-start="${start}" style="width:${width}px;height:${y}px">${bands.join('')}
+    <svg class="lines" width="${width}" height="${y}"><defs>${marker('a','hsl(var(--muted-foreground))')}${marker('al','hsl(var(--foreground))')}${marker('as','hsl(var(--primary))')}</defs>${lines.join('')}</svg>${stations.join('')}</div></div>`;
+}
+
+/* ---------- page parts ---------- */
+function details(data) {
+  const issue = data.issues.find(i => i.n === data.selected);
+  const holds = data.issues.filter(i => i.deps.includes(issue.n)).map(i => i.n);
+  const states = ORDER.filter(s => issue.states.includes(s)).reverse();
+  return `<aside class="card pad details" aria-label="Selected issue">
+    <div class="head"><div><b>#${issue.n}</b><div>${issue.title}</div></div><button type="button" class="btn" id="clear">Close</button></div>
+    <dl>
+      <div><dt>States</dt>${states.map(s => `<dd class="s-${s}" style="display:flex;gap:6px;align-items:center">${icon(s)}${LABELS[s]}</dd>`).join('')}</div>
+      <div><dt>Waits for</dt><dd>${issue.deps.map(link).join(', ') || 'Nothing'}</dd></div>
+      <div><dt>Holds</dt><dd>${holds.map(link).join(', ') || 'Nothing'}</dd></div>
+      <div><dt>Owner</dt><dd>${issue.owner || 'None yet'}</dd></div>
+      ${issue.pr ? `<div><dt>Pull request</dt><dd><a href="#">#${issue.pr[0]} · ${issue.pr[1]}</a></dd></div>` : ''}
+    </dl><a href="#">Open the issue on GitHub</a></aside>`;
+}
+const header = (count, repository) => `<h1>Work</h1><div class="bar">
+  <label class="field">Team <select><option>Storefront team</option></select></label>
+  ${repository ? `<label class="field">Repository <select><option>${repository}</option></select></label>` : ''}
+  <span class="seg" role="group" aria-label="View"><button type="button" aria-pressed="false">Table</button><button type="button" aria-pressed="true">Chain</button></span>
+  ${count ? `<span>${count}</span>` : ''}</div>`;
+
+function chain(data) {
+  const {longest, column} = arrange(data.issues);
+  const unplaced = data.issues.filter(i => !column.has(i.n));
+  const count = `${data.issues.filter(done).length} of ${data.issues.length} done`;
+  const age = data.age ? `<span class="muted" style="display:inline-flex;gap:6px;align-items:center">${icon('clock')}${count}, as of ${data.age}</span>` : count;
+  const problems = data.problems ? `<section class="card pad problems"><h2>${icon('needs_attention')}Problems (${data.problems.length})</h2><ul>${data.problems.map(p => `<li>${p}</li>`).join('')}</ul>
+    <h2 style="margin-top:10px">Not placed (${unplaced.length})</h2><ul>${unplaced.map(i => `<li>${link(i.n)} ${i.title} <span class="s-${shown(i)}">· ${LABELS[shown(i)]}</span></li>`).join('')}</ul></section>` : '';
+  const strip = `<section class="card pad strip" aria-label="Longest remaining chain"><span class="key" aria-hidden="true"></span>
+    <b>Longest remaining chain: ${longest.count} issues</b><ol>${longest.path.map(n => `<li>${link(n)}</li>`).join('')}</ol>
+    <span class="muted">This counts issues, not time.${longest.path.filter(n => done(data.issues.find(i => i.n === n))).map(n => ` #${n} is delivered and is not counted.`).join('')}${unplaced.length ? ` ${unplaced.length} issues are not placed, so the chain can be longer.` : ''}</span></section>`;
+  const legend = `<div class="bar"><div class="legend">${ORDER.map(s => `<span class="s-${s}">${icon(s)}${LABELS[s]}</span>`).join('')}</div>
+    <button type="button" class="btn" id="fold" aria-pressed="${!!data.folded}">Hide delivered</button></div>`;
+  return header(age, data.repository) + problems + strip + legend +
+    `<div class="split">${graph(data)}${data.selected ? details(data) : ''}</div>`;
+}
+
+function dataFor(state) {
+  if (state === 'large') return {...sixty(), repository:'example/shop-web'};
+  const data = {issues:twelve(), lanes:LANES, repository:'example/shop-web'};
+  if (state === 'folded') { data.folded = true; data.issues.find(i => i.n === 106).states = ['delivered']; }
+  if (state === 'selected') data.selected = 106;
+  if (state === 'selected-pr') data.selected = 104;
+  if (state === 'old-reading') data.age = '10:42';
+  if (state === 'outside') data.outside = [
+    {name:'example/pay-sdk#88', title:'Tokenise saved cards', holds:[106]},
+    {name:'Outside issue', title:'In another repository', holds:[107], hidden:true}
+  ];
+  if (state === 'problems') {
+    data.issues.push(I(121,'Loyalty points balance',LANES[0],'blocked',[123]), I(122,'Spend points at checkout',LANES[1],'blocked',[121]),
+      I(123,'Points in the order total',LANES[0],'blocked',[122]), I(124,'Points help page',LANES[2],'blocked',[123]));
+    const issue = n => data.issues.find(i => i.n === n);
+    issue(109).states = ['blocked'];
+    issue(108).states = ['blocked','needs_attention'];
+    data.outside = [{name:'#97', title:'Old order export', holds:[108], note:'Cancelled'}];
+    data.problems = [
+      `<b>Cycle:</b> ${link(121)} → ${link(122)} → ${link(123)} → ${link(121)}. These issues wait for each other. Not placed, behind the cycle: ${link(124)}.`,
+      `${link(97)} was cancelled. Remove or replace the link. It holds ${link(108)}.`,
+      `<b>Links not read:</b> ${link(109)}. The factory reads them again at the next poll.`
+    ];
+  }
+  return data;
+}
+
+let state, data;
+// The graph opens at its first unfinished column. A later redraw of the same graph keeps the reader's position.
+function scrollGraph(open, kept) {
+  const box = document.querySelector('.scroll');
+  if (!box) return;
+  const start = +box.firstElementChild.dataset.start;
+  // A column that is already in view stays where it is. Otherwise a narrow part of the column before it stays visible.
+  box.scrollLeft = !open ? kept : start && start + W > box.clientWidth ? start - (DX - W) - PEEK : 0;
+}
+function render(open) {
+  const page = document.getElementById('page');
+  const kept = page.querySelector('.scroll')?.scrollLeft ?? 0;
+  if (state === 'no-campaign') page.innerHTML = header('') + '<section class="card empty"><b>This team has no campaign.</b><span class="muted">A campaign selects the issues that the chain shows.</span></section>';
+  else if (state === 'choose-repository') page.innerHTML = header('') + `<section class="card empty"><b>This team works in two repositories.</b><span class="muted">A chain shows one repository. Choose one.</span>
+    <div class="bar"><button type="button" class="btn">example/shop-web</button><button type="button" class="btn">example/shop-api</button></div></section>`;
+  else page.innerHTML = chain(data);
+  document.body.classList.toggle('has-sheet', !!data?.selected);
+  scrollGraph(open, kept);
+  const phone = matchMedia('(max-width:900px)').matches;
+  document.querySelector('.st[aria-pressed=true]')?.scrollIntoView({block:phone ? 'start' : 'nearest', inline:phone ? 'center' : 'nearest'});
+}
+function show(id) {
+  state = STATES.some(s => s[0] === id) ? id : STATES[0][0];
+  data = dataFor(state);
+  document.getElementById('state').value = state;
+  render(true);
+}
+const query = new URLSearchParams(location.search);
+document.getElementById('state').innerHTML = STATES.map(s => `<option value="${s[0]}">${s[1]}</option>`).join('');
+document.getElementById('state').onchange = e => show(e.target.value);
+document.getElementById('theme').onclick = () => document.documentElement.classList.toggle('dark');
+document.getElementById('page').addEventListener('click', e => {
+  const station = e.target.closest('button.st');
+  if (station) data.selected = data.selected === +station.dataset.n ? null : +station.dataset.n;
+  else if (e.target.closest('#clear')) data.selected = null;
+  else if (e.target.closest('#fold')) { data.folded = !data.folded; data.selected = null; }
+  else return;
+  render(!!e.target.closest('#fold'));  // folding changes the columns, so the graph opens again
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && data?.selected) { data.selected = null; render(false); } });
+if (query.get('theme') === 'dark') document.documentElement.classList.add('dark');
+if (query.get('chrome') === '0') document.body.classList.add('nochrome');
+show(query.get('state'));
+</script>
+</body>
+</html>

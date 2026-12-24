@@ -1,4 +1,4 @@
-"""#2677 (DP-C2a part 1): the job that reads campaigns and stores what it read. Nothing starts it yet (#2848).
+"""#2677 (DP-C2a part 1): the job that reads campaigns and stores what it read. Production starts it with #2916.
 
 The real GitHub client reads a fake transport, and the readings are stored in a database file.
 """
@@ -190,3 +190,32 @@ async def test_a_rate_limit_ends_the_round_and_keeps_the_readings(sessions, monk
 
     assert started == [first.id]
     assert (await stored(sessions, first.id), await stored(sessions, second.id)) == before
+
+
+@pytest.mark.asyncio
+async def test_a_refused_page_is_warned_about_once_for_a_scope_and_only_when_its_attempt_is_stored(sessions, caplog):
+    async with sessions() as db:
+        _, scope, _ = await team(db, selector="milestone:v4.7")
+    github = Github(pages=2, next_link="https://api.github.com/repos/o/r/issues?unexpected=private-cursor")
+    now = [T1]
+    reader = job(now)  # one job: it remembers the scopes that it warned about
+
+    async def moving(request):
+        if request.url.path == "/repos/o/r/issues":
+            await switch(sessions, scope, repo_name="moved")
+        return github(request)
+
+    def warnings():
+        return [record.getMessage() for record in caplog.records if record.name == job_module.logger.name]
+
+    await poll(reader, moving, sessions)  # the scope changes during the read, so nothing is stored
+    assert warnings() == []
+
+    await switch(sessions, scope, repo_name="r")
+    for offset in (timedelta(), 2 * MINUTE, 4 * MINUTE):
+        now[0] = T1 + offset
+        await poll(reader, github, sessions)
+
+    assert len(github.paths) == 8  # four reads, each with the milestones and one page
+    assert await stored(sessions, scope.id) == "failed"
+    assert warnings() == [f"GitHub campaign pagination refused for scope {scope.id}: query changed"]

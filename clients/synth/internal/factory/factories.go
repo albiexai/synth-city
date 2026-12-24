@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
 type KnownFactory struct {
@@ -30,6 +29,7 @@ var (
 	badAddress  = errors.New("Enter an HTTPS origin or a loopback HTTP origin without credentials, path, query or fragment.")
 	badList     = errors.New("Cannot use factories.json. Check the file contents and set permissions to 0600.")
 	listChanged = errors.New("The factory list changed. Select the factory again.")
+	noStorage   = errors.New("Synth cannot save sign-ins or factories on Windows.")
 	address     = regexp.MustCompile(`(?i)^https?://([a-z0-9.-]+|\[[0-9a-f:.]+\])(:[0-9]+)?/?$`)
 	dnsLabel    = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
@@ -133,9 +133,12 @@ func readFactories(path string) ([]KnownFactory, error) {
 	if path == "" {
 		return nil, nil
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openNoFollow(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
+	}
+	if errors.Is(err, noStorage) {
+		return nil, err
 	}
 	if err != nil {
 		return nil, badList

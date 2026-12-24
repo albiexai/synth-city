@@ -600,16 +600,13 @@ async def test_resolution_never_expires_the_callers_scopes(tmp_path, monkeypatch
 
 
 async def _case_resolution_never_expires_the_callers_scopes(maker, teams, client):
-    """The test-instance poller refreshes every scope it loaded, in one session."""
-    from app.services.agent_team_campaign_service import AgentTeamCampaignService
-
+    """A poller resolves for every scope it loaded, in one session."""
     await _upgrade(maker)
-    service = AgentTeamCampaignService()
     async with maker() as db:
         scopes = (await db.scalars(select(TeamGithubScope).order_by(TeamGithubScope.id))).all()
         seen = []
         for scope in scopes:
-            await service.refresh_scope(db, scope, client)
+            await upgrade.resolve_upgrade_campaign(db, scope, client)
             seen.append(scope.id)  # a rollback in the caller's session would expire it (MissingGreenlet)
     assert len(seen) == len(scopes) == 4
 

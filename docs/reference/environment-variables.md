@@ -92,7 +92,7 @@ Sign-in is off by default. It turns on only when `GITHUB_OAUTH_CLIENT_ID`, `GITH
 
 | Variable | Type | Default | Bounds / Notes |
 |---|---|---|---|
-| `SIGNIN_REQUIRED` | `bool` | `false` | Temporary switch for the v4.7 sign-in work. Leave it off on a real factory: until local sign-in exists, nobody can sign in without the GitHub settings |
+| `SIGNIN_REQUIRED` | `bool` | `false` | Temporary switch for the v4.7 sign-in work. Leave it off on a real factory until v4.7 is released. With it on, `synth-city sign-in` signs in the first admin [from the factory's own computer](/guide/users-and-team-directors#from-the-factory-s-own-computer) |
 | `GITHUB_OAUTH_CLIENT_ID` | `str` | `""` | Client ID of the GitHub OAuth App used for browser and device sign-in |
 | `GITHUB_OAUTH_CLIENT_SECRET` | `str` | `""` | Client secret of the GitHub OAuth App, used for the browser code exchange; hidden from `repr` |
 | `GITHUB_OAUTH_BASE_URL` | `str` | `"https://github.com"` | Base URL for the GitHub authorize, token and device-code endpoints |
