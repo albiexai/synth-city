@@ -14,7 +14,7 @@ from starlette.requests import HTTPConnection
 from app.api.v1.route_authority import ROUTE_AUTHORITY, Authority, TargetKind
 from app.config import settings
 from app.database import get_db
-from app.models.database import AgentTeamPreset, MailAgentSession, TeamDirector
+from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, MailAgentSession, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
 from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
 from app.services.team_targets import team_for_route
@@ -56,10 +56,18 @@ def resolve_request_pane(
     return resolve_request_pane_detailed(http_request).pane
 
 
+def _lost_its_slot(session: MailAgentSession) -> bool:
+    """With sign-in required, Mail is for agents of a team: a session needs a team and a slot (#2641)."""
+    return required_signin() and (session.team_preset_id is None or session.team_slot_id is None)
+
+
 def require_current_mail_session(session: MailAgentSession) -> None:
-    """Reject ended sessions and role-bearing sessions whose pane is stale."""
+    """Reject ended sessions, role-bearing sessions whose pane is stale and, with sign-in required, sessions without a
+    slot. It has no database: ``mail_session`` also compares the session with the binding of its pane."""
     if session.closed_at is not None:
         raise HTTPException(status_code=401, detail="session_token_closed")
+    if _lost_its_slot(session):
+        raise HTTPException(status_code=401, detail="session_token_stale")
     if not settings.mail_capability_tokens_required:
         return
     if session.mailbox_status == "offline":
@@ -85,6 +93,21 @@ async def _session_for_capability(db: AsyncSession, token: str) -> MailAgentSess
     return next((session for session in candidates if hmac.compare_digest(session.capability_token_hash, hashed)), None)
 
 
+async def _pane_is_bound_to_its_slot(db: AsyncSession, session: MailAgentSession) -> bool:
+    """Does the binding of the session's pane process still name its team and slot, and is the slot still that team's?"""
+    return await db.scalar(
+        select(AgentPaneBinding.id)
+        .join(AgentTeamSlot, AgentTeamSlot.id == AgentPaneBinding.slot_id)
+        .where(
+            AgentPaneBinding.pane_pid == session.bound_pane_pid,
+            AgentPaneBinding.pane_proc_start == session.bound_pane_proc_start,
+            AgentPaneBinding.slot_id == session.team_slot_id,
+            AgentPaneBinding.preset_id == session.team_preset_id,
+            AgentTeamSlot.preset_id == session.team_preset_id,
+        )
+    ) is not None
+
+
 async def mail_session(
     x_synth_city_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
@@ -98,6 +121,8 @@ async def mail_session(
     session = await _session_for_capability(db, x_synth_city_session_token)
     if session is not None:
         require_current_mail_session(session)
+        if required_signin() and not await _pane_is_bound_to_its_slot(db, session):
+            raise HTTPException(status_code=401, detail="session_token_stale")
         return session
     raise HTTPException(status_code=401, detail="session_token_invalid")
 
@@ -234,10 +259,11 @@ def _attribution_session_is_current(session: MailAgentSession) -> bool:
     """Is this session fresh enough to be named in an audit event? (#945)
 
     The strict rules, whatever ``mail_capability_tokens_required`` says: the session is not closed, its mailbox is not
-    offline, and a role-bearing (slot-bound) session has a recorded pane that is alive. This is local to attribution. It
-    does not change ``require_current_mail_session`` or any Mail authentication, and it never decides the write.
+    offline, and a role-bearing (slot-bound) session has a recorded pane that is alive. With sign-in required, a session
+    without a slot is stale too (#2641). This is local to attribution. It does not change
+    ``require_current_mail_session`` or any Mail authentication, and it never decides the write.
     """
-    if session.closed_at is not None or session.mailbox_status == "offline":
+    if session.closed_at is not None or session.mailbox_status == "offline" or _lost_its_slot(session):
         return False
     if session.team_slot_id is None:
         return True

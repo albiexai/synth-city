@@ -110,7 +110,7 @@ async def _socket(ctx: CheckContext) -> Reading:
     output = await read_tmux(ctx, "list-sessions", "-F", "#{session_id}")
     if output is None:
         return Reading("unknown", "The tmux server could not be reached")
-    if missing_signin_settings(ctx.settings):
+    if not ctx.settings.signin_required and missing_signin_settings(ctx.settings):
         return Reading("pass", "The existing tmux server is reachable")
     status = (await read_supervisor_tmux(ctx, "--probe-socket-state") or "").strip()
     if status == "absent":

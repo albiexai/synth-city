@@ -43,7 +43,10 @@ type projection struct {
 		SlotID int64 `json:"slot_id"`
 		Name   *string
 	}
-	Waiting *struct{ Actor, Summary *string }
+	Waiting *struct {
+		Actor, Summary *string
+		Reason         string `json:"reason_code"`
+	}
 	Session struct{ State *string }
 }
 
@@ -86,6 +89,7 @@ func (p projection) work() (Work, error) {
 		}
 		w.Actor = Plain(*p.Waiting.Actor)
 		w.Waiting = Plain(*p.Waiting.Summary)
+		w.Reason = Plain(p.Waiting.Reason)
 	}
 	return w, nil
 }

@@ -984,11 +984,12 @@ export function AgentTeamsPage() {
   const admin = useTeamAction('admin')
   const anyUser = useTeamAction('any_user')
 
-  const withOperatorToken = async <Result,>(action: (credential: DirectorCredential) => Promise<Result>, reason = DEFAULT_TOKEN_REASON, permission?: Pick<ReturnType<typeof useTeamAction>, 'assertAllowed'>): Promise<Result> => {
+  // ``usesSelectedTeam`` is false only for an action that a change of the selected team cannot make stale.
+  const withOperatorToken = async <Result,>(action: (credential: DirectorCredential) => Promise<Result>, reason = DEFAULT_TOKEN_REASON, permission?: Pick<ReturnType<typeof useTeamAction>, 'assertAllowed'>, usesSelectedTeam = true): Promise<Result> => {
     const generation = teamContextGenerationRef.current
     const targetId = currentTeamIdRef.current
     const assertCurrentContext = () => {
-      if (generation !== teamContextGenerationRef.current || targetId !== currentTeamIdRef.current) {
+      if (usesSelectedTeam && (generation !== teamContextGenerationRef.current || targetId !== currentTeamIdRef.current)) {
         throw new Error('Team context changed. Review the current team again.')
       }
     }
@@ -1221,10 +1222,12 @@ export function AgentTeamsPage() {
             description: input.description,
             created_by: 'deck-ui',
             slots: [],
-          }, token), undefined, anyUser)
+          }, token), undefined, anyUser, false)
       setPresets((current) => [created, ...current])
       setSelectedPresetId(created.id)
       toast.success('Team created')
+      // A list read from before the save does not hold the new team. A new read replaces it.
+      if (loading) void loadPresets()
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Failed to create team')
       throw error

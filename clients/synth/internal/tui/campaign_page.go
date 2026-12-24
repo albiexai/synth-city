@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -151,6 +152,165 @@ func sides(p ink, left string, width int, style lipgloss.Style, choices ...strin
 	return clip(left, width)
 }
 
+// workStatus words the controller's reason for an item's wait. It states
+// nothing that the code does not: another code keeps the controller's sentence.
+func workStatus(w factory.Work) (short, long string, style lipgloss.Style) {
+	switch w.Reason {
+	case "changes_requested":
+		return "changes", "Changes asked in review", alert
+	case "checks_running":
+		return "checks", "Checks running", review
+	case "checks_failing":
+		return "checks", "A check failed", alert
+	case "required_check_missing", "required_check_unsuccessful", "required_checks_inconclusive":
+		return "checks", "Checks not passed yet", review
+	case "work_assigned":
+		return "building", "Building", accent
+	case "pr_draft":
+		return "draft", "The PR is a draft", quiet
+	case "verifier_acceptance_missing", "verifier_acceptance_not_current", "head_changed_since_acceptance",
+		"independent_acceptance_required", "independent_review_hold", "human_review":
+		return "review", "Waiting for review", review
+	}
+	return plain(w.Category), cmp.Or(plain(w.Waiting), plain(w.Category)), quiet
+}
+
+// underWayItems is each item in one line, or in two where the pane is one of two
+// columns. The owner is the first word of its name.
+func underWayItems(work []factory.Work, p ink, two bool) [][]string {
+	owners := make([]string, len(work))
+	wide := 0
+	for i, w := range work {
+		if words := strings.Fields(plain(w.Owner)); len(words) > 0 {
+			owners[i] = ansi.Truncate(words[0], 8, "…")
+		}
+		wide = max(wide, ansi.StringWidth(owners[i]))
+	}
+	var items [][]string
+	for i, w := range work {
+		short, long, style := workStatus(w)
+		head := " " + p.apply(accent, pad(owners[i], wide)) + "  "
+		title := plain(w.Title)
+		if !two {
+			items = append(items, []string{head + p.apply(style, pad(short, 8)) + "  " + title})
+			continue
+		}
+		if w.IssueNumber > 0 {
+			title = p.apply(link, workID(w.IssueNumber)) + "  " + title
+			if w.PR > 0 {
+				long += " · PR " + workID(w.PR)
+			} else {
+				long += " · no PR yet"
+			}
+		}
+		items = append(items, []string{head + title, strings.Repeat(" ", wide+3) + p.apply(style, long)})
+	}
+	return items
+}
+
+func nextItems(next []factory.QueuedIssue, p ink) [][]string {
+	var items [][]string
+	for _, q := range next {
+		line := " "
+		if q.Position > 0 {
+			line += fmt.Sprintf("%2d  ", q.Position)
+		}
+		if q.Number > 0 {
+			line += p.apply(link, workID(q.Number)) + "  "
+		}
+		items = append(items, []string{line + plain(q.Title)})
+	}
+	return items
+}
+
+// listPane is a pane just tall enough for its notes and items, within room
+// rows. A cut list keeps whole items and ends with the count that is left out.
+// There is no pane without room for one row.
+func listPane(p ink, title string, notes []string, items [][]string, total, width, room int) []string {
+	if room < 3 {
+		return nil
+	}
+	body, shown := notes, 0
+	for _, item := range items {
+		keep := 0
+		if shown+1 < total {
+			keep = 1 // the line that says how many more there are
+		}
+		if len(body)+len(item)+keep > room-2 {
+			break
+		}
+		body, shown = append(body, item...), shown+1
+	}
+	if shown < total && len(body) < room-2 {
+		body = append(body, p.apply(quiet, "     + "+strconv.Itoa(total-shown)+" more"))
+	}
+	return boxPane(p, title, "", body, width, min(room, len(body)+2), false)
+}
+
+// underWayPane is absent when the answer names no campaign to list.
+func underWayPane(s screen, p ink, two bool, width, room int) []string {
+	panel := s.campaigns
+	if panel.rows[0].ID == 0 {
+		return nil
+	}
+	title, known := "Under way", !panel.workRead.IsZero()
+	var notes []string
+	if known {
+		title += " · " + strconv.Itoa(panel.workTotal)
+	}
+	if err := panel.workErr; err != nil {
+		note := " Could not read the work list"
+		if known {
+			old := age(panel.workRead, s.Now)
+			unit := map[string]string{"s": "s", "m": "min", "h": "h"}[old.suffix]
+			note += " · read " + strconv.FormatInt(old.n, 10) + " " + unit + " ago"
+		}
+		notes = []string{p.apply(danger, note), p.apply(danger, " "+plain(err.Error()))}
+	} else if known && panel.workTotal == 0 {
+		notes = []string{p.apply(quiet, " No work is under way.")}
+	}
+	return listPane(p, title, notes, underWayItems(panel.work, p, two), panel.workTotal, width, room)
+}
+
+// nextPane is absent when the answer has no dispatch order.
+func nextPane(s screen, p ink, width, room int) []string {
+	next := s.campaigns.rows[0].Next
+	if next == nil {
+		return nil
+	}
+	var notes []string
+	if len(next) == 0 {
+		notes = []string{p.apply(quiet, " Nothing is queued.")}
+	}
+	return listPane(p, "Next · "+strconv.Itoa(len(next)), notes, nextItems(next, p), len(next), width, room)
+}
+
+// campaignLists puts Under way beside Next, or above it below narrowWidth.
+// Under way takes its room first.
+func campaignLists(s screen, p ink, width, room int) []string {
+	row := s.campaigns.rows[0]
+	two := width >= narrowWidth
+	if !two || row.ID == 0 || row.Next == nil {
+		under := underWayPane(s, p, two, width, room)
+		return append(under, nextPane(s, p, width, room-len(under))...)
+	}
+	leftWidth := width*3/5 - 1
+	left := underWayPane(s, p, true, leftWidth, room)
+	right := nextPane(s, p, width-leftWidth-1, room)
+	var lines []string
+	for i := range max(len(left), len(right)) {
+		l, r := "", ""
+		if i < len(left) {
+			l = left[i]
+		}
+		if i < len(right) {
+			r = right[i]
+		}
+		lines = append(lines, pad(l, leftWidth)+" "+r)
+	}
+	return lines
+}
+
 // campaignFreshness is the state and the age of the reading, long then short.
 func campaignFreshness(s screen) (long, short string, style lipgloss.Style) {
 	state, style := "● Live", ready
@@ -239,6 +399,7 @@ func renderCampaignPage(s screen, p ink) string {
 			body = append(body, " "+line)
 		}
 		lines = append(lines, boxPane(p, "Progress", "", body, w, min(room, len(body)+2), false)...)
+		lines = append(lines, campaignLists(s, p, w, h-len(lines)-1)...)
 	}
 	for len(lines) < h-1 {
 		lines = append(lines, "")

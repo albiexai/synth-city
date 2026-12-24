@@ -11,12 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The terminal client's campaign page lists the work.** An Under way pane shows each item's owner and what it waits for. A Next pane shows the dispatch order. The panes are side by side from 100 columns and stacked below that. A failed work list keeps the last rows and says how old they are. [#2883](https://github.com/albiexai/synth-city/issues/2883)
+- **`synth sign in` takes a one-time local code on the factory's own computer.** It needs a `localhost` or loopback server address and a terminal, and it does not show the code. The workboard panel still uses GitHub only. [#2645](https://github.com/albiexai/synth-city/issues/2645)
 - **The terminal client's campaign page has the board's pane layout.** With one campaign, `p` shows its name, its age and a Progress pane. Queued and not started issues are now two groups. A finish day appears from five deliveries, otherwise the page says why there is none. Several campaigns keep the list. [#2867](https://github.com/albiexai/synth-city/issues/2867)
 
 ### Fixed
 
 - **The web Supervisor terminal clears an old "Live output is unavailable" banner.** When live output returns, each open viewer gets the current screen and then the live output. A failed or cancelled attach no longer leaves the stream open without output. [#2588](https://github.com/albiexai/synth-city/issues/2588)
 - **Installation checks work with a `0710` agent home.** On a dedicated factory, the harness checks no longer report `unknown` when the controller can traverse the agent user's home but cannot list it. Operations health is no longer `degraded` for that reason alone. [#2613](https://github.com/albiexai/synth-city/issues/2613)
+- **A new team no longer looks unsaved while the Teams page is still loading.** The dialog closes, the new team stays in the list, and a second click can no longer create it twice. [#2904](https://github.com/albiexai/synth-city/issues/2904)
 
 ## [4.6.1] - 2026-12-22
 

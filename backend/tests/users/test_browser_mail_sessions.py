@@ -12,7 +12,9 @@ from sqlalchemy.dialects import postgresql
 
 from app.config import settings
 from app.database import _run_sqlite_compat_migrations
-from app.models.database import AgentTeamSlot, FactoryUser, MailExternalActor, MailMessage, MailReceipt, UserSession
+from app.models.database import (
+    AgentTeamPreset, AgentTeamSlot, FactoryUser, MailExternalActor, MailMessage, MailReceipt, UserSession,
+)
 from app.models.schemas import MailMessageCreate
 from app.services import external_agent_mail_service as external_mail
 from app.services import user_sessions
@@ -252,7 +254,8 @@ async def test_sign_out_during_a_wait_returns_no_message(answered_at, session_ma
     assert (response.status_code, response.json()) == (403, {"detail": "external_actor_credential_changed"})
 
 
-@pytest.mark.parametrize("change", ["signed out", "signed out and in again", "in again", "expired in the lock wait"])
+@pytest.mark.parametrize("change", [
+    "signed out", "signed out and in again", "in again", "expired in the lock wait", "revoked by an admin"])
 async def test_sign_out_before_a_send_stores_nothing(change, session_maker, monkeypatch):  # noqa: F811
     async def stored():
         async with session_maker() as db:
@@ -271,6 +274,9 @@ async def test_sign_out_before_a_send_stores_nothing(change, session_maker, monk
                         scope = await lock(*args)
                         patch.setattr(user_sessions, "_utc_now", lambda: datetime.utcnow() + timedelta(days=8))
                         return scope
+                    if change == "revoked by an admin":
+                        assert (await tab.person.post(f"{MAIL}/actors/{tab.id}/revoke")).status_code == 200
+                        return await lock(*args)
                     if change != "in again":
                         await tab.session()
                     if change != "signed out":
@@ -281,9 +287,54 @@ async def test_sign_out_before_a_send_stores_nothing(change, session_maker, monk
                 refused = await tab.mail("POST", f"{MAIL}/{path}", json={**message, **target})
             assert (refused.status_code, refused.json()) == (403, {"detail": "external_actor_send_forbidden"}), path
             assert await stored() == before
+            if change == "revoked by an admin":
+                assert (await tab.person.post(f"{MAIL}/actors/{tab.id}/restore")).status_code == 200
             await tab.sign_in_again()
             assert (await tab.mail("POST", f"{MAIL}/{path}", json={**message, **target})).status_code == 200, path
             before = await stored()
+
+
+@pytest.mark.parametrize("required", [True, False], ids=["sign-in required", "sign-in not required"])
+@pytest.mark.parametrize("sender", ["tab", "tool"])
+async def test_a_send_after_a_revoke_is_refused_only_with_required_sign_in(
+    sender, required, session_maker, monkeypatch,  # noqa: F811
+):
+    for name, value in {  # with the switch off, v4.6 signs in with these
+        "github_oauth_client_id": "synthetic-client", "github_oauth_client_secret": "synthetic-secret",
+        "operator_token": "synthetic-key", "synth_city_public_url": "https://factory.invalid",
+        "mail_capability_tokens_required": True, "signin_required": required,
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+    async with open_tab(session_maker, "github") as tab:
+        assert (await tab.ask()).status_code == 200
+        if sender == "tool":
+            async with session_maker() as db:
+                created = await service.create_actor(db, external_mail.MailExternalActorCreate(
+                    actor_key="fixture-supervisor", display_name="Fixture Supervisor"))
+            tab.token, tab.id = created.token, created.actor.id
+            async with session_maker.begin() as db:
+                (await db.get_one(AgentTeamPreset, TEAM_ID)).supervisor_actor_id = tab.id
+        lock = agent_mail_service.lock_actor_send_scope
+
+        async def send():
+            sent = await tab.mail("POST", f"{MAIL}/messages", json={
+                "recipient_member_id": tab.recipient, "body_markdown": "Hello"})
+            async with session_maker() as db:
+                return sent, await db.scalar(select(func.count()).where(MailMessage.kind == "message"))
+
+        async def revoked_after_the_entry_check(*args):
+            await tab.actor(revoked_at=datetime.utcnow())
+            return await lock(*args)
+
+        sent, messages = await send()
+        assert (sent.status_code, messages) == (200, 1)
+        monkeypatch.setattr(agent_mail_service, "lock_actor_send_scope", revoked_after_the_entry_check)
+        sent, messages = await send()
+        if required:
+            assert (sent.status_code, sent.json(), messages) == (403, {"detail": "external_actor_send_forbidden"}, 1)
+        else:
+            assert (sent.status_code, messages) == (200, 2)  # as in v4.6
+        assert not await tab.works()
 
 
 @pytest.mark.parametrize("other_call", ["new tab", "own rotate"])

@@ -1,11 +1,13 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -25,8 +27,168 @@ func campaignPageScreen(t *testing.T, w, h int) screen {
 	now := start.Add(9*time.Hour + 30*time.Minute)
 	row := factory.CampaignProgress{Team: factory.Team{ID: 1, Name: "release-team"}, Status: "active", Selector: "milestone:v4.7",
 		Done: 27, UnderWay: 5, Queued: 11, ToDo: 143, InScope: 175, Closed: 17, BacklogKnown: true, StartedAt: start, AsOf: now}
-	return screen{Width: w, Height: h, Host: "main factory", Now: now,
-		campaigns: &campaignPanel{rows: []factory.CampaignProgress{row}, lastGood: now.Add(-4 * time.Second)}}
+	row.ID = 7
+	for i, title := range []string{"[SI-A5b] Browser Mail follows the session", "[SI-A13a] Vite marks a browser on another computer",
+		"[CV-R3] Screen classifier for chat", "fix(dispatch): keep the workspace when the tmux launch times out",
+		"[DP-D4b2] Read and store pull outcomes", "Show Mail recovery guidance in the compact team row", "Plans: leave out finished plans",
+		"[DP-D7c2] Show failed unstarted reservations", "[SI-C0b2] Test the least caller", "[DP-D9] One reader", "[SI-B2] Upgrade notes"} {
+		row.Next = append(row.Next, factory.QueuedIssue{Position: int64(i + 1), Number: int64(2634 + 3*i), Title: title})
+	}
+	item := func(owner, reason string, issue, pr int64, title string) factory.Work {
+		return factory.Work{Owner: owner + " builder", Reason: reason, IssueNumber: issue, PR: pr, Title: title, Category: "active"}
+	}
+	work := []factory.Work{
+		item("B1", "changes_requested", 2633, 2858, "[SI-A5a] Terminals follow the session"),
+		item("B3", "checks_running", 2632, 2863, "[SI-A4a] The one-time code: issue and redeem"),
+		item("B4", "work_assigned", 2680, 0, "[DP-C3a] One partition and one membership rule"),
+		item("B2", "checks_running", 2695, 2853, "[DP-D7b] Decide what existing items had started"),
+		item("B5", "independent_acceptance_required", 2797, 2861, "CI: use the test selection in the backend workflow, with a fuller name"),
+	}
+	return screen{Width: w, Height: h, Host: "main factory", Now: now, campaigns: &campaignPanel{rows: []factory.CampaignProgress{row},
+		lastGood: now.Add(-4 * time.Second), work: work, workTotal: 5, workOf: 7, workRead: now.Add(-4 * time.Second)}}
+}
+
+// workLists is a factory that has one page of work for each category.
+type workLists struct {
+	*script
+	pages map[string]factory.Page
+	err   error
+}
+
+func (l *workLists) List(_ context.Context, q factory.Query) (factory.Page, error) {
+	l.queries = append(l.queries, q)
+	return l.pages[q.Category], l.err
+}
+
+func TestCampaignPageReadsTheActiveAndReviewListsOfTheCampaign(t *testing.T) {
+	m, c := testModel(t, 0)
+	work := func(n int64, title string) factory.Page {
+		return factory.Page{Total: 1, Items: []factory.Work{{IssueNumber: n, Title: title, Category: "active"}}}
+	}
+	lists := &workLists{script: c, pages: map[string]factory.Page{"active": work(11, "Built now"), "review": work(12, "In review")}}
+	m.client = lists
+	row := factory.CampaignProgress{Team: factory.Team{ID: 1}, ID: 7, Status: "active", Done: 27, BacklogKnown: true,
+		Next: []factory.QueuedIssue{{Position: 1, Number: 13, Title: "Waits"}}}
+	now := epoch
+	read := func(key string) string {
+		c.progress = []factory.CampaignProgress{row}
+		m.receiveCampaigns(m.key(key, now)().(campaignResult), now)
+		return renderCampaigns(screen{Width: 120, Height: 30, Now: now.Add(time.Minute), campaigns: m.campaigns}, false)
+	}
+	has := func(v string, want, avoid []string) {
+		t.Helper()
+		for _, text := range want {
+			if !strings.Contains(v, text) {
+				t.Errorf("missing %q:\n%s", text, v)
+			}
+		}
+		for _, text := range avoid {
+			if strings.Contains(v, text) {
+				t.Errorf("unexpected %q:\n%s", text, v)
+			}
+		}
+	}
+	has(read("p"), []string{"Under way · 2", "#11  Built now", "#12  In review", "Next · 1", "#13  Waits"}, []string{"Could not read"})
+	if want := []factory.Query{{Campaign: 7, Category: "active"}, {Campaign: 7, Category: "review"}}; !reflect.DeepEqual(c.queries, want) {
+		t.Errorf("queries %+v", c.queries)
+	}
+	// A failed list keeps the summary, the other pane and its own old rows.
+	now, lists.err = epoch.Add(time.Minute), errors.New("list timed out")
+	has(read("r"), []string{"Could not read the work list · read 2 min ago", "list timed out", "Built now", "#13  Waits", "of 27 issues", "● Live"}, nil)
+	// The rows of one campaign are never shown for another.
+	row.ID = 8
+	has(read("r"), []string{"Could not read the work list", "list timed out"}, []string{"Built now", "Under way ·", "read 2 min ago"})
+	// An older answer names neither, so neither pane is there and nothing is read for it.
+	row.ID, row.Next, lists.err, c.queries = 0, nil, nil, nil
+	has(read("r"), []string{"of 27 issues"}, []string{"Under way ·", "╭ Under way", "Next"})
+	if len(c.queries) != 0 {
+		t.Errorf("read without a campaign id: %+v", c.queries)
+	}
+	// Empty lists are known to be empty.
+	row.ID, row.Next, lists.pages = 9, []factory.QueuedIssue{}, nil
+	has(read("r"), []string{"Under way · 0", "No work is under way.", "Next · 0", "Nothing is queued."}, nil)
+}
+
+// The word for an item comes from the controller's reason code. A code with no word keeps the controller's sentence.
+func TestCampaignPageWordsOnlyWhatTheControllerStates(t *testing.T) {
+	for reason, want := range map[string][2]string{
+		"changes_requested":           {"changes", "Changes asked in review"},
+		"checks_running":              {"checks", "Checks running"},
+		"checks_failing":              {"checks", "A check failed"},
+		"required_check_unsuccessful": {"checks", "Checks not passed yet"},
+		"work_assigned":               {"building", "Building"},
+		"pr_draft":                    {"draft", "The PR is a draft"},
+		"verifier_acceptance_missing": {"review", "Waiting for review"},
+		"owner_ack_required":          {"active", "Said by the controller"},
+	} {
+		s := campaignPageScreen(t, 120, 30)
+		s.campaigns.work = []factory.Work{{Owner: "B7 builder", IssueNumber: 5, Title: "Item", Category: "active", Reason: reason, Waiting: "Said by the controller"}}
+		s.campaigns.workTotal = 1
+		if v := render(s); !strings.Contains(v, "B7  #5  Item") || !strings.Contains(v, want[1]+" · no PR yet") {
+			t.Errorf("%s wide:\n%s", reason, v)
+		}
+		s.Width = 80
+		if v := render(s); !strings.Contains(v, fmt.Sprintf("B7  %-8s  Item", want[0])) {
+			t.Errorf("%s narrow:\n%s", reason, v)
+		}
+	}
+}
+
+// Progress comes first, then Under way, then Next. A cut list counts what it left out.
+func TestCampaignPageCutsListsAndKeepsTheOrderOfImportance(t *testing.T) {
+	for _, tc := range []struct {
+		w, h, total int
+		want, avoid []string
+	}{
+		{80, 24, 5, []string{"Under way · 5", "Next · 11", "+ 6 more"}, nil},
+		{80, 24, 60, []string{"Under way · 60", "+ 55 more"}, nil},
+		{80, 13, 5, []string{"Under way · 5", "+ 4 more"}, []string{"Next"}},
+		{80, 11, 5, []string{"Progress"}, []string{"Under way", "Next"}}, // two rows are too few for a pane
+		{120, 16, 5, []string{"#2633", "Changes asked in review", "#2632", "Checks running", "+ 3 more", "+ 7 more"}, []string{"#2680"}},
+	} {
+		s := campaignPageScreen(t, tc.w, tc.h)
+		s.campaigns.workTotal = tc.total
+		v := render(s)
+		for _, text := range tc.want {
+			if !strings.Contains(v, text) {
+				t.Errorf("%dx%d: missing %q:\n%s", tc.w, tc.h, text, v)
+			}
+		}
+		for _, text := range tc.avoid {
+			if strings.Contains(v, text) {
+				t.Errorf("%dx%d: unexpected %q:\n%s", tc.w, tc.h, text, v)
+			}
+		}
+	}
+}
+
+func TestCampaignPageShowsTheFrozenStateAndTheTeamNameAndWakesForItsAge(t *testing.T) {
+	m, c := testModel(t, 0)
+	m.teamName, m.width, m.height = "clients team", 120, 30
+	c.progress = []factory.CampaignProgress{{Team: factory.Team{ID: 42, Name: "Team #42"}, Status: "active"}}
+	m.receiveCampaigns(m.key("p", epoch)().(campaignResult), epoch)
+	if v := m.view(); !strings.Contains(v, "clients team") {
+		t.Errorf("no team name:\n%s", v)
+	}
+	if m.schedule(epoch); m.wakeAt.IsZero() || m.wakeAt.After(epoch.Add(time.Second)) {
+		t.Errorf("wakes at %v, not when the age changes", m.wakeAt.Sub(epoch))
+	}
+	m.frozen = true
+	if v := m.view(); !strings.Contains(v, "Frozen · read") || strings.Contains(v, "● Live") {
+		t.Errorf("not shown as frozen:\n%s", v)
+	}
+}
+
+func TestCampaignPageNeverShowsAnotherTeamsPageForATeamItCannotRead(t *testing.T) {
+	m, c := testModel(t, 0)
+	m.width, m.height = 120, 30
+	c.progress = []factory.CampaignProgress{{Team: factory.Team{ID: 1, Name: "first-team"}, Status: "active", Done: 27, BacklogKnown: true}}
+	m.receiveCampaigns(m.key("p", epoch)().(campaignResult), epoch)
+	c.progress = []factory.CampaignProgress{{Team: factory.Team{ID: 2, Name: "second-team"}, Err: errors.New("summary timed out")}}
+	m.receiveCampaigns(m.key("r", epoch)().(campaignResult), epoch)
+	if v := m.view(); !strings.Contains(v, "second-team") || !strings.Contains(v, "summary timed out") || strings.Contains(v, "of 27 issues") {
+		t.Errorf("the team that cannot be read is not in the list:\n%s", v)
+	}
 }
 
 func TestCampaignPageGoldens(t *testing.T) {
@@ -120,6 +282,9 @@ func TestCampaignPageFitsEverySizeAndNeutralizesText(t *testing.T) {
 	s.campaigns.team = 1
 	s.campaigns.err = errors.New(hostile)
 	s.campaigns.rows[0].Selector = "milestone:" + hostile
+	s.campaigns.workErr = errors.New(hostile)
+	s.campaigns.work[0].Title, s.campaigns.work[0].Owner, s.campaigns.work[0].Reason, s.campaigns.work[0].Waiting = hostile, hostile, "", hostile
+	s.campaigns.rows[0].Next[0].Title = hostile
 	for w := 20; w <= 200; w++ {
 		for h := 5; h <= 60; h++ {
 			s.Width, s.Height = w, h

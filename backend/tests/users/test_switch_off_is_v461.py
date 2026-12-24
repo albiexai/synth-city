@@ -60,6 +60,7 @@ SIGNIN_CHECKS = {
     "signin.configured", "signin.allowlist", "users.operator_key_present", "secrets.operator_key_file",
     "permissions.tmux_socket_reachable",
 }
+NEW_CHECKS = {"signin.local_not_public"}  # v4.7 (SI-A15). They give no row.
 PAUSE, MEMBER, ACTORS = "/agent-teams/presets/1/dispatch-pause", "/agent-mail/members/1", "/external/agent-mail/actors"
 SEND, CLAIM = "/external/agent-mail/messages", "/users/bootstrap/claim"
 TICKET = "/agent-bridge/token?target=deck:0.0&purpose="
@@ -223,7 +224,8 @@ async def _signin_checks(sessions, folder, mode):
         install_root=folder, state_dir=folder, work_root=folder, controller_unit=None, tmux_unit=None, wsl=False,
     )
     context = CheckContext(LayoutResult(layout, "file", None, []), settings, datetime.now(UTC), sessions, True)
-    results = [result for check in registered_checks() if check.id in SIGNIN_CHECKS for result in await check.run(context)]
+    selected = [check for check in registered_checks() if check.id in SIGNIN_CHECKS | NEW_CHECKS]
+    results = [result for check in selected for result in await check.run(context)]
     assert {result.id for result in results} == SIGNIN_CHECKS
     body = [result.model_dump(mode="json", exclude={"area", "checked_at"}) for result in results]
     for result in body:

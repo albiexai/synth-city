@@ -66,7 +66,7 @@ func TestReadWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Work{ID: 124, TeamID: 2, OwnerSlotID: 4, GitHubOwner: "fixture", GitHubRepo: "shared", IssueNumber: 124, Title: "Fixture issue 124", Category: "active", Team: "Fixture team 2", Repository: "fixture/shared", Owner: "Owner", Waiting: "No verification head is recorded yet.", Actor: "unknown", Status: "verifying", Session: "bound"}
+	want := Work{ID: 124, TeamID: 2, OwnerSlotID: 4, GitHubOwner: "fixture", GitHubRepo: "shared", IssueNumber: 124, Title: "Fixture issue 124", Category: "active", Team: "Fixture team 2", Repository: "fixture/shared", Owner: "Owner", Waiting: "No verification head is recorded yet.", Actor: "unknown", Reason: "no_head_recorded", Status: "verifying", Session: "bound"}
 	if len(p.Items) != 1 || p.Items[0] != want || p.Counts["active"] != 24 || p.Total != 24 || p.NextCursor == "" || !bytes.Equal(p.Raw, list) {
 		t.Fatal("wrong projected list or raw response")
 	}

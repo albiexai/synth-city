@@ -17,6 +17,7 @@ from app.database import Base, get_db
 from app.main import app, spa_not_found_exception_handler
 from app.config import Settings, settings
 from app.models.database import (
+    AgentPaneBinding,
     AgentTeamPreset,
     AgentTeamSlot,
     FactoryUser,
@@ -797,6 +798,8 @@ async def _dispatch_approval_fixture(db, provider="codex-cli"):
             bound_pane_proc_start=f"start-{position}",
         )
         db.add(session)
+        db.add(AgentPaneBinding(pane_pid=1000 + position, pane_proc_start=f"start-{position}",
+                                slot_id=slot.id, preset_id=preset.id))
         slots.append(slot)
         members.append(member)
         sessions.append(session)

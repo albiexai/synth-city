@@ -50,6 +50,7 @@ from app.services.request_locality import is_local_request
 from app.services.sqlite_busy_retry import SqliteBusyExhausted
 from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
 from app.services.supervisor_ownership import SupervisorOwnershipError, assign_owner, unowned_supervisors
+from app.services.user_sessions import required_signin
 
 from app.services.github_coordination_service import CoordinationError
 from app.services.github_issue_difficulty_service import set_issue_difficulty
@@ -146,7 +147,7 @@ async def create_external_actor(
     db: AsyncSession = Depends(get_db),
     write_context: dict = Depends(operator_write_context),
 ):
-    """Provision a tab for the verified user or register through the local operator path."""
+    """Provision a tab for the verified user, or register an outside tool: as a local admin, or with the operator key."""
     response.headers["Cache-Control"] = "no-store"
     try:
         principal = route_authority_identity(request)
@@ -154,7 +155,15 @@ async def create_external_actor(
             # Provisioning acquires the policy lock before rechecking the session.
             # Finish any authentication write before entering that transaction.
             await db.commit()
-            return await external_agent_mail_service.provision_browser_actor(
+            create = external_agent_mail_service.provision_browser_actor
+            if required_signin():
+                if not isinstance(actor_request.register_external, bool):
+                    raise HTTPException(status_code=422, detail="register_external_must_be_boolean")
+                if actor_request.register_external:
+                    if not is_local_request(request):
+                        raise HTTPException(status_code=403, detail="local_request_required")
+                    create = external_agent_mail_service.register_owned_actor
+            return await create(
                 db, actor_request, principal.user_id, principal.session_id, operator_audit_actor(write_context),
             )
         if not _is_loopback_request(request):

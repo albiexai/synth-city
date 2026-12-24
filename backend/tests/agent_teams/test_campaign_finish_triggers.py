@@ -18,6 +18,7 @@ from app.services import provider_upgrade
 from app.services.operations_health_service import CAMPAIGN_FINISH_POLL_FAILED, operations_health_service
 from app.models.schemas import MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
+from tests import auth_clients as callers
 from tests.agent_teams.test_campaign_asks import _answer, _ask, _supervisor_reply
 from tests.agent_teams.test_campaign_asks import team as team
 from tests.agent_teams.test_campaign_finish import path, start
@@ -27,7 +28,6 @@ from tests.agent_teams.test_campaign_record import db as db
 from tests.agent_teams.test_campaign_record import isolated_snapshot_state
 from tests.agent_teams.test_campaign_record import world as world
 from tests.agent_teams.test_campaign_snapshot import OPERATOR, _second_session
-from tests.test_audit_via import SESSION_TOKEN, _session
 from tests.test_test_instance import startup_calls  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
@@ -271,17 +271,17 @@ async def test_unproven_native_liveness_does_not_freeze(db, team, client, monkey
 
 
 @pytest.mark.invariant
-async def test_director_only_controls_and_repeat_freeze(db, team, client, tmp_path, live_member):
+async def test_director_only_controls_and_repeat_freeze(db, team, client, live_member):
     campaign = team.campaign
     assert (await start(client, campaign)).status_code == 200
-    await _session(db, tmp_path)
-    for method, suffix, body in (("PATCH", "/time-limit", {"duration_seconds": 60}),
-                                ("POST", "/freeze-now", {})):
-        assert (await client.request(method, path(campaign) + suffix, json=body,
-                                     headers={"X-Synth-City-Operator-Token": ""})).status_code == 401
-        refused = await client.request(method, path(campaign) + suffix, json=body,
-                                       headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
-        assert refused.status_code == 403 and "director_action_not_via_mail" in refused.text
+    async with callers.agent(main.app, db, slot_id=team.leader_slot.id) as agent:
+        agent_token = {"X-Synth-City-Session-Token": agent.headers["X-Synth-City-Session-Token"]}
+        for method, suffix, body in (("PATCH", "/time-limit", {"duration_seconds": 60}),
+                                    ("POST", "/freeze-now", {})):
+            assert (await client.request(method, path(campaign) + suffix, json=body,
+                                         headers={"X-Synth-City-Operator-Token": ""})).status_code == 401
+            refused = await client.request(method, path(campaign) + suffix, json=body, headers=agent_token)
+            assert refused.status_code == 403 and "director_action_not_via_mail" in refused.text
     assert await snapshots.latest(db, campaign.id) is None
     first = await client.post(path(campaign) + "/freeze-now")
     assert first.status_code == 200, first.text
