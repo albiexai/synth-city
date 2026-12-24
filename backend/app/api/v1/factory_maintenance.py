@@ -277,6 +277,8 @@ async def integration_outcome(preset_id: int, item_id: int, request: Integration
 
 async def read_merged_pull(db, scope, item):
     """Read the tracked PR fresh with the scope's own read access and verify it is this attempt's pull."""
+    if item.pr_number is None:  # every caller turns this into a clean refusal, before a token or pull read
+        raise ValueError("finalize_merged_pr_required")
     from app.services.github_approval_service import GithubApprovalError, github_approval_service
     from app.services.github_client import github_client
     from app.services.github_verification_service import github_verification_service as verification
