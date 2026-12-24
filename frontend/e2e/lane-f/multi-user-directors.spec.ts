@@ -137,6 +137,8 @@ async function createTeam(page: Page, name: string) {
   expect(credentialNames(response.request())).toEqual([sessionHeader])
   const team: { id: number; name: string } = await response.json()
   expect(team.name).toBe(name)
+  // An open dialog hides the rest of the page from the next step.
+  await expect(dialog).toBeHidden()
   return team.id
 }
 
