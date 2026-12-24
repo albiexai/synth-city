@@ -143,7 +143,7 @@ async def _reserve_start(db: AsyncSession, handle_hash: str, client: DeviceClien
         now = _utc_now()
         await db.execute(delete(SigninAttempt).where(SigninAttempt.expires_at <= now))
         count = await db.scalar(select(func.count()).select_from(SigninAttempt).where(
-            SigninAttempt.consumed_at.is_(None),
+            SigninAttempt.flow.in_(_DEVICE_CLIENTS), SigninAttempt.consumed_at.is_(None),
         ))
         if count < _MAX_ATTEMPTS:
             db.add(SigninAttempt(
