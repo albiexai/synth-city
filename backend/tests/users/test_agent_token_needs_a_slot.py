@@ -1,7 +1,7 @@
 """SI-A18 (#2641): with sign-in required, an agent's Mail token needs a current team, a slot, and a pane of that slot."""
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import delete, select, update
+from sqlalchemy import select, update
 
 from app.api.v1.deps import operator_write_context, require_current_mail_session
 from app.config import settings
@@ -39,12 +39,16 @@ async def _slot_of_another_team(db):
     await db.execute(update(AgentTeamSlot).where(AgentTeamSlot.id == SLOT_ID).values(preset_id=OTHER_TEAM))
 
 
-async def _pane_without_a_binding(db):
-    await db.execute(delete(AgentPaneBinding))
+async def _binding_of_another_process(db):
+    await db.execute(update(AgentPaneBinding).values(pane_pid=1))
+
+
+async def _binding_of_an_earlier_process_with_this_id(db):
+    await db.execute(update(AgentPaneBinding).values(pane_proc_start="earlier"))
 
 
 STATES = [_registered_before_the_upgrade, _slot_deleted, _pane_of_another_slot, _pane_of_another_team,
-          _slot_of_another_team, _pane_without_a_binding]
+          _slot_of_another_team, _binding_of_another_process, _binding_of_an_earlier_process_with_this_id]
 
 
 async def _add_another_slot(db):
