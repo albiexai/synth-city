@@ -1,11 +1,26 @@
-"""#2676: one reading of what a campaign selects in one repository.
+"""#2676 and #2798: one reading of what a campaign selects in one repository, and its stored copy.
 
-The real GitHub client reads a fake transport.
+The real GitHub client reads a fake transport, and the readings are stored in a database file.
+
+The two-session case also runs on PostgreSQL. It is opt-in: set SYNTH_CITY_TEST_POSTGRES_URL to an isolated,
+disposable database (postgresql+asyncpg://...). Hosted CI has no PostgreSQL server, so it skips that case.
 """
+import os
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
 import httpx
 import pytest
+import pytest_asyncio
+from sqlalchemy import text, update
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.database import Base
+from app.models.database import AgentTeamPreset, Campaign, TeamGithubScope
 from app.services import campaign_reading_service as readings
+from app.services import campaign_record_service as campaigns
+from app.services.factory_audit_service import context_key_for, derive_actor
 from app.services.github_client import GithubClient
 from app.services.github_rate_limit_service import GithubRateLimited
 
@@ -172,3 +187,275 @@ async def test_rate_limit_is_raised_to_the_caller():
 
     with pytest.raises(GithubRateLimited):
         await fetch(limited, target())
+
+
+T1 = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+T2 = T1 + timedelta(minutes=5)
+PARENT = "https://github.com/o/r/issues/1"
+
+
+@pytest_asyncio.fixture
+async def database(tmp_path):
+    """Opens a new engine on one database file each time, as a restarted controller does."""
+    engines = []
+
+    async def open_sessions():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'readings.db'}")
+        engines.append(engine)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        return async_sessionmaker(engine, expire_on_commit=False)
+
+    try:
+        yield open_sessions
+    finally:
+        for engine in engines:
+            await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db(database):
+    async with (await database())() as session:
+        yield session
+
+
+async def team(db, *, milestone="v4.7", parent=None, selector=None, name="team"):
+    preset = AgentTeamPreset(name=name, backlog_milestone=milestone, parent_issue_url=parent)
+    db.add(preset)
+    await db.flush()
+    scope = TeamGithubScope(preset_id=preset.id, repo_owner="o", repo_name="r", repo_path=f"/tmp/{name}")
+    db.add(scope)
+    await db.commit()
+    campaign = None
+    if selector is not None:
+        campaign = await campaigns.start(db, preset.id, selector, started_at=T1,
+                                         actor=derive_actor(actor_kind="operator"))
+    return preset, scope, campaign
+
+
+async def only_target(db, scope):
+    [found] = await readings.current_targets(db, [scope.id])
+    await db.commit()
+    return found
+
+
+async def stored(db, value):
+    reading = (await readings.load_readings(db, [value])).get((value.scope_id, value.campaign_key))
+    await db.commit()
+    return reading
+
+
+def complete(*numbers):
+    return readings.ReadingResult("complete", tuple(
+        readings.StoredIssue(n, f"Issue {n}", "open", None, (), "v4.7", None) for n in numbers), None)
+
+
+NOT_FOUND = readings.ReadingResult("not_found", None, "milestone 'v4.7'")
+FAILED = readings.ReadingResult("failed", None, None)
+
+
+@pytest.mark.asyncio
+async def test_complete_reading_survives_a_new_service_object(database):
+    github = Github([_issue(2, "delivery", state="closed", state_reason="completed",
+                            issue_dependencies_summary={"total_blocked_by": 3}), _issue(3)])
+    async with (await database())() as db:
+        preset, scope, _ = await team(db)
+        first = await only_target(db, scope)
+        assert await readings.store_result(db, first, await read(github, first), started_at=T1)
+
+    async with (await database())() as db:
+        reading = await stored(db, await only_target(db, scope))
+        # The next campaign has its own row, so the earlier reading stays.
+        await campaigns.start(db, preset.id, "milestone:v4.7", started_at=T2,
+                              actor=derive_actor(actor_kind="operator"))
+        assert await stored(db, await only_target(db, scope)) is None
+        assert await stored(db, first) == reading
+
+    assert (reading.outcome, reading.missing, reading.observed_at, reading.attempted_at) == ("complete", None, T1, T1)
+    assert reading.issues == (
+        readings.StoredIssue(2, "Issue 2", "closed", "completed", ("delivery",), "v4.7", 3),
+        readings.StoredIssue(3, "Issue 3", "open", None, (), "v4.7", None))
+
+
+@pytest.mark.asyncio
+async def test_older_reading_never_replaces_a_newer_one(db):
+    _, scope, _ = await team(db)
+    value = await only_target(db, scope)
+
+    assert await readings.store_result(db, value, complete(3), started_at=T2)
+    assert not await readings.store_result(db, value, complete(2), started_at=T1)
+
+    reading = await stored(db, value)
+    assert ([issue.number for issue in reading.issues], reading.observed_at, reading.attempted_at) == ([3], T2, T2)
+
+
+@pytest.mark.asyncio
+async def test_late_success_does_not_hide_a_newer_not_found(db):
+    _, scope, _ = await team(db)
+    value = await only_target(db, scope)
+
+    await readings.store_result(db, value, NOT_FOUND, started_at=T2)
+    await readings.store_result(db, value, complete(2), started_at=T1)
+
+    reading = await stored(db, value)
+    assert ([issue.number for issue in reading.issues], reading.observed_at) == ([2], T1)
+    assert (reading.outcome, reading.missing, reading.attempted_at) == ("not_found", "milestone 'v4.7'", T2)
+
+
+@pytest.mark.asyncio
+async def test_failed_reading_keeps_the_issues(db):
+    _, scope, _ = await team(db)
+    value = await only_target(db, scope)
+
+    await readings.store_result(db, value, complete(2), started_at=T1)
+    await readings.store_result(db, value, FAILED, started_at=T2)
+
+    reading = await stored(db, value)
+    assert ([issue.number for issue in reading.issues], reading.observed_at) == ([2], T1)
+    assert (reading.outcome, reading.attempted_at) == ("failed", T2)
+
+
+async def change_target(db, preset, scope, campaign, change):
+    if change == "milestone":
+        preset.backlog_milestone = "v4.8"
+    elif change == "excluded label":
+        await campaigns.adjust_selector(db, campaign.id, selector="milestone:v4.7 -label:later",
+                                        expected_selector="milestone:v4.7", actor=derive_actor(actor_kind="operator"))
+    elif change == "parent issue":
+        preset.parent_issue_url = PARENT
+    elif change == "repository":
+        scope.repo_name = "moved"
+    else:  # A campaign starts with the same selection that the team's backlog milestone had.
+        await campaigns.start(db, preset.id, "milestone:v4.7", started_at=T2,
+                              actor=derive_actor(actor_kind="operator"))
+    await db.commit()
+
+
+CHANGES = ["milestone", "excluded label", "parent issue", "repository"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [*CHANGES, "campaign started"])
+async def test_slow_reading_of_the_old_target_writes_nothing(db, change):
+    preset, scope, campaign = await team(db, selector="milestone:v4.7" if change == "excluded label" else None)
+    old = await only_target(db, scope)
+    await change_target(db, preset, scope, campaign, change)
+
+    assert not await readings.store_result(db, old, complete(2), started_at=T1)
+
+    assert await stored(db, old) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", CHANGES)
+async def test_reading_for_another_target_is_never_returned(db, change):
+    preset, scope, campaign = await team(db, selector="milestone:v4.7" if change == "excluded label" else None)
+    old = await only_target(db, scope)
+    await readings.store_result(db, old, complete(2), started_at=T2)
+    await change_target(db, preset, scope, campaign, change)
+    new = await only_target(db, scope)
+
+    assert await stored(db, new) is None
+    # The row of the other target is replaced as a whole, even by an earlier start without issues.
+    assert await readings.store_result(db, new, FAILED, started_at=T1)
+    reading = await stored(db, new)
+    assert (reading.issues, reading.observed_at, reading.attempted_at) == (None, None, T1)
+
+
+@pytest_asyncio.fixture(params=["sqlite", "postgresql"])
+async def two_sessions(request, tmp_path):
+    """Two session makers on one empty store. The second gives up at once on a lock that the first holds."""
+    if request.param == "sqlite":
+        url = f"sqlite+aiosqlite:///{tmp_path / 'locks.db'}"
+        engines = [create_async_engine(url), create_async_engine(url, connect_args={"timeout": 0.1})]
+        schema = None
+    else:
+        url = os.environ.get("SYNTH_CITY_TEST_POSTGRES_URL", "")
+        if not url:
+            pytest.skip("Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated PostgreSQL database")
+        schema = f"t2798_{uuid4().hex}"
+        admin = create_async_engine(url)
+        async with admin.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+        engines = [create_async_engine(url, connect_args={"server_settings": {"search_path": schema, **more}})
+                   for more in ({}, {"lock_timeout": "200"})]
+    try:
+        async with engines[0].begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        yield [async_sessionmaker(engine, expire_on_commit=False) for engine in engines]
+    finally:
+        for engine in engines:
+            await engine.dispose()
+        if schema:
+            async with admin.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+            await admin.dispose()
+
+
+async def select_milestone(db, campaign_id, title):
+    await db.execute(update(Campaign).where(Campaign.id == campaign_id).values(selector=f"milestone:{title}"))
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_the_target_cannot_change_between_its_check_and_the_write(two_sessions, monkeypatch):
+    first, second = two_sessions
+    async with first() as db, second() as other:
+        preset, scope, _ = await team(db)
+        # The row only: ``campaigns.start`` also writes an audit event that PostgreSQL refuses today.
+        campaign = Campaign(preset_id=preset.id, team_context_key=await context_key_for(db, "team", preset.id),
+                            selector="milestone:v4.7", started_at=datetime(2026, 12, 1, 10))
+        db.add(campaign)
+        await db.commit()
+        preset_id, scope_id, campaign_id = preset.id, scope.id, campaign.id
+        value = await only_target(db, scope)
+        # Every row that the target comes from: the team, its campaign and the scope.
+        writes = [
+            update(AgentTeamPreset).where(AgentTeamPreset.id == preset_id).values(parent_issue_url=PARENT),
+            update(Campaign).where(Campaign.id == campaign_id).values(selector="milestone:v4.8"),
+            update(TeamGithubScope).where(TeamGithubScope.id == scope_id).values(repo_name="moved"),
+        ]
+        check, refused = readings.current_targets, []
+
+        async def change_after_the_check(session, scope_ids=None):
+            found = await check(session, scope_ids)
+            for write in writes:
+                try:
+                    await other.execute(write)
+                    await other.commit()
+                except DBAPIError:
+                    refused.append(write.table.name)
+                    await other.rollback()
+            return found
+
+        monkeypatch.setattr(readings, "current_targets", change_after_the_check)
+        assert await readings.store_result(db, value, complete(2), started_at=T1)
+        monkeypatch.setattr(readings, "current_targets", check)
+
+        # A change that is committed before the comparison keeps the last complete reading.
+        await select_milestone(db, campaign_id, "v4.8")
+        later = await only_target(db, scope)
+        await select_milestone(db, campaign_id, "v4.7")
+        assert not await readings.store_result(db, later, FAILED, started_at=T2)
+        assert [issue.number for issue in (await stored(db, value)).issues] == [2]
+
+    assert refused == ["agent_team_presets", "campaigns", "team_github_scopes"]
+
+
+@pytest.mark.asyncio
+async def test_each_scope_that_selects_something_has_a_target(db):
+    _, plain, _ = await team(db, name="plain")
+    _, chosen, campaign = await team(db, name="chosen", selector="label:delivery -label:later")
+    _, local, _ = await team(db, name="local", milestone=None, parent=PARENT)
+    # A parent in another repository has no milestone here. Its reading fails; the scope does not disappear.
+    _, foreign, _ = await team(db, name="foreign", milestone=None, parent="https://github.com/Other/Repo/issues/1")
+    await team(db, name="nothing", milestone=None)
+
+    found = await readings.current_targets(db)
+
+    assert [(value.scope_id, value.campaign_key, value.selector, value.parent) for value in found] == [
+        (plain.id, 0, "milestone:v4.7", None),
+        (chosen.id, campaign.id, "label:delivery -label:later", None),
+        (local.id, 0, "", ("o/r", 1)),
+        (foreign.id, 0, "", ("other/repo", 1)),
+    ]
