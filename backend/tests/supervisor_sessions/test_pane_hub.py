@@ -728,15 +728,24 @@ async def test_pane_lost_during_attach_removes_the_new_stream(harness, layout):
     assert not list(layout.supervisor_stream_dir.iterdir())
 
 
-async def test_pane_lost_during_attach_closes_the_hub_when_stream_cleanup_fails(harness, layout, monkeypatch):
+@pytest.mark.parametrize(("target", "method", "failure"), [
+    ("_Stream", "close", OSError),
+    ("_Pane", "stop_pipe", asyncio.CancelledError),
+])
+async def test_pane_lost_during_attach_closes_the_hub_when_stream_cleanup_fails(
+    harness, layout, monkeypatch, target, method, failure,
+):
     first = await _refused_viewer(harness, layout)
 
-    def fail(*args):
-        raise OSError("fixture cleanup failure")
+    async def lost(*args):
+        raise pane_hub.PaneGone(pane_hub.PANE_GONE_REASON)
 
-    monkeypatch.setattr(pane_hub, "_remove_session", fail)
-    harness.tmux.exit_code = 1
-    with pytest.raises(OSError, match="fixture cleanup failure"):
+    def fail(*args):
+        raise failure("fixture cleanup failure")
+
+    monkeypatch.setattr(pane_hub._Pane, "replace_pipe", lost)
+    monkeypatch.setattr(getattr(pane_hub, target), method, fail)
+    with pytest.raises(failure, match="fixture cleanup failure"):
         await harness.hub.subscribe("second")
     assert await receive(first) == {"type": "closed", "code": 4404, "reason": pane_hub.PANE_GONE_REASON}
     harness.release.assert_awaited_once()
