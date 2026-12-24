@@ -232,8 +232,11 @@ async def _signin_checks(sessions, folder, mode):
     return body
 
 
-async def _ask_everything(monkeypatch, folder, configuration):
-    """Send every request to the real app on a new database. Return {request: answer} and v4.6.1's column names."""
+async def _ask_everything(monkeypatch, folder, configuration, transport=None):
+    """Send every request to the real app on a new database, in this process or over ``transport``.
+
+    Return {request: answer} and v4.6.1's column names.
+    """
     path = folder / "factory.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
     event.listen(engine.sync_engine, "connect", lambda connection, _: configure_sqlite_connection(connection))
@@ -245,7 +248,7 @@ async def _ask_everything(monkeypatch, folder, configuration):
             await install_factory_instance(connection)
         session_tokens = await _seed(sessions)
         _isolate(monkeypatch, sessions, folder, configuration)
-        transport = httpx.ASGITransport(app=app)
+        transport = transport or httpx.ASGITransport(app=app)
         with _forbid_external_effects():
             async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
                 before = _rows(path)
