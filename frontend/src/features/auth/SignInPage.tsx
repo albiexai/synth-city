@@ -5,9 +5,11 @@ import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { ApiHttpError, apiErrorMessage, endSession, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
 import { isBlocked, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
+import { loadPage } from '@/lib/pageLoad'
 import { fetchMe, sameOriginPath, startWebSignin } from './api'
+import { ContinueAs } from './ContinueAs'
 import { LocalSignIn, type LocalSignInHandle } from './LocalSignIn'
-import { goAsNewPerson, refreshCredentials, useAuthState } from './useSession'
+import { goAsNewPerson, refreshCredentials, useAuthState, useTabOnlyPath } from './useSession'
 
 // #2088 (S2-d1): the sign-in page (mockups sign-in.html, sign-in-phone.html and sign-in-states.html). It names the
 // product only, never the factory (R13).
@@ -74,10 +76,22 @@ function subscribeSigningOut(listener: () => void): () => void {
   return () => window.removeEventListener(SIGNING_OUT_EVENT, listener)
 }
 
-/** The pages, or only this message when the browser refused a change of the stored sign-in (#2643). Nothing here ends that state. */
+/** The pages, or only a message: the browser refused a change of the stored sign-in (#2643), which nothing here ends, or it kept a new one from the other tabs. */
 export function UnlessBlocked({ children }: { children: ReactNode }) {
   const blocked = useSyncExternalStore(subscribePage, isBlocked, () => false)
-  return blocked ? <Blocked /> : children
+  const tabOnlyPath = useTabOnlyPath()
+  return blocked ? <Blocked /> : tabOnlyPath !== null ? <ThisTabOnly path={tabOnlyPath} /> : children
+}
+function ThisTabOnly({ path }: { path: string }) {
+  return (
+    <main className="flex min-h-dvh items-center justify-center bg-background px-4 text-foreground">
+      <div role="alert" className="w-full space-y-3 sm:max-w-105">
+        <h1 className="text-xl font-bold">Signed in for this tab only</h1>
+        <p className="text-sm text-muted-foreground">The browser did not let this page keep you signed in on this computer. Other tabs do not use this sign-in, and it ends here when you close the tab.</p>
+        <Button className={signInAction} onClick={() => loadPage(path)}>Continue</Button>
+      </div>
+    </main>
+  )
 }
 function Blocked() {
   const session = useSyncExternalStore(subscribePage, sessionToRevoke, () => null)
@@ -180,6 +194,7 @@ export function SignInPage() {
               <p className="mt-1.5 text-sm text-muted-foreground">Use the GitHub account an admin added for you.</p>
             )}
           </div>
+          {!signingOut && <ContinueAs onContinue={() => { localSignIn.current?.cancel(); goAsNewPerson(returnTo, navigate) }} />}
           <LocalSignIn ref={localSignIn} returnTo={returnTo} signingOut={signingOut} />
           {status && !withGitHub && !local && <p className="text-sm">This address needs GitHub sign-in or an SSH tunnel.</p>}
           {!status && statusFailed && <p role="alert" className="text-sm text-destructive">The factory did not answer. Reload the page to try again.</p>}

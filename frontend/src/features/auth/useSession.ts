@@ -2,7 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { type NavigateFunction, useLocation, useNavigate } from 'react-router-dom'
 import { clearOperatorToken, getOperatorToken, subscribeOperatorToken } from '@/features/agent-teams/operatorAuth'
 import {
-  ApiHttpError, clearUserSession, getUserSession, setSigninEnabled, signedIn, SIGNIN_REQUIRED_EVENT, signOutRunning, stopSending,
+  ApiHttpError, clearUserSession, getUserSession, setSigninEnabled, signedIn, signedInForAllTabs, SIGNIN_REQUIRED_EVENT, signOutRunning, stopSending,
 } from '@/lib/api'
 import { storedCredential } from '@/lib/authHeaders'
 import { isBlocked, loadsWhenRestored, mightShare, offerRemembered, rememberedChanged, resetPage } from '@/lib/pageCredential'
@@ -19,6 +19,8 @@ type AuthState = {
   status: AuthStatus | null; me: UserIdentity | null; session: boolean; key: boolean; credential: string | null; known: boolean
   statusFailed: boolean
   identityReadFinished: boolean
+  /** The page to open when the person has read that their sign-in is for this tab only (#2958). */
+  tabOnlyPath: string | null
 }
 
 function heldCredential(): string | null {
@@ -29,7 +31,7 @@ function heldCredential(): string | null {
 function initialState(): AuthState {
   return {
     status: null, me: null, session: getUserSession() !== null, key: getOperatorToken() !== null,
-    credential: heldCredential(), known: false, statusFailed: false, identityReadFinished: false,
+    credential: heldCredential(), known: false, statusFailed: false, identityReadFinished: false, tabOnlyPath: null,
   }
 }
 
@@ -50,12 +52,24 @@ export function refreshCredentials(): void {
   update({ session, key, credential, ...(credential !== state.credential ? { me: null, known: false, identityReadFinished: false } : {}) })
 }
 
-/** The last step of every way to sign in: open `path` as this person, and forget a Director key this tab had (R9). */
-export function finishSignin(session: string, path: string, navigate: NavigateFunction): void {
+/**
+ * The last step of every way to sign in: open `path` as this person, and forget a Director key this tab had (R9).
+ * `remember` keeps them signed in for all tabs of this browser, where the factory offers that.
+ */
+export function finishSignin(session: string, path: string, navigate: NavigateFunction, remember = false): void | Promise<void> {
+  if (remember && state.status?.remembered_sessions === true) return finishForAllTabs(session, path)
   clearOperatorToken()
   signedIn(session)
   refreshCredentials()
   goAsNewPerson(path, navigate)
+}
+
+async function finishForAllTabs(session: string, path: string): Promise<void> {
+  const kept = await signedInForAllTabs(session)
+  if (kept === 'unused' || kept === 'blocked') return
+  stopSending()
+  if (kept === 'tab') update({ tabOnlyPath: path })
+  else loadPage(path)
 }
 
 /**
@@ -202,6 +216,11 @@ export function useReadsHeld(): boolean {
 export function useSharedSessionPending(): boolean {
   // Only this answer, not the whole state: the layout must not be drawn again for every change of it.
   return useSyncExternalStore(subscribe, () => state.status === null && !state.statusFailed && mightShare(), () => false)
+}
+
+/** Set while the page says that the sign-in is for this tab only. */
+export function useTabOnlyPath(): string | null {
+  return useSyncExternalStore(subscribe, () => state.tabOnlyPath, () => null)
 }
 
 /** Only for tests: forget what an earlier render learnt. */
