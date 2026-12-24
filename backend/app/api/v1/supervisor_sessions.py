@@ -354,15 +354,9 @@ class _TerminalConnection:
     async def release(self, reason: writer.ReleaseReason) -> None:
         self.clear_writer()
         async with database.AsyncSessionLocal() as db:
-            # Find by connection identity too if a disconnect interrupted acquisition after its commit.
-            reservation_id = await db.scalar(select(SupervisorWriterReservation.id).where(
-                SupervisorWriterReservation.supervisor_session_id == self.session.id,
-                SupervisorWriterReservation.holder_ref == self.id,
-                SupervisorWriterReservation.released_at.is_(None),
-            ))
-            if reservation_id is not None:
-                await writer.release(db, reservation_id, holder_ref=self.id, reason=reason,
-                                     now=datetime.utcnow(), actor=self.actor)
+            # By connection identity: a disconnect can interrupt the acquisition after its commit.
+            await writer.release_ref(db, self.session.id, holder_ref=self.id, reason=reason, now=datetime.utcnow(),
+                                     actor=self.actor)
 
     async def check_access(self) -> bool:
         if self.ended.done():
@@ -387,15 +381,23 @@ class _TerminalConnection:
         if read_only:
             if self.reservation is not None:
                 await self.release("detach")
-        elif self.purpose == "type" and self.reservation is None and await self.check_access():
-            try:
+        elif self.purpose == "type" and self.reservation is None:
+            async def attempt() -> writer.Acquired | None:
+                if not await self.check_access():
+                    return None
                 async with database.AsyncSessionLocal() as db:
-                    acquired = await writer.acquire(
+                    return await writer.acquire(
                         db, session_id=self.session.id, holder_kind="emergency" if self.principal.emergency_key else "terminal",
                         holder_ref=self.id, user_id=self.principal.user_id, now=datetime.utcnow(), actor=self.actor,
                     )
+
+            try:
+                # Input that arrives during the wait stays in the socket and is applied afterwards.
+                acquired = await writer.wait_for_chat(attempt)
             except writer.WriterBusy as error:
                 self.offer({"type": "writer_busy", "holder": error.holder})
+                return
+            if acquired is None:
                 return
             self.reservation = acquired.reservation
             self.heartbeat_at = asyncio.get_running_loop().time() + writer.WRITER_HEARTBEAT_SECONDS
@@ -545,11 +547,14 @@ async def _paste_reservation(
     actor = audit.derive_actor(actor_kind="operator")
     holder_ref = uuid4().hex
     async with database.AsyncSessionLocal() as db:
-        with CancelScope(shield=True):
-            acquired = await writer.acquire(
-                db, session_id=session_id, holder_kind="paste", holder_ref=holder_ref, user_id=principal.user_id,
-                now=datetime.utcnow(), actor=actor,
-            )
+        async def attempt() -> writer.Acquired:
+            with CancelScope(shield=True):
+                return await writer.acquire(
+                    db, session_id=session_id, holder_kind="paste", holder_ref=holder_ref, user_id=principal.user_id,
+                    now=datetime.utcnow(), actor=actor,
+                )
+
+        acquired = await writer.wait_for_chat(attempt)
         try:
             _notify_displaced(acquired.displaced)
             yield acquired.reservation, None

@@ -1,5 +1,6 @@
 """Supervisor attachment routes with isolated storage, identities, and panes."""
 
+import asyncio
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -29,7 +30,8 @@ from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from tests.supervisor_sessions.test_pane_hub import FakeProbe, FakeTmux, layout
 from tests.supervisor_sessions.test_terminal_authority import ADMIN, BOTH, OWNER, PID, START, env, signin_config
 from tests.supervisor_sessions.test_terminal_route import (
-    PATH, connect, current_writers, headers, mobile_config, mode, terminal_client,
+    PATH, chat_takes_the_pane, connect, current_writers, during_the_wait, end_chat, headers, mobile_config, mode,
+    terminal_client,
 )
 from tests.test_agent_bridge_attachments import PNG_BYTES
 
@@ -277,6 +279,47 @@ async def test_paste_is_literal_and_releases_writer(env, terminal_client, attach
     async with env.sessions() as db:
         reservations = (await db.scalars(select(SupervisorWriterReservation))).all()
     assert [(row.holder_kind, row.release_reason) for row in reservations] == [("paste", "done")]
+
+
+async def test_attachment_waits_for_a_chat_holder(env, terminal_client, attachment_root, bound_pane, monkeypatch):
+    client, _ = terminal_client
+    identity = headers(env)
+    item = upload(client, identity).json()
+    await chat_takes_the_pane(env)
+
+    async def step():
+        assert bound_pane.transport.calls == []
+        await end_chat(env)
+
+    pauses = during_the_wait(monkeypatch, step)
+    response = client.post(f"{ATTACHMENTS}/{item['id']}/paste", headers=identity, json={"submit": True})
+    assert (response.status_code, len(pauses)) == (200, 1)
+    assert [data for _, data in bound_pane.transport.calls if data is not None] == [item["prompt_text"].encode()]
+    async with env.sessions() as db:
+        reservations = (await db.scalars(select(SupervisorWriterReservation))).all()
+    assert [(row.holder_kind, row.release_reason) for row in reservations] == [("chat", "done"), ("paste", "done")]
+
+
+async def test_a_cancelled_wait_leaves_no_reservation(env, monkeypatch):
+    await chat_takes_the_pane(env)
+    waiting = asyncio.Event()
+
+    async def step():
+        waiting.set()
+        await asyncio.Event().wait()
+
+    during_the_wait(monkeypatch, step)
+
+    async def paste():
+        async with routes._paste_reservation(1, TicketPrincipal(OWNER, env.session_ids[OWNER], False), None):
+            pytest.fail("The paste took the pane from a chat message")
+
+    task = asyncio.create_task(paste())
+    await asyncio.wait_for(waiting.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [row.holder_kind for row in await current_writers(env)] == ["chat"]
 
 
 async def test_invalid_paste_prompt_does_not_acquire_writer(env, terminal_client, attachment_root):
