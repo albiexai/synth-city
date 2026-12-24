@@ -12,7 +12,6 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.models.database import (
     FactoryUser, GithubWorkItem, MailExternalActor, MailMessage, MailReceipt, MailTeamMember, TeamGithubScope, UserSession,
 )
@@ -42,7 +41,7 @@ from app.services.team_directors_service import (
     retire_stale_browser_actors,
     serialize_policy_write,
 )
-from app.services.user_sessions import signin_enabled
+from app.services.user_sessions import SESSION_END_COLUMNS, session_has_ended, signin_enabled
 
 ACTOR_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{2,80}$")
 EXTERNAL_RATE_LIMIT_MAX_MESSAGES = 30
@@ -201,17 +200,19 @@ class ExternalAgentMailService:
             # One transaction serializes admission changes, reuse and capacity.
             await serialize_policy_write(db)
             now = datetime.utcnow()
-            admission = await db.scalar(
-                select(FactoryUser.browser_actor_admission)
+            session = (await db.execute(
+                select(FactoryUser.browser_actor_admission, *SESSION_END_COLUMNS)
                 .join(UserSession, UserSession.user_id == FactoryUser.id)
                 .where(
                     FactoryUser.id == user_id, FactoryUser.removed_at.is_(None),
-                    UserSession.id == session_id, UserSession.revoked_at.is_(None), UserSession.expires_at > now,
-                    UserSession.last_used_at >= now - timedelta(minutes=settings.user_session_idle_minutes),
+                    UserSession.id == session_id,
                 ).with_for_update(of=UserSession)
-            )
-            if admission is None:
+            )).one_or_none()
+            if session is None:
                 raise ExternalAgentMailCredentialError("user_session_invalid", 401)
+            if session_has_ended(session, now):
+                raise ExternalAgentMailCredentialError("user_session_invalid", 401)
+            admission = session.browser_actor_admission
             actor_key = f"browser-{hashlib.sha256(f'{user_id}:{admission}:{tab_key}'.encode()).hexdigest()}"
             actor = await db.scalar(select(MailExternalActor).where(
                 MailExternalActor.actor_key == actor_key,

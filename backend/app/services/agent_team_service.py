@@ -50,6 +50,7 @@ from app.models.schemas import (
 from app.services import agent_mail_install_service, opencode_version
 from app.services.agent_bridge.discovery import discover_agent_sessions
 from app.services.agent_bridge.spawn import spawn_session
+from app.services.session_recovery import recover_session
 from app.services.supervisor_sessions.tmux import is_supervisor_session
 from app.services.agent_config_client import (
     AgentConfigBusy, AgentConfigError, prepare_workspace_trust_via_helper, resolve_claude_checkout, uses_agent_config,
@@ -1270,6 +1271,7 @@ class AgentTeamService:
             return result
 
         prepared_trust: bool | None = None
+        spawned: dict[str, Any] = {}
         try:
             if prompt_override:
                 bootstrap_prompt = await self._bootstrap_prompt(
@@ -1291,6 +1293,8 @@ class AgentTeamService:
                 options = SpawnCommandOptions(**{**options.__dict__, "omp_plain_session_id": new_omp_session_id()})
             if uses_agent_config(slot.provider):
                 prepared_trust = await self._prepare_launch_workspace_trust(db, slot, options.directory)
+            # The launch row must outlive a rollback after the spawn, so that the running session stays on record.
+            await db.commit()
             spawned = spawn_session(
                 slot.provider,
                 options,
@@ -1351,6 +1355,7 @@ class AgentTeamService:
                 tmux_target=result.tmux_target,
             )
         except Exception as exc:
+            await recover_session(db, exc)
             result = AgentTeamLaunchResultItem(
                 slot_id=slot.id,
                 slot_name=slot.display_name,
@@ -1358,6 +1363,10 @@ class AgentTeamService:
                 status="failed",
                 provider=slot.provider,
                 repo_path=repo_path_override or slot.repo_path,
+                # A session that was spawned before the error is running. Its target makes the caller keep the lease.
+                session_name=spawned.get("session_name"),
+                tmux_target=spawned.get("tmux_target"),
+                pane_pid=spawned.get("pane_pid"),
                 block_code=(exc.code if isinstance(exc, AgentConfigError) else
                             exc.block_code if slot.provider == OMP_PROVIDER and isinstance(exc, ProviderLaunchError) else None),
                 error=str(exc),

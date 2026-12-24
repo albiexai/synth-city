@@ -993,7 +993,7 @@ async def test_browser_provisioning_refuses_a_session_invalidated_after_route_au
             if session_change == "expired":
                 session.expires_at = now - timedelta(seconds=1)
             else:
-                session.last_used_at = now - timedelta(minutes=settings.user_session_idle_minutes + 1)
+                session.last_used_at = now - timedelta(hours=12, minutes=1)
         await db.commit()
         return await provision(db, request, user_id, session_id, acting_user)
 

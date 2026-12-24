@@ -1,0 +1,11 @@
+# SI-C5b: Teams, files with their own app. Test files that still run with sign-in off. Paths are relative to backend/.
+tests/agent_teams/test_continuation_request_lock.py
+tests/agent_teams/test_end_stopped_work_item.py
+tests/agent_teams/test_factory_delivery_policy.py
+tests/agent_teams/test_github_work_progress.py
+tests/agent_teams/test_leader_recovery.py
+tests/agent_teams/test_merged_item_settlement.py
+tests/agent_teams/test_public_nonce_projection.py
+tests/agent_teams/test_summary_publication.py
+tests/agent_teams/test_terminal_revision_reconciliation.py
+tests/agent_teams/test_work_item_dispositions.py

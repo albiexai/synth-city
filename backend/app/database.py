@@ -1458,6 +1458,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("summary_published_at", "DATETIME"),
         ("summary_publish_claim_at", "DATETIME"),
         ("handoff_expires_at", "DATETIME"),
+        ("first_brief_at", "DATETIME"),
+        ("unstarted_attempt", "INTEGER"),
     ):
         if work_item_columns and column not in work_item_columns:
             await conn.execute(text(f"ALTER TABLE github_work_items ADD COLUMN {column} {definition}"))
@@ -1682,6 +1684,12 @@ async def _run_sqlite_compat_migrations(conn) -> None:
             "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_github_user_id ON factory_users (github_user_id)"
         ))
     await _sqlite_migrate_user_session_clients(conn)
+    # After the rebuild above, which copies the rows by column position.
+    session_columns = await _sqlite_columns(conn, "user_sessions")
+    if session_columns and "sign_in_method" not in session_columns:
+        await conn.execute(text("ALTER TABLE user_sessions ADD COLUMN sign_in_method VARCHAR NOT NULL DEFAULT 'github'"))
+    if session_columns and "remembered" not in session_columns:
+        await conn.execute(text("ALTER TABLE user_sessions ADD COLUMN remembered BOOLEAN NOT NULL DEFAULT 0"))
     await _sqlite_migrate_wait_repositories(conn)
     await _sqlite_migrate_snapshot_versions(conn)
     finding_columns = await _sqlite_columns(conn, "campaign_design_findings")
@@ -1734,6 +1742,10 @@ async def init_db() -> None:
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS recovery_escalated_at TIMESTAMP"
                 ))
                 await conn.execute(text(
+                    "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS first_brief_at TIMESTAMP, "
+                    "ADD COLUMN IF NOT EXISTS unstarted_attempt INTEGER"
+                ))
+                await conn.execute(text(
                     "ALTER TABLE github_head_reviews ADD COLUMN IF NOT EXISTS review_kind VARCHAR DEFAULT 'general' NOT NULL"
                 ))
                 await _repair_open_findings_index(conn)
@@ -1746,6 +1758,11 @@ async def init_db() -> None:
                         "ALTER TABLE user_sessions DROP CONSTRAINT IF EXISTS ck_user_sessions_client, "
                         f"ADD CONSTRAINT ck_user_sessions_client CHECK ({database.USER_SESSION_CLIENT_CHECK})"
                     ))
+                await conn.execute(text(
+                    "ALTER TABLE user_sessions "
+                    "ADD COLUMN IF NOT EXISTS sign_in_method VARCHAR NOT NULL DEFAULT 'github', "
+                    "ADD COLUMN IF NOT EXISTS remembered BOOLEAN NOT NULL DEFAULT FALSE"
+                ))
                 await conn.execute(text(
                     "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
                     "was_bound_as_supervisor BOOLEAN DEFAULT FALSE NOT NULL"

@@ -461,6 +461,10 @@ class GithubWorkItem(Base):
     brief_delivery_nudge_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     brief_delivery_nudge_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     brief_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # "Started": the moment the first assignment Mail was committed. It is never cleared.
+    first_brief_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # The dispatch_attempt that v4.7 prepared. For that attempt, an empty first_brief_at is a fact.
+    unstarted_attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ack_approver_member_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ack_evidence_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     dispatch_nonce: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -1096,6 +1100,8 @@ class UserSession(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
     user_agent: Mapped[str | None] = mapped_column(String(200))
+    sign_in_method: Mapped[str] = mapped_column(String, default="github", server_default="github", nullable=False)
+    remembered: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
 
 
 class SigninAttempt(Base):

@@ -44,7 +44,7 @@ async def start(payload: WebStart, request: Request) -> dict[str, str]:
         raise HTTPException(exc.status, detail=exc.code) from None
 
 
-async def _complete_fields(request: Request) -> tuple[str, str, str]:
+async def _complete_fields(request: Request) -> tuple[str, str, str, bool]:
     # Keep malformed bodies out of FastAPI's input-echoing validation response.
     try:
         payload = await request.json()
@@ -56,7 +56,8 @@ async def _complete_fields(request: Request) -> tuple[str, str, str]:
     state, verifier = payload.get("state"), payload.get("code_verifier")
     if not isinstance(state, str) or not isinstance(verifier, str):
         raise SigninError(400, "github_state_invalid")
-    return code, state, verifier
+    # Only a real true ticks the box, so a malformed value never makes a session longer.
+    return code, state, verifier, payload.get("remember") is True
 
 
 @router.post("/complete")
@@ -64,13 +65,15 @@ async def complete(request: Request, db: Annotated[AsyncSession, Depends(get_db)
     # #2280: limit the address before any work, and audit only a request whose state is valid and unused.
     try:
         _complete_limiter.acquire(_address(request))
-        code, state, verifier = await _complete_fields(request)
+        code, state, verifier, remember = await _complete_fields(request)
         await consume_web_state(db, state, verify_web_state(state, verifier))
     except SigninError as exc:
         raise HTTPException(exc.status, detail=exc.code) from None
     try:
         github_access_token = await exchange_web_code(code, verifier)
-        session_token, user = await complete_signin(db, github_access_token, "browser", request.headers.get("user-agent"))
+        session_token, user = await complete_signin(
+            db, github_access_token, "browser", request.headers.get("user-agent"), remember=remember,
+        )
     except SigninError as exc:
         await db.rollback()
         reason = f"{exc.code}: {exc.github_error}" if exc.github_error else exc.code
