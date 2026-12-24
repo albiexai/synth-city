@@ -38,6 +38,7 @@ from app.models.database import (
     MailWakeAttempt,
     TeamDirector,
     TeamGithubScope,
+    UserSession,
 )
 from app.models.schemas import (
     MAIL_MESSAGE_KINDS,
@@ -52,7 +53,7 @@ from app.models.schemas import (
 )
 from app.services import decision_wait_service as decision_waits
 from app.services.agent_bridge.discovery import discover_agent_sessions
-from app.services.user_sessions import signin_enabled
+from app.services.user_sessions import SESSION_END_COLUMNS, required_signin, session_has_ended, signin_enabled
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
 from app.utils.tmux_text import literal_send_commands
@@ -110,6 +111,11 @@ class MailAuthorityError(ValueError):
         self.detail = detail
         self.status_code = status_code
         super().__init__(detail)
+
+
+def is_browser_actor(actor) -> bool:
+    """Is this row a browser tab's? A deleted user leaves only the admission behind."""
+    return actor.browser_user_id is not None or actor.browser_admission is not None
 
 
 class ActorSendScopeError(PermissionError):
@@ -1754,10 +1760,30 @@ class AgentMailService:
             recipients.discard(sender_member_id)
         return recipients
 
+    @staticmethod
+    async def _lock_browser_session(db: AsyncSession, actor_id: int) -> int | None:
+        """Lock the user and the session of a browser's actor. None: the session has ended, or there is none."""
+        actor = MailExternalActor
+        await db.execute(select(FactoryUser.id).where(
+            FactoryUser.id == select(actor.browser_user_id).where(actor.id == actor_id).scalar_subquery(),
+        ).with_for_update())
+        own = select(actor.id).where(
+            actor.id == actor_id, actor.browser_session_id == UserSession.id, actor.browser_user_id == UserSession.user_id,
+        ).correlate(UserSession).exists()
+        # An update that changes nothing locks the row on PostgreSQL and takes the write lock on SQLite.
+        session = (await db.execute(
+            update(UserSession).where(own).values(revoked_at=UserSession.revoked_at)
+            .returning(UserSession.id, *SESSION_END_COLUMNS).execution_options(synchronize_session=False)
+        )).one_or_none()
+        return None if session is None or session_has_ended(session, datetime.utcnow()) else session.id
+
     async def lock_actor_send_scope(self, db: AsyncSession, actor_id: int) -> ActorSendScope | None:
         """Lock the send authority through receipt creation. None preserves legacy sends."""
         from app.services.supervisor_ownership import teams_acting
 
+        # The user, the session, the actor: a new tab takes these locks in the same order, so the two never deadlock.
+        # A sign-out waits for the receipts or comes before them.
+        live_session_id = await self._lock_browser_session(db, actor_id) if required_signin() else None
         # An update takes a SQLite write lock and also serializes PostgreSQL sends
         # with changes to this actor's bindings until the receipts are committed.
         actor = (await db.execute(
@@ -1765,12 +1791,16 @@ class AgentMailService:
             .where(MailExternalActor.id == actor_id)
             .values(was_bound_as_supervisor=MailExternalActor.was_bound_as_supervisor)
             .returning(MailExternalActor.was_bound_as_supervisor, MailExternalActor.browser_user_id,
-                       MailExternalActor.browser_admission)
+                       MailExternalActor.browser_admission, MailExternalActor.browser_session_id)
         )).one_or_none()
         supervisor_refusal = "supervisor_actor_not_bound"
         browser_refusal = "external_actor_send_forbidden"
         if actor is None:
             return ActorSendScope(set(), supervisor_refusal)
+        if required_signin() and is_browser_actor(actor) and (
+            live_session_id is None or live_session_id != actor.browser_session_id
+        ):
+            return ActorSendScope(set(), browser_refusal)
         bound_teams = set(await db.scalars(
             select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
             .order_by(AgentTeamPreset.id).with_for_update()

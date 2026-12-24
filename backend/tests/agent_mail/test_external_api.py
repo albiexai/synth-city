@@ -30,7 +30,7 @@ from app.services.external_agent_mail_service import (
 from app.services.github_client import GithubUserProfile
 from app.services.principal import Principal
 from app.services.user_bootstrap import bootstrap_user_id
-from app.services.user_sessions import USER_SESSION_HEADER, create_session, revoke_session
+from app.services.user_sessions import USER_SESSION_HEADER, create_session, revoke_session, revoke_user_sessions
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
 
@@ -373,7 +373,7 @@ async def test_actor_authentication_fences_a_credential_change_after_the_lookup(
 
         monkeypatch.setattr(reader, "execute", change_credential_after_lookup)
         with pytest.raises(ExternalAgentMailAuthError, match="Invalid bearer token"):
-            await external_agent_mail_service.authenticate_actor(reader, old)
+            await external_agent_mail_service.authenticate_actor(reader, old, local=True)
     assert changed is not None
     me = f"{ACTORS_PATH}/me"
     assert (await client.get(me, headers=_auth(old))).status_code == 401
@@ -771,7 +771,7 @@ async def test_actor_authentication_limits_the_lookup_to_the_digest(client, db):
 
     event.listen(connection, "before_cursor_execute", observe_lookup)
     try:
-        matched = await external_agent_mail_service.authenticate_actor(db, token)
+        matched = await external_agent_mail_service.authenticate_actor(db, token, local=True)
     finally:
         event.remove(connection, "before_cursor_execute", observe_lookup)
 
@@ -836,6 +836,23 @@ async def test_browser_tab_rotation_preserves_only_the_verified_users_actor(clie
     _assert_thread_not_found(await client.post(f"{thread}/replies", headers=_auth(other_token), json={
         "body_markdown": "Different user",
     }))
+    # Without required sign-in, the stored form and the life of a tab's token are as in v4.6.1.
+    assert not settings.signin_required
+    renewed = await external_agent_mail_service.change_actor_credential(
+        db, first_actor["id"], "rotate", {"actor_kind": "operator", "actor_reference": "fixture-user"},
+    )
+    stored = dict((await db.execute(select(MailExternalActor.id, MailExternalActor.token_hash))).all())
+    for actor_id, token in ((first_actor["id"], renewed.token), (other_actor["id"], other_token)):
+        assert stored[actor_id] == hashlib.sha256(token.encode()).hexdigest()
+    await revoke_user_sessions(db, first_id, reason="fixture")
+    await db.commit()
+    asked = await client.post("/api/v1/external/agent-mail/context-requests", headers=_auth(renewed.token), json={
+        "recipient_member_id": message.json()["recipients"][0]["member_id"], "body_markdown": "Still open?",
+    })
+    assert asked.status_code == 200
+    waited = await client.get(f"/api/v1/external/agent-mail/requests/{asked.json()['message']['id']}/wait"
+                              "?timeout_seconds=1", headers=_auth(renewed.token))
+    assert waited.status_code == 200
 
 
 @pytest.mark.asyncio
