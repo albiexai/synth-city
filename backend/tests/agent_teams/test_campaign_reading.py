@@ -75,10 +75,19 @@ async def test_one_answer_is_filtered_for_each_scope():
 
 
 @pytest.mark.asyncio
-async def test_team_with_only_a_parent_issue_reads_the_parent_milestone():
-    result = await read(Github([_issue(1), _issue(2)]), target("", parent=("o/r", 1)))
+@pytest.mark.parametrize("parent,outcome,numbers,requests", [
+    (("o/r", 1), "complete", [2], 2),
+    (("other/repo", 1), "failed", None, 0),  # o/r#1 is another issue than other/repo#1
+    (None, "failed", None, 0),
+])
+async def test_team_with_only_a_parent_issue_reads_the_parent_milestone(parent, outcome, numbers, requests):
+    github = Github([_issue(1), _issue(2)])
 
-    assert (result.outcome, [issue.number for issue in result.issues]) == ("complete", [2])
+    result = await read(github, target("", parent=parent))
+
+    assert result.outcome == outcome
+    assert (result.issues and [issue.number for issue in result.issues]) == numbers
+    assert len(github.paths) == requests
 
 
 @pytest.mark.asyncio
