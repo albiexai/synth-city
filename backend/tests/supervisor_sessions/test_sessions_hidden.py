@@ -234,6 +234,62 @@ async def test_symlink_to_a_hidden_folder_is_404(factory):
         assert await factory.get(f"/sessions?project_folder={folder}") == NOTHING
 
 
+@pytest.mark.parametrize("moment", ["before the check", "after the check"])
+@pytest.mark.parametrize("swapped", ["file", "folder"])
+@pytest.mark.parametrize("answer", ["/sessions", "/sessions/dashboard/stats", "detail"])
+async def test_link_that_appears_after_the_listing_is_not_read(factory, monkeypatch, answer, swapped, moment):
+    """The transcript was listed as an ordinary file. Then it, or its folder, becomes a link to a hidden one."""
+    factory.write(factory.hidden, text=SECRET)
+    path = factory.write(factory.visible)
+    if answer == "/sessions/dashboard/stats":  # it scans only a cached session whose file has changed
+        async with factory.maker() as db:
+            db.add(_row(factory.visible, "first"))
+            await db.commit()
+    before = await factory.cached()
+    reads = []
+    for reader in ("scan_for_listing", "parse_jsonl_file"):
+        async def counting(self, *args, _read=getattr(SessionService, reader)):
+            reads.append(args)
+            return await _read(self, *args)
+        monkeypatch.setattr(SessionService, reader, counting)
+    # A listing ends with the last call of _transcripts. The scan and the detail open the file after the check.
+    owner, name = SessionService, "_transcripts" if moment == "before the check" else (
+        "parse_jsonl_file" if answer == "detail" else "scan_for_listing")
+    if answer == "detail" and moment == "before the check":
+        name = "_visible_folder"
+    original = getattr(owner, name)
+
+    def swap():
+        old = path if swapped == "file" else path.parent
+        if not old.is_symlink():
+            old.rename(factory.projects.parent / "moved")
+            old.symlink_to(factory.projects / factory.hidden / ("first.jsonl" if swapped == "file" else ""))
+
+    if name == "_transcripts":
+        def replaced(folder):
+            found = original(folder)
+            swap()
+            return found
+        monkeypatch.setattr(owner, name, staticmethod(replaced))
+    else:
+        async def replaced(self, *args):
+            swap()
+            return await original(self, *args)
+        monkeypatch.setattr(owner, name, replaced)
+
+    if answer == "detail":
+        await factory.get(f"/sessions/{factory.visible}/first", 404)
+    elif answer == "/sessions":
+        assert await factory.get(answer) == NOTHING
+    else:
+        stats = await factory.get(answer)
+        assert (stats["total_sessions"], stats["sessions_today"], stats["total_messages"]) == (0, 0, 0)
+        assert stats["most_active_project"] is None
+    assert path.is_symlink() or path.parent.is_symlink()
+    assert len(reads) == (moment == "after the check")  # refused by the check, or else by the open
+    assert await factory.cached() == before
+
+
 async def test_dot_segments_and_slashes_are_404(factory):
     factory.write(factory.hidden, text=SECRET)
     factory.write(factory.visible)
@@ -241,6 +297,10 @@ async def test_dot_segments_and_slashes_are_404(factory):
     outside.mkdir()
     shutil.copy(factory.projects / factory.visible / "first.jsonl", outside)
     shutil.copy(factory.projects / factory.visible / "first.jsonl", factory.projects)
+    own = factory.projects / factory.visible
+    for name in ("", ".", ".."):
+        shutil.copy(own / "first.jsonl", own / f"{name}.jsonl")
+    await _assert_only(factory, factory.visible)
     folders = (".", "..", "../outside", str(outside), f"{factory.visible}/", f"{factory.visible}/../{factory.hidden}",
                f"./{factory.visible}", "a\0b", "x" * 300)
     names = [(folder, "first") for folder in folders]
@@ -251,7 +311,10 @@ async def test_dot_segments_and_slashes_are_404(factory):
             with pytest.raises(FileNotFoundError):
                 await SessionService(db).get_session_detail(session, folder)
             await factory.get(f"/sessions/{quote(folder, safe='')}/{quote(session, safe='')}", 404)
-    for folder in folders:
+        for session in ("", ".", ".."):  # these files exist, but no such name can come in a path
+            with pytest.raises(FileNotFoundError):
+                await SessionService(db).get_session_detail(session, factory.visible)
+    for folder in ("", *folders):
         assert await factory.get(f"/sessions?project_folder={quote(folder, safe='')}") == NOTHING
 
 
