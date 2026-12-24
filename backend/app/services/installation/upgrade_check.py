@@ -103,8 +103,11 @@ def database_address(settings: V46Settings, env_file: Path | None, database: Pat
     # v4.6 runs in the folder of its .env file, and a relative address starts there.
     folder = Path.cwd() if database is not None else (env_file or DEFAULT_ENV_FILE).absolute().parent
     path = (folder / name).resolve()
-    if database is None and path.name == OLD_DATABASE_NAME:
-        raise unsure  # v4.6 follows its own record from the old name to the file that it has moved
+    if database is None:
+        # SQLAlchemy shortens "folder/.." as text, before any link in the address is followed.
+        path = Path(os.path.abspath(folder.resolve() / name)).resolve()
+        if path.name == OLD_DATABASE_NAME:
+            raise unsure  # v4.6 follows its own record from the old name to the file that it has moved
     url = url.set(database=str(path))
     wal, shm, journal = (Path(f"{path}{end}") for end in ("-wal", "-shm", "-journal"))
     if wal.exists() and shm.exists():
