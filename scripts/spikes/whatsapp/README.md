@@ -1,0 +1,66 @@
+# WhatsApp spike: the trial (CV-X2b)
+
+A throwaway program that measures the WhatsApp library. W1 deletes it.
+
+**This part has the fake library only.** The commands without `-dry` need CV-X2a4 (#2811). Until then they refuse.
+
+## Rules
+
+- Use test accounts for part A.
+- For part B, get the agreement of the number's owner.
+- Never put message text, a phone number, an account id or a QR code in the report, the repository or a log.
+- Keep the state folder outside every repository. It holds the session and the chosen chat (`peer`). Do not copy them.
+- Unlink at the end.
+
+## Dry run, without a phone
+
+    go run . -dry -state /tmp/spike-dry -send 3 -every 0
+
+## Part A: a separate test number
+
+The steps are those of the CV-X2b issue (#2724). The results go to `~/.local/state/synth-whatsapp-spike/results.jsonl`.
+A run stays connected until Ctrl-C.
+
+| Step | Command or action |
+|---|---|
+| 1. Link | `go run .` Scan the QR code. Record what the library downloads. Search the session file for the text of an old message. |
+| 2. Exchange | `go run . -send 50` The other phone sends `spike-1` first. That chooses its chat. Then it sends `spike-2` to `spike-50`. |
+| 3. Restarts | Stop and start during traffic, 10 times. Then `go run . -send 1 -kill before-send` 5 times, and `-kill after-send` 5 times. |
+| 4. Network | Cut the network for 5 seconds, 2 minutes and 30 minutes. Send messages meanwhile. |
+| 5. Receipt | `go run . -kill in-handler` Send a numbered message from the phone. Run again. See if it arrives again. |
+| 6. One id | `go run . -twice` Record whether the phone shows one message or two. |
+| 7. Kinds | Send an image, a voice note, a reaction, a forwarded text, an edit and a deletion. Read `kind` in the results. |
+| 8. Id forms | Read `id_form` in the results. The `peer` file holds both ids: look, but do not copy them. |
+| 9. Unlink | Unlink the device on the phone. Record the event. |
+
+After each kill, run again with the same folder. The program sends each unfinished message again with the same id.
+
+## Part B: an owner's own number
+
+Use a second folder, so that the two links stay apart:
+
+    go run . -own -state ~/.local/state/synth-whatsapp-spike-own -send 50
+
+1. Repeat steps 2, 3 and 6 in the "message yourself" chat. Add `-own` and this `-state` folder to each command.
+   Count the program's own messages that it reads as `input`. The number must be 0.
+2. Write in five other chats and one group. Each must be `dropped` in the results.
+3. With the phone locked, record whether a reply shows a notification.
+4. Keep the phone offline for 3 days, or longer. Record whether the link ends.
+
+## Unlink
+
+    go run . -unlink
+    go run . -unlink -state ~/.local/state/synth-whatsapp-spike-own
+    go run . -unlink -state ~/.local/state/synth-whatsapp-spike-buffer
+
+## The event buffer: a separate experiment
+
+The buffer is off by default. When it is on, the session file holds decrypted message text until the handler succeeds.
+
+Turn it on only with test accounts and numbered messages. Use its own folder:
+
+    go run . -event-buffer -state ~/.local/state/synth-whatsapp-spike-buffer -kill in-handler
+
+Send a numbered message from the phone. Then run the same command without `-kill`.
+
+The program refuses `-event-buffer` with `-own`.
