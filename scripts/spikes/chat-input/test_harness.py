@@ -127,8 +127,17 @@ class HarnessChecks(unittest.TestCase):
             self.assertTrue(rows[2].startswith("❯ see xxx"), rows[2])
             self.assertNotIn("private", "".join(rows))
         # A rule can carry a page number. A path that wraps without a rule is still hidden on both rows.
-        self.assertEqual(Mask([])("─" * 12 + " 1 / 7\n next /a/b", 18).split("\n")[0], "─" * 12 + " 1 / 7")
+        for counter in (" 1 / 7", " 1 / 1 · 100% ─"):
+            row = "─" * 12 + counter
+            above = "~/private/".ljust(len(row), "f")
+            self.assertEqual(Mask([])(f"{above}\n{row}\n next /a/b", len(row)).split("\n")[1], row)
         self.assertNotIn("folder", Mask([])("x /home/some/" + "l" * 27 + "\nfolder/end", 40))
+        # A divider with a path in the same row is not a rule. In colour, codes stand between the characters.
+        for divider in ("─" * 10, "-" * 10, "\x1b[2m" + "─" * 10 + "\x1b[0m"):
+            screen = f"  {divider} /srv/a/{'f' * 100}\nfolder/file.txt"
+            masked = Mask([])(screen, 120)
+            self.assertNotIn("folder", masked)
+            self.assertNotIn("file", masked)
 
     def test_saves_only_inside_the_output_folder(self) -> None:
         with tempfile.TemporaryDirectory() as root:
