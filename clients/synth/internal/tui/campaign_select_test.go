@@ -94,6 +94,8 @@ func TestCampaignPageRefreshKeepsThePaneAndTheIssue(t *testing.T) {
 	read("moved down", "Under way", "Build 12", 13, 14, 12)
 	read("added after", "Under way", "Build 12", 13, 12, 15)
 	read("left: the row at its place", "Under way", "Build 15", 13, 15)
+	read("the new row is kept when it moves", "Under way", "Build 15", 15, 13)
+	read("moved again", "Under way", "Build 15", 13, 15)
 	read("the list is gone", "Needs you", "First need")
 	read("the list is back", "Under way", "Build 15", 13, 15)
 	// A choice made while the list is gone stays when it returns.
@@ -104,6 +106,21 @@ func TestCampaignPageRefreshKeepsThePaneAndTheIssue(t *testing.T) {
 	lists.err, lists.inboxErr = errors.New("offline"), errors.New("offline")
 	refresh()
 	wantChosen(t, "failed read", m.view(), "Needs you", "Second need")
+}
+
+func TestCampaignPageRefreshKeepsASelectionThatNoKeyMade(t *testing.T) {
+	m, lists, refresh := selectablePage(t)
+	needs := lists.inbox
+	lists.inbox = factory.Inbox{Rows: []factory.InboxRow{needRow(7, "New need"), needRow(5, "First need")}}
+	refresh()
+	wantChosen(t, "a row added above", m.view(), "Needs you", "First need")
+	// The pane of the first reading stays when a list before it gets rows.
+	m.key("esc", epoch)
+	lists.inbox = factory.Inbox{}
+	m.receiveCampaigns(m.key("p", epoch)().(campaignResult), epoch)
+	lists.inbox, lists.pages["active"] = needs, activePage(13, 11, 12)
+	refresh()
+	wantChosen(t, "Needs you arrives", m.view(), "Under way", "Build 11")
 }
 
 func TestCampaignPageSwitchStartsANewSelection(t *testing.T) {
