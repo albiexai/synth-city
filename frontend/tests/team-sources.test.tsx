@@ -8,9 +8,11 @@ import { fetchCCSessions } from '../src/features/cc-bridge/api'
 import type { AgentSession } from '../src/features/cc-bridge/types'
 import { AgentTeamsPage } from '../src/features/agent-teams/AgentTeamsPage'
 import {
-  createAgentTeamFromBridge, createAgentTeamFromMail, createAgentTeamPreset, fetchAgentTeamPresets,
+  createAgentTeamFromBridge, createAgentTeamFromMail, createAgentTeamPreset, duplicateAgentTeamPreset,
+  fetchAgentTeamPresets,
 } from '../src/features/agent-teams/api'
 import { setOperatorToken, clearOperatorToken } from '../src/features/agent-teams/operatorAuth'
+import { ApiHttpError } from '../src/lib/api'
 import { groupPickItems, isTemporaryPath, sessionsToSlots } from '../src/features/agent-teams/teamSources'
 import type { MailMemberResponse } from '../src/types/agentMail'
 import type { AgentTeamPreset, AgentTeamPresetListResponse } from '../src/types/agentTeams'
@@ -33,6 +35,7 @@ vi.mock('../src/features/agent-teams/api', async (importOriginal) => {
     createAgentTeamPreset: vi.fn(),
     createAgentTeamFromMail: vi.fn(),
     createAgentTeamFromBridge: vi.fn(),
+    duplicateAgentTeamPreset: vi.fn(),
   }
 })
 vi.mock('../src/features/cc-bridge/api', async (importOriginal) => {
@@ -85,7 +88,7 @@ afterEach(() => {
 function open() {
   return render(
     <MemoryRouter initialEntries={['/teams']}>
-      <Routes><Route path="/teams" element={<AgentTeamsPage />} /></Routes>
+      <Routes><Route path="/teams/:teamId?" element={<AgentTeamsPage />} /></Routes>
     </MemoryRouter>,
   )
 }
@@ -254,6 +257,61 @@ describe('From Mail', () => { // invariant
     const view = await dialog()
     const held = await view.findByRole('region', { name: 'Already in major-release-v3' })
     expect(within(held).getByText('in major-release-v3')).toBeInTheDocument()
+  })
+})
+
+describe('New team while the first list is still loading', () => { // regression #2904
+  const first = { ...created, id: 5, name: 'First' } as AgentTeamPreset
+
+  it.each(['the list', 'the save'])('closes the dialog and keeps the new team when %s answers first', async (earlier) => {
+    let answerList!: (response: AgentTeamPresetListResponse) => void
+    let answerSave!: (preset: AgentTeamPreset) => void
+    vi.mocked(fetchAgentTeamPresets)
+      .mockReturnValueOnce(new Promise(resolve => { answerList = resolve }))
+      .mockResolvedValue({ presets: [first, created] })
+    vi.mocked(createAgentTeamPreset).mockReturnValue(new Promise(resolve => { answerSave = resolve }))
+    const user = userEvent.setup()
+    open()
+    await user.click(screen.getByRole('button', { name: 'New team' }))
+    const view = await dialog()
+    await user.type(view.getByRole('textbox', { name: 'Name' }), 'New')
+    await user.click(view.getByRole('button', { name: 'Create' }))
+    await waitFor(() => expect(createAgentTeamPreset).toHaveBeenCalled())
+
+    // The first list was read before the save, so it does not hold the new team.
+    const list = () => act(async () => answerList({ presets: [first] }))
+    const save = () => act(async () => answerSave(created))
+    for (const answer of earlier === 'the list' ? [list, save] : [save, list]) await answer()
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    const teams = within(screen.getByRole('navigation', { name: 'Saved teams' }))
+    expect(teams.getByRole('button', { name: /^New/ })).toHaveAttribute('aria-current', 'page')
+    expect(teams.getByRole('button', { name: /^First/ })).toBeInTheDocument()
+    expect(toast.success).toHaveBeenCalledWith('Team created')
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(createAgentTeamPreset).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('an action on a team that is no longer selected', () => { // invariant: only creation outlives the selection
+  it('does not ask for the Director key over another team, or repeat the request', async () => {
+    const first = { ...created, id: 5, name: 'First' } as AgentTeamPreset
+    const second = { ...created, id: 6, name: 'Second' } as AgentTeamPreset
+    vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [first, second] })
+    let refuse!: (error: Error) => void
+    vi.mocked(duplicateAgentTeamPreset).mockReturnValue(new Promise((_, reject) => { refuse = reject }))
+    const user = userEvent.setup()
+    open()
+    await user.click(await screen.findByRole('button', { name: 'Edit team' }))
+    await user.click(screen.getByRole('button', { name: 'Duplicate' }))
+    await waitFor(() => expect(duplicateAgentTeamPreset).toHaveBeenCalled())
+    await user.click(screen.getByRole('button', { name: /^Second/ }))
+
+    await act(async () => refuse(new ApiHttpError('Rejected', 401)))
+
+    expect(screen.queryByRole('dialog', { name: 'Director key' })).not.toBeInTheDocument()
+    expect(duplicateAgentTeamPreset).toHaveBeenCalledTimes(1)
+    expect(toast.error).toHaveBeenCalledWith('Team context changed. Review the current team again.')
   })
 })
 

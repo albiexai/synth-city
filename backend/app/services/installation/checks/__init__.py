@@ -35,6 +35,7 @@ EXPECTED_CHECK_IDS: frozenset[str] = frozenset({
     "scope.first_campaign_caution", "scope.usable_workspace", "scope.workspace_group_write",
     "teams.workspaces", "teams.members_registered", "teams.supervisor_checkin",
     "users.first_admin", "users.every_team_has_director", "signin.configured", "signin.allowlist",
+    "signin.local_not_public",
 })
 ALL_MODES: frozenset[Mode] = frozenset({"quick_start", "dedicated"})
 DEDICATED: frozenset[Mode] = frozenset({"dedicated"})
@@ -51,14 +52,14 @@ def register(check: Check) -> Check:
 
 def registered_checks() -> tuple[Check, ...]:
     from . import (
-        git_github, harnesses, layout_checks, multi_user, permissions, platform_checks, resources, scopes,
+        git_github, harnesses, layout_checks, local_signin, multi_user, permissions, platform_checks, resources, scopes,
         secrets_env, services, teams,
     )
 
     return (
         *layout_checks.CHECKS, *permissions.CHECKS, *services.CHECKS, *secrets_env.CHECKS,
         *resources.CHECKS, *platform_checks.CHECKS, *git_github.CHECKS, *harnesses.CHECKS, *scopes.CHECKS,
-        *teams.CHECKS, *multi_user.CHECKS, *_registry.values(),
+        *teams.CHECKS, *multi_user.CHECKS, *local_signin.CHECKS, *_registry.values(),
     )
 
 

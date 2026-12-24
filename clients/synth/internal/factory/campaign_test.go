@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"reflect"
@@ -41,14 +42,14 @@ func TestCampaignsReadRosterAndIsolateFailures(t *testing.T) {
 	if err != nil || len(rows) != 3 {
 		t.Fatalf("Campaigns: %+v, %v", rows, err)
 	}
-	if want := (CampaignProgress{Team: Team{ID: 8, Name: "Release"}, Name: "Ship next", ParentIssue: "acme/release#720", Status: "finishing", Selector: "milestone:v2", Done: 12, UnderWay: 3, Attention: 1, Queued: 5, ToDo: 12, InScope: 29, Closed: 4, BacklogKnown: true, BacklogStale: true}); rows[0] != want {
+	if want := (CampaignProgress{Team: Team{ID: 8, Name: "Release"}, Name: "Ship next", ParentIssue: "acme/release#720", Status: "finishing", Selector: "milestone:v2", Done: 12, UnderWay: 3, Attention: 1, Queued: 5, ToDo: 12, InScope: 29, Closed: 4, BacklogKnown: true, BacklogStale: true}); !reflect.DeepEqual(rows[0], want) {
 		t.Errorf("known backlog: got %+v, want %+v", rows[0], want)
 	}
 	var he *HTTPError
 	if rows[1].Team != (Team{ID: 2, Name: "Docs"}) || !errors.As(rows[1].Err, &he) || he.Status != http.StatusServiceUnavailable {
 		t.Errorf("unavailable summary lost: %+v", rows[1])
 	}
-	if want := (CampaignProgress{Team: Team{ID: 3, Name: "Ops"}, Name: "Ops", Status: "observed", Done: 6, Queued: 2, ToDo: 2}); rows[2] != want {
+	if want := (CampaignProgress{Team: Team{ID: 3, Name: "Ops"}, Name: "Ops", Status: "observed", Done: 6, Queued: 2, ToDo: 2}); !reflect.DeepEqual(rows[2], want) {
 		t.Errorf("unknown backlog: got %+v, want %+v", rows[2], want)
 	}
 }
@@ -87,6 +88,27 @@ func campaignWire(t *testing.T, overrides map[string]any) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+// A list the answer does not have is nil, so the page can tell it from an empty one.
+func TestCampaignDecodeKeepsTheIDAndTheDispatchOrder(t *testing.T) {
+	order := []any{map[string]any{"scope_id": 1, "issue_number": 2634, "dispatch_position": 3, "title": "Ne\x1b[2Jxt"}}
+	for name, tc := range map[string]struct {
+		fields map[string]any
+		id     int64
+		next   []QueuedIssue
+	}{
+		"both":  {map[string]any{"campaign_id": 7, "dispatch_order": order}, 7, []QueuedIssue{{Position: 3, Number: 2634, Title: "Next"}}},
+		"empty": {map[string]any{"campaign_id": nil, "dispatch_order": []any{}}, 0, []QueuedIssue{}},
+		"older": {nil, 0, nil},
+	} {
+		fields := map[string]any{"campaign_status": "active"}
+		maps.Copy(fields, tc.fields)
+		row := decodeCampaign(campaignWire(t, fields), Team{ID: 4, Name: "Launch"})
+		if row.Err != nil || row.ID != tc.id || !reflect.DeepEqual(row.Next, tc.next) {
+			t.Errorf("%s: id %d, next %#v, %v", name, row.ID, row.Next, row.Err)
+		}
+	}
 }
 
 func TestCampaignVisibility(t *testing.T) {

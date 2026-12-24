@@ -1,4 +1,6 @@
 """DP-D7a (#2694): an item is started when its assignment Mail is committed, whatever the launch does afterwards."""
+import subprocess
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,6 +13,7 @@ from sqlalchemy.exc import OperationalError
 from app.models.database import (
     AgentTeamLaunchItem, AgentTeamPreset, AgentTeamSlot, GithubWorkItem, GithubWorkspace, MailMessage, TeamGithubScope,
 )
+from app.services.agent_bridge import spawn
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
 from app.services import github_watcher_service as watcher
@@ -269,8 +272,8 @@ async def test_unknown_launch_is_started_and_not_sent_again(factory, broken_sess
     launcher.assert_awaited_once()
 
 
-@pytest.mark.parametrize("broken_session", [False, True])
-async def test_binding_failure_after_the_spawn_keeps_the_lease(factory, monkeypatch, tmp_path, broken_session):
+async def _prepare_real_launch(factory, monkeypatch, tmp_path):
+    """Let the real launch run with folders that exist, a ready provider and no session from before."""
     async with factory.maker() as db:
         for slot in (await db.scalars(select(AgentTeamSlot))).all():
             slot.repo_path = str(tmp_path)
@@ -278,13 +281,153 @@ async def test_binding_failure_after_the_spawn_keeps_the_lease(factory, monkeypa
             workspace.path = str(tmp_path / f"ws-{workspace.id}")
             (tmp_path / f"ws-{workspace.id}").mkdir()
         await db.commit()
-    spawned = {"session_name": "ws-abcd", "tmux_target": "ws-abcd:0.0", "pane_pid": 4242}
     launch_module = "app.services.agent_team_service"
     monkeypatch.setattr(f"{launch_module}.agent_mail_install_service.get_install_status",
                         AsyncMock(return_value=_ready_install_status()))
     monkeypatch.setattr(f"{launch_module}.get_provider", lambda _provider_id: _provider())
     monkeypatch.setattr(f"{launch_module}.discover_agent_sessions", lambda: [])
-    monkeypatch.setattr(f"{launch_module}.spawn_session", lambda *_args, **_kwargs: spawned)
+
+
+def _fake_tmux(monkeypatch, outcome, *, trust_changed=False):
+    """The real spawn_session runs. Only its tmux call is replaced; it returns the names of the sessions it was given."""
+    names = []
+
+    def run(argv, **kwargs):
+        assert argv[:4] == ["tmux", "new-session", "-d", "-s"]
+        names.append(argv[4])
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if outcome == "missing":
+            raise FileNotFoundError("tmux")
+        return subprocess.CompletedProcess(argv, 1, "", "no space for a new pane")
+
+    monkeypatch.setattr(spawn, "subprocess", SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired))
+    monkeypatch.setattr(spawn, "prepare_workspace_trust", lambda *_args: trust_changed)
+    monkeypatch.setattr(spawn, "get_provider", lambda _provider_id: SimpleNamespace(
+        id="test", display_name="Test", build_spawn_command=lambda _options: ["true"],
+        build_spawn_env=lambda _options: {}))
+    return names
+
+
+@pytest.mark.parametrize("notice, trust_changed", [("sent", False), ("sent", True), ("fails", False), ("stops", False)])
+async def test_tmux_timeout_keeps_the_workspace_and_is_not_sent_again(
+    factory, monkeypatch, tmp_path, notice, trust_changed,
+):
+    await _prepare_real_launch(factory, monkeypatch, tmp_path)
+    names, leases, results = _fake_tmux(monkeypatch, "timeout", trust_changed=trust_changed), [], []
+
+    async def launch(*args):
+        leases.append((await factory.seen()).lease)
+        results.append(await agent_team_service.launch(*args))
+        return results[-1]
+
+    async def broken_notice(db, *_args, **_kwargs):
+        if notice == "fails":
+            raise _locked()
+        await db.commit()  # the factory stops when the notice is stored
+        raise ControllerStopped
+
+    if notice != "sent":
+        monkeypatch.setattr(github_dispatch_service, "_send_escalation_broadcast", broken_notice)
+    with pytest.raises(ControllerStopped) if notice == "stops" else nullcontext():
+        await factory.poll(launch)
+    await factory.poll(launch)
+    state = await factory.seen()
+    _assert_started(state)
+    assert len(names) == 1
+    assert (state.lease.id, state.lease.lease_token) == (leases[0].id, leases[0].lease_token)
+    assert (state.item.dispatch_status, state.item.escalation_reason) == ("escalated", "launch_outcome_unknown")
+    assert names[0] in state.item.status_note
+    async with factory.maker() as db:
+        entry = (await db.scalars(select(AgentTeamLaunchItem))).one()
+        assert (entry.launch_id, entry.status, entry.block_code) == (
+            state.item.launch_id, "failed", "launch_outcome_unknown")
+        assert (entry.session_name, entry.tmux_target) == (names[0], None)
+        # The launch dialog shows the name and the message of the result, not its error.
+        assert results[0].items[0].message == entry.message == ("Workspace trust prepared. " if trust_changed else "") + (
+            f"tmux new-session timed out. The session {names[0]} can be running. Check it before you launch again.")
+        # The lease has no process on record. So no later step gives it back by itself, also not after the time limit.
+        lease = await db.get(GithubWorkspace, state.lease.id)
+        lease.leased_at -= timedelta(days=30)
+        await db.commit()
+        assert await github_workspace_service.reclaim_stale(db, await db.get(TeamGithubScope, factory.ids.scope)) == 0
+
+
+@pytest.mark.parametrize("tmux", [True, False], ids=["timeout", "launcher-raised"])
+@pytest.mark.parametrize("nudge_error", [None, _locked(), RuntimeError("no pane")], ids=["sent", "database", "ordinary"])
+async def test_decision_after_the_escalation_wins_also_when_its_nudge_fails(
+    factory, monkeypatch, tmp_path, nudge_error, tmux,
+):
+    """The notice is stored before the nudge. So another writer can end the item while the nudge runs."""
+    await _prepare_real_launch(factory, monkeypatch, tmp_path)
+    _fake_tmux(monkeypatch, "timeout")
+    columns = [column.key for column in GithubWorkItem.__table__.columns]
+    decided = []
+
+    async def nudge(*_args, **_kwargs):
+        if factory.wake.await_count == 1:
+            return  # the assignment
+        async with factory.maker() as db:
+            item = await db.get(GithubWorkItem, factory.ids.item)
+            assert (item.dispatch_status, item.escalation_reason) == ("escalated", "launch_outcome_unknown")
+            assert (item.launch_id is not None) is tmux
+            await github_workspace_service.release(db, item.id)
+            await defer_milestone_exit(db, await db.get(TeamGithubScope, factory.ids.scope), item, "V2")
+            await db.refresh(item)
+            decided.append({name: getattr(item, name) for name in columns})
+        if nudge_error is not None:
+            raise nudge_error
+
+    factory.wake.side_effect = nudge
+    with nullcontext() if tmux else pytest.raises(RuntimeError, match="no answer"):
+        await factory.poll(agent_team_service.launch if tmux else AsyncMock(side_effect=RuntimeError("no answer")))
+    state = await factory.seen()
+    assert len(decided) == 1 and decided[0]["dispatch_status"] == "cancelled"
+    assert {name: getattr(state.item, name) for name in columns} == decided[0]
+    assert state.lease is None
+
+
+@pytest.mark.parametrize("outcome, trust_changed", [("refused", True), ("missing", False)])
+async def test_definite_tmux_error_releases_the_workspace(factory, monkeypatch, tmp_path, outcome, trust_changed):
+    await _prepare_real_launch(factory, monkeypatch, tmp_path)
+    names = _fake_tmux(monkeypatch, outcome, trust_changed=trust_changed)
+    await factory.poll(agent_team_service.launch)
+    state = await factory.seen()
+    assert len(names) == 1
+    assert (state.item.dispatch_status, state.item.escalation_reason) == ("failed", None)
+    assert state.item.launch_id is not None
+    assert state.lease is None
+    async with factory.maker() as db:
+        entry = (await db.scalars(select(AgentTeamLaunchItem))).one()
+        assert (entry.status, entry.block_code, entry.session_name) == ("failed", None, None)
+        assert entry.message == ("Workspace trust prepared. Session spawn failed." if trust_changed else None)
+
+
+async def test_cancellation_wins_over_a_late_tmux_timeout(factory, monkeypatch, tmp_path):
+    await _prepare_real_launch(factory, monkeypatch, tmp_path)
+    names = _fake_tmux(monkeypatch, "timeout")
+
+    async def launch(*args):
+        result = await agent_team_service.launch(*args)
+        async with factory.maker() as db:
+            item = await db.get(GithubWorkItem, factory.ids.item)
+            item.dispatch_status, item.status_note = "cancelled", "Ended by the operator."
+            await db.commit()
+        return result
+
+    await factory.poll(launch)
+    state = await factory.seen()
+    assert len(names) == 1
+    assert (state.item.dispatch_status, state.item.escalation_reason) == ("cancelled", None)
+    assert state.item.status_note == "Ended by the operator."
+    assert state.lease is not None
+
+
+@pytest.mark.parametrize("broken_session", [False, True])
+async def test_binding_failure_after_the_spawn_keeps_the_lease(factory, monkeypatch, tmp_path, broken_session):
+    await _prepare_real_launch(factory, monkeypatch, tmp_path)
+    spawned = {"session_name": "ws-abcd", "tmux_target": "ws-abcd:0.0", "pane_pid": 4242}
+    monkeypatch.setattr("app.services.agent_team_service.spawn_session", lambda *_args, **_kwargs: spawned)
 
     async def no_binding(db, **_kwargs):
         if broken_session:

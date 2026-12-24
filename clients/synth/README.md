@@ -72,6 +72,14 @@ With sign-in on, `synth` uses a GitHub session for each factory.
 2. Open the address it prints and enter the code it shows.
 3. Approve with an admitted GitHub account.
 
+On the factory's own computer you can use a local code instead. The server address must be `localhost` or a loopback address.
+
+1. Run `synth-city sign-in` there. The code works once.
+2. Run `synth sign in`.
+3. Type the code at the prompt. The terminal does not show it.
+
+With both ways, press Enter alone at the prompt for GitHub. A local code is never a flag, an argument or an environment variable. The workboard's `I` uses GitHub only.
+
 The session is kept in `$XDG_CONFIG_HOME/synth/sessions.json` (default `~/.config/synth/sessions.json`) with permissions `0600`, for that controller only. With a session, the client never sends `SYNTH_CITY_OPERATOR_TOKEN`, and says once that it ignores it. `synth sign out`, or `O`, signs out.
 
 ### Remember and switch factories
@@ -153,7 +161,7 @@ With no active campaign, the board shows all time and explains why. If the board
 | `n` | Open **Needs you** for the current team filter (`Enter` opens the referenced work item, agent list, or Supervisor panel) |
 | `S` (`Shift+s`) | Open the team's **Supervisor**: check-ins and last report, and for its owner Watch, Type, Launch, Stop, Restart and Reconnect (with sign-in on, uses your session; with sign-in off, requires `SYNTH_CITY_OPERATOR_TOKEN` and HTTPS or loopback) |
 | `H` | Open the **Overview**: the controller's counts and each active campaign's progress (see below) |
-| `p` | View active campaign progress: a page for one campaign, a list by team for several (`r` refreshes) |
+| `p` | View active campaign progress: a page with Progress, Under way and Next for one campaign, a list by team for several (`r` refreshes) |
 | `v` | Hide / show **Observed Changes** (hidden changes are still recorded) |
 | `i` | Show or hide the Issue pane: the selected item's GitHub issue (`c` toggles comments, `[`/`]` pages comments, `r` reloads, `o` opens in browser, `y` copies URL). In `synth watch`, `i` opens the issue full screen (`Esc`/`i` closes) |
 | `D` | Show or hide the PR pane: the pull request's files and diff (`.`/`,` select a file, `o` opens the files page) |

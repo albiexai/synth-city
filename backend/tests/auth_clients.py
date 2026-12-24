@@ -17,14 +17,14 @@ from httpx import ASGITransport, AsyncClient
 
 from app import database, main
 from app.config import settings
-from app.models.database import AgentTeamSlot, FactoryUser, MailAgentSession, TeamDirector
+from app.models.database import AgentPaneBinding, AgentTeamSlot, FactoryUser, MailAgentSession, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from app.utils import peer_process
 
 EMERGENCY_KEY = "synthetic-emergency-key"
 # A made-up pane: the pid is above Linux's limit, so no test depends on a process of this host.
-_PANE = (2**30, "auth-clients-pane")
+_PANE_PID = 2**30
 _serial = count(1)
 
 
@@ -102,23 +102,26 @@ async def emergency_key(app):
 
 
 def _made_up_pane_is_alive(real):
-    return lambda pid, start: True if (pid, start) == _PANE else real(pid, start)
+    return lambda pid, start: True if pid == _PANE_PID else real(pid, start)
 
 
 @asynccontextmanager
 async def agent(app, db, *, slot_id):
-    """An agent's Mail token, bound to this slot by a live pane. It carries no user credential.
+    """An agent's Mail token, bound to this slot by a live pane of its own. It carries no user credential.
 
     It is a new session of the slot's own Mail member, so it reads the Mail sent to the slot.
     """
     slot = await db.get_one(AgentTeamSlot, slot_id)
     mate = await agent_mail_service.get_or_create_slot_member(db, slot)
     token = token_urlsafe(32)
+    number = next(_serial)
+    pane_start = f"auth-clients-pane-{number}"
+    db.add(AgentPaneBinding(pane_pid=_PANE_PID, pane_proc_start=pane_start, slot_id=slot.id, preset_id=slot.preset_id))
     db.add(MailAgentSession(
-        member_id=mate.id, source="mcp", session_key=f"auth-client-{next(_serial)}", team_preset_id=slot.preset_id,
+        member_id=mate.id, source="mcp", session_key=f"auth-client-{number}", team_preset_id=slot.preset_id,
         team_slot_id=slot.id,
         capability_token_hash=agent_mail_service.hash_capability_token(token),
-        bound_pane_pid=_PANE[0], bound_pane_proc_start=_PANE[1],
+        bound_pane_pid=_PANE_PID, bound_pane_proc_start=pane_start,
     ))
     await db.commit()
     with patch.object(peer_process, "pane_is_alive", _made_up_pane_is_alive(peer_process.pane_is_alive)):

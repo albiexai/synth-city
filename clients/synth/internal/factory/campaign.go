@@ -29,7 +29,17 @@ type CampaignProgress struct {
 	Queued, InScope, Closed         int // Closed counts the issues closed without delivery
 	BacklogKnown, BacklogStale      bool
 	StartedAt, AsOf                 time.Time // UTC; from the same live campaign list snapshot
+	ID                              int64     // zero when the answer names no open campaign
+	Next                            []QueuedIssue
 	Err                             error
+}
+
+// QueuedIssue is an issue that waits for dispatch. Position counts within its
+// repository. A nil list in CampaignProgress means the answer has none.
+type QueuedIssue struct {
+	Position int64  `json:"dispatch_position"`
+	Number   int64  `json:"issue_number"`
+	Title    string `json:"title"`
 }
 
 // Campaigns reads one selected team or, for teamID zero, every team in roster
@@ -157,17 +167,18 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 		Description    string
 		ParentIssueURL string `json:"parent_issue_url"`
 		Campaign       *struct {
+			ID            int64   `json:"campaign_id"`
 			Status        *string `json:"campaign_status"`
 			Selector      string
-			Closed        *int       `json:"closed_without_delivery_count"`
-			Done          *int       `json:"done_count"`
-			UnderWay      *int       `json:"under_way_count"`
-			Attention     *int       `json:"attention_count"`
-			Queued        *int       `json:"queued_count"`
-			NotStarted    *int       `json:"not_started_count"`
-			DispatchOrder []struct{} `json:"dispatch_order"`
-			BacklogState  string     `json:"backlog_state"`
-			BacklogStale  bool       `json:"backlog_stale"`
+			Closed        *int          `json:"closed_without_delivery_count"`
+			Done          *int          `json:"done_count"`
+			UnderWay      *int          `json:"under_way_count"`
+			Attention     *int          `json:"attention_count"`
+			Queued        *int          `json:"queued_count"`
+			NotStarted    *int          `json:"not_started_count"`
+			DispatchOrder []QueuedIssue `json:"dispatch_order"`
+			BacklogState  string        `json:"backlog_state"`
+			BacklogStale  bool          `json:"backlog_stale"`
 
 			InScope json.RawMessage `json:"in_scope_count"`
 		}
@@ -224,6 +235,9 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 		}
 		return max(0, *n)
 	}
+	for i := range c.DispatchOrder {
+		c.DispatchOrder[i].Title = strings.TrimSpace(Plain(c.DispatchOrder[i].Title))
+	}
 	name := strings.TrimSpace(Plain(summary.Description))
 	if name == "" {
 		name = team.Name
@@ -235,5 +249,6 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 		Done:        *c.Done, UnderWay: *c.UnderWay, Attention: *c.Attention, ToDo: todo,
 		Queued: *c.Queued, InScope: optional(inScope), Closed: optional(c.Closed),
 		BacklogKnown: c.BacklogState == "available" && !uncertain, BacklogStale: c.BacklogStale,
+		ID: max(0, c.ID), Next: c.DispatchOrder,
 	}
 }
