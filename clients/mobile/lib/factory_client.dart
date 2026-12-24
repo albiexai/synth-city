@@ -590,8 +590,11 @@ final class FactoryClient {
   }
 
   /// Watch a Supervisor. Cancel the subscription when the screen is left.
-  Stream<SupervisorTerminalEvent> watchSupervisor(Uri origin, int id) =>
-      _SupervisorWatch(this, origin, id).events.stream;
+  Stream<SupervisorTerminalEvent> watchSupervisor(
+    Uri origin,
+    int id, {
+    Duration silence = const Duration(seconds: 60),
+  }) => _SupervisorWatch(this, origin, id, silence).events.stream;
 
   void _endSupervisorWatches() {
     for (final watch in _supervisorWatches.toList()) {

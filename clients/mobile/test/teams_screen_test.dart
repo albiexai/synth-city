@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
@@ -25,12 +26,14 @@ const _next = '2001-02-03T09:00:00+05:30';
 final class _Wire implements FactoryTransport {
   final replies = Queue<FutureOr<FactoryResponse>>();
   final visits = <Uri>[];
+  final consoleVisits = <String>[];
   // Supervisor session reads have their own replies. The default is no session.
   final consoles = Queue<FactoryResponse>();
 
   @override
   Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
     if (uri.path.startsWith('/api/v1/supervisor-sessions')) {
+      consoleVisits.add('${uri.path}?${uri.query}');
       return consoles.isEmpty
           ? FactoryResponse(200, utf8.encode('[]'))
           : consoles.removeFirst();
@@ -1036,7 +1039,7 @@ void main() {
   FactoryResponse answer(Object? body, [int status = 200]) =>
       FactoryResponse(status, utf8.encode(jsonEncode(body)));
 
-  Future<void> openTeam(
+  Future<_Wire> openTeam(
     WidgetTester t,
     List<FactoryResponse> consoles, {
     VoidCallback? onAuth,
@@ -1046,6 +1049,7 @@ void main() {
       ..consoles.addAll(consoles);
     await _open(t, wire, onAuth: onAuth);
     await _detail(t, 1);
+    return wire;
   }
 
   for (final (role, shown) in [('type', 'Owner'), ('watch', 'Watch only')]) {
@@ -1071,7 +1075,11 @@ void main() {
 
   for (final (state, offered) in [('running', 1), ('stopped', 0)]) {
     testWidgets('a $state session offers $offered terminal to watch', (t) async {
-      await openTeam(t, [
+      const privacy = MethodChannel('synth_mobile/privacy');
+      final messenger = t.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(privacy, (_) async => true);
+      addTearDown(() => messenger.setMockMethodCallHandler(privacy, null));
+      final wire = await openTeam(t, [
         answer([console({'state': state})]),
         answer(console({'state': state})),
       ]);
@@ -1083,6 +1091,11 @@ void main() {
       await t.tap(find.text('Watch terminal'));
       await t.pumpAndSettle();
       expect(find.byType(TerminalScreen), findsOneWidget);
+      // The watch asks for the session that this page shows.
+      expect(
+        wire.consoleVisits,
+        contains('/api/v1/supervisor-sessions/7/terminal-ticket?purpose=watch'),
+      );
     });
   }
 
