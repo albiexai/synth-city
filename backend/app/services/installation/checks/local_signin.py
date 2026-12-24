@@ -1,7 +1,9 @@
 """Does the factory's public address accept local sign-in? (v4.7 SI-A15)
 
 A proxy on the factory's own computer that does not forward the original address makes every visitor look local. Only
-the factory can see that: it asks its own public address what it tells a visitor.
+the factory can see that: it asks its own public address what it tells a visitor. One ordinary request can show such a
+proxy, but it cannot show that a proxy forwards the address, because the public name alone already makes the request
+foreign. So this check never passes.
 """
 from __future__ import annotations
 
@@ -10,7 +12,7 @@ import json
 
 import httpx
 
-from app.services.installation.engine import CheckContext, Fix
+from app.services.installation.engine import NOT_MEASURABLE, CheckContext, Fix
 from app.services.instance_identity import read_factory_instance_id
 from app.services.public_url import public_https_url
 
@@ -19,6 +21,7 @@ from . import DATABASE_UNAVAILABLE, RECOMMENDED, MachineCheck, Reading, read_dat
 TIME_LIMIT_SECONDS = 5
 _ANSWER_LIMIT_BYTES = 64 * 1024
 _HEADERS = {"Accept": "application/json", "Accept-Encoding": "identity"}
+_PROXY_ADVICE = Fix(kind="info", text="Make the proxy send X-Forwarded-For and keep the public Host header.")
 
 
 async def _read_status(url: str) -> dict | None:
@@ -61,10 +64,11 @@ async def _local_not_public(ctx: CheckContext) -> Reading | list[Reading]:
     if local is True:
         return Reading(
             "warn", "The public address accepts local sign-in. Make the proxy forward the original address.",
-            fix=Fix(kind="info", text="Make the proxy send X-Forwarded-For and keep the public Host header."),
+            fix=_PROXY_ADVICE,
         )
     if local is False:
-        return Reading("pass", "The public address does not accept local sign-in")
+        return Reading("unknown", "This check cannot see whether the proxy forwards the original address",
+                       {"observation": NOT_MEASURABLE}, fix=_PROXY_ADVICE)
     return Reading("unknown", "The public address does not say whether it accepts local sign-in")
 
 
