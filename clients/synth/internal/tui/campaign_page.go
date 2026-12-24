@@ -552,7 +552,15 @@ func tabLine(p ink, rows []factory.CampaignProgress, current, width int) string 
 }
 
 // pageFooter drops hints from the right when there is no room, and keeps Esc.
-func pageFooter(panel *campaignPanel, width int) string {
+// A notice takes the place of the hints. In follow mode there are no panes.
+func pageFooter(panel *campaignPanel, follow bool, width int) string {
+	const back = "  Esc back"
+	if panel.note != "" {
+		if room := width - len(back); room > 0 {
+			return clip(panel.note, room) + back
+		}
+		return "Esc back"
+	}
 	var hints []string
 	lists := 0
 	for list := range listCount {
@@ -566,10 +574,19 @@ func pageFooter(panel *campaignPanel, width int) string {
 	if lists > 1 {
 		hints = append(hints, "Tab pane")
 	}
+	if lists > 0 && !follow {
+		hints = append(hints, "Enter open")
+	}
 	if len(panel.rows) > 1 {
 		hints = append(hints, "←/→ campaign")
 	}
-	hints = append(hints, "r reload")
+	if lists > 0 {
+		hints = append(hints, "i issue")
+		if !follow {
+			hints = append(hints, "L agent")
+		}
+	}
+	hints = append(hints, "r reload", "? help")
 	for {
 		text := strings.Join(append(hints[:len(hints):len(hints)], "Esc back"), "  ")
 		if len(hints) == 0 || ansi.StringWidth(text) <= width {
@@ -693,6 +710,6 @@ func renderCampaignPage(s screen, p ink) string {
 	for len(lines) < h-1 {
 		lines = append(lines, "")
 	}
-	lines = append(lines[:max(0, h-1)], commandBar(p, pageFooter(panel, w), w))
+	lines = append(lines[:max(0, h-1)], commandBar(p, pageFooter(panel, s.Follow, w), w))
 	return strings.Join(lines, "\n")
 }
