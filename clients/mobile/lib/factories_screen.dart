@@ -382,7 +382,7 @@ class _FactoryRowState extends State<_FactoryRow> {
                 runSpacing: 8,
                 children: [
                   StatusChip(
-                    label: 'Needs you ${value.attention}',
+                    label: 'Needs attention ${value.attention}',
                     icon: Icons.priority_high,
                     tone: value.attention > 0
                         ? ChipTone.warning
