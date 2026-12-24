@@ -115,20 +115,29 @@ async def end_all_access(
     return ended
 
 
-async def sign_out_everywhere(db: AsyncSession, principal: "Principal") -> int:
-    """End all access of the caller's own user, and commit."""
+async def _serialize_for_caller(db: AsyncSession, principal: "Principal") -> str | None:
+    """Take the policy lock for a caller whose session is still live. Return how that session was made, if there is one."""
+    if principal.session_id is None:
+        await serialize_policy_write(db)
+        return None
     # Finish the authentication write first. Its session row must not stay locked while this waits for the policy lock.
     await db.commit()
     await serialize_policy_write(db)
-    if principal.session_id is not None:
-        # This request can have waited. An ended session must not end one that the person made after it. The locks keep
-        # a sign-out and a sign-in out until the commit: the user's row first, then the session, as a Mail send does.
-        await db.execute(select(FactoryUser.id).where(FactoryUser.id == principal.user_id).with_for_update(key_share=True))
-        session = (await db.execute(
-            select(*SESSION_END_COLUMNS).where(UserSession.id == principal.session_id).with_for_update(key_share=True)
-        )).one_or_none()
-        if session is None or session_has_ended(session, datetime.utcnow()):
-            raise UserPolicyError(401, "user_session_invalid")
+    # This request can have waited, and its session can have ended. The locks keep a sign-out and a sign-in out until
+    # the commit: the user's row first, then the session, as a Mail send does. The clock is read after the last wait.
+    await db.execute(select(FactoryUser.id).where(FactoryUser.id == principal.user_id).with_for_update(key_share=True))
+    session = (await db.execute(
+        select(*SESSION_END_COLUMNS).where(UserSession.id == principal.session_id).with_for_update(key_share=True)
+    )).one_or_none()
+    if session is None or session_has_ended(session, datetime.utcnow()):
+        raise UserPolicyError(401, "user_session_invalid")
+    return session.sign_in_method
+
+
+async def sign_out_everywhere(db: AsyncSession, principal: "Principal") -> int:
+    """End all access of the caller's own user, and commit."""
+    # An ended session must not end one that the person made after it.
+    await _serialize_for_caller(db, principal)
     ended = await end_all_access(db, principal.user_id, reason="signed_out_everywhere")
     await record_event(
         db, event_kind="user_signed_out_everywhere", source="user_sessions", occurred_at=datetime.utcnow(),
@@ -244,7 +253,7 @@ async def removed_user_history(db: AsyncSession, limit: int, before: tuple[datet
         (conflicting, None),
         ((event.actor_credential == "emergency_key") & (event.actor_reference == "shared-operator-credential"),
          "Emergency key"),
-        ((event.actor_credential == "session") &
+        (event.actor_credential.in_(("session", "local_signin")) &
          (event.actor_reference == literal("user:") + cast(actor.id, String)),
          func.coalesce(actor.github_login, actor.display_name)),
     ).label("removed_by")
@@ -320,13 +329,19 @@ async def create_user(
     return user
 
 
+async def _first_admin_for_claim(db: AsyncSession, principal: "Principal") -> FactoryUser:
+    """The first admin, under the policy lock, for a caller who may link and unlink that person's GitHub login."""
+    method = await _serialize_for_caller(db, principal)
+    user = await db.get(FactoryUser, principal.user_id, populate_existing=True)
+    if method == "github" or user is None or not user.is_bootstrap or user.removed_at is not None:
+        raise UserPolicyError(403, "emergency_key_required")
+    return user
+
+
 async def claim_bootstrap(
     db: AsyncSession, principal: "Principal", login: str, profile: GithubUserProfile | None,
 ) -> FactoryUser:
-    await serialize_policy_write(db)
-    user = await db.get(FactoryUser, principal.user_id, populate_existing=True)
-    if user is None or not user.is_bootstrap or user.removed_at is not None:
-        raise UserPolicyError(403, "emergency_key_required")
+    user = await _first_admin_for_claim(db, principal)
     if user.github_user_id is not None or user.github_login is not None:
         raise UserPolicyError(409, "bootstrap_already_claimed")
     conflict = _active_login(login)
@@ -344,11 +359,9 @@ async def claim_bootstrap(
 
 
 async def unclaim_bootstrap(db: AsyncSession, principal: "Principal") -> None:
-    await serialize_policy_write(db)
-    user = await db.get(FactoryUser, principal.user_id, populate_existing=True)
-    if user is None or not user.is_bootstrap or user.removed_at is not None:
-        raise UserPolicyError(403, "emergency_key_required")
-    await end_all_access(db, user.id, reason="bootstrap_unclaimed")
+    user = await _first_admin_for_claim(db, principal)
+    # The local session that asks stays signed in: it does not depend on the GitHub login.
+    await end_all_access(db, user.id, reason="bootstrap_unclaimed", keep_session_id=principal.session_id)
     user.github_login = None
     user.github_user_id = None
     user.github_avatar_url = None

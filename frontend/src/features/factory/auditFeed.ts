@@ -172,7 +172,9 @@ function isNotification(event: AuditEventRead): boolean {
 
 /** The plain name of the actor. Never a role code. */
 export function actorName(event: AuditEventRead, members: Record<number, string>): string {
-  if (event.actor_kind === "operator") return "Director";
+  if (event.actor_kind === "operator") {
+    return event.actor_credential === "local_signin" ? "Director (local sign-in)" : "Director";
+  }
   if (event.actor_kind === "member") {
     const match = /^member:(\d+)$/.exec(event.actor_reference ?? "");
     // A name that cannot be found reads "An agent", never "member <id>".
@@ -261,6 +263,7 @@ function actionOf(event: AuditEventRead, refused: boolean): string {
 function sameAction(left: AuditEventRead, right: AuditEventRead): boolean {
   return left.event_kind === right.event_kind
     && left.actor_reference === right.actor_reference
+    && left.actor_credential === right.actor_credential
     && left.item_id === right.item_id
     && left.scope_id === right.scope_id
     && left.team_preset_id === right.team_preset_id

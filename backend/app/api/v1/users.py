@@ -18,7 +18,7 @@ from app.services.supervisor_sessions import service as supervisor_sessions
 from app.services.github_client import GithubUserProfile
 from app.services.github_signin import SigninError, lookup_github_login
 from app.services.principal import Principal
-from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
+from app.services.user_sessions import USER_SESSION_HEADER, github_signin_available, required_signin, signin_enabled
 
 router = APIRouter()
 Role = Literal["admin", "member"]
@@ -140,19 +140,26 @@ async def _can_read_last_signin(request: Request, db: AsyncSession) -> bool:
     return True
 
 
-async def _lookup_login(login: str, expected_id: int | None = None) -> GithubUserProfile:
+async def _lookup_login(db: AsyncSession, login: str, expected_id: int | None = None) -> GithubUserProfile:
+    if required_signin():
+        # The guard can have written the session's last use. Do not hold the writer lock during a request to GitHub.
+        await db.commit()
     try:
         return await lookup_github_login(login, expected_id)
     except SigninError as exc:
-        raise HTTPException(exc.status, detail=exc.code) from None
+        detail: str | dict = exc.code
+        if exc.code == "github_unavailable" and required_signin():
+            detail = {"code": exc.code,
+                      "message": "GitHub could not be reached, so the account could not be checked."}
+        raise HTTPException(exc.status, detail=detail) from None
 
 
-async def _resolve_claim(payload: GithubClaim, *, enabled: bool) -> GithubUserProfile | None:
+async def _resolve_claim(db: AsyncSession, payload: GithubClaim, *, enabled: bool) -> GithubUserProfile | None:
     if not enabled:
         return None
     if payload.github_user_id is None:
         raise HTTPException(422, detail="github_user_id_required")
-    return await _lookup_login(payload.github_login, payload.github_user_id)
+    return await _lookup_login(db, payload.github_login, payload.github_user_id)
 
 
 @router.get("/users", response_model=list[UserDirectoryRead])
@@ -170,8 +177,8 @@ async def list_users(request: Request, response: Response, db: Database):
 
 
 @router.get("/users/github/{login}", dependencies=[Depends(require_signin_configured), Depends(require_admin())])
-async def preview_github_user(login: NonEmptyText) -> GithubUserProfile:
-    return await _lookup_login(login)
+async def preview_github_user(login: NonEmptyText, db: Database) -> GithubUserProfile:
+    return await _lookup_login(db, login)
 
 
 @router.get("/users/history", response_model=UserHistoryRead, dependencies=[Depends(require_operator)])
@@ -206,10 +213,13 @@ async def list_user_history(
 
 @router.post("/users", response_model=UserProfileRead, status_code=201)
 async def create_user(payload: UserCreate, principal: UserPrincipal, db: Database):
+    if required_signin() and not github_signin_available():
+        raise HTTPException(409, detail={"code": "github_signin_required",
+                                         "message": "Adding other people needs GitHub sign-in."})
     enabled = signin_enabled()
     if not enabled and payload.display_name is None:
         raise HTTPException(422, detail="display_name_required")
-    profile = await _resolve_claim(payload, enabled=enabled)
+    profile = await _resolve_claim(db, payload, enabled=enabled)
     login = profile.login if profile else payload.github_login
     display_name = payload.display_name or (profile.name if profile else None) or login
     user = await _apply(users.create_user(
@@ -218,15 +228,16 @@ async def create_user(payload: UserCreate, principal: UserPrincipal, db: Databas
     return _user_profile(user, admin=True)
 
 
-def _require_emergency_key(principal: Principal) -> None:
-    if principal.credential != "emergency_key":
+def _require_claim_authority(principal: Principal) -> None:
+    """The emergency key or a local session. A GitHub session of the same admin may not."""
+    if principal.credential != "emergency_key" and principal.sign_in_method != "local":
         raise HTTPException(403, detail="emergency_key_required")
 
 
 @router.post("/users/bootstrap/claim", response_model=BootstrapClaimRead)
 async def claim_bootstrap(payload: GithubClaim, principal: UserPrincipal, db: Database):
-    _require_emergency_key(principal)
-    profile = await _resolve_claim(payload, enabled=signin_enabled())
+    _require_claim_authority(principal)
+    profile = await _resolve_claim(db, payload, enabled=signin_enabled())
     login = profile.login if profile else payload.github_login
     user = await _apply(users.claim_bootstrap(db, principal, login, profile))
     return BootstrapClaimRead(github_login=login, github_user_id=user.github_user_id, avatar_url=user.github_avatar_url)
@@ -234,7 +245,7 @@ async def claim_bootstrap(payload: GithubClaim, principal: UserPrincipal, db: Da
 
 @router.delete("/users/bootstrap/claim", status_code=204)
 async def unclaim_bootstrap(principal: UserPrincipal, db: Database):
-    _require_emergency_key(principal)
+    _require_claim_authority(principal)
     await _apply(users.unclaim_bootstrap(db, principal))
 
 
