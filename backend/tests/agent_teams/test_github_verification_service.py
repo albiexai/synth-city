@@ -31,6 +31,7 @@ from app.models.database import (
 )
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_ci_watch_service import github_ci_watch_service
+from app.services.github_client import confirmed_merge
 from app.services.github_verification_service import github_verification_service
 from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_work_item_projection import _work_item_response
@@ -727,7 +728,7 @@ class _Client:
         self.merge_head_shas.append(expected_head_sha)
         if self.merge_error is not None:
             raise self.merge_error
-        return self.merge_result
+        return confirmed_merge(self.merge_result)
 
 
 def _reported_client(scope, item, pr_number):

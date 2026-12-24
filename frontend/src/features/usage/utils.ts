@@ -89,28 +89,25 @@ export function getRelativeTime(isoString: string): string {
 }
 
 /**
- * Model colors for consistent chart coloring
+ * Chart colour by model family, so that the next version of a family needs no edit
  */
 export const MODEL_COLORS: Record<string, string> = {
-  'claude-sonnet-4-20250514': 'hsl(var(--chart-1))',
-  'claude-opus-4-20250514': 'hsl(var(--chart-2))',
-  'claude-3-5-sonnet-20241022': 'hsl(var(--chart-3))',
-  'claude-3-5-haiku-20241022': 'hsl(var(--chart-4))',
-  'claude-3-opus-20240229': 'hsl(var(--chart-5))',
+  opus: 'hsl(var(--chart-1))',
+  sonnet: 'hsl(var(--chart-2))',
+  haiku: 'hsl(var(--chart-3))',
+  fable: 'hsl(var(--chart-4))',
+  gpt: 'hsl(var(--chart-5))',
   default: 'hsl(var(--muted-foreground))',
 }
 
 export function getModelColor(model: string): string {
-  return MODEL_COLORS[model] || MODEL_COLORS.default
+  const family = Object.keys(MODEL_COLORS).find((name) => model.includes(name))
+  return MODEL_COLORS[family ?? 'default']
 }
 
 /**
  * Shorten model name for display
  */
 export function shortenModelName(model: string): string {
-  return model
-    .replace('claude-', '')
-    .replace('-20250514', '')
-    .replace('-20241022', '')
-    .replace('-20240229', '')
+  return model.replace('claude-', '').replace(/[-@]\d{8}\b/, '')
 }

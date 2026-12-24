@@ -44,6 +44,7 @@ from app.services.github_approval_service import (
 from app.services.github_client import (
     GithubClient,
     GithubClientResponseError,
+    GithubMergeUnconfirmed,
     GithubTreeEntry,
     github_client,
 )
@@ -3601,7 +3602,7 @@ class GithubVerificationService:
                 await self._refuse_attempt(db, attempt_id, "hold")
                 return
         try:
-            await client.merge_pull(
+            merge = await client.merge_pull(
                 scope.repo_owner,
                 scope.repo_name,
                 int(item.pr_number),
@@ -3630,6 +3631,11 @@ class GithubVerificationService:
                     f"Auto-merge failed with GitHub status {status_code}; requires human merge.",
                 )
             return
+        except GithubMergeUnconfirmed as exc:
+            # A readable answer that confirms nothing is no delivery. The other items go on; the next poll reads the PR.
+            await self._record_attempt_failure(db, attempt_id, exc)
+            logger.warning("GitHub did not confirm the merge for work item %s; the next poll reads its PR", item.id)
+            return
         except BaseException as exc:
             # Transport, malformed answers or a stop during the call: recorded, then handled as before.
             await self._record_attempt_failure(db, attempt_id, exc)
@@ -3639,7 +3645,8 @@ class GithubVerificationService:
         # stays unknown (null); the record time is the observation time.
         await self._mark_merged_with_fact(
             db, item, {"number": item.pr_number},
-            source="github_verification_service._process_review_item.auto_merge")
+            source="github_verification_service._process_review_item.auto_merge",
+            confirmed_merge_sha=merge.get("sha"))
         item.auto_merged_at = datetime.utcnow()
         await merge_attempts.finish(db, attempt_id, merge_attempts.MERGED, None)
         await db.commit()
@@ -4546,7 +4553,8 @@ class GithubVerificationService:
         item.updated_at = datetime.utcnow()
 
     async def _mark_merged_with_fact(
-        self, db: AsyncSession, item: GithubWorkItem, pull: dict | None, *, source: str
+        self, db: AsyncSession, item: GithubWorkItem, pull: dict | None, *, source: str,
+        confirmed_merge_sha: str | None = None,
     ) -> None:
         # R02: the sourced merge outcome is recorded in the merge transaction,
         # bound to the attempt, revision and PR artifact.
@@ -4554,7 +4562,7 @@ class GithubVerificationService:
         from app.services.github_issue_closure_service import queue_issue_closure
 
         await lock_terminal_transition(db, item)
-        await _audit.record_merged_delivery(db, item, pull, source=source)
+        await _audit.record_merged_delivery(db, item, pull, source=source, confirmed_merge_sha=confirmed_merge_sha)
         self._mark_merged(item)
         await complete_current_revision(db, item, source=source, terminal_status="merged")
         await queue_issue_closure(db, item)
