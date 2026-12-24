@@ -155,7 +155,7 @@ async def _oauth_user_profile(access_token: str) -> GithubUserProfile | None:
 
 
 async def complete_signin(
-    db: AsyncSession, github_access_token: str, client: SessionClient, ua: str | None,
+    db: AsyncSession, github_access_token: str, client: SessionClient, ua: str | None, *, remember: bool = False,
 ) -> tuple[str, FactoryUser]:
     try:
         profile = await _oauth_user_profile(github_access_token)
@@ -190,7 +190,7 @@ async def complete_signin(
     user.github_avatar_url = profile.avatar_url
     user.last_signed_in_at = now
     await db.flush()
-    token = await create_session(db, user.id, client, ua)
+    token = await create_session(db, user.id, client, ua, remember=remember)
     await record_event(
         db, event_kind="user_signin", source="github_signin", occurred_at=now,
         actor=actor,

@@ -195,8 +195,14 @@ async def test_sqlite_session_client_upgrade_preserves_existing_sessions(tmp_pat
             db.add(user)
             await db.flush()
             user_id = user.id
-            legacy = {kind: await user_sessions.create_session(db, user_id, kind, None)
-                      for kind in ("browser", "device")}
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            legacy = {kind: f"synthetic-legacy-{kind}" for kind in ("browser", "device")}
+            for kind, token in legacy.items():  # this table predates the columns that create_session writes
+                await db.execute(text(
+                    "INSERT INTO user_sessions (user_id, token_sha256, client, created_at, last_used_at, expires_at) "
+                    "VALUES (:user_id, :digest, :kind, :now, :now, :ends)"
+                ), {"user_id": user_id, "digest": sha256(token.encode()).hexdigest(), "kind": kind, "now": now,
+                    "ends": now + timedelta(hours=24)})
         async with engine.connect() as conn:
             await _run_sqlite_compat_migrations(conn)
             await _run_sqlite_compat_migrations(conn)
