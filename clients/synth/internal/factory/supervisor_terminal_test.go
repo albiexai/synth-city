@@ -215,6 +215,42 @@ func TestSupervisorTerminalWatchesAfterTypingIsTaken(t *testing.T) {
 	}
 }
 
+// A silent network loss ends the terminal. Each frame, a control frame too, restarts the limit.
+func TestSupervisorTerminalEndsASilentConnection(t *testing.T) {
+	stop := make(chan struct{})
+	c := supervisorTerminal(t, "watch", func(ws *websocket.Conn) {
+		for range 8 {
+			time.Sleep(100 * time.Millisecond)
+			websocket.Message.Send(ws, `{"type":"ping"}`)
+		}
+		websocket.Message.Send(ws, []byte("still here"))
+		<-stop // silent, and still open
+	})
+	s, err := c.OpenSupervisorTerminal(t.Context(), 7, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	defer close(stop)
+	s.(*supervisorStream).silence = 500 * time.Millisecond
+	if out, err := s.ReadOutput(); err != nil || string(out) != "still here" {
+		t.Fatalf("pings did not keep the terminal open: %q, %v", out, err)
+	}
+	end := make(chan error, 1)
+	go func() {
+		_, err := s.ReadOutput()
+		end <- err
+	}()
+	select {
+	case err := <-end:
+		if !errors.Is(err, ErrDisconnected) {
+			t.Fatalf("a silent connection ended with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a silent connection stayed open")
+	}
+}
+
 func TestSupervisorTerminalTicketRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
