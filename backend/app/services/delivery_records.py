@@ -1,0 +1,242 @@
+"""What the factory knows about the pull requests of an issue: its deliveries, and the outcomes nobody has read yet.
+
+The audit events outlive the team, the scope and the work item, so they are the source. Each pull request that the
+factory names for an issue is exactly one of: a merged delivery, known without a delivery, or a candidate to read.
+This module only reads the database. It does not call GitHub.
+"""
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from collections.abc import Collection
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from functools import lru_cache
+from typing import Literal
+from weakref import WeakKeyDictionary
+
+from sqlalchemy import and_, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.database import FactoryAuditEvent, GithubWorkItem, TeamGithubScope
+from app.services import factory_audit_service as audit
+from app.services.campaign_progress_service import IssueKey
+
+OUTCOME_KIND = "delivery_commit"
+_ENDED_KIND = "stopped_work_item_ended"
+_FINAL = ("merged", "closed_unmerged")  # the outcomes that are stored
+_PullKey = tuple[str, int]  # the repository and the pull request number
+
+
+@dataclass(frozen=True)
+class DeliveryRecord:
+    event_id: int
+    repository: str
+    issue_number: int
+    pr_number: int
+    merge_commit_sha: str | None
+    merged_at: datetime | None
+    observed_at: datetime
+    superseded: bool
+
+
+@dataclass(frozen=True)
+class PullOutcome:
+    state: Literal["merged", "closed_unmerged", "open", "unreadable"]
+    merge_commit_sha: str | None
+    merged_at: datetime | None
+
+
+@dataclass(frozen=True)
+class _Proof:
+    """One event that reports a merge, or a stored outcome."""
+
+    event_id: int
+    observed_at: datetime
+    merge_commit_sha: str | None
+    merged_at: datetime | None
+
+
+@dataclass
+class _Index:
+    """The facts of one database's events up to ``last``. Applying an event twice changes nothing.
+
+    ``outcomes`` and ``read_for`` have the exact repository. The other facts have the name that the ledger stores.
+    """
+
+    last: tuple | None = None
+    named: dict[IssueKey, set[int]] = field(default_factory=lambda: defaultdict(set))
+    merged: dict[_PullKey, dict[int, _Proof]] = field(default_factory=lambda: defaultdict(dict))
+    superseded: dict[IssueKey, dict[int, dict[int, _Proof]]] = field(
+        default_factory=lambda: defaultdict(lambda: defaultdict(dict)))
+    closed: set[_PullKey] = field(default_factory=set)
+    accepted_designs: set[tuple[IssueKey, int]] = field(default_factory=set)
+    outcomes: dict[_PullKey, tuple[str, _Proof]] = field(default_factory=dict)
+    read_for: dict[IssueKey, set[int]] = field(default_factory=lambda: defaultdict(set))
+
+
+_INDEXES: WeakKeyDictionary = WeakKeyDictionary()  # one index for each database engine
+
+
+@lru_cache(maxsize=4096)
+def _stored_name(repository: str) -> str:
+    """The ledger redacts text that looks like a secret, also in a long repository name with digits."""
+    return "/".join(audit.sanitize_text(part) for part in repository.lower().split("/", 1))
+
+
+def _pull_of(artifact: str | None) -> _PullKey | None:
+    match = re.fullmatch(r"([^/]+/[^/]+)/pull/([1-9][0-9]*)", artifact or "")
+    return (match[1].lower(), int(match[2])) if match else None
+
+
+async def _read_after(db: AsyncSession, after: int, newest: int) -> tuple[list, list]:
+    """The pull requests that the snapshots name, and the facts about them. No join: parents can be deleted."""
+    event, snapshot = FactoryAuditEvent, FactoryAuditEvent.context_snapshot
+    part = and_(event.id > after, event.id <= newest)
+    names = (await db.execute(select(
+        snapshot["repo_owner"].as_string().label("owner"), snapshot["repo_name"].as_string().label("name"),
+        snapshot["issue_number"].as_integer().label("issue"), snapshot["pr_number"].as_integer().label("pull"),
+    ).where(part, event.event_kind != OUTCOME_KIND, snapshot["issue_number"].as_integer() > 0,
+            snapshot["pr_number"].as_integer() > 0).distinct())).all()
+    facts = (await db.execute(select(
+        event.id, event.event_kind, event.occurred_at, event.fact_time, event.fact_source, event.delivery_outcome,
+        event.replay_key, snapshot.label("snapshot"), event.after_values,
+    ).where(part, or_(
+        and_(event.event_kind == "delivery_evidence",
+             event.delivery_outcome.in_(("delivered", "closed_without_delivery"))),
+        event.event_kind.in_((_ENDED_KIND, OUTCOME_KIND)))))).all()
+    return names, facts
+
+
+def _apply(index: _Index, names: list, facts: list) -> None:
+    for row in names:
+        if row.owner and row.name:
+            index.named[_stored_name(f"{row.owner}/{row.name}"), row.issue].add(row.pull)
+    for row in facts:
+        snapshot, values = row.snapshot or {}, row.after_values or {}
+        owner, name, number = (snapshot.get(key) for key in ("repo_owner", "repo_name", "issue_number"))
+        if not (owner and name and number):
+            continue
+        proof = _Proof(row.id, row.occurred_at, snapshot.get("merge_commit_sha"), row.fact_time)
+        if row.event_kind == OUTCOME_KIND:
+            # The replay key is not redacted, so it alone names the exact pull request.
+            pull = _pull_of((row.replay_key or "").split("|")[0].removeprefix(f"{OUTCOME_KIND}:"))
+            if pull is not None and values.get("outcome") in _FINAL:
+                index.outcomes[pull] = values["outcome"], proof
+                index.read_for[pull[0], number].add(pull[1])
+            continue
+        issue = _stored_name(f"{owner}/{name}"), number
+        if row.event_kind == _ENDED_KIND:
+            number = values.get("superseding_pr_number")
+            if values.get("outcome") == "superseded" and number:
+                index.superseded[issue][number][row.id] = replace(
+                    proof, merge_commit_sha=values.get("merge_commit_sha"), merged_at=None)
+            continue
+        pull = _pull_of(snapshot.get("artifact"))
+        if pull is None or pull[0] != issue[0]:
+            continue
+        if row.fact_source == "github_pull_request_merged":
+            index.named[issue].add(pull[1])
+            index.merged[pull][row.id] = proof
+        elif row.delivery_outcome == "closed_without_delivery":
+            index.closed.add(pull)
+        else:
+            index.accepted_designs.add((issue, pull[1]))
+
+
+async def _current_index(db: AsyncSession) -> _Index:
+    """Add the events after the last known one. The caller must use the result before it awaits anything."""
+    event = FactoryAuditEvent
+    mark = select(event.id, event.recorded_at, event.event_kind, event.operation_id)
+    engine = db.get_bind().engine
+    while True:
+        index = _INDEXES.setdefault(engine, _Index())
+        last = index.last
+        # SQLite gives the id of an event that was rolled back to the next one. If the last known event is not there
+        # any more, or is another one, the index holds an event that never was committed.
+        if last is not None:
+            found = (await db.execute(mark.where(event.id == last[0]))).one_or_none()
+            if found is None or tuple(found) != last:
+                if _INDEXES.get(engine) is index and index.last == last:
+                    _INDEXES[engine] = _Index()
+                continue
+        newest = (await db.execute(mark.order_by(event.id.desc()).limit(1))).one_or_none()
+        if newest is None:
+            return _Index()
+        rows = await _read_after(db, last[0] if last else 0, newest.id)
+        # Another session can have changed the index meanwhile, also with events that it has not committed.
+        if _INDEXES.get(engine) is index and index.last == last:
+            _apply(index, *rows)
+            index.last = tuple(newest)
+            return index
+
+
+async def _current_pulls(db: AsyncSession, issues: Collection[IssueKey]) -> dict[IssueKey, set[int]]:
+    """The pull requests that current work items name. An item can name one before any event does."""
+    rows = (await db.execute(
+        select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name, GithubWorkItem.issue_number,
+               GithubWorkItem.pr_number)
+        .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
+        .where(GithubWorkItem.pr_number > 0,
+               GithubWorkItem.issue_number.in_({number for _, number in issues})))).all()
+    result = defaultdict(set)
+    for row in rows:
+        result[f"{row.repo_owner}/{row.repo_name}".lower(), row.issue_number].add(row.pr_number)
+    return result
+
+
+def _record(issue: IssueKey, pull: int, proofs: list[_Proof], *, superseded: bool) -> DeliveryRecord:
+    """One record for all reports of a merge. The first report counts, and the others only fill what it lacks."""
+    return DeliveryRecord(
+        proofs[0].event_id, *issue, pull,
+        next((each.merge_commit_sha for each in proofs if each.merge_commit_sha), None),
+        next((each.merged_at for each in proofs if each.merged_at), None), proofs[0].observed_at, superseded)
+
+
+def _settle(index: _Index, issue: IssueKey, current: set[int]) -> tuple[list[DeliveryRecord], set[int]]:
+    """Put each pull request of the issue in exactly one group: a record, known without a delivery, or a candidate."""
+    repository, number = issue
+    stored = _stored_name(repository), number
+    # Two repositories can have the same redacted name. Then the ledger's facts can belong to the other one: they name
+    # pull requests to read, but they prove nothing. Only a current row has the full name, so only it links the issue to
+    # a pull request that was read as merged. Without that link the pull request stays a candidate.
+    exact = stored[0] == repository
+    own = index.named.get(stored, set()) | current
+    ended = index.superseded.get(stored, {})
+    records, candidates = [], set()
+    for pull in own | index.read_for.get(issue, set()) | ended.keys():
+        state, outcome = index.outcomes.get((repository, pull), (None, None))
+        read = [outcome] if state == "merged" and (exact or pull in current) else []
+        merged = index.merged.get((repository, pull), {}) if exact and pull in own else {}
+        if merged:  # a real delivery wins over a superseded end for the same pull request
+            records.append(_record(issue, pull, [merged[key] for key in sorted(merged)] + read, superseded=False))
+        elif pull in ended and (exact or read):
+            proofs = [ended[pull][key] for key in sorted(ended[pull])] if exact else []
+            records.append(_record(issue, pull, proofs + read, superseded=True))
+        elif read:
+            records.append(_record(issue, pull, read, superseded=False))
+        elif state != "closed_unmerged" and not (
+                exact and ((repository, pull) in index.closed or (issue, pull) in index.accepted_designs)):
+            candidates.add(pull)
+    return records, candidates
+
+
+async def _settle_all(db: AsyncSession, issues: Collection[IssueKey]) -> dict[IssueKey, tuple[list, set[int]]]:
+    lower = {issue: (issue[0].lower(), issue[1]) for issue in issues}
+    current = await _current_pulls(db, lower.values())
+    index = await _current_index(db)
+    return {issue: _settle(index, key, current.get(key, set())) for issue, key in lower.items()}
+
+
+async def delivery_records(
+    db: AsyncSession, issues: Collection[IssueKey],
+) -> dict[IssueKey, tuple[DeliveryRecord, ...]]:
+    """The merged pull requests of each issue, the newest first. Every issue asked for is in the result."""
+    return {issue: tuple(sorted(records, key=lambda each: (each.merged_at or each.observed_at, each.event_id),
+                                reverse=True))
+            for issue, (records, _) in (await _settle_all(db, issues)).items()}
+
+
+async def candidate_pulls(db: AsyncSession, issues: Collection[IssueKey]) -> dict[IssueKey, frozenset[int]]:
+    """The factory's pull requests for each issue whose outcome is not known. Every issue asked for is in the result."""
+    return {issue: frozenset(candidates) for issue, (_, candidates) in (await _settle_all(db, issues)).items()}
