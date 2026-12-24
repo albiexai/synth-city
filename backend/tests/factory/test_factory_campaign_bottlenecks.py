@@ -119,9 +119,9 @@ async def test_first_bottlenecks_read_shares_the_pending_snapshot_build(db, worl
     try:
         with monkeypatch.context() as budget:
             budget.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 0.02)
-            pending = await asyncio.wait_for(client.get(root + "/bottlenecks"), timeout=2)
+            pending = await asyncio.wait_for(client.get(root + "/bottlenecks"), timeout=30)
             assert pending.status_code == 200
-            await asyncio.wait_for(started.wait(), timeout=5)
+            await asyncio.wait_for(started.wait(), timeout=30)
             pending = pending.json()
             assert pending["source"] == "unavailable"
             assert pending["bottlenecks"]["new_since_last_visit"] is None

@@ -40,6 +40,7 @@ func Watch(ctx context.Context, c *factory.Client, q factory.Query, follow int64
 		board := New(boardCtx, c, q, follow, interval, name, version).(*model)
 		err := run(boardCtx, board)
 		cancel()
+		board.waitForRedemption()
 		if err != nil || !board.switchFactory {
 			return err
 		}

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Choose which backend tests a pull request runs (#2780).
 
-Nothing runs this yet: the backend workflow uses it from #2797. That workflow must run this file, its map and
-``docs_only.py`` from the pull request's BASE commit, so that a pull request cannot change its own selection.
+The backend workflow runs it (#2797). That workflow must run this file, its map and ``docs_only.py`` from the
+pull request's BASE commit, so that a pull request cannot change its own selection.
 
 It writes ``selection=<json>`` to $GITHUB_OUTPUT. The mode is ``project`` (only the project-wide tests),
 ``backend`` (everything but the upgrade tests) or ``all``. Every doubt gives ``all``. The lists are in
