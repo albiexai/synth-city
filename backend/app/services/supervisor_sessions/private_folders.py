@@ -1,6 +1,8 @@
-"""The Claude project folders of factory-launched Supervisors. The Sessions pages leave them out."""
+"""The folders of factory-launched Supervisors. The Sessions and Plans pages leave them out."""
 
 from collections.abc import Collection
+import errno
+import os
 from pathlib import Path
 import re
 
@@ -30,13 +32,31 @@ async def supervisor_checkouts(db: AsyncSession) -> frozenset[Path]:
             checkouts.add(Path(recorded))
         if repo_path:
             # A launch records its checkout only after the start. prepare_supervisor_checkout puts it here.
-            checkouts.add(Path(repo_path).resolve().parent / "supervisors" / str(actor_id))
-    return frozenset(checkouts | {checkout.resolve() for checkout in checkouts})
+            checkouts.add(Path(os.path.realpath(repo_path)).parent / "supervisors" / str(actor_id))
+    return frozenset(checkouts | {Path(os.path.realpath(checkout)) for checkout in checkouts})
 
 
 async def supervisor_project_folders(db: AsyncSession) -> frozenset[str]:
     """Claude project folder names of every checkout a factory-launched Supervisor ever had."""
     return frozenset(claude_project_folder(checkout) for checkout in await supervisor_checkouts(db))
+
+
+def in_supervisor_checkout(directory: str | None, checkouts: Collection[Path]) -> bool:
+    """Whether a working directory is a Supervisor checkout or inside one. ``checkouts`` is supervisor_checkouts().
+
+    A directory that is unknown, relative or a link that loops could be any of them: it counts when there are any.
+    """
+    if not checkouts:
+        return False
+    if not directory or not os.path.isabs(directory):
+        return True
+    resolved = Path(os.path.realpath(directory))
+    try:
+        resolved.stat()
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return True
+    return any(resolved.is_relative_to(checkout) for checkout in checkouts)
 
 
 def is_private_folder(folder: str, private: Collection[str]) -> bool:
