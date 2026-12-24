@@ -56,6 +56,8 @@ export function setOperatorToken(token: string): void {
     return
   }
   try {
+    // The mark goes first: without it, a key that is cleared later would hand this tab to the remembered session (#2643).
+    storage()?.setItem(PRODUCT_STORAGE_KEYS.ownCredential, '1')
     storage()?.setItem(OPERATOR_TOKEN_KEY, normalized)
   } catch {
     return

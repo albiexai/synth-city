@@ -6,6 +6,7 @@ export type AuthStatus = {
   // Left out by a controller that does not require sign-in, and by an older one.
   github_signin_available?: boolean
   local_signin_available?: boolean
+  remembered_sessions?: boolean
 }
 
 export type UserIdentity = {

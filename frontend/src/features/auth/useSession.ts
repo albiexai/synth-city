@@ -1,8 +1,11 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { type NavigateFunction, useLocation, useNavigate } from 'react-router-dom'
 import { clearOperatorToken, getOperatorToken, subscribeOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { ApiHttpError, clearUserSession, getUserSession, setSigninEnabled, signedIn, SIGNIN_REQUIRED_EVENT } from '@/lib/api'
-import { storedCredential } from '@/lib/authHeaders'
+import {
+  ApiHttpError, clearUserSession, getUserSession, isSigningOut, setSigninEnabled, signedIn, SIGNIN_REQUIRED_EVENT, stopSending,
+} from '@/lib/api'
+import { rememberedSessionChanged, resetPageSession, storedCredential } from '@/lib/authHeaders'
+import { loadPage } from '@/lib/pageLoad'
 import { fetchAuthStatus, fetchMe, sameOriginPath } from './api'
 import type { AuthStatus, UserIdentity } from './types'
 
@@ -46,19 +49,41 @@ export function refreshCredentials(): void {
   update({ session, key, credential, ...(credential !== state.credential ? { me: null, known: false, identityReadFinished: false } : {}) })
 }
 
-/** The last step of every way to sign in: act as this person, and forget a Director key stored in this tab earlier (R9). */
-export function finishSignin(session: string): void {
+/** The last step of every way to sign in: open `path` as this person, and forget a Director key this tab had (R9). */
+export function finishSignin(session: string, path: string, navigate: NavigateFunction): void {
   signedIn(session)
   clearOperatorToken()
   refreshCredentials()
+  goAsNewPerson(path, navigate)
+}
+
+/**
+ * Go to `path` as whoever this tab has just become (#2643). The page is loaded, not only shown: that closes the previous
+ * person's terminals and drops the caches, Mail tokens and late answers together. Without remembered sessions, as before.
+ */
+export function goAsNewPerson(path: string, navigate: NavigateFunction): void {
+  if (state.status?.remembered_sessions !== true) { void navigate(path, { replace: true }); return }
+  stopSending()
+  loadPage(path)
+}
+
+/** Follow another tab that signed in or out. A sign-out that runs here loads the page itself when it is done. */
+function followOtherTabs(): boolean {
+  if (state.status?.remembered_sessions !== true || isSigningOut() || !rememberedSessionChanged()) return false
+  stopSending()
+  // Whoever was asked to sign in here is signed in now, so the page they wanted opens.
+  const { pathname, search } = window.location
+  loadPage(pathname === '/sign-in' ? sameOriginPath(new URLSearchParams(search).get('returnTo')) : undefined)
+  return true
 }
 
 /** Take a fresh /auth/status: a session from when sign-in was on is never sent to a factory that has it off. */
 function applyStatus(next: AuthStatus): void {
-  if (!next.signin_enabled && getUserSession() !== null) clearUserSession()
+  if (!next.signin_enabled && getUserSession() !== null) void clearUserSession()
   setSigninEnabled(next.signin_enabled)
   update({ status: next })
   refreshCredentials()
+  followOtherTabs()
 }
 
 const validStatus = (value: unknown): value is AuthStatus =>
@@ -163,6 +188,7 @@ export function useReadsHeld(): boolean {
 
 /** Only for tests: forget what an earlier render learnt. */
 export function resetAuthState(): void {
+  resetPageSession()
   state = initialState()
   running = null
   queued = false
@@ -174,7 +200,7 @@ export function resetAuthState(): void {
 
 export const SIGNIN_PATHS = ['/sign-in', '/auth/callback']
 
-export function signInPath(returnTo: string, reason?: 'signed_out'): string {
+export function signInPath(returnTo: string, reason?: 'signed_out' | 'signout_refused' | 'signout_unreachable'): string {
   const query = new URLSearchParams({ returnTo: sameOriginPath(returnTo) })
   if (reason) query.set('reason', reason)
   return `/sign-in?${query}`
@@ -208,6 +234,7 @@ export function useSessionGate(): void {
 
   useEffect(() => {
     const onSigninRequired = () => {
+      if (followOtherTabs()) return
       const now = latest.current
       if (!now.onSigninPage) void navigate(signInPath(now.here, now.session ? 'signed_out' : undefined), { replace: true })
       refreshCredentials()
@@ -215,4 +242,13 @@ export function useSessionGate(): void {
     window.addEventListener(SIGNIN_REQUIRED_EVENT, onSigninRequired)
     return () => window.removeEventListener(SIGNIN_REQUIRED_EVENT, onSigninRequired)
   }, [navigate])
+
+  // A sleeping tab can miss the storage event, so it compares again when it is shown.
+  useEffect(() => {
+    const mounted = new AbortController()
+    window.addEventListener('storage', followOtherTabs, mounted)
+    window.addEventListener('pageshow', followOtherTabs, mounted)
+    document.addEventListener('visibilitychange', followOtherTabs, mounted)
+    return () => mounted.abort()
+  }, [])
 }
