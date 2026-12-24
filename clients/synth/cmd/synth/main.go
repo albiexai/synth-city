@@ -289,6 +289,9 @@ var (
 	readHidden = func() (string, error) { return readWithoutEcho(int(os.Stdin.Fd())) }
 )
 
+// interrupts are what a person, or their terminal, sends to end the program.
+var interrupts = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
+
 // readWithoutEcho reads one line. By default an interrupt ends the process while
 // echo is off, and a shell such as sh leaves it off. So catch it and restore.
 func readWithoutEcho(fd int) (string, error) {
@@ -296,7 +299,7 @@ func readWithoutEcho(fd int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	ctx, stop := signal.NotifyContext(context.Background(), interrupts...)
 	defer stop()
 	var typed []byte
 	read := make(chan error, 1)
@@ -338,6 +341,10 @@ func signIn(ctx context.Context, c *factory.Client, out io.Writer) error {
 			return errors.New("could not read the code")
 		}
 		if strings.TrimSpace(code) != "" {
+			// An interrupt from here on must not strand the new session: it
+			// cancels ctx, and the client then signs the session out.
+			ctx, stop := signal.NotifyContext(ctx, interrupts...)
+			defer stop()
 			session, err := c.RedeemLocalCode(ctx, o, code)
 			if err != nil {
 				return err
