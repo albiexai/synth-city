@@ -80,7 +80,8 @@ async def _closure_state(
         raise GithubClientResponseError("GitHub issue state was unavailable for closure")
     if issue["state"] == "closed":
         return "closed"
-    if issue.get("state_reason") != "reopened":
+    # Only a present null says "never reopened". A missing or unknown reason does not, so the job reads the event.
+    if issue.get("state_reason", "missing") is None:
         return "open"
     _, merged_at = await read_merge()
     reopened_at = await client.last_reopened_at(owner, repo, issue_number)

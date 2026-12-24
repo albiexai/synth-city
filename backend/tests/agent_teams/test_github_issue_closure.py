@@ -15,6 +15,8 @@ from app.services.github_client import GithubClientResponseError
 from app.services.github_verification_service import github_verification_service
 
 MERGED_AT = datetime(2026, 11, 26, 7, tzinfo=timezone.utc)
+MISSING = object()
+UNUSABLE_REASONS = {"missing": MISSING, "not text": 7, "unknown": "new"}
 
 
 @asynccontextmanager
@@ -68,7 +70,8 @@ class Github:
     async def get_issue(self, owner, repo, number):
         assert (owner, repo, number) == ("o", "r", 94)
         self.reads += 1
-        return {"number": number, "state": self.issue_state, "state_reason": self.state_reason}
+        reason = {} if self.state_reason is MISSING else {"state_reason": self.state_reason}
+        return {"number": number, "state": self.issue_state, **reason}
 
     async def last_reopened_at(self, owner, repo, number):
         assert (owner, repo, number) == ("o", "r", 94)
@@ -76,8 +79,8 @@ class Github:
             raise self.reopened_at
         return self.reopened_at
 
-    def reopen(self, at):
-        self.issue_state, self.state_reason, self.reopened_at = "open", "reopened", at
+    def reopen(self, at, reason="reopened"):
+        self.issue_state, self.state_reason, self.reopened_at = "open", reason, at
 
     async def get_pull(self, owner, repo, number):
         assert (owner, repo, number) == ("o", "r", 5)
@@ -326,13 +329,16 @@ async def test_incomplete_comment_history_cannot_prove_the_note_is_absent(job):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("after_merge", [timedelta(0), timedelta(days=1)], ids=["same second", "later"])
-async def test_lost_reply_then_reopened_is_not_closed_again(job, after_merge):
+@pytest.mark.parametrize(("after_merge", "reason"), [
+    pytest.param(timedelta(0), "reopened", id="same second"), pytest.param(timedelta(days=1), "reopened", id="later"),
+    *(pytest.param(timedelta(days=1), reason, id=f"reason {name}") for name, reason in UNUSABLE_REASONS.items()),
+])
+async def test_lost_reply_then_reopened_is_not_closed_again(job, after_merge, reason):
     remote = Github(lose="close")
     assert not await poll_when_due(job, remote)
     assert remote.closed == 1
     remote.lose = None
-    remote.reopen(MERGED_AT + after_merge)
+    remote.reopen(MERGED_AT + after_merge, reason)
     assert await poll_when_due(job, remote)
     assert (remote.issue_state, remote.closed, len(remote.comments)) == ("open", 1, 1)
 
@@ -367,12 +373,15 @@ async def test_issue_reopened_before_its_merge_is_closed_once(job):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("unreadable", [
-    httpx.ReadTimeout("Fixture lost the reopening"), GithubClientResponseError("Fixture answer was malformed"), None,
-], ids=["failed request", "malformed answer", "no event"])
-async def test_unreadable_reopening_waits(job, unreadable):
+@pytest.mark.parametrize(("unreadable", "reason"), [
+    pytest.param(httpx.ReadTimeout("Fixture lost the reopening"), "reopened", id="failed request"),
+    pytest.param(GithubClientResponseError("Fixture answer was malformed"), "reopened", id="malformed answer"),
+    pytest.param(None, "reopened", id="no event"),
+    *(pytest.param(None, reason, id=f"no event, reason {name}") for name, reason in UNUSABLE_REASONS.items()),
+])
+async def test_unreadable_reopening_waits(job, unreadable, reason):
     remote = Github()
-    remote.reopen(unreadable)
+    remote.reopen(unreadable, reason)
     assert not await poll_when_due(job, remote)
     assert (remote.closed, remote.comments) == (0, [])
     remote.reopen(MERGED_AT - timedelta(days=1))
