@@ -641,6 +641,7 @@ def test_whole_tree_writers_stay_inside_declared_namespaces():
             "services/github_terminal_revision_service.py",
             "amendment_budget_exhausted",
         ),
+        ("services/start_evidence.py", "launch_outcome_unknown"),
     ]
     direct_literals = [write for write in writes if write.field == "escalation_reason"
                        and write.form == "assignment" and write.value is not None]
