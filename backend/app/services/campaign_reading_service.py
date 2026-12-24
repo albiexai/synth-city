@@ -125,14 +125,12 @@ def parse_issues(issues, *, repository: str, parent: IssueKey | None,
     return tuple(observed[number] for number in sorted(observed))
 
 
-async def current_targets(db, scope_ids=None) -> list[ReadingTarget]:
-    """What each scope selects as the records are now. A scope with nothing to select has no target."""
-    from app.services.agent_team_campaign_service import _parent, agent_team_campaign_service
+def targets_of(scopes) -> list[ReadingTarget]:
+    """What these scope rows select. A scope with nothing to select has no target."""
+    from app.services.agent_team_campaign_service import _parent
 
     targets = []
-    for scope in await agent_team_campaign_service._scopes(db):
-        if scope_ids is not None and scope.id not in scope_ids:
-            continue
+    for scope in scopes:
         url = _parent(scope.parent_issue_url)
         parent = (f"{url[0]}/{url[1]}".lower(), url[2]) if url else None
         if scope.campaign_selector:
@@ -146,6 +144,14 @@ async def current_targets(db, scope_ids=None) -> list[ReadingTarget]:
             targets.append(ReadingTarget(scope.id, scope.campaign_id, scope.repo_owner, scope.repo_name, selector,
                                          parent))
     return targets
+
+
+async def current_targets(db, scope_ids=None) -> list[ReadingTarget]:
+    """What each scope selects as the records are now."""
+    from app.services.agent_team_campaign_service import agent_team_campaign_service
+
+    return targets_of(scope for scope in await agent_team_campaign_service._scopes(db)
+                      if scope_ids is None or scope.id in scope_ids)
 
 
 def _selection(target: ReadingTarget) -> campaigns.CampaignSelector | None:

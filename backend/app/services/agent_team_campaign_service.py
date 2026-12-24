@@ -17,7 +17,7 @@ from app.models.factory_schemas import (
 from app.models.schemas import PlannedCampaignDecision
 from app.services import campaign_progress_service as progress
 from app.services import campaign_record_service as campaigns
-from app.services.campaign_reading_service import current_targets, load_readings
+from app.services.campaign_reading_service import load_readings, targets_of
 from app.services import factory_audit_service as audit
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
 from app.services.github_work_item_disposition_service import load_display_states
@@ -80,10 +80,11 @@ class AgentTeamCampaignService:
         """
         if not scopes:
             return None
-        readings = await load_readings(db, await current_targets(db, {scope.id for scope in scopes}))
-        by_scope = {scope_id: reading for (scope_id, _), reading in readings.items()}
-        found = [by_scope.get(scope.id) for scope in scopes]
-        if any(reading is None or reading.issues is None for reading in found):
+        # From the rows that the caller checked: a second query could name what the scope selects later.
+        targets = targets_of(scopes)
+        readings = await load_readings(db, targets)
+        found = [readings.get((target.scope_id, target.campaign_key)) for target in targets]
+        if len(found) != len(scopes) or any(reading is None or reading.issues is None for reading in found):
             return None
         return [BacklogObservation(tuple(
             (issue.number, BacklogIssue(issue.state, issue.title, issue.labels, issue.state_reason, issue.milestone))

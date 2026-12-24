@@ -221,11 +221,39 @@ async def overview_campaign(client, team_id):
     return response.json()["campaign"]
 
 
+async def finish_while_reading(factory_store, monkeypatch, campaign_id):
+    """The team has its own empty reading, and the campaign finishes after a page selected it (#2916)."""
+    async def set_status(status):
+        async with factory_store.maker() as db:
+            await db.execute(update(Campaign).where(Campaign.id == campaign_id).values(status=status))
+            await db.commit()
+
+    def finishes_first(read):
+        async def wrapped(db, scopes):
+            await set_status("finished")
+            return await read(db, scopes)
+        return wrapped
+
+    await set_status("finished")
+    async with factory_store.maker() as db:
+        await store_readings(db, SimpleNamespace(
+            list_milestones=AsyncMock(return_value=[{"number": 7, "title": "current"}]),
+            list_milestone_issues=AsyncMock(return_value=[])), every_scope=False)
+    await set_status("finishing")
+    for service in (projection.agent_team_campaign_service, agent_team_summary_service.campaign):
+        monkeypatch.setattr(service, "stored_observations", finishes_first(service.stored_observations))
+    return set_status
+
+
 @pytest.mark.invariant
-async def test_overview_and_work_answer_from_a_stored_reading(factory_client, factory_store, monkeypatch):
+@pytest.mark.parametrize("finishes", [False, True], ids=["unchanged", "finishes-while-reading"])
+async def test_overview_and_work_answer_from_a_stored_reading(factory_client, factory_store, monkeypatch, finishes):
     team_id, campaign_id, github = await stored_campaign(factory_store, monkeypatch)
+    set_status = await finish_while_reading(factory_store, monkeypatch, campaign_id) if finishes else None
 
     overview = await overview_campaign(factory_client, team_id)
+    if set_status:
+        await set_status("finishing")
     work = await get_ok(factory_client, "work-items", campaign_id=campaign_id)
 
     assert (overview["backlog_state"], overview["in_scope_count"]) == ("available", 2)
