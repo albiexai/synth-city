@@ -51,7 +51,8 @@ def _agent_home(ctx: CheckContext) -> Path:
         home = Path(pwd.getpwnam(agent).pw_dir)
     except KeyError:
         raise AgentHomeUnavailable("agent user not found") from None
-    if not os.access(home, os.R_OK | os.X_OK):
+    # Traverse only (#2613): the checks open known files and never list the home.
+    if not os.access(home, os.X_OK):
         raise AgentHomeUnavailable("agent home not readable")
     return home
 
