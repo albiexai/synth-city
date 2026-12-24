@@ -30,12 +30,16 @@ bash scripts/synth-city sign-in --end-all     # end all access of the first admi
 
 - **Run it as the user that runs the controller.** For another user, the command stops and names the right one. On a dedicated factory, use `sudo -u <controller user> bash scripts/synth-city sign-in`.
 - **Open the link on the same computer,** or type the code in `synth sign in`. The code works once, for 10 minutes, and a newer code cancels it. The command shows it only in a terminal, never in a pipe or a file.
-- **The controller must have started once with this version.** The command never upgrades or moves an installation. It says so when the controller has to start first.
+- **The controller must have started once with this version.** The command never upgrades or moves an installation. It says so when the controller has to start first, also when files of an older installation still wait to be moved.
 - **`--end-all`** ends every session and browser Mail credential of the first admin and cancels an unused code. A running controller closes the live terminals within 10 seconds. It needs no terminal, and the audit log records it as `user_signed_out_everywhere` with the actor `system`.
 
 The exit code is `0` for success, `2` when the factory is not ready or the user is wrong, and `3` for wrong arguments or no terminal.
 
 Whoever controls the controller's operating-system account can become the first admin this way. The audit log cannot tell which person it was.
+
+#### The command still says to start the controller first
+
+A factory that keeps its own database inside the old home folder gets this refusal after every start. Stop the controller. Move the database, with its `-wal` and `-shm` files if there are any, out of that folder. Set `DATABASE_URL` in `backend/.env` to the new path. Start the controller, and run the command again.
 
 ### Terminal app, devices and Android
 
