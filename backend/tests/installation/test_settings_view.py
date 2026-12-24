@@ -136,6 +136,18 @@ def real_startup(monkeypatch):
     monkeypatch.setattr(Settings, "__init__", BaseSettings.__init__)
 
 
+def test_required_sign_in_forces_mail_tokens_without_a_restart(tmp_path, real_startup):
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("SIGNIN_REQUIRED=true\nMAIL_CAPABILITY_TOKENS_REQUIRED=false\n")
+    row = _rows(Settings(_env_file=dotenv), {}, dotenv)["mail_capability_tokens_required"]
+    assert row.is_set and row.forced_by == "SIGNIN_REQUIRED"
+    assert not row.restart_needed and not row.pending_change
+    # With the switch off, no row has the new field.
+    dotenv.write_text("MAIL_CAPABILITY_TOKENS_REQUIRED=false\n")
+    rows = _rows(Settings(_env_file=dotenv), {}, dotenv).values()
+    assert not [row.name for row in rows if "forced_by" in row.model_dump()]
+
+
 def test_copy_line_ignores_pending_value_and_round_trips_as_dotenv(tmp_path, monkeypatch, real_startup):
     monkeypatch.delenv("APP_NAME", raising=False)
     monkeypatch.setenv("COPY_LINE_TEST_EXPANSION", "synthetic-expansion")

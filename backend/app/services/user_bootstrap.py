@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.config import settings
 from app.models.database import FACTORY_BOOTSTRAP_INDEX, AgentTeamPreset, FactoryUser, TeamDirector
+from app.services.user_sessions import required_signin
 
 _BOOTSTRAP_ID = select(FactoryUser.id).where(FactoryUser.is_bootstrap.is_(True))
 
@@ -40,7 +41,7 @@ async def bootstrap_user_id(db: AsyncSession) -> int:
     user_id = await db.scalar(_BOOTSTRAP_ID)
     if user_id is not None:
         return user_id
-    if not settings.operator_token:
+    if not settings.operator_token and not required_signin():
         raise RuntimeError("Cannot initialize the bootstrap user without a configured operator key")
     user_id, _created = await ensure_bootstrap_admin(await db.connection())
     return user_id
