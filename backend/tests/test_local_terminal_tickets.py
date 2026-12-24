@@ -1,6 +1,7 @@
 """A terminal ticket of a local session works only on the factory's own computer, like the session (v4.7 SI-A5a)."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime
 
@@ -10,7 +11,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosedError, InvalidStatus
 
 from app.api.v1 import supervisor_sessions
 from app.config import settings
@@ -152,6 +153,56 @@ async def test_a_real_client_sees_why_its_socket_is_refused(session_maker, reach
                     await socket.recv()
     assert (closed.value.rcvd.code, closed.value.rcvd.reason) == (4403, REFUSED)
     assert reached == []
+
+
+# The older refusals (#2872): an unusable ticket on a bridge, and on the Supervisor terminal ended access or a page of
+# another origin.
+REFUSALS = [
+    pytest.param(consumer, f"mode={mode}", None, 4401, "Invalid or expired token", id=f"{consumer}-{mode}")
+    for consumer in ("cc-bridge", "agent-bridge") for mode in ("readonly", "interactive")
+] + [
+    pytest.param("supervisor", f"purpose={purpose}", origin, code, reason, id=f"supervisor-{purpose}-{reason}")
+    for purpose in ("watch", "type")
+    for origin, code, reason in ((None, 4401, "access_ended"), ("https://unrelated.invalid", 4403, "invalid_origin"))
+]
+# The switch off with GitHub sign-in set up, as in v4.6. Without it there is no Supervisor terminal to refuse.
+V46_SIGNIN = {"signin_required": False, "github_oauth_client_id": "fixture", "github_oauth_client_secret": "fixture",
+              "operator_token": "fixture-key", "synth_city_public_url": "http://localhost:8000",
+              "mail_capability_tokens_required": True}
+
+
+@pytest.mark.parametrize(("consumer", "query", "origin", "code", "reason"), REFUSALS)
+@pytest.mark.parametrize("required", [True, False], ids=["sign-in required", "switch off"])
+async def test_a_real_client_reads_an_older_refusal_under_required_sign_in(
+    session_maker, reached, monkeypatch, required, consumer, query, origin, code, reason,  # noqa: F811
+):
+    """With the switch off, each client gets exactly what it got before."""
+    async with signed_in_admin(session_maker, "github") as (app, person), served(app) as host:
+        # A page of another origin is refused before its ticket is looked at, so a good one stays good.
+        ticket = await get_ticket(person, consumer) if origin else "not-a-ticket"
+        protocol = f"deck-terminal.{ticket}"
+        for name, value in ({} if required else V46_SIGNIN).items():
+            monkeypatch.setattr(settings, name, value)
+        client = connect(f"ws://{host}{API}{CONSUMERS[consumer][1]}?{query}", subprotocols=[protocol], proxy=None,
+                         origin=origin)
+        if not required and consumer != "supervisor":
+            with pytest.raises(InvalidStatus) as rejected:
+                async with client:
+                    pass
+            assert rejected.value.response.status_code == 403
+        else:
+            async with client as socket:
+                returned = socket.subprotocol == protocol
+                assert returned if required else socket.subprotocol is None
+                if consumer == "supervisor":
+                    assert json.loads(await socket.recv()) == {"type": "closed", "code": code, "reason": reason}
+                with pytest.raises(ConnectionClosedError) as closed:
+                    await socket.recv()
+            assert (closed.value.rcvd.code, closed.value.rcvd.reason) == (code, reason)
+        assert reached == []
+        if origin:
+            monkeypatch.setattr(settings, "signin_required", True)
+            assert use_ticket(app, person, consumer, ticket, address=HERE) is None
 
 
 @pytest.mark.parametrize("consumer", CONSUMERS)
