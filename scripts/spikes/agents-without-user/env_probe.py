@@ -1,6 +1,6 @@
 """A minimal stdio MCP server that writes its environment to a file. Used to see how a harness expands ${NAME:-}."""
 import json, os, sys
-json.dump({k: v for k, v in os.environ.items() if k.startswith(("SP2", "P_", "SYNTH_CITY"))}, open(sys.argv[1], "w"), indent=1, sort_keys=True)
+json.dump({k: v for k, v in os.environ.items() if k.startswith(("SP2_", "P_", "SYNTH_CITY_TEAM_"))}, open(sys.argv[1], "w"), indent=1, sort_keys=True)
 for line in sys.stdin:
     m = json.loads(line)
     if "id" not in m: continue
