@@ -204,6 +204,9 @@ func renderCampaigns(s screen, p ink) string {
 		return ""
 	}
 	panel := s.campaigns
+	if panel.single() {
+		return renderCampaignPage(s, p)
+	}
 	scope := "All teams"
 	if panel.team > 0 {
 		scope = plain(s.TeamLabel)
