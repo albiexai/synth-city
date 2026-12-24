@@ -124,6 +124,8 @@ def _reads(tree, file, names, constants):
                 yield target
         if isinstance(node, ast.Name) and node.id == "__file__" and _resolve(parent[node], names, file) is None:
             yield "?"
+        if isinstance(node, ast.Attribute) and node.attr == "__file__" and _resolve(node, names, file) is None:
+            yield "?"   # the file of a module that is not known
         if not isinstance(node, ast.expr) or isinstance(getattr(node, "ctx", None), ast.Store):
             continue
         path = _resolve(node, names, file)
@@ -172,6 +174,10 @@ def _names(module, modules, memo):
         for alias in node.names:
             base = _from(node, module) if isinstance(node, ast.ImportFrom) else None
             whole = alias.name if base is None else f"{base}.{alias.name}"
+            source = f"backend/{whole.replace('.', '/')}"
+            for path in (f"{source}.py", f"{source}/__init__.py"):   # a backend module: its __file__ is known
+                if (ROOT / path).is_file():
+                    names[f"{alias.asname or alias.name}.__file__"] = path
             if whole in modules:   # a module: helper.ROOT
                 other = _names(whole, modules, memo)[0]
                 names.update({f"{alias.asname or alias.name}.{name}": path for name, path in other.items()})
@@ -288,6 +294,9 @@ HEAD = "import os\nimport subprocess\nfrom pathlib import Path\n"
     "R = Path(__file__).parents[2]\nsubprocess.run(['git', 'archive', 'HEAD'], cwd=R)",
     "R = Path(__file__).parents[2]\nsubprocess.run(['git', 'show', 'main:VERSION'], cwd=R)",
     "anything(__file__)",
+    "from app import config\nPath(config.__file__).resolve().parents[2].rglob('*.md')",
+    "import app.config\nPath(app.config.__file__).parents[2].rglob('*.md')",
+    "Path(load().__file__).read_text()",                                   # an unknown module
     "import glob\nglob.glob('../**/*.md')",
     "subprocess.run(['ls'], cwd='..')",
     "os.listdir('..')",
@@ -324,6 +333,7 @@ def test_a_read_in_a_conftest_counts_for_its_folder_only():
 @pytest.mark.invariant
 @pytest.mark.parametrize("body", [
     "B = Path(__file__).parents[1]\n(B / 'app').rglob('*.py')",
+    "from app import config\nPath(config.__file__).with_name('main.py').read_text()",
     "Path('app/main.py').read_text()",
     "SHA = 'a68a02cb768eb8fa9afa90df81871dbccc464a09'\nR = Path(__file__).parents[2]\n"
     "subprocess.run(['git', 'archive', SHA, 'frontend'], cwd=R)",
