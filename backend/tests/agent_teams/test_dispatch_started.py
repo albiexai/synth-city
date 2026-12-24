@@ -288,7 +288,7 @@ async def _prepare_real_launch(factory, monkeypatch, tmp_path):
     monkeypatch.setattr(f"{launch_module}.discover_agent_sessions", lambda: [])
 
 
-def _fake_tmux(monkeypatch, outcome):
+def _fake_tmux(monkeypatch, outcome, *, trust_changed=False):
     """The real spawn_session runs. Only its tmux call is replaced; it returns the names of the sessions it was given."""
     names = []
 
@@ -302,17 +302,19 @@ def _fake_tmux(monkeypatch, outcome):
         return subprocess.CompletedProcess(argv, 1, "", "no space for a new pane")
 
     monkeypatch.setattr(spawn, "subprocess", SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired))
-    monkeypatch.setattr(spawn, "prepare_workspace_trust", lambda *_args: True)
+    monkeypatch.setattr(spawn, "prepare_workspace_trust", lambda *_args: trust_changed)
     monkeypatch.setattr(spawn, "get_provider", lambda _provider_id: SimpleNamespace(
         id="test", display_name="Test", build_spawn_command=lambda _options: ["true"],
         build_spawn_env=lambda _options: {}))
     return names
 
 
-@pytest.mark.parametrize("notice", ["sent", "fails", "stops"])
-async def test_tmux_timeout_keeps_the_workspace_and_is_not_sent_again(factory, monkeypatch, tmp_path, notice):
+@pytest.mark.parametrize("notice, trust_changed", [("sent", False), ("sent", True), ("fails", False), ("stops", False)])
+async def test_tmux_timeout_keeps_the_workspace_and_is_not_sent_again(
+    factory, monkeypatch, tmp_path, notice, trust_changed,
+):
     await _prepare_real_launch(factory, monkeypatch, tmp_path)
-    names, leases = _fake_tmux(monkeypatch, "timeout"), []
+    names, leases = _fake_tmux(monkeypatch, "timeout", trust_changed=trust_changed), []
 
     async def launch(*args):
         leases.append((await factory.seen()).lease)
@@ -340,7 +342,9 @@ async def test_tmux_timeout_keeps_the_workspace_and_is_not_sent_again(factory, m
         assert (entry.launch_id, entry.status, entry.block_code) == (
             state.item.launch_id, "failed", "launch_outcome_unknown")
         assert (entry.session_name, entry.tmux_target) == (names[0], None)
-        assert entry.message == "Workspace trust prepared. Session spawn not confirmed."
+        # The launch dialog shows the name and the message, not the error.
+        assert entry.message == ("Workspace trust prepared. " if trust_changed else "") + (
+            f"tmux new-session timed out. The session {names[0]} can be running. Check it before you launch again.")
         # The lease has no process on record. So no later step gives it back by itself, also not after the time limit.
         lease = await db.get(GithubWorkspace, state.lease.id)
         lease.leased_at -= timedelta(days=30)
@@ -348,10 +352,10 @@ async def test_tmux_timeout_keeps_the_workspace_and_is_not_sent_again(factory, m
         assert await github_workspace_service.reclaim_stale(db, await db.get(TeamGithubScope, factory.ids.scope)) == 0
 
 
-@pytest.mark.parametrize("outcome", ["refused", "missing"])
-async def test_definite_tmux_error_releases_the_workspace(factory, monkeypatch, tmp_path, outcome):
+@pytest.mark.parametrize("outcome, trust_changed", [("refused", True), ("missing", False)])
+async def test_definite_tmux_error_releases_the_workspace(factory, monkeypatch, tmp_path, outcome, trust_changed):
     await _prepare_real_launch(factory, monkeypatch, tmp_path)
-    names = _fake_tmux(monkeypatch, outcome)
+    names = _fake_tmux(monkeypatch, outcome, trust_changed=trust_changed)
     await factory.poll(agent_team_service.launch)
     state = await factory.seen()
     assert len(names) == 1
@@ -361,7 +365,7 @@ async def test_definite_tmux_error_releases_the_workspace(factory, monkeypatch, 
     async with factory.maker() as db:
         entry = (await db.scalars(select(AgentTeamLaunchItem))).one()
         assert (entry.status, entry.block_code, entry.session_name) == ("failed", None, None)
-        assert entry.message == "Workspace trust prepared. Session spawn failed."
+        assert entry.message == ("Workspace trust prepared. Session spawn failed." if trust_changed else None)
 
 
 async def test_cancellation_wins_over_a_late_tmux_timeout(factory, monkeypatch, tmp_path):

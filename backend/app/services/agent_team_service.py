@@ -1362,6 +1362,13 @@ class AgentTeamService:
             # tmux did not answer: the session can be running, and the caller must not give its folder away.
             unknown = isinstance(exc, SpawnSessionError) and exc.outcome_uncertain
             trust_changed = bool(prepared_trust or getattr(exc, "workspace_trust_changed", False))
+            error, messages = str(exc), ["Workspace trust prepared."] if trust_changed else []
+            if unknown:
+                error = f"{exc}. The session {exc.session_name or '(name unknown)'} can be running."
+                # The launch dialog shows the session name in place of the error. So the message says it too.
+                messages.append(f"{error} Check it before you launch again.")
+            elif trust_changed:
+                messages.append("Session spawn failed.")
             result = AgentTeamLaunchResultItem(
                 slot_id=slot.id,
                 slot_name=slot.display_name,
@@ -1376,10 +1383,9 @@ class AgentTeamService:
                 block_code=(LAUNCH_OUTCOME_UNKNOWN if unknown else
                             exc.code if isinstance(exc, AgentConfigError) else
                             exc.block_code if slot.provider == OMP_PROVIDER and isinstance(exc, ProviderLaunchError) else None),
-                error=f"{exc}. The session {exc.session_name or '(name unknown)'} can be running." if unknown else str(exc),
+                error=error,
                 workspace_trust_changed=trust_changed,
-                message=(f"Workspace trust prepared. Session spawn {'not confirmed' if unknown else 'failed'}."
-                         if trust_changed else None),
+                message=" ".join(messages) or None,
                 warnings=plan_item.warnings,
             )
         self._record_launch_item(db, launch_id, result)
