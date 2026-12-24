@@ -10,9 +10,11 @@ import sys
 import tarfile
 
 import pytest
+from sqlalchemy.engine import make_url
 
 from app.cli import upgrade_check as cli
 from app.services.installation import upgrade_check as check
+from app.upgrade_bootstrap import prepare_database_url
 from tests.upgrade.v461_fixture import BACKEND, V461_SOURCE_SHA
 
 T = "2026-12-24 12:00:00"
@@ -276,12 +278,13 @@ def test_a_running_controllers_newest_rows_are_read(factory):
         factory.database.with_name("link.db").symlink_to("claude_registry.db")
         # SQLAlchemy shortens "folder/.." as text, so v4.6 does not follow this link. A clean copy waits behind it.
         (factory.database.parent / "far/in").mkdir(parents=True)
-        (factory.database.parent / "far/synth_city.db").write_bytes(before)
+        for name in ("synth_city.db", "link.db"):
+            (factory.database.parent / "far" / name).write_bytes(before)
         factory.database.with_name("folder").symlink_to("far/in")
         files = set(factory.database.parent.iterdir())
         for name, code in {"synth_city.db": 1, "synth_city.db?immutable=1": 2, "synth_city.db?uri=true&cache=shared": 2,
                            "synth_city.db?mode=memory": 2, "synth_city.db?timeout=9": 2, "claude_registry.db": 2,
-                           "link.db": 2, "folder/../synth_city.db": 1}.items():
+                           "link.db": 2, "folder/../link.db": 2, "folder/../synth_city.db": 1}.items():
             factory.env_file.write_text(f"DATABASE_URL=sqlite+aiosqlite:///./{name}\n")
             result = cli.main(["--env-file", str(factory.env_file)])
             assert (result, set(factory.database.parent.iterdir())) == (code, files), name
@@ -296,6 +299,32 @@ def test_a_running_controllers_newest_rows_are_read(factory):
         assert not Path(f"{copy}-shm").exists()
     finally:
         writer.close()
+
+
+@pytest.mark.parametrize("address", ["./folder/../factory.db", "~/claude_registry.db", "./~/claude_registry.db"])
+def test_a_database_that_v46_moved_is_not_judged_by_a_file_beside_it(
+        factory, v461_schema, monkeypatch, capsys, address):
+    run = factory.database.parent
+    factory(TEAM, SCOPE, ITEM)
+    factory.database.rename(run / "claude_registry.db")
+    (run / "factory.db").write_bytes(v461_schema)
+    (run / "far/in").mkdir(parents=True)
+    (run / "~").mkdir()
+    for link, target in {"folder": "far/in", "far/factory.db": "../claude_registry.db",
+                         "~/claude_registry.db": "../factory.db"}.items():
+        (run / link).symlink_to(target)
+    monkeypatch.setenv("HOME", str(run))
+    url = f"sqlite+aiosqlite:///{address}"
+    factory.env_file.write_text(f"DATABASE_URL={url}\n")
+    for _start in ("first", "again"):
+        # The controller's own code moves the file on its first start, and finds it by its record later.
+        opened = prepare_database_url(url, explicit=True, cwd=run, home=run)
+        assert make_url(opened).database == str(factory.database)
+        before = {path: path.is_file() and path.read_bytes() for path in run.rglob("*")}
+        assert cli.main(["--env-file", str(factory.env_file)]) == 2
+        assert "Give the file with --database." in capsys.readouterr().out
+        assert cli.main(["--env-file", str(factory.env_file), "--database", str(factory.database)]) == 1
+        assert {path: path.is_file() and path.read_bytes() for path in run.rglob("*")} == before
 
 
 def test_the_command_changes_nothing_and_never_loads_the_controllers_database(v461_schema, tmp_path):
