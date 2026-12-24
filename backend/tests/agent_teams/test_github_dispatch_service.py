@@ -8270,7 +8270,7 @@ async def test_concurrent_dispatch_claims_before_workspace_effects(tmp_path, mon
     brief = AsyncMock()
     launcher = AsyncMock(return_value=SimpleNamespace(launch_id=None, items=[]))
     monkeypatch.setattr(github_dispatch_service, "_session_ambiguity_note", reach_claim)
-    monkeypatch.setattr(github_dispatch_service, "_send_dispatch_brief_to_slot", brief)
+    monkeypatch.setattr(github_dispatch_service, "store_assignment", brief)
     monkeypatch.setattr(github_workspace_service, "reset_workspace", reset)
     monkeypatch.setattr(github_workspace_service, "configure_dispatch_worktree", configure)
 
@@ -8344,7 +8344,7 @@ async def _check_dispatch_rechecks_authority_after_workspace_preparation(db, mon
 
     monkeypatch.setattr(github_workspace_service, "configure_dispatch_worktree", change_authority)
     launcher, brief = AsyncMock(), AsyncMock()
-    monkeypatch.setattr(github_dispatch_service, "_send_dispatch_brief_to_slot", brief)
+    monkeypatch.setattr(github_dispatch_service, "store_assignment", brief)
     await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
         require_autonomy=True, issue_labels_by_number={9010: ["area:backend"]})
     assert launcher.await_count == brief.await_count == 0
@@ -8867,7 +8867,7 @@ async def _check_operator_abandon_survives_delayed_dispatch(wal_dispatch_session
     reached, resume = asyncio.Event(), asyncio.Event()
     notice, brief, launcher = AsyncMock(), AsyncMock(), AsyncMock(return_value=SimpleNamespace(launch_id=None, items=[]))
     monkeypatch.setattr(github_dispatch_service, "_send_escalation_broadcast", notice)
-    monkeypatch.setattr(github_dispatch_service, "_send_dispatch_brief_to_slot", brief)
+    monkeypatch.setattr(github_dispatch_service, "store_assignment", brief)
 
     async def pause():
         reached.set()
@@ -8989,7 +8989,7 @@ async def _check_dispatch_rechecks_authority_after_brief(db, monkeypatch, tmp_pa
         await db.commit()
 
     brief, launcher = AsyncMock(side_effect=changed_brief), AsyncMock()
-    monkeypatch.setattr(github_dispatch_service, "_send_dispatch_brief_to_slot", brief)
+    monkeypatch.setattr(github_dispatch_service, "store_assignment", brief)
     await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
         require_autonomy=True, issue_labels_by_number={9050: ["area:backend"]})
     assert brief.await_count == 1 and launcher.await_count == 0
@@ -9018,7 +9018,7 @@ async def test_stale_queue_refusal_cannot_change_the_winning_owner(wal_dispatch_
         return None
 
     monkeypatch.setattr(github_dispatch_service, "_session_ambiguity_note", ambiguity)
-    monkeypatch.setattr(github_dispatch_service, "_send_dispatch_brief_to_slot", AsyncMock())
+    monkeypatch.setattr(github_dispatch_service, "store_assignment", AsyncMock())
     launcher = AsyncMock(return_value=SimpleNamespace(launch_id=None, items=[]))
 
     async def dispatch(stalled):
@@ -9809,7 +9809,7 @@ async def _check_difficulty_is_rechecked_at_the_final_start_fence(db, monkeypatc
 
     brief = AsyncMock(side_effect=change_difficulty_after_brief)
     monkeypatch.setattr(dispatch, "_dispatch_authorized", change_tier_after_read)
-    monkeypatch.setattr(dispatch, "_send_dispatch_brief_to_slot", brief)
+    monkeypatch.setattr(dispatch, "store_assignment", brief)
     labels = ["area:backend", "difficulty:medium"]
     await dispatch.dispatch_pending(
         db, scope, slots, client=_LabelsClient(labels), launcher=_never_launch, issue_labels_by_number={45: labels})
@@ -9958,7 +9958,7 @@ async def _check_owner_made_ineligible_after_the_claim_never_launches(db, monkey
 
     brief = AsyncMock(side_effect=make_ineligible if when == "brief" else None)
     launcher = AsyncMock(return_value=_Launched())
-    monkeypatch.setattr(github_dispatch_service, "_send_dispatch_brief_to_slot", brief)
+    monkeypatch.setattr(github_dispatch_service, "store_assignment", brief)
     if when == "workspace":
         monkeypatch.setattr(github_workspace_service, "configure_dispatch_worktree", make_ineligible)
     if when == "late_read":
@@ -9992,7 +9992,7 @@ async def test_a_harmless_role_change_after_the_claim_still_launches(db, monkeyp
     async def change_role(*_args, **_kwargs):
         await agent_team_service.update_slot(db, slots[1].id, AgentTeamSlotUpdate(role="builder"))
 
-    monkeypatch.setattr(github_dispatch_service, "_send_dispatch_brief_to_slot", AsyncMock(side_effect=change_role))
+    monkeypatch.setattr(github_dispatch_service, "store_assignment", AsyncMock(side_effect=change_role))
     launcher = AsyncMock(return_value=_Launched())
     await github_dispatch_service.dispatch_pending(
         db, scope, slots, launcher=launcher, issue_labels_by_number={9102: ["area:backend"]})
@@ -10301,7 +10301,7 @@ async def test_dispatch_pause_defers_ready_work_until_the_next_resumed_poll(db, 
     preset.dispatch_paused = True
     await db.commit()
     launcher = AsyncMock(return_value=_Launched())
-    monkeypatch.setattr(github_dispatch_service, "_send_dispatch_brief_to_slot", AsyncMock())
+    monkeypatch.setattr(github_dispatch_service, "store_assignment", AsyncMock())
 
     for _ in range(3):
         await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
@@ -10354,7 +10354,7 @@ async def test_dispatch_pause_after_a_committed_claim_keeps_that_start_in_flight
         return await original(session, claim_scope, claimed)
 
     monkeypatch.setattr(github_workspace_service, "acquire", acquire)
-    monkeypatch.setattr(github_dispatch_service, "_send_dispatch_brief_to_slot", AsyncMock())
+    monkeypatch.setattr(github_dispatch_service, "store_assignment", AsyncMock())
     launcher = AsyncMock(return_value=_Launched())
     await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
         issue_labels_by_number={9155: ["area:backend"]}, require_autonomy=True)

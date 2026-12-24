@@ -217,6 +217,30 @@ async def test_handoff_deadline_migration_preserves_existing_pending_handoff():
 
 
 @pytest.mark.asyncio
+async def test_start_columns_are_added_empty_and_an_older_controller_can_still_write():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    insert = text("INSERT INTO github_work_items (scope_id, issue_number, issue_title, issue_url, github_updated_at, "
+                  "issue_type, dispatch_status, approval_round_count, retry_count, active_scope_revision, "
+                  "attempt_phase, diagnostic_retry_count, created_at, updated_at) VALUES (1, :number, 't', 'u', "
+                  "'2026-12-24', 'code', 'pending', 0, 0, 0, 'implementation', 0, '2026-12-24', '2026-12-24')")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            for column in ("first_brief_at", "unstarted_attempt"):
+                await conn.execute(text(f"ALTER TABLE github_work_items DROP COLUMN {column}"))
+            await conn.execute(insert, {"number": 7})
+            await conn.commit()
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            await conn.execute(insert, {"number": 8})  # v4.6 names only the columns it knows
+            assert (await conn.execute(text(
+                "SELECT issue_number, first_brief_at, unstarted_attempt FROM github_work_items ORDER BY issue_number"
+            ))).all() == [(7, None, None), (8, None, None)]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_recovery_escalation_timestamp_migration_keeps_legacy_items():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:

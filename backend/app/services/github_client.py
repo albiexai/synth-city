@@ -601,6 +601,31 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
+    async def last_reopened_at(self, owner: str, repo: str, number: int) -> datetime | None:
+        """Return when the exact issue was last reopened, or None when GitHub lists no reopening."""
+        body = await self._graphql(
+            "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { "
+            "nameWithOwner issue(number: $number) { number timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { "
+            "nodes { ... on ReopenedEvent { createdAt } } } } } }",
+            {"owner": owner, "name": repo, "number": number},
+        )
+        try:
+            repository = body["data"]["repository"]
+            issue = repository["issue"]
+            events = issue["timelineItems"]["nodes"]
+            if (repository["nameWithOwner"].casefold() != f"{owner}/{repo}".casefold()
+                    or type(issue["number"]) is not int or issue["number"] <= 0 or issue["number"] != number
+                    or not isinstance(events, list) or len(events) > 1):
+                raise ValueError("unexpected issue")
+            if not events:
+                return None
+            reopened_at = datetime.fromisoformat(events[0]["createdAt"])
+            if reopened_at.tzinfo is None:
+                raise ValueError("no time zone")
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise GithubClientResponseError("GitHub reopening answer was invalid") from error
+        return reopened_at
+
     async def close_issue(self, owner: str, repo: str, number: int) -> None:
         """Close the exact repository issue as completed."""
         endpoint = f"/repos/{owner}/{repo}/issues/{number}"
