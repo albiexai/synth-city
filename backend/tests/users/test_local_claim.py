@@ -154,7 +154,40 @@ async def test_no_new_people_without_github_sign_in(factory, github, local, monk
                 assert refusal(refused) == (409, "github_signin_required")
             assert (await people(factory), github.reads) == (before, 0)
             set_up_github(monkeypatch)
-            assert (await admin.post(USERS, json={**OCTO, "role": "member"})).status_code == 201
+            caller = admin if person == "new" else key
+            assert (await caller.post(USERS, json={**OCTO, "role": "member"})).status_code == 201
+
+
+@pytest.mark.parametrize("loss, expected", [
+    ("signed out", ENDED), ("demoted", (403, "admin_required")), ("removed", ENDED),
+])
+async def test_an_admin_who_loses_the_right_during_the_github_read_adds_nobody(
+    factory, github, monkeypatch, loss, expected,
+):
+    set_up_github(monkeypatch)
+    user_id, first = await other_admin(factory), await first_admin(factory)
+    session_id, token = await sign_in(factory, user_id)
+    async with factory.begin() as db:
+        # Old enough that the request also writes its last use, which takes the writer lock.
+        await db.execute(update(UserSession).values(last_used_at=user_sessions._utc_now() - timedelta(minutes=6)))
+    after_the_loss = []
+
+    async def lose_the_right():
+        key = Principal(first, "admin", "emergency_key", "api")
+        async with factory.begin() as db:
+            if loss == "signed out":
+                await user_sessions.revoke_session(db, session_id, owner_id=None)
+            elif loss == "demoted":
+                await team_directors_service.update_user(db, key, user_id, role="member", display_name=None)
+            else:
+                await team_directors_service.remove_user(db, key, user_id)
+        after_the_loss.append(await people(factory))
+
+    github.during = lose_the_right
+    with callers.gated_app(factory) as app:
+        async with browser(app, token) as admin:
+            assert refusal(await admin.post(USERS, json={**OCTO, "role": "admin"})) == expected
+    assert after_the_loss == [await people(factory)]
 
 
 async def test_a_local_session_unlinks_and_stays_signed_in(factory, github, local):
