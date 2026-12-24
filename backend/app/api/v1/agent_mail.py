@@ -1174,8 +1174,25 @@ async def register_agent(
     http_request: Request,
     request: MailAgentRegisterRequest,
     x_synth_city_session_token: Optional[str] = Header(default=None),
+    x_synth_city_proposed_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ):
+    try:
+        return await _register_agent(
+            http_request, request, x_synth_city_session_token, x_synth_city_proposed_session_token, db)
+    except HTTPException as exc:
+        if exc.detail in {"token_required_for_rebind", "session_token_invalid"}:
+            await agent_mail_service.note_refused_registration(db, resolve_request_pane(http_request))
+        raise
+
+
+async def _register_agent(
+    http_request: Request, request: MailAgentRegisterRequest, token: str | None, proposed: str | None,
+    db: AsyncSession,
+) -> MailAgentRegisterResponse:
+    if proposed is not None and (token is not None or not agent_mail_service.is_proposed_token(proposed)):
+        raise HTTPException(status_code=401, detail="session_token_invalid")
+    presented = token or proposed
     existing = await agent_mail_service.peek_session_by_key(db, request.session_key)
     if existing is not None and existing.closed_at is not None:
         raise HTTPException(status_code=409, detail="session_token_closed")
@@ -1187,9 +1204,9 @@ async def register_agent(
         and existing.capability_token_hash is not None
         and settings.mail_capability_tokens_required
     ):
-        if not x_synth_city_session_token:
+        if not presented:
             raise HTTPException(status_code=409, detail="token_required_for_rebind")
-        presented_hash = agent_mail_service.hash_capability_token(x_synth_city_session_token)
+        presented_hash = agent_mail_service.hash_capability_token(presented)
         if not hmac.compare_digest(existing.capability_token_hash, presented_hash):
             raise HTTPException(status_code=401, detail="session_token_invalid")
 
@@ -1258,11 +1275,14 @@ async def register_agent(
     try:
         member, session = await agent_mail_service.register_session(
             db, request, pane=pane, require_existing_token=settings.mail_capability_tokens_required,
-            capability_token=x_synth_city_session_token,
+            capability_token=presented, proposed_token=proposed,
         )
         capability_token = (
             None if hashless_rebind else await agent_mail_service.ensure_capability_token(db, session)
         )
+        # Returned only when it is this session's token: the lost reply of a first registration, or its repeat.
+        if proposed is not None and session.capability_token_hash == agent_mail_service.hash_capability_token(proposed):
+            capability_token = proposed
     except MailAuthorityError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     members = await agent_mail_service.list_team(db)
