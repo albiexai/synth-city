@@ -22,6 +22,7 @@ from app.services import github_issue_difficulty_service as difficulty
 from app.services import supervisor_caller as caller, supervisor_ownership
 from app.services.agent_mail_service import agent_mail_service
 from app.services.external_agent_mail_service import external_agent_mail_service
+from app.services.github_client import GithubMergeUnconfirmed
 from app.services.principal import current_principal
 from app.services.supervisor_caller import SUPERVISOR_WRITES
 from tests.agent_teams.test_campaign_pace_summary import _payload, _submission
@@ -158,7 +159,7 @@ async def recovery_merge_after_authority_change(client, user_store, monkeypatch,
     checks = AsyncMock(side_effect=observe_checks)
     github = SimpleNamespace(
         get_combined_status_for_ref=AsyncMock(return_value={"state": "success", "statuses": []}),
-        merge_pull=AsyncMock(return_value={"merged": False}),
+        merge_pull=AsyncMock(side_effect=GithubMergeUnconfirmed(False)),
     )
     monkeypatch.setattr(agent_teams, "github_client", github)
     monkeypatch.setattr(delivery.verification, "_approval_gate_reason", AsyncMock(return_value=None))
