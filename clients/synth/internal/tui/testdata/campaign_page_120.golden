@@ -20,9 +20,9 @@ v4.7  Milestone   active                                                release-
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛ │ 11  #2664  [SI-B2] Upgrade notes             │
 ╭ Just delivered ─────────────────────────────────────────────────────╮ ╰──────────────────────────────────────────────╯
 │ 39 min  ✓ [DP-D7c] Release an unstarted reservation in one step     │ ╭ Not started · 132 ───────────────────────────╮
-│ 49 min  ✓ PostgreSQL: starting a campaign fails, because an old row…│ │ v47-core     72  ███████████████████████████ │
-│    1 h  ✓ [DP-C2a] One job reads campaigns, and today's page shows …│ │ v47-general  37  █████████████               │
-╰─────────────────────────────────────────────────────────────────────╯ │ Other        23  ████████                    │
+│ 49 min  ✓ PostgreSQL: starting a campaign fails, because an old row…│ │ core     72  ███████████████████████████████ │
+│    1 h  ✓ [DP-C2a] One job reads campaigns, and today's page shows …│ │ general  37  ███████████████                 │
+╰─────────────────────────────────────────────────────────────────────╯ │ Other    23  █████████                       │
                                                                         ╰──────────────────────────────────────────────╯
 
 
