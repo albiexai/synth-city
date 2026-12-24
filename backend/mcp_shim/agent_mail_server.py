@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import sys
 import threading
 import time
@@ -23,6 +24,7 @@ _SUPERVISOR_PREFIXES = {"agent-mail", "agent-teams", "external/agent-mail"}
 _CREDENTIAL_HEADERS = {
     "authorization", "cookie", "x-synth-city-operator-token", "x-synth-city-user-session",
     "x-synth-city-session-token", "x-synth-city-terminal-token", _SUPERVISOR_HEADER.lower(),
+    "x-synth-city-proposed-session-token",
 }
 PROVIDER = os.environ.get("SYNTH_CITY_PROVIDER", "unknown")
 _EXTENSION_PROVIDERS = {"pi-cli", "omp-cli"}
@@ -382,11 +384,14 @@ def _ensure_registered() -> dict:
         if outer_deadline is not None:
             deadline = min(deadline, outer_deadline)
         delay = 0.25
+        # #2777: a repeat after a lost reply sends the same value, so the controller can answer it.
+        headers = {} if _state.get("capability_token") else {
+            "X-Synth-City-Proposed-Session-Token": _state.setdefault("proposed_token", secrets.token_urlsafe(32))}
         while True:
             remaining = deadline - time.monotonic()
             if PROVIDER in _EXTENSION_PROVIDERS and (remaining <= 0 or _heartbeat_stop.is_set()):
                 return {"ok": False, "error": {"code": "mail_startup_expired"}}
-            result = _request("POST", "/agent/register", json=payload, **(
+            result = _request("POST", "/agent/register", json=payload, headers=headers, **(
                 {"total_timeout": remaining} if PROVIDER in _EXTENSION_PROVIDERS else {}
             ))
             if (

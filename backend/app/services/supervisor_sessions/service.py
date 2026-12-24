@@ -37,6 +37,7 @@ from app.services.user_sessions import signin_enabled
 from app.utils.path_utils import resolve_scope_user
 from app.utils.peer_process import read_proc_stat
 
+from .private_folders import claude_project_folder
 from .store import active_for_actor
 from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX
 
@@ -458,8 +459,7 @@ async def launch(
 class HarnessRecords:
     def claude_session_exists(self, checkout: str, session_id: str) -> bool:
         projects = (resolve_scope_user(None).home / ".claude" / "projects").resolve()
-        key = re.sub(r"[^A-Za-z0-9-]", "-", str(Path(checkout).resolve()))
-        record = projects / key / f"{session_id}.jsonl"
+        record = projects / claude_project_folder(Path(checkout).resolve()) / f"{session_id}.jsonl"
         return record.resolve() == record and record.is_file()
 
 
