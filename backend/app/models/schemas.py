@@ -3801,6 +3801,8 @@ class FactoryAuditEventRead(BaseModel):
     fact_time: datetime | None = None
     actor_kind: str
     actor_reference: str | None = None
+    # Left out when there is none, and while required sign-in is off.
+    actor_credential: str | None = Field(default=None, exclude_if=lambda value: value is None)
     team_preset_id: int | None = None
     team_slot_id: int | None = None
     scope_id: int | None = None

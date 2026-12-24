@@ -329,7 +329,8 @@ def derive_actor(
         if principal is not None:
             actor["actor_user_id"] = principal.user_id
             if principal.credential in {"session", "supervisor_pane"}:
-                actor["actor_credential"] = principal.credential
+                actor["actor_credential"] = (
+                    "local_signin" if principal.sign_in_method == "local" else principal.credential)
                 actor["actor_reference"] = f"user:{principal.user_id}"
             if principal.credential == "supervisor_pane":
                 actor["external_actor_id"] = principal.supervisor_actor_id
