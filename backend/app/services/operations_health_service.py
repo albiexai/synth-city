@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter, deque
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -53,12 +54,14 @@ ASSIGNED_MEMBER_CANNOT_WAKE = "assigned_member_cannot_wake"
 INSTALLATION_CHECK_FAILED = "installation_check_failed"
 INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
 RECOVERY_MERGE_PARENT_MISMATCH = "recovery_merge_parent_mismatch"
+REPOSITORY_RENAMED = "repository_renamed"
 SUPERVISOR_NOTICE_UNCOVERED = "supervisor_notice_uncovered"
 TWO_SUPERVISORS = "two_supervisors"
 WORKSPACE_PROVISION_FAILED = "workspace_provision_failed"
 KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, INSTALLATION_CHECK_FAILED,
-         ITEM_SKIPPED, POLL_ROLLED_BACK, RECOVERY_MERGE_PARENT_MISMATCH, SUPERVISOR_NOTICE_UNCOVERED,
-         TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE, WORKSPACE_PROVISION_FAILED)
+         ITEM_SKIPPED, POLL_ROLLED_BACK, RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED,
+         SUPERVISOR_NOTICE_UNCOVERED, TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE,
+         WORKSPACE_PROVISION_FAILED)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
 # tune it is another silent failure.
@@ -592,6 +595,36 @@ class OperationsHealthService:
                 await self.record_workspace_health(scope_id)
         except Exception:
             self._failed("poll success record")
+
+    # ---- detector: a watched repository has another name -------------------------------------------------
+
+    async def record_repository_names(self, current: Mapping[str, str | None]) -> None:
+        """``current`` has GitHub's present name for a name in lower case. None: another repository took the name."""
+        try:
+            async with self._session() as db:
+                scopes = (await db.execute(select(
+                    TeamGithubScope.id, TeamGithubScope.repo_owner, TeamGithubScope.repo_name))).all()
+                kept = set()
+                for scope_id, owner, repo in scopes:
+                    watched = f"{owner}/{repo}"
+                    subject = f"scope:{scope_id}:{watched.lower()}"
+                    now_named = current.get(watched.lower(), "")
+                    if now_named is not None and now_named.lower() == watched.lower():
+                        continue
+                    kept.add(subject)
+                    if now_named == "":  # not asked in this round
+                        continue
+                    detail = (
+                        f"Scope {scope_id} watches {watched}, but another repository now has that name. Point the "
+                        "scope to the right repository. If it is the new one, remove the scope and add it again."
+                        if now_named is None else
+                        f"Scope {scope_id} watches {watched}, but the repository is now {now_named}. Change the scope "
+                        "to the new name when its current work is finished.")
+                    await self._open(db, kind=REPOSITORY_RENAMED, subject=subject, scope_id=scope_id, detail=detail)
+                await self._resolve(db, [finding for finding in await self._open_findings(db, REPOSITORY_RENAMED)
+                                         if finding.subject not in kept])
+        except Exception:
+            self._failed("repository names")
 
     async def record_campaign_finish_poll(self, failure: str | None) -> None:
         """Expose a failed finish tick through operations health until a clean tick succeeds."""

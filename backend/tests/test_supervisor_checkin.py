@@ -129,6 +129,11 @@ def run(fake, *extra, env=None, prompt=None):
     return code, out.getvalue(), err.getvalue()
 
 
+def run_with_key(fake, *extra):
+    """A person gives the operator token at the hidden prompt."""
+    return run(fake, "--prompt-operator-token", *extra, prompt=lambda _: OPERATOR)
+
+
 def test_a_healthy_team_gives_ok_lines_and_exit_0(serve):
     code, out, _ = run(serve())
     assert code == 0
@@ -215,7 +220,7 @@ def test_a_failed_step_does_not_stop_the_others_and_gives_exit_2(serve):
 @pytest.mark.invariant
 def test_the_headers_go_only_where_they_belong(serve, token_file):
     fake = serve()
-    run(fake, "--supervisor-token-file", str(token_file), env={"SYNTH_CITY_OPERATOR_TOKEN": OPERATOR})
+    run_with_key(fake, "--supervisor-token-file", str(token_file))
     seen = dict(fake.seen)
     assert set(seen) == set(ROUTES.values())
     for name, path in ROUTES.items():
@@ -236,7 +241,7 @@ def test_no_token_value_reaches_the_output_even_when_the_server_echoes_it(serve,
     echo = (401, {"detail": f"bad token {OPERATOR} and {SUPERVISOR}"})
     fake = serve({path: echo for path in ROUTES.values()})
     before = sorted(os.listdir(tmp_path))
-    code, out, err = run(fake, "--supervisor-token-file", str(token_file), env={"SYNTH_CITY_OPERATOR_TOKEN": OPERATOR})
+    code, out, err = run_with_key(fake, "--supervisor-token-file", str(token_file))
     assert code == 2
     for text in (out, err):
         assert OPERATOR not in text and SUPERVISOR not in text
@@ -246,8 +251,7 @@ def test_no_token_value_reaches_the_output_even_when_the_server_echoes_it(serve,
 @pytest.mark.invariant
 def test_a_token_inside_a_message_subject_is_removed_from_the_output(serve, token_file):
     leaked = [{"id": 3, "sender_name": f"x {OPERATOR}", "subject": f"key {SUPERVISOR} and {OPERATOR}"}]
-    _, out, err = run(serve(inbox=leaked), "--supervisor-token-file", str(token_file),
-                      env={"SYNTH_CITY_OPERATOR_TOKEN": OPERATOR})
+    _, out, err = run_with_key(serve(inbox=leaked), "--supervisor-token-file", str(token_file))
     assert "key [token removed] and [token removed]" in out
     assert OPERATOR not in out + err and SUPERVISOR not in out + err
 
@@ -257,8 +261,7 @@ def test_a_token_cut_by_the_length_limit_is_not_printed_in_part(serve, token_fil
     # V2: the text was cut to 120 (subject) and 60 (sender) characters before the redaction, so a part of the token stayed.
     messages = [{"id": 3, "sender_name": "y" * 55 + OPERATOR, "subject": "x" * 110 + SUPERVISOR}]
     health = {"status": "ok", "health": "ok", "reasons": ["z" * 35 + OPERATOR], "open_findings": 0}
-    _, out, err = run(serve(inbox=messages, health=health), "--supervisor-token-file", str(token_file),
-                      env={"SYNTH_CITY_OPERATOR_TOKEN": OPERATOR})
+    _, out, err = run_with_key(serve(inbox=messages, health=health), "--supervisor-token-file", str(token_file))
     for token in (OPERATOR, SUPERVISOR):
         for size in range(4, len(token) + 1):
             assert token[:size] not in out + err and token[-size:] not in out + err
@@ -278,7 +281,7 @@ def test_proxy_settings_are_ignored_so_a_token_never_goes_to_a_proxy(serve, monk
     for name in ("http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("http_proxy", proxy.url)
-    run(fake, env={"SYNTH_CITY_OPERATOR_TOKEN": OPERATOR})
+    run_with_key(fake)
     assert proxy.seen == [] and len(fake.seen) == 4
 
 
@@ -337,8 +340,8 @@ def test_loopback_http_and_any_https_are_allowed(url):
 @pytest.mark.invariant
 def test_the_command_refuses_a_remote_http_address_without_a_request(capsys):
     out, err = io.StringIO(), io.StringIO()
-    code = checkin.run(["--base-url", "http://example.test:8000", "--preset", "7"],
-                       env={"SYNTH_CITY_OPERATOR_TOKEN": OPERATOR}, stdout=out, stderr=err, prompt=lambda _: "")
+    code = checkin.run(["--base-url", "http://example.test:8000", "--preset", "7", "--prompt-operator-token"],
+                       env={}, stdout=out, stderr=err, prompt=lambda _: OPERATOR)
     assert code == 2 and OPERATOR not in out.getvalue() + err.getvalue()
 
 
@@ -346,7 +349,7 @@ def test_the_command_refuses_a_remote_http_address_without_a_request(capsys):
 def test_a_redirect_is_not_followed_so_a_token_never_goes_to_another_address(serve):
     target = serve()
     fake = serve({ROUTES["health"]: (302, target.url + ROUTES["health"])})
-    code, out, _ = run(fake, env={"SYNTH_CITY_OPERATOR_TOKEN": OPERATOR})
+    code, out, _ = run_with_key(fake)
     assert code == 2 and "error health" in out
     assert target.seen == []
 
@@ -361,7 +364,7 @@ def test_a_very_large_answer_is_refused(serve):
 def test_the_operator_token_is_prompted_only_when_asked(serve):
     asked = []
     fake = serve()
-    run(fake, prompt=lambda text: asked.append(text) or OPERATOR)
+    run(fake, env={"SYNTH_CITY_OPERATOR_TOKEN": OPERATOR}, prompt=lambda text: asked.append(text) or OPERATOR)
     assert asked == [] and all("x-synth-city-operator-token" not in h for _, h in fake.seen)
     fake.seen.clear()
     code, out, err = run(fake, "--prompt-operator-token", prompt=lambda text: asked.append(text) or OPERATOR)
@@ -382,8 +385,9 @@ def test_a_hidden_prompt_that_cannot_hide_the_input_is_a_setup_error_before_any_
         return OPERATOR
 
     monkeypatch.setattr(getpass, "getpass", echoing)
-    with pytest.raises(_common.ConfigError):
+    with pytest.raises(_common.ConfigError) as refused:
         _common.hidden_prompt("Operator token: ")
+    assert "SYNTH_CITY_OPERATOR_TOKEN" not in str(refused.value)  # no way around the prompt through the environment
     assert read == []
 
 
@@ -400,11 +404,11 @@ def test_end_of_input_at_the_prompt_is_a_setup_error(monkeypatch):
 @pytest.mark.invariant
 def test_a_failed_prompt_ends_the_command_with_exit_2_and_no_request(serve):
     def failing(_):
-        raise _common.ConfigError("the terminal cannot hide the input; use the environment variable")
+        raise _common.ConfigError("the terminal cannot hide the input")
 
     fake = serve()
     code, out, err = run(fake, "--prompt-operator-token", prompt=failing)
-    assert code == 2 and fake.seen == [] and "environment variable" in err
+    assert code == 2 and fake.seen == [] and "cannot hide" in err
 
 
 @pytest.mark.invariant
@@ -650,3 +654,125 @@ def test_a_stale_request_alone_is_never_called_act_now(serve):
     old = {"kind": "review_pr", "issue_number": 6, "state": "requested", "assessment_current": False}
     code, out, _ = run(serve(summary=summary_with(old)))
     assert code == 1 and "stale: review_pr #6" in out and "act now" not in out
+
+
+# --- Required sign-in (#2647) ---
+
+SIGN_IN = (401, {"detail": "signin_required"})
+SIGN_OFF = {"detail": "supervisor_identity_signin_required"}  # The controller's 409 to a pane while sign-in is off.
+
+
+@pytest.mark.invariant
+def test_a_refused_operator_token_is_an_error_at_every_step(serve):
+    fake = serve({path: SIGN_IN for path in ROUTES.values()})
+    code, out, _ = run_with_key(fake)
+    assert code == 2 and "not available" not in out
+    assert [line for line in out.splitlines() if line.startswith("error")] == [
+        f"error {name}: HTTP 401" for name in ("health", "summary", "activity", "overview")]
+    assert "/health" not in dict(fake.seen)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("status", [403, 404, 500, 503])
+def test_only_a_missing_sign_in_makes_a_step_not_available(serve, status):
+    refused = (status, {"detail": "refused"})
+    code, out, _ = run(serve(health=refused, activity=refused, overview=refused))
+    assert code == 2 and "not available" not in out
+    for name in ("health", "activity", "overview"):
+        assert f"error {name}: HTTP {status}" in out
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("answer", [(500, {}), (200, {"status": "stopping"}), (200, []), (200, {})])
+def test_health_without_a_credential_is_ok_only_when_the_controller_says_it_runs(serve, answer):
+    assert "ok health: the controller is running" in run(serve({"/health": (200, {"status": "running"})}, health=SIGN_IN))[1]
+    code, out, _ = run(serve({"/health": answer}, health=SIGN_IN))
+    assert code == 2 and "error health" in out
+
+
+@pytest.mark.invariant
+def test_an_operator_token_and_a_pane_never_go_in_one_request(serve):
+    fake = serve()
+    code, _, _ = run(fake, "--prompt-operator-token", env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": "101"},
+                     prompt=lambda _: OPERATOR)
+    assert code == 0
+    for path, headers in fake.seen:
+        assert ("x-synth-city-operator-token" in headers) == (path != ROUTES["inbox"])
+        assert ("x-synth-city-supervisor-session" in headers) == (path == ROUTES["inbox"])
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("value", ["", "0", "-1", "1 ", "1\nX: y", "\u0661", "9" * 20, "abc"])
+def test_a_pane_id_that_is_not_an_id_is_never_sent(serve, value):
+    env = {"SYNTH_CITY_SUPERVISOR_SESSION_ID": value}
+    fake = serve()
+    assert run(fake, env=env)[:2] == run(fake)[:2]  # With sign-in off it changes nothing.
+    assert ROUTES["inbox"] not in dict(fake.seen)
+    assert all("x-synth-city-supervisor-session" not in headers for _, headers in fake.seen)
+    assert run(serve(summary=SIGN_IN), env=env)[0] == 2
+
+
+def in_two_parts(cut, pause=0.05, missing=0):
+    """The controller's 409 to a pane, with a pause before byte ``cut`` of its body. ``missing`` bytes never come."""
+    body = json.dumps(SIGN_OFF).encode()
+
+    def send(handler):
+        handler.send_response(409)
+        handler.send_header("Content-Length", str(len(body) + missing))
+        handler.end_headers()
+        for piece in (body[:cut], body[cut:]):
+            handler.wfile.write(piece)
+            handler.wfile.flush()
+            time.sleep(pause)
+
+    return send
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("attention", [0, 2])
+@pytest.mark.parametrize("cut", [None, 0, 12, 47])
+def test_a_pane_that_outlives_sign_in_checks_in_as_before(serve, attention, cut):
+    refusal = (409, SIGN_OFF) if cut is None else in_two_parts(cut)
+    fake = serve(inbox=refusal, overview={"counts": {"total": 4, "attention": attention}})
+    in_pane = run(fake, env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": "101"})
+    assert ROUTES["inbox"] in dict(fake.seen)
+    assert in_pane == run(fake) and in_pane[0] == (1 if attention else 0) and "skip inbox" in in_pane[1]
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("status", "answer"), [
+    (401, SIGN_OFF), (403, SIGN_OFF), (500, SIGN_OFF),
+    (409, {"detail": "supervisor_binding_changed"}), (409, {"detail": [SIGN_OFF]}), (409, []), (409, {}), (409, b"no JSON"), (409, b"[" * 4000),
+])
+def test_every_other_refusal_of_the_pane_at_the_inbox_is_an_error(serve, status, answer):
+    code, out, _ = run(serve(inbox=(status, answer)), env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": "101"})
+    assert code == 2 and f"error inbox: HTTP {status}" in out and "skip inbox" not in out
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("refusal", "limits"), [
+    (in_two_parts(12, pause=0.5), {"TIMEOUT_SECONDS": 0.4}),
+    (in_two_parts(12), {"MAX_BYTES": 40}),
+    (in_two_parts(12, missing=1), {}),
+], ids=["too slow", "too large", "incomplete"])
+def test_a_refusal_that_is_not_read_completely_has_no_reason(serve, monkeypatch, refusal, limits):
+    for name, value in limits.items():
+        monkeypatch.setattr(_common, name, value)
+    client = _common.Client(serve(inbox=refusal).url, _common.Redactor())
+    with pytest.raises(_common.StepError, match="^HTTP 409$") as refused:
+        client.get(ROUTES["inbox"])
+    assert refused.value.reason is None
+
+
+@pytest.mark.invariant
+def test_a_conflict_for_the_token_file_is_an_error(serve, token_file):
+    code, out, _ = run(serve(inbox=(409, SIGN_OFF)), "--supervisor-token-file", str(token_file))
+    assert code == 2 and "error inbox: HTTP 409" in out and "skip inbox" not in out
+
+
+@pytest.mark.invariant
+def test_a_token_that_cannot_be_sent_is_an_error_and_never_shown(serve, token_file):
+    token_file.write_text(f"{SUPERVISOR}\n{SUPERVISOR}")  # The standard library names the value in its refusal.
+    code, out, err = run(serve(), "--supervisor-token-file", str(token_file))
+    assert code == 2 and "error summary" in out and "error inbox" in out
+    assert SUPERVISOR not in out + err

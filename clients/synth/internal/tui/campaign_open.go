@@ -205,6 +205,7 @@ func (m *model) backToCampaigns(rp returnPoint, now time.Time) tea.Cmd {
 	m.panes, m.selected, m.paneScroll, m.pinned = rp.panes, rp.sel, [paneKinds]int{}, nil
 	m.reads[item].reset()
 	m.campaigns = rp.page
+	rp.page.due = time.Time{}
 	if !m.frozen {
 		rp.page.due = now // the reading is as old as the visit to the board
 	}
