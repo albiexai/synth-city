@@ -122,6 +122,62 @@ func TestCampaignPageRefreshKeepsThePaneAndTheIssue(t *testing.T) {
 	}
 }
 
+// An issue number is unique only in one repository.
+func TestCampaignPageTellsEqualIssueNumbersApart(t *testing.T) {
+	m, lists, refresh := selectablePage(t)
+	work := func(repo string, n int64, title string) factory.Work {
+		return factory.Work{GitHubOwner: "acme", GitHubRepo: repo, IssueNumber: n, Title: title, Category: "active"}
+	}
+	a, b, c := work("one", 11, "First A"), work("two", 11, "Second A"), work("one", 12, "Third")
+	read := func(want string, items ...factory.Work) {
+		t.Helper()
+		lists.pages["active"] = factory.Page{Total: len(items), Items: items}
+		refresh()
+		wantChosen(t, want, m.view(), "Under way", want)
+	}
+	press := func(pane, key, want string) {
+		t.Helper()
+		m.key(key, epoch)
+		wantChosen(t, key+" to "+want, m.view(), pane, want)
+	}
+	m.key("tab", epoch)
+	read("First A", a, b, c)
+	press("Under way", "down", "Second A")
+	press("Under way", "down", "Third")
+	press("Under way", "up", "Second A")
+	read("Second A", c, b, a)
+	// The row left: the same number of another repository is not it.
+	read("Third", a, c)
+
+	// Next names no repository yet, so movement goes by the place of a row.
+	queued := func(number int64, title string) factory.QueuedIssue {
+		return factory.QueuedIssue{Number: number, Title: title}
+	}
+	waits := []factory.QueuedIssue{queued(31, "Waits A"), queued(31, "Waits B"), queued(32, "Waits C")}
+	lists.progress[0].Next = waits
+	refresh()
+	m.key("tab", epoch) // to Next
+	for _, step := range [][2]string{{"down", "Waits B"}, {"down", "Waits C"}, {"up", "Waits B"}} {
+		press("Next", step[0], step[1])
+	}
+	// A number that two rows have names neither of them: the place stays.
+	lists.progress[0].Next = []factory.QueuedIssue{queued(32, "Waits C"), queued(33, "Waits D"), waits[0], waits[1]}
+	refresh()
+	wantChosen(t, "a number of two rows", m.view(), "Next", "Waits D")
+
+	// A Needs you row that changes its kind stays with the repository of its scope.
+	need := func(scope int, kind, title string) factory.InboxRow {
+		return factory.InboxRow{IssueNumber: 5, Title: title, Key: fmt.Sprintf("1/%d/0/5/0/%s", scope, kind)}
+	}
+	lists.inbox.Rows = []factory.InboxRow{need(1, "review", "Review one"), need(2, "review", "Review two")}
+	refresh()
+	m.key("tab", epoch) // to Needs you
+	press("Needs you", "down", "Review two")
+	lists.inbox.Rows = []factory.InboxRow{need(2, "merge", "Merge two"), need(1, "review", "Review one")}
+	refresh()
+	wantChosen(t, "another kind", m.view(), "Needs you", "Merge two")
+}
+
 func TestCampaignPageRefreshKeepsASelectionThatNoKeyMade(t *testing.T) {
 	m, lists, refresh := selectablePage(t)
 	needs := lists.inbox

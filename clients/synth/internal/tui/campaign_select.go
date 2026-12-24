@@ -19,14 +19,15 @@ const (
 type issueRow struct {
 	item  int // the place among all rows of the list
 	issue int64
+	repo  string // an issue number is unique only in one repository; "" when not named
 	key   string // tells two rows of one issue apart
 }
 
 // mark remembers the selected row of one list.
 type mark struct {
-	issue int64
-	key   string
-	at    int // the place among the issue rows
+	issue     int64
+	repo, key string
+	at        int // the place among the issue rows
 }
 
 type campaignSelection struct {
@@ -41,38 +42,51 @@ func (p *campaignPanel) issueRows(list int) (rows []issueRow) {
 	if !p.paged() {
 		return nil
 	}
-	add := func(item int, issue int64, key string) {
+	add := func(item int, issue int64, repo, key string) {
 		if issue > 0 {
-			rows = append(rows, issueRow{item, issue, key})
+			rows = append(rows, issueRow{item, issue, repo, key})
 		}
 	}
 	switch list {
 	case listNeeds:
 		for i, r := range p.needs {
-			add(i, r.IssueNumber, r.Key)
+			add(i, r.IssueNumber, scopeOf(r.Key), r.Key)
 		}
 	case listUnder:
 		if p.current().ID != 0 {
 			for i, w := range p.work {
-				add(i, w.IssueNumber, "")
+				add(i, w.IssueNumber, w.GitHubOwner+"/"+w.GitHubRepo, "")
 			}
 		}
 	case listNext:
 		for i, q := range p.current().Next {
-			add(i, q.Number, "")
+			add(i, q.Number, "", "") // the client reads no repository for these rows yet
 		}
 	}
 	return rows
 }
 
-// find is the place of the marked row: the same row, then the same issue, then
-// the row at the same place.
-func (m mark) find(rows []issueRow) int {
-	if i := slices.IndexFunc(rows, func(r issueRow) bool { return r.issue == m.issue && r.key == m.key }); i >= 0 {
-		return i
+// scopeOf is the scope in the key of a Needs you row. It names the repository.
+func scopeOf(key string) string {
+	if parts := strings.SplitN(key, "/", 3); len(parts) == 3 {
+		return parts[1]
 	}
-	if i := slices.IndexFunc(rows, func(r issueRow) bool { return r.issue == m.issue }); i >= 0 {
-		return i
+	return ""
+}
+
+// find is the place of the marked row: the same row, then the same issue of the
+// same repository, then the row at the same place. The marked place wins among
+// equal rows. Without a repository, a number that two rows have names neither.
+func (m mark) find(rows []issueRow) int {
+	issue := func(r issueRow) bool { return r.issue == m.issue && r.repo == m.repo }
+	row := func(r issueRow) bool { return issue(r) && r.key == m.key }
+	for _, same := range []func(issueRow) bool{row, issue} {
+		if m.at < len(rows) && same(rows[m.at]) {
+			return m.at
+		}
+		if i := slices.IndexFunc(rows, same); i >= 0 && (m.repo != "" || !slices.ContainsFunc(rows[i+1:], same)) {
+			return i
+		}
 	}
 	return max(0, min(m.at, len(rows)-1))
 }
@@ -101,7 +115,7 @@ func (p *campaignPanel) selectedItem(list int) int {
 }
 
 func (p *campaignPanel) setMark(list int, rows []issueRow, at int) {
-	p.sel.marks[list] = mark{issue: rows[at].issue, key: rows[at].key, at: at}
+	p.sel.marks[list] = mark{issue: rows[at].issue, repo: rows[at].repo, key: rows[at].key, at: at}
 }
 
 // ownSelection starts a new selection when the page shows another campaign.
