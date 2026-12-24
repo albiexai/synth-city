@@ -11,8 +11,8 @@ from app.services.providers.launch_options import build_provider_launch_options
 from app.services.providers.platform_env import build_platform_env
 
 SID = "01a13be9-b3fa-79f3-941d-e49637f03184"
-OPUS = "claude-opus-5-5"
-SONNET = "claude-sonnet-5-5"
+OPUS = "claude-opus-5-6"
+SONNET = "claude-sonnet-5-6"
 ARN = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/profile-1"
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
