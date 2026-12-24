@@ -6,6 +6,7 @@ import http.client
 import ipaddress
 import json
 import os
+import re
 import stat
 import time
 import urllib.error
@@ -15,6 +16,8 @@ import warnings
 
 OPERATOR_ENV = "SYNTH_CITY_OPERATOR_TOKEN"
 OPERATOR_HEADER = "x-synth-city-operator-token"
+SESSION_ENV = "SYNTH_CITY_SUPERVISOR_SESSION_ID"
+SESSION_HEADER = "x-synth-city-supervisor-session"
 MAX_BYTES = 1_000_000
 TIMEOUT_SECONDS = 10
 REMOVED = "[token removed]"
@@ -25,7 +28,11 @@ class ConfigError(Exception):
 
 
 class StepError(Exception):
-    """One read failed. The text holds no answer body and no token."""
+    """One read failed. The text holds no answer body and no token. ``status`` is the HTTP status of a refusal."""
+
+    def __init__(self, text, status=None):
+        super().__init__(text)
+        self.status = status
 
 
 class Redactor:
@@ -58,7 +65,7 @@ def hidden_prompt(text):
         try:
             return getpass.getpass(text)
         except (getpass.GetPassWarning, EOFError):
-            raise ConfigError(f"the terminal cannot hide the input; set {OPERATOR_ENV} instead") from None
+            raise ConfigError("the terminal cannot hide the input; run it in one that can") from None
 
 
 def check_base_url(url):
@@ -111,14 +118,22 @@ def read_token_file(path):
     return value
 
 
-def operator_token(env, ask, prompt):
-    """The operator token from the environment, or from a hidden prompt when asked. None when neither is given."""
-    if ask:
-        value = prompt("Operator token (input hidden): ").strip()
-        if not value:
-            raise ConfigError("no operator token was entered")
-        return value
-    return (env.get(OPERATOR_ENV) or "").strip() or None
+def operator_token(ask, prompt):
+    """The operator token of a person, from a hidden prompt when asked. It is never read from the environment."""
+    if not ask:
+        return None
+    value = prompt("Operator token (input hidden): ").strip()
+    if not value:
+        raise ConfigError("no operator token was entered")
+    return value
+
+
+def supervisor_session(env):
+    """The id of the managed Supervisor whose pane this is, or None. It is no secret: the controller proves the pane."""
+    value = env.get(SESSION_ENV)
+    if value and not re.fullmatch(r"[1-9][0-9]{0,18}", value):
+        raise ConfigError(f"{SESSION_ENV} is not a session id")
+    return value or None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -154,7 +169,7 @@ class Client:
                         raise StepError(f"the answer took longer than {TIMEOUT_SECONDS} seconds")
                     chunks.append(chunk)
         except urllib.error.HTTPError as error:
-            raise StepError(f"HTTP {error.code}") from None
+            raise StepError(f"HTTP {error.code}", error.code) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
             raise StepError(self._redact(f"cannot read the answer ({type(error).__name__})")) from None
         try:
