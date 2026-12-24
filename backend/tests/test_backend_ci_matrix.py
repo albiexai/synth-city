@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -59,7 +60,7 @@ def test_only_the_gate_carries_the_required_name_and_the_shards_are_not_required
 @pytest.mark.invariant
 def test_the_gate_depends_on_the_shards_runs_always_and_fails_first_on_a_bad_shard_result():
     gate = _gate()
-    assert gate["needs"] in ("backend", ["backend"])
+    assert gate["needs"] == ["backend-scope", "backend"]
     assert "always()" in gate["if"]
     first = gate["steps"][0]
     assert "needs.backend.result" in str(first["env"]) and "exit 1" in first["run"]
@@ -224,6 +225,123 @@ def test_a_failed_job_rerun_uses_the_newest_producer_result(tmp_path, local_shar
         gate = _run_local_gate(tmp_path, local_shard_workflow)
         assert gate.returncode == expected, gate.stdout + gate.stderr
         assert f"shard 1: backend-test-timings-1-attempt-{attempt}" in gate.stdout
+
+
+def _step(job: str, name: str) -> dict:
+    return next(step for step in _jobs()[job]["steps"] if step.get("name") == name)
+
+
+def _copy_tool(folder: Path, *names: str) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        shutil.copyfile(ROOT / "scripts/ci" / name, folder / name)
+
+
+REDUCED = 'selection={"mode":"project"}\n'
+WRITES = f"import os\nopen(os.environ['GITHUB_OUTPUT'], 'a').write({REDUCED!r})\n"
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("event, selector, reported", [
+    ("pull_request", None, ""), ("pull_request", "raise SystemExit(1)\n", ""),
+    ("pull_request", WRITES + "raise SystemExit(120)\n", ""), ("pull_request", "", ""), ("push", "real", ""),
+    ("pull_request", WRITES, REDUCED),
+], ids=["base without a selector", "selector fails", "selector writes and then fails", "selector says nothing", "push",
+        "selector succeeds"])
+def test_the_scope_job_reports_a_selection_only_from_a_successful_selector(tmp_path, event, selector, reported):
+    """#2797: any doubt reports no selection, which means the full suite. The selector comes from the base commit."""
+    job = _jobs()["backend-scope"]
+    checkout, step = job["steps"]
+    assert checkout["with"]["ref"] == "${{ github.event.pull_request.base.sha }}"
+    assert checkout["if"] == "github.event_name == 'pull_request'"
+    # A failed checkout fails this job and skips the selector: no selection, and the shards still run (below).
+    assert "continue-on-error" not in checkout and "if" not in step
+    assert job["outputs"] == {"selection": "${{ steps.select.outputs.selection }}"}
+    assert _jobs()["backend"]["if"] == "${{ !cancelled() }}"   # a failed scope job does not skip the shards
+    tools = tmp_path / ".base-ci/scripts/ci"
+    if selector == "real":
+        _copy_tool(tools, "backend_areas.py", "backend_areas.json", "docs_only.py")
+    elif selector is not None:
+        tools.mkdir(parents=True)
+        (tools / "backend_areas.py").write_text(selector, encoding="utf-8")
+    out = tmp_path / "out"
+    out.touch()
+    done = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp_path, capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": event})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert out.read_text(encoding="utf-8") == reported
+
+
+TESTS = [f"tests/test_{name}.py" for name in "abcde"] + ["tests/upgrade/test_u.py"]
+
+
+def _selection(mode: str) -> str:
+    wide = TESTS[:4] if mode == "project" else []
+    return json.dumps({"mode": mode, "reasons": ["why"], "project_wide": wide}, separators=(",", ":"))
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("selection, expected", [
+    ("", TESTS), (_selection("all"), TESTS), ("not json", TESTS), (_selection("project"), TESTS[:4]),
+], ids=["no selection", "mode all", "unreadable", "reduced"])
+def test_shards_and_gate_run_the_same_files_and_reduce_only_on_the_base_planner(tmp_path, selection, expected):
+    """#2797: a full run uses the planner of the tested tree, as before; a reduced run uses only the base planner."""
+    reduced = expected != TESTS
+    for job in ("backend", "backend-gate"):
+        planner = _step(job, "Check out the shard planner of the pull request base")
+        assert planner["with"]["ref"] == "${{ github.event.pull_request.base.sha }}"
+    for root in (tmp_path, tmp_path / "candidate"):
+        for name in TESTS:
+            path = root / "backend" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"def test_{Path(name).stem}():\n    pass\n", encoding="utf-8")
+    # The planner that must not be used fails the step.
+    used, unused = (".base-ci", ".") if reduced else (".", ".base-ci")
+    _copy_tool(tmp_path / used / "scripts/ci", "backend_shards.py", "backend_shard_weights.json")
+    (tmp_path / unused / "scripts/ci").mkdir(parents=True, exist_ok=True)
+    (tmp_path / unused / "scripts/ci/backend_shards.py").write_text("raise SystemExit(3)\n", encoding="utf-8")
+    summary = tmp_path / "summary"
+    env = {**os.environ, "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+           "PYTHONPATH": "", "SELECTION": selection, "GITHUB_STEP_SUMMARY": str(summary)}
+
+    def run(step, cwd):
+        script = step["run"].replace("${{ env.BACKEND_SHARDS }}", "4")
+        assert step["env"]["SELECTION"] == "${{ needs.backend-scope.outputs.selection }}"
+        return script, subprocess.run(["bash", "-e", "-c", script], cwd=cwd, env=env, capture_output=True, text=True,
+                                      timeout=120)
+
+    collected = []
+    for shard in "1234":
+        step = dict(_step("backend", "Collect the test identities of this shard"))
+        step["run"] = step["run"].replace("${{ matrix.shard }}", shard)
+        _, done = run(step, tmp_path / "backend")
+        assert done.returncode == 0, done.stdout + done.stderr
+        collected += (tmp_path / f"backend/backend-shard-{shard}-collected.txt").read_text().splitlines()
+    _, done = run(_step("backend-gate", "Collect the full backend suite"), tmp_path / "candidate/backend")
+    assert done.returncode == 0, done.stdout + done.stderr
+    full = (tmp_path / "candidate/backend/backend-full-collected.txt").read_text().splitlines()
+
+    assert sorted(line.split("::")[0] for line in collected) == sorted(line.split("::")[0] for line in full) == expected
+    # A reduced run says what it left out and why.
+    assert ("tests/upgrade/test_u.py" in done.stdout and "why" in done.stdout) is reduced
+
+
+@pytest.mark.invariant
+def test_only_successive_runs_of_one_pull_request_cancel_each_other():
+    """#2780: every push keeps its own full run, so a later push to master or a release branch cancels nothing."""
+    concurrency = _workflow()["concurrency"]
+    assert concurrency["cancel-in-progress"] is True
+
+    def group(run_id, ref, number=None):
+        context = {"github.event.pull_request.number": number, "github.run_id": run_id, "github.ref": ref}
+        return re.sub(r"\$\{\{(.*?)\}\}",
+                      lambda found: str(next(filter(None, (context[term.strip()] for term in found[1].split("||"))))),
+                      concurrency["group"])
+
+    master, release = "refs/heads/master", "refs/heads/release/v4.7"
+    pushes = [group(101, master), group(102, master), group(201, release), group(202, release)]   # a run ID is unique
+    assert len(set(pushes)) == 4
+    assert group(103, "refs/pull/7/merge", 7) == group(104, "refs/pull/7/merge", 7) != group(105, "refs/pull/8/merge", 8)
 
 
 @pytest.mark.invariant
