@@ -1,6 +1,6 @@
 // Command whatsapp-spike is the throwaway WhatsApp spike (CV-X2a). W1 deletes it.
 //
-// This part has the fake library only, so give -dry. CV-X2a4 adds the phone.
+// This part has the fake library only, so give -dry. CV-X2a5 adds the phone.
 // README.md has the commands of the trial.
 // The result file holds ids and times. It never holds message text, a phone
 // number or an account id.
@@ -87,6 +87,7 @@ type spike struct {
 	lib    library
 	found  chan struct{} // closed when the peer is known
 	kind   string        // "dry=true" or "dry=false", from the first run here
+	mode   string        // "own=true" or "own=false", from the same record
 
 	mu         sync.Mutex
 	file       *os.File
@@ -163,7 +164,9 @@ func open(dir string, own bool) (*spike, error) {
 		case "input":
 			s.seen[r.ID] = true
 		case "run":
-			s.kind, _, _ = strings.Cut(r.Detail, " ")
+			var rest string
+			s.kind, rest, _ = strings.Cut(r.Detail, " ")
+			s.mode, _, _ = strings.Cut(rest, " ")
 		}
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, peerFile)); err == nil {
@@ -351,7 +354,26 @@ func (s *spike) run(ctx context.Context, count int, twice bool, every time.Durat
 		s.last++
 		id := s.lib.NewID()
 		s.send(ctx, to, id, s.last)
-		s.send(ctx, to, id, s.last)
+		if ctx.Err() == nil {
+			s.send(ctx, to, id, s.last)
+		}
+	}
+	return nil
+}
+
+// unlink connects, logs out, then forgets the chosen chat. When the logout
+// fails, every file stays, so that you can try again.
+func (s *spike) unlink(ctx context.Context) error {
+	if err := s.lib.Connect(ctx); err != nil {
+		return err
+	}
+	if err := s.lib.Unlink(ctx); err != nil {
+		return err
+	}
+	for _, name := range []string{peerFile, peerFile + ".tmp"} {
+		if err := os.Remove(filepath.Join(s.dir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	return nil
 }
@@ -384,7 +406,7 @@ func (f *fake) Send(_ context.Context, to, id, text string) (time.Time, error) {
 	return now, nil
 }
 
-// openReal opens the real library. It is nil until CV-X2a4. It must not connect:
+// openReal opens the real library. It is nil until CV-X2a5. It must not connect:
 // run calls Connect after the folder is marked.
 var openReal func(ctx context.Context, s *spike, eventBuffer bool) (library, error)
 
@@ -415,7 +437,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	// Refuse before the state folder exists.
 	if !*dry && openReal == nil {
-		return errors.New("the real library arrives with CV-X2a4: give -dry")
+		return errors.New("the real library arrives with CV-X2a5: give -dry")
 	}
 	// A dry run saves a fake peer. A real run must not find it.
 	if *dry {
@@ -437,6 +459,16 @@ func run(ctx context.Context, args []string) error {
 	if s.kind != "" && s.kind != kind {
 		return errors.New("this state folder belongs to the other kind of run, dry or real")
 	}
+	if *unlink {
+		// An unlink needs no -own. It keeps the folder's mode and opens no buffer.
+		if s.mode != "" {
+			s.own = s.mode == "own=true"
+		}
+		*own, *buffer = s.own, false
+	} else if s.mode != "" && s.mode != "own="+strconv.FormatBool(*own) {
+		// Without -own, the owner's own number would run as a test number.
+		return errors.New("this state folder was used with the other -own setting")
+	}
 	s.killAt = *kill
 	// This record marks the folder as dry or real. It is saved before the real
 	// library opens. Without it, nothing connects.
@@ -453,7 +485,7 @@ func run(ctx context.Context, args []string) error {
 		defer c.Close()
 	}
 	if *unlink {
-		return s.lib.Unlink(ctx)
+		return s.unlink(ctx)
 	}
 	log.Print("results: ", filepath.Join(s.dir, resultFile))
 	if err := s.run(ctx, *count, *twice, *every); err != nil {
