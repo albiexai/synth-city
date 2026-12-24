@@ -1,12 +1,16 @@
 """A terminal ticket of a local session works only on the factory's own computer, like the session (v4.7 SI-A5a)."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
 
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from starlette.websockets import WebSocketDisconnect
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosedError
 
 from app.api.v1 import supervisor_sessions
 from app.config import settings
@@ -115,6 +119,38 @@ async def test_local_ticket_is_refused_on_a_remote_socket(session_maker, reached
         assert refusal == (403 if consumer == "attachment" else 4403, REFUSED)
         # The refused ticket is spent.
         assert use_ticket(app, person, consumer, token, address=HERE)[0] == (401 if consumer == "attachment" else 4401)
+    assert reached == []
+
+
+@asynccontextmanager
+async def served(app):
+    """The app behind the real server, on a free port of this computer. It starts no background work."""
+    server = uvicorn.Server(uvicorn.Config(app, host=HERE, port=0, lifespan="off", log_config=None))
+    serving = asyncio.create_task(server.serve())
+    try:
+        while not server.started:
+            assert not serving.done()
+            await asyncio.sleep(0.01)
+        yield f"localhost:{server.servers[0].sockets[0].getsockname()[1]}"
+    finally:
+        server.should_exit = True
+        await serving
+
+
+@pytest.mark.parametrize("consumer", ["cc-bridge", "agent-bridge", "supervisor"])
+async def test_a_real_client_sees_why_its_socket_is_refused(session_maker, reached, consumer):  # noqa: F811
+    """A close before the handshake reaches a real client as HTTP 403, without the code. A browser also drops a
+    handshake that does not return its protocol."""
+    async with signed_in_admin(session_maker, "local") as (app, person), served(app) as host:
+        protocol = f"deck-terminal.{await get_ticket(person, consumer)}"
+        async with connect(f"ws://{host}{API}{CONSUMERS[consumer][1]}", subprotocols=[protocol], proxy=None,
+                           additional_headers={"X-Forwarded-For": ELSEWHERE}) as socket:
+            returned = socket.subprotocol == protocol
+            assert returned   # without the ticket in the output
+            with pytest.raises(ConnectionClosedError) as closed:
+                while True:
+                    await socket.recv()
+    assert (closed.value.rcvd.code, closed.value.rcvd.reason) == (4403, REFUSED)
     assert reached == []
 
 

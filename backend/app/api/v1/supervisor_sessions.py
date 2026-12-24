@@ -626,10 +626,13 @@ async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch"
         else:
             connection = None
     if connection is None:
+        if not_local:
+            # A browser reads the reason only when the handshake returns its protocol.
+            await websocket.accept(subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
+            await _close_terminal(websocket, 4403, LOCAL_REQUEST_REQUIRED)
+            return
         await websocket.accept()
-        await _close_terminal(websocket, *(
-            (4403, LOCAL_REQUEST_REQUIRED) if not_local else (access_revocation.AUTHORITY_ENDED, "access_ended")
-        ))
+        await _close_terminal(websocket, access_revocation.AUTHORITY_ENDED, "access_ended")
         return
     await websocket.accept(subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
     await connection.run()
