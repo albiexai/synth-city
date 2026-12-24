@@ -52,7 +52,9 @@ class _Box(NamedTuple):
 
 _GLYPH = {"claude-code": "❯", "codex-cli": "›"}
 _ESCAPE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[([0-?]*)[ -/]*([@-~])")
-_RULE = re.compile(r"─{20,}")
+# A narrower terminal is not measured. It breaks the line that is the only sign of an open prompt into two rows.
+_MIN_WIDTH = 80
+_RULE = re.compile(rf"─{{{_MIN_WIDTH},}}")
 _MAX_STATUS_LINES = 3
 
 # A prompt that replaces the input line has a line with its keys at the bottom.
