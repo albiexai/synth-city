@@ -559,7 +559,9 @@ def test_the_file_is_judged_with_the_agent_users_own_rights(shared, mode, ids, r
 @pytest.mark.invariant
 @pytest.mark.parametrize(("case", "runs"), [("closed_folder", False), ("link_into_a_closed_folder", False),
                                             ("relative_link", True), ("missing", False), ("dangling_link", False),
-                                            ("a_folder", False), ("link_loop", None), ("root_agent", None)])
+                                            ("a_folder", False), ("link_loop", None), ("root_agent", None),
+                                            ("a_file_as_a_folder", False), ("link_through_a_file", False),
+                                            ("link_with_a_slash_after_a_file", False)])
 def test_each_folder_and_link_on_the_way_is_judged(shared, case, runs):
     program, agent = shared.program, other_user()
     link = shared.root / "claude"
@@ -581,6 +583,11 @@ def test_each_folder_and_link_on_the_way_is_judged(shared, case, runs):
         program = shared.folder
     elif case == "link_loop":
         link.symlink_to(link)
+        program = link
+    elif case == "a_file_as_a_folder":
+        program = program / ".." / "claude"
+    elif case.startswith("link_"):        # the kernel wants a folder before "/.." and before a final "/"
+        link.symlink_to("bin/claude/../claude" if case == "link_through_a_file" else "bin/claude/")
         program = link
     else:
         agent = other_user(uid=0)             # mode bits do not limit root
@@ -609,3 +616,16 @@ def test_evidence_that_mode_bits_cannot_settle_is_unknown(shared, monkeypatch, c
         assert agent_can_run(shared.program, other_user()) is None
     finally:
         shared.folder.chmod(0o755)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize(("case", "runs"), [("noexec", False), ("flags_unreadable", None)])
+def test_a_mount_that_forbids_programs_is_not_runnable(shared, monkeypatch, case, runs):
+    def flags(path):
+        if case == "flags_unreadable":
+            raise OSError("not supported")
+        return SimpleNamespace(f_flag=os.ST_NOEXEC if Path(path) == shared.program else 0)
+
+    monkeypatch.setattr(reader.os, "statvfs", flags)
+
+    assert agent_can_run(shared.program, other_user()) is runs
