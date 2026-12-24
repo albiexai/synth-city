@@ -155,14 +155,13 @@ class ExternalAgentMailService:
 
         async def register():
             await serialize_policy_write(db)
-            now = datetime.utcnow()
-            if (await self._live_session_under_lock(db, user_id, session_id, now)).role != "admin":
+            if (await self._live_session_under_lock(db, user_id, session_id)).role != "admin":
                 raise ExternalAgentMailCredentialError("admin_required", 403)
             actor = await self._insert_actor(db, profile, token, owner_user_id=user_id)
             # The acting user is the owner.
             await audit.record_event(
                 db, event_kind="external_actor_registered", source="external_agent_mail.register_actor",
-                occurred_at=now, actor=acting_user, context_snapshot={"external_actor_id": actor.id},
+                occurred_at=datetime.utcnow(), actor=acting_user, context_snapshot={"external_actor_id": actor.id},
                 after_values={"kind": actor.kind}, action_outcome="applied",
             )
             return actor
@@ -196,8 +195,14 @@ class ExternalAgentMailService:
         return response
 
     @staticmethod
-    async def _live_session_under_lock(db: AsyncSession, user_id: int, session_id: int | None, now: datetime):
-        """The person's role and admission. The caller holds the policy lock, and this locks the session."""
+    async def _live_session_under_lock(
+        db: AsyncSession, user_id: int, session_id: int | None, now: datetime | None = None,
+    ):
+        """The person's role and admission. The caller holds the policy lock, and this locks the session.
+
+        Without ``now``, the time is read after the wait for the session's row, so a session that ends meanwhile is
+        refused. A new tab passes the time from before it, as in v4.6: its token ends with the session anyway.
+        """
         session = (await db.execute(
             select(FactoryUser.role, FactoryUser.browser_actor_admission, *SESSION_END_COLUMNS)
             .join(UserSession, UserSession.user_id == FactoryUser.id)
@@ -206,7 +211,7 @@ class ExternalAgentMailService:
                 UserSession.id == session_id,
             ).with_for_update(of=UserSession)
         )).one_or_none()
-        if session is None or session_has_ended(session, now):
+        if session is None or session_has_ended(session, now or datetime.utcnow()):
             raise ExternalAgentMailCredentialError("user_session_invalid", 401)
         return session
 
