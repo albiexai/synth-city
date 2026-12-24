@@ -9,6 +9,7 @@ from sqlalchemy import (
     Integer,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     JSON,
     Index,
@@ -1216,6 +1217,8 @@ class SupervisorSession(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime)
     end_reason: Mapped[str | None] = mapped_column(String)
+    # The chat rules this session was started with (v4.7). None means no chat.
+    chat_revision: Mapped[int | None] = mapped_column(Integer)
 
 
 class SupervisorWriterReservation(Base):
@@ -1239,6 +1242,145 @@ class SupervisorWriterReservation(Base):
     heartbeat_at: Mapped[datetime] = mapped_column(DateTime)
     released_at: Mapped[datetime | None] = mapped_column(DateTime)
     release_reason: Mapped[str | None] = mapped_column(String)
+
+
+# The conversation route (v4.7, #2739). These tables have no CHECK constraints: PostgreSQL can print the whole refused
+# row, with the chat text, in its error. All times are UTC. ``created_at`` is set once by the controller.
+class ConversationLink(Base):
+    """One private chat of a user, tied to their Supervisor. The actor stays the same when its session restarts."""
+
+    __tablename__ = "conversation_links"
+    __table_args__ = (
+        Index("uix_conversation_links_live_chat", "channel", "account_key", "chat_key", unique=True,
+              sqlite_where=text("removed_at IS NULL"), postgresql_where=text("removed_at IS NULL")),
+        Index("uix_conversation_links_unprompted", "actor_id", unique=True,
+              sqlite_where=text("receives_unprompted AND removed_at IS NULL"),
+              postgresql_where=text("receives_unprompted AND removed_at IS NULL")),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    channel: Mapped[str] = mapped_column(String)  # slack, whatsapp
+    account_key: Mapped[str] = mapped_column(String)
+    chat_key: Mapped[str] = mapped_column(String)
+    sender_key: Mapped[str] = mapped_column(String)
+    sender_alt_key: Mapped[str | None] = mapped_column(String)
+    actor_id: Mapped[int] = mapped_column(ForeignKey("mail_external_actors.id"))
+    owner_user_id: Mapped[int] = mapped_column(ForeignKey("factory_users.id"))
+    conversation_id: Mapped[UUID] = mapped_column(Uuid)
+    receives_unprompted: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    linked_at: Mapped[datetime] = mapped_column(DateTime)
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    removed_reason: Mapped[str | None] = mapped_column(String)
+
+
+class ConversationLinkCode(Base):
+    """A one-time code that links a chat, stored by digest."""
+
+    __tablename__ = "conversation_link_codes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code_sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    channel: Mapped[str] = mapped_column(String)
+    actor_id: Mapped[int] = mapped_column(ForeignKey("mail_external_actors.id"))
+    user_id: Mapped[int] = mapped_column(ForeignKey("factory_users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class ConversationMessage(Base):
+    """One message of the owner, the Supervisor or the factory. ``id`` is the order of receipt, ``seq`` is not."""
+
+    __tablename__ = "conversation_messages"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "seq"),
+        UniqueConstraint("channel", "account_key", "chat_key", "external_message_id"),
+        UniqueConstraint("actor_id", "idempotency_key"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    format_version: Mapped[int] = mapped_column(Integer, default=1)
+    link_id: Mapped[int] = mapped_column(ForeignKey("conversation_links.id"), index=True)
+    actor_id: Mapped[int] = mapped_column(ForeignKey("mail_external_actors.id"))
+    conversation_id: Mapped[UUID] = mapped_column(Uuid)
+    seq: Mapped[int] = mapped_column(Integer)
+    direction: Mapped[str] = mapped_column(String)  # in, out
+    speaker: Mapped[str] = mapped_column(String)  # owner, supervisor, factory
+    # in: text, link_code; out: progress, final, confirmation_request, unprompted, notice
+    kind: Mapped[str] = mapped_column(String)
+    content_kind: Mapped[str] = mapped_column(String, default="text")  # text, image, voice, other
+    entry_method: Mapped[str] = mapped_column(String, default="unknown")  # typed, voice, unknown
+    channel: Mapped[str] = mapped_column(String)
+    account_key: Mapped[str] = mapped_column(String)
+    chat_key: Mapped[str] = mapped_column(String)
+    external_message_id: Mapped[str | None] = mapped_column(String)
+    reference: Mapped[str] = mapped_column(String(6), unique=True)
+    # A reply can be younger than its message. The clean-up after 30 days deletes the message first.
+    in_reply_to_id: Mapped[int | None] = mapped_column(
+        ForeignKey("conversation_messages.id", ondelete="SET NULL"), index=True)
+    body: Mapped[str | None] = mapped_column(Text)
+    idempotency_key: Mapped[str | None] = mapped_column(String)
+    request_sha256: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime)  # the channel's time
+    received_at: Mapped[datetime | None] = mapped_column(DateTime)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime)
+    state: Mapped[str] = mapped_column(String)
+    state_reason: Mapped[str | None] = mapped_column(String)
+    state_changed_at: Mapped[datetime] = mapped_column(DateTime)
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime)
+    cancel_reason: Mapped[str | None] = mapped_column(String)
+    notified_reasons: Mapped[list] = mapped_column(JSON, default=list)
+    waiting_notices: Mapped[int] = mapped_column(Integer, default=0)
+    forwarded: Mapped[bool] = mapped_column(Boolean, default=False)
+    edited: Mapped[bool] = mapped_column(Boolean, default=False)
+    delivered_session_id: Mapped[int | None] = mapped_column(ForeignKey("supervisor_sessions.id"))
+    media_ref: Mapped[str | None] = mapped_column(String)
+    transcription_confidence: Mapped[float | None] = mapped_column(Float)
+
+
+class ConversationPart(Base):
+    """One piece of a reply, as positions in its body. The text is not stored twice."""
+
+    __tablename__ = "conversation_parts"
+    __table_args__ = (UniqueConstraint("message_id", "part_no"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    message_id: Mapped[int] = mapped_column(ForeignKey("conversation_messages.id"))
+    part_no: Mapped[int] = mapped_column(Integer)
+    start: Mapped[int] = mapped_column(Integer)
+    end: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(String)  # waiting, sending, sent, failed
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime)
+    lease_id: Mapped[str | None] = mapped_column(String)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime)
+    external_message_id: Mapped[str | None] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime)
+    failure_code: Mapped[str | None] = mapped_column(String)
+
+
+class ConversationConfirmation(Base):
+    """An action that the Supervisor asked the owner to confirm."""
+
+    __tablename__ = "conversation_confirmations"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    message_id: Mapped[int] = mapped_column(ForeignKey("conversation_messages.id"), unique=True)
+    state: Mapped[str] = mapped_column(String)
+    action: Mapped[str] = mapped_column(Text)
+    target: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    fully_sent_at: Mapped[datetime | None] = mapped_column(DateTime)
+    answer_message_id: Mapped[int | None] = mapped_column(ForeignKey("conversation_messages.id"), unique=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    claimed_session_id: Mapped[int | None] = mapped_column(ForeignKey("supervisor_sessions.id"))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime)
+    cancel_reason: Mapped[str | None] = mapped_column(String)
 
 
 class ManagedSupervisorRun(Base):
