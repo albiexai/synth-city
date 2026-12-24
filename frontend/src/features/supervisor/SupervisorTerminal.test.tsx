@@ -239,6 +239,16 @@ it('says when live output is unavailable and reconnects on request', async () =>
     .toHaveTextContent('The factory refused the Supervisor’s stream folder. An admin can find the folder and the reason in the controller log.')
 })
 
+it('clears the banner when output returns', async () => {
+  render(<SupervisorTerminal session={session} waiting={false} />)
+  const socket = await socketAt()
+  act(() => socket.receive({ type: 'output_unavailable', reason: 'stream_folder_refused' }))
+  expect(screen.getByText(/Live output is unavailable/)).toBeInTheDocument()
+  act(() => socket.receive({ type: 'output_available' }))
+  expect(screen.queryByText(/Live output is unavailable/)).toBeNull()
+  expect(screen.getByText('Connected')).toBeInTheDocument()
+})
+
 it('keeps watcher input disabled and answers terminal pings', async () => {
   render(<SupervisorTerminal session={{ ...session, my_role: 'watch' }} waiting={false} />)
   const socket = await socketAt()

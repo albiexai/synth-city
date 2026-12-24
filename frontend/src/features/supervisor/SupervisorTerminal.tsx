@@ -114,6 +114,7 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
               setUnavailable(typeof message.reason === 'string' && Object.hasOwn(UNAVAILABLE_TEXT, message.reason)
                 ? UNAVAILABLE_TEXT[message.reason] : 'The pane’s output stopped.')
               break
+            case 'output_available': setUnavailable(null); break
             case 'closed':
               if (typeof message.code === 'number') {
                 recordClose(message.code, typeof message.reason === 'string' ? message.reason : '', false)
