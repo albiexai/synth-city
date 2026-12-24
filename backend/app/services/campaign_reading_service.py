@@ -124,8 +124,11 @@ async def _fetch(client, target: ReadingTarget) -> RawReading:
             return RawReading("failed")
         number = numbers[0]
     else:
-        parent = await client.get_issue(owner, repo, target.parent[1])
-        milestone = parent.get("milestone") if isinstance(parent, dict) else None
+        # Another repository's parent has no milestone here: its number would name an unrelated issue.
+        if target.parent is None or target.parent[0] != f"{owner}/{repo}".lower():
+            return RawReading("failed")
+        issue = await client.get_issue(owner, repo, target.parent[1])
+        milestone = issue.get("milestone") if isinstance(issue, dict) else None
         number = milestone.get("number") if isinstance(milestone, dict) else None
         if type(number) is not int or number <= 0:
             return RawReading("failed")
