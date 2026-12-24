@@ -557,6 +557,18 @@ describe('a sign-in for all tabs', () => {
     expect([what, getUserSession()]).toEqual([what, byHand])
   })
 
+  it.each([OWN.session, OWN.key, null])('a page that stops after a refused lock can end the new session, and says nothing about an earlier one: %s', async (own) => {
+    if (own) sessionStorage.setItem(own, OLGA)
+    vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: { request: () => Promise.reject(new DOMException('no', 'SecurityError')) } } }))
+    await load()
+    sessionAnswered('earlier', true)
+    refuse('setItem', (_area, key) => key === OWN.session)
+    await act(async () => { await finishes(BEN) })
+    expect([isBlocked(), screen.queryByText('The factory has ended your session.')]).toEqual([true, null])
+    await click('Sign out')
+    await waitFor(() => expect(revoked()).toEqual([BEN, BEN]))
+  })
+
   it('leaves the session that another tab stored meanwhile', async () => {
     await load()
     refuse('getItem', (_area, key) => {

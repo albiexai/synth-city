@@ -216,7 +216,6 @@ function keepInTab(token: string): Kept {
  * when it is loaded again, and never takes the earlier remembered session by itself.
  */
 function keep(token: string): Kept {
-  Object.assign(my, { lastSession: token, answered: null })  // A page that blocks from here on can still end this session.
   if (my.page.state !== 'decided' || my.page.remembered === undefined) return keepInTab(token)
   if (!change({ session: null, key: null, ask: '1' })) return 'blocked'
   let accepted = true
@@ -235,7 +234,8 @@ export async function rememberUserSession(token: string): Promise<Kept> {
   const { signal } = my.waiting = new AbortController()
   const once = (work: (token: string) => Kept) => {
     if (signal.aborted) return 'unused'
-    my.waiting = null
+    // A page that blocks from here on can still end this session.
+    Object.assign(my, { waiting: null, lastSession: token, answered: null })
     const kept = work(token)
     if (kept !== 'blocked') my.stopped = true  // The page loads as the new person. Until then it sends nothing.
     return kept
