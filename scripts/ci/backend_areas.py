@@ -24,7 +24,11 @@ AREAS = ("everything", "upgrade", "backend", "light")   # the first area that ma
 
 
 def load_map() -> dict[str, dict[str, str]]:
-    return json.loads(MAP_PATH.read_text(encoding="utf-8"))   # a missing list raises later, and everything runs
+    data = json.loads(MAP_PATH.read_text(encoding="utf-8"))
+    for name in (*AREAS, "project_wide"):
+        if not isinstance(data.get(name), dict) or not data[name]:
+            raise ValueError(f"the map has no usable {name} list")   # everything runs
+    return data
 
 
 def matches(path: str, pattern: str) -> bool:
@@ -80,8 +84,9 @@ def decide() -> dict:
         pull = json.load(stream)["pull_request"]
     files = docs_only.pull_request_files(os.environ["GITHUB_REPOSITORY"], int(pull["number"]),
                                          os.environ.get("GITHUB_TOKEN", ""))
-    if len(files) != pull.get("changed_files") or len(files) >= docs_only.MAX_FILES:
-        return _result("all", ["the list of changed files is incomplete"], areas)
+    unique = {row.get("filename") for row in files}
+    if not len(unique) == len(files) == pull.get("changed_files") or len(files) >= docs_only.MAX_FILES:
+        return _result("all", ["the list of changed files is incomplete or repeats a path"], areas)
     return select(files, areas)
 
 
