@@ -66,6 +66,8 @@ export function SelectSetting({ id, label, description, value, onValueChange, pl
   placeholder?: string
   options: { value: string; label: string }[]
 }) {
+  // A saved value that the menu does not list still shows, as itself.
+  const shown = value && !options.some((opt) => opt.value === value) ? [...options, { value, label: value }] : options
   return (
     <div className="grid gap-2">
       <Label htmlFor={id}>{label}</Label>
@@ -74,7 +76,7 @@ export function SelectSetting({ id, label, description, value, onValueChange, pl
           <SelectValue placeholder={placeholder} />
         </SelectTrigger>
         <SelectContent>
-          {options.map((opt) => (
+          {shown.map((opt) => (
             <SelectItem key={opt.value} value={opt.value}>
               {opt.label}
             </SelectItem>

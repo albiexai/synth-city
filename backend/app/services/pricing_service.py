@@ -4,6 +4,7 @@ Pricing logic adapted from ccusage by ryoppippi
 https://github.com/ryoppippi/ccusage
 Licensed under MIT
 """
+import re
 from datetime import date
 from typing import Optional
 
@@ -12,7 +13,7 @@ class PricingService:
     """Service for model pricing and cost calculation."""
 
     # Update the dated price reference when MODEL_PRICING changes so cached usage is recalculated.
-    PRICES_AS_OF = date(2026, 11, 29)
+    PRICES_AS_OF = date(2026, 12, 24)
     PRICING_VERSION = PRICES_AS_OF.isoformat()
 
     # Default token threshold for tiered pricing (200k tokens)
@@ -23,6 +24,47 @@ class PricingService:
     # Model pricing data (costs per token)
     # Based on LiteLLM pricing data
     MODEL_PRICING = {
+        # #2782: the same two pages, read on 2026-12-24.
+        "claude-opus-5-6": {
+            "input": 4.00 / 1_000_000,
+            "output": 20.00 / 1_000_000,
+            "cache_creation": 5.00 / 1_000_000,
+            "cache_read": 0.20 / 1_000_000,
+        },
+        "claude-sonnet-5-6": {
+            "input": 2.00 / 1_000_000,
+            "output": 10.00 / 1_000_000,
+            "cache_creation": 2.50 / 1_000_000,
+            "cache_read": 0.10 / 1_000_000,
+        },
+        "claude-fable-5-2": {
+            "input": 8.00 / 1_000_000,
+            "output": 40.00 / 1_000_000,
+            "cache_creation": 10.00 / 1_000_000,
+            "cache_read": 0.20 / 1_000_000,
+        },
+        "claude-fable-5-1": {
+            "input": 10.00 / 1_000_000,
+            "output": 50.00 / 1_000_000,
+            "cache_creation": 12.50 / 1_000_000,
+            "cache_read": 0.25 / 1_000_000,
+        },
+        # Haiku 5.5: a request whose prompt, cache reads and writes included, is over 100,000 tokens pays the
+        # "long_prompt" rates for every class (see prompt_rates).
+        "claude-haiku-5-5": {
+            "input": 0.10 / 1_000_000, "output": 0.50 / 1_000_000,
+            "cache_creation": 0.125 / 1_000_000, "cache_read": 0.01 / 1_000_000,
+            "long_prompt": {
+                "above": 100_000,
+                "input": 0.50 / 1_000_000, "output": 2.50 / 1_000_000,
+                "cache_creation": 0.625 / 1_000_000, "cache_read": 0.05 / 1_000_000,
+            },
+        },
+        "gpt-6.3-astra": {
+            "input": 8.00 / 1_000_000, "cache_read": 0.40 / 1_000_000, "output": 40.00 / 1_000_000,
+            "input_above_272k": 16.00 / 1_000_000, "cache_read_above_272k": 0.80 / 1_000_000,
+            "output_above_272k": 60.00 / 1_000_000,
+        },
         # v4.4.1 (#1565 follow-up): checked against the published API price lists on 2026-11-29, USD per token.
         # Claude: platform.claude.com/docs/en/about-claude/pricing. cache_creation is the 5-minute cache write. These
         # models price the full context window at one rate (no tier).
@@ -205,25 +247,16 @@ class PricingService:
         },
     }
 
-    # Provider prefixes for model name matching
-    PROVIDER_PREFIXES = [
-        "anthropic/",
-        "anthropic.",
-        "claude-",
-        "claude-3-",
-        "claude-3-5-",
-    ]
-
-    def normalize_model_name(self, model_name: str) -> str:
-        """Normalize model name by removing provider prefixes."""
-        normalized = model_name.lower()
-        for prefix in self.PROVIDER_PREFIXES:
-            if normalized.startswith(prefix):
-                normalized = normalized[len(prefix):]
-        return normalized
+    # The forms one model id takes: a path or "[region.]provider." prefix, and a "[1m]" or Bedrock "-v1:0" suffix.
+    _ID_PREFIX = re.compile(r"^(?:.*/)?(?:(?:[a-z-]+\.)?(?:anthropic|openai)\.)?")
+    _ID_SUFFIX = re.compile(r"(?:-v\d+(?::\d+)?)?(?:\[1m\])?$")
+    _ID_DATE = re.compile(r"[-@]\d{8}$")
 
     def get_model_pricing(self, model_name: str) -> Optional[dict]:
         """Get pricing data for a model.
+
+        #2782: only the forms of one id are ignored (prefix, date, suffix, a left-out "claude-"). Nothing else is:
+        a newer version never takes an older version's price.
 
         Args:
             model_name: Model name (e.g., "claude-sonnet-4-20250514")
@@ -231,28 +264,28 @@ class PricingService:
         Returns:
             Pricing dict or None if model not found
         """
-        # Try direct match first
-        if model_name in self.MODEL_PRICING:
-            return self.MODEL_PRICING[model_name]
+        name = self._ID_SUFFIX.sub("", self._ID_PREFIX.sub("", model_name.lower(), count=1), count=1)
+        names = (name, f"claude-{name}")
+        for candidate in names:
+            if candidate in self.MODEL_PRICING:
+                return self.MODEL_PRICING[candidate]
 
-        # Try with provider prefixes
-        for prefix in self.PROVIDER_PREFIXES:
-            full_name = f"{prefix}{model_name}"
-            if full_name in self.MODEL_PRICING:
-                return self.MODEL_PRICING[full_name]
-
-        # Try normalized matching
-        normalized = self.normalize_model_name(model_name)
-        for key in self.MODEL_PRICING:
-            if self.normalize_model_name(key) == normalized:
-                return self.MODEL_PRICING[key]
-
-        # Fuzzy match - check if model name contains a known model
-        for key in self.MODEL_PRICING:
-            if key in model_name or model_name in key:
-                return self.MODEL_PRICING[key]
-
+        undated = {self._ID_DATE.sub("", candidate) for candidate in names}
+        for key, price in self.MODEL_PRICING.items():
+            if self._ID_DATE.sub("", key) in undated:
+                return price
         return None
+
+    @classmethod
+    def prompt_rates(cls, price: dict, prompt_tokens: int) -> dict:
+        """The rates of one request: a long prompt moves the whole request to the model's long-prompt rates."""
+        long = price.get("long_prompt")
+        if long and prompt_tokens > long["above"]:
+            return long
+        if prompt_tokens > cls.OPENAI_LONG_CONTEXT_THRESHOLD and "input_above_272k" in price:
+            return {name.removesuffix("_above_272k"): rate for name, rate in price.items()
+                    if name.endswith("_above_272k")}
+        return price
 
     def dated_price(self, model_name: str) -> Optional[dict]:
         """#1249: the dated price of exactly this model, or None. Only a provider prefix is ignored.
@@ -313,7 +346,7 @@ class PricingService:
         cache_read_tokens: int = 0,
         model: Optional[str] = None,
     ) -> float:
-        """Calculate total cost for token usage.
+        """Calculate the cost of one request's token usage.
 
         Args:
             input_tokens: Number of input tokens
@@ -331,6 +364,7 @@ class PricingService:
         pricing = self.get_model_pricing(model)
         if pricing is None:
             return 0.0
+        pricing = self.prompt_rates(pricing, input_tokens + cache_creation_tokens + cache_read_tokens)
 
         # Calculate input cost (with tiered pricing if available)
         input_cost = self.calculate_tiered_cost(
