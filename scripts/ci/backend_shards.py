@@ -64,9 +64,12 @@ def apply(files: list[str], selection: str, count: int = 4) -> list[str]:
         mode, wide = data["mode"], data["project_wide"]
         if mode not in ("project", "backend") or not isinstance(wide, list):
             return files
+        listed = {name for name in files
+                  if any(name.startswith(entry) if entry.endswith("/") else name == entry for entry in wide)}
+        if not listed:   # no project-wide test is known: the list cannot be used
+            return files
         kept = [name for name in files
-                if any(name.startswith(entry) if entry.endswith("/") else name == entry for entry in wide)
-                or (mode == "backend" and not name.startswith("tests/upgrade/"))]
+                if name in listed or (mode == "backend" and not name.startswith("tests/upgrade/"))]
     except (ValueError, TypeError, KeyError, AttributeError):
         return files
     return kept if len(kept) >= count else files   # an empty shard would make pytest run everything
