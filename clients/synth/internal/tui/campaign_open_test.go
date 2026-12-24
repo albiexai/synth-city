@@ -278,6 +278,10 @@ func TestCampaignPageHelpAndNarrowFooter(t *testing.T) {
 			t.Fatalf("width %d: footer %q", width, footer)
 		}
 	}
+	// A long notice is cut, not Esc.
+	pressOpen(m, "tab", "down", "D")
+	m.width = 24
+	assertText(t, m.view(), []string{"No pull reque…  Esc back"}, nil)
 	m.width = 80
 	before := chosen(m.view())
 	pressOpen(m, "?")
