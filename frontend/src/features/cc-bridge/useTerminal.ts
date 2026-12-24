@@ -8,7 +8,7 @@ import { fetchTerminalToken, buildTerminalWsUrl } from './api'
 import type { TeamSlotTerminalTheme } from '@/lib/agentTeamColors'
 import type { LeaderNavigationDirection } from './types'
 import { credentialFor, type DirectorCredential } from '@/lib/authHeaders'
-import { ApiHttpError } from '@/lib/api'
+import { ApiHttpError, assertMaySend } from '@/lib/api'
 
 const DEFAULT_TERMINAL_THEME: TeamSlotTerminalTheme = {
   background: '#0c1521',
@@ -224,6 +224,7 @@ export function useTerminal(
     ticketedRef.current = ticketed
     setSocketReadOnly(startReadOnly)
 
+    assertMaySend()
     const ws = new WebSocket(url, [`deck-terminal.${token}`])
     ws.binaryType = 'arraybuffer'
     wsRef.current = ws

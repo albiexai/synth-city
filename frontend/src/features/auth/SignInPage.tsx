@@ -1,12 +1,11 @@
-import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react'
+import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { ApiHttpError, apiErrorMessage, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
-import { agreeToRemembered, sessionToAskAbout } from '@/lib/authHeaders'
+import { ApiHttpError, apiErrorMessage, endSession, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
+import { isBlocked, sessionToRevoke, signOutAnswer, subscribePage } from '@/lib/pageCredential'
 import { fetchMe, sameOriginPath, startWebSignin } from './api'
-import { ContinueAs } from './ContinueAs'
 import { LocalSignIn, type LocalSignInHandle } from './LocalSignIn'
 import { goAsNewPerson, refreshCredentials, useAuthState } from './useSession'
 
@@ -48,13 +47,6 @@ function noticeFor(error: string | null, reason: string | null): Notice | null {
   if (reason === 'signed_out') {
     return { title: "You've been signed out", text: 'Your session ended. Sign in again to continue where you were.' }
   }
-  if (reason === 'signout_kept') {
-    return { title: 'Signed out on this page.', text: 'The session could not be removed from this browser. If this or another tab still shows you as signed in, sign out there too.' }
-  }
-  if (reason === 'signout_unreachable' || reason === 'signout_refused') {
-    const why = reason === 'signout_refused' ? 'did not confirm it' : 'could not be reached'
-    return { title: 'Signed out here.', text: `The factory ${why}, so the session may still be valid there.` }
-  }
   return null
 }
 
@@ -79,9 +71,25 @@ function subscribeSigningOut(listener: () => void): () => void {
   return () => window.removeEventListener(SIGNING_OUT_EVENT, listener)
 }
 
-function subscribeStorage(listener: () => void): () => void {
-  window.addEventListener('storage', listener)
-  return () => window.removeEventListener('storage', listener)
+/** The pages, or only this message when the browser refused a change of the stored sign-in (#2643). Nothing here ends that state. */
+export function UnlessBlocked({ children }: { children: ReactNode }) {
+  const blocked = useSyncExternalStore(subscribePage, isBlocked, () => false)
+  return blocked ? <Blocked /> : children
+}
+function Blocked() {
+  const session = useSyncExternalStore(subscribePage, sessionToRevoke, () => null)
+  const answer = useSyncExternalStore(subscribePage, signOutAnswer, () => null)
+  const signingOut = useSyncExternalStore(subscribeSigningOut, signOutRunning, () => false)
+  return (
+    <main className="flex min-h-dvh items-center justify-center bg-background px-4 text-foreground">
+      <div role="alert" className="w-full space-y-3 sm:max-w-105">
+        <h1 className="text-xl font-bold">Close this tab</h1>
+        <p className="text-sm text-muted-foreground">The browser did not let this page read or change the stored sign-in, so the page has stopped.</p>
+        {!signingOut && answer && <p className="text-sm">{answer === 'ended' ? 'The factory has ended your session.' : 'You asked to sign out. The factory did not confirm it, so the session may still be valid there.'}</p>}
+        {session && <Button className={signInAction} disabled={signingOut} onClick={() => void endSession()}>{signingOut ? 'Signing out…' : 'Sign out'}</Button>}
+      </div>
+    </main>
+  )
 }
 
 export function SignInPage() {
@@ -100,9 +108,6 @@ export function SignInPage() {
   useEffect(() => { document.title = `Sign in · ${PRODUCT}` }, [])
   // #2202: while this tab signs out, no request may start, so the page waits with its buttons off.
   const signingOut = useSyncExternalStore(subscribeSigningOut, signOutRunning, () => false)
-  const toAskAbout = useSyncExternalStore(subscribeStorage, sessionToAskAbout, () => null)
-  const [someoneElse, chooseSomeoneElse] = useReducer(() => true, false)
-  const question = status?.remembered_sessions && !someoneElse && !signingOut ? toAskAbout : null
 
   // With sign-in off there is nothing to sign in to: every page works as before.
   if (status && !status.signin_enabled) return <Navigate replace to={returnTo} />
@@ -171,30 +176,23 @@ export function SignInPage() {
               <p className="mt-1.5 text-sm text-muted-foreground">Use the GitHub account an admin added for you.</p>
             )}
           </div>
-          {question && (
-            <ContinueAs key={question} session={question} onSomeoneElse={chooseSomeoneElse}
-              onContinue={() => { if (agreeToRemembered(question)) goAsNewPerson(returnTo, navigate) }} />
+          <LocalSignIn ref={localSignIn} returnTo={returnTo} signingOut={signingOut} />
+          {status && !withGitHub && !local && <p className="text-sm">This address needs GitHub sign-in or an SSH tunnel.</p>}
+          {!status && statusFailed && <p role="alert" className="text-sm text-destructive">The factory did not answer. Reload the page to try again.</p>}
+          {local && <Or />}
+          {notice?.keyFirst ? keyButton : withGitHub && githubButton}
+          {startError && <p role="alert" className="text-sm text-destructive">{startError}</p>}
+          {withGitHub && <Or />}
+          {!notice?.keyFirst ? keyButton : withGitHub && (
+            <Button variant="outline" className={signInAction} disabled={!ready || starting} onClick={() => github()}>Sign in with GitHub</Button>
           )}
-          {/* Hidden, not left out: a code from a link leaves the address and waits here. */}
-          <div hidden={question !== null} className="contents">
-            <LocalSignIn ref={localSignIn} returnTo={returnTo} signingOut={signingOut} />
-            {status && !withGitHub && !local && <p className="text-sm">This address needs GitHub sign-in or an SSH tunnel.</p>}
-            {!status && statusFailed && <p role="alert" className="text-sm text-destructive">The factory did not answer. Reload the page to try again.</p>}
-            {local && <Or />}
-            {notice?.keyFirst ? keyButton : withGitHub && githubButton}
-            {startError && <p role="alert" className="text-sm text-destructive">{startError}</p>}
-            {withGitHub && <Or />}
-            {!notice?.keyFirst ? keyButton : withGitHub && (
-              <Button variant="outline" className={signInAction} disabled={!ready || starting} onClick={() => github()}>Sign in with GitHub</Button>
-            )}
-          </div>
           {key && !keyOpen && (
             <p className="flex items-center justify-between gap-2 text-sm text-muted-foreground">
               This tab holds an emergency key.
               <Button variant="outline" size="sm" onClick={() => { localSignIn.current?.cancel(); clearOperatorToken(); refreshCredentials() }}>Forget key</Button>
             </p>
           )}
-          <p hidden={question !== null} className="text-[13px] text-muted-foreground sm:text-xs">
+          <p className="text-[13px] text-muted-foreground sm:text-xs">
             {notice?.retry === 'different'
               ? '"Sign in with a different account" asks GitHub to let you pick another account.'
               : 'The emergency key is for setup and for when GitHub is unavailable. Every action taken with it is audited as the emergency key.'}

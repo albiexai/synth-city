@@ -1,22 +1,28 @@
-import { useEffect } from 'react'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { useEffect, useSyncExternalStore } from 'react'
+import { act, cleanup, render, renderHook, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { BrowserRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App'
 import { actorFetch } from '../src/features/agent-mail/actorAuth'
-import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
+import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { SessionHeader } from '../src/features/auth/SessionHeader'
-import { SignInPage } from '../src/features/auth/SignInPage'
-import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
-import { apiFetch, clearUserSession, getUserSession, isSigningOut, resetRequestTracking, setSigninEnabled, setUserSession } from '../src/lib/api'
-import { allowRemembered, safeToLoad, sessionToAskAbout } from '../src/lib/authHeaders'
-import { PRODUCT_STORAGE_KEYS } from '../src/lib/browserStorageMigration'
+import { SignInPage, UnlessBlocked } from '../src/features/auth/SignInPage'
+import { finishSignin, requestAuthRefresh, resetAuthState, useSessionGate, useSharedSessionPending } from '../src/features/auth/useSession'
+import { deleteBridgeAttachment } from '../src/features/cc-bridge/api'
+import { useTerminal } from '../src/features/cc-bridge/useTerminal'
+import { anonymousApiClient, apiFetch, clearUserSession, getUserSession, isSigningOut, resetRequestTracking, setSigninEnabled } from '../src/lib/api'
+import { migrateBrowserStorage, PRODUCT_STORAGE_KEYS } from '../src/lib/browserStorageMigration'
+import { isBlocked, stopPage } from '../src/lib/pageCredential'
 import { loadPage } from '../src/lib/pageLoad'
 
 // SI-A10 (#2643): a session that the browser keeps for all tabs. The backend is faked at fetch. The other tab is a change
 // of localStorage with the event that a browser sends for it, and loading the page is recorded, not done.
 vi.mock('../src/lib/pageLoad', () => ({ loadPage: vi.fn() }))
+vi.mock('@xterm/xterm', () => ({ Terminal: class { options = {}; loadAddon() {} open() {} clear() {} dispose() {} attachCustomKeyEventHandler() {} } }))
+vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} } }))
+vi.mock('@xterm/addon-webgl', () => ({ WebglAddon: class {} }))
+vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: class {} }))
 // The pages of the whole app: one that reads something as soon as it is shown.
 vi.mock('../src/components/layout/MainLayout', () => ({
   MainLayout: () => { useEffect(() => { void apiFetch('teams') }, []); return <SessionHeader /> },
@@ -24,6 +30,8 @@ vi.mock('../src/components/layout/MainLayout', () => ({
 
 const REMEMBERED = PRODUCT_STORAGE_KEYS.rememberedSession
 const ON = { signin_enabled: true, device_flow_enabled: false, github_signin_available: true, local_signin_available: true, remembered_sessions: true }
+const [OLGA, KEY, ANA, BEN, NEW, LOADS] = ['own-session', 'the-key', 'ana-session', 'ben-session', 'new-key', 'loads']
+const OWN = { session: PRODUCT_STORAGE_KEYS.userSession, key: PRODUCT_STORAGE_KEYS.operator, ask: PRODUCT_STORAGE_KEYS.askFirst }
 const PEOPLE: Record<string, string> = { 'ana-session': 'ana', 'ben-session': 'ben', 'ben-newer': 'ben', 'own-session': 'olga', 'the-key': 'key' }
 let calls: { path: string; credential: string | null }[] = []
 let status: object = ON
@@ -42,14 +50,15 @@ beforeEach(() => {
     if (answers[path]) return answers[path]()
     if (path === 'auth/status') return json(200, status)
     if (path === 'auth/me') return json(200, { github_login: PEOPLE[credential ?? ''], display_name: '', role: 'member' })
-    if (path === 'projects') return json(200, { projects: [], active_project_id: null })
-    if (path === 'providers') return json(200, { providers: [] })
-    return json(200, { token: 'mail-token' })
+    return json(200, { projects: [], active_project_id: null, providers: [], token: 'mail-token' })
   }))
 })
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); localStorage.clear(); window.history.pushState({}, '', '/') })
 
 function Gate() { useSessionGate(); return null }
+function Pages() { return useSharedSessionPending() ? null : <SessionHeader /> }
+
+const turn = () => new Promise<void>((done) => { setTimeout(done, 0) })
 
 /** What a browser does when it loads this tab: memory starts again, storage stays. */
 async function load(address = '/teams') {
@@ -57,14 +66,15 @@ async function load(address = '/teams') {
   vi.mocked(loadPage).mockClear()
   resetRequestTracking(); setSigninEnabled(null); resetAuthState()
   window.history.pushState({}, '', address)
-  render(
-    <BrowserRouter>
-      <Gate />
-      <Routes><Route path="/sign-in" element={<SignInPage />} /><Route path="*" element={<SessionHeader />} /></Routes>
-    </BrowserRouter>,
-  )
-  await waitFor(() => expect(calls.some(({ path }) => path === 'auth/status')).toBe(true))
-  await act(async () => { await new Promise((done) => setTimeout(done, 0)) })
+  await act(async () => { render(
+    <UnlessBlocked>
+      <BrowserRouter>
+        <Gate />
+        <Routes><Route path="/sign-in" element={<SignInPage />} /><Route path="*" element={<Pages />} /></Routes>
+      </BrowserRouter>
+    </UnlessBlocked>,
+  ) })
+  await act(turn)
 }
 /** Load the page the way the tab has just asked for. */
 const follow = () => load(vi.mocked(loadPage).mock.calls.at(-1)![0] ?? window.location.pathname + window.location.search)
@@ -74,21 +84,20 @@ function otherTab(session: string | null, event: Event = new StorageEvent('stora
   else localStorage.setItem(REMEMBERED, session)
   act(() => { window.dispatchEvent(event) })
 }
-/** Locks that another tab holds: each request waits until the test lets it through. */
-function holdLocks() {
-  const held: (() => void)[] = []
-  const names: string[] = []
-  vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: {
-    request: (name: string, work: () => unknown) => { names.push(name); return new Promise((done) => held.push(() => done(work()))) },
-  } } }))
-  return { release: () => held.shift()!(), names }
+/** A lock that another tab holds until the test lets it go. */
+function holdLock(): () => void {
+  let release = () => {}
+  const request = (_name: string, work: () => unknown) => new Promise((done) => { release = () => done(work()) })
+  vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: { request } } }))
+  return () => release()
 }
-/** Storage that refuses what `refuses` says, as a full or blocked one does. */
-function refuse(method: 'getItem' | 'setItem' | 'removeItem', refuses: (area: Storage, key: string) => boolean) {
+/** Storage that refuses what `refuses` says, as a full or blocked one does, or that ignores it without an error. */
+function refuse(method: 'getItem' | 'setItem' | 'removeItem', refuses: (area: Storage, key: string) => boolean | 'ignored') {
   const works = Storage.prototype[method] as (...args: string[]) => string | null
   vi.spyOn(Storage.prototype, method).mockImplementation(function (this: Storage, ...args: string[]) {
-    if (refuses(this, args[0])) throw new DOMException('refused', 'QuotaExceededError')
-    return works.apply(this, args)
+    const refused = refuses(this, args[0])
+    if (refused === true) throw new DOMException('refused', 'QuotaExceededError')
+    return refused ? null : works.apply(this, args)
   } as never)
 }
 const signedInAs = (name: string) => screen.findByRole('group', { name: `Signed in as ${name}, member` })
@@ -101,27 +110,21 @@ describe('tabs that share the remembered session', () => {
     expect(loadPage).toHaveBeenCalledExactlyOnceWith(opens)
     await follow()
     await signedInAs('ana')
-    refuse('getItem', (area) => area === localStorage)
-    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
-    expect(loadPage).not.toHaveBeenCalled() // Refused is not signed out.
-    vi.restoreAllMocks()
     otherTab(null)
     expect(loadPage).toHaveBeenCalledExactlyOnceWith(undefined)
     await follow()
     expect(await screen.findByRole('button', { name: 'Sign in with GitHub' })).toBeInTheDocument()
   })
 
-  it.each(['storage', 'pageshow', 'visibilitychange', 'the first status'])(
+  it.each(['storage', 'pageshow', 'visibilitychange', 'a new status'])(
     'stop sending when the person changes, and never send as the new one before the page loads (%s)', async (event) => {
-      let answerStatus: (response: Response) => void = () => {}
       localStorage.setItem(REMEMBERED, 'ana-session')
-      if (event === 'the first status') answers['auth/status'] = () => new Promise((resolve) => { answerStatus = resolve })
       await load()
       localStorage.setItem(REMEMBERED, 'ben-session')
       await apiFetch('teams')
-      expect(calls.at(-1)).toEqual({ path: 'teams', credential: event === 'the first status' ? null : 'ana-session' })
+      expect(calls.at(-1)).toEqual({ path: 'teams', credential: 'ana-session' })
       await act(async () => {
-        if (event === 'the first status') answerStatus(json(200, ON))
+        if (event === 'a new status') await requestAuthRefresh()
         else (event === 'visibilitychange' ? document : window).dispatchEvent(new Event(event))
       })
       await waitFor(() => expect(loadPage).toHaveBeenCalledOnce())
@@ -138,14 +141,13 @@ describe('tabs that share the remembered session', () => {
     await click('Sign out')
     await waitFor(() => expect(isSigningOut()).toBe(false))
     otherTab('ben-newer')
+    expect(sessionStorage.getItem(OWN.ask)).toBeNull()
     expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeVisible()
     expect(loadPage).not.toHaveBeenCalled()
     expect(screen.queryByRole('alert')).toBeNull()
   })
-})
 
-describe('a session that the browser still keeps', () => {
-  it.each([true, false])('is not used and not deleted while the factory does not offer it (sign-in on: %s)', async (on) => {
+  it.each([true, false])('do not use and not delete it while the factory does not offer it (sign-in on: %s)', async (on) => {
     status = { signin_enabled: on, device_flow_enabled: false }
     localStorage.setItem(REMEMBERED, 'ana-session')
     await load()
@@ -161,7 +163,7 @@ describe('a session that the browser still keeps', () => {
     ['offers it', () => json(200, ON), 'ana-session', true],
     ['fails', () => json(500), null, true],
     ['offers it, but the tab has its own', () => json(200, ON), 'own-session', false],
-  ])('the pages wait to learn whose requests they send: the status %s', async (_name, answer, sender, waits) => {
+  ])('wait to learn whose requests they send: the status %s', async (_name, answer, sender, waits) => {
     if (!waits) sessionStorage.setItem(PRODUCT_STORAGE_KEYS.userSession, 'own-session')
     localStorage.setItem(REMEMBERED, 'ana-session')
     resetAuthState()
@@ -178,172 +180,54 @@ describe('a session that the browser still keeps', () => {
 })
 
 describe('a tab with a credential of its own', () => {
-  const own = { session: () => setUserSession('own-session'), key: () => setOperatorToken('the-key') }
-
-  it.each(['session', 'key'] as const)('its %s is untouched by other tabs, and it asks before it uses the remembered session', async (kind) => {
-    void own[kind]()
+  it.each(['session', 'key'] as const)('its %s is untouched by other tabs, and it does not take the remembered session when that ends', async (kind) => {
+    sessionStorage.setItem(OWN[kind], kind === 'key' ? KEY : OLGA)
     await load()
     otherTab('ana-session')
     otherTab(null)
     otherTab('ben-session')
     await apiFetch('teams')
     expect(loadPage).not.toHaveBeenCalled()
-    expect(calls.at(-1)!.credential).toBe(kind === 'key' ? 'the-key' : 'own-session')
+    expect(calls.at(-1)!.credential).toBe(kind === 'key' ? KEY : OLGA)
 
     await click(kind === 'key' ? 'Forget key' : 'Sign out')
     await waitFor(() => expect(loadPage).toHaveBeenCalledOnce())
     await follow()
-    expect(await screen.findByRole('button', { name: 'Continue as ben' })).toBeInTheDocument()
-    await load('/sign-in?returnTo=%2Fteams')
-    expect(getUserSession()).toBeNull()
-    localStorage.setItem(REMEMBERED, 'ana-session') // The page still offers Ben, so a click must not continue as Ana.
-    await click('Continue as ben')
+    calls = []
+    otherTab('ana-session')
+    await load('/sign-in?returnTo=%2Fteams') // The mark stays over a page load.
+    await apiFetch('teams')
+    expect(calls.filter(({ credential }) => credential)).toEqual([])
     expect(loadPage).not.toHaveBeenCalled()
-    otherTab('ben-session')
-    await click('Continue as ben')
-    expect(loadPage).toHaveBeenCalledExactlyOnceWith('/teams')
-    await follow()
-    await signedInAs('ben')
+    expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled()
   })
 
-  it.each([
-    ['session', 'until space is free'], ['key', 'until space is free'], ['session', 'always'], ['key', 'always'],
-  ] as const)('keeps its %s and asks when that ends, also if its storage is full (%s)', async (kind, full) => {
-    localStorage.setItem(REMEMBERED, 'ana-session')
-    const key = PRODUCT_STORAGE_KEYS[kind === 'key' ? 'operator' : 'userSession']
-    sessionStorage.setItem(key, kind === 'key' ? 'the-key' : 'own-session')
-    refuse('setItem', (area) => area === sessionStorage && (full === 'always' || area.getItem(key) !== null))
-    await load()
-    await apiFetch('teams')
-    expect(calls.some(({ credential }) => credential === 'ana-session')).toBe(false)
-    await click(kind === 'key' ? 'Forget key' : 'Sign out')
-    await waitFor(() => expect(isSigningOut()).toBe(full !== 'always'))
-    // What cannot be saved is lost when the page loads again, so then the page stays.
-    if (full === 'always') expect(loadPage).not.toHaveBeenCalled()
-    else await follow()
-    expect(await screen.findByRole('button', { name: 'Continue as ana' })).toBeInTheDocument()
-    expect(getUserSession()).toBeNull()
-    vi.restoreAllMocks()
-    void own.session()
-    expect(safeToLoad()).toBe(true) // With a credential of its own, nothing can be taken by mistake.
-  })
-
-  it.each([
-    ['session', 'ana-session'], ['key', 'ana-session'], ['session', 'ben-session'],
-  ] as const)('a new %s that its storage refuses does not leave the tab with the person before (%s)', async (kind, before) => {
-    localStorage.setItem(REMEMBERED, 'ana-session')
-    if (before === 'ben-session') void setUserSession(before)
-    await load()
-    expect(getUserSession()).toBe(before)
-    refuse('setItem', (area) => area === sessionStorage)
-    void own[kind]()
-    expect(getUserSession()).toBeNull()
-  })
-
-  it.each([
-    ['session', 'all'], ['key', 'all'], ['session', 'only it'], ['key', 'only it'],
-  ] as const)('its %s that cannot be read does not count as missing (refused: %s)', async (kind, refused) => {
-    localStorage.setItem(REMEMBERED, 'ana-session')
-    void own[kind]()
-    const entry = PRODUCT_STORAGE_KEYS[kind === 'key' ? 'operator' : 'userSession']
-    await load()
-    refuse('getItem', (area, key) => area === sessionStorage && (refused === 'all' || key === entry)) // While the page is open: what it has read stays true, and nobody else comes in.
-    expect(getUserSession()).toBe(kind === 'key' ? null : 'own-session')
-    await load()
-    await apiFetch('teams')
-    expect(calls.at(-1)).toEqual({ path: 'teams', credential: null })
-    if (kind === 'key') clearOperatorToken()
-    else void own.session()
-    expect(getUserSession()).toBe(kind === 'key' ? null : 'own-session') // What this page has just stored, it knows.
-    expect(safeToLoad()).toBe(kind === 'session') // Nobody can tell whether the next page would still ask.
-    vi.restoreAllMocks()
-    expect(getUserSession()).toBe(kind === 'key' ? null : 'own-session') // A key that was forgotten unread: the tab asks.
-  })
-
-  it.each(['signs in for all tabs', 'signs in for all tabs, without a sign-out before', 'would continue'])(
-    'stays signed out while its old session cannot be removed, and the next person %s', async (next) => {
-      localStorage.setItem(REMEMBERED, 'ben-session')
-      void own.session()
-      await load()
-      refuse('removeItem', (area, key) => area === sessionStorage && key === PRODUCT_STORAGE_KEYS.userSession)
-      if (!next.includes('without')) await click('Sign out')
-      if (next.includes('signs in')) await expect(setUserSession('ben-newer', { remember: true })).resolves.toBe('browser')
-      else await screen.findByRole('alert')
-      const before = calls.length
-      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
-      await apiFetch('teams')
-      expect(calls.slice(before)).toEqual([{ path: 'teams', credential: null }])
-      expect(sessionToAskAbout()).toBeNull()
-      expect(screen.queryByRole('button', { name: /Continue as/ })).toBeNull()
-      setOperatorToken('the-key')
-      expect(safeToLoad()).toBe(false) // The next page would find the old session first.
-      clearOperatorToken()
-      expect(loadPage).not.toHaveBeenCalled()
-      // The way out: a sign-in for this tab replaces the old session. Or the browser removes it after all, and the tab asks.
-      if (next.includes('without')) {
-        void setUserSession('ana-session')
-        expect([getUserSession(), safeToLoad()]).toEqual(['ana-session', true])
-      } else {
-        vi.restoreAllMocks()
-        expect(sessionToAskAbout()).toBe(localStorage.getItem(REMEMBERED))
-        expect([getUserSession(), safeToLoad()]).toEqual([null, true])
-        expect(sessionStorage.getItem(PRODUCT_STORAGE_KEYS.userSession)).toBeNull()
-      }
-    })
-
-  it.each(['code', 'key'])('asks also after the factory refused its key, and someone else can sign in with a %s', async (way) => {
+  it.each(['code', 'key'])('stays signed out when that has ended, and someone can sign in there with a %s', async (way) => {
     localStorage.setItem(REMEMBERED, 'ben-session')
-    setOperatorToken('the-key')
-    expect(sessionToAskAbout()).toBeNull()
-    clearOperatorToken()
-    expect(getUserSession()).toBeNull()
-    await load()
-    expect(screen.getByRole('button', { name: 'Sign in with GitHub', hidden: true })).not.toBeVisible()
-    await click('Sign in as someone else')
-    expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeVisible()
-    expect(getUserSession()).toBeNull()
+    sessionStorage.setItem(OWN.ask, '1')
+    await load('/sign-in?returnTo=%2Fteams')
     answers['auth/local/complete'] = () => json(200, { session_token: 'own-session' })
     if (way === 'key') await click('Use the emergency key')
     await userEvent.type(screen.getByLabelText(way === 'key' ? /^Director key/ : 'Code or link', { selector: 'input' }), 'the-key')
     await click(way === 'key' ? 'Use key' : 'Sign in')
     await waitFor(() => expect(loadPage).toHaveBeenCalledExactlyOnceWith('/teams'))
   })
-
-  it('does not offer a remembered session that has ended, and forgets it', async () => {
-    localStorage.setItem(REMEMBERED, 'ben-session')
-    resetAuthState()
-    void setUserSession('own-session')
-    void clearUserSession()
-    expect(getUserSession()).toBeNull()
-    answers['auth/me'] = () => json(401, { detail: 'user_session_invalid' })
-    await load('/sign-in')
-    expect(await screen.findByRole('button', { name: 'Sign in with GitHub' })).toBeVisible()
-    expect(localStorage.getItem(REMEMBERED)).toBeNull()
-  })
 })
 
 describe('the end of a remembered session', () => {
-  it.each([
-    ['the refused one', 'ana-session', null], ['a newer one', 'ben-newer', 'ben-newer'],
-  ])('a late 401 clears only the session that the request carried: %s', async (_name, stored, left) => {
-    localStorage.setItem(REMEMBERED, 'ana-session')
+  it('a late 401 clears only the session that the request carried', async () => {
+    localStorage.setItem(REMEMBERED, ANA)
     await load()
-    answers.teams = () => { localStorage.setItem(REMEMBERED, stored); return json(401, { detail: 'user_session_invalid' }) }
+    answers.teams = () => { localStorage.setItem(REMEMBERED, 'ben-newer'); return json(401, { detail: 'user_session_invalid' }) }
     await act(async () => { await apiFetch('teams') })
-    expect(localStorage.getItem(REMEMBERED)).toBe(left)
-    // The newer one belongs to a person who signed in, so this tab follows instead of asking for a sign-in.
-    expect(vi.mocked(loadPage).mock.calls).toHaveLength(left ? 1 : 0)
+    expect(localStorage.getItem(REMEMBERED)).toBe('ben-newer')
+    expect(loadPage).toHaveBeenCalledOnce() // Ben has signed in, so this tab follows instead of asking for a sign-in.
   })
 
-  const unreachable = /Signed out here\.\s*The factory could not be reached, so the session may still be valid there\./
-  it.each<[string, () => Response | Promise<Response>, RegExp | null]>([
-    ['204', () => new Response(null, { status: 204 }), null],
-    ['401', () => json(401), null],
-    ['403', () => json(403), /Signed out here\.\s*The factory did not confirm it, so the session may still be valid there\./],
-    ['500', () => json(500), unreachable],
-    ['no answer in time', () => new Promise(() => {}), unreachable],
-  ])('a sign-out clears first, then revokes, and says what the factory answered: %s', async (_name, answer, message) => {
-    localStorage.setItem(REMEMBERED, 'ana-session')
+  it.each<[string, () => Response | Promise<Response>]>([
+    ['204', () => new Response(null, { status: 204 })], ['401', () => json(401)], ['403', () => json(403)], ['500', () => json(500)], ['no answer in time', () => new Promise(() => {})],
+  ])('a sign-out clears first, then revokes, and loads the sign-in page: %s', async (_name, answer) => {
+    localStorage.setItem(REMEMBERED, ANA)
     await load()
     let atRevoke: string | null = 'not asked'
     answers['auth/sign-out'] = () => { atRevoke = localStorage.getItem(REMEMBERED); return answer() }
@@ -352,124 +236,232 @@ describe('the end of a remembered session', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(12_000) })
     vi.useRealTimers()
     expect(atRevoke).toBeNull()
-    expect(loadPage).toHaveBeenCalledOnce()
-    await follow()
-    await screen.findByRole('button', { name: 'Sign in with GitHub' })
-    if (message) expect(screen.getByRole('alert')).toHaveTextContent(message)
-    else expect(screen.queryByRole('alert')).toBeNull()
+    expect(loadPage).toHaveBeenCalledExactlyOnceWith('/sign-in')
   })
 
-  it.each(['another tab holds the lock', 'the browser refuses to remove it', 'the browser refuses to read it'])(
-    'a sign-out that cannot clear the browser says so, and this tab does not use the session again: %s', async (why) => {
-      localStorage.setItem(REMEMBERED, 'ana-session')
-      await load()
-      const locks = why.includes('lock') ? holdLocks() : null
-      if (!locks) refuse(why.includes('read') ? 'getItem' : 'removeItem', (area) => area === localStorage)
-      answers['auth/sign-out'] = () => json(403)
-      vi.useFakeTimers({ shouldAdvanceTime: true })
-      screen.getByRole('button', { name: 'Sign out' }).click()
-      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
-      vi.useRealTimers()
-      expect(calls.at(-1)).toEqual({ path: 'auth/sign-out', credential: 'ana-session' })
-      expect(screen.getByRole('alert')).toHaveTextContent(/could not be removed from this browser/)
-      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
-      expect(loadPage).not.toHaveBeenCalled()
-      expect(getUserSession()).toBeNull()
-      expect(screen.queryByRole('button', { name: /Continue as/ })).toBeNull()
-      vi.restoreAllMocks()
-      // Loading the page by hand does not bring the person back either: the tab asks.
-      await load(window.location.pathname + window.location.search)
-      expect(await screen.findByRole('button', { name: 'Continue as ana' })).toBeInTheDocument()
-      locks?.release()
-      if (locks) expect(localStorage.getItem(REMEMBERED)).toBeNull()
-    })
-
-  it.each([
-    ['removeItem', true, 204], ['removeItem', true, 403], ['removeItem', false, 204], ['getItem', true, 403], ['getItem', false, 204],
-  ] as const)('a refused %s for its own session does not stop the sign-out (offered: %s, answer %i)', async (method, offered, code) => {
-    status = { ...ON, remembered_sessions: offered }
-    void setUserSession('own-session')
-    await load()
-    refuse(method, (area, key) => area === sessionStorage && key === PRODUCT_STORAGE_KEYS.userSession)
-    answers['auth/sign-out'] = () => new Response(null, { status: code })
-    await click('Sign out')
-    expect(await screen.findByRole('alert')).toHaveTextContent(/could not be removed from this browser/)
-    expect(calls.at(-1)).toEqual({ path: 'auth/sign-out', credential: 'own-session' })
-    await apiFetch('teams')
-    expect(calls.at(-1)).toEqual({ path: 'teams', credential: null })
-    expect(loadPage).not.toHaveBeenCalled()
-    expect(PRODUCT_STORAGE_KEYS.userSession in { ...sessionStorage }).toBe(method === 'removeItem') // Unreadable, but removed.
-    void setUserSession('ben-session')
-    expect(getUserSession()).toBe('ben-session') // The next person's session is not taken for the old one.
-  })
-
-  it.each([['Ben signs in in another tab', 'ben-session'], ['the lock comes late', null]])(
-    'what counts is what the browser keeps when the factory has answered: %s', async (_name, left) => {
-      localStorage.setItem(REMEMBERED, 'ana-session')
-      await load()
-      const locks = left === null ? holdLocks() : null
-      let finish: (response: Response) => void = () => {}
-      answers['auth/sign-out'] = () => new Promise((resolve) => { finish = resolve })
-      vi.useFakeTimers({ shouldAdvanceTime: true })
-      screen.getByRole('button', { name: 'Sign out' }).click()
-      await act(async () => { await vi.advanceTimersByTimeAsync(locks ? 5_500 : 100) })
-      expect(calls.at(-1)).toEqual({ path: 'auth/sign-out', credential: 'ana-session' })
-      if (locks) locks.release()
-      else otherTab(left)
-      expect(loadPage).not.toHaveBeenCalled()
-      await act(async () => { finish(json(200)); await vi.advanceTimersByTimeAsync(10) })
-      expect(loadPage).toHaveBeenCalledExactlyOnceWith('/sign-in')
-      expect(localStorage.getItem(REMEMBERED)).toBe(left)
-    })
-
-  it('writing and deleting wait for the same lock', async () => {
-    const { release, names } = holdLocks()
+  it.each([['Ben signs in in another tab', true], ['Back restores the page', false]])('a running sign-out ends before the page loads: %s', async (_name, signsIn) => {
     localStorage.setItem(REMEMBERED, 'ana-session')
-    resetAuthState()
-    allowRemembered(true)
-    const cleared = clearUserSession()
-    expect(getUserSession()).toBeNull()
-    // Another tab writes while this one waits. The comparison happens inside the lock, so it sees the newer value.
-    localStorage.setItem(REMEMBERED, 'ben-session')
-    release()
-    await cleared
-    expect(localStorage.getItem(REMEMBERED)).toBe('ben-session')
-    const written = setUserSession('ben-newer', { remember: true })
-    expect(localStorage.getItem(REMEMBERED)).toBe('ben-session')
-    release()
-    await written
-    expect(localStorage.getItem(REMEMBERED)).toBe('ben-newer')
-    expect(new Set(names).size).toBe(1)
+    await load()
+    let finish: (response: Response) => void = () => {}
+    answers['auth/sign-out'] = () => new Promise((resolve) => { finish = resolve })
+    await click('Sign out')
+    await waitFor(() => expect(calls.at(-1)).toEqual({ path: 'auth/sign-out', credential: 'ana-session' }))
+    otherTab(signsIn ? 'ben-session' : null, signsIn ? undefined : new PageTransitionEvent('pageshow', { persisted: true }))
+    expect(loadPage).not.toHaveBeenCalled()
+    await act(async () => { finish(json(200)) })
+    expect(loadPage).toHaveBeenCalledExactlyOnceWith('/sign-in')
+    expect(localStorage.getItem(REMEMBERED)).toBe(signsIn ? 'ben-session' : null)
   })
 })
 
-describe('what the browser keeps', () => {
-  it('nothing while the factory does not offer it', async () => {
-    resetAuthState()
-    await expect(setUserSession('ana-session', { remember: true })).resolves.toBe('tab')
-    expect(localStorage).toHaveLength(0)
+describe('a page that must not send', () => {
+  it.each([['403', () => json(403)], ['no answer', () => Promise.reject(new Error('down'))]])('a blocked page only signs out, until the factory confirms it: %s', async (_name, answer) => {
+    sessionStorage.setItem(OWN.session, 'own-session')
+    await load()
+    refuse('removeItem', (_area, key) => !key.includes('actor'))
+    answers['auth/sign-out'] = answer
+    await click('Sign out')
+    expect(await screen.findByText(/You asked to sign out\. The factory did not confirm it, so/, {}, { timeout: 4_000 })).toBeVisible()
+    answers['auth/sign-out'] = () => json(200)
+    await click('Sign out')
+    expect(await screen.findByText('The factory has ended your session.')).toBeVisible()
+    expect(screen.queryByRole('button')).toBeNull()
+    expect(new Set(calls.filter(({ path }) => path === 'auth/sign-out').map(({ credential }) => credential))).toEqual(new Set(['own-session']))
+    act(() => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })) })
+    expect(loadPage).not.toHaveBeenCalled()
   })
 
-  it('only the session, also when a key and a Mail token were in the tab', async () => {
-    allowRemembered(true)
-    setOperatorToken('the-key')
-    await actorFetch('external/agent-mail/threads')
-    expect(JSON.stringify({ ...sessionStorage })).toContain('mail-token')
-    void setUserSession('own-session')
-    await expect(setUserSession('ana-session', { remember: true })).resolves.toBe('browser')
-    await actorFetch('external/agent-mail/threads')
-    expect({ ...localStorage }).toEqual({ [REMEMBERED]: 'ana-session' })
-    expect(JSON.stringify({ ...sessionStorage })).not.toMatch(/own-session|the-key|mail-token/)
-    clearOperatorToken() // There is none, so this must not make the tab ask.
-    expect(getUserSession()).toBe('ana-session')
+  const stops = { works: () => {}, blocked: () => { refuse('removeItem', (_area, key) => !key.includes('actor')); clearOperatorToken() }, 'about to load': stopPage }
+  it.each((['works', 'blocked', 'about to load'] as const).flatMap((state) => (['Mail', 'attachment', 'terminal', 'without a credential'] as const).map((sender) => [state, sender] as const)))(
+    'each sender looks right before it sends, also after it waited for a ticket: %s, %s', async (state, sender) => {
+      sessionStorage.setItem(OWN.key, 'the-key')
+      await load()
+      const Socket = vi.fn(class { close() {} })
+      vi.stubGlobal('WebSocket', Socket)
+      vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+      vi.mocked(fetch).mockClear()
+      const ticket = async () => { stops[state](); return json(200, { token: 'ticket' }) }
+      if (sender !== 'without a credential' && sender !== 'terminal') vi.mocked(fetch).mockImplementationOnce(ticket)
+      if (sender === 'Mail') await actorFetch('/mail').catch(() => undefined)
+      if (sender === 'attachment') await deleteBridgeAttachment('pane', 1).catch(() => undefined)
+      if (sender === 'without a credential') { stops[state](); await anonymousApiClient('auth/device/start').catch(() => undefined) }
+      if (sender === 'terminal') {
+        const ref = { current: document.createElement('div') }
+        const { result } = renderHook(() => useTerminal(ref, ref))
+        await act(async () => { result.current.attachTo({ onClose: () => {}, fetchTicket: async () => { stops[state](); return { token: 'ticket' } }, url: 'ws://factory.invalid/', noResize: true }); await turn() })
+      }
+      const before = sender === 'Mail' || sender === 'attachment' ? 1 : 0
+      expect(vi.mocked(fetch).mock.calls.length + Socket.mock.calls.length).toBe(before + (state === 'works' ? 1 : 0))
+    })
+
+  it.each([['own-session', 0], [null, 1]])('without the offer it reads the tab at each use, and a new offer decides again: %s', async (own, loads) => {
+    if (own) sessionStorage.setItem(OWN.session, own)
+    localStorage.setItem(REMEMBERED, 'ana-session')
+    await load()
+    status = { ...ON, remembered_sessions: false }
+    await act(() => requestAuthRefresh())
+    expect(getUserSession()).toBe(own)
+    status = ON
+    await act(() => requestAuthRefresh())
+    expect(loadPage).toHaveBeenCalledTimes(loads)
   })
 
-  it.each(['setItem', 'getItem'] as const)('nothing when it refuses %s: the session stays in this tab, and the caller learns it', async (method) => {
-    allowRemembered(true)
-    refuse(method, (area) => area === localStorage)
-    await expect(setUserSession('ana-session', { remember: true })).resolves.toBe('tab')
-    vi.restoreAllMocks()
-    expect(getUserSession()).toBe('ana-session')
-    expect({ ...localStorage }).toEqual({})
+  // The last column is who the page is after a load by hand. The accepted limits: the earlier entry, or without a mark Ana.
+  it.each((['after the offer', 'before the status, which then comes', 'before the status, and the page is loaded'] as const).flatMap((when) => (['session', 'key'] as const).flatMap((kind) => ([
+    ['nothing', 'removeItem', 0, null], ['the removal', 'removeItem', 1, 'own'], ['the first mark', 'setItem', 1, null], ['both marks', 'setItem', 2, ANA],
+  ] as const).map((row) => [when, kind, ...row] as const))))('%s: an own %s ends, and the browser refuses %s', async (when, kind, what, method, times, byHand) => {
+    const blocks = what === 'the removal' || what === 'both marks'
+    localStorage.setItem(REMEMBERED, ANA)
+    sessionStorage.setItem(OWN[kind], kind === 'key' ? KEY : OLGA)
+    let answerStatus: (response: Response) => void = () => {}
+    if (when !== 'after the offer') answers['auth/status'] = () => new Promise((resolve) => { answerStatus = resolve })
+    await load()
+    let left: number = times
+    refuse(method, (_area, key) => !key.includes('actor') && left-- > 0)
+    act(() => { if (kind === 'key') clearOperatorToken(); else void clearUserSession() })
+    expect(isBlocked()).toBe(blocks && when === 'after the offer')
+    answers = {}
+    if (when.endsWith('comes')) await act(async () => { answerStatus(json(200, ON)) })
+    if (when.endsWith('comes')) expect([isBlocked(), getUserSession(), getOperatorToken()]).toEqual([blocks, null, null])
+    await load()
+    expect(getUserSession() ?? getOperatorToken()).toBe(byHand === 'own' ? sessionStorage.getItem(OWN[kind]) ?? 'gone' : byHand)
+  })
+
+  it('blocks when the old name of the key could not be converted', async () => {
+    vi.resetModules()
+    const fresh = await import('../src/lib/pageCredential')
+    sessionStorage.setItem('claude-deck.agent-teams.operator-token', 'the-key')
+    refuse('setItem', () => true)
+    fresh.offerRemembered(true)
+    expect(fresh.isBlocked()).toBe(true)
+  })
+
+  it.each([[ANA, null], [BEN, BEN]])('blocks when another tab holds the lock for five seconds; what was stored until then is compared: %s', async (stored, left) => {
+    const release = holdLock()
+    localStorage.setItem(REMEMBERED, ANA)
+    await load()
+    vi.useFakeTimers()
+    const cleared = clearUserSession()
+    await act(() => vi.advanceTimersByTimeAsync(4_900))
+    expect([isBlocked(), getUserSession(), localStorage.getItem(REMEMBERED)]).toEqual([false, null, ANA])
+    await act(() => vi.advanceTimersByTimeAsync(100))
+    expect(isBlocked()).toBe(true)
+    localStorage.setItem(REMEMBERED, stored)
+    release()
+    await cleared
+    expect(localStorage.getItem(REMEMBERED)).toBe(left)
+  })
+
+  it('nothing in the app stores a session for all tabs', () => {
+    const sources = import.meta.glob<string>('../src/**/*.{ts,tsx}', { query: '?raw', import: 'default', eager: true })
+    const naming = Object.keys(sources).filter((file) => !file.includes('.test.') && /rememberedSession\b|synthCityRememberedSession/.test(sources[file]))
+    expect(naming).toEqual(['../src/lib/browserStorageMigration.ts', '../src/lib/pageCredential.ts'])
+    expect(sources[naming[1]]).not.toMatch(/localStorage\.setItem|localStorage\[/)
+  })
+})
+
+// Every storage call of every step, refused. The start belongs to olga (own) and ana (remembered), the new sign-in to ben.
+const STEPS: Record<string, () => unknown> = {
+  'decision': () => undefined,
+  'sign-in': () => finishSignin(BEN, '/teams', vi.fn()),
+  'key dialog': () => setOperatorToken(NEW),
+  'forget key': () => clearOperatorToken(),
+  'sign-out': () => document.querySelector<HTMLElement>('[title="Sign out"]')!.click(),
+  'a 401': () => { answers.teams = () => json(401, { detail: 'user_session_invalid' }); return apiFetch('teams').finally(() => { delete answers.teams }) },
+  'other tab': () => window.dispatchEvent(new StorageEvent('storage', { key: REMEMBERED })),
+  'back': () => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),
+}
+type Who = string | null
+/** With working storage: who the next request is from (or the page loads), who the next page is, and the number of refused runs. */
+const ROWS: [string, { session?: string; key?: string; ask?: string }, Record<string, [Who, Who, number]>][] = [
+  ['own session', { session: OLGA }, { decision: [OLGA, OLGA, 48], 'sign-in': [LOADS, BEN, 13], 'key dialog': [OLGA, OLGA, 13], 'sign-out': [LOADS, null, 30], 'a 401': [null, null, 30], 'other tab': [OLGA, OLGA, 0], back: [LOADS, OLGA, 0] }],
+  ['own key', { key: KEY }, { decision: [KEY, KEY, 57], 'sign-in': [LOADS, BEN, 56], 'key dialog': [NEW, NEW, 13], 'forget key': [null, null, 35], 'other tab': [KEY, KEY, 0], back: [LOADS, KEY, 0] }],
+  ['both', { session: OLGA, key: KEY }, { decision: [OLGA, OLGA, 48], 'sign-in': [LOADS, BEN, 56], 'key dialog': [OLGA, OLGA, 13], 'forget key': [OLGA, OLGA, 35], 'sign-out': [LOADS, KEY, 30], 'a 401': [KEY, KEY, 30], 'other tab': [OLGA, OLGA, 0], back: [LOADS, OLGA, 0] }],
+  ['ask', { ask: '1' }, { decision: [null, null, 57], 'sign-in': [LOADS, BEN, 13], 'key dialog': [NEW, NEW, 13], 'other tab': [null, null, 0], back: [LOADS, null, 0] }],
+  ['nobody', {}, { decision: [null, null, 86], 'sign-in': [LOADS, BEN, 13], 'key dialog': [NEW, NEW, 13], 'other tab': [LOADS, BEN, 3], back: [LOADS, null, 0] }],
+  ['shared', {}, { decision: [ANA, ANA, 98], 'sign-in': [LOADS, BEN, 13], 'key dialog': [NEW, NEW, 13], 'sign-out': [LOADS, null, 72], 'a 401': [null, null, 77], 'other tab': [LOADS, BEN, 3], back: [LOADS, ANA, 0] }],
+]
+const MARK = `tab setItem ${OWN.ask}`
+type Refusal = { at: number; how: 'once' | 'ignored' | 'for good' | 'until the step has ended' }
+
+/** Run one step. The storage refuses the calls that `refusals` name by their number. Then other tabs and requests go on, and the page is loaded by hand. */
+async function trial(own: (typeof ROWS)[number][1], remembered: boolean, step: string, refusals: Refusal[]) {
+  vi.restoreAllMocks(); cleanup()
+  await turn() // The page of the last trial ends: its answers do not arrive in this one.
+  sessionStorage.clear(); localStorage.clear(); answers = {}
+  for (const name of ['session', 'key', 'ask'] as const) if (own[name]) sessionStorage.setItem(OWN[name], own[name])
+  if (remembered) localStorage.setItem(REMEMBERED, ANA)
+  if (step !== 'decision') await load()
+  if (step === 'other tab') localStorage.setItem(REMEMBERED, BEN)
+  const seen: string[] = []
+  let ended = false
+  let marksRefused = 0
+  for (const method of ['getItem', 'setItem', 'removeItem'] as const) refuse(method, (area, key) => {
+    if (/actor|provider|nav/.test(key)) return false
+    const call = `${area === localStorage ? 'browser' : 'tab'} ${method}`
+    const at = seen.push(`${call} ${key}`) - 1
+    const refusal = refusals.find(({ at: from, how }) => how === 'once' || how === 'ignored' ? from === at : seen[from]?.startsWith(call) && (how === 'for good' || !ended))
+    if (refusal && seen[at] === MARK) marksRefused++
+    return refusal?.how === 'ignored' ? 'ignored' : refusal !== undefined
+  })
+  calls = []
+  await (step === 'decision' ? load() : act(async () => { await STEPS[step]() }))
+  // The step has ended when a whole turn of the event loop makes no more storage calls.
+  for (let before = -1; before !== seen.length;) { before = seen.length; await act(turn) }
+  const during = [...seen]
+  ended = true
+  act(() => { for (const target of [window, document]) for (const event of ['storage', 'pageshow', 'visibilitychange']) target.dispatchEvent(new Event(event)) })
+  const blocked = isBlocked()
+  if (blocked) { setOperatorToken('late-key'); finishSignin('late-session', '/teams', vi.fn()) }
+  const sent = calls.length
+  await act(async () => { await apiFetch('teams').catch(() => undefined) })
+  const requests = calls.slice(sent).filter(({ path }) => path === 'teams')
+  const loads = vi.mocked(loadPage).mock.calls.length
+  const run = { seen: during, requests, loads, calls: [...calls], outcome: blocked ? 'blocked' : loads ? LOADS : requests[0].credential }
+  vi.restoreAllMocks()
+  await load()
+  return { ...run, marksRefused, next: getUserSession() ?? getOperatorToken(), browser: Object.keys(localStorage).filter((key) => ![ANA, BEN].includes(localStorage[key]) || key !== REMEMBERED) }
+}
+
+describe('every storage call of every step, refused', () => {
+  beforeEach(() => {
+    migrateBrowserStorage() // The first conversion of the old names happens once per browser; it has its own test above.
+    // React's development build reads a store twice until it has warned once. The page of a user never does.
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    let reads = 0
+    renderHook(() => useSyncExternalStore(() => () => {}, () => Math.min(reads++, 1)))
+  })
+
+  it.each(ROWS.flatMap(([name, own, steps]) => (name === 'shared' ? [true] : name === 'nobody' ? [false] : [false, true]).flatMap((remembered) => (
+    Object.keys(steps).map((step) => [name, remembered, step, own, steps[step]] as const)))))('%s (ana remembered: %s): %s', async (name, remembered, step, own, [expected, next, cases]) => {
+    const before = own.session ?? own.key ?? (name === 'shared' ? ANA : null)
+    const works = await trial(own, remembered, step, [])
+    expect([works.outcome, works.next]).toEqual([expected, next])
+    const refusals: Refusal[][] = works.seen.flatMap((call, at) => (['once', 'for good', 'until the step has ended', ...(/getItem|claude/.test(call) ? [] : ['ignored' as const])] as const).map((how) => [{ at, how }]))
+    for (const refused of refusals) {
+      const run = await trial(own, remembered, step, refused)
+      const where = JSON.stringify([refused, refused.map(({ at }) => run.seen[at]), run.outcome])
+      // Only the remembered session may stay unread, and only at the decision: then the page does not share.
+      const mayGoOn = step === 'decision' && refused.every(({ at }) => run.seen[at].startsWith('browser'))
+      // A mark that is refused once is written again after the removal.
+      const markedAgain = refused.length === 1 && ['once', 'ignored'].includes(refused[0].how) && [works.seen[refused[0].at], works.seen[refused[0].at - 1]].includes(MARK)
+      expect(mayGoOn ? [expected, null] : [markedAgain ? expected : 'blocked'], where).toContain(run.outcome)
+      // 1. Nobody else's credential. After a refusal none but in a revocation, and no page load by itself.
+      expect(run.calls.filter(({ path, credential }) => path !== 'auth/sign-out' && ![null, before, expected].includes(credential)), where).toEqual([])
+      if (run.outcome === 'blocked') expect([run.requests, run.loads], where).toEqual([[], 0])
+      // The accepted limit: without its mark, a blocked tab that is loaded by hand can start as the remembered person.
+      expect(run.marksRefused > 1 ? [null, before, next, ANA] : [null, before, next], where).toContain(run.next)
+      // 2. A sign-out sends its revocation, and a session that nobody will use is ended.
+      const ends = run.calls.filter(({ path }) => path === 'auth/sign-out').map(({ credential }) => credential)
+      if (step === 'sign-out') expect(ends.filter((credential) => credential === before), where).toHaveLength(1)
+      if (step === 'sign-in' && run.outcome === 'blocked') expect(ends, where).toContain(BEN)
+      // 3. Nothing is stored for all tabs.
+      expect(run.browser, where).toEqual([])
+      // What the page still does after a refusal is refused too. A decision that has blocked the page has nothing more to do.
+      if (refused.length === 1 && refused[0].how === 'once' && !(step === 'decision' && run.outcome === 'blocked')) {
+        for (let at = refused[0].at + 1; at < run.seen.length; at++) refusals.push([...refused, { at, how: 'once' }])
+      }
+    }
+    expect(refusals).toHaveLength(cases)
   })
 })
