@@ -64,7 +64,7 @@ async def factory(tmp_path, monkeypatch):
                 scope = await db.get(TeamGithubScope, ids.scope)
                 slots = list((await db.scalars(select(AgentTeamSlot).order_by(AgentTeamSlot.position))).all())
                 await github_dispatch_service.dispatch_pending(
-                    db, scope, slots, launcher=launcher, issue_labels_by_number={2694: ["area:backend"]})
+                    db, scope, slots, launcher=launcher, issue_labels_by_number=dict.fromkeys((2694, 2697), ["area:backend"]))
 
         async def seen():
             async with maker() as db:
@@ -150,12 +150,13 @@ async def test_failed_mail_launches_nothing_and_frees_the_reservation(factory, m
     factory.launcher.assert_not_awaited()
     factory.wake.assert_not_awaited()
 
-    nonce = state.item.dispatch_nonce
+    assert (state.item.owner_slot_id, state.item.dispatch_nonce) == (None, None)  # DP-D7c gives the attempt back
+
     await factory.poll()
     state = await factory.seen()
     _assert_started(state)
     assert (state.item.dispatch_status, state.item.pending_reason) == ("dispatched", None)
-    assert state.item.dispatch_nonce == nonce
+    assert state.item.unstarted_attempt == state.item.dispatch_attempt == 2
     factory.launcher.assert_awaited_once()
 
 
