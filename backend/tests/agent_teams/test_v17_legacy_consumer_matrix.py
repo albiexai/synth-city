@@ -384,10 +384,11 @@ async def test_v17_continuation_sql_decision_binds_to_migrated_assignment(monkey
 
 async def test_v17_dispatch_brief_names_reordered_designated_leader(monkeypatch):
     from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    monkeypatch.setattr("app.services.agent_mail_service.agent_mail_service.send_message",
-                        lambda *args, **kwargs: None)
+    # The brief must be stored before the launch, so only the wake is replaced.
+    monkeypatch.setattr("app.services.agent_mail_service.agent_mail_service.auto_nudge_members", AsyncMock())
     engine = await _migrated_store()
     try:
         maker = async_sessionmaker(engine, expire_on_commit=False)

@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
-from pydantic import UUID4, BaseModel, ConfigDict
+from pydantic import UUID4, BaseModel, ConfigDict, model_serializer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,7 +16,7 @@ from app.services.instance_identity import configured_factory_name, read_factory
 from app.services.principal import Principal
 from app.services.team_directors_service import list_directed_preset_ids
 from app.services.user_sessions import (
-    USER_SESSION_HEADER, SessionClient, device_flow_enabled, github_signin_available, required_signin,
+    USER_SESSION_HEADER, SessionClient, SignInMethod, device_flow_enabled, github_signin_available, required_signin,
     resolve_mobile_session_identity, revoke_session, signin_enabled,
 )
 
@@ -89,6 +89,15 @@ class SessionRead(BaseModel):
     expires_at: datetime
     revoked_at: datetime | None
     user_agent: str | None
+    sign_in_method: SignInMethod
+    remembered: bool
+
+    @model_serializer(mode="wrap")
+    def _as_v46_with_the_switch_off(self, handler):
+        row = handler(self)
+        if not required_signin():
+            del row["sign_in_method"], row["remembered"]
+        return row
 
 
 @router.get("/status", response_model_exclude_none=True)
@@ -98,8 +107,7 @@ async def auth_status(db: Database) -> AuthStatus:
         device_flow_enabled=device_flow_enabled(),
         instance_id=await read_factory_instance_id(db),
         github_signin_available=github_signin_available() if required_signin() else None,
-        # SI-A2 builds remembered sessions and turns this on.
-        remembered_sessions=False if required_signin() else None,
+        remembered_sessions=True if required_signin() else None,
     )
 
 
@@ -125,8 +133,7 @@ async def sign_out(request: Request, principal: UserPrincipal, db: Database):
     # A supplied operator key can take precedence over the mobile credential.
     mobile = await resolve_mobile_session_identity(db, request.headers.get(USER_SESSION_HEADER, ""))
     if mobile is not None:
-        user, session_id = mobile
-        await revoke_session(db, session_id, owner_id=user.id)
+        await revoke_session(db, mobile.session_id, owner_id=mobile.user.id)
 
 
 @protected.get("/sessions", response_model=list[SessionRead])

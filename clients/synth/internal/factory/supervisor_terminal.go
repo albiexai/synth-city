@@ -68,6 +68,10 @@ const (
 	closePaneGone       = 4404
 )
 
+// supervisorSilence is how long the terminal may receive no frame before it counts as lost.
+// The controller sends a ping every 20 seconds.
+const supervisorSilence = 60 * time.Second
+
 // OpenSupervisorTerminal opens a Supervisor's confined terminal with a one-use ticket.
 // The user session goes to the ticket request only; the WebSocket carries the ticket.
 func (c *Client) OpenSupervisorTerminal(ctx context.Context, id int64, typing bool) (agentterm.Stream, error) {
@@ -97,7 +101,7 @@ func (c *Client) OpenSupervisorTerminal(ctx context.Context, id int64, typing bo
 		return nil, errors.New("could not connect to the Supervisor terminal")
 	}
 	conn.MaxPayloadBytes = 65536
-	s := &supervisorStream{conn: conn, typing: typing}
+	s := &supervisorStream{conn: conn, typing: typing, silence: supervisorSilence}
 	if typing {
 		if err := s.send(func() error { return websocket.JSON.Send(conn, map[string]any{"type": "mode", "readOnly": false}) }); err != nil {
 			conn.Close()
@@ -110,10 +114,11 @@ func (c *Client) OpenSupervisorTerminal(ctx context.Context, id int64, typing bo
 // supervisorStream is the Supervisor terminal. Binary frames are output. Text
 // frames are control messages and never reach the terminal.
 type supervisorStream struct {
-	conn   *websocket.Conn
-	typing bool
-	lost   atomic.Bool // another connection took over typing: input is dropped and the pane watches
-	write  sync.Mutex  // input, the mode message and pong answers share one writer
+	conn    *websocket.Conn
+	typing  bool
+	silence time.Duration // the longest wait for the next frame
+	lost    atomic.Bool   // another connection took over typing: input is dropped and the pane watches
+	write   sync.Mutex    // input, the mode message and pong answers share one writer
 }
 
 type supervisorFrame struct {
@@ -135,6 +140,8 @@ func (s *supervisorStream) send(fn func() error) error {
 func (s *supervisorStream) ReadOutput() ([]byte, error) {
 	for {
 		var frame supervisorFrame
+		// A lost network sends no close. Without a deadline the pane would look live.
+		s.conn.SetReadDeadline(time.Now().Add(s.silence))
 		if err := supervisorFrames.Receive(s.conn, &frame); err != nil {
 			return nil, ErrDisconnected // no closed frame came first
 		}
