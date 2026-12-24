@@ -94,7 +94,8 @@ async def test_status_reports_both_questions(client, configure):
     off = (await client.get(STATUS)).json()
     assert set(off) == {"signin_enabled", "device_flow_enabled", "instance_id"} and not off["signin_enabled"]
     configure(signin_required=True)
-    on = off | {"signin_enabled": True, "github_signin_available": False, "remembered_sessions": True}
+    on = off | {"signin_enabled": True, "github_signin_available": False, "remembered_sessions": True,
+                "local_signin_available": False}  # the client's Host is not local
     assert (await client.get(STATUS)).json() == on
     configure(**THREE_SETTINGS, github_device_flow_enabled=True)
     assert (await client.get(STATUS)).json() == on | {"device_flow_enabled": True, "github_signin_available": True}
