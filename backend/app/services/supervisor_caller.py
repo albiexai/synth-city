@@ -42,7 +42,7 @@ _MAIL_ROUTES = frozenset(
     )
 )
 _OTHER_CREDENTIALS = ("authorization", "x-synth-city-operator-token", USER_SESSION_HEADER,
-                      "x-synth-city-session-token")
+                      "x-synth-city-session-token", "x-synth-city-proposed-session-token")
 
 
 @dataclass(frozen=True)
