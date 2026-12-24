@@ -1532,3 +1532,33 @@ def prepare_resource_locations(configured_url: str, configured_attachment_dir: s
             return database_url, str(attachment)
     except OSError as error:
         raise RuntimeError(f'Upgrade filesystem failure ({error.errno}): {home / OLD_HOME} -> {home / NEW_HOME}') from None
+
+
+def moves_are_pending(configured_url: str, configured_attachment_dir: str, *, database_explicit: bool,
+                      attachment_explicit: bool, test_instance: bool = False, cwd: Path | None = None,
+                      home: Path | None = None) -> bool:
+    """Would prepare_resource_locations change a file now? Reads only, without a lock.
+
+    A state that it would refuse raises RuntimeError, an unreadable one OSError. An unfinished file or reference
+    journal counts as pending without a look at its content.
+    """
+    if test_instance:
+        return False
+    cwd, home = (cwd or Path.cwd()).resolve(), (home or Path.home()).resolve()
+    _, configured = _database_choice(configured_url, cwd)
+    bindings = _bindings(home / NEW_HOME / BINDING_NAME)
+    attachment, eligible, bind_attachment, retire_attachment = _attachment_choice(
+        configured_attachment_dir, attachment_explicit, home, cwd, bindings)
+    if bind_attachment or retire_attachment or any(home.glob(HOME_JOURNAL_PREFIX + '*.json')):
+        return True
+    if configured is not None:
+        entry = bindings['resources'].get('database')
+        followed = bool(entry and entry['state'] == 'active' and database_explicit
+                        and configured == Path(entry['old_path']))
+        if (entry and not followed) or _journals(configured.parent):
+            return True
+        if not followed and (configured == cwd / OLD_NAME or not database_explicit and any(
+                _exists(cwd / (OLD_NAME + suffix)) for suffix in SUFFIXES)):
+            return True
+    _, _, sources, directories = _home_preflight(home, cwd, configured, attachment, eligible, [], bindings)
+    return bool(sources or directories)
