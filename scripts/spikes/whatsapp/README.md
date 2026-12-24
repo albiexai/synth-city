@@ -2,7 +2,7 @@
 
 A throwaway program that measures the WhatsApp library. W1 deletes it.
 
-**This part has the fake library only.** The commands without `-dry` need CV-X2a5 (#2815). Until then they refuse.
+The commands without `-dry` connect to WhatsApp. Run them only for the trial.
 
 ## Rules
 
@@ -32,7 +32,7 @@ A run stays connected until Ctrl-C.
 | 6. One id | `go run . -twice` Record whether the phone shows one message or two. |
 | 7. Kinds | Send an image, a voice note, a reaction, a forwarded text, an edit and a deletion. Read `kind` in the results. |
 | 8. Id forms | Read `id_form` in the results. The `peer` file holds both ids: look, but do not copy them. |
-| 9. Unlink | Unlink the device on the phone. Record the event. |
+| 9. Unlink | Unlink the device on the phone. Record the event `LoggedOut`. Check that the state folder has no `peer` and no `peer.tmp`. |
 
 After each kill, run once without `-kill`, with the same folder. That run sends each unfinished message again with the same id.
 
@@ -49,6 +49,8 @@ Use a second folder, so that the two links stay apart:
 4. Keep the phone offline for 3 days, or longer. Record whether the link ends.
 
 ## Unlink
+
+`-unlink` needs a linked session. It is refused in a folder without one.
 
     go run . -unlink
     go run . -unlink -state ~/.local/state/synth-whatsapp-spike-own
@@ -72,5 +74,7 @@ The program refuses `-event-buffer` with `-own`.
 |---|---|---|
 | `go.mau.fi/whatsmeow` | `v0.0.0-20261222190848-64f7de68a738` | MPL-2.0 |
 | `go.mau.fi/libsignal` | `v0.2.3` | **GPL-3.0** |
+| `modernc.org/sqlite` | `v1.64.0` | BSD-3-Clause |
+| `github.com/mdp/qrterminal/v3` | `v3.2.1` | MIT |
 
 `whatsmeow` requires `libsignal`. `go.sum` pins every module. This spike is its own Go module, and it is not released.

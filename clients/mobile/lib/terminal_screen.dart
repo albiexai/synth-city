@@ -19,18 +19,25 @@ void openTerminalWatch(
   required String? memberName,
   required VoidCallback onSignInRequired,
 }) {
-  // The full-screen terminal must not enter Flutter's transition snapshots.
+  pushTerminal(
+    context,
+    TerminalScreen(
+      memberName: memberName ?? 'Team member #$slotId',
+      connect: () =>
+          client.watchTerminal(origin, teamId: teamId, slotId: slotId),
+      onSignInRequired: onSignInRequired,
+    ),
+  );
+}
+
+// The full-screen terminal must not enter Flutter's transition snapshots.
+void pushTerminal(BuildContext context, TerminalScreen screen) {
   Navigator.of(context, rootNavigator: true).push<void>(
     PageRouteBuilder<void>(
       allowSnapshotting: false,
       transitionDuration: Duration.zero,
       reverseTransitionDuration: Duration.zero,
-      pageBuilder: (_, _, _) => TerminalScreen(
-        memberName: memberName ?? 'Team member #$slotId',
-        connect: () =>
-            client.watchTerminal(origin, teamId: teamId, slotId: slotId),
-        onSignInRequired: onSignInRequired,
-      ),
+      pageBuilder: (_, _, _) => screen,
     ),
   );
 }
@@ -72,6 +79,8 @@ class _TerminalScreenState extends State<TerminalScreen>
   int _generation = 0;
   _Status _status = _Status.connecting;
   String? _message;
+  String? _notice;
+  bool _over = false; // Reconnect cannot help.
   xterm.Terminal? _terminal;
   StreamSubscription<TerminalWatchEvent>? _feed;
   ModalRoute<dynamic>? _route;
@@ -134,13 +143,16 @@ class _TerminalScreenState extends State<TerminalScreen>
     _generation++;
     _feed?.cancel().ignore();
     _feed = null;
+    _notice = null;
     _forgetTerminal();
   }
 
   void _interrupt() {
     _stop();
     _protected = false;
-    if (_status == _Status.forbidden || _status == _Status.signIn) return;
+    if (_over || _status == _Status.forbidden || _status == _Status.signIn) {
+      return;
+    }
     _status = _Status.ended;
     _message = 'Terminal cleared. Reconnect to watch again.';
   }
@@ -186,6 +198,18 @@ class _TerminalScreenState extends State<TerminalScreen>
               setState(() {
                 _forgetTerminal();
                 _status = _Status.connecting;
+              });
+            case TerminalNotice(:final message):
+              setState(() => _notice = message);
+            case TerminalStopped(:final message, :final refused):
+              _feed?.cancel().ignore();
+              _feed = null;
+              setState(() {
+                if (refused) _forgetTerminal();
+                _notice = null;
+                _over = true;
+                _status = refused ? _Status.forbidden : _Status.ended;
+                _message = message;
               });
             case TerminalConnected():
               setState(() {
@@ -248,7 +272,8 @@ class _TerminalScreenState extends State<TerminalScreen>
   @override
   Widget build(BuildContext context) {
     final terminal = _terminal;
-    final canReconnect = _status == _Status.ended || _status == _Status.failed;
+    final canReconnect =
+        !_over && (_status == _Status.ended || _status == _Status.failed);
     final landscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
     final landscapeLive = landscape && _status == _Status.live;
@@ -328,6 +353,11 @@ class _TerminalScreenState extends State<TerminalScreen>
                       ),
                   ],
                 ),
+              ),
+            if (_notice case final notice?)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: Semantics(liveRegion: true, child: Text(notice)),
               ),
             if (_message case final message?)
               Padding(

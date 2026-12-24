@@ -9,6 +9,7 @@ import 'read_components.dart';
 import 'read_scaffold.dart';
 import 'relative_time.dart';
 import 'supervisor_card.dart';
+import 'supervisor_screen.dart';
 import 'terminal_screen.dart';
 import 'visible_refresh.dart';
 import 'work_screens.dart' show openWorkItem;
@@ -136,7 +137,16 @@ class TeamsScreen extends StatelessWidget {
                         clock: client.now,
                       ),
                       const SizedBox(height: 10),
-                      SupervisorCard(look: value.session, clock: client.now),
+                      SupervisorCard(
+                        look: value.session,
+                        onWatch: (id) => openSupervisorWatch(
+                          context,
+                          client: client,
+                          origin: origin,
+                          sessionId: id,
+                          onSignInRequired: onSignInRequired,
+                        ),
+                      ),
                     ],
                   ),
           ),
