@@ -1047,6 +1047,8 @@ async def record_event(
     only when an explicit operation id is supplied; legacy callers keep their
     existing guards and are never blocked by missing ledger state.
     """
+    # #2840: the columns have no zone. Store the same instant in UTC; PostgreSQL refuses a time with a zone.
+    occurred_at, fact_time = _naive(occurred_at), _naive(fact_time)
     # R04: resolve parent identities from the live child before allocation,
     # so team and scope filters include item- and scope-level facts.
     team_preset_id, scope_id = await _resolve_parents(
