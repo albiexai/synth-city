@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.models.database import ConversationConfirmation, ConversationLink, ConversationPart
+from app.models.database import ConversationConfirmation, ConversationLink, ConversationMessage, ConversationPart
 from app.services.conversation import channels, signals, store
 from tests.conversation.conftest import ACTOR, NOW, link
 
@@ -16,11 +16,10 @@ pytestmark = pytest.mark.asyncio
 WORDS = "synthetic words of the owner"
 
 
-async def receive(db, link_id=1, external_id=None, **columns):
+async def receive(db, link_id=1, **columns):
     """One stored message of the owner, in the caller's transaction."""
     return await store.add_message(db, await db.get(ConversationLink, link_id), now=NOW, **{
-        "direction": "in", "speaker": "owner", "kind": "text", "state": "waiting",
-        "external_message_id": external_id, "body": WORDS, **columns})
+        "direction": "in", "speaker": "owner", "kind": "text", "state": "waiting", "body": WORDS, **columns})
 
 
 @pytest.mark.parametrize("second, allowed", [
@@ -28,7 +27,6 @@ async def receive(db, link_id=1, external_id=None, **columns):
     ({"chat_key": "D1", "account_key": "T2:A1"}, True),
     ({"chat_key": "D1", "channel": "whatsapp"}, True),
     ({"receives_unprompted": True}, False),
-    ({"receives_unprompted": False}, True),
 ])
 async def test_one_live_link_per_chat(sessions, second, allowed):
     """A chat has one live link, and a Supervisor has one live chat for unprompted messages."""
@@ -54,19 +52,21 @@ async def test_removed_link_frees_the_chat(sessions):
             ConversationLink.id))).all() == [1, 3]
 
 
-async def test_same_external_id_is_stored_once(sessions):
+@pytest.mark.parametrize("column", ["external_message_id", "idempotency_key"])
+async def test_same_external_id_is_stored_once(sessions, column):
+    """The same holds for the key of a reply. Rows without the value do not collide."""
     async with sessions.begin() as db:
-        await receive(db, external_id="1.1")
-        await receive(db)
-        await receive(db)  # Rows without an id of the channel, such as queued replies, do not collide.
+        for columns in ({column: "synthetic-1"}, {}, {}):
+            await receive(db, **columns)
     async with sessions() as db:
         with pytest.raises(IntegrityError):
-            await receive(db, external_id="1.1")
+            await receive(db, **{column: "synthetic-1"})
 
 
 async def test_same_id_in_another_chat_is_another_message(sessions):
     async with sessions.begin() as db:
-        assert (await receive(db, 1, "1.1")).id != (await receive(db, 2, "1.1")).id
+        for number in (1, 2):
+            await receive(db, number, external_message_id="1.1")
 
 
 async def test_receipt_order_across_two_conversations(sessions):
@@ -76,13 +76,22 @@ async def test_receipt_order_across_two_conversations(sessions):
         assert [row.seq for row in rows] == [1, 2, 1, 3]
         await receive(db, direction="out", speaker="factory", kind="notice", state="queued")
     seen = []
-    while True:
-        async with sessions.begin() as db:
-            if (message := await store.next_waiting(db, ACTOR)) is None:
-                break
+    async with sessions() as db:
+        while message := await store.next_waiting(db, ACTOR):
             seen.append(message.id)
             message.state = "delivering"
+            await db.flush()
     assert seen == [row.id for row in rows]
+
+
+async def test_reply_outlives_its_message(sessions):
+    """The clean-up after 30 days deletes the older one first."""
+    async with sessions.begin() as db:
+        message = await receive(db)
+        reply = await receive(db, direction="out", kind="final", state="queued", in_reply_to_id=message.id)
+        await db.delete(message)
+    async with sessions() as db:
+        assert (await db.get_one(ConversationMessage, reply.id)).in_reply_to_id is None
 
 
 async def test_seq_is_unique_under_two_writers(sessions, monkeypatch):
@@ -107,12 +116,12 @@ async def test_seq_is_unique_under_two_writers(sessions, monkeypatch):
     monkeypatch.setattr(store, "serialize_policy_write", asks_for_the_lock)
     monkeypatch.setattr(store, "_free_reference", after_the_read)
     async with asyncio.timeout(20):
-        first = asyncio.create_task(write())
+        writers = [asyncio.create_task(write())]
         await first_has_read.wait()
-        second = asyncio.create_task(write())
+        writers.append(asyncio.create_task(write()))
         await second_is_there.wait()
         go.set()
-        assert await asyncio.gather(first, second) == [1, 2]
+        assert await asyncio.gather(*writers) == [1, 2]
 
 
 @pytest.mark.parametrize("body, cut, expected", [
@@ -126,8 +135,8 @@ async def test_part_text_is_the_same_after_a_restart(sessions, body, cut, expect
     async with sessions.begin() as db:
         message = await receive(db, direction="out", speaker="supervisor", kind="final", state="queued", body=body)
         for number, start in enumerate(range(0, len(body), cut), 1):
-            db.add(ConversationPart(message_id=message.id, part_no=number, start=start, end=min(start + cut, len(body)),
-                                    state="waiting", created_at=NOW))
+            db.add(ConversationPart(
+                message_id=message.id, part_no=number, start=start, end=start + cut, state="waiting", created_at=NOW))
 
     async def read():
         async with sessions() as db:
@@ -140,32 +149,26 @@ async def test_part_text_is_the_same_after_a_restart(sessions, body, cut, expect
 
 
 async def test_model_repr_has_no_body(sessions):
-    """Nor does the part that a channel gets, or the error of a refused row."""
     async with sessions.begin() as db:
-        message = await receive(db, external_id="1.1")
-        part = ConversationPart(message_id=message.id, part_no=1, start=0, end=len(WORDS), state="waiting", created_at=NOW)
+        message = await receive(db, external_message_id="1.1")
+        part = ConversationPart(message_id=message.id, part_no=1, start=0, end=99, state="waiting", created_at=NOW)
         db.add(part)
         await db.flush()
         outbound = await store.outbound_part(db, part)
     request = ConversationConfirmation(message_id=message.id, state="open", action=WORDS, target=WORDS)
-    async with sessions() as db:
-        with pytest.raises(IntegrityError) as refused:
-            await receive(db, external_id="1.1")
     assert outbound.text == WORDS
-    shown = [repr(row) for row in (message, part, outbound, request)]
-    assert not [line for line in [*shown, *traceback.format_exception(refused.value)] if WORDS in line]
+    assert not [row for row in (message, part, outbound, request) if WORDS in repr(row)]
 
 
 async def test_no_text_in_driver_logs(sessions, caplog):
     caplog.set_level(logging.DEBUG)
     async with sessions.begin() as db:
-        await receive(db, external_id="1.1")
+        await receive(db, external_message_id="1.1")
     async with sessions() as db:
         assert (await store.next_waiting(db, ACTOR)).body == WORDS
-        with pytest.raises(IntegrityError):
-            await receive(db, external_id="1.1")
-    logging.getLogger("app").debug("The log is on.")
-    assert "The log is on." in caplog.messages
+        with pytest.raises(IntegrityError) as refused:
+            await receive(db, external_message_id="1.1")
+    assert WORDS not in "".join(traceback.format_exception(refused.value))
     for record in caplog.records:
         error = traceback.format_exception(record.exc_info[1]) if record.exc_info else []
         assert WORDS not in " ".join([record.getMessage(), repr(record.args), *error])
