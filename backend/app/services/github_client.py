@@ -49,6 +49,21 @@ class GithubGraphqlError(GithubClientResponseError):
         super().__init__("GitHub GraphQL answer contained errors")
 
 
+class GithubMergeUnconfirmed(GithubClientResponseError):
+    """GitHub answered a merge request with success but did not say ``merged: true``."""
+
+    def __init__(self, merged: object) -> None:
+        super().__init__("GitHub merge response did not confirm the merge")
+        self.merged = merged
+
+
+def confirmed_merge(answer: dict) -> dict:
+    """The answer to a merge request, only when it confirms the merge."""
+    if answer.get("merged") is not True:
+        raise GithubMergeUnconfirmed(answer.get("merged"))
+    return answer
+
+
 class GithubCampaignPaginationError(GithubClientResponseError):
     """A campaign page was refused for a reason safe to log."""
 
@@ -1371,7 +1386,7 @@ class GithubClient:
                 json={"sha": expected_head_sha},
             )
             github_rate_limit_service.raise_for_status(resp)
-            return self._json_object(resp, "merge")
+            return confirmed_merge(self._json_object(resp, "merge"))
         finally:
             if self._http is None:
                 await client.aclose()

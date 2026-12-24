@@ -100,6 +100,8 @@ SAFE_SNAPSHOT_FIELDS = {
     "revision_created_at",
     # #1238: marks a delivery fact whose pull request facts are still to be read.
     "pull_facts",
+    # #2686: the commit a confirmed merge put on the base branch. Never stable evidence: a first record may lack it.
+    "merge_commit_sha",
 }
 
 # C10/C03: the typed fields of a human review evidence record.
@@ -727,10 +729,30 @@ def _text(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def commit_sha(value: Any) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) else None
+
+
+def _merged_pull_commit(pull: dict[str, Any], *, number: int | None, repository: str | None) -> str | None:
+    """#2686: the merge commit of this pull request, only once it is merged: an open one names a test merge."""
+    base = pull.get("base")
+    repo = base.get("repo") if isinstance(base, dict) else None
+    name = repo.get("full_name") if isinstance(repo, dict) else None
+    if (number is None or pull.get("number") != number
+            or repository is None or not isinstance(name, str) or name.lower() != repository.lower()):
+        return None
+    if pull.get("merged") is not True:
+        return None
+    if _parse_time(pull.get("merged_at")) is None:
+        return None
+    return commit_sha(pull.get("merge_commit_sha"))
+
+
 async def record_merged_delivery(
     db: AsyncSession, item: Any, pull: dict | None, *, source: str,
     attempt_identity: tuple[str, int | None, str] | None = None,
     original_context: dict[str, Any] | None = None,
+    confirmed_merge_sha: str | None = None, verified_pr_number: int | None = None,
 ) -> FactoryAuditEvent:
     """R02: the sourced delivery fact of a merged pull request.
 
@@ -739,6 +761,9 @@ async def record_merged_delivery(
     Independent human review is not inferred from a merge. A34: a later
     reconciliation passes the original ``attempt_identity`` (attempt key,
     revision ID, launch key) so that the fact stays on its original attempt.
+    #2686: ``confirmed_merge_sha`` is the commit in GitHub's confirmed answer
+    to our merge request. Without it the commit comes from ``pull``, checked
+    against ``verified_pr_number`` (the original attempt's) or the item's own.
     """
     from app.models.database import TeamGithubScope
 
@@ -762,6 +787,11 @@ async def record_merged_delivery(
     snapshot: dict[str, Any] = {}
     if isinstance(version, str) and version:
         snapshot["artifact_version"] = version
+    merge_commit = commit_sha(confirmed_merge_sha) if confirmed_merge_sha is not None else _merged_pull_commit(
+        pull, number=verified_pr_number or item.pr_number,
+        repository=f"{scope.repo_owner}/{scope.repo_name}" if scope is not None else None)
+    if merge_commit is not None:
+        snapshot["merge_commit_sha"] = merge_commit
     # T04: a later fact keeps the original attempt's type and lifetime keys.
     original = original_context or {}
     issue_type = original.get("issue_type") or item.issue_type
