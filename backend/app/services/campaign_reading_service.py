@@ -69,6 +69,7 @@ class RawReading:
     outcome: Outcome
     issues: tuple[dict, ...] | None = None
     missing: str | None = None
+    refusal: str | None = None  # why a campaign page was refused; a fixed reason, safe to log
 
 
 @dataclass(frozen=True)
@@ -191,7 +192,7 @@ async def fetch_selected(client, target: ReadingTarget) -> RawReading:
     except GithubRateLimited:
         raise
     except GithubCampaignPaginationError as exc:
-        return RawReading("too_large" if exc.reason == "bound exceeded" else "failed")
+        return RawReading("too_large" if exc.reason == "bound exceeded" else "failed", refusal=exc.reason)
     except Exception as exc:  # noqa: BLE001  (any other unreadable answer is "failed"; its text is never logged)
         logger.warning("Campaign reading failed for scope %s: %s", target.scope_id, type(exc).__name__)
         return RawReading("failed")
