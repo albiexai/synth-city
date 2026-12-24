@@ -1,21 +1,17 @@
-"""The Claude Code version of another user's install, read from disk and never by running anything (#1069).
+"""The Claude Code that another user's launch starts, read from disk and never by running anything (#1069, #2876).
 
 The controller must show the agent user's version, not its own. Nothing here runs a program: no `claude --version`,
-no `sudo`, no execution as the agent user. The version is read only through the ACTIVE launcher, because an install
-folder or a package that merely exists does not say which binary runs:
+no `sudo`, no execution as the agent user. A launch runs plain `claude`, so the PATH of the agent pane decides:
 
-* the native installer: `~/.local/bin/claude` is a symlink to `.../claude/versions/<version>`; the target's name is the
-  version;
-* an npm install under the user's own prefix: `<prefix>/bin/claude` is a symlink into a
-  `node_modules/@anthropic-ai/claude-code` package, and that package's `package.json` names the version.
+* `proven_launch` proves that PATH from the shipped tmux wrapper pair, which it reads and never runs or imports;
+* the first `claude` on it that the agent user can run is the one that starts (`agent_can_run`);
+* its version is read from disk: a native install resolves to `.../claude/versions/<version>`, and an npm install to a
+  `@anthropic-ai/claude-code` package whose `package.json` names the version. For the same native file as the
+  controller's `claude`, the controller's own `--version` result also serves.
 
-Anything else (no launcher, a launcher that is not a symlink, a dangling or unexpected target, a file that cannot be
-read, a value that is not a plain semantic version) is unknown. Unknown is the safe answer.
+Anything else is unknown. Unknown is the safe answer.
 
-The paths come from the scoped user's home and from symlinks on that user's disk, never from a request.
-
-`proven_launch` proves the PATH of an agent pane (#2705). It reads the shipped tmux wrapper pair and never runs or
-imports it:
+The proof holds only when:
 
 * the controller's `tmux` is `exec /usr/bin/sudo -n -u <agent user> <wrapper> "$@"` and nothing else;
 * the wrapper is the shipped `scripts/product-factory/agent-tmux`; only the installation's own values differ;
@@ -23,8 +19,7 @@ imports it:
 * the agent user's shell reads no startup file for a command, so it keeps that PATH;
 * no tmux configuration file exists for the agent user, because one can set another shell.
 
-Anything else is unproven. `agent_can_run` says whether the agent user can execute a file. The status pages use
-neither yet (#2876).
+The paths come from the installed wrappers, the scoped user's home and symlinks on disk, never from a request.
 """
 from __future__ import annotations
 
@@ -39,10 +34,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 UNKNOWN = "version unknown (cannot read the agent user's install)"
+UNPROVEN = "version unknown (cannot determine which Claude Code a launch starts)"
 # A plain semantic version, optionally with a pre-release or build suffix. Never a path, never free text.
 _VERSION = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 _PACKAGE_FILE_LIMIT = 1_048_576
-_NPM_PREFIXES = (".npm-global", ".local")
+_HOME_PREFIXES = (".npm-global", ".local")     # where the agent user's own copies live
 _SCRIPT_LIMIT = 262_144
 _SHIPPED_WRAPPER = Path(__file__).resolve().parents[3] / "scripts" / "product-factory" / "agent-tmux"
 _INSTALL_CONSTANTS = {"LIVE_SOCKET", "_LEGACY_LIVE_SOCKET", "_TOOLS_DIR"}     # values that an installation sets
@@ -57,21 +53,16 @@ _TMUX_COMMAND = re.compile(r'exec /usr/bin/sudo -n -u ([a-z_][a-z0-9_-]*) (/[A-Z
 
 
 @dataclass(frozen=True)
-class InstalledVersion:
+class LaunchedClaude:
+    path: str | None        # the file that a launch starts, when the evidence proves it
     version: str | None
-    source: str | None  # "native" or "npm" when the version is known
+    source: str | None      # "native", "npm" or "controller" when the version is known
+    reason: str | None      # UNPROVEN or UNKNOWN when the version is not known
+    note: str | None        # a different copy in the agent user's home
 
 
 def _is_version(value: object) -> bool:
     return isinstance(value, str) and bool(_VERSION.match(value))
-
-
-def _native(launcher: Path) -> str | None:
-    """The version named by a native-installer launcher, or None when the launcher is not one."""
-    target = Path(os.readlink(launcher))
-    if target.parent.name != "versions" or target.parent.parent.name != "claude" or not _is_version(target.name):
-        return None
-    return target.name if os.path.exists(launcher) else None      # a dangling link is not the active binary
 
 
 def _npm(launcher: Path) -> str | None:
@@ -88,35 +79,6 @@ def _npm(launcher: Path) -> str | None:
             version = metadata.get("version")
             return version if _is_version(version) else None
     return None
-
-
-def read_installed_version(home: Path) -> InstalledVersion:
-    """The Claude Code version the user at `home` actually launches, or unknown. It never raises and never executes.
-
-    Every supported launcher that is a live symlink is read. Two launchers do not say which one runs, so the version is
-    known only when all of them agree; a launcher whose version cannot be read, or two that disagree, is unknown.
-    A path that is not a symlink (a wrapper script, nothing at all) is not a launcher and is passed over.
-    """
-    unknown = InstalledVersion(None, None)
-    found: list[InstalledVersion] = []
-    try:
-        for prefix in _NPM_PREFIXES:
-            launcher = home / prefix / "bin" / "claude"
-            if not launcher.is_symlink():
-                continue
-            native = _native(launcher)
-            if native is not None:
-                found.append(InstalledVersion(native, "native"))
-                continue
-            npm = _npm(launcher)
-            if npm is None:
-                return unknown
-            found.append(InstalledVersion(npm, "npm"))
-    except (OSError, ValueError, RuntimeError):
-        return unknown
-    if len({installed.version for installed in found}) != 1:
-        return unknown
-    return found[0]
 
 
 def _read_script(path: Path) -> str:
@@ -250,3 +212,70 @@ def agent_can_run(path: Path, agent: pwd.struct_passwd) -> bool | None:
         return False
     except (OSError, AttributeError):          # AttributeError: a system without extended attributes
         return None
+
+
+def _first_claude(path: str, agent: pwd.struct_passwd) -> Path | None:
+    """The `claude` that a PATH search starts, or None when there is none or the evidence cannot say."""
+    for entry in path.split(":"):
+        if not os.path.isabs(entry):           # depends on the pane's working folder
+            return None
+        candidate = Path(entry) / "claude"
+        if (runs := agent_can_run(candidate, agent)) is not False:     # an unknown one hides every later copy
+            return candidate if runs else None
+    return None
+
+
+def _disk_version(launcher: Path) -> tuple[str | None, str | None]:
+    """(version, source) from what is on disk, or (None, None)."""
+    try:
+        target = launcher.resolve(strict=True)
+        if target.parent.name == "versions" and target.parent.parent.name == "claude" and _is_version(target.name):
+            return target.name, "native"
+        version = _npm(launcher)
+    except (OSError, ValueError, RuntimeError):
+        return None, None
+    return version, "npm" if version else None
+
+
+def _is_the_controllers(launched: Path, controller_binary: str | None) -> bool:
+    """True for the same native file. A script can start another program for another user."""
+    if not controller_binary:
+        return False
+    try:
+        if not os.path.samefile(launched, controller_binary):
+            return False
+        with launched.open("rb") as stream:
+            return stream.read(2) != b"#!"
+    except OSError:
+        return False
+
+
+def _other_copies(home: Path, launched: Path) -> str | None:
+    found = []
+    for prefix in _HOME_PREFIXES:
+        copy = home / prefix / "bin" / "claude"
+        try:
+            info = os.stat(copy)
+            if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111 or os.path.samefile(copy, launched):
+                continue
+        except OSError:                        # absent or unreadable: nothing to claim
+            continue
+        found.append(f"{copy} (version {_disk_version(copy)[0] or 'unknown'})")
+    if not found:
+        return None
+    return f"The agent user's home has a different Claude Code: {', '.join(found)}. A launch does not start it."
+
+
+def read_launched_claude(home: Path, agent_user: str, tmux: str | None, controller_binary: str | None,
+                         controller_version: str | None) -> LaunchedClaude:
+    """The Claude Code that an agent launch starts, or unknown. It never raises and never executes."""
+    proof = proven_launch(tmux, agent_user)
+    if proof is None:
+        return LaunchedClaude(None, None, None, UNPROVEN, None)
+    launched = _first_claude(*proof)
+    if launched is None:
+        return LaunchedClaude(None, None, None, UNKNOWN, None)
+    version, source = _disk_version(launched)
+    if version is None and _is_version(controller_version) and _is_the_controllers(launched, controller_binary):
+        version, source = controller_version, "controller"
+    return LaunchedClaude(str(launched), version, source, None if version else UNKNOWN, _other_copies(home, launched))
