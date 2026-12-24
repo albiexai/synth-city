@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 
 from sqlalchemy import String, and_, cast, exists, func, literal, or_, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -1635,13 +1636,17 @@ class GithubDispatchService:
                 continue
             try:
                 leader = self._leader_slot(preset_slots, preset.leader_slot_id if preset else None)
-                leader_member = (
-                    await self._slot_member(db, leader.id) if leader is not None else None
-                )
                 from app.models.database import MailExternalActor
                 from app.services.agent_team_supervisor_service import supervisor_address
-                supervisor = await db.get(MailExternalActor, preset.supervisor_actor_id) \
-                    if preset is not None and preset.supervisor_actor_id is not None else None
+                try:
+                    leader_member = await self._slot_member(db, leader.id) if leader is not None else None
+                    supervisor = await db.get(MailExternalActor, preset.supervisor_actor_id) \
+                        if preset is not None and preset.supervisor_actor_id is not None else None
+                    predecessor = await milestone_predecessor(db, scope, item)
+                except SQLAlchemyError as error:
+                    await recover_session(db, error, discard=True)
+                    await self._require_stored_assignment(db, item, prepared_identity, error)
+                    raise  # An earlier call stored the Mail: the item is started and keeps its lease.
                 brief = self._dispatch_brief(
                     item,
                     scope,
@@ -1652,7 +1657,7 @@ class GithubDispatchService:
                     leader_member=leader_member,
                     supervisor=supervisor_address(supervisor),
                     issue_details=issue_details_by_number.get(item.issue_number),
-                    previous_milestone_item=await milestone_predecessor(db, scope, item),
+                    previous_milestone_item=predecessor,
                 )
                 # Without a stored Mail nothing is launched: it raises BriefNotStored.
                 await self.store_assignment(
@@ -2314,13 +2319,13 @@ class GithubDispatchService:
         from app.models.schemas import MailMessageCreate
         from app.services.agent_mail_service import agent_mail_service
 
-        delivery_key = f"dispatch-brief:{item.id}:{item.dispatch_nonce}"
-        if await self._assignment_stored(db, item, identity, delivery_key):
-            return
-        owner_slot = next((slot for slot in preset_slots if slot.id == owner_slot_id), None)
-        if owner_slot is None:
-            raise BriefNotStored(f"Owner slot {owner_slot_id} is unavailable")
+        sent = False
         try:
+            if await self._assignment_stored(db, item, identity):
+                return
+            owner_slot = next((slot for slot in preset_slots if slot.id == owner_slot_id), None)
+            if owner_slot is None:
+                raise BriefNotStored(f"Owner slot {owner_slot_id} is unavailable")
             member_id = (await agent_mail_service.get_or_create_slot_member(db, owner_slot)).id
             # This commits the member row and then takes the item's writer lock. It must come before the Mail:
             # SQLite commits a savepoint that opened its transaction, so the Mail alone would become visible.
@@ -2343,18 +2348,17 @@ class GithubDispatchService:
                         "scope_id": item.scope_id,
                     },
                 ),
-                delivery_key=delivery_key,
+                delivery_key=self._brief_key(item),
                 commit=False,
             )
             item.brief_message_id = message.id
+            sent = True
             await db.commit()
         except Exception as error:
             await recover_session(db, error, discard=True)
-            # The error can come after the commit. The row knows: both facts are in it, or neither.
-            if not await self._assignment_stored(db, item, identity, delivery_key):
-                # The type only: a database error quotes the brief, and the brief holds the lease token.
-                logger.warning("assignment_not_stored item_id=%s error_type=%s", item.id, type(error).__name__)
-                raise BriefNotStored("The assignment Mail was not stored") from None
+            await self._require_stored_assignment(db, item, identity, error)
+            if not sent:
+                return  # An earlier call stored the Mail and woke the owner.
         try:
             await agent_mail_service.auto_nudge_members(
                 db,
@@ -2373,16 +2377,30 @@ class GithubDispatchService:
             await recover_session(db, error)
             logger.warning("assignment_wake_failed item_id=%s error_type=%s", item.id, type(error).__name__)
 
-    async def _assignment_stored(
-        self, db: AsyncSession, item: GithubWorkItem, identity: tuple, delivery_key: str,
-    ) -> bool:
+    async def _require_stored_assignment(
+        self, db: AsyncSession, item: GithubWorkItem, identity: tuple, error: Exception,
+    ) -> None:
+        """After ``error`` and the rollback, the row decides: both facts are in it, or neither.
+
+        Raises BriefNotStored for a proven absence. An error of this read itself propagates: the outcome is unknown.
+        """
+        if not await self._assignment_stored(db, item, identity):
+            # The type only: a database error quotes the brief, and the brief holds the lease token.
+            logger.warning("assignment_not_stored item_id=%s error_type=%s", item.id, type(error).__name__)
+            raise BriefNotStored("The assignment Mail was not stored") from None
+
+    @staticmethod
+    def _brief_key(item: GithubWorkItem) -> str:
+        return f"dispatch-brief:{item.id}:{item.dispatch_nonce}"
+
+    async def _assignment_stored(self, db: AsyncSession, item: GithubWorkItem, identity: tuple) -> bool:
         await db.refresh(item)
         return (
             _item_identity(item) == identity
             and item.first_brief_at is not None
             and item.brief_message_id is not None
             and await db.scalar(select(MailMessage.delivery_key).where(MailMessage.id == item.brief_message_id))
-            == delivery_key
+            == self._brief_key(item)
         )
 
     async def _session_ambiguity_note(

@@ -13,6 +13,7 @@ from app.models.database import (
 )
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
+from app.services import github_watcher_service as watcher
 from app.services.github_dispatch_service import BriefNotStored, _item_identity, github_dispatch_service
 from app.services.github_watcher_service import defer_milestone_exit, github_watcher_service
 from app.services.github_workspace_service import github_workspace_service
@@ -23,6 +24,12 @@ from tests.agent_teams.test_github_dispatch_service import (  # noqa: F401  (two
 from tests.agent_teams.test_github_watcher_service import _FakeClient, _milestone_issue
 
 pytestmark = [pytest.mark.invariant, pytest.mark.asyncio]
+
+
+READS = pytest.mark.parametrize("owner, name", [
+    pytest.param(github_dispatch_service, "_assignment_stored", id="first-read"),
+    pytest.param(watcher, "milestone_predecessor", id="brief-read"),
+])
 
 
 class ControllerStopped(BaseException):
@@ -68,6 +75,17 @@ async def factory(tmp_path, monkeypatch):
                 return SimpleNamespace(item=item, lease=lease, mails=mails)
 
         yield SimpleNamespace(maker=maker, ids=ids, poll=poll, seen=seen, launcher=launcher, wake=wake)
+
+
+def _fail_first(monkeypatch, owner, name, error):
+    original, errors = getattr(owner, name), [error]
+
+    async def call(*args, **kwargs):
+        if errors:
+            raise errors.pop()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, call)
 
 
 def _fail_store_commit(monkeypatch, *, committed):
@@ -116,11 +134,15 @@ async def test_mail_and_moment_are_one_commit(factory, monkeypatch):
     assert state.item.unstarted_attempt == state.item.dispatch_attempt == 1
 
 
-@pytest.mark.parametrize("error", [_locked(), RuntimeError("no Mail")], ids=["database", "ordinary"])
-async def test_failed_mail_launches_nothing_and_frees_the_reservation(factory, monkeypatch, error):
-    with monkeypatch.context() as patch:
-        patch.setattr(agent_mail_service, "send_message", AsyncMock(side_effect=error))
-        await factory.poll()  # the launcher would report success for the reusable pane
+@pytest.mark.parametrize("owner, name, error", [
+    pytest.param(agent_mail_service, "send_message", _locked(), id="database"),
+    pytest.param(agent_mail_service, "send_message", RuntimeError("no Mail"), id="ordinary"),
+    pytest.param(github_dispatch_service, "_assignment_stored", _locked(), id="first-read"),
+    pytest.param(watcher, "milestone_predecessor", _locked(), id="brief-read"),
+])
+async def test_failed_mail_launches_nothing_and_frees_the_reservation(factory, monkeypatch, owner, name, error):
+    _fail_first(monkeypatch, owner, name, error)
+    await factory.poll()  # the launcher would report success for the reusable pane
     state = await factory.seen()
     _assert_not_started(state)
     assert (state.item.dispatch_status, state.item.pending_reason) == ("pending", "brief_not_stored")
@@ -135,6 +157,42 @@ async def test_failed_mail_launches_nothing_and_frees_the_reservation(factory, m
     assert (state.item.dispatch_status, state.item.pending_reason) == ("dispatched", None)
     assert state.item.dispatch_nonce == nonce
     factory.launcher.assert_awaited_once()
+
+
+@READS
+async def test_unreadable_outcome_stays_uncertain(factory, monkeypatch, owner, name):
+    _fail_first(monkeypatch, owner, name, _locked())
+    _fail_first(monkeypatch, github_dispatch_service, "_assignment_stored", _locked())  # the reread
+    with pytest.raises(OperationalError):
+        await factory.poll()
+    await factory.poll()
+    state = await factory.seen()
+    _assert_not_started(state)
+    assert (state.item.dispatch_status, state.item.escalation_reason) == ("escalated", "launch_outcome_unknown")
+    assert state.lease is not None
+    factory.launcher.assert_not_awaited()
+
+
+@READS
+async def test_failed_read_keeps_an_assignment_that_was_stored_before(factory, monkeypatch, owner, name):
+    await factory.poll()
+    before = await factory.seen()
+    async with factory.maker() as db:
+        (await db.get(GithubWorkItem, factory.ids.item)).dispatch_status = "pending"
+        await db.commit()
+    _fail_first(monkeypatch, owner, name, _locked())
+    if owner is watcher:  # without its brief this attempt cannot be launched again
+        with pytest.raises(OperationalError):
+            await factory.poll()
+    else:
+        await factory.poll()
+    after = await factory.seen()
+    _assert_started(after)
+    assert after.item.first_brief_at == before.item.first_brief_at
+    assert after.lease.lease_token == before.lease.lease_token
+    assert after.item.dispatch_status == ("escalated" if owner is watcher else "dispatched")
+    prompts = [call.kwargs.get("nudge_prompt", "") for call in factory.wake.await_args_list]
+    assert sum("execute that assignment now" in prompt for prompt in prompts) == 1  # the other one is the escalation
 
 
 @pytest.mark.parametrize("committed", [False, True])
