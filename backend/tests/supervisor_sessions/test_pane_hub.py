@@ -686,6 +686,60 @@ async def test_refused_stream_folder_keeps_the_attach_and_says_why(harness, layo
     assert await receive(watcher) == {"type": "ping"}
 
 
+async def _refused_viewer(harness, layout):
+    """Attach one viewer while the stream folder is refused, then remove the folder as an admin does."""
+    layout.supervisor_stream_dir.mkdir(mode=0o700)
+    layout.supervisor_stream_dir.chmod(0o755)
+    viewer = await harness.hub.subscribe("refused")
+    layout.supervisor_stream_dir.rmdir()
+    return viewer
+
+
+@pytest.mark.parametrize("failure", ["replace_pipe", "snapshot", "snapshot_too_large"])
+async def test_failed_pipe_with_a_viewer_leaves_no_half_open_stream(harness, layout, monkeypatch, failure):
+    first = await _refused_viewer(harness, layout)
+    with monkeypatch.context() as patch:
+        if failure == "snapshot_too_large":
+            patch.setattr(harness.tmux, "screen", b"x" * pane_hub.SUBSCRIBER_BYTES)
+            await harness.hub.subscribe("second")
+        else:
+            real = getattr(pane_hub._Pane, failure)
+
+            async def cancelled(pane, *args):
+                # tmux can finish the command before the cancellation arrives.
+                await real(pane, *args)
+                raise asyncio.CancelledError
+
+            patch.setattr(pane_hub._Pane, failure, cancelled)
+            with pytest.raises(asyncio.CancelledError):
+                await harness.hub.subscribe("second")
+    assert not harness.tmux.piped and not list(layout.supervisor_stream_dir.iterdir())
+    third = await harness.hub.subscribe("third")
+    assert b"fixture screen" in await receive(third)
+    harness.tmux.emit(b"new output")
+    assert await receive(third) == b"new output"
+    assert first in harness.hub._subscribers.values()
+
+
+@pytest.mark.parametrize("unread", [False, True])
+async def test_existing_viewers_are_told_when_output_returns(harness, layout, monkeypatch, unread):
+    first = await _refused_viewer(harness, layout)
+    if unread:
+        # The first viewer has read nothing, so its queue has no room for one more screen.
+        monkeypatch.setattr(pane_hub, "SUBSCRIBER_BYTES", first._pending_bytes + 20)
+    else:
+        assert b"fixture screen" in await receive(first)
+        assert await receive(first) == {"type": "output_unavailable", "reason": "stream_folder_refused"}
+    harness.tmux.screen = b"screen after the fix\n"
+    second = await harness.hub.subscribe("second")
+    assert await receive(first) == {"type": "output_available"}
+    assert b"screen after the fix" in await receive(first)
+    assert b"screen after the fix" in await receive(second)
+    harness.tmux.emit(b"new output")
+    for viewer in (first, second):
+        assert await receive(viewer) == b"new output"
+
+
 async def test_closed_output_pipe_tells_subscribers_once(harness):
     first = await harness.hub.subscribe("first")
     assert b"fixture screen" in await receive(first)
