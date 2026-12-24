@@ -2,7 +2,7 @@
 """Split an issue into parts with the gh CLI. The default is a dry run: it runs only read commands.
 
 With --execute it files each part that is not yet filed, removes the ready label from the original and comments the
-list of parts. It never closes the original and never ends its work item: it prints the end-stopped command to run
+list of parts. It never closes the original and never ends its work item: it prints the end-stopped request to send
 once a part's pull request has merged. The script holds no token. Exit code: 0 ok, 1 attention, 2 error.
 """
 from __future__ import annotations
@@ -209,10 +209,10 @@ def split(plan, args, runner, redact, out):
             "expected_scope_revision": stop.get("revision", "<EXPECTED_SCOPE_REVISION>"), "outcome": "superseded",
             "superseding_pr_number": "<SUPERSEDING_PR_NUMBER>", "reason": f"Superseded by the split of #{n}"}
     out("The helper does not end the original item. After a part's pull request has merged, run this yourself.")
-    out("Replace each <PLACEHOLDER>, and remove its quotes where it stands for a number. The operator token stays in the environment.")
-    out(f"curl -sS -X POST \"$SYNTH_CITY_URL/api/v1/agent-teams/presets/{stop.get('preset', '<PRESET_ID>')}/work-items/"
-        f"{stop.get('item', '<ITEM_ID>')}/end-stopped\" -H \"x-synth-city-operator-token: ${common.OPERATOR_ENV}\" "
-        f"-H \"content-type: application/json\" -d '{json.dumps(data, separators=(',', ':'))}'")
+    out("Replace each <PLACEHOLDER>, and remove its quotes where it stands for a number. A managed Supervisor sends it from its")
+    out("pane with `python -m mcp_shim.supervisor_api` and the body in a file (--json). Otherwise an admin of the factory sends it.")
+    out(f"POST /api/v1/agent-teams/presets/{stop.get('preset', '<PRESET_ID>')}/work-items/{stop.get('item', '<ITEM_ID>')}/end-stopped")
+    out(json.dumps(data, separators=(",", ":")))
     return 0 if complete else 1
 
 

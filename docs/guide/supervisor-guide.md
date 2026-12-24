@@ -32,7 +32,7 @@ Follow these rules in every step of this guide.
 
 | Secret | How a script reads it |
 |---|---|
-| Operator token | From the environment variable `SYNTH_CITY_OPERATOR_TOKEN`, or from a hidden prompt when you give `--prompt-operator-token`. A terminal that cannot hide the input is an error. |
+| Operator token | Only from a hidden prompt, when a person gives `--prompt-operator-token`. A terminal that cannot hide the input is an error. A Supervisor never uses this token, and no script sends `SYNTH_CITY_OPERATOR_TOKEN` from the environment. |
 | Supervisor token | From a file that you name with `--supervisor-token-file`. The file must be a regular file, owned by you, with mode 600. A link is refused. |
 | GitHub access | From the `gh` CLI login of the user who runs the script. The scripts never read or print it. |
 
@@ -43,17 +43,21 @@ A script sends the operator token only in the header `x-synth-city-operator-toke
 Run a check-in every 15 to 30 minutes during a campaign.
 
 ```sh
-export SYNTH_CITY_OPERATOR_TOKEN=...   # from your own secret store; do not type it in a shared shell
+# An external Supervisor
 python3 -B scripts/supervisor/checkin.py --preset PRESET_ID \
   --supervisor-token-file /path/to/supervisor-token
+# A managed Supervisor, in its own pane
+python3 -B scripts/supervisor/checkin.py --preset PRESET_ID --base-url http://127.0.0.1:PORT
 ```
+
+The script uses the authority that the Supervisor already has, on its own team. A managed Supervisor needs no token: its pane holds the session id `SYNTH_CITY_SUPERVISOR_SESSION_ID`, and the controller checks the pane itself. Give the base URL with the address `127.0.0.1`: the controller refuses `localhost` from a pane. When you also give a token file, the script uses only the file. In a pane that is older than a switch to "sign-in off", the inbox step is skipped.
 
 | Option | Meaning |
 |---|---|
 | `--preset` | The team preset id. Required. |
 | `--base-url` | The product address. The default is `http://127.0.0.1:8000`. |
-| `--supervisor-token-file` | The token file for the supervisor inbox. Without it the inbox step is skipped. |
-| `--prompt-operator-token` | Ask for the operator token with hidden input. |
+| `--supervisor-token-file` | The token file of an external Supervisor, for the summary and the inbox. Without it, and outside a managed Supervisor's pane, the inbox step is skipped. |
+| `--prompt-operator-token` | For a person: ask for the operator token with hidden input. Every step but the inbox then uses it. |
 | `--since-id` | Show inbox messages above this id. Start at 0. Use the id from the last run only when that run printed `highest inbox id:` (see [Keep the inbox cursor](#keep-the-inbox-cursor)). |
 | `--idle-minutes` | Report a member that is idle longer than this. The default is 20. |
 
@@ -61,7 +65,18 @@ The script sends only GET requests and writes no file. The product's activity an
 
 ### The steps
 
-Each step prints one line that starts with `ok`, `attention` or `error`. One failed step does not stop the others. An answer that lacks a field that the step needs is an `error`, never an `ok`.
+Each step prints one line that starts with `ok`, `attention`, `error` or `not available`. One failed step does not stop the others. An answer that lacks a field that the step needs is an `error`, never an `ok`.
+
+When the factory requires sign-in, a Supervisor cannot read every step:
+
+| Step | External Supervisor | Managed Supervisor |
+|---|---|---|
+| `health` | Only whether the controller is running (`GET /health`) | The same |
+| `summary`, `inbox` | Yes | Yes |
+| `activity` | `not available` | Yes |
+| `overview` | `not available`; the summary lists what needs attention in the team | The same |
+
+`not available: STEP` is not an error and does not change the exit code. Without any authority the `summary` step is an error, so a check-in that saw nothing never passes. Another team's summary is an error too.
 
 | Step | Route | Attention means |
 |---|---|---|
@@ -185,9 +200,9 @@ The plan file is JSON of up to 65536 bytes.
 | `original` | The issue number to split. It must be open. |
 | `milestone` | The milestone for the parts. Optional when the original has one. |
 | `parts` | One to ten objects with `title`, `body`, `lane` (a label) and `priority` (1 to 999). |
-| `end_stopped` | Optional: `preset`, `item`, `generation` (64 hex characters or null) and `revision`. They fill in the printed command. |
+| `end_stopped` | Optional: `preset`, `item`, `generation` (64 hex characters or null) and `revision`. They fill in the printed request. |
 
-With `--execute` the helper files each part that is not yet filed, with a hidden marker so that a second run never files it twice. It removes the ready label from the original and comments the list of parts. It never closes the original and never ends its work item. It prints the `end-stopped` command to run later. The exit code is `0` for success, `1` when the scan of existing issues was incomplete, and `2` for an error.
+With `--execute` the helper files each part that is not yet filed, with a hidden marker so that a second run never files it twice. It removes the ready label from the original and comments the list of parts. It never closes the original and never ends its work item. It prints the `end-stopped` request to send later, without a credential. A managed Supervisor sends it from its pane with `python -m mcp_shim.supervisor_api` (in `backend/`). Otherwise an admin sends it. The exit code is `0` for success, `1` when the scan of existing issues was incomplete, and `2` for an error.
 
 Follow these rules for splits:
 
