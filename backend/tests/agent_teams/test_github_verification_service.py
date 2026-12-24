@@ -1790,7 +1790,7 @@ async def _assert_verification_poll_closes_only_a_committed_auto_code_delivery(d
         merged_at="2026-11-26T07:00:00Z" if pull_merged else None, author="fixture-factory[bot]")
     pull.update(merged=pull_merged, merge_commit_sha=merge_sha, draft=False)
     client = _Client(pull=pull)
-    client.get_issue = AsyncMock(return_value={"number": 1, "state": issue_state, "labels": []})
+    client.get_issue = AsyncMock(return_value={"number": 1, "state": issue_state, "state_reason": None, "labels": []})
     client.list_issue_comments = AsyncMock(return_value=[])
 
     async def assert_committed(*args):
@@ -3382,7 +3382,7 @@ async def _assert_auto_merge_success_sets_merged_and_budget_timestamp(db, dispat
     client = _Client(
         check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}]
     )
-    client.get_issue = AsyncMock(return_value={"number": 1, "state": "open", "labels": []})
+    client.get_issue = AsyncMock(return_value={"number": 1, "state": "open", "state_reason": None, "labels": []})
     client.list_issue_comments = AsyncMock(return_value=[])
     client.create_issue_comment = AsyncMock()
     client.close_issue = AsyncMock()
