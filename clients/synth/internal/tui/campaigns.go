@@ -49,7 +49,7 @@ func (p *campaignPanel) stop() {
 }
 
 // paged says the panel draws the pane page: one campaign with a reading, or
-// several, each with its tab. One team that was never read stays in the list.
+// several, each with its tab. One team that was never read has no page.
 func (p *campaignPanel) paged() bool {
 	return len(p.rows) > 1 || len(p.rows) == 1 && p.rows[0].Status != ""
 }
