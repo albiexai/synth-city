@@ -5,7 +5,8 @@ import {
 } from './authHeaders'
 import { API_BASE_URL } from './constants'
 import {
-  clearUserSession, getUserSession, isStopped, maySend, sessionAnswered, sessionToRevoke, setUserSession, stopPage,
+  cancelRemember, clearUserSession, getUserSession, isStopped, type Kept, maySend, rememberUserSession, sessionAnswered,
+  sessionToRevoke, setUserSession, stopPage,
 } from './pageCredential'
 
 export { clearUserSession, getUserSession, setUserSession } from './pageCredential'
@@ -60,6 +61,13 @@ let signinRedirectSent = false
 export function signedIn(session: string): void {
   if (!setUserSession(session)) discardSession(session)
   signinRedirectSent = false
+}
+
+/** The same for all tabs of this browser (#2958). A session that this page does not take is ended at once. */
+export async function signedInForAllTabs(session: string): Promise<Kept> {
+  const kept = signingOut ? 'unused' : await rememberUserSession(session)
+  if (kept === 'unused' || kept === 'blocked') discardSession(session)
+  return kept
 }
 
 /**
@@ -493,6 +501,7 @@ async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => P
  * end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds.
  */
 export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession): Promise<void> {
+  cancelRemember()
   const session = getUserSession() ?? sessionToRevoke()
   if (!session) return
   signingOut = true

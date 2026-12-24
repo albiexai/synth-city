@@ -9,7 +9,7 @@ type Own = { session: string | null; key: string | null; ask: string | null }
 const ENTRIES = { session: PRODUCT_STORAGE_KEYS.userSession, key: PRODUCT_STORAGE_KEYS.operator, ask: PRODUCT_STORAGE_KEYS.askFirst }
 const NAMES = Object.keys(ENTRIES) as (keyof Own)[]
 const isEmpty = (own: Own) => NAMES.every((name) => own[name] === null)
-/** The session that all tabs of this browser share (localStorage). Nothing stores one yet; that comes with the choice to stay signed in. */
+/** The session that all tabs of this browser share (localStorage). Only `keep` stores one. */
 const REMEMBERED_KEY = PRODUCT_STORAGE_KEYS.rememberedSession
 const LOCK_WAIT_MS = 5_000
 
@@ -26,6 +26,7 @@ const START = {
   // Undefined: the browser never let this page read it.
   lastSession: undefined as string | null | undefined,
   answered: null as { session: string; ended: boolean } | null,  // The last sign-out. It counts also if the browser kept the entry.
+  waiting: null as AbortController | null,  // A sign-in for all tabs that waits for the lock.
 }
 let my = { ...START }
 /** Only for tests: what loading the page does to this module. */
@@ -39,11 +40,19 @@ function become(page: Page): void {
   my.page = page
   for (const listener of listeners) listener()
 }
-const block = () => become({ state: 'blocked' })
+/** A sign-in for all tabs that still waits for the lock is not wanted any more. */
+export const cancelRemember = () => my.waiting?.abort()
+function block(): void {
+  cancelRemember()
+  become({ state: 'blocked' })
+}
 export const isBlocked = () => my.page.state === 'blocked'
 
 /** From now on the page sends nothing: it is about to load again. */
-export function stopPage(): void { my.stopped = true }
+export function stopPage(): void {
+  my.stopped = true
+  cancelRemember()
+}
 export const isStopped = () => my.stopped
 export const maySend = () => !my.stopped && !isBlocked()
 /** A page that the browser restores has its old memory, so it loads again. A blocked one stays blocked. */
@@ -97,8 +106,8 @@ function endLive(name: 'session' | 'key'): boolean {
   return cleared
 }
 
-/** The one way a decided page changes its own entries. It never loads the page. False: the page is blocked. */
-function change(next: Partial<Own>): boolean {
+/** The one way a decided page changes its own entries, and with them whom it shares. It never loads the page. False: the page is blocked. */
+function change(next: Partial<Own>, remembered?: string): boolean {
   const { page } = my
   if (page.state !== 'decided') return false
   const own = { ...page.own, ...next }
@@ -110,7 +119,7 @@ function change(next: Partial<Own>): boolean {
   } catch { block(); return false }
   const now = readOwn()
   if (!now || NAMES.some((name) => now[name] !== own[name])) { block(); return false }
-  become({ ...page, own })
+  become({ ...page, own, remembered: remembered ?? page.remembered })
   return true
 }
 
@@ -167,30 +176,92 @@ export function rememberedChanged(): boolean {
 
 /** Store the session a sign-in returned, in this tab. False: the page is blocked, and the caller ends the session. */
 export function setUserSession(token: string): boolean {
+  cancelRemember()
   if (my.page.state !== 'live') return change({ session: token })
   my.lastSession = token  // The browser may refuse the next read.
   changeLive('session', token)
   return true
 }
 
-/**
- * Remove the remembered session if it still is `session`: another tab may have signed in again. Answers whether it has
- * certainly gone. A tab that holds the lock for more than five seconds makes that uncertain; it is then removed later.
- */
+/** Remove the remembered session if it still is `session`: another tab may have signed in again. Answers whether it has certainly gone. */
+function forgetNow(session: string): boolean {
+  try {
+    if (readRemembered() === session) window.localStorage.removeItem(REMEMBERED_KEY)
+  } catch { /* The next line sees it. */ }
+  const now = readRemembered()
+  return now !== undefined && now !== session
+}
+// One tab at a time changes the remembered session. Without locks (plain HTTP) it happens at once and in one step.
+const sharedLock = () => navigator.locks as LockManager | undefined
+
+/** The same in the shared lock. A tab that holds it for more than five seconds makes that uncertain; it is then removed later. */
 async function forgetRemembered(session: string): Promise<boolean> {
-  const forget = () => {
-    try {
-      if (readRemembered() === session) window.localStorage.removeItem(REMEMBERED_KEY)
-    } catch { /* The next line sees it. */ }
-    const now = readRemembered()
-    return now !== undefined && now !== session
-  }
-  // One tab at a time. Without locks (plain HTTP) it happens at once and in one step.
-  const locks = navigator.locks as LockManager | undefined
+  const forget = () => forgetNow(session)
+  const locks = sharedLock()
   const removed = locks ? locks.request(REMEMBERED_KEY, forget).catch(() => false) : forget()
   let timer: ReturnType<typeof setTimeout> | undefined
   const late = new Promise<boolean>((resolve) => { timer = setTimeout(resolve, LOCK_WAIT_MS, false) })
   return Promise.race([removed, late]).finally(() => clearTimeout(timer))
+}
+
+/** What became of a session for all tabs. The caller ends one that is 'unused' or 'blocked': then the page has not taken it. */
+export type Kept = 'remembered' | 'tab' | 'unused' | 'blocked'
+
+function keepInTab(token: string): Kept {
+  clearKey()
+  return setUserSession(token) ? 'tab' : 'blocked'
+}
+/**
+ * In the shared lock and in one step. The mark is written first and removed last, so that a page that stops in between asks
+ * when it is loaded again, and never takes the earlier remembered session by itself.
+ */
+function keep(token: string): Kept {
+  if (my.page.state !== 'decided' || my.page.remembered === undefined) return keepInTab(token)
+  if (!change({ session: null, key: null, ask: '1' })) return 'blocked'
+  let accepted = true
+  try { window.localStorage.setItem(REMEMBERED_KEY, token) } catch { accepted = false }
+  const now = readRemembered()
+  if (now !== undefined && now !== token) return keepInTab(token)
+  if (now === token && change({ ask: null }, token)) return 'remembered'
+  block()
+  if (accepted) forgetNow(token)
+  return 'blocked'
+}
+/** Store the session of a sign-in for all tabs. It waits for the lock as long as it takes, or until something else happens here. */
+export async function rememberUserSession(token: string): Promise<Kept> {
+  cancelRemember()
+  if (!maySend()) return 'unused'
+  const { signal } = my.waiting = new AbortController()
+  const once = (work: (token: string) => Kept) => {
+    if (signal.aborted) return 'unused'
+    // A page that blocks from here on can still end this session.
+    Object.assign(my, { waiting: null, lastSession: token, answered: null })
+    const kept = work(token)
+    if (kept !== 'blocked') my.stopped = true  // The page loads as the new person. Until then it sends nothing.
+    return kept
+  }
+  // The browser may refuse the lock itself: then nothing is stored for all tabs.
+  return sharedLock()?.request(REMEMBERED_KEY, { signal }, () => once(keep)).catch(() => once(keepInTab)) ?? once(keep)
+}
+
+/** This tab's own credential has ended, so it asks before it uses the remembered session. */
+const asks = () => my.page.state === 'decided' && !my.stopped && !my.page.own.session && !my.page.own.key && my.page.own.ask !== null
+/** The remembered session this tab can ask about. Null also when the browser refuses to say. */
+export const sessionToOffer = () => (asks() && readRemembered()) || null
+/** The person goes on as `session`. False: it is another one by now, so the page asks again, or the page is blocked. */
+export function continueWith(session: string): boolean {
+  if (!asks()) return false
+  const now = readRemembered()
+  if (now === session) return change({ ask: null }, session)
+  if (now === undefined) block()
+  else become(my.page)
+  return false
+}
+/** The factory refused the session this tab asks about, so it is not offered again. */
+export async function dropOffer(session: string): Promise<void> {
+  const gone = await forgetRemembered(session)
+  if (!gone && asks()) block()
+  else become(my.page)
 }
 
 /** Clear the session this page uses: at once for this page, and then for the browser if it was the remembered one. */
@@ -209,8 +280,14 @@ export async function clearUserSession(): Promise<void> {
 }
 
 /** Both answer whether the key has changed. */
-export const setKey = (key: string) => my.page.state === 'live' ? changeLive('key', key) : change({ key })
-export const clearKey = () => my.page.state === 'live' ? endLive('key') : getKey() !== null && change({ key: null, ask: '1' })
+export function setKey(key: string): boolean {
+  cancelRemember()
+  return my.page.state === 'live' ? changeLive('key', key) : change({ key })
+}
+export function clearKey(): boolean {
+  cancelRemember()
+  return my.page.state === 'live' ? endLive('key') : getKey() !== null && change({ key: null, ask: '1' })
+}
 
 /** What the factory said about the session that this page last used. */
 export function sessionAnswered(session: string, ended: boolean): void {
