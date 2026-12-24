@@ -1,8 +1,8 @@
 """Operator write attribution and the Director-action boundary.
 
 The operator key stays the authority for the write. ``via`` is attribution: ``mail_tool`` is a fact the server derives from a
-validated Mail session; ``ui`` and ``api`` are labels from the browser's Origin header and are not proof of who called. A bad
-session token never refuses an otherwise authorized write; the event records it as unattributed with ``session_invalid``.
+validated Mail session; ``ui`` and ``api`` are labels from the browser's Origin header and are not proof of who called. An
+unknown, closed or stale session token refuses an otherwise authorized write (#1292); the event names no session.
 """
 from __future__ import annotations
 
@@ -374,19 +374,22 @@ async def test_a_valid_session_wins_over_the_origin_and_caller_claims_are_never_
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("strict", [True, False])
-@pytest.mark.parametrize("case", ["unknown", "closed", "stale"])
-async def test_a_bad_session_token_never_refuses_the_write_and_is_recorded_as_unattributed(
+@pytest.mark.parametrize("case", ["invalid", "closed", "stale"])
+async def test_a_bad_session_token_refuses_the_write_and_is_recorded_as_unattributed(
         client, db, preset, tmp_path, monkeypatch, case, strict):
     """The attribution rule does not depend on whether Mail enforces capability tokens (review 5930749403, P2)."""
     monkeypatch.setattr(settings, "mail_capability_tokens_required", strict)
     changes = {"closed": {"closed_at": datetime.utcnow()}, "stale": {"mailbox_status": "offline"}}.get(case, {})
     await _session(db, tmp_path, **changes)
-    token = "not-the-token" if case == "unknown" else SESSION_TOKEN
+    token = "not-the-token" if case == "invalid" else SESSION_TOKEN
     response = await _campaign(client, preset, Origin=UI_ORIGIN, **{"X-Synth-City-Session-Token": token})
-    assert response.status_code == 200 and response.json()["backlog_milestone"] == "v4.2"
+    assert (response.status_code, response.json()["detail"]) == (401, f"session_token_{case}")
+    await db.refresh(preset)
+    assert preset.backlog_milestone is None
     (event,) = await _events(db, preset)
     assert (event.via, event.actor_kind, event.actor_session_id, event.actor_member_id) == ("ui", "operator", None, None)
-    assert event.context_snapshot["session_invalid"] is True
+    assert (event.action_outcome, event.sanitized_reason) == ("rejected", f"session_token_{case}")
+    assert event.actor_credential == "emergency_key" and "session_invalid" not in event.context_snapshot
 
 
 @pytest.mark.invariant
@@ -401,20 +404,27 @@ async def test_a_role_bearing_session_is_attributed_only_while_its_pane_is_alive
     monkeypatch.setattr(deps.peer_process, "pane_is_alive", lambda pid, start: pane_alive)
     session = await _session(db, tmp_path, team_slot_id=999, bound_pane_pid=424242, bound_pane_proc_start="fake-start")
     response = await _campaign(client, preset, **{"X-Synth-City-Session-Token": SESSION_TOKEN})
-    assert response.status_code == (403 if expected == "mail_tool" else 200)
+    assert response.status_code == (403 if expected == "mail_tool" else 401)
+    await db.refresh(preset)
+    assert preset.backlog_milestone is None
     (event,) = await _events(db, preset)
     assert event.via == expected
     assert event.actor_session_id == (session.id if expected == "mail_tool" else None)
-    assert bool((event.context_snapshot or {}).get("session_invalid")) is (expected == "api")
+    assert event.sanitized_reason == (MAIL_REFUSAL if expected == "mail_tool" else "session_token_stale")
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_role_bearing_session_without_a_recorded_pane_is_unattributed(client, db, preset, tmp_path):
+async def test_a_role_bearing_session_without_a_recorded_pane_is_refused(client, db, preset, tmp_path, monkeypatch):
+    from app.api.v1 import deps
+    monkeypatch.setattr(deps.peer_process, "pane_is_alive", lambda pid, start: True)  # only the missing record refuses
     await _session(db, tmp_path, team_slot_id=999, bound_pane_pid=None, bound_pane_proc_start=None)
-    await _campaign(client, preset, **{"X-Synth-City-Session-Token": SESSION_TOKEN})
+    response = await _campaign(client, preset, **{"X-Synth-City-Session-Token": SESSION_TOKEN})
+    assert (response.status_code, response.json()["detail"]) == (401, "session_token_stale")
+    await db.refresh(preset)
+    assert preset.backlog_milestone is None
     (event,) = await _events(db, preset)
-    assert (event.via, event.actor_session_id, event.context_snapshot["session_invalid"]) == ("api", None, True)
+    assert (event.via, event.actor_session_id, event.sanitized_reason) == ("api", None, "session_token_stale")
 
 
 @pytest.mark.invariant
@@ -431,11 +441,15 @@ async def test_a_valid_session_is_attributed_under_either_setting(client, db, pr
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_valid_session_does_not_carry_the_invalid_marker(client, db, preset, tmp_path):
-    await _session(db, tmp_path)
-    await _campaign(client, preset, **{"X-Synth-City-Session-Token": SESSION_TOKEN})
+async def test_an_event_from_before_the_refusal_still_shows_its_invalid_marker(client, db, preset):
+    """v4.2 to v4.6 recorded the write as applied, with a flag in its snapshot. Nothing sets the flag now."""
+    await _campaign(client, preset)
     (event,) = await _events(db, preset)
-    assert not (event.context_snapshot or {}).get("session_invalid")
+    assert "session_invalid" not in event.context_snapshot
+    event.context_snapshot = {**event.context_snapshot, "session_invalid": True}
+    await db.commit()
+    (shown,) = (await client.get("/api/v1/factory/audit-events", params={"event_kind": "policy_change"})).json()["items"]
+    assert shown["context_snapshot"]["session_invalid"] is True
 
 
 async def _refusals(db, preset):
@@ -447,21 +461,19 @@ async def _refusals(db, preset):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("token,flagged", [("bad-token", True), (SESSION_TOKEN, False)])
-async def test_the_refusal_observation_keeps_the_bounded_invalid_session_flag(
-        client, db, preset, tmp_path, token, flagged):
-    """A valid Mail session is stopped before business rules; invalid attribution stays advisory."""
+@pytest.mark.parametrize("token,status,reason", [("bad-token", 401, "session_token_invalid"),
+                                                 (SESSION_TOKEN, 403, MAIL_REFUSAL)])
+async def test_a_mail_token_is_refused_before_business_rules(client, db, preset, tmp_path, token, status, reason):
+    """Without the token, this request is refused with ``leader_assignment_required``."""
     session = await _session(db, tmp_path)
     response = await client.patch(f"{PATH}/{preset.id}", json={"autonomy_enabled": True},
                                   headers={"X-Synth-City-Session-Token": token, "Origin": UI_ORIGIN})
-    assert response.status_code == (400 if flagged else 403)
-    reason = "leader_assignment_required" if flagged else MAIL_REFUSAL
-    assert reason in response.text
+    assert response.status_code == status and reason in response.text
     await db.refresh(preset)
     assert preset.autonomy_enabled is not True
     (event,) = await _refusals(db, preset)
-    assert bool((event.context_snapshot or {}).get("session_invalid")) is flagged
-    assert (event.via, event.actor_session_id) == (("ui", None) if flagged else ("mail_tool", session.id))
+    assert (event.via, event.actor_session_id) == (("mail_tool", session.id) if status == 403 else ("ui", None))
+    assert event.sanitized_reason == reason
     assert token not in json.dumps([str(v) for v in (event.context_snapshot, event.before_values, event.after_values)])
 
 

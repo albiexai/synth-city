@@ -17,7 +17,7 @@ With sign-in off, the reads in this table keep their legacy access without a use
 
 A current Agent Mail session uses `X-Synth-City-Session-Token`. With sign-in on, the preset list and team summary also accept a current team-bound Mail session or a bearer credential for an external actor bound as the team's Supervisor. For either agent credential, the preset list is filtered to the caller's team or teams. The agent must have access to the team named by `preset_id`. Each supplied `scope_id` or `work_item_id` in the summary request must resolve to that same team.
 
-Current Mail sessions sent to a human-only write receive 403 `director_action_not_via_mail`, recorded with `via = mail_tool`. Where an action requires typed confirmation, send the exact action or setting name in `confirm`.
+Current Mail sessions sent to a human-only write receive 403 `director_action_not_via_mail`, recorded with `via = mail_tool`. An unknown, closed or stale Mail token on such a write receives 401 `session_token_invalid`, `session_token_closed` or `session_token_stale`. Where an action requires typed confirmation, send the exact action or setting name in `confirm`.
 
 | Route | Access with sign-in configured |
 | --- | --- |

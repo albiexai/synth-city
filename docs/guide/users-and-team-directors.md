@@ -136,6 +136,7 @@ In the browser:
 | `director_action_not_via_mail` | Perform the human action from the signed-in UI or authorized operator path. A Mail session supplies agent authority. |
 | `not_team_member`, `supervisor_actor_not_bound`, `external_actor_send_forbidden` | Check the active team, Director assignment, or Supervisor binding. Select a target in the sender's current scope. |
 | `session_token_required` | Use a current Agent Mail session for the agent action. |
+| `session_token_invalid`, `session_token_closed`, `session_token_stale` | For a person's action, send the request without the Mail token. An agent reconnects Mail. |
 | `operator_global_forbidden` | Choose a broadcast audience within the sender's allowed scope. |
 | `Missing bearer token`, `Invalid bearer token`, `external_agent_mail_rate_limited` | Refresh the tab's Mail identity or ask the operator to check the tool credential. For a rate limit, wait for the requested interval. |
 
