@@ -24,7 +24,7 @@ import { CampaignCIPage } from './features/factory/pages/CampaignCIPage'
 import { InstallationPage } from './features/installation/InstallationPage'
 import { SupervisorPage } from './features/supervisor/SupervisorPage'
 import { NotFoundPage } from './components/shared/NotFoundPage'
-import { SignInPage } from './features/auth/SignInPage'
+import { SignInPage, UnlessBlocked } from './features/auth/SignInPage'
 import { AuthCallbackPage } from './features/auth/AuthCallbackPage'
 import { useSessionGate, useSharedSessionPending } from './features/auth/useSession'
 import { PermissionsProvider } from './features/auth/usePermissions'
@@ -40,6 +40,7 @@ function Pages() { return useSharedSessionPending() ? null : <MainLayout /> }
 
 function App() {
   return (
+    <UnlessBlocked>
     <BrowserRouter>
       {/* #2220 (R3): one place that says what this tab may do; it gates nothing yet. */}
       <PermissionsProvider>
@@ -110,6 +111,7 @@ function App() {
       </ProjectProvider>
       </PermissionsProvider>
     </BrowserRouter>
+    </UnlessBlocked>
   )
 }
 

@@ -33,8 +33,8 @@ export function SessionHeader() {
       // take several seconds, so a tab that closes meanwhile leaves nothing for the next person.
       clearNavStorage()
       recentsCleared()
-      const result = await endSession()
-      if (status?.remembered_sessions || result === 'kept') goAsNewPerson(result === 'ended' ? '/sign-in' : signInPath('/', `signout_${result}`), navigate)
+      await endSession()
+      if (status?.remembered_sessions) goAsNewPerson('/sign-in', navigate)
       refreshCredentials()
     }
     return (

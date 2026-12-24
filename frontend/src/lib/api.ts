@@ -1,12 +1,14 @@
 import { assertBrowserNativeRequest } from '@/features/native-settings/surfaceRegistry'
 import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
 import {
-  carriesBothCredentials, clearUserSession, CREDENTIAL_HEADERS, credentialHeaders, type DirectorCredential, getUserSession,
-  mayBeRemembered, sentCredential, setUserSession,
+  carriesBothCredentials, CREDENTIAL_HEADERS, credentialHeaders, type DirectorCredential, sentCredential,
 } from './authHeaders'
 import { API_BASE_URL } from './constants'
+import {
+  clearUserSession, getUserSession, isStopped, maySend, sessionAnswered, sessionToRevoke, setUserSession, stopPage,
+} from './pageCredential'
 
-export { clearUserSession, getUserSession, setUserSession } from './authHeaders'
+export { clearUserSession, getUserSession, setUserSession } from './pageCredential'
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
@@ -56,7 +58,7 @@ let signinRedirectSent = false
 
 /** Store the session a sign-in returned, and allow the next sign-in redirect (R4). */
 export function signedIn(session: string): void {
-  void setUserSession(session)
+  if (!setUserSession(session)) discardSession(session)
   signinRedirectSent = false
 }
 
@@ -349,6 +351,7 @@ async function signinRequiredRead(response: Response, method: string, sent: Reco
 async function sendWithCredentials(endpoint: string, options?: RequestInit): Promise<Response> {
   // No request starts while this tab signs out (#2202): not with the old session, and not without one.
   if (signingOut) throw new SignedOutError()
+  assertMaySend()
   const work = sendOnce(endpoint, options, sessionGeneration)
   inFlight.add(work)
   try {
@@ -361,7 +364,7 @@ async function sendWithCredentials(endpoint: string, options?: RequestInit): Pro
 async function sendOnce(endpoint: string, options: RequestInit | undefined, generation: number): Promise<Response> {
   // A request sent before a sign-out began belongs to an ended session: its answer no longer acts on this tab's
   // credentials (no stored-key retry, no clearing, no sign-in redirect), whenever it arrives.
-  const ended = () => generation !== sessionGeneration
+  const ended = () => generation !== sessionGeneration || !maySend()
   assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
   const url = `${API_BASE_URL}${endpoint}`
   const method = (options?.method ?? 'GET').toUpperCase()
@@ -394,6 +397,7 @@ async function sendOnce(endpoint: string, options: RequestInit | undefined, gene
       && !signinRedirectSent) {
       signinRedirectSent = true
       await clearUserSession()
+      if (carried?.kind === 'session') sessionAnswered('ended')
       window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
     }
   } else if (response.status === 403) {
@@ -413,13 +417,16 @@ export class SignedOutError extends Error {
     this.name = 'SignedOutError'
   }
 }
+/** #2643: a page that is blocked or about to load again sends nothing. For the requests outside this file too, right before they go. */
+export function assertMaySend(): void {
+  if (!maySend()) throw new SignedOutError()
+}
 /** Sent on this window when a sign-out starts and when it ends. */
 export const SIGNING_OUT_EVENT = 'synth-city:signing-out'
 const SIGNOUT_WAIT_MS = 5_000
 const REVOKE_RETRY_MS = 1_000
 const REVOKE_TIMEOUT_MS = 5_000
 let signingOut = false
-let loadingAgain = false
 let sessionGeneration = 0
 const inFlight = new Set<Promise<Response>>()
 
@@ -429,13 +436,13 @@ export function isSigningOut(): boolean {
 
 /** Whether a sign-out is what stops the requests, and not a page that is about to load again. */
 export function signOutRunning(): boolean {
-  return signingOut && !loadingAgain
+  return signingOut && !isStopped()
 }
 
 /** No request starts any more, and no late answer counts: this page is about to be loaded again (#2643). */
 export function stopSending(): void {
   signingOut = true
-  loadingAgain = true
+  stopPage()
   sessionGeneration++
   window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
 }
@@ -444,16 +451,16 @@ export function stopSending(): void {
 export function resetRequestTracking(): void {
   inFlight.clear()
   signingOut = false
-  loadingAgain = false
   signinRedirectSent = false
 }
 
 /** POST /auth/sign-out with the session being ended. It is the one request a sign-out sends past its own barrier. */
-export function revokeSession(session: string, signal?: AbortSignal): Promise<Response> {
+export function revokeSession(session: string, signal?: AbortSignal, init?: RequestInit): Promise<Response> {
   return fetch(`${API_BASE_URL}auth/sign-out`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...credentialHeaders({ kind: 'session', token: session }) },
     signal,
+    ...init,
   })
 }
 
@@ -476,23 +483,19 @@ async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => P
   }
 }
 
-/** What the factory said about the end of the session: yes, something else, or nothing. 'kept': whatever it said, this
- * browser may still remember the session. */
-export type SignOutResult = 'ended' | 'refused' | 'unreachable' | 'kept'
-
 /**
  * End this tab's session. (1) No request starts from now until the end. (2) The stored session is cleared at once and
  * never restored. (3) Requests already sent are waited for, at most five seconds, so none is answered after the
  * revocation; one still pending then is answered as an ended session's request (see sendOnce). So is the removal of a
- * remembered session, which all tabs lose: within the same five seconds, or the result is 'kept'. (4) The session is
+ * remembered session, which all tabs lose: within the same five seconds, or this page is blocked. (4) The session is
  * revoked: an answer of 2xx, or 401 (it had already ended), or another 4xx is final; a network error, a 5xx or a try
  * that does not answer within five seconds is tried once more after a second. When both tries fail, the tab is still
  * signed out and the server ends the session at its own limit. (5) Whatever happens, requests may start again at the
  * end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds.
  */
-export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession): Promise<SignOutResult> {
-  const session = getUserSession()
-  if (session === null) return 'ended'
+export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession): Promise<void> {
+  const session = getUserSession() ?? sessionToRevoke()
+  if (session === null) return
   signingOut = true
   sessionGeneration++
   window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
@@ -505,17 +508,16 @@ export async function endSession(revoke: (session: string, signal: AbortSignal) 
     ])
     clearTimeout(waited)
     await cleared
-    let result: SignOutResult = 'unreachable'
+    let ended = false
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const response = await revokeAttempt(revoke, session)
-        if (response.ok || response.status === 401) result = 'ended'
-        else if (response.status < 500) result = 'refused'
-        if (result !== 'unreachable') break
+        ended = response.ok || response.status === 401
+        if (response.status < 500) break
       } catch { /* The network failed, or the try did not answer in time: try once more. */ }
       if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, REVOKE_RETRY_MS))
     }
-    return mayBeRemembered(session) ? 'kept' : result
+    sessionAnswered(ended ? 'ended' : 'not confirmed')
   } finally {
     signingOut = false
     window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
@@ -570,20 +572,21 @@ export function apiFetch(endpoint: string, options?: RequestInit): Promise<Respo
  */
 export async function anonymousApiClient<T>(endpoint: string, options?: Pick<RequestInit, 'method' | 'body'>): Promise<T> {
   if (signingOut) throw new SignedOutError()
+  assertMaySend()
   const generation = sessionGeneration
   const response = await fetch(`${API_BASE_URL}${endpoint}`, { ...options, headers: { 'Content-Type': 'application/json' } })
   if (!response.ok) throw await errorFromResponse(response)
   const answer = await response.json()
-  if (options?.method === 'POST' && generation !== sessionGeneration) {
+  if (!maySend() || (options?.method === 'POST' && generation !== sessionGeneration)) {
     discardSession(answer?.session_token)
     throw new SignedOutError()
   }
   return answer
 }
 
-/** End a new session that this tab will not use. One try: if it fails, the session ends at its idle limit. */
+/** End a new session that this tab will not use, also while the page loads again. One try: if it fails, the session ends at its idle limit. */
 export function discardSession(session: unknown): void {
-  if (typeof session === 'string') void revokeSession(session).catch(() => undefined)
+  if (typeof session === 'string') void revokeSession(session, undefined, { keepalive: true }).catch(() => undefined)
 }
 
 export async function apiClient<T>(endpoint: string, options?: RequestInit): Promise<T> {
