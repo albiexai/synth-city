@@ -17,6 +17,7 @@ import threading
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -158,6 +159,9 @@ def _product_supervisor(tmp_path, monkeypatch, url, key, armed):
     for name, value in (("BASE", tmp_path), ("STATE", tmp_path / "state"), ("OPS", tmp_path / "ops"),
                         ("API", url + "/api/v1"), ("freeze_product_execution", lambda: FROZEN)):
         monkeypatch.setattr(module, name, value)
+    # The script names the factory user's session folder outright. A test must never read a real home.
+    monkeypatch.setattr(module, "pathlib", SimpleNamespace(
+        Path=lambda path: tmp_path / "sessions" if str(path).startswith("/home/") else Path(path)))
     for directory in ("state", "ops"):
         (tmp_path / directory).mkdir()
     _settings(tmp_path, key)
