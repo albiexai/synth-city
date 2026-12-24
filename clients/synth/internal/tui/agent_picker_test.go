@@ -34,6 +34,15 @@ func TestAgentPickerScopeAndReturn(t *testing.T) {
 	if v := m.view(); !strings.Contains(v, "> Reviewer") || !strings.Contains(v, "Enter watch") || strings.Contains(v, "Attach failed") {
 		t.Fatal(v)
 	}
+	// The terminal joins its own cleanup errors to the reason.
+	m.Update(agentDetached{m.agents, errors.Join(factory.ErrTerminalRefused, errors.New("cleanup detail"))})
+	if v := m.view(); !strings.Contains(v, "The factory refused this terminal. Open it again.") || strings.Contains(v, "Attach failed") || strings.Contains(v, "cleanup detail") {
+		t.Fatal(v)
+	}
+	m.Update(agentDetached{m.agents, nil})
+	if v := m.view(); strings.Contains(v, "factory refused") {
+		t.Fatal(v)
+	}
 	m.key("esc", epoch)
 	if m.agents != nil || !m.panes.open[paneDetails] || m.selected.work.ID != 611 {
 		t.Fatal("detach lost inspection")
