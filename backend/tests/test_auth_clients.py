@@ -13,6 +13,8 @@ from app import database
 from app.api.v1 import projects
 from app.config import settings
 from app.models.database import AgentTeamPreset, AgentTeamSlot, Base, Project
+from app.models.schemas import MailMessageCreate
+from app.services.agent_mail_service import agent_mail_service
 from app.services.instance_identity import install_factory_instance
 from tests import auth_clients as callers
 from tests.conftest import SIGNIN_OFF_DIR, listed_paths
@@ -22,6 +24,7 @@ pytestmark = pytest.mark.invariant
 API = settings.api_v1_prefix
 TEAMS = f"{API}/agent-teams/presets"
 PROJECTS = f"{API}/projects"
+INBOX = f"{API}/agent-mail/agent/inbox"
 TEAM_ID, SLOT_ID = 7, 70
 # An open read, a member read, an admin read, a team write and an agent route.
 ROUTES = (
@@ -29,7 +32,7 @@ ROUTES = (
     ("GET", f"{API}/users", None),
     ("GET", f"{API}/users/history", None),
     ("PATCH", f"{TEAMS}/{TEAM_ID}", {"description": "changed"}),
-    ("GET", f"{API}/agent-mail/agent/inbox", None),
+    ("GET", INBOX, None),
 )
 
 
@@ -92,6 +95,27 @@ async def test_each_caller_gets_its_own_answers(name, session_maker):
         async with session_maker() as db, CALLERS[name](app, db) as caller:
             answers = [_answer(await caller.request(method, path, json=body)) for method, path, body in ROUTES]
     assert tuple(answers) == ANSWERS[name]
+
+
+async def _send_to_slot(db):
+    """Mail addressed to the slot: its durable member, as the service finds it."""
+    mate = await agent_mail_service.get_or_create_slot_member(db, await db.get_one(AgentTeamSlot, SLOT_ID))
+    request = MailMessageCreate(recipient_member_id=mate.id, body_markdown="For the slot")
+    await agent_mail_service.send_message(db, request, auto_nudge=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent", ("before the agent", "after the agent"))
+async def test_an_agent_reads_the_mail_sent_to_its_slot(sent, session_maker):
+    with callers.gated_app(session_maker) as app:
+        async with session_maker() as db:
+            if sent == "before the agent":
+                await _send_to_slot(db)
+            async with callers.agent(app, db, slot_id=SLOT_ID) as caller:
+                if sent == "after the agent":
+                    await _send_to_slot(db)
+                inbox = (await caller.get(INBOX)).json()
+    assert [message["body_markdown"] for message in inbox["messages"]] == ["For the slot"]
 
 
 @pytest.mark.asyncio
