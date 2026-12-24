@@ -521,6 +521,7 @@ final class FactoryClient {
 
   Future<List<SupervisorSession>> supervisorSessions(Uri origin) async {
     final response = await _request(origin, _supervisorPath);
+    _refuseWithoutSignIn(response);
     try {
       return List.unmodifiable(
         _expect<List<Object?>>(
@@ -539,6 +540,7 @@ final class FactoryClient {
         origin,
         '$_supervisorPath/$id',
         notFound: const SupervisorSessionGone(),
+        check: _refuseWithoutSignIn,
       ),
     );
     if (session.id != id) throw const FactoryReadException();
@@ -555,12 +557,36 @@ final class FactoryClient {
       origin,
       '$_supervisorPath/$id/terminal-ticket',
       query: {'purpose': purpose.name},
+      check: _refuseWithoutSignIn,
     );
     final token = grant['token'];
     if (token is! String || !_grantToken.hasMatch(token)) {
       throw const FactoryReadException();
     }
     return TerminalTicket._(token);
+  }
+
+  static void _refuseWithoutSignIn(FactoryResponse response) {
+    if (response.statusCode == HttpStatus.conflict &&
+        response.detailCode == 'supervisor_sessions_require_signin') {
+      throw const SupervisorNeedsSignIn();
+    }
+  }
+
+  /// The team's Supervisor session: the user's own running one, then a running
+  /// one that the user watches, then the user's own latest ended one.
+  Future<SupervisorSession?> teamSupervisor(Uri origin, int teamId) async {
+    // The controller lists the newest session first.
+    final team = (await supervisorSessions(
+      origin,
+    )).where((s) => s.presetId == teamId);
+    final running = team.where((s) => s.state == SupervisorState.running);
+    bool own(SupervisorSession s) => s.role == SupervisorRole.type;
+    final chosen =
+        running.where(own).firstOrNull ??
+        running.firstOrNull ??
+        team.where(own).firstOrNull;
+    return chosen == null ? null : supervisorSession(origin, chosen.id);
   }
 
   /// Watch a Supervisor. Cancel the subscription when the screen is left.
@@ -618,8 +644,10 @@ final class FactoryClient {
     String path, {
     Map<String, String>? query,
     FactoryReadException? notFound,
+    void Function(FactoryResponse)? check,
   }) async {
     final response = await _request(origin, path, query: query);
+    check?.call(response);
     if (notFound != null && response.statusCode == HttpStatus.notFound) {
       throw notFound;
     }
