@@ -118,6 +118,18 @@ class HarnessChecks(unittest.TestCase):
         self.assertEqual(mask("edit /srv/a/b.txt?\n> 1. Yes, or /help", 80), "edit xxxxxxxxxxxxx\n> 1. Yes, or /help")
         self.assertEqual(mask("\x1b]8;;file:///srv/heron\x1b\\link\x1b]8;;\x1b\\", 80), "link")
 
+    def test_mask_keeps_the_rules_and_the_input_row(self) -> None:
+        rule = "─" * 40
+        for above in ("  /add-dir  Add  a/b/c", "  enter insert · /one/two", "  see ~/private/folder"):
+            screen = f"{above}\n{rule}\n❯ see ~/private/folder\n{rule}\n  ~/private/folder"
+            rows = Mask([])(screen, 40).split("\n")
+            self.assertEqual([rows[1], rows[3]], [rule, rule])
+            self.assertTrue(rows[2].startswith("❯ see xxx"), rows[2])
+            self.assertNotIn("private", "".join(rows))
+        # A rule can carry a page number. A path that wraps without a rule is still hidden on both rows.
+        self.assertEqual(Mask([])("─" * 12 + " 1 / 7\n next /a/b", 18).split("\n")[0], "─" * 12 + " 1 / 7")
+        self.assertNotIn("folder", Mask([])("x /home/some/" + "l" * 27 + "\nfolder/end", 40))
+
     def test_saves_only_inside_the_output_folder(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             outside, out, case_file = Path(root, "outside-80x24.txt"), Path(root, "out"), Path(root, "case.json")
