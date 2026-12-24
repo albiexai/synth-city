@@ -46,6 +46,7 @@ from app.services import campaign_pace_service as pace
 from app.services.campaign_pace_catalog import Submission
 from app.services.mail_redaction import redact_lease_thread
 from app.services.principal import Principal
+from app.services.request_locality import is_local_request
 from app.services.sqlite_busy_retry import SqliteBusyExhausted
 from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
 from app.services.supervisor_ownership import SupervisorOwnershipError, assign_owner, unowned_supervisors
@@ -91,6 +92,7 @@ async def external_actor(
         return await external_agent_mail_service.authenticate_actor(
             db,
             _bearer_token(authorization),
+            local=is_local_request(request),
         )
     except ExternalAgentMailAuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
