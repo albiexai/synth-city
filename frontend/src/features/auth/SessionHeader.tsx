@@ -6,7 +6,7 @@ import { recentsCleared } from '@/components/layout/recentPages'
 import { Button } from '@/components/ui/button'
 import { clearOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { endSession } from '@/lib/api'
-import { refreshCredentials, signInPath, useAuthState } from './useSession'
+import { goAsNewPerson, refreshCredentials, signInPath, useAuthState } from './useSession'
 
 // #2088 (S2-d1): who the header says is using the page (mockup header-states.html). With sign-in off it shows nothing,
 // so today's header is unchanged.
@@ -34,6 +34,7 @@ export function SessionHeader() {
       clearNavStorage()
       recentsCleared()
       await endSession()
+      if (status?.remembered_sessions) goAsNewPerson('/sign-in', navigate)
       refreshCredentials()
     }
     return (
@@ -64,7 +65,7 @@ export function SessionHeader() {
         </span>
         <Button variant="outline" size="sm" aria-label="Forget key" title="Forget the emergency key" className="w-8 shrink-0 gap-1.5 px-0 sm:w-auto sm:px-3" onClick={() => {
           clearOperatorToken()
-          void navigate(signInPath(`${location.pathname}${location.search}${location.hash}`), { replace: true })
+          goAsNewPerson(signInPath(`${location.pathname}${location.search}${location.hash}`), navigate)
           refreshCredentials()
         }}>
           <KeyRound className="h-3.5 w-3.5 sm:hidden" aria-hidden="true" />
