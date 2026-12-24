@@ -66,7 +66,7 @@ export function signedIn(session: string): void {
 /** The same for all tabs of this browser (#2958). A session that this page does not take is ended at once. */
 export async function signedInForAllTabs(session: string): Promise<Kept> {
   const kept = signingOut ? 'unused' : await rememberUserSession(session)
-  if (kept === 'unused' || kept === 'blocked') discardSession(session)
+  if (kept === 'unused' || kept === 'blocked') discardSession(session, kept === 'unused')
   return kept
 }
 
@@ -457,6 +457,7 @@ export function stopSending(): void {
 /** Only for tests: forget requests an earlier test left pending, and any sign-out it left running. */
 export function resetRequestTracking(): void {
   inFlight.clear()
+  signins.clear()
   signingOut = false
   signinRedirectSent = false
 }
@@ -578,7 +579,27 @@ export function apiFetch(endpoint: string, options?: RequestInit): Promise<Respo
  * it does not know on open routes too, so an old key would lock the person out of signing in. As in sendOnce, an answer to
  * a sign-in from before a sign-out no longer acts on this tab.
  */
-export async function anonymousApiClient<T>(endpoint: string, options?: Pick<RequestInit, 'method' | 'body'>): Promise<T> {
+export function anonymousApiClient<T>(endpoint: string, options?: Pick<RequestInit, 'method' | 'body'>): Promise<T> {
+  const sent = sendAnonymously<T>(endpoint, options)
+  if (!endpoint.endsWith('/complete')) return sent
+  const signin = sent.finally(() => signins.delete(signin))
+  signins.add(signin)
+  return signin
+}
+
+/** The sign-ins that the factory has not answered yet. The answer brings a session that nobody else can end. */
+const signins = new Set<Promise<unknown>>()
+const SIGNIN_WAIT_MS = 5_000
+
+/** Go to another page, but first let a running sign-in answer, so that its unused session is ended. At most five seconds. True: it waits. */
+export function afterSignins(go: () => void): boolean {
+  if (signins.size === 0) { go(); return false }
+  const late = new Promise((resolve) => { setTimeout(resolve, SIGNIN_WAIT_MS) })
+  void Promise.race([Promise.allSettled(signins), late]).then(go)
+  return true
+}
+
+async function sendAnonymously<T>(endpoint: string, options?: Pick<RequestInit, 'method' | 'body'>): Promise<T> {
   if (signingOut) throw new SignedOutError()
   assertMaySend()
   const generation = sessionGeneration
@@ -592,9 +613,15 @@ export async function anonymousApiClient<T>(endpoint: string, options?: Pick<Req
   return answer
 }
 
-/** End a new session that this tab will not use, also while the page loads again. One try: if it fails, the session ends at its idle limit. */
-export function discardSession(session: unknown): void {
-  if (typeof session === 'string') void revokeSession(session, undefined, { keepalive: true }).catch(() => undefined)
+/**
+ * End a new session that this tab will not use, also while the page loads again. `again`: it was for all tabs and has no idle
+ * limit, so a page that stays tries once more when the factory did not answer or failed.
+ */
+export function discardSession(session: unknown, again = false): void {
+  if (typeof session !== 'string') return
+  void revokeSession(session, undefined, { keepalive: true }).then(({ status }) => status >= 500, () => true).then((failed) => {
+    if (failed && again) setTimeout(() => { if (!isStopped()) discardSession(session) }, REVOKE_RETRY_MS)
+  })
 }
 
 export async function apiClient<T>(endpoint: string, options?: RequestInit): Promise<T> {

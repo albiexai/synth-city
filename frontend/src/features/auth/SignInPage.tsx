@@ -3,11 +3,12 @@ import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { ApiHttpError, apiErrorMessage, endSession, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
+import { afterSignins, ApiHttpError, apiErrorMessage, endSession, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
 import { isBlocked, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
 import { loadPage } from '@/lib/pageLoad'
 import { fetchMe, sameOriginPath, startWebSignin } from './api'
 import { ContinueAs } from './ContinueAs'
+import { KeepSignedIn } from './KeepSignedIn'
 import { LocalSignIn, type LocalSignInHandle } from './LocalSignIn'
 import { goAsNewPerson, refreshCredentials, useAuthState, useTabOnlyPath } from './useSession'
 
@@ -88,7 +89,7 @@ function ThisTabOnly({ path }: { path: string }) {
       <div role="alert" className="w-full space-y-3 sm:max-w-105">
         <h1 className="text-xl font-bold">Signed in for this tab only</h1>
         <p className="text-sm text-muted-foreground">The browser did not let this page keep you signed in on this computer. Other tabs do not use this sign-in, and it ends here when you close the tab.</p>
-        <Button className={signInAction} onClick={() => loadPage(path)}>Continue</Button>
+        <Button className={signInAction} onClick={() => afterSignins(() => loadPage(path))}>Continue</Button>
       </div>
     </main>
   )
@@ -118,6 +119,7 @@ export function SignInPage() {
   const notice = noticeFor(params.get('error'), params.get('reason'))
   const [starting, setStarting] = useState(false)
   const [startError, setStartError] = useState<string | null>(null)
+  const [keepGitHub, setKeepGitHub] = useState(false)
   const localSignIn = useRef<LocalSignInHandle>(null)
   const [keyOpen, setKeyOpen] = useState(false)
   const [keyValue, setKeyValue] = useState('')
@@ -135,7 +137,7 @@ export function SignInPage() {
     setStarting(true)
     setStartError(null)
     try {
-      await startWebSignin(returnTo, selectAccount)
+      await startWebSignin(returnTo, selectAccount, keepGitHub)
     } catch (error) {
       setStarting(false)
       setStartError(error instanceof Error ? error.message : 'Sign-in could not start. Try again.')
@@ -164,6 +166,9 @@ export function SignInPage() {
   // Without the field, sign-in means GitHub: an older controller, or one that does not require sign-in.
   const withGitHub = status?.github_signin_available ?? status?.signin_enabled
   const local = status?.local_signin_available === true
+  const githubBox = withGitHub && status?.remembered_sessions === true && (
+    <KeepSignedIn checked={keepGitHub} disabled={!ready || starting} onChange={setKeepGitHub} />
+  )
   const githubButton = (
     <Button className={`${signInAction} gap-2`} disabled={!ready || starting} onClick={() => github(notice?.retry === 'different')}>
       <GitHubMark className={notice?.retry === 'different' ? 'max-sm:hidden' : ''} />
@@ -200,9 +205,11 @@ export function SignInPage() {
           {!status && statusFailed && <p role="alert" className="text-sm text-destructive">The factory did not answer. Reload the page to try again.</p>}
           {!status && statusFailed && sessionToRevoke() === undefined && <p className="text-sm">The browser did not let this page read the stored sign-in. {NEVER_READ}</p>}
           {local && <Or />}
+          {!notice?.keyFirst && githubBox}
           {notice?.keyFirst ? keyButton : withGitHub && githubButton}
           {startError && <p role="alert" className="text-sm text-destructive">{startError}</p>}
           {withGitHub && <Or />}
+          {notice?.keyFirst && githubBox}
           {!notice?.keyFirst ? keyButton : withGitHub && (
             <Button variant="outline" className={signInAction} disabled={!ready || starting} onClick={() => github()}>Sign in with GitHub</Button>
           )}
