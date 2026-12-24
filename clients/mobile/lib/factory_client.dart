@@ -10,6 +10,8 @@ import 'controller_version.dart';
 part 'attention_models.dart';
 part 'campaign_models.dart';
 part 'retrospective_models.dart';
+part 'supervisor_session.dart';
+part 'supervisor_terminal.dart';
 part 'team_models.dart';
 part 'terminal_watch.dart';
 part 'work_items.dart';
@@ -268,6 +270,8 @@ final class FactoryClient {
   // Each selection has its own source. A late refusal from a previous
   // selection must never revoke a replacement session at the same origin.
   void selectAccess(CredentialSource source, {void Function()? onUnauthorized}) {
+    // A Supervisor socket never outlives the access that opened it.
+    _endSupervisorWatches();
     _credentialSource = source;
     _onUnauthorized = onUnauthorized;
   }
@@ -276,6 +280,7 @@ final class FactoryClient {
   final DateTime Function() now;
   final _retryAt = <Uri, DateTime>{};
   final _watches = <_TerminalWatch>{};
+  final _supervisorWatches = <_SupervisorWatch>{};
   bool _closed = false;
 
   static PhoneSession? _noCredential(Uri _) => null;
@@ -514,6 +519,60 @@ final class FactoryClient {
     required int slotId,
   }) => _TerminalWatch(this, origin, teamId, slotId).events.stream;
 
+  Future<List<SupervisorSession>> supervisorSessions(Uri origin) async {
+    final response = await _request(origin, _supervisorPath);
+    try {
+      return List.unmodifiable(
+        _expect<List<Object?>>(
+          _decodeBody(response),
+        ).map(SupervisorSession._decode),
+      );
+    } on FormatException {
+      throw const FactoryReadException();
+    }
+  }
+
+  Future<SupervisorSession> supervisorSession(Uri origin, int id) async {
+    if (id <= 0) throw const FactoryReadException();
+    final session = SupervisorSession._decode(
+      await _getJson(
+        origin,
+        '$_supervisorPath/$id',
+        notFound: const SupervisorSessionGone(),
+      ),
+    );
+    if (session.id != id) throw const FactoryReadException();
+    return session;
+  }
+
+  Future<TerminalTicket> supervisorTicket(
+    Uri origin,
+    int id, {
+    required SupervisorPurpose purpose,
+  }) async {
+    if (id <= 0) throw const FactoryReadException();
+    final grant = await _getJson(
+      origin,
+      '$_supervisorPath/$id/terminal-ticket',
+      query: {'purpose': purpose.name},
+    );
+    final token = grant['token'];
+    if (token is! String || !_grantToken.hasMatch(token)) {
+      throw const FactoryReadException();
+    }
+    return TerminalTicket._(token);
+  }
+
+  /// Watch a Supervisor. Cancel the subscription when the screen is left.
+  Stream<SupervisorTerminalEvent> watchSupervisor(Uri origin, int id) =>
+      _SupervisorWatch(this, origin, id).events.stream;
+
+  void _endSupervisorWatches() {
+    for (final watch in _supervisorWatches.toList()) {
+      watch.stop();
+    }
+  }
+
   Future<_Envelope> _read(
     Uri origin,
     String path, {
@@ -691,12 +750,15 @@ final class FactoryClient {
     }
   }
 
-  static _Json _decodeJson(FactoryResponse response) {
+  static _Json _decodeJson(FactoryResponse response) =>
+      _expect<_Json>(_decodeBody(response));
+
+  static Object? _decodeBody(FactoryResponse response) {
     if (response.statusCode != HttpStatus.ok ||
         response.body.length > _maxResponseBytes) {
       throw const FactoryReadException();
     }
-    return _expect<_Json>(jsonDecode(utf8.decode(response.body)));
+    return jsonDecode(utf8.decode(response.body));
   }
 
   void close() {
@@ -706,6 +768,7 @@ final class FactoryClient {
     for (final watch in _watches) {
       watch.stop();
     }
+    _endSupervisorWatches();
   }
 }
 
