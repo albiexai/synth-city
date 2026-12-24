@@ -236,6 +236,8 @@ With the unattended options, one try with the header and three sizes per state, 
 - **No raw results are in the pull request.** The counts for the race, the settle time, the sent texts and the cells come from result files of the trial that are not published. A reader of the pull request cannot check them. The captures, `index.json` and `texts.json` can be checked.
 - **The matrix, the Enter tries and the race ran on tmux 3.4, not on 3.7c.** That their results also hold on 3.7c is an inference: both versions gave the program the same bytes for the cleaned text, and the brackets. Run the live test of CV-R4c on the tmux version that chat will require.
 - The counts were made with the first mask. A screen that it damaged reads as `unknown`, never as an empty line or a matching text, so it could not make a pass count better.
+- **Claude Code 2.1.358 is not measured.** The automatic update of the harness installed it after the last counted try. All results are for 2.1.357. Change 10 for CV-R3 applies: a new version needs a new run of the size captures at least. Five screens were seen with both versions by chance (the slash menu at 80×24, and texts of 3 lines, 4 lines, 800 and 801 characters). They were equal, except for the version number. That is not enough to add 2.1.358 to the supported versions.
+- A capture without the start banner does not show its version (21 of Claude Code, 27 of Codex). For Claude Code, the file times show that these were taken before the update. Every Codex capture with a banner shows 0.180.0.
 - The label limits have one capture on each side: 3 and 4 lines, 800 and 801 characters (Claude), 1000 and 1001 characters (Codex). The statement that the pane size has no influence rests on unpublished results.
 
 ## Not measured
