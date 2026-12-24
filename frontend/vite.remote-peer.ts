@@ -13,16 +13,14 @@ export function isLoopback(address: string | undefined): boolean {
   return plain === '::1' || (isIPv4(plain) && plain.startsWith('127.'))
 }
 
-/** For `configure` of a proxy entry. A browser cannot set or remove the mark, and an unknown address gets it. */
-export const markRemotePeer: NonNullable<ProxyOptions['configure']> = (proxy) => {
-  // Not `proxyReq`: the proxy leaves that event out when the browser sends an `Expect` header. `start` comes for every
-  // HTTP request, before the proxy copies the headers.
-  proxy.on('start', (req) => {
-    delete req.headers[REMOTE_PEER_HEADER]
-    if (!isLoopback(req.socket.remoteAddress)) req.headers[REMOTE_PEER_HEADER] = '1'
-  })
-  proxy.on('proxyReqWs', (proxyReq, req) => {
-    proxyReq.removeHeader(REMOTE_PEER_HEADER)
-    if (!isLoopback(req.socket.remoteAddress)) proxyReq.setHeader(REMOTE_PEER_HEADER, '1')
-  })
+/**
+ * For `bypass` of a proxy entry. A browser cannot set or remove the mark, and an unknown address gets it.
+ *
+ * Vite calls `bypass` for every HTTP and WebSocket request, before the proxy copies the headers. The proxy's own events
+ * are not enough. When the browser sends an `Expect` header, `proxyReq` does not come, and `proxyReqWs` comes when the
+ * headers can no longer change: trying it ends the Vite process.
+ */
+export const markRemotePeer: NonNullable<ProxyOptions['bypass']> = (req) => {
+  delete req.headers[REMOTE_PEER_HEADER]
+  if (!isLoopback(req.socket.remoteAddress)) req.headers[REMOTE_PEER_HEADER] = '1'
 }
