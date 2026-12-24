@@ -45,8 +45,9 @@ function storage(): Storage | null {
 // written when the credential has gone, because that frees the space for it. If it is refused even then, only this page knows.
 const ASK_FIRST_KEY = PRODUCT_STORAGE_KEYS.askFirst
 let askingHere = false
-/** Null when the storage cannot be read: then a credential of its own cannot be ruled out either, so the tab asks. */
-const marked = () => { try { return window.sessionStorage.getItem(ASK_FIRST_KEY) !== null } catch { return null } }
+/** Null when the mark, or a session or key of this tab, cannot be read: then its own credential cannot be ruled out, so it asks. */
+const OWN_ENTRIES = [ASK_FIRST_KEY, PRODUCT_STORAGE_KEYS.userSession, OPERATOR_TOKEN_KEY]
+const marked = () => { try { return OWN_ENTRIES.map((key) => window.sessionStorage.getItem(key))[0] !== null } catch { return null } }
 
 /** From now on this tab asks first, or no longer does. */
 export function setAskFirst(ask: boolean): void {

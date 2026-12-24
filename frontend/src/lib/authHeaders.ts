@@ -54,14 +54,19 @@ function read(area: 'sessionStorage' | 'localStorage', key: string): string | nu
   }
 }
 
-const rememberedNow = () => read('localStorage', REMEMBERED_KEY)
+function rememberedNow(): string | null | undefined {
+  const stored = read('localStorage', REMEMBERED_KEY)
+  if (stored !== undefined && stored !== notRemoved) notRemoved = null
+  return stored
+}
 
 // The remembered session this page works with. It is read once per page load, so a request made just after another tab
 // changed it still goes out as the person whose page this is. The change itself loads the page again (useSession.ts).
 let pageSession: string | null | undefined
 let allowed = false  // Until /auth/status says that this factory keeps people signed in, the session is not used.
-// The session this page signed out of, while it is not certain that the browser has dropped it. It is not used here again.
+// The remembered and the own session that this page gave up, until a read shows that the browser has dropped them.
 let notRemoved: string | null = null
+let ownNotRemoved: string | null = null
 let lastOwn: string | null = null  // This tab's own session as it was last read or written.
 
 export function allowRemembered(allow: boolean): void {
@@ -73,14 +78,27 @@ export function resetPageSession(): void {
   pageSession = undefined
   allowed = false
   notRemoved = null
+  ownNotRemoved = null
   lastOwn = null
   resetAsking()
 }
 
+/** This tab's own session. One that the tab gave up is removed here: each look tries again until the browser has dropped it. */
 function ownSession(): string | null {
-  const stored = read('sessionStorage', USER_SESSION_KEY)
-  if (stored !== undefined) lastOwn = stored
-  return lastOwn === notRemoved ? null : lastOwn
+  let stored = read('sessionStorage', USER_SESSION_KEY)
+  if (ownNotRemoved !== null && (stored === ownNotRemoved || stored === undefined)) {
+    try { window.sessionStorage.removeItem(USER_SESSION_KEY) } catch { /* The next line sees it. */ }
+    stored = read('sessionStorage', USER_SESSION_KEY)
+  }
+  if (stored !== undefined) {
+    lastOwn = stored
+    if (stored !== ownNotRemoved) ownNotRemoved = null
+  }
+  return ownNotRemoved === null ? lastOwn : null
+}
+function giveUpOwnSession(): void {
+  ownNotRemoved = ownSession() ?? ownNotRemoved
+  ownSession()
 }
 const holdsOwn = () => ownSession() !== null || getOperatorToken() !== null
 /** A tab with a credential of its own never takes the remembered session by itself, also after that credential has ended. */
@@ -104,22 +122,21 @@ export function rememberedSessionChanged(): boolean {
 /** The remembered session that this tab may use only after the person agreed: its own credential has ended. */
 export function sessionToAskAbout(): string | null {
   const session = rememberedNow() ?? null
-  return !holdsOwn() && asksFirst() && session !== notRemoved ? session : null
+  return !holdsOwn() && ownNotRemoved === null && asksFirst() && session !== notRemoved ? session : null
 }
 
 /** The person agreed to use this remembered session here, from the next page load. False if it is another one by now. */
 export function agreeToRemembered(session: string): boolean {
   if (sessionToAskAbout() !== session) return false
   setAskFirst(false)
-  notRemoved = null
   return true
 }
 
 /** Whether the browser may still hold this session, although this page signed out of it. */
-export const mayBeRemembered = (session: string) => notRemoved === session
+export const mayBeRemembered = (session: string) => notRemoved === session || ownNotRemoved === session
 
-/** Whether loading the page again keeps this tab from a session it must not take by itself. */
-export const safeToLoad = () => holdsOwn() || (askingIsSaved() && notRemoved === null)
+/** Whether loading the page again keeps this tab from a session it must not take by itself, its own old one included. */
+export const safeToLoad = () => (holdsOwn() || (askingIsSaved() && notRemoved === null)) && ownNotRemoved === null
 
 /** One tab at a time writes or deletes the remembered session. Without locks (plain HTTP), `work` runs at once and in one step. */
 async function withRememberedLock<T>(work: () => T): Promise<T> {
@@ -129,6 +146,7 @@ async function withRememberedLock<T>(work: () => T): Promise<T> {
 
 /**
  * Store the session a sign-in returned. With `remember` all tabs share it, and this tab gives up its own session and key.
+ * If the browser does not drop that session, this tab stays signed out: it cannot load again safely as the new person.
  * Answers where the session is: 'tab' also when the browser refused to keep it.
  */
 export async function setUserSession(token: string, { remember = false } = {}): Promise<'browser' | 'tab'> {
@@ -140,21 +158,22 @@ export async function setUserSession(token: string, { remember = false } = {}): 
     } catch { /* Storage can be unavailable for this browser. */ }
     return false
   })
-  try {
-    if (kept) {
-      pageSession = token
-      notRemoved = null
-      window.sessionStorage.removeItem(USER_SESSION_KEY)
-      clearOperatorToken()
-      setAskFirst(false)
-    } else {
-      window.sessionStorage.setItem(USER_SESSION_KEY, token)
-      lastOwn = token
-    }
-  } catch {
-    setAskFirst(true)  // Refused: the tab must not go on as the remembered person instead.
+  if (kept) {
+    pageSession = token
+    giveUpOwnSession()
+    clearOperatorToken()
+    setAskFirst(ownNotRemoved !== null)
+    return 'browser'
   }
-  return kept ? 'browser' : 'tab'
+  try {
+    window.sessionStorage.setItem(USER_SESSION_KEY, token)
+    lastOwn = token
+    ownNotRemoved = null
+  } catch {
+    setAskFirst(true)  // Refused: the tab must not go on as the remembered person instead, or as the person before.
+    if (allowed) giveUpOwnSession()
+  }
+  return 'tab'
 }
 
 /**
@@ -167,9 +186,7 @@ export async function forgetRemembered(session: string): Promise<boolean> {
       if (rememberedNow() === session) window.localStorage.removeItem(REMEMBERED_KEY)
     } catch { /* Storage can be unavailable for this browser. */ }
     const now = rememberedNow()
-    const gone = now !== undefined && now !== session
-    if (gone && notRemoved === session) notRemoved = null
-    return gone
+    return now !== undefined && now !== session
   }).catch(() => false)
   let timer: ReturnType<typeof setTimeout> | undefined
   const late = new Promise<boolean>((resolve) => { timer = setTimeout(resolve, LOCK_WAIT_MS, false) })
@@ -183,17 +200,13 @@ export async function forgetRemembered(session: string): Promise<boolean> {
 export async function clearUserSession(): Promise<void> {
   const session = getUserSession()
   if (session === null) return
-  const own = ownSession() !== null
-  notRemoved = session
-  if (own) {
-    try {
-      window.sessionStorage.removeItem(USER_SESSION_KEY)
-    } catch { /* The next line sees it. */ }
-    if (read('sessionStorage', USER_SESSION_KEY) === null) notRemoved = null
+  if (ownSession() !== null) {
+    giveUpOwnSession()
     setAskFirst(true)
     return
   }
   pageSession = null
+  notRemoved = session
   setAskFirst(true)
   if (await forgetRemembered(session)) setAskFirst(false)
 }
