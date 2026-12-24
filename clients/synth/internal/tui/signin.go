@@ -22,9 +22,10 @@ import (
 // signer is the part of the client that signs in. A client without it has no
 // sign-in keys.
 type signer interface {
-	BeginSignIn(context.Context) (factory.Challenge, error)
+	SignInOptions(context.Context) (factory.SignInOptions, error)
+	StartDevice(context.Context, factory.SignInOptions) (factory.Challenge, error)
 	PollSignIn(context.Context, factory.Challenge, time.Duration) (factory.PollOutcome, error)
-	FinishSignIn(context.Context, factory.Challenge, factory.NewSession) (factory.Identity, error)
+	FinishSignIn(context.Context, string, factory.NewSession) (factory.Identity, error)
 	SignOut(context.Context) error
 	Identity(context.Context) (factory.Identity, bool, error)
 	DiscardSession(context.Context, factory.NewSession)
@@ -54,9 +55,13 @@ const (
 	signInFailed     = "Could not sign in. Please try again."
 )
 
+// The panel offers GitHub only. A local code is typed at the command line.
+var errLocalOnly = errors.New("Only a local code works here. Run synth sign in in a shell, with this factory's --server.")
+
 type signInPanel struct {
 	phase     string // starting, code, confirming or failed
 	challenge factory.Challenge
+	instance  string // the factory that offered the sign-in
 	interval  time.Duration
 	wait      time.Duration // the pause before the next poll
 	expiresAt time.Time
@@ -68,6 +73,7 @@ type signInPanel struct {
 type (
 	signInStarted struct {
 		panel     *signInPanel
+		instance  string
 		challenge factory.Challenge
 		err       error
 	}
@@ -109,8 +115,15 @@ func (m *model) openSignIn(now time.Time) tea.Cmd {
 	m.signIn = p
 	client := m.signer
 	return func() tea.Msg {
-		ch, err := client.BeginSignIn(ctx)
-		return signInStarted{p, ch, err}
+		o, err := client.SignInOptions(ctx)
+		var ch factory.Challenge
+		switch {
+		case err == nil && o.Device:
+			ch, err = client.StartDevice(ctx, o)
+		case err == nil:
+			err = errLocalOnly
+		}
+		return signInStarted{p, o.Instance, ch, err}
 	}
 }
 
@@ -146,7 +159,7 @@ func (m *model) receiveSignInStarted(msg signInStarted, now time.Time) tea.Cmd {
 		m.failSignIn(p, signInReason(msg.err))
 		return nil
 	}
-	p.phase, p.challenge, p.interval = "code", msg.challenge, msg.challenge.Interval
+	p.phase, p.instance, p.challenge, p.interval = "code", msg.instance, msg.challenge, msg.challenge.Interval
 	p.expiresAt = now.Add(msg.challenge.ExpiresIn)
 	return m.afterSignIn(p, p.interval)
 }
@@ -183,9 +196,9 @@ func (m *model) receiveSignInPolled(msg signInPolled, now time.Time) tea.Cmd {
 		m.failSignIn(p, msg.out.Reason)
 	case msg.out.Kind == factory.PollApproved:
 		p.phase = "confirming"
-		ctx, client, ch, session := p.ctx, m.signer, p.challenge, msg.out.Session
+		ctx, client, instance, session := p.ctx, m.signer, p.instance, msg.out.Session
 		return func() tea.Msg {
-			id, err := client.FinishSignIn(ctx, ch, session)
+			id, err := client.FinishSignIn(ctx, instance, session)
 			return signInFinished{p, id, err}
 		}
 	default:
@@ -256,7 +269,7 @@ func (m *model) readAccount() tea.Cmd {
 func signInReason(err error) string {
 	var he *factory.HTTPError
 	switch {
-	case errors.Is(err, factory.ErrSignInOff):
+	case errors.Is(err, factory.ErrSignInOff), errors.Is(err, factory.ErrNoSignInWay), errors.Is(err, errLocalOnly):
 		return err.Error()
 	case errors.Is(err, factory.ErrUnavailable):
 		return "Cannot reach the controller."

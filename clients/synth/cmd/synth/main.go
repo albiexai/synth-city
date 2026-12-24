@@ -31,7 +31,8 @@ const help = `synth — observe a Synth City controller
   synth sign in
   synth sign out
 
-Sign in uses GitHub's device flow: open the address it prints and enter the code. The session is kept in
+Sign in uses GitHub's device flow: open the address it prints and enter the code. On the factory's own
+computer, with a localhost address, synth sign in also takes a one-time code. The session is kept in
 $XDG_CONFIG_HOME/synth/sessions.json (default ~/.config/synth/sessions.json), for this controller only.
 With sign-in on, the operator token is never sent. On the workboard, press I to sign in and O to sign out.
 
@@ -280,10 +281,50 @@ var (
 	}
 )
 
-// signIn runs the device flow in plain text. It prints the code and the fixed
-// GitHub address, never the session.
+// Tests replace these: a local code is read from the terminal without echo.
+var (
+	isTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
+	readHidden = func() (string, error) {
+		typed, err := term.ReadPassword(int(os.Stdin.Fd()))
+		return string(typed), err
+	}
+)
+
+// signIn signs in with a local code, or runs the device flow in plain text. It
+// prints the device code and the fixed GitHub address, never the session and
+// never the local code.
 func signIn(ctx context.Context, c *factory.Client, out io.Writer) error {
-	ch, err := c.BeginSignIn(ctx)
+	o, err := c.SignInOptions(ctx)
+	if err != nil {
+		return err
+	}
+	if o.Local && isTerminal() {
+		prompt := "Run synth-city sign-in on the factory's computer, then type the code."
+		if o.Device {
+			prompt += "\nOr press Enter alone to sign in with GitHub."
+		}
+		if _, err := fmt.Fprintf(out, "%s\nCode: ", prompt); err != nil {
+			return err
+		}
+		code, err := readHidden()
+		if err != nil {
+			return errors.New("could not read the code")
+		}
+		if _, err := fmt.Fprintln(out); err != nil {
+			return err
+		}
+		if strings.TrimSpace(code) != "" {
+			session, err := c.RedeemLocalCode(ctx, o, code)
+			if err != nil {
+				return err
+			}
+			return finishSignIn(ctx, c, out, o.Instance, session)
+		}
+	}
+	if !o.Device {
+		return errors.New("sign in needs a local code, typed at a terminal")
+	}
+	ch, err := c.StartDevice(ctx, o)
 	if err != nil {
 		return err
 	}
@@ -306,15 +347,20 @@ func signIn(ctx context.Context, c *factory.Client, out io.Writer) error {
 		case factory.PollStopped:
 			return errors.New(strings.ToLower(poll.Reason[:1]) + poll.Reason[1:])
 		case factory.PollApproved:
-			id, err := c.FinishSignIn(ctx, ch, poll.Session)
-			if err != nil {
-				return err
-			}
-			_, err = fmt.Fprintf(out, "Signed in as %s (%s)\n", id.Name, id.Role)
-			return err
+			return finishSignIn(ctx, c, out, o.Instance, poll.Session)
 		}
 		interval, delay = poll.Interval, poll.Wait
 	}
+}
+
+// finishSignIn is the one end of both ways: it checks the factory and saves.
+func finishSignIn(ctx context.Context, c *factory.Client, out io.Writer, instance string, s factory.NewSession) error {
+	id, err := c.FinishSignIn(ctx, instance, s)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "Signed in as %s (%s)\n", id.Name, id.Role)
+	return err
 }
 
 func main() {

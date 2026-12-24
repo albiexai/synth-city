@@ -72,6 +72,14 @@ With sign-in on, `synth` uses a GitHub session for each factory.
 2. Open the address it prints and enter the code it shows.
 3. Approve with an admitted GitHub account.
 
+On the factory's own computer you can use a local code instead. The server address must be `localhost` or a loopback address.
+
+1. Run `synth-city sign-in` there. The code works once.
+2. Run `synth sign in`.
+3. Type the code at the prompt. The terminal does not show it.
+
+With both ways, press Enter alone at the prompt for GitHub. A local code is never a flag, an argument or an environment variable. The workboard's `I` uses GitHub only.
+
 The session is kept in `$XDG_CONFIG_HOME/synth/sessions.json` (default `~/.config/synth/sessions.json`) with permissions `0600`, for that controller only. With a session, the client never sends `SYNTH_CITY_OPERATOR_TOKEN`, and says once that it ignores it. `synth sign out`, or `O`, signs out.
 
 ### Remember and switch factories
