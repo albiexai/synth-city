@@ -32,9 +32,11 @@ Future<SupervisorLook> lookAtSupervisor(
 }
 
 class SupervisorCard extends StatelessWidget {
-  const SupervisorCard({super.key, required this.look, required this.clock});
+  const SupervisorCard({super.key, required this.look, required this.onWatch});
   final SupervisorLook look;
-  final DateTime Function() clock;
+
+  /// Gets the id of a running session.
+  final ValueChanged<int> onWatch;
 
   @override
   Widget build(BuildContext context) {
@@ -70,7 +72,7 @@ class SupervisorCard extends StatelessWidget {
       ),
       _ => (Icons.info_outline, ChipTone.quiet),
     };
-    return ReadCard(
+    final card = ReadCard(
       child: MergeSemantics(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -93,10 +95,22 @@ class SupervisorCard extends StatelessWidget {
             if (session.waitingReason case final reason?)
               Text('Waiting for input · $reason'),
             if (session.waitingSince case final since?)
-              RelativeEventTime(time: since, clock: clock),
+              Text('Since ${compactLocalTime(context, since)}'),
           ],
         ),
       ),
+    );
+    if (session.state != SupervisorState.running) return card;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        card,
+        TextButton.icon(
+          onPressed: () => onWatch(session.id),
+          icon: const Icon(Icons.visibility_outlined),
+          label: const Text('Watch terminal'),
+        ),
+      ],
     );
   }
 }
