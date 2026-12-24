@@ -1049,6 +1049,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("was_bound_as_supervisor", "BOOLEAN DEFAULT 0 NOT NULL"),
         ("browser_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
         ("browser_admission", "INTEGER"),
+        ("browser_session_id", "INTEGER"),
         ("owner_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
     ):
         if external_actor_columns and column not in external_actor_columns:
@@ -1772,7 +1773,8 @@ async def init_db() -> None:
                     "browser_user_id INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"
                 ))
                 await conn.execute(text(
-                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS browser_admission INTEGER"
+                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS browser_admission INTEGER, "
+                    "ADD COLUMN IF NOT EXISTS browser_session_id INTEGER"
                 ))
                 await conn.execute(text(
                     "ALTER TABLE factory_users ADD COLUMN IF NOT EXISTS browser_actor_admission INTEGER NOT NULL DEFAULT 0"
