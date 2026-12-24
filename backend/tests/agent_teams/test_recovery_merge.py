@@ -16,7 +16,7 @@ from app.config import settings
 from app.models.database import FactoryAuditEvent, GithubMergeAttempt, OperationsFinding, TeamDirector, UserSession
 from app.services import github_accepted_delivery_service as delivery, team_directors_service, user_sessions
 from app.services.agent_mail_service import agent_mail_service
-from app.services.github_client import GithubClient, GithubClientResponseError
+from app.services.github_client import GithubClient, GithubClientResponseError, GithubMergeUnconfirmed
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_verification_service import github_verification_service
 from app.services.operations_health_service import operations_health_service
@@ -43,6 +43,7 @@ async def stopped_merge(db, monkeypatch, tmp_path, signin_config):
     a.scope.max_auto_merges_per_day = 1
     github.check_runs = green_runs(a.head, ["required"])
     github.merge_result = {"merged": True, "sha": MERGE_SHA}
+    github.pull["merge_commit_sha"] = "7" * 40  # an open pull request names a test merge
     github.get_commit_parents = AsyncMock(return_value=("a" * 40, a.head))
     users = async_sessionmaker(db.bind, expire_on_commit=False)
     await db.commit()
@@ -84,6 +85,8 @@ async def test_recovery_merge_records_parent_evidence(db, stopped_merge, parent_
     assert event.actor_user_id == user_id and event.sanitized_reason == REASON
     assert event.after_values["merge_commit_sha"] == MERGE_SHA
     assert event.after_values["parent_check"] == parent_check
+    delivery_fact = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "delivery_evidence"))
+    assert delivery_fact.context_snapshot["merge_commit_sha"] == MERGE_SHA  # #2686: whatever the parents show
     findings = (await db.scalars(select(OperationsFinding))).all()
     if parent_check == "ok":
         assert findings == []
@@ -264,7 +267,7 @@ async def test_recovery_merge_guard_removal(db, stopped_merge, monkeypatch, case
         if user_and_session is None:
             pytest.fail("The synthetic session was not initially valid.")
         monkeypatch.setattr(factory_maintenance, "resolve_session_identity", AsyncMock(return_value=user_and_session))
-    request_merge = AsyncMock(return_value={"merged": False})
+    request_merge = AsyncMock(side_effect=GithubMergeUnconfirmed(False))
     monkeypatch.setattr(github, "merge_pull", request_merge)
     response = await submit(app, url, head, headers)
     if request_merge.await_count != 1 or response.json()["detail"] != "accepted_delivery_merge_refused":
@@ -275,7 +278,7 @@ async def test_recovery_merge_guard_removal(db, stopped_merge, monkeypatch, case
 async def trace_recovery_authority_lock(db, stopped_merge, monkeypatch, lock_kind, *, remove_lock=False):
     a, github, app, url, (_, session_id, headers), *_ = stopped_merge
     trace = []
-    inert_merge = AsyncMock(return_value={"merged": False})
+    inert_merge = AsyncMock(side_effect=GithubMergeUnconfirmed(False))
     monkeypatch.setattr(github, "merge_pull", inert_merge)
 
     if lock_kind == "team policy":
