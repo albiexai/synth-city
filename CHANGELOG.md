@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Finalizing a merged item that has no pull request is refused cleanly.** The operator and Leader requests answer `finalize_merged_pr_required` instead of an internal error, read nothing from GitHub and keep no operation id. [#2889](https://github.com/albiexai/synth-city/issues/2889)
 - **The web Supervisor terminal clears an old "Live output is unavailable" banner.** When live output returns, each open viewer gets the current screen and then the live output. A failed or cancelled attach no longer leaves the stream open without output. [#2588](https://github.com/albiexai/synth-city/issues/2588)
 - **Installation checks work with a `0710` agent home.** On a dedicated factory, the harness checks no longer report `unknown` when the controller can traverse the agent user's home but cannot list it. Operations health is no longer `degraded` for that reason alone. [#2613](https://github.com/albiexai/synth-city/issues/2613)
 - **A new team no longer looks unsaved while the Teams page is still loading.** The dialog closes, the new team stays in the list, and a second click can no longer create it twice. [#2904](https://github.com/albiexai/synth-city/issues/2904)
