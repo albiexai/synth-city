@@ -2,7 +2,8 @@
 
 The audit events outlive the team, the scope and the work item, so they are the source. Each pull request that the
 factory names for an issue is exactly one of: a merged delivery, known without a delivery, or a candidate to read.
-This module only reads the database. It does not call GitHub.
+A merge is final. A close is not, because the pull request can reopen: ``closed_pulls`` names those to read again.
+Reading a pull request from GitHub and storing its outcome are two steps, so no request runs in a transaction.
 """
 from __future__ import annotations
 
@@ -15,12 +16,14 @@ from functools import lru_cache
 from typing import Literal
 from weakref import WeakKeyDictionary
 
+import httpx
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import FactoryAuditEvent, GithubWorkItem, TeamGithubScope
 from app.services import factory_audit_service as audit
 from app.services.campaign_progress_service import IssueKey
+from app.services.github_client import GithubClient, GithubClientResponseError
 
 OUTCOME_KIND = "delivery_commit"
 _ENDED_KIND = "stopped_work_item_ended"
@@ -115,20 +118,23 @@ def _apply(index: _Index, names: list, facts: list) -> None:
         if row.owner and row.name:
             index.named[_stored_name(f"{row.owner}/{row.name}"), row.issue].add(row.pull)
     for row in facts:
-        snapshot, values = row.snapshot or {}, row.after_values or {}
+        snapshot = row.snapshot or {}
         owner, name, number = (snapshot.get(key) for key in ("repo_owner", "repo_name", "issue_number"))
         if not (owner and name and number):
             continue
         proof = _Proof(row.id, row.occurred_at, snapshot.get("merge_commit_sha"), row.fact_time)
         if row.event_kind == OUTCOME_KIND:
             # The replay key is not redacted, so it alone names the exact pull request.
-            pull = _pull_of((row.replay_key or "").split("|")[0].removeprefix(f"{OUTCOME_KIND}:"))
-            if pull is not None and values.get("outcome") in _FINAL:
-                index.outcomes[pull] = values["outcome"], proof
+            artifact, _, state = (row.replay_key or "").split("|")[0].removeprefix(f"{OUTCOME_KIND}:").rpartition("/")
+            pull = _pull_of(artifact)
+            if pull is not None and state in _FINAL:
+                if state == "merged" or pull not in index.outcomes:  # a merge wins over a close, in either order
+                    index.outcomes[pull] = state, proof
                 index.read_for[pull[0], number].add(pull[1])
             continue
         issue = _stored_name(f"{owner}/{name}"), number
         if row.event_kind == _ENDED_KIND:
+            values = row.after_values or {}
             number = values.get("superseding_pr_number")
             if values.get("outcome") == "superseded" and number:
                 index.superseded[issue][number][row.id] = replace(
@@ -203,8 +209,11 @@ def _record(issue: IssueKey, pull: int, proofs: list[_Proof], *, superseded: boo
         next((each.merged_at for each in proofs if each.merged_at), None), proofs[0].observed_at, superseded)
 
 
-def _settle(index: _Index, issue: IssueKey, current: set[int]) -> tuple[list[DeliveryRecord], set[int]]:
-    """Put each pull request of the issue in exactly one group: a record, known without a delivery, or a candidate."""
+def _settle(index: _Index, issue: IssueKey, current: set[int]) -> tuple[list[DeliveryRecord], set[int], set[int]]:
+    """Put each pull request of the issue in at most one group: a record, a candidate, or closed without a merge.
+
+    One that was accepted as a design is in none.
+    """
     repository, number = issue
     stored = _stored_name(repository), number
     # Two repositories can have the same redacted name. Then the ledger's facts can belong to the other one: they name
@@ -213,7 +222,7 @@ def _settle(index: _Index, issue: IssueKey, current: set[int]) -> tuple[list[Del
     exact = stored[0] == repository
     own = index.named.get(stored, set()) | current
     ended = index.superseded.get(stored, {})
-    records, candidates = [], set()
+    records, candidates, closed = [], set(), set()
     for pull in own | index.read_for.get(issue, set()) | ended.keys():
         state, outcome = index.outcomes.get((repository, pull), (None, None))
         read = [outcome] if state == "merged" and (exact or pull in current) else []
@@ -225,13 +234,18 @@ def _settle(index: _Index, issue: IssueKey, current: set[int]) -> tuple[list[Del
             records.append(_record(issue, pull, proofs + read, superseded=True))
         elif read:
             records.append(_record(issue, pull, read, superseded=False))
-        elif state != "closed_unmerged" and not (
-                exact and ((repository, pull) in index.closed or (issue, pull) in index.accepted_designs)):
+        elif exact and (issue, pull) in index.accepted_designs:
+            continue
+        elif state == "closed_unmerged" or exact and (repository, pull) in index.closed:
+            closed.add(pull)
+        else:
             candidates.add(pull)
-    return records, candidates
+    return records, candidates, closed
 
 
-async def _settle_all(db: AsyncSession, issues: Collection[IssueKey]) -> dict[IssueKey, tuple[list, set[int]]]:
+async def _settle_all(
+    db: AsyncSession, issues: Collection[IssueKey],
+) -> dict[IssueKey, tuple[list, set[int], set[int]]]:
     lower = {issue: (issue[0].lower(), issue[1]) for issue in issues}
     current = await _current_pulls(db, lower.values())
     index = await _current_index(db)
@@ -244,9 +258,71 @@ async def delivery_records(
     """The merged pull requests of each issue, the newest first. Every issue asked for is in the result."""
     return {issue: tuple(sorted(records, key=lambda each: (each.merged_at or each.observed_at, each.event_id),
                                 reverse=True))
-            for issue, (records, _) in (await _settle_all(db, issues)).items()}
+            for issue, (records, _, _) in (await _settle_all(db, issues)).items()}
 
 
 async def candidate_pulls(db: AsyncSession, issues: Collection[IssueKey]) -> dict[IssueKey, frozenset[int]]:
     """The factory's pull requests for each issue whose outcome is not known. Every issue asked for is in the result."""
-    return {issue: frozenset(candidates) for issue, (_, candidates) in (await _settle_all(db, issues)).items()}
+    return {issue: frozenset(candidates) for issue, (_, candidates, _) in (await _settle_all(db, issues)).items()}
+
+
+async def closed_pulls(db: AsyncSession, issues: Collection[IssueKey]) -> dict[IssueKey, frozenset[int]]:
+    """The factory's pull requests for each issue that are no candidates only because they were seen closed unmerged.
+
+    That can be out of date. Read them again before a decision depends on them.
+    """
+    return {issue: frozenset(closed) for issue, (_, _, closed) in (await _settle_all(db, issues)).items()}
+
+
+async def read_pull_outcome(client: GithubClient, repository: str, number: int, *, token: str | None) -> PullOutcome:
+    """Ask GitHub what became of one pull request. Everything that is not a clear answer about it is ``unreadable``."""
+    unreadable = PullOutcome("unreadable", None, None)
+    owner, name = repository.split("/")
+    try:
+        pull = await client.get_pull(owner, name, number, token=token)
+    except (GithubClientResponseError, httpx.HTTPError):
+        return unreadable
+    base = pull.get("base")
+    repo = base.get("repo") if isinstance(base, dict) else None
+    full_name = repo.get("full_name") if isinstance(repo, dict) else None
+    if (type(pull.get("number")) is not int or pull["number"] != number
+            or not isinstance(full_name, str) or full_name.lower() != repository.lower()):
+        return unreadable
+    state, merged = pull.get("state"), pull.get("merged")
+    if state == "closed" and merged is True:
+        # A merge without its commit or time is asked again: only the first one is stored, so it must be complete.
+        outcome = PullOutcome("merged", pull.get("merge_commit_sha"), audit._parse_time(pull.get("merged_at")))
+        return outcome if _is_complete(outcome) else unreadable
+    if state in ("open", "closed") and merged is False and pull.get("merged_at", "missing") is None:
+        # The commit that such an answer can name is a test merge.
+        return PullOutcome("open" if state == "open" else "closed_unmerged", None, None)
+    return unreadable
+
+
+def _is_complete(outcome: PullOutcome) -> bool:
+    return outcome.state == "closed_unmerged" or (
+        outcome.state == "merged" and audit.commit_sha(outcome.merge_commit_sha) is not None
+        and outcome.merged_at is not None)
+
+
+async def store_pull_outcome(
+    db: AsyncSession, repository: str, issue_number: int, number: int, outcome: PullOutcome,
+) -> None:
+    """Record a merge or a close in the caller's transaction, each once for a pull request. Others are not stored.
+
+    The same outcome again is a repeat. A second merge that differs raises ``ReplayConflictError``: the caller must
+    treat the pull request as unresolved. If two transactions store the same outcome for the first time together, one
+    of them fails, and its caller must roll back.
+    """
+    if not _is_complete(outcome):
+        return
+    owner, name = repository.lower().split("/")
+    artifact = f"{owner}/{name}/pull/{number}"
+    await audit.record_event(
+        db, event_kind=OUTCOME_KIND, source="delivery_records.store_pull_outcome", occurred_at=datetime.utcnow(),
+        actor=audit.derive_actor(actor_kind="scheduler", scheduler="github_watcher"), fact_time=outcome.merged_at,
+        operation_id=f"{OUTCOME_KIND}:{artifact}/{outcome.state}",
+        # The ledger compares these values with the first event's, but not the commit in the snapshot.
+        after_values={"outcome": outcome.state, "merge_commit_sha": outcome.merge_commit_sha},
+        context_snapshot={"repo_owner": owner, "repo_name": name, "issue_number": issue_number, "pr_number": number,
+                          "artifact": artifact, "merge_commit_sha": outcome.merge_commit_sha})
