@@ -1812,12 +1812,15 @@ class AgentMailService:
             .values(was_bound_as_supervisor=MailExternalActor.was_bound_as_supervisor)
             .returning(MailExternalActor.was_bound_as_supervisor, MailExternalActor.browser_user_id,
                        MailExternalActor.browser_admission, MailExternalActor.browser_session_id,
-                       MailExternalActor.token_hash)
+                       MailExternalActor.token_hash, MailExternalActor.revoked_at)
         )).one_or_none()
         supervisor_refusal = "supervisor_actor_not_bound"
         browser_refusal = "external_actor_send_forbidden"
         if actor is None:
             return ActorSendScope(set(), supervisor_refusal)
+        # The sender, a browser or a tool, can be revoked after its request was let in. The row shows it after the wait.
+        if required_signin() and actor.revoked_at is not None:
+            return ActorSendScope(set(), browser_refusal)
         if required_signin() and is_browser_actor(actor) and credential != ActorCredential.of(actor):
             return ActorSendScope(set(), browser_refusal)
         bound_teams = set(await db.scalars(

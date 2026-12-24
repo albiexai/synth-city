@@ -12,7 +12,9 @@ from pathlib import Path
 from app.services.installation.engine import CheckContext, Fix
 from app.services.user_sessions import missing_signin_settings
 
-from . import DEDICATED, MachineCheck, Reading, effective_agent_user, read_command, read_supervisor_tmux, read_tmux
+from . import (
+    DEDICATED, MachineCheck, Reading, effective_agent_user, is_plain_tmux, read_command, read_supervisor_tmux, read_tmux,
+)
 
 PROC_ROOT = Path("/proc")
 PTRACE_SCOPE = Path("/proc/sys/kernel/yama/ptrace_scope")
@@ -125,6 +127,8 @@ async def _socket(ctx: CheckContext) -> Reading:
         return Reading("pass", "The Supervisor tmux server is configured to start on launch")
     if status == "present" and await read_supervisor_tmux(ctx, "list-sessions", "-F", "#{session_id}") is not None:
         return Reading("pass", "The ordinary and Supervisor tmux servers are reachable")
+    if ctx.settings.signin_required and ctx.layout.layout.mode == "quick_start" and await is_plain_tmux(ctx):
+        return Reading("pass", "The tmux server is reachable. Plain tmux cannot run managed Supervisors")
     return Reading("unknown", "The Supervisor tmux server could not be verified")
 
 
