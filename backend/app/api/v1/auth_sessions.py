@@ -16,8 +16,8 @@ from app.services.instance_identity import configured_factory_name, read_factory
 from app.services.principal import Principal
 from app.services.team_directors_service import list_directed_preset_ids
 from app.services.user_sessions import (
-    USER_SESSION_HEADER, SessionClient, device_flow_enabled, resolve_mobile_session_identity, revoke_session,
-    signin_enabled,
+    USER_SESSION_HEADER, SessionClient, device_flow_enabled, github_signin_available, required_signin,
+    resolve_mobile_session_identity, revoke_session, signin_enabled,
 )
 
 router = APIRouter(prefix="/auth")
@@ -28,6 +28,12 @@ SessionId = Annotated[int, Path(alias="id", ge=1, le=2**63 - 1)]
 
 def require_signin_configured(response: Response) -> None:
     if not signin_enabled():
+        raise HTTPException(404, detail="signin_not_configured")
+    response.headers["Cache-Control"] = "no-store"
+
+
+def require_github_signin(response: Response) -> None:
+    if not github_signin_available():
         raise HTTPException(404, detail="signin_not_configured")
     response.headers["Cache-Control"] = "no-store"
 
@@ -56,6 +62,9 @@ class AuthStatus(BaseModel):
     signin_enabled: bool
     device_flow_enabled: bool
     instance_id: UUID4
+    # Left out while SIGNIN_REQUIRED is off.
+    github_signin_available: bool | None = None
+    remembered_sessions: bool | None = None
 
 
 async def read_user_identity(
@@ -82,12 +91,15 @@ class SessionRead(BaseModel):
     user_agent: str | None
 
 
-@router.get("/status")
+@router.get("/status", response_model_exclude_none=True)
 async def auth_status(db: Database) -> AuthStatus:
     return AuthStatus(
         signin_enabled=signin_enabled(),
         device_flow_enabled=device_flow_enabled(),
         instance_id=await read_factory_instance_id(db),
+        github_signin_available=github_signin_available() if required_signin() else None,
+        # SI-A2 builds remembered sessions and turns this on.
+        remembered_sessions=False if required_signin() else None,
     )
 
 

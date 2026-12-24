@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth_sessions import UserIdentity, read_user_identity, require_signin_configured
+from app.api.v1.auth_sessions import UserIdentity, read_user_identity, require_github_signin
 from app.database import get_db
 from app.services.factory_audit_service import record_observation
 from app.services.github_device_signin import SigninStartLimiter
@@ -15,7 +15,7 @@ from app.services.github_signin import (
     SigninError, complete_signin, consume_web_state, exchange_web_code, start_web_signin, verify_web_state,
 )
 
-router = APIRouter(prefix="/auth/github/web", dependencies=[Depends(require_signin_configured)])
+router = APIRouter(prefix="/auth/github/web", dependencies=[Depends(require_github_signin)])
 _start_limiter = SigninStartLimiter()
 _complete_limiter = SigninStartLimiter()
 

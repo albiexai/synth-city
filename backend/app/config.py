@@ -1,5 +1,7 @@
 """Application configuration using pydantic-settings."""
-from pydantic import Field
+from typing import Self
+
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.agent_config_settings import AgentConfigSettings, load_agent_config_settings
@@ -100,6 +102,9 @@ class Settings(BaseSettings):
     mail_capability_tokens_required: bool = True
     operator_token: str = Field(default="", repr=False)
 
+    # v4.7: every person signs in. Off by default, and temporary: a later v4.7 item makes it permanent.
+    signin_required: bool = False
+
     # User session lifetimes
     github_oauth_client_id: str = ""
     github_oauth_client_secret: str = Field(default="", repr=False)
@@ -135,6 +140,12 @@ class Settings(BaseSettings):
     # a server that belongs to another run. Ignored unless test_instance is set.
     test_instance_root: str = Field(default="", repr=False)
     test_instance_token: str = Field(default="", repr=False)
+
+    @model_validator(mode="after")
+    def _required_sign_in_needs_mail_tokens(self) -> Self:
+        if self.signin_required:
+            self.mail_capability_tokens_required = True
+        return self
 
 
 # Global settings instance
