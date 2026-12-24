@@ -287,16 +287,26 @@ func needsPane(s screen, p ink, width, room int) []string {
 		notes = readFailed(p, "what needs you", panel.needsErr, panel.needsRead, s.Now)
 	case panel.needsPartial:
 		notes = []string{p.apply(alert, " Some observations are unavailable.")}
+	case total == 0 && panel.needsRead.IsZero():
+		notes = unreadNote(p, panel.cancel != nil)
 	case total == 0:
 		return nil
 	}
 	return listPane(p, title, notes, items, total, width, room)
 }
 
+// unreadNote is for a pane that has no reading. Empty would look like nothing to show.
+func unreadNote(p ink, reading bool) []string {
+	if reading {
+		return []string{p.apply(quiet, " Reading…")}
+	}
+	return []string{p.apply(quiet, " Not read yet.")}
+}
+
 // underWayPane is absent when the answer names no campaign to list.
 func underWayPane(s screen, p ink, two bool, width, room int) []string {
 	panel := s.campaigns
-	if panel.rows[0].ID == 0 {
+	if panel.current().ID == 0 {
 		return nil
 	}
 	title, known := "Under way", !panel.workRead.IsZero()
@@ -308,13 +318,15 @@ func underWayPane(s screen, p ink, two bool, width, room int) []string {
 		notes = readFailed(p, "the work list", err, panel.workRead, s.Now)
 	} else if known && panel.workTotal == 0 {
 		notes = []string{p.apply(quiet, " No work is under way.")}
+	} else if !known {
+		notes = unreadNote(p, panel.cancel != nil)
 	}
 	return listPane(p, title, notes, underWayItems(panel.work, p, two), panel.workTotal, width, room)
 }
 
 // nextPane is absent when the answer has no dispatch order.
 func nextPane(s screen, p ink, width, room int) []string {
-	next := s.campaigns.rows[0].Next
+	next := s.campaigns.current().Next
 	if next == nil {
 		return nil
 	}
@@ -327,7 +339,7 @@ func nextPane(s screen, p ink, width, room int) []string {
 
 // deliveredPane shows the latest deliveries and how long ago each was.
 func deliveredPane(s screen, p ink, width, room int) []string {
-	done := s.campaigns.rows[0].Delivered
+	done := s.campaigns.current().Delivered
 	if done == nil {
 		return nil
 	}
@@ -335,7 +347,7 @@ func deliveredPane(s screen, p ink, width, room int) []string {
 	var notes []string
 	switch {
 	case len(done) > 0:
-	case s.campaigns.rows[0].BacklogKnown:
+	case s.campaigns.current().BacklogKnown:
 		notes = []string{p.apply(quiet, " Nothing is delivered yet.")}
 	default:
 		notes = []string{p.apply(alert, " No known delivery: the backlog is unknown.")}
@@ -353,7 +365,7 @@ func deliveredPane(s screen, p ink, width, room int) []string {
 
 // notStartedPane is one line for each area: its count and a bar against the largest area.
 func notStartedPane(s screen, p ink, width, room int) []string {
-	row := s.campaigns.rows[0]
+	row := s.campaigns.current()
 	if len(row.NotStarted) == 0 {
 		return nil
 	}
@@ -393,7 +405,7 @@ func stack(width, room int, panes ...func(width, room int) []string) []string {
 // campaignLists is two columns from narrowWidth, with Under way and Just
 // delivered on the left. Below it, or with nothing for one side, it is one stack.
 func campaignLists(s screen, p ink, width, room int) []string {
-	row := s.campaigns.rows[0]
+	row := s.campaigns.current()
 	wide := width >= narrowWidth
 	under := func(w, r int) []string { return underWayPane(s, p, wide, w, r) }
 	next := func(w, r int) []string { return nextPane(s, p, w, r) }
@@ -419,16 +431,102 @@ func campaignLists(s screen, p ink, width, room int) []string {
 	return lines
 }
 
+// tabLine is one tab for each campaign. When they do not fit, the current one
+// stays, with the neighbours that fit and a mark for the rest.
+func tabLine(p ink, rows []factory.CampaignProgress, current, width int) string {
+	tabs := make([]string, len(rows))
+	for i, row := range rows {
+		parts := []string{strconv.Itoa(i+1) + " " + plain(row.Team.Name)}
+		if name, _ := campaignTitle(plain(row.Selector)); name != "" {
+			parts = append(parts, name)
+		}
+		if _, total := campaignGroups(row); row.BacklogKnown && total > 0 {
+			parts = append(parts, strconv.Itoa(int(100*float64(row.Done)/float64(total)))+"%")
+		}
+		switch {
+		case row.NeedsUnknown && row.NeedsYou == 0:
+			parts = append(parts, "! ?")
+		case row.NeedsUnknown:
+			parts = append(parts, "! "+strconv.Itoa(row.NeedsYou)+"+")
+		case row.NeedsYou > 0:
+			parts = append(parts, "! "+strconv.Itoa(row.NeedsYou))
+		}
+		switch {
+		case row.Err != nil && row.Status == "":
+			parts = append(parts, "unavailable")
+		case row.Err != nil:
+			parts = append(parts, "old")
+		}
+		tabs[i] = strings.Join(parts, "  ")
+	}
+	draw := func(from, to int) (string, int) {
+		var line []string
+		for i := from; i < to; i++ {
+			if i == current {
+				line = append(line, p.apply(focus, "▶"+tabs[i]))
+			} else {
+				line = append(line, p.apply(quiet, " "+tabs[i]))
+			}
+		}
+		text := strings.Join(line, "   ")
+		if from > 0 {
+			text = p.apply(quiet, "‹ ") + text
+		}
+		if to < len(tabs) {
+			text += p.apply(quiet, " ›")
+		}
+		return text, ansi.StringWidth(text)
+	}
+	from, to := current, current+1
+	for grown := true; grown; {
+		grown = false
+		if to < len(tabs) {
+			if _, w := draw(from, to+1); w <= width {
+				to, grown = to+1, true
+			}
+		}
+		if from > 0 {
+			if _, w := draw(from-1, to); w <= width {
+				from, grown = from-1, true
+			}
+		}
+	}
+	text, _ := draw(from, to)
+	return clip(text, width)
+}
+
+// pageFooter drops hints from the right when there is no room, and keeps Esc.
+func pageFooter(campaigns, width int) string {
+	hints := []string{"r reload"}
+	if campaigns > 1 {
+		hints = []string{"←/→ campaign", "r reload"}
+	}
+	for {
+		text := strings.Join(append(hints[:len(hints):len(hints)], "Esc back"), "  ")
+		if len(hints) == 0 || ansi.StringWidth(text) <= width {
+			return text
+		}
+		hints = hints[:len(hints)-1]
+	}
+}
+
 // campaignFreshness is the state and the age of the reading, long then short.
 func campaignFreshness(s screen) (long, short string, style lipgloss.Style) {
 	state, style := "● Live", ready
+	row, at := s.campaigns.current(), s.campaigns.lastGood
+	if row.Err != nil && !s.campaigns.readAt[row.Team.ID].IsZero() {
+		at = s.campaigns.readAt[row.Team.ID]
+	}
+	if row.Status == "" {
+		return "Not read", "Not read", alert // there is no reading to give an age
+	}
 	switch {
 	case strings.HasPrefix(s.Status, "Frozen"):
 		state, style = "Frozen", alert
-	case s.campaigns.err != nil:
+	case s.campaigns.err != nil || row.Err != nil:
 		state, style = "Cached", alert
 	}
-	read := span(age(s.campaigns.lastGood, s.Now))
+	read := span(age(at, s.Now))
 	return state + " · read " + read + " ago", state + " · " + read, style
 }
 
@@ -448,7 +546,7 @@ func campaignElapsed(row factory.CampaignProgress) string {
 func renderCampaignPage(s screen, p ink) string {
 	w, h := s.Width, s.Height
 	panel := s.campaigns
-	row := panel.rows[0]
+	row := panel.current()
 
 	title := p.apply(accent, "SYNTH CITY")
 	long, short, fresh := campaignFreshness(s)
@@ -494,15 +592,25 @@ func renderCampaignPage(s screen, p ink) string {
 	}
 	second := sides(p, named, w, quiet, right...)
 
-	lines := []string{top, second}
-	if panel.err != nil {
-		lines = append(lines, p.apply(danger, clip("Refresh failed: "+plain(panel.err.Error()), w)))
+	lines := []string{top}
+	if len(panel.rows) > 1 {
+		lines = append(lines, tabLine(p, panel.rows, min(panel.offset, len(panel.rows)-1), w))
+	}
+	unread := row.Status == ""
+	if !unread {
+		lines = append(lines, second)
+	}
+	switch failure := cmp.Or(panel.err, row.Err); {
+	case unread:
+		lines = append(lines, p.apply(danger, clip("Unavailable · "+plain(teamLabel(row.Team)), w)), clip(plain(row.Err.Error()), w))
+	case failure != nil:
+		lines = append(lines, p.apply(danger, clip("Refresh failed: "+plain(failure.Error()), w)))
 	}
 	// A pane without room for one row is left out.
-	if room := h - len(lines) - 1; room >= 3 {
+	if room := h - len(lines) - 1; room >= 3 && !unread {
 		lines = append(lines, needsPane(s, p, w, room)...)
 	}
-	if room := h - len(lines) - 1; room >= 3 {
+	if room := h - len(lines) - 1; room >= 3 && !unread {
 		var body []string
 		for _, line := range campaignProgressBody(row, p, max(1, w-4)) {
 			body = append(body, " "+line)
@@ -513,6 +621,6 @@ func renderCampaignPage(s screen, p ink) string {
 	for len(lines) < h-1 {
 		lines = append(lines, "")
 	}
-	lines = append(lines[:max(0, h-1)], commandBar(p, "r reload  Esc back", w))
+	lines = append(lines[:max(0, h-1)], commandBar(p, pageFooter(len(panel.rows), w), w))
 	return strings.Join(lines, "\n")
 }
