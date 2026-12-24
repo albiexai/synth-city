@@ -455,8 +455,11 @@ class PaneHub:
                         await self._pane.replace_pipe(opened.path)
                 snapshot = await self._pane.snapshot()
             except PaneGone:
-                await self._discard_stream(opened)
-                await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
+                try:
+                    await self._discard_stream(opened)
+                finally:
+                    # A failed stream cleanup must not leave the viewers or the writer attached to a lost pane.
+                    await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
                 raise
             except BaseException:
                 await self._discard_stream(opened)
