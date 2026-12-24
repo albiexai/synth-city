@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Start one isolated Albiex Synth City instance for the E2E journeys.
 #
-# The instance has its own temporary root: HOME, database, a private tmux
-# server and fake harness binaries. The seed, the backend and tmux run with an
+# The instance has its own temporary root: HOME, database, an installation
+# layout, two private tmux servers (agents and Supervisors) and fake harness
+# binaries. It never reads a layout from /etc or from the user's HOME. The seed, the backend and tmux run with an
 # allowlisted environment (env -i). The instance never reads the checkout's
 # .env, never starts a real agent CLI, never contacts GitHub or another Albiex Synth City,
 # and never signals processes outside its own tmux server.
@@ -101,11 +102,24 @@ touch "$ROOT/$ROOT_MARKER"
 E2E_HOME="$ROOT/home"
 TMUX_DIR="$ROOT/tmux"
 TMUX_SOCKET="$TMUX_DIR/deck-e2e.sock"
+SUPERVISOR_SOCKET="$TMUX_DIR/deck-e2e-supervisor.sock"
 FAKE_BIN="$ROOT/bin"
 RUN_DIR="$ROOT/run"
 DB_PATH="$ROOT/deck-e2e.db"
-mkdir -p "$E2E_HOME" "$TMUX_DIR" "$FAKE_BIN" "$RUN_DIR"
-chmod 700 "$TMUX_DIR"
+mkdir -p "$E2E_HOME" "$TMUX_DIR" "$FAKE_BIN" "$RUN_DIR" "$ROOT/state" "$ROOT/work"
+chmod 700 "$TMUX_DIR" "$ROOT/state"
+
+# The instance's own installation layout. Without it, the backend reads the layout of an
+# installation on this computer and tries to use that installation's folders (#2810).
+LAYOUT="$ROOT/layout.toml"
+cat >"$LAYOUT" <<EOF
+mode = "quick_start"
+controller_user = '$(id -un)'
+agent_user = '$(id -un)'
+install_root = '$REPO_ROOT'
+state_dir = '$ROOT/state'
+work_root = '$ROOT/work'
+EOF
 
 backend_pid=""
 tmux_owned=0
@@ -124,6 +138,10 @@ cleanup() {
   # that the socket belongs to this instance.
   if [[ "$tmux_owned" == 1 ]]; then
     "$TMUX_BIN" -S "$TMUX_SOCKET" kill-server 2>/dev/null || true
+    # The Supervisor server starts with the first Supervisor, so there may be none.
+    if [[ -S "$SUPERVISOR_SOCKET" && "$(readlink -f "$SUPERVISOR_SOCKET")" == "$(readlink -f "$ROOT")"/* ]]; then
+      "$TMUX_BIN" -S "$SUPERVISOR_SOCKET" kill-server 2>/dev/null || true
+    fi
   fi
   if [[ "${E2E_KEEP_ROOT:-0}" == 1 ]]; then
     echo "e2e-instance: kept $ROOT" >&2
@@ -158,9 +176,14 @@ echo "tmux is disabled on this Albiex Synth City E2E instance (E2E_NO_TMUX=1)" >
 exit 1
 EOF
 else
-  # Every tmux call (Albiex Synth City and the seed) goes to the private socket.
+  # Every tmux call (Albiex Synth City and the seed) goes to a private socket. The controller
+  # asks for the Supervisor's server with --supervisor-server; that is a second socket.
   cat >"$FAKE_BIN/tmux" <<EOF
 #!/bin/sh
+if [ "\${1:-}" = --supervisor-server ]; then
+  shift
+  exec /usr/bin/python3 -I "$REPO_ROOT/scripts/e2e/supervisor-tmux.py" "$TMUX_BIN" "$SUPERVISOR_SOCKET" "\$@"
+fi
 exec "$TMUX_BIN" -S "$TMUX_SOCKET" "\$@"
 EOF
 fi
@@ -178,6 +201,7 @@ CLEAN_ENV=(
   "XDG_CACHE_HOME=$E2E_HOME/.cache" "XDG_STATE_HOME=$E2E_HOME/.local/state"
   "SYNTH_CITY_URL=$INSTANCE_URL"
   "E2E_NO_TMUX=$NO_TMUX"
+  "INSTALLATION_LAYOUT_PATH=$LAYOUT"
 )
 if [[ -n "${E2E_SEED_NOW:-}" ]]; then
   CLEAN_ENV+=("E2E_SEED_NOW=$E2E_SEED_NOW")
@@ -195,6 +219,7 @@ if [[ "$NO_TMUX" == 1 ]]; then
   CLEAN_ENV+=("E2E_NO_PANES=1")
 else
   [[ ! -e "$TMUX_SOCKET" ]] || refuse "$TMUX_SOCKET exists already; use a new E2E_ROOT"
+  [[ ! -e "$SUPERVISOR_SOCKET" ]] || refuse "$SUPERVISOR_SOCKET exists already; use a new E2E_ROOT"
   case "$TMUX_SOCKET" in
     "$ROOT"/*) ;;
     *) refuse "the tmux socket is outside the instance root" ;;
