@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 import httpx
 from sqlalchemy import select, update
@@ -47,24 +49,8 @@ def _eligible_jobs(scope_id: int):
         GithubWorkItem.pr_number == GithubIssueClosure.pr_number, GithubIssueClosure.completed_at.is_(None))
 
 
-async def _issue_is_open(client: GithubClient, owner: str, repo: str, issue_number: int) -> bool:
-    issue = await client.get_issue(owner, repo, issue_number)
-    if issue is None or issue.get("state") not in {"open", "closed"}:
-        raise GithubClientResponseError("GitHub issue state was unavailable for closure")
-    return issue["state"] == "open"
-
-
-async def _deliver(db: AsyncSession, scope_id: int, item_id: int, retry_at: datetime, client: GithubClient) -> bool:
-    claim = _eligible_jobs(scope_id).where(GithubIssueClosure.work_item_id == item_id,
-        GithubIssueClosure.next_attempt_at == retry_at)
-    target = (await db.execute(claim.with_only_columns(GithubIssueClosure.repo_owner, GithubIssueClosure.repo_name,
-        GithubIssueClosure.issue_number, GithubIssueClosure.pr_number))).one_or_none()
-    if target is None or hold_code():
-        return False
-    owner, repo, issue_number, pr_number = target
-    if not await _issue_is_open(client, owner, repo, issue_number):
-        return True
-
+async def _merge_evidence(client: GithubClient, owner: str, repo: str, pr_number: int) -> tuple[str, datetime]:
+    """Return the merge commit and the merge time of the exact pull request."""
     pull = await client.get_pull(owner, repo, pr_number)
     base = pull.get("base")
     base_repo = base.get("repo") if isinstance(base, dict) else None
@@ -81,7 +67,49 @@ async def _deliver(db: AsyncSession, scope_id: int, item_id: int, retry_at: date
         raise GithubClientResponseError("GitHub merge time was invalid for issue closure") from error
     if merged_at.tzinfo is None:
         raise GithubClientResponseError("GitHub merge time was missing its time zone")
+    return merge_sha, merged_at
 
+
+async def _closure_state(
+    client: GithubClient, owner: str, repo: str, issue_number: int,
+    read_merge: Callable[[], Awaitable[tuple[str, datetime]]],
+) -> Literal["closed", "open", "reopened"]:
+    """Read the issue now. A reopening after the merge says that the work is not finished, so the issue stays open."""
+    issue = await client.get_issue(owner, repo, issue_number)
+    if issue is None or issue.get("state") not in {"open", "closed"}:
+        raise GithubClientResponseError("GitHub issue state was unavailable for closure")
+    if issue["state"] == "closed":
+        return "closed"
+    if issue.get("state_reason") != "reopened":
+        return "open"
+    _, merged_at = await read_merge()
+    reopened_at = await client.last_reopened_at(owner, repo, issue_number)
+    if reopened_at is None:
+        raise GithubClientResponseError("GitHub reopening time was unavailable for closure")
+    # GitHub gives whole seconds. In the same second the order is unknown, so the issue stays open.
+    return "reopened" if reopened_at >= merged_at else "open"
+
+
+async def _deliver(db: AsyncSession, scope_id: int, item_id: int, retry_at: datetime, client: GithubClient) -> bool:
+    claim = _eligible_jobs(scope_id).where(GithubIssueClosure.work_item_id == item_id,
+        GithubIssueClosure.next_attempt_at == retry_at)
+    target = (await db.execute(claim.with_only_columns(GithubIssueClosure.repo_owner, GithubIssueClosure.repo_name,
+        GithubIssueClosure.issue_number, GithubIssueClosure.pr_number))).one_or_none()
+    if target is None or hold_code():
+        return False
+    owner, repo, issue_number, pr_number = target
+    evidence: tuple[str, datetime] | None = None
+
+    async def merge() -> tuple[str, datetime]:
+        nonlocal evidence
+        if evidence is None:
+            evidence = await _merge_evidence(client, owner, repo, pr_number)
+        return evidence
+
+    if await _closure_state(client, owner, repo, issue_number, merge) != "open":
+        return True
+
+    merge_sha, merged_at = await merge()
     marker = f"<!-- deck:issue-closure:{pr_number}:{merge_sha} -->"
     # GitHub's filter is exclusive. Keep comments posted in the same second as the merge.
     since = (merged_at.astimezone(timezone.utc) - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -90,14 +118,14 @@ async def _deliver(db: AsyncSession, scope_id: int, item_id: int, retry_at: date
         # A truncated list cannot prove the completion comment is absent.
         if len(comments) >= _COMMENT_SCAN_LIMIT:
             raise GithubClientResponseError("GitHub issue comments were incomplete for closure")
-        if not await _issue_is_open(client, owner, repo, issue_number):
+        if await _closure_state(client, owner, repo, issue_number, merge) != "open":
             return True
         if await db.scalar(claim.with_only_columns(GithubIssueClosure.work_item_id)) is None or hold_code():
             return False
         body = f"Delivered in PR #{pr_number} at merge commit `{merge_sha}`.\n\n{marker}"
         await client.create_issue_comment(owner, repo, issue_number, body)
 
-    if not await _issue_is_open(client, owner, repo, issue_number):
+    if await _closure_state(client, owner, repo, issue_number, merge) != "open":
         return True
     if await db.scalar(claim.with_only_columns(GithubIssueClosure.work_item_id)) is None or hold_code():
         return False

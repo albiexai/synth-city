@@ -1,7 +1,7 @@
 """Post-merge issue closure uses only committed and still-eligible work."""
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -13,6 +13,8 @@ from app.database import Base
 from app.models.database import AgentTeamPreset, GithubIssueClosure, GithubWorkItem, TeamGithubScope
 from app.services.github_client import GithubClientResponseError
 from app.services.github_verification_service import github_verification_service
+
+MERGED_AT = datetime(2026, 11, 26, 7, tzinfo=timezone.utc)
 
 
 @asynccontextmanager
@@ -54,6 +56,9 @@ async def job(tmp_path, monkeypatch):
 class Github:
     def __init__(self, *, lose=None):
         self.issue_state = "open"
+        self.state_reason = None
+        self.reopened_at = None  # an exception stands for a failed read
+        self.reads = 0
         self.comments = []
         self.closed = 0
         self.lose = lose
@@ -62,7 +67,17 @@ class Github:
 
     async def get_issue(self, owner, repo, number):
         assert (owner, repo, number) == ("o", "r", 94)
-        return {"number": number, "state": self.issue_state}
+        self.reads += 1
+        return {"number": number, "state": self.issue_state, "state_reason": self.state_reason}
+
+    async def last_reopened_at(self, owner, repo, number):
+        assert (owner, repo, number) == ("o", "r", 94)
+        if isinstance(self.reopened_at, Exception):
+            raise self.reopened_at
+        return self.reopened_at
+
+    def reopen(self, at):
+        self.issue_state, self.state_reason, self.reopened_at = "open", "reopened", at
 
     async def get_pull(self, owner, repo, number):
         assert (owner, repo, number) == ("o", "r", 5)
@@ -84,7 +99,7 @@ class Github:
 
     async def close_issue(self, owner, repo, number):
         self.closed += 1
-        self.issue_state = "closed"
+        self.issue_state, self.state_reason = "closed", "completed"
         if self.lose == "close":
             raise httpx.ReadTimeout("Fixture lost the close response")
 
@@ -94,6 +109,17 @@ async def poll(sessions, scope_id, client):
 
     async with sessions() as db:
         await process_issue_closures(db, scope_id, client)
+
+
+async def poll_when_due(job, client):
+    """Run one poll after the retry delay. Return whether the job is complete."""
+    sessions, scope_id, item_id = job
+    async with sessions.begin() as db:
+        await db.execute(update(GithubIssueClosure).where(GithubIssueClosure.work_item_id == item_id)
+            .values(next_attempt_at=datetime.utcnow() - timedelta(seconds=1)))
+    await poll(sessions, scope_id, client)
+    async with sessions() as db:
+        return (await db.get(GithubIssueClosure, item_id)).completed_at is not None
 
 
 @pytest.mark.asyncio
@@ -296,3 +322,76 @@ async def test_incomplete_comment_history_cannot_prove_the_note_is_absent(job):
 
     assert len(remote.comments) == 500
     assert remote.closed == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("after_merge", [timedelta(0), timedelta(days=1)], ids=["same second", "later"])
+async def test_lost_reply_then_reopened_is_not_closed_again(job, after_merge):
+    remote = Github(lose="close")
+    assert not await poll_when_due(job, remote)
+    assert remote.closed == 1
+    remote.lose = None
+    remote.reopen(MERGED_AT + after_merge)
+    assert await poll_when_due(job, remote)
+    assert (remote.issue_state, remote.closed, len(remote.comments)) == ("open", 1, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize(("moment", "comments"), [("list_issue_comments", 0), ("create_issue_comment", 1)])
+async def test_reopened_between_the_comment_and_the_close(job, monkeypatch, moment, comments):
+    # The first moment is just before the comment: then the job writes nothing at all.
+    remote = Github()
+    request = getattr(remote, moment)
+
+    async def reopened_meanwhile(*args, **kwargs):
+        answer = await request(*args, **kwargs)
+        remote.reopen(MERGED_AT + timedelta(days=1))
+        return answer
+
+    monkeypatch.setattr(remote, moment, reopened_meanwhile)
+    assert await poll_when_due(job, remote)
+    assert (remote.issue_state, remote.closed, len(remote.comments)) == ("open", 0, comments)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_issue_reopened_before_its_merge_is_closed_once(job):
+    remote = Github()
+    remote.reopen(MERGED_AT - timedelta(seconds=1))
+    assert await poll_when_due(job, remote)
+    assert await poll_when_due(job, remote)
+    assert (remote.issue_state, remote.closed, len(remote.comments)) == ("closed", 1, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("unreadable", [
+    httpx.ReadTimeout("Fixture lost the reopening"), GithubClientResponseError("Fixture answer was malformed"), None,
+], ids=["failed request", "malformed answer", "no event"])
+async def test_unreadable_reopening_waits(job, unreadable):
+    remote = Github()
+    remote.reopen(unreadable)
+    assert not await poll_when_due(job, remote)
+    assert (remote.closed, remote.comments) == (0, [])
+    remote.reopen(MERGED_AT - timedelta(days=1))
+    assert await poll_when_due(job, remote)
+    assert (remote.closed, len(remote.comments)) == (1, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_retired_job_never_runs_again(job):
+    sessions, _, item_id = job
+    remote = Github()
+    remote.reopen(MERGED_AT + timedelta(days=1))
+    # A discussion too long to read does not keep the job waiting: it stops before it reads the comments.
+    remote.comments = discussion = [{"body": "An unrelated comment"}] * 500
+    assert await poll_when_due(job, remote)
+    reads = remote.reads
+    async with sessions.begin() as db:
+        item = await db.get(GithubWorkItem, item_id)
+        await github_verification_service._mark_merged_with_fact(db, item, {"number": 5}, source="closure-test")
+    assert await poll_when_due(job, remote)
+    assert (remote.reads, remote.closed) == (reads, 0) and remote.comments is discussion and len(discussion) == 500
