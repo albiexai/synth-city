@@ -9,20 +9,55 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read  # the change detector lists the changed files
+  pull-requests: read  # the selector and the change detector list the changed files
 
 env:
   BACKEND_SHARDS: '4'   # must equal the length of the shard matrix below (a test checks it)
 
 concurrency:
-  group: backend-regressions-${{ github.event.pull_request.number || github.ref }}
+  # Each push to a release branch has its own group, so a later push does not cancel its full run (#2797).
+  group: backend-regressions-${{ github.event.pull_request.number || (startsWith(github.ref, 'refs/heads/release/') && github.sha) || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # Which tests this run needs (#2780, #2797). The selector and its map come from the pull request's BASE commit,
+  # so a pull request cannot change them for itself. A pull request that edits this workflow can: the verifier
+  # checks every workflow change by hand. No output means the full suite. This job is not a required check.
+  backend-scope:
+    name: Backend test scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      selection: ${{ steps.select.outputs.selection }}
+    steps:
+      - name: Check out the selector of the pull request base
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .base-ci
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - name: Select the backend tests
+        id: select
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo "This is not a pull request; the full suite runs."
+          elif [ -f .base-ci/scripts/ci/backend_areas.py ]; then
+            python3 .base-ci/scripts/ci/backend_areas.py || echo "The selector failed; the full suite runs."
+          else
+            echo "The base selector is not available; the full suite runs."
+          fi
+
   # The backend suite runs as parallel shards (#1013). A shard runs whole test files chosen by
   # scripts/ci/backend_shards.py. These shard jobs are not required checks; the gate below is.
   backend:
     name: Backend shard ${{ matrix.shard }} of 4   # the env context is not available in a job name; a test checks the 4
+    needs: backend-scope
+    if: ${{ !cancelled() }}   # a failed scope job leaves no selection, and then everything runs
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -38,14 +73,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Detect a non-product-only change
-        id: changes
-        working-directory: .
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci/docs_only.py
       - name: Check out the workflow's gate tooling
-        if: steps.changes.outputs.run_suites != 'false'
         uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
@@ -55,24 +83,19 @@ jobs:
             .github
           persist-credentials: false
       - uses: actions/setup-python@v7
-        if: steps.changes.outputs.run_suites != 'false'
         with:
           python-version: '3.12'
           cache: pip
           cache-dependency-path: backend/requirements.txt
       - run: python -m pip install -r backend/requirements.txt
-        if: steps.changes.outputs.run_suites != 'false'
       - uses: actions/setup-node@v7
-        if: steps.changes.outputs.run_suites != 'false'
         with:
           node-version: '24'
       - name: Configure disposable Git fixtures
-        if: steps.changes.outputs.run_suites != 'false'
         run: |
           git config --global user.name 'Factory CI'
           git config --global user.email 'factory-ci@users.noreply.github.com'
       - name: Configure synthetic installation settings
-        if: steps.changes.outputs.run_suites != 'false'
         run: |
           cat > backend/.env <<'EOF'
           OPERATOR_TOKEN=synthetic-ci-operator
@@ -81,16 +104,30 @@ jobs:
           MAIL_CAPABILITY_TOKENS_REQUIRED=true
           DEBUG=invalid
           EOF
+      - name: Check out the shard planner of the pull request base
+        if: needs.backend-scope.outputs.selection != ''
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .base-ci
+          sparse-checkout: scripts/ci
+          persist-credentials: false
       - name: Collect the test identities of this shard
-        if: steps.changes.outputs.run_suites != 'false'
         working-directory: backend
-        # A collection error makes pytest exit non-zero, so the shard fails here before it runs anything.
+        # A collection error makes pytest exit non-zero, so the shard fails here before it runs anything. Only a
+        # reduced selection uses the base planner; every other run uses the planner of the tested tree.
+        env:
+          SELECTION: ${{ needs.backend-scope.outputs.selection }}
         run: |
-          python ../scripts/ci/backend_shards.py --shard ${{ matrix.shard }} --of ${{ env.BACKEND_SHARDS }} > backend-shard-files.txt
+          planner=(../scripts/ci/backend_shards.py)
+          case "$SELECTION" in
+            *'"mode":"project"'*|*'"mode":"backend"'*)
+              planner=(../.base-ci/scripts/ci/backend_shards.py --tests tests --selection "$SELECTION") ;;
+          esac
+          python "${planner[@]}" --shard ${{ matrix.shard }} --of ${{ env.BACKEND_SHARDS }} > backend-shard-files.txt
           python -m pytest $(cat backend-shard-files.txt) --collect-only -q -p no:cacheprovider > backend-shard-collect.txt || { cat backend-shard-collect.txt; exit 1; }
           grep '::' backend-shard-collect.txt > backend-shard-${{ matrix.shard }}-collected.txt
       - name: Run this shard of the backend suite
-        if: steps.changes.outputs.run_suites != 'false'
         working-directory: backend
         # The 30 slowest tests go to the log. The JUnit file keeps the time of every test case (#866). The
         # identity plugin records every executed test once, for the partition check of the gate (#1013).
@@ -105,7 +142,7 @@ jobs:
           python ../.workflow-ci/scripts/ci/backend_shard_identities.py --artifacts . --shard ${{ matrix.shard }} --registry ../.workflow-ci/.github/known-flakes.json
       - name: Keep the backend test timings and identities
         # Runs after a failed suite too, so a failing run still keeps what pytest wrote.
-        if: always() && steps.changes.outputs.run_suites != 'false'
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: backend-test-timings-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
@@ -121,7 +158,7 @@ jobs:
   # The gate permits ordinary test failures only when they match the known-flakes registry (#1303).
   backend-gate:
     name: Full backend regression tests
-    needs: backend
+    needs: [backend-scope, backend]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -154,31 +191,28 @@ jobs:
           persist-credentials: false
       - name: Validate the known-flakes registry
         run: python3 .workflow-ci/scripts/ci/known_flakes.py .workflow-ci/.github/known-flakes.json
-      - name: Detect a non-product-only change
-        id: changes
-        working-directory: .
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .workflow-ci/scripts/ci/docs_only.py
+      - name: Check out the shard planner of the pull request base
+        if: needs.backend-scope.outputs.selection != ''
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .base-ci
+          sparse-checkout: scripts/ci
+          persist-credentials: false
       - uses: actions/setup-python@v7
-        if: steps.changes.outputs.run_suites != 'false'
         with:
           python-version: '3.12'
           cache: pip
           cache-dependency-path: candidate/backend/requirements.txt
       - run: python -m pip install -r candidate/backend/requirements.txt
-        if: steps.changes.outputs.run_suites != 'false'
       - uses: actions/setup-node@v7
-        if: steps.changes.outputs.run_suites != 'false'
         with:
           node-version: '24'
       - name: Configure disposable Git fixtures
-        if: steps.changes.outputs.run_suites != 'false'
         run: |
           git config --global user.name 'Factory CI'
           git config --global user.email 'factory-ci@users.noreply.github.com'
       - name: Configure synthetic installation settings
-        if: steps.changes.outputs.run_suites != 'false'
         run: |
           cat > candidate/backend/.env <<'EOF'
           OPERATOR_TOKEN=synthetic-ci-operator
@@ -188,26 +222,33 @@ jobs:
           DEBUG=invalid
           EOF
       - uses: actions/download-artifact@v5
-        if: steps.changes.outputs.run_suites != 'false'
         with:
           # Untouched shards can come from earlier attempts of this same run.
           pattern: backend-test-timings-*-attempt-*
           path: shard-artifacts
           merge-multiple: false
       - name: Collect the full backend suite
-        if: steps.changes.outputs.run_suites != 'false'
         working-directory: candidate/backend
+        # The full suite, or for a reduced selection the files that the base planner keeps. The log names what is
+        # left out and why.
+        env:
+          SELECTION: ${{ needs.backend-scope.outputs.selection }}
         run: |
-          python -m pytest tests --collect-only -q -p no:cacheprovider --ignore=tests/test_cc_bridge_real_sudo.py > backend-full-collect.txt || { cat backend-full-collect.txt; exit 1; }
+          files=tests
+          case "$SELECTION" in
+            *'"mode":"project"'*|*'"mode":"backend"'*)
+              planner=(../../.base-ci/scripts/ci/backend_shards.py --tests tests --selection "$SELECTION")
+              python "${planner[@]}" --report | tee -a "$GITHUB_STEP_SUMMARY"
+              files=$(python "${planner[@]}" --list) ;;
+          esac
+          python -m pytest $files --collect-only -q -p no:cacheprovider --ignore=tests/test_cc_bridge_real_sudo.py > backend-full-collect.txt || { cat backend-full-collect.txt; exit 1; }
           grep '::' backend-full-collect.txt > backend-full-collected.txt
       - name: Prove that the shards ran every test exactly once
-        if: steps.changes.outputs.run_suites != 'false'
         run: >-
           python .workflow-ci/scripts/ci/backend_shard_identities.py
           --full candidate/backend/backend-full-collected.txt --artifacts shard-artifacts --shards ${{ env.BACKEND_SHARDS }}
           --registry .workflow-ci/.github/known-flakes.json
       - name: Check the active factory fixtures
-        if: steps.changes.outputs.run_suites != 'false'
         working-directory: candidate
         run: python scripts/factory-fixtures.py --check
 

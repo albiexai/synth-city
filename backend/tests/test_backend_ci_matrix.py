@@ -59,7 +59,7 @@ def test_only_the_gate_carries_the_required_name_and_the_shards_are_not_required
 @pytest.mark.invariant
 def test_the_gate_depends_on_the_shards_runs_always_and_fails_first_on_a_bad_shard_result():
     gate = _gate()
-    assert gate["needs"] in ("backend", ["backend"])
+    assert gate["needs"] == ["backend-scope", "backend"]
     assert "always()" in gate["if"]
     first = gate["steps"][0]
     assert "needs.backend.result" in str(first["env"]) and "exit 1" in first["run"]
@@ -224,6 +224,102 @@ def test_a_failed_job_rerun_uses_the_newest_producer_result(tmp_path, local_shar
         gate = _run_local_gate(tmp_path, local_shard_workflow)
         assert gate.returncode == expected, gate.stdout + gate.stderr
         assert f"shard 1: backend-test-timings-1-attempt-{attempt}" in gate.stdout
+
+
+def _step(job: str, name: str) -> dict:
+    return next(step for step in _jobs()[job]["steps"] if step.get("name") == name)
+
+
+def _copy_tool(folder: Path, *names: str) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        shutil.copyfile(ROOT / "scripts/ci" / name, folder / name)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("event, selector", [
+    ("pull_request", None), ("pull_request", "raise SystemExit(1)\n"), ("pull_request", ""), ("push", "real"),
+], ids=["base without a selector", "selector fails", "selector says nothing", "push"])
+def test_the_scope_job_reports_no_selection_in_doubt(tmp_path, event, selector):
+    """#2797: no selection means the full suite. The selector comes from the pull request's base commit."""
+    job = _jobs()["backend-scope"]
+    checkout, step = job["steps"]
+    assert checkout["with"]["ref"] == "${{ github.event.pull_request.base.sha }}"
+    assert checkout["if"] == "github.event_name == 'pull_request'" and checkout["continue-on-error"] is True
+    assert job["outputs"] == {"selection": "${{ steps.select.outputs.selection }}"}
+    assert _jobs()["backend"]["if"] == "${{ !cancelled() }}"   # a failed scope job does not skip the shards
+    tools = tmp_path / ".base-ci/scripts/ci"
+    if selector == "real":
+        _copy_tool(tools, "backend_areas.py", "backend_areas.json", "docs_only.py")
+    elif selector is not None:
+        tools.mkdir(parents=True)
+        (tools / "backend_areas.py").write_text(selector, encoding="utf-8")
+    out = tmp_path / "out"
+    out.touch()
+    done = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp_path, capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": event})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert out.read_text(encoding="utf-8") == ""
+
+
+TESTS = [f"tests/test_{name}.py" for name in "abcde"] + ["tests/upgrade/test_u.py"]
+
+
+def _selection(mode: str) -> str:
+    wide = TESTS[:4] if mode == "project" else []
+    return json.dumps({"mode": mode, "reasons": ["why"], "project_wide": wide}, separators=(",", ":"))
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("selection, expected", [
+    ("", TESTS), (_selection("all"), TESTS), ("not json", TESTS), (_selection("project"), TESTS[:4]),
+], ids=["no selection", "mode all", "unreadable", "reduced"])
+def test_shards_and_gate_run_the_same_files_and_reduce_only_on_the_base_planner(tmp_path, selection, expected):
+    """#2797: a full run uses the planner of the tested tree, as before; a reduced run uses only the base planner."""
+    reduced = expected != TESTS
+    for job in ("backend", "backend-gate"):
+        planner = _step(job, "Check out the shard planner of the pull request base")
+        assert planner["with"]["ref"] == "${{ github.event.pull_request.base.sha }}"
+    for root in (tmp_path, tmp_path / "candidate"):
+        for name in TESTS:
+            path = root / "backend" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"def test_{Path(name).stem}():\n    pass\n", encoding="utf-8")
+    # The planner that must not be used fails the step.
+    used, unused = (".base-ci", ".") if reduced else (".", ".base-ci")
+    _copy_tool(tmp_path / used / "scripts/ci", "backend_shards.py", "backend_shard_weights.json")
+    (tmp_path / unused / "scripts/ci").mkdir(parents=True, exist_ok=True)
+    (tmp_path / unused / "scripts/ci/backend_shards.py").write_text("raise SystemExit(3)\n", encoding="utf-8")
+    summary = tmp_path / "summary"
+    env = {**os.environ, "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+           "PYTHONPATH": "", "SELECTION": selection, "GITHUB_STEP_SUMMARY": str(summary)}
+
+    def run(step, cwd):
+        script = step["run"].replace("${{ env.BACKEND_SHARDS }}", "4")
+        assert step["env"]["SELECTION"] == "${{ needs.backend-scope.outputs.selection }}"
+        return script, subprocess.run(["bash", "-e", "-c", script], cwd=cwd, env=env, capture_output=True, text=True,
+                                      timeout=120)
+
+    collected = []
+    for shard in "1234":
+        step = dict(_step("backend", "Collect the test identities of this shard"))
+        step["run"] = step["run"].replace("${{ matrix.shard }}", shard)
+        _, done = run(step, tmp_path / "backend")
+        assert done.returncode == 0, done.stdout + done.stderr
+        collected += (tmp_path / f"backend/backend-shard-{shard}-collected.txt").read_text().splitlines()
+    _, done = run(_step("backend-gate", "Collect the full backend suite"), tmp_path / "candidate/backend")
+    assert done.returncode == 0, done.stdout + done.stderr
+    full = (tmp_path / "candidate/backend/backend-full-collected.txt").read_text().splitlines()
+
+    assert sorted(line.split("::")[0] for line in collected) == sorted(line.split("::")[0] for line in full) == expected
+    # A reduced run says what it left out and why.
+    assert ("tests/upgrade/test_u.py" in done.stdout and "why" in done.stdout) is reduced
+
+
+@pytest.mark.invariant
+def test_a_later_push_to_a_release_branch_does_not_cancel_a_full_run():
+    group = _workflow()["concurrency"]["group"]
+    assert "startsWith(github.ref, 'refs/heads/release/') && github.sha" in group
 
 
 @pytest.mark.invariant
