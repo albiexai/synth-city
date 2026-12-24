@@ -41,6 +41,26 @@ function storage(): Storage | null {
   }
 }
 
+// #2643: a tab whose own key or session has ended asks before it uses the session that the browser shares. The mark is
+// written when the credential has gone, because that frees the space for it. If it is refused even then, only this page knows.
+const ASK_FIRST_KEY = PRODUCT_STORAGE_KEYS.askFirst
+let askingHere = false
+const marked = () => { try { return storage()?.getItem(ASK_FIRST_KEY) != null } catch { return false } }
+
+/** From now on this tab asks first, or no longer does. */
+export function setAskFirst(ask: boolean): void {
+  askingHere = ask
+  try {
+    if (ask) storage()?.setItem(ASK_FIRST_KEY, '1')
+    else storage()?.removeItem(ASK_FIRST_KEY)
+  } catch { /* Storage can be full or unavailable for this tab. */ }
+}
+/** Only for tests: what loading the page forgets. */
+export const resetAsking = () => { askingHere = false }
+export const asksFirst = () => askingHere || marked()
+/** Whether this tab still asks after its page is loaded again, if it asks now. */
+export const askingIsSaved = () => !askingHere || marked()
+
 export function getOperatorToken(): string | null {
   try {
     return storage()?.getItem(OPERATOR_TOKEN_KEY)?.trim() || null
@@ -56,20 +76,21 @@ export function setOperatorToken(token: string): void {
     return
   }
   try {
-    // The mark goes first: without it, a key that is cleared later would hand this tab to the remembered session (#2643).
-    storage()?.setItem(PRODUCT_STORAGE_KEYS.ownCredential, '1')
     storage()?.setItem(OPERATOR_TOKEN_KEY, normalized)
   } catch {
+    setAskFirst(true)
     return
   }
   announce()
 }
 
 export function clearOperatorToken(): void {
+  const held = getOperatorToken() !== null
   try {
     clearSessionStorageValue('operator')
   } catch {
     return
   }
+  if (held) setAskFirst(true)
   announce()
 }

@@ -2,7 +2,7 @@ import { assertBrowserNativeRequest } from '@/features/native-settings/surfaceRe
 import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
 import {
   carriesBothCredentials, clearUserSession, CREDENTIAL_HEADERS, credentialHeaders, type DirectorCredential, getUserSession,
-  sentCredential, setUserSession,
+  mayBeRemembered, sentCredential, setUserSession,
 } from './authHeaders'
 import { API_BASE_URL } from './constants'
 
@@ -476,17 +476,19 @@ async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => P
   }
 }
 
-/** Whether the session has ended on the factory: it said so, it answered something else, or it did not answer. */
-export type SignOutResult = 'ended' | 'refused' | 'unreachable'
+/** What the factory said about the end of the session: yes, something else, or nothing. 'kept': whatever it said, this
+ * browser may still remember the session. */
+export type SignOutResult = 'ended' | 'refused' | 'unreachable' | 'kept'
 
 /**
- * End the session this tab uses. (1) No request starts from now until the end. (2) The stored session is cleared at once,
- * a remembered one for every tab, and never restored. (3) Requests already sent are waited for, at most five seconds, so
- * none is answered after the revocation; one still pending then is answered as an ended session's request (see sendOnce).
- * (4) The session is revoked: an answer of 2xx, or 401 (it had already ended), ends it. Another 4xx is final too. A network
- * error, a 5xx or a try that does not answer within five seconds is tried once more after a second. When both tries fail,
- * the tab is still signed out and the server ends the session at its own limit. (5) Whatever happens, requests may start
- * again at the end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds.
+ * End this tab's session. (1) No request starts from now until the end. (2) The stored session is cleared at once and
+ * never restored. (3) Requests already sent are waited for, at most five seconds, so none is answered after the
+ * revocation; one still pending then is answered as an ended session's request (see sendOnce). So is the removal of a
+ * remembered session, which all tabs lose: within the same five seconds, or the result is 'kept'. (4) The session is
+ * revoked: an answer of 2xx, or 401 (it had already ended), or another 4xx is final; a network error, a 5xx or a try
+ * that does not answer within five seconds is tried once more after a second. When both tries fail, the tab is still
+ * signed out and the server ends the session at its own limit. (5) Whatever happens, requests may start again at the
+ * end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds.
  */
 export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession): Promise<SignOutResult> {
   const session = getUserSession()
@@ -498,19 +500,22 @@ export async function endSession(revoke: (session: string, signal: AbortSignal) 
   try {
     let waited: ReturnType<typeof setTimeout> | undefined
     await Promise.race([
-      Promise.allSettled([...inFlight, cleared]),
+      Promise.allSettled([...inFlight]),
       new Promise<void>((resolve) => { waited = setTimeout(resolve, SIGNOUT_WAIT_MS) }),
     ])
     clearTimeout(waited)
+    await cleared
+    let result: SignOutResult = 'unreachable'
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const response = await revokeAttempt(revoke, session)
-        if (response.ok || response.status === 401) return 'ended'
-        if (response.status < 500) return 'refused'
+        if (response.ok || response.status === 401) result = 'ended'
+        else if (response.status < 500) result = 'refused'
+        if (result !== 'unreachable') break
       } catch { /* The network failed, or the try did not answer in time: try once more. */ }
       if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, REVOKE_RETRY_MS))
     }
-    return 'unreachable'
+    return mayBeRemembered(session) ? 'kept' : result
   } finally {
     signingOut = false
     window.dispatchEvent(new Event(SIGNING_OUT_EVENT))

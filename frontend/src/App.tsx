@@ -26,7 +26,7 @@ import { SupervisorPage } from './features/supervisor/SupervisorPage'
 import { NotFoundPage } from './components/shared/NotFoundPage'
 import { SignInPage } from './features/auth/SignInPage'
 import { AuthCallbackPage } from './features/auth/AuthCallbackPage'
-import { useSessionGate } from './features/auth/useSession'
+import { useSessionGate, useSharedSessionPending } from './features/auth/useSession'
 import { PermissionsProvider } from './features/auth/usePermissions'
 import { UsersPage } from './features/users/UsersPage'
 
@@ -35,6 +35,8 @@ function TeamsAlias() { const { search, hash } = useLocation(); return <Navigate
 
 // #2088: reads whether sign-in is on and sends a person without a credential to /sign-in. With sign-in off it changes nothing.
 function SessionGate() { useSessionGate(); return null }
+// #2643: the pages, once it is known whose requests they send. The sign-in pages do not wait.
+function Pages() { return useSharedSessionPending() ? null : <MainLayout /> }
 
 function App() {
   return (
@@ -49,7 +51,7 @@ function App() {
             <Routes>
               <Route path="sign-in" element={<SignInPage />} />
               <Route path="auth/callback" element={<AuthCallbackPage />} />
-              <Route path="/" element={<MainLayout />}>
+              <Route path="/" element={<Pages />}>
                 <Route index element={<OverviewPage />} />
                 <Route path="work" element={<WorkPage />} />
                 <Route path="audit" element={<AuditAlias />} />

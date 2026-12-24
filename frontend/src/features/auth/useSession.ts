@@ -4,7 +4,7 @@ import { clearOperatorToken, getOperatorToken, subscribeOperatorToken } from '@/
 import {
   ApiHttpError, clearUserSession, getUserSession, isSigningOut, setSigninEnabled, signedIn, SIGNIN_REQUIRED_EVENT, stopSending,
 } from '@/lib/api'
-import { rememberedSessionChanged, resetPageSession, storedCredential } from '@/lib/authHeaders'
+import { allowRemembered, rememberedSessionChanged, resetPageSession, safeToLoad, storedCredential, wouldShare } from '@/lib/authHeaders'
 import { loadPage } from '@/lib/pageLoad'
 import { fetchAuthStatus, fetchMe, sameOriginPath } from './api'
 import type { AuthStatus, UserIdentity } from './types'
@@ -59,10 +59,11 @@ export function finishSignin(session: string, path: string, navigate: NavigateFu
 
 /**
  * Go to `path` as whoever this tab has just become (#2643). The page is loaded, not only shown: that closes the previous
- * person's terminals and drops the caches, Mail tokens and late answers together. Without remembered sessions, as before.
+ * person's terminals and drops the caches, Mail tokens and late answers together. Without remembered sessions, as before;
+ * also when loading would give this tab a session that it must not take by itself.
  */
 export function goAsNewPerson(path: string, navigate: NavigateFunction): void {
-  if (state.status?.remembered_sessions !== true) { void navigate(path, { replace: true }); return }
+  if (state.status?.remembered_sessions !== true || !safeToLoad()) { void navigate(path, { replace: true }); return }
   stopSending()
   loadPage(path)
 }
@@ -79,6 +80,7 @@ function followOtherTabs(): boolean {
 
 /** Take a fresh /auth/status: a session from when sign-in was on is never sent to a factory that has it off. */
 function applyStatus(next: AuthStatus): void {
+  allowRemembered(next.signin_enabled && next.remembered_sessions === true)
   if (!next.signin_enabled && getUserSession() !== null) void clearUserSession()
   setSigninEnabled(next.signin_enabled)
   update({ status: next })
@@ -186,6 +188,12 @@ export function useReadsHeld(): boolean {
   return credential === null && (status === null ? !statusFailed : status.signin_enabled)
 }
 
+/** Whether the pages wait (#2643): this tab would use the remembered session, and the factory has not said yet if it may. */
+export function useSharedSessionPending(): boolean {
+  // Only this answer, not the whole state: the layout must not be drawn again for every change of it.
+  return useSyncExternalStore(subscribe, () => state.status === null && !state.statusFailed && wouldShare(), () => false)
+}
+
 /** Only for tests: forget what an earlier render learnt. */
 export function resetAuthState(): void {
   resetPageSession()
@@ -200,7 +208,7 @@ export function resetAuthState(): void {
 
 export const SIGNIN_PATHS = ['/sign-in', '/auth/callback']
 
-export function signInPath(returnTo: string, reason?: 'signed_out' | 'signout_refused' | 'signout_unreachable'): string {
+export function signInPath(returnTo: string, reason?: 'signed_out' | 'signout_refused' | 'signout_unreachable' | 'signout_kept'): string {
   const query = new URLSearchParams({ returnTo: sameOriginPath(returnTo) })
   if (reason) query.set('reason', reason)
   return `/sign-in?${query}`
