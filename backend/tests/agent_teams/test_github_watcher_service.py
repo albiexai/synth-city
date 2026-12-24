@@ -28,6 +28,7 @@ from app.models.database import (
     MailTeamMember,
     TeamGithubScope,
 )
+from app.services import github_watcher_service as watcher_module
 from app.services.github_client import GithubClient, GithubClientResponseError
 from app.services.github_watcher_service import GithubWatcherService, defer_milestone_exit, github_watcher_service
 
@@ -1781,31 +1782,63 @@ async def test_no_request_under_the_writer_lock(maker):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("confirmed,leaves_again,stored", [
-    (True, True, [("cancelled", "Previous route"), ("cancelled", "renamed")]),
-    (False, False, [("cancelled", "Previous route"), ("pending", "renamed")]),
-], ids=["deferred-again", "not-confirmed-then-admitted"])
-async def test_changed_deferral_skips_the_issue(maker, confirmed, leaves_again, stored):
-    """While a slow poll confirms the return, a faster one admits the issue. The slow poll then writes nothing for it."""
+@pytest.mark.parametrize("before,answer,leaves_to,items,wait", [
+    (["V1", "V2"], "V1", "V3", ["cancelled", "cancelled"], {1: "V3"}),
+    (["V1", "V2"], "V3", "V3", ["cancelled", "cancelled"], {1: "V3"}),
+    (["V1", "V2"], "V1", "V2", ["cancelled", "cancelled"], {1: "V2"}),
+    (["V1", "V2"], "V2", None, ["cancelled", "pending"], {}),
+    (["V2"], None, "V3", ["cancelled"], {1: "V3"}),
+], ids=["deferred-again", "deferred-again-not-confirmed", "same-milestone-again", "not-confirmed-then-admitted",
+        "first-deferral"])
+async def test_changed_deferral_skips_the_issue(maker, monkeypatch, before, answer, leaves_to, items, wait):
+    """While a slow poll confirms the return, a faster one admits the issue, and it can leave again in the same second.
+
+    The slow poll then neither admits this issue nor changes its milestone wait. It still records the other issues.
+    A first deferral needs no confirmation, so there the faster poll runs just before the slow one takes the lock."""
     async with maker() as db, maker() as other:
         scope = await _make_scope(db, milestone="V1")
-        prior = await _prior_route(db, scope)
-        await defer_milestone_exit(db, scope, prior, "V2", "2026-07-04T00:00:00Z")
-        home, away = (dict(_milestone_issue(scope, title), title="renamed") for title in ("V1", "V2"))
+
+        def at(title):
+            return dict(_milestone_issue(scope, title), title="renamed")
+
+        async def poll(session, title):
+            polled = await session.get(TeamGithubScope, scope.id)
+            await github_watcher_service.poll_scope(
+                session, polled, _FakeClient(labeled=[at(title)], by_number={1: at(title)}))
+
+        async def stored(session):
+            return dict((await session.execute(select(
+                GithubMilestoneWait.issue_number, GithubMilestoneWait.milestone_title,
+            ).where(GithubMilestoneWait.milestone_title.is_not(None)))).all())
+
+        for title in before:
+            await poll(db, title)
+        assert await stored(db) == {1: "V2"}
 
         async def faster_poll():
-            fast = await other.get(TeamGithubScope, scope.id)
-            await github_watcher_service.poll_scope(other, fast, _FakeClient(labeled=[home], by_number={1: home}))
-            if leaves_again:
-                await github_watcher_service.poll_scope(other, fast, _FakeClient(labeled=[away]))
+            await poll(other, "V1")
+            if leaves_to:
+                await poll(other, leaves_to)
+            assert await stored(other) == wait
+            await other.commit()
+            client._by_number[1] = at(answer)
+
+        async def faster_poll_then_lock(*args):
+            monkeypatch.undo()
+            await faster_poll()
+            return await lock(*args)
 
         client = _ConfirmingClient(db, _milestone_issue(scope, "V1"), faster_poll)
-        if not confirmed:
-            client._by_number = {1: away}
+        if answer is None:
+            lock = watcher_module._lock_repository
+            monkeypatch.setattr(watcher_module, "_lock_repository", faster_poll_then_lock)
+        client._labeled.append(dict(_issue(2, [scope.dispatch_label]), milestone={"title": "V9"}))
         await github_watcher_service.poll_scope(db, scope, client)
+        assert client.confirmed == ([[1]] if answer else [])
     async with maker() as check:
         assert (await check.execute(select(GithubWorkItem.dispatch_status, GithubWorkItem.issue_title).order_by(
-            GithubWorkItem.id))).all() == stored
+            GithubWorkItem.id))).all() == [(status, "renamed") for status in items]
+        assert await stored(check) == {**wait, 2: "V9"}
 
 
 @pytest.mark.asyncio
