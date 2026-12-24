@@ -11,7 +11,7 @@ from app.models.database import ConversationLink, ConversationMessage, Conversat
 from app.services.team_directors_service import serialize_policy_write
 
 # 32 characters. The ones that look alike (0 and O, 1 and I) are left out.
-_REFERENCE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+READABLE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 
 
@@ -29,7 +29,7 @@ class OutboundPart:
 
 async def _free_reference(db: AsyncSession) -> str:
     while True:
-        reference = "".join(secrets.choice(_REFERENCE_ALPHABET) for _ in range(6))
+        reference = "".join(secrets.choice(READABLE_ALPHABET) for _ in range(6))
         if await db.scalar(select(ConversationMessage.id).where(ConversationMessage.reference == reference)) is None:
             return reference
 
