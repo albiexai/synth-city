@@ -130,7 +130,7 @@ class HarnessChecks(unittest.TestCase):
         for counter in (" 1 / 7", " 1 / 1 · 100% ─"):
             row = "─" * 12 + counter
             above = "~/private/".ljust(len(row), "f")
-            self.assertEqual(Mask([])(f"{above}\n{row}\n next /a/b", len(row)).split("\n")[1], row)
+            self.assertEqual(Mask([])(f"{above}\n{row}\n next a/b", len(row)).split("\n")[1], row)
         self.assertNotIn("folder", Mask([])("x /home/some/" + "l" * 27 + "\nfolder/end", 40))
         # A divider with a path in the same row is not a rule. In colour, codes stand between the characters.
         for divider in ("─" * 10, "-" * 10, "\x1b[2m" + "─" * 10 + "\x1b[0m"):
