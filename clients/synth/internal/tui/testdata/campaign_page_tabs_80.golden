@@ -21,4 +21,4 @@ v4.7  Milestone   active                                 synth-city · 9 h 30 mi
 │  4  #2643  fix(dispatch): keep the workspace when the tmux launch times out  │
 │     + 7 more                                                                 │
 ╰──────────────────────────────────────────────────────────────────────────────╯
-↑/↓ select  Tab pane  ←/→ campaign  r reload  Esc back
+↑/↓ select  Tab pane  Enter open  ←/→ campaign  i issue  L agent  Esc back
