@@ -208,6 +208,7 @@
     "tests/test_muse_discovery_probe.py": "resolves a path in scripts, the repository root",
     "tests/test_old_name_guard.py": "resolves a path in .github, .gitignore, scripts, the repository root",
     "tests/test_pi_mail_ancestry.py": "resolves a path in integrations, the repository root",
+    "tests/test_product_scripts_signin.py": "resolves a path in scripts, the repository root",
     "tests/test_productctl_credentials.py": "resolves a path in scripts, the repository root",
     "tests/test_provider_operations.py": "resolves a path in frontend, the repository root",
     "tests/test_release_v4.py": "resolves a path in CHANGELOG.md, VERSION, clients, frontend, the repository root",

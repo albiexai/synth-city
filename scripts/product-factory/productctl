@@ -1,11 +1,21 @@
 #!/usr/bin/python3
 """Operator commands for the isolated product factory. Never print credentials."""
-import argparse,datetime,json,os,pathlib,pwd,re,subprocess,sys,tempfile,urllib.request
+import argparse,datetime,json,os,pathlib,pwd,re,subprocess,sys,tempfile,urllib.error,urllib.request
 BASE=pathlib.Path('/opt/albiex-synth-city-product');STATE=BASE/'state';WORK=pathlib.Path('/home/deckproductctl/work');URL='http://127.0.0.1:8011';ENV=BASE/'controller/backend/.env'
 def cfg():return dict(l.split('=',1) for l in ENV.read_text().splitlines() if '=' in l)
+# The key is read in this process from the protected settings file, and no message holds it.
+def operator_key():
+ try:return cfg()['OPERATOR_TOKEN']
+ except (OSError,KeyError):sys.exit(f'There is no operator key in {ENV}. Set OPERATOR_TOKEN there.')
 def api(method,path,body=None):
- req=urllib.request.Request(URL+'/api/v1'+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={'Content-Type':'application/json','X-Synth-City-Operator-Token':cfg()['OPERATOR_TOKEN']})
- with urllib.request.urlopen(req,timeout=120) as r:return json.load(r)
+ key=operator_key()
+ req=urllib.request.Request(URL+'/api/v1'+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={'Content-Type':'application/json','X-Synth-City-Operator-Token':key})
+ try:
+  with urllib.request.urlopen(req,timeout=120) as r:return json.load(r)
+ except urllib.error.HTTPError as e:
+  if e.code!=401:raise
+  # An empty value is sent too: with sign-in off a factory without a key accepts it.
+  sys.exit(f'The controller refused the operator key from {ENV}. Check OPERATOR_TOKEN there.' if key.strip() else f'There is no operator key in {ENV}. Set OPERATOR_TOKEN there.')
 def stamp():return datetime.datetime.now(datetime.timezone.utc).isoformat()
 def store(p,data):p.write_text(json.dumps(data,indent=2)+'\n')
 # The controller .env is root-controlled. The secret goes into a fresh 0600 file made beside it, owned like the
@@ -64,7 +74,7 @@ def agent_config_sudoers():
  return load_agent_config_settings().sudoers_line()
 
 
-parser=argparse.ArgumentParser();parser.add_argument('command',choices=['status','print-agent-config-sudoers','plan','launch-bootstrap','configure-ambient-github','arm','pause']);parser.add_argument('--confirm',action='store_true');args=parser.parse_args()
+parser=argparse.ArgumentParser();parser.add_argument('command',choices=['status','sign-in','print-agent-config-sudoers','plan','launch-bootstrap','configure-ambient-github','arm','pause']);parser.add_argument('--confirm',action='store_true');args=parser.parse_args()
 if args.command == 'print-agent-config-sudoers':
  try:
   print(agent_config_sudoers())
@@ -73,6 +83,10 @@ if args.command == 'print-agent-config-sudoers':
  sys.exit(0)
 if os.geteuid()!=0:sys.exit('Run with sudo; operator credentials are kept outside agent access.')
 if args.command=='status':status()
+elif args.command=='sign-in':
+ # The CLI shows the link only on a terminal, so nothing is captured. This factory's venv is outside the checkout,
+ # so the module runs with it directly; scripts/synth-city expects backend/venv.
+ sys.exit(subprocess.run(['sudo','-H','-u','deckproductctl',str(BASE/'venv/bin/python'),'-m','app.cli.sign_in','--port',URL.rsplit(':',1)[1]],cwd=str(BASE/'controller/backend')).returncode)
 elif args.command=='plan':
  p=api('POST','/agent-teams/presets/1/plan-launch',{'reuse_existing':True,'requested_by':'product-operator'});store(STATE/'launch-plan.json',p);print(json.dumps(p,indent=2))
 elif args.command=='configure-ambient-github':

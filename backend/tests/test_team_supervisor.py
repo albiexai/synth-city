@@ -39,6 +39,12 @@ def isolated_case(tmp_path_factory, monkeypatch):
     return case
 
 
+@pytest.fixture(autouse=True)
+def controller_is_up(monkeypatch):
+    """A tick asks /health before it reads anything. These tests have no controller."""
+    monkeypatch.setattr(ts.Supervisor, "health", lambda self: None)
+
+
 def _codex_agent_message(text):
     return {"type": "event_msg", "payload": {"type": "item_completed", "item": {
         "type": "AgentMessage", "id": "m1", "phase": "final", "content": [{"type": "Text", "text": text}]}}}
