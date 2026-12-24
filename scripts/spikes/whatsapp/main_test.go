@@ -168,13 +168,15 @@ func TestUnsafeSetupIsRefused(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repo, "state")); err == nil {
 		t.Error("the refused folder was created")
 	}
-	for name, args := range map[string][]string{
-		"unknown kill point":      {"-dry", "-state", t.TempDir(), "-kill", "nowhere"},
-		"buffer with own number":  {"-own", "-event-buffer", "-state", t.TempDir()},
-		"dry in the usual folder": {"-dry"},
+	// Each case names its own refusal, so that no case passes for another reason.
+	for want, args := range map[string][]string{
+		"unknown kill point":     {"-dry", "-state", t.TempDir(), "-kill", "nowhere"},
+		"for test accounts only": {"-own", "-event-buffer", "-state", t.TempDir()},
+		"its own -state folder":  {"-dry"},
+		"the real library":       {}, // no -dry, in the usual folder
 	} {
-		if err := run(context.Background(), args); err == nil {
-			t.Errorf("%s: accepted", name)
+		if err := run(context.Background(), args); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%v: got %v, want %q", args, err, want)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(home, ".local")); err == nil {
@@ -200,6 +202,28 @@ func TestPeerFileFaults(t *testing.T) {
 	if s.message(incoming{ID: "A", Chat: fakeOwner, Kind: "text", Text: "spike-1"}) || s.peer != nil {
 		t.Error("an unsaved chat choice was confirmed")
 	}
+	// The temporary file cannot be written.
+	if err := errors.Join(os.Remove(peer), os.RemoveAll(peer+".tmp"), os.Mkdir(peer+".tmp", 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	if s.message(incoming{ID: "B", Chat: fakeOwner, Kind: "text", Text: "spike-1"}) || s.peer != nil {
+		t.Error("a chat choice without its file was confirmed")
+	}
+}
+
+func TestPeerFileIsReplaced(t *testing.T) {
+	dir := t.TempDir()
+	peer, witness := filepath.Join(dir, peerFile), filepath.Join(dir, "witness")
+	if err := errors.Join(os.WriteFile(peer, nil, 0o600), os.Link(peer, witness)); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := start(t, dir, false)
+	s.message(incoming{ID: "A", Chat: fakeOwner, Kind: "text", Text: "spike-1"})
+	got, _ := os.ReadFile(peer)
+	old, _ := os.ReadFile(witness) // the same file as peer before the choice
+	if string(got) != fakeOwner || len(old) != 0 {
+		t.Errorf("peer %q, written in place %q", got, old)
+	}
 }
 
 func TestStateFolderKinds(t *testing.T) {
@@ -218,12 +242,14 @@ func TestStateFolderKinds(t *testing.T) {
 
 	opened, saved := 0, openReal
 	defer func() { openReal = saved }()
-	openReal = func(_ context.Context, s *spike) (library, error) {
+	openReal = func(_ context.Context, s *spike, _ bool) (library, error) {
 		opened++
 		return &fake{spike: s}, nil
 	}
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel() // a real run stays connected until this
 	dry, real := t.TempDir(), t.TempDir()
-	if err := run(context.Background(), []string{"-state", real}); err != nil {
+	if err := run(stopped, []string{"-state", real}); err != nil {
 		t.Fatal(err)
 	}
 	if err := run(context.Background(), []string{"-dry", "-state", real}); err == nil {
@@ -232,15 +258,54 @@ func TestStateFolderKinds(t *testing.T) {
 	if err := run(context.Background(), []string{"-dry", "-state", dry}); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(context.Background(), []string{"-state", dry}); err == nil || opened != 1 {
+	if err := run(stopped, []string{"-state", dry}); err == nil || opened != 1 {
 		t.Errorf("a real run used a dry folder: %v, opened %d", err, opened)
 	}
-	openReal = func(_ context.Context, s *spike) (library, error) {
-		s.file.Close() // the folder cannot be marked
-		return &fake{spike: s}, nil
+}
+
+type spy struct {
+	*fake
+	unlinked, closed int
+}
+
+func (s *spy) Unlink(context.Context) error { s.unlinked++; return errors.New("offline") }
+func (s *spy) Close() error                 { s.closed++; return nil }
+
+func TestRealRunLifecycle(t *testing.T) {
+	saved := openReal
+	defer func() { openReal = saved }()
+	var lib *spy
+	opened, buffered := 0, false
+	openReal = func(_ context.Context, s *spike, eventBuffer bool) (library, error) {
+		opened, buffered = opened+1, eventBuffer
+		if !strings.Contains(results(t, s), `"event":"run"`) {
+			t.Error("the library opened before the folder was marked")
+		}
+		lib = &spy{fake: &fake{spike: s}}
+		return lib, nil
 	}
-	if err := run(context.Background(), []string{"-state", t.TempDir()}); err == nil {
-		t.Error("a run went on without its mark")
+	soon := func() context.Context {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	ctx := soon()
+	if err := run(ctx, []string{"-state", t.TempDir(), "-event-buffer"}); err != nil || ctx.Err() == nil {
+		t.Errorf("a real run must stay connected until it is stopped: %v", err)
+	}
+	if !buffered || lib.closed != 1 {
+		t.Errorf("event buffer %v, closed %d", buffered, lib.closed)
+	}
+	err := run(soon(), []string{"-state", t.TempDir(), "-unlink", "-send", "3", "-every", "0"})
+	if err == nil || lib.unlinked != 1 || len(lib.sent) != 0 {
+		t.Errorf("unlink: %v, called %d, sent %d", err, lib.unlinked, len(lib.sent))
+	}
+	dir := t.TempDir() // the result file cannot be saved: fsync fails on /dev/null
+	if err := os.Symlink(os.DevNull, filepath.Join(dir, resultFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(soon(), []string{"-state", dir}); err == nil || opened != 2 {
+		t.Errorf("an unmarked folder: %v, opened %d", err, opened)
 	}
 }
 
@@ -289,11 +354,18 @@ func TestSendsFollowTheRecords(t *testing.T) {
 }
 
 func TestStopEndsThePause(t *testing.T) {
-	s, _ := start(t, t.TempDir(), true)
+	s, f := start(t, t.TempDir(), true)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	begin := time.Now()
-	if err := s.run(ctx, 2, false, 5*time.Second); err != nil || time.Since(begin) > 4*time.Second {
+	if err := s.run(ctx, 2, true, 5*time.Second); err != nil || time.Since(begin) > 4*time.Second {
 		t.Errorf("the pause did not stop: %v after %v", err, time.Since(begin))
+	}
+	if len(f.sent) != 1 {
+		t.Errorf("sent %d messages, want 1: nothing after the stop", len(f.sent))
+	}
+	s.ours["unfinished"] = 9
+	if err := s.run(ctx, 0, false, 0); err != nil || len(f.sent) != 1 {
+		t.Errorf("a stopped run sent an unfinished message: %v %v", f.sent, err)
 	}
 }
