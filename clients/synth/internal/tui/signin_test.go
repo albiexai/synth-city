@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -473,42 +474,52 @@ func (o *output) waitFor(t *testing.T, text string) {
 }
 
 func TestQuitDuringRedemptionWaitsAndEndsTheNewSession(t *testing.T) {
-	d, c := newCodeController(t)
-	release := d.holdRedemption(t)
-	t.Cleanup(func() { setColourProfile(fullColour) }) // the program reports its own
-	keys, typed := io.Pipe()
-	defer typed.Close()
-	screen := &output{}
-	ended := make(chan error, 1)
-	go func() {
-		ended <- Watch(t.Context(), c, factory.Query{}, 0, time.Hour, "", "test", true,
-			tea.WithInput(keys), tea.WithOutput(screen), tea.WithWindowSize(100, 24))
-	}()
-	io.WriteString(typed, "I")
-	screen.waitFor(t, "Code:")
-	io.WriteString(typed, "K\r")
-	<-d.redeem
-	io.WriteString(typed, "\x03")
-	select {
-	case err := <-ended:
-		t.Fatalf("the program ended during the redemption: %v", err)
-	case <-time.After(500 * time.Millisecond):
+	self, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if self, err := os.FindProcess(os.Getpid()); err == nil {
-		self.Signal(os.Interrupt) // a second interrupt must not end the wait
-		time.Sleep(100 * time.Millisecond)
-	}
-	release()
-	select {
-	case err := <-ended:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the program did not end")
-	}
-	if !strings.Contains(d.sent(), signedOutNew) || signedIn(t, c) {
-		t.Errorf("sent:\n%s", d.sent())
+	for name, quit := range map[string]func(io.Writer){
+		"ctrl+c": func(typed io.Writer) { io.WriteString(typed, "\x03") },
+		// TERM does not pass the board's quit path. Only Watch cancels before it waits.
+		"term": func(io.Writer) { self.Signal(syscall.SIGTERM) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, c := newCodeController(t)
+			release := d.holdRedemption(t)
+			t.Cleanup(func() { setColourProfile(fullColour) }) // the program reports its own
+			keys, typed := io.Pipe()
+			defer typed.Close()
+			screen := &output{}
+			ended := make(chan error, 1)
+			go func() {
+				ended <- Watch(t.Context(), c, factory.Query{}, 0, time.Hour, "", "test", true,
+					tea.WithInput(keys), tea.WithOutput(screen), tea.WithWindowSize(100, 24))
+			}()
+			io.WriteString(typed, "I")
+			screen.waitFor(t, "Code:")
+			io.WriteString(typed, "K\r")
+			<-d.redeem
+			quit(typed)
+			select {
+			case err := <-ended:
+				t.Fatalf("the program ended during the redemption: %v", err)
+			case <-time.After(500 * time.Millisecond):
+			}
+			self.Signal(os.Interrupt) // a second interrupt must not end the wait
+			time.Sleep(100 * time.Millisecond)
+			release()
+			select {
+			case err := <-ended:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the program did not end")
+			}
+			if !strings.Contains(d.sent(), signedOutNew) || signedIn(t, c) {
+				t.Errorf("sent:\n%s", d.sent())
+			}
+		})
 	}
 }
 
