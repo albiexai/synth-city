@@ -1308,3 +1308,39 @@ async def test_label_exists_only_for_the_requested_name(name, status, answer, ex
             assert await client.label_exists("o", "r", name) is expected
 
     assert seen == [f"/repos/o/r/labels/{quote(name, safe='')}".encode()]
+
+
+def _reopening(*nodes, number=94, repository="o/r"):
+    return {"repository": {"nameWithOwner": repository, "issue": {
+        "number": number, "timelineItems": {"nodes": list(nodes)}}}}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_last_reopened_at_reads_one_event_of_the_exact_issue():
+    event = {"createdAt": "2026-11-26T07:00:00Z"}
+    answer, sent = None, []
+
+    def handler(request):
+        sent.append((request.url.path, json.loads(request.content)["variables"]))
+        return httpx.Response(200, json={"data": answer})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+        client = GithubClient(http=http)
+        answer = _reopening(event, repository="O/R")
+        assert await client.last_reopened_at("o", "r", 94) == datetime(2026, 11, 26, 7, tzinfo=timezone.utc)
+        assert sent == [("/graphql", {"owner": "o", "name": "r", "number": 94})]
+        answer = _reopening()
+        assert await client.last_reopened_at("o", "r", 94) is None
+        for answer in (
+            None, {"repository": None}, {"repository": {"nameWithOwner": "o/r", "issue": None}},
+            _reopening(event, repository="o/other"), _reopening(event, number=95), _reopening(event, number="94"),
+            _reopening(None), _reopening({}), _reopening(event, event),
+            _reopening({"createdAt": "yesterday"}), _reopening({"createdAt": "2026-11-26T07:00:00"}),
+        ):
+            with pytest.raises(GithubClientResponseError):
+                await client.last_reopened_at("o", "r", 94)
+        for number, asked in ((True, 1), (0, 0)):
+            answer = _reopening(event, number=number)
+            with pytest.raises(GithubClientResponseError):
+                await client.last_reopened_at("o", "r", asked)
