@@ -155,7 +155,7 @@ GitHub Actions workflows live in `.github/workflows/`:
 
 The full suite runs when any of these is true:
 
-- the event is a push (each push to a release branch also keeps its own run, so a later push does not cancel it);
+- the event is a push (every push keeps its own run; only a newer run of the same pull request cancels an older one);
 - the base has no selector, or the selector fails or reports nothing;
 - the pull request changes the selector or its map, a workflow file, the test configuration (`conftest.py`, `pyproject.toml`, requirements or lock files), an upgrade-relevant file, or a file that the map does not know;
 - the list of changed files is incomplete.

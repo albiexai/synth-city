@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -236,12 +237,19 @@ def _copy_tool(folder: Path, *names: str) -> None:
         shutil.copyfile(ROOT / "scripts/ci" / name, folder / name)
 
 
+REDUCED = 'selection={"mode":"project"}\n'
+WRITES = f"import os\nopen(os.environ['GITHUB_OUTPUT'], 'a').write({REDUCED!r})\n"
+
+
 @pytest.mark.invariant
-@pytest.mark.parametrize("event, selector", [
-    ("pull_request", None), ("pull_request", "raise SystemExit(1)\n"), ("pull_request", ""), ("push", "real"),
-], ids=["base without a selector", "selector fails", "selector says nothing", "push"])
-def test_the_scope_job_reports_no_selection_in_doubt(tmp_path, event, selector):
-    """#2797: no selection means the full suite. The selector comes from the pull request's base commit."""
+@pytest.mark.parametrize("event, selector, reported", [
+    ("pull_request", None, ""), ("pull_request", "raise SystemExit(1)\n", ""),
+    ("pull_request", WRITES + "raise SystemExit(120)\n", ""), ("pull_request", "", ""), ("push", "real", ""),
+    ("pull_request", WRITES, REDUCED),
+], ids=["base without a selector", "selector fails", "selector writes and then fails", "selector says nothing", "push",
+        "selector succeeds"])
+def test_the_scope_job_reports_a_selection_only_from_a_successful_selector(tmp_path, event, selector, reported):
+    """#2797: any doubt reports no selection, which means the full suite. The selector comes from the base commit."""
     job = _jobs()["backend-scope"]
     checkout, step = job["steps"]
     assert checkout["with"]["ref"] == "${{ github.event.pull_request.base.sha }}"
@@ -261,7 +269,7 @@ def test_the_scope_job_reports_no_selection_in_doubt(tmp_path, event, selector):
     done = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp_path, capture_output=True, text=True, timeout=60,
                           env={**os.environ, "GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": event})
     assert done.returncode == 0, done.stdout + done.stderr
-    assert out.read_text(encoding="utf-8") == ""
+    assert out.read_text(encoding="utf-8") == reported
 
 
 TESTS = [f"tests/test_{name}.py" for name in "abcde"] + ["tests/upgrade/test_u.py"]
@@ -319,9 +327,21 @@ def test_shards_and_gate_run_the_same_files_and_reduce_only_on_the_base_planner(
 
 
 @pytest.mark.invariant
-def test_a_later_push_to_a_release_branch_does_not_cancel_a_full_run():
-    group = _workflow()["concurrency"]["group"]
-    assert "startsWith(github.ref, 'refs/heads/release/') && github.sha" in group
+def test_only_successive_runs_of_one_pull_request_cancel_each_other():
+    """#2780: every push keeps its own full run, so a later push to master or a release branch cancels nothing."""
+    concurrency = _workflow()["concurrency"]
+    assert concurrency["cancel-in-progress"] is True
+
+    def group(run_id, ref, number=None):
+        context = {"github.event.pull_request.number": number, "github.run_id": run_id, "github.ref": ref}
+        return re.sub(r"\$\{\{(.*?)\}\}",
+                      lambda found: str(next(filter(None, (context[term.strip()] for term in found[1].split("||"))))),
+                      concurrency["group"])
+
+    master, release = "refs/heads/master", "refs/heads/release/v4.7"
+    pushes = [group(101, master), group(102, master), group(201, release), group(202, release)]   # a run ID is unique
+    assert len(set(pushes)) == 4
+    assert group(103, "refs/pull/7/merge", 7) == group(104, "refs/pull/7/merge", 7) != group(105, "refs/pull/8/merge", 8)
 
 
 @pytest.mark.invariant

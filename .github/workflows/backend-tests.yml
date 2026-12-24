@@ -15,8 +15,8 @@ env:
   BACKEND_SHARDS: '4'   # must equal the length of the shard matrix below (a test checks it)
 
 concurrency:
-  # Each push to a release branch has its own group, so a later push does not cancel its full run (#2797).
-  group: backend-regressions-${{ github.event.pull_request.number || (startsWith(github.ref, 'refs/heads/release/') && github.sha) || github.ref }}
+  # Only a newer run of the same pull request cancels an older run. Every push has its own group (#2780).
+  group: backend-regressions-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -46,7 +46,13 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
             echo "This is not a pull request; the full suite runs."
           elif [ -f .base-ci/scripts/ci/backend_areas.py ]; then
-            python3 .base-ci/scripts/ci/backend_areas.py || echo "The selector failed; the full suite runs."
+            # A selector that fails after it wrote its result must not narrow the run, so publish only on success.
+            selected="$(mktemp)"
+            if GITHUB_OUTPUT="$selected" python3 .base-ci/scripts/ci/backend_areas.py; then
+              cat "$selected" >> "$GITHUB_OUTPUT"
+            else
+              echo "The selector failed; the full suite runs."
+            fi
           else
             echo "The base selector is not available; the full suite runs."
           fi
