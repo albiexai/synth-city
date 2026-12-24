@@ -12,6 +12,8 @@ export interface ScopedVersionFields {
   version_user?: string | null;
   version_source?: string | null;
   version_unknown_reason?: string | null;
+  version_path?: string | null;
+  version_note?: string | null;
 }
 
 /** "Version 2.1.326 (agentuser)", or the exact unknown message. Null when the status carries no scoped version. */
@@ -32,5 +34,6 @@ export function scopedVersionBadge(status: ScopedVersionFields | null | undefine
  */
 export function withoutClaudeVersion<T extends ScopedVersionFields & { id?: string }>(entry: T): T {
   if (entry.id !== "claude-code") return entry;
-  return { ...entry, version: null, version_user: undefined, version_source: undefined, version_unknown_reason: undefined };
+  return { ...entry, version: null, version_user: undefined, version_source: undefined, version_unknown_reason: undefined,
+    version_path: undefined, version_note: undefined };
 }
