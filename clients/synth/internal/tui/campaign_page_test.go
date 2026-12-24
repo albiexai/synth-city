@@ -37,6 +37,14 @@ func campaignPageScreen(t *testing.T, w, h int) screen {
 	item := func(owner, reason string, issue, pr int64, title string) factory.Work {
 		return factory.Work{Owner: owner + " builder", Reason: reason, IssueNumber: issue, PR: pr, Title: title, Category: "active"}
 	}
+	for _, d := range []struct {
+		age   time.Duration
+		title string
+	}{{39 * time.Minute, "[DP-D7c] Release an unstarted reservation in one step"}, {49 * time.Minute, "PostgreSQL: starting a campaign fails, because an old row is locked"},
+		{time.Hour, "[DP-C2a] One job reads campaigns, and today's page shows them"}} {
+		row.Delivered = append(row.Delivered, factory.Delivery{Title: d.title, At: now.Add(-d.age)})
+	}
+	row.NotStarted = []factory.AreaCount{{Area: "v47-core", Count: 72}, {Area: "v47-general", Count: 37}, {Area: "Other", Count: 23}}
 	work := []factory.Work{
 		item("B1", "changes_requested", 2633, 2858, "[SI-A5a] Terminals follow the session"),
 		item("B3", "checks_running", 2632, 2863, "[SI-A4a] The one-time code: issue and redeem"),
@@ -48,11 +56,48 @@ func campaignPageScreen(t *testing.T, w, h int) screen {
 		lastGood: now.Add(-4 * time.Second), work: work, workTotal: 5, workOf: 7, workRead: now.Add(-4 * time.Second)}}
 }
 
-// workLists is a factory that has one page of work for each category.
+// needing adds rows for Needs you, with the counts of the approved picture.
+func needing(s screen) screen {
+	row := &s.campaigns.rows[0]
+	row.Attention, row.ToDo = 2, 141
+	row.NotStarted[2].Count = 21
+	s.campaigns.needsRead = s.campaigns.lastGood
+	s.campaigns.needs = []factory.InboxRow{
+		{IssueNumber: 2824, Title: "Inspect stopped attempt"},
+		{IssueNumber: 2830, Title: "Review pull request", Detail: "Requested · PR #2858"},
+		{SlotID: 2, Title: "Waiting for input", Detail: "Slot #2 · Question"},
+	}
+	return s
+}
+
+// assertText reports the wanted texts that v does not have, and the unwanted ones that it has.
+func assertText(t *testing.T, v string, want, avoid []string) {
+	t.Helper()
+	for _, text := range want {
+		if !strings.Contains(v, text) {
+			t.Errorf("missing %q:\n%s", text, v)
+		}
+	}
+	for _, text := range avoid {
+		if strings.Contains(v, text) {
+			t.Errorf("unexpected %q:\n%s", text, v)
+		}
+	}
+}
+
+// workLists is a factory that has one page of work for each category, and rows for Needs you.
 type workLists struct {
 	*script
-	pages map[string]factory.Page
-	err   error
+	pages    map[string]factory.Page
+	err      error
+	inbox    factory.Inbox
+	inboxErr error
+	teams    []int64 // the teams whose Needs you was read
+}
+
+func (l *workLists) Inbox(_ context.Context, team int64) (factory.Inbox, error) {
+	l.teams = append(l.teams, team)
+	return l.inbox, l.inboxErr
 }
 
 func (l *workLists) List(_ context.Context, q factory.Query) (factory.Page, error) {
@@ -107,6 +152,113 @@ func TestCampaignPageReadsTheActiveAndReviewListsOfTheCampaign(t *testing.T) {
 	// Empty lists are known to be empty.
 	row.ID, row.Next, lists.pages = 9, []factory.QueuedIssue{}, nil
 	has(read("r"), []string{"Under way · 0", "No work is under way.", "Next · 0", "Nothing is queued."}, nil)
+}
+
+// Needs you is there when something needs the reader, or when that cannot be known.
+func TestCampaignPageShowsNeedsYouOnlyWhenSomethingNeedsTheReader(t *testing.T) {
+	m, c := testModel(t, 0)
+	lists := &workLists{script: c}
+	m.client = lists
+	row := factory.CampaignProgress{Team: factory.Team{ID: 4}, Status: "active", Done: 27, BacklogKnown: true}
+	now := epoch
+	read := func(key string) string {
+		c.progress = []factory.CampaignProgress{row}
+		m.receiveCampaigns(m.key(key, now)().(campaignResult), now)
+		return renderCampaigns(screen{Width: 100, Height: 30, Now: now.Add(time.Minute), campaigns: m.campaigns}, false)
+	}
+	assertText(t, read("p"), []string{"of 27 issues"}, []string{"Needs you"})
+	lists.inbox.Rows = []factory.InboxRow{{IssueNumber: 2824, Title: "Inspect stopped attempt"}, {SlotID: 2, Title: "Waiting for input", Detail: "Slot #2 · Question"}}
+	assertText(t, read("r"), []string{"Needs you · 2", "! #2824  Inspect stopped attempt", "! Waiting for input · Slot #2 · Question"},
+		[]string{"observations", "stopped attempt ·"})
+	// A failed read keeps the other panes and the old rows, and says how old they are.
+	now, lists.inboxErr = epoch.Add(time.Minute), errors.New("inbox timed out")
+	assertText(t, read("r"), []string{"Could not read what needs you · read 2 min ago", "inbox timed out", "#2824", "of 27 issues", "● Live"}, nil)
+	// The rows of one team are never shown for another.
+	row.Team.ID = 5
+	assertText(t, read("r"), []string{"Needs you", "Could not read what needs you", "inbox timed out"}, []string{"#2824", "Needs you ·", "read 2 min ago"})
+	// An incomplete reading with no rows cannot say that nothing needs the reader.
+	lists.inboxErr, lists.inbox = nil, factory.Inbox{Warnings: []string{"team: some observations unavailable"}}
+	assertText(t, read("r"), []string{"Needs you", "Some observations are unavailable."}, []string{"#2824", "Could not read"})
+	lists.inbox = factory.Inbox{}
+	assertText(t, read("r"), nil, []string{"Needs you"})
+	if want := []int64{4, 4, 4, 5, 5, 5}; !reflect.DeepEqual(lists.teams, want) {
+		t.Errorf("read Needs you for %v, want %v", lists.teams, want)
+	}
+	// The list of several campaigns has no pane, so it reads none.
+	c.progress, lists.teams = []factory.CampaignProgress{row, row}, nil
+	m.receiveCampaigns(m.key("r", now)().(campaignResult), now)
+	if len(lists.teams) != 0 {
+		t.Errorf("read for the list: %v", lists.teams)
+	}
+}
+
+func TestCampaignPageShowsTheLatestDeliveriesAndWhatIsNotStarted(t *testing.T) {
+	s := campaignPageScreen(t, 120, 36)
+	s.campaigns.rows[0].Delivered[1].At = time.Time{} // no merge time
+	v := render(s)
+	assertText(t, v, []string{"Just delivered", " 39 min  ✓ [DP-D7c]", "         ✓ PostgreSQL", "    1 h  ✓ [DP-C2a]",
+		"Not started · 132", "v47-core     72  ██", "v47-general  37  ██", "Other        23  ██"}, []string{"old backlog", "0 s"})
+	var bars []int
+	for line := range strings.SplitSeq(v, "\n") {
+		if strings.Contains(line, "v47-") || strings.Contains(line, "Other ") {
+			bars = append(bars, strings.Count(line, "█")) // no other pane on these lines has one
+		}
+	}
+	if len(bars) != 3 || bars[0] <= bars[1] || bars[1] <= bars[2] {
+		t.Errorf("bars do not follow the counts: %v\n%s", bars, v)
+	}
+	s.campaigns.rows[0].BacklogStale = true
+	assertText(t, render(s), []string{"From an old backlog reading."}, nil)
+	// An answer without these fields has no pane. An empty list is known to be empty.
+	s.campaigns.rows[0].Delivered, s.campaigns.rows[0].NotStarted = nil, nil
+	assertText(t, render(s), []string{"╭ Under way"}, []string{"Just delivered", "Not started"})
+	s.campaigns.rows[0].Delivered = []factory.Delivery{}
+	assertText(t, render(s), []string{"Just delivered", "Nothing is delivered yet."}, []string{"Not started"})
+}
+
+// Needs you comes first, then Progress, Under way, Next, Just delivered and Not started.
+func TestCampaignPageGivesRoomInTheOrderOfImportance(t *testing.T) {
+	for _, tc := range []struct {
+		w, h        int
+		want, avoid []string
+	}{
+		{80, 7, []string{"Needs you · 3", "#2824", "+ 2 more"}, []string{"Progress"}},
+		{80, 10, []string{"Needs you · 3", "Slot #2"}, []string{"Progress"}},
+		{80, 24, []string{"Needs you", "Progress", "Under way"}, []string{"╭ Next", "Just delivered"}},
+		{80, 25, []string{"+ 11 more"}, []string{"Just delivered", "Not started ·"}},
+		{80, 39, []string{"Next · 11", "Just delivered"}, []string{"Not started ·"}},
+		{80, 44, []string{"Just delivered", "Not started ·"}, nil},
+		{120, 22, []string{"Under way", "Next · 11"}, []string{"Just delivered"}},
+	} {
+		assertText(t, render(needing(campaignPageScreen(t, tc.w, tc.h))), tc.want, tc.avoid)
+	}
+	// Below Needs you, Progress and the pane titles keep their order.
+	v := render(needing(campaignPageScreen(t, 80, 50)))
+	at := -1
+	for _, title := range []string{"╭ Needs you", "╭ Progress", "╭ Under way", "╭ Next", "╭ Just delivered", "╭ Not started"} {
+		next := strings.Index(v, title)
+		if next <= at {
+			t.Fatalf("%q is out of order:\n%s", title, v)
+		}
+		at = next
+	}
+	// A cut list of two-line items keeps each item whole.
+	assertText(t, render(campaignPageScreen(t, 120, 17)), []string{"#2632", "Checks running", "+ 3 more"}, []string{"#2680"})
+}
+
+func TestCampaignPageShowsAFailedCheckInTheAlertColour(t *testing.T) {
+	withColour(t, true)
+	for _, tc := range []struct {
+		w    int
+		text string
+	}{{120, "A check failed · PR #2858"}, {80, "checks  "}} {
+		s := campaignPageScreen(t, tc.w, 30)
+		s.campaigns.work, s.campaigns.workTotal = s.campaigns.work[:1], 1
+		s.campaigns.work[0].Reason = "checks_failing"
+		if v := render(s); !strings.Contains(v, alert.Render(tc.text)) {
+			t.Errorf("%d columns: a failed check is not an alert:\n%q", tc.w, v)
+		}
+	}
 }
 
 // The word for an item comes from the controller's reason code. A code with no word keeps the controller's sentence.
@@ -193,14 +345,17 @@ func TestCampaignPageNeverShowsAnotherTeamsPageForATeamItCannotRead(t *testing.T
 
 func TestCampaignPageGoldens(t *testing.T) {
 	for _, size := range [][2]int{{120, 36}, {80, 24}, {48, 24}} {
-		name := fmt.Sprintf("campaign_page_%d", size[0])
-		s := campaignPageScreen(t, size[0], size[1])
-		t.Run(name, func(t *testing.T) { assertGolden(t, name, render(s)) })
-		for _, mode := range []string{"dark", "light"} {
-			t.Run(name+"_"+mode, func(t *testing.T) {
-				withColour(t, mode == "dark")
-				assertColourGolden(t, name+"_"+mode, render(s))
-			})
+		for name, s := range map[string]screen{
+			fmt.Sprintf("campaign_page_%d", size[0]):       campaignPageScreen(t, size[0], size[1]),
+			fmt.Sprintf("campaign_page_needs_%d", size[0]): needing(campaignPageScreen(t, size[0], size[1])),
+		} {
+			t.Run(name, func(t *testing.T) { assertGolden(t, name, render(s)) })
+			for _, mode := range []string{"dark", "light"} {
+				t.Run(name+"_"+mode, func(t *testing.T) {
+					withColour(t, mode == "dark")
+					assertColourGolden(t, name+"_"+mode, render(s))
+				})
+			}
 		}
 	}
 }
@@ -285,6 +440,10 @@ func TestCampaignPageFitsEverySizeAndNeutralizesText(t *testing.T) {
 	s.campaigns.workErr = errors.New(hostile)
 	s.campaigns.work[0].Title, s.campaigns.work[0].Owner, s.campaigns.work[0].Reason, s.campaigns.work[0].Waiting = hostile, hostile, "", hostile
 	s.campaigns.rows[0].Next[0].Title = hostile
+	s.campaigns.needs = []factory.InboxRow{{IssueNumber: 1, Title: hostile, Detail: hostile}}
+	s.campaigns.needsErr = errors.New(hostile)
+	s.campaigns.rows[0].Delivered[0].Title = hostile
+	s.campaigns.rows[0].NotStarted[0].Area = hostile
 	for w := 20; w <= 200; w++ {
 		for h := 5; h <= 60; h++ {
 			s.Width, s.Height = w, h
