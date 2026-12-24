@@ -24,6 +24,7 @@ router = APIRouter()
 Role = Literal["admin", "member"]
 NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 UserPrincipal = Annotated[Principal, Depends(route_principal)]
+# get_db commits only after the answer is sent. So each write route here commits before it returns (#2969).
 Database = Annotated[AsyncSession, Depends(get_db)]
 PathId = Annotated[int, Path(ge=1, le=2**63 - 1)]
 T = TypeVar("T")
@@ -225,6 +226,7 @@ async def create_user(payload: UserCreate, principal: UserPrincipal, db: Databas
     user = await _apply(users.create_user(
         db, principal, github_login=login, display_name=display_name, role=payload.role, profile=profile,
     ))
+    await db.commit()
     return _user_profile(user, admin=True)
 
 
@@ -240,6 +242,7 @@ async def claim_bootstrap(payload: GithubClaim, principal: UserPrincipal, db: Da
     profile = await _resolve_claim(db, payload, enabled=signin_enabled())
     login = profile.login if profile else payload.github_login
     user = await _apply(users.claim_bootstrap(db, principal, login, profile))
+    await db.commit()
     return BootstrapClaimRead(github_login=login, github_user_id=user.github_user_id, avatar_url=user.github_avatar_url)
 
 
@@ -247,19 +250,23 @@ async def claim_bootstrap(payload: GithubClaim, principal: UserPrincipal, db: Da
 async def unclaim_bootstrap(principal: UserPrincipal, db: Database):
     _require_claim_authority(principal)
     await _apply(users.unclaim_bootstrap(db, principal))
+    await db.commit()
 
 
 @router.patch("/users/{user_id}", response_model=UserRead)
 async def update_user(user_id: PathId, payload: UserUpdate, principal: UserPrincipal, db: Database):
-    return await _apply(users.update_user(
+    user = await _apply(users.update_user(
         db, principal, user_id, role=payload.role, display_name=payload.display_name,
     ))
+    await db.commit()
+    return user
 
 
 @router.delete("/users/{user_id}", status_code=204)
 async def remove_user(user_id: PathId, principal: UserPrincipal, db: Database):
     await _apply(users.remove_user(db, principal, user_id))
     supervisor_sessions.stop_owned_sessions_after_commit(db, user_id)
+    await db.commit()
 
 
 @router.get("/agent-teams/presets/{preset_id}/directors", response_model=DirectorsRead)
@@ -270,7 +277,6 @@ async def list_team_directors(preset_id: PathId, db: Database):
 @router.post("/agent-teams/presets/{preset_id}/directors", response_model=DirectorRead, status_code=201)
 async def add_team_director(preset_id: PathId, payload: DirectorCreate, principal: UserPrincipal, db: Database):
     director = await _apply(users.add_director(db, principal, preset_id, payload.user_id))
-    # get_db commits only after the answer is sent, and the page reads the list again at once.
     await db.commit()
     return director
 
