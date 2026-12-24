@@ -188,7 +188,7 @@ async def test_legacy_senderless_rows_use_reliable_or_uncertain_attribution(
 @pytest.mark.invariant
 async def test_dispatch_brief_is_attributed_to_deck(db, svc, monkeypatch):
     from app.services.agent_mail_service import agent_mail_service
-    from app.services.github_dispatch_service import github_dispatch_service
+    from app.services.github_dispatch_service import _item_identity, github_dispatch_service
 
     monkeypatch.setattr(agent_mail_service, "auto_nudge_members", AsyncMock())
     preset = AgentTeamPreset(name="Dispatch sender team")
@@ -198,9 +198,16 @@ async def test_dispatch_brief_is_attributed_to_deck(db, svc, monkeypatch):
                          provider="codex-cli", repo_id="repo", repo_name="repo", repo_path="/tmp/repo")
     db.add(slot)
     await db.commit()
-    item = GithubWorkItem(id=55, issue_number=527, scope_id=1)
-    await github_dispatch_service._send_dispatch_brief_to_slot(
-        db, item, preset_slots=[slot], owner_slot_id=slot.id, brief="Read the assigned issue.",
+    scope = TeamGithubScope(preset_id=preset.id, repo_owner="o", repo_name="r", repo_path="/tmp/repo")
+    db.add(scope)
+    await db.flush()
+    item = GithubWorkItem(id=55, issue_number=527, scope_id=scope.id, issue_title="t", issue_url="u",
+                          github_updated_at=datetime.utcnow())
+    db.add(item)
+    await db.commit()
+    await github_dispatch_service.store_assignment(
+        db, item, identity=_item_identity(item), preset_slots=[slot], owner_slot_id=slot.id,
+        brief="Read the assigned issue.",
     )
     member = await agent_mail_service.get_or_create_slot_member(db, slot)
     inbox = await svc.get_inbox(db, member.id)
