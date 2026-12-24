@@ -20,6 +20,9 @@ export interface MemberActions {
   onDelete: () => void
 }
 
+/** Wake reasons with a Mail remedy. A touch screen cannot read it from the badge tooltip. */
+const MAIL_WAKE_REASONS = ['mail_token_missing', 'mail_retry_unverified']
+
 /** One compact row. The charter and the technical fields show only when the row is expanded. */
 export function TeamMemberRow({
   teamId,
@@ -76,7 +79,7 @@ export function TeamMemberRow({
         </div>
         <span className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{harness}{model ? ` · ${model}` : ''}{effort ? ` · ${effort} effort` : ''}</span>
         <span className="min-w-24 text-sm">{slot.role || 'Unassigned'}</span>
-        <AgentStatusBadges status={status} compact showToolCatalog />
+        <AgentStatusBadges status={status} compact={!(expanded && MAIL_WAKE_REASONS.includes(status?.wake_reason ?? ''))} showToolCatalog />
         <div className="relative">
           <Button
             variant="outline"
