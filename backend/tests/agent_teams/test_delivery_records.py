@@ -330,6 +330,14 @@ async def test_unreadable_and_open_are_not_stored(store):
         await _save(store, 7, outcome)
         assert await _stored(store) == [], name
     assert await _candidates(store) == {7} and await _delivered(store) == ()
+    # An event with another identity than the two final ones says nothing, also not that the issue has a pull request 9.
+    async with store.begin() as db:
+        for identity in ("acme/app/pull/9", "acme/app/pull/9/open"):
+            await audit.record_event(
+                db, event_kind="delivery_commit", source="fixture", occurred_at=JANUARY, actor=SCHEDULER,
+                operation_id=f"delivery_commit:{identity}", after_values={"outcome": "merged"}, context_snapshot={
+                    "repo_owner": "acme", "repo_name": "app", "issue_number": 40, "pr_number": 9})
+    assert await _candidates(store) == {7} and await _delivered(store) == ()
 
 
 async def test_open_pull_does_not_show_its_test_merge():
