@@ -56,5 +56,5 @@ This is the mockup of the Chain view on the Work page, for the builders of DP-V4
 - **A delivered issue inside the longest chain** stays in the strip. The strip says that it is not counted.
 - **Copy that the plan does not give:** "This team works in two repositories. A chain shows one repository. Choose one.", "A campaign selects the issues that the chain shows.", "Not placed", "Hide delivered" and "N issues are not placed, so the chain can be longer."
 - **Layout:** the page computes columns itself. The product takes `column`, `lane` and `row` from the chain API (DP-V3).
-- **Pull request:** the station of the plan's chain response (DP-V3) has no pull request yet. The row needs its number and whether it is open or merged.
+- **Pull request:** the row shows the `pull` field of a station in the chain response (DP-V3, #2713): `number`, `url` and `state`, `open` or `merged`. The plan document does not list this field.
 - **Not shown:** loading, a failed request, and a retired team.
