@@ -1697,3 +1697,32 @@ def test_leader_issue_difficulty_tool_uses_the_mail_write_route(monkeypatch):
         calls.append((method, path, kwargs)) or {"ok": True})
     assert shim.synth_city_set_issue_difficulty(19, "medium") == {"ok": True}
     assert calls == [("PUT", "/work-items/19/difficulty", {"json": {"difficulty": "medium"}})]
+
+
+@pytest.mark.invariant
+def test_ensure_registered_proposes_a_value_until_it_holds_a_token(monkeypatch):
+    import mcp_shim.agent_mail_server as shim
+
+    member = {"member": {"id": 8}}
+    replies = [
+        {"ok": False, "error": {"code": "synth_city_unreachable"}},  # The reply is lost.
+        {"ok": True, "data": member},  # An older controller's repeat: nothing confirms the proposal.
+        {"ok": True, "data": {**member, "capability_token": "returned-token"}},
+        {"ok": True, "data": member},  # An ordinary repeat keeps the confirmed token.
+    ]
+    sent = []
+    monkeypatch.setitem(shim._state, "capability_token", None)
+    monkeypatch.setitem(shim._state, "member_id", None)
+    monkeypatch.setattr(shim, "_request",
+                        lambda method, path, **kwargs: sent.append(kwargs["headers"]) or replies.pop(0))
+
+    held = []
+    for _ in range(4):
+        shim._ensure_registered()
+        held.append(shim._state["capability_token"])
+
+    proposal = {"X-Synth-City-Proposed-Session-Token": shim._state["proposed_token"]}
+    assert sent == [proposal, proposal, proposal, {}]
+    assert held == [None, None, "returned-token", "returned-token"]
+    assert len(shim._state["proposed_token"]) >= 43  # At least 256 bits, URL-safe.
+    assert "x-synth-city-proposed-session-token" in shim._CREDENTIAL_HEADERS
