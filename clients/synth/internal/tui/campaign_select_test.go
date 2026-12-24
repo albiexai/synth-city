@@ -106,6 +106,20 @@ func TestCampaignPageRefreshKeepsThePaneAndTheIssue(t *testing.T) {
 	lists.err, lists.inboxErr = errors.New("offline"), errors.New("offline")
 	refresh()
 	wantChosen(t, "failed read", m.view(), "Needs you", "Second need")
+	// Two rows of one issue stay apart. A row that changes its kind keeps the issue.
+	lists.err, lists.inboxErr = nil, nil
+	for _, step := range []struct {
+		row  string
+		rows []factory.InboxRow
+	}{
+		{"Also five", []factory.InboxRow{needRow(5, "First need"), needRow(5, "Also five")}},
+		{"Also five", []factory.InboxRow{needRow(5, "New five"), needRow(5, "First need"), needRow(5, "Also five")}},
+		{"Merge five", []factory.InboxRow{needRow(5, "Merge five"), needRow(8, "Other")}},
+	} {
+		lists.inbox.Rows = step.rows
+		refresh()
+		wantChosen(t, step.row, m.view(), "Needs you", step.row)
+	}
 }
 
 func TestCampaignPageRefreshKeepsASelectionThatNoKeyMade(t *testing.T) {
