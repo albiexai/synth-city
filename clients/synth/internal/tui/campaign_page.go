@@ -331,9 +331,14 @@ func deliveredPane(s screen, p ink, width, room int) []string {
 	if done == nil {
 		return nil
 	}
+	// The controller also sends an empty list when it cannot know the deliveries.
 	var notes []string
-	if len(done) == 0 {
+	switch {
+	case len(done) > 0:
+	case s.campaigns.rows[0].BacklogKnown:
 		notes = []string{p.apply(quiet, " Nothing is delivered yet.")}
+	default:
+		notes = []string{p.apply(alert, " No known delivery: the backlog is unknown.")}
 	}
 	var items [][]string
 	for _, d := range done {
