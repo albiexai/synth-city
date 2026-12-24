@@ -27,6 +27,27 @@ def _rows(settings, env, dotenv_path):
     return {row.name: row for row in settings_in_force(settings, env, dotenv_path)}
 
 
+def _shown(settings, name):
+    """The page shows an unset session limit as the number that applies."""
+    built_in = {"user_session_max_hours": 168, "user_session_idle_minutes": 720}
+    value = getattr(settings, name)
+    return settings_view._render(built_in.get(name) if value is None else value)
+
+
+@pytest.mark.parametrize(("switch", "restart"), [("false", False), ("true", True)])
+def test_unset_session_limits_show_the_built_in_numbers(tmp_path, switch, restart):
+    """The same number in .env changes something only with SIGNIN_REQUIRED on: it then also limits a remembered session."""
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(f"SIGNIN_REQUIRED={switch}\nUSER_SESSION_MAX_HOURS=168\nUSER_SESSION_IDLE_MINUTES=720\n")
+    current = Settings(_env_file=None, signin_required=switch == "true")
+    for path, expected in ((tmp_path / "missing.env", (False, None)), (dotenv, (restart, restart))):
+        rows = _rows(current, {}, path)
+        for name, number in (("user_session_max_hours", "168"), ("user_session_idle_minutes", "720")):
+            row = rows[name]
+            assert (row.value, row.is_set, row.env_line) == (number, True, f"{name.upper()}={number}")
+            assert (row.restart_needed, row.pending_value) == (expected[0], number if expected[1] else None)
+
+
 def test_every_setting_is_classified():
     assert set(Settings.model_fields) == DISPLAYABLE_SETTINGS | SECRET_SETTINGS
     assert not DISPLAYABLE_SETTINGS & SECRET_SETTINGS
@@ -208,7 +229,7 @@ def test_prediction_matches_the_real_startup(tmp_path, real_startup, text):
         return
     for row in report.rows:
         if not row.secret:
-            assert (row.pending_value if row.restart_needed else row.value) == settings_view._render(getattr(started, row.name)), row.name
+            assert (row.pending_value if row.restart_needed else row.value) == _shown(started, row.name), row.name
 
 
 def test_settings_error_reports_the_field_name_only(tmp_path):
@@ -275,7 +296,7 @@ def test_prediction_matches_the_real_startup_for_every_combination(tmp_path, mon
             for row in report.rows:
                 if not row.secret and row.source != "environment":
                     after = row.pending_value if row.restart_needed else row.value
-                    if after != settings_view._render(getattr(started, row.name)):
+                    if after != _shown(started, row.name):
                         mismatches.append((combo, row.name))
         else:
             assert not any(row.restart_needed for row in report.rows), combo

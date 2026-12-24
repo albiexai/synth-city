@@ -86,9 +86,9 @@ async def check_recovery_caller(
     identity = await resolve_session_identity(db, token, datetime.now(timezone.utc), touch=False)
     if not signin_enabled() or identity is None:
         raise HTTPException(401, detail="user_session_invalid")
-    user, session_id = identity
+    user = identity.user
     await db.refresh(user, attribute_names=["role"])
-    if (user.id, session_id, user.role) != (principal.user_id, principal.session_id, principal.role):
+    if (user.id, identity.session_id, user.role) != (principal.user_id, principal.session_id, principal.role):
         raise HTTPException(401, detail="user_session_invalid")
     if allow_admin_without_directorship and user.role == "admin":
         return
