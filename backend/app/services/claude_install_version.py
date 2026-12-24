@@ -13,12 +13,25 @@ Anything else (no launcher, a launcher that is not a symlink, a dangling or unex
 read, a value that is not a plain semantic version) is unknown. Unknown is the safe answer.
 
 The paths come from the scoped user's home and from symlinks on that user's disk, never from a request.
+
+`proven_launch` proves the PATH of an agent pane (#2705). It reads the shipped tmux wrapper pair and never runs or
+imports it:
+
+* the controller's `tmux` is `exec /usr/bin/sudo -n -u <agent user> <wrapper> "$@"` and nothing else;
+* the wrapper is the shipped `scripts/product-factory/agent-tmux`; only the installation's own values differ;
+* the agent user's shell reads no startup file for a command, so it keeps that PATH;
+* no tmux configuration file exists for the agent user, because one can set another shell.
+
+Anything else is unproven. The status pages do not use this proof yet (#2865).
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
+import pwd
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +40,14 @@ UNKNOWN = "version unknown (cannot read the agent user's install)"
 _VERSION = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 _PACKAGE_FILE_LIMIT = 1_048_576
 _NPM_PREFIXES = (".npm-global", ".local")
+_SCRIPT_LIMIT = 262_144
+_SHIPPED_WRAPPER = Path(__file__).resolve().parents[3] / "scripts" / "product-factory" / "agent-tmux"
+_INSTALL_CONSTANTS = {"LIVE_SOCKET", "_LEGACY_LIVE_SOCKET", "_TOOLS_DIR"}     # values that an installation sets
+_INSTALL_ENVIRONMENT = {"PATH", "LANG", "SYNTH_CITY_URL", "SYNTH_CITY_PROVIDER"}
+_PLAIN_SHELLS = {"sh", "dash", "bash"}         # no startup file for `-c`, unlike zsh or fish
+_SYSTEM_TMUX_CONFIG = Path("/etc/tmux.conf")
+_HOME_TMUX_CONFIGS = (".tmux.conf", ".config/tmux/tmux.conf")
+_TMUX_COMMAND = re.compile(r'exec /usr/bin/sudo -n -u ([a-z_][a-z0-9_-]*) (/[A-Za-z0-9_./-]+) "\$@"')
 
 
 @dataclass(frozen=True)
@@ -90,3 +111,84 @@ def read_installed_version(home: Path) -> InstalledVersion:
     if len({installed.version for installed in found}) != 1:
         return unknown
     return found[0]
+
+
+def _read_script(path: Path) -> str:
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _SCRIPT_LIMIT:      # never wait on a FIFO or read a program
+        raise ValueError("not a script")
+    return path.read_text(encoding="utf-8")
+
+
+def _shape(source: str) -> tuple[str, str]:
+    """The wrapper's `#!` line and code. Only the installation's own values and the docstrings are blanked."""
+    tree = ast.parse(source)
+    own: list[ast.AST] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) in _INSTALL_CONSTANTS for t in node.targets):
+            own.append(node.value)
+        elif isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "getpwnam":
+            own.extend(node.args)
+        elif isinstance(node, ast.Dict):
+            own.extend(value for key, value in zip(node.keys, node.values)
+                       if isinstance(key, ast.Constant) and key.value in _INSTALL_ENVIRONMENT)
+        elif isinstance(node, (ast.Module, ast.FunctionDef)) and ast.get_docstring(node) is not None:
+            own.append(node.body[0])
+    for part in own:
+        for node in ast.walk(part):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                node.value = ""
+    return source.partition("\n")[0], ast.dump(tree)
+
+
+def agent_launch_path(tmux: str, agent_user: str) -> str | None:
+    """The PATH of a pane that `tmux` starts for `agent_user`, or None when the shipped wrapper pair does not prove it."""
+    try:
+        shebang, *lines = [line.strip() for line in _read_script(Path(tmux)).splitlines()]
+        commands = [line for line in lines if line and not line.startswith("#")]
+        match = _TMUX_COMMAND.fullmatch(commands[0]) if shebang == "#!/bin/sh" and len(commands) == 1 else None
+        if match is None or match[1] != agent_user:
+            return None
+        source = _read_script(Path(match[2]))
+        if _shape(source) != _shape(_read_script(_SHIPPED_WRAPPER)):
+            return None
+        # From here the structure is the shipped one; only the literals are the installation's.
+        tree = ast.parse(source)
+        constants = {target.id: node.value.value for node in tree.body
+                     if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                     for target in node.targets if isinstance(target, ast.Name)}
+        environment = next(node for node in tree.body
+                           if isinstance(node, ast.FunctionDef) and node.name == "sanitized_env")
+        user_lookup, returned = environment.body
+        if user_lookup.value.args[0].value != agent_user:
+            return None
+        value = next(v for k, v in zip(returned.value.keys, returned.value.values) if k.value == "PATH")
+        parts = value.values if isinstance(value, ast.JoinedStr) else [value]
+        return "".join(part.value if isinstance(part, ast.Constant) else constants[part.value.id] for part in parts)
+    except (OSError, ValueError, SyntaxError, RecursionError, LookupError, AttributeError, TypeError, StopIteration):
+        return None
+
+
+def _has_no_tmux_config(home: Path) -> bool:
+    """True only when each place that the agent user's tmux reads is certainly empty."""
+    for file in (_SYSTEM_TMUX_CONFIG, *(home / name for name in _HOME_TMUX_CONFIGS)):
+        try:
+            os.stat(file)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return False
+        return False
+    return True
+
+
+def proven_launch(tmux: str | None, agent_user: str, home: Path) -> tuple[str, pwd.struct_passwd] | None:
+    """The PATH of an agent pane and the agent's account, or None when a part is unproven. It never raises."""
+    path = agent_launch_path(tmux, agent_user) if tmux else None
+    try:
+        agent = pwd.getpwnam(agent_user)
+    except KeyError:
+        return None
+    if path is None or os.path.basename(agent.pw_shell) not in _PLAIN_SHELLS or not _has_no_tmux_config(home):
+        return None
+    return path, agent
