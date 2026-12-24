@@ -16,12 +16,12 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
 from app.services.public_url import public_https_url
+from app.upgrade_bootstrap import OLD_NAME as OLD_DATABASE_NAME
 from app.utils.peer_process import process_is_confirmed_dead, read_proc_stat
 
 DEFAULT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
 TERMINAL_ITEMS = ("merged", "completed", "closed", "cancelled", "withdrawn")
 ACTIVE_SUPERVISORS = ("running", "starting", "stopping", "lost")
-OLD_DATABASE_NAME = "claude_registry.db"
 BROWSER_TAB_KEYS = ("deck-ui-", "browser-")
 GITHUB_SETTINGS = ("github_oauth_client_id", "github_oauth_client_secret", "synth_city_public_url")
 
