@@ -71,8 +71,11 @@ python3 scripts/factory-static-check.py --base <accepted-base-sha>
 With `broad_checks: local`, the owner runs the agreed broad suite once before publication of a completed shared-service batch.
 With `broad_checks: hosted`, focused local checks are sufficient before publication. The required hosted jobs supply broad verification.
 Select hosted broad checks only after the full-suite workflow and required-job gate are deployed.
-The shared backend workflow runs all `backend/tests`. The optional Pi integration test uses a disposable tmux socket and skips when its local tools or dependencies are absent.
-Do not replace the full suite with a directory allowlist. Record the reason for any explicit exclusion.
+The shared backend workflow runs all `backend/tests` on every push. On a pull request it can leave tests out, as chosen by
+`scripts/ci/backend_areas.py` from the base commit; in any doubt it runs everything (see the contributing guide). A verifier checks
+every workflow change by hand. The optional Pi integration test uses a disposable tmux socket and skips when its local tools or
+dependencies are absent.
+Do not replace this selection with a directory allowlist. Record the reason for any explicit exclusion.
 The workflow runs that suite as four parallel shard jobs (`Backend shard N of 4`, not required checks). A shard runs whole test files that
 `scripts/ci/backend_shards.py` assigns by measured time. The required check `Full backend regression tests` is the gate job that depends on
 every shard. It fails unless all shards succeeded, and then it proves the partition: `scripts/ci/backend_shard_identities.py` compares the test
@@ -85,7 +88,7 @@ B4 runs independent checks for changed contracts. Root reads the evidence and so
 Reuse valid results for unchanged source and dependencies. Keep required hosted checks on the final PR head.
 Do not add a broad type checker until its baseline and useful rules are agreed.
 
-On pull requests, `scripts/ci/docs_only.py` skips the expensive backend, frontend, and e2e steps when all changed paths
+On pull requests, `scripts/ci/docs_only.py` skips the expensive frontend and e2e steps when all changed paths
 are under `docs/`, `clients/mobile/`, or `clients/synth/`, or are root Markdown. The required gate jobs still report
 `success` for a verified skip. Pushes, product changes (including the workflow files), and uncertain or incomplete
 file lists run the product suites. The detector checks both paths of a rename.

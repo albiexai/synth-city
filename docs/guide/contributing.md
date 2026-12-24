@@ -149,7 +149,18 @@ GitHub Actions workflows live in `.github/workflows/`:
 - `codeql.yml` — CodeQL security analysis (ignores `docs/**` and `*.md`).
 - `release.yml` — manual release workflow (builds frontend, Go TUI binaries with checksums, and signed Android APK; creates the GitHub release).
 
-**Non-product fast path (`scripts/ci/docs_only.py`):** Pull requests whose changed files are strictly under `docs/`, `clients/mobile/`, `clients/synth/`, or root-level `*.md` skip the expensive backend, frontend and E2E suites while required jobs still finish `success`. The detector inspects both sides of file renames. Pushes, workflow edits, and any incomplete or failed file lookup run the full product suites.
+**Non-product fast path (`scripts/ci/docs_only.py`):** Pull requests whose changed files are strictly under `docs/`, `clients/mobile/`, `clients/synth/`, or root-level `*.md` skip the expensive frontend and E2E suites while required jobs still finish `success`. The detector inspects both sides of file renames. Pushes, workflow edits, and any incomplete or failed file lookup run the full product suites.
+
+**Backend test selection (`scripts/ci/backend_areas.py`):** The `Backend test scope` job runs the selector and its map (`backend_areas.json`) from the pull request's **base** commit. It picks one of three modes. `project` runs only the project-wide tests, for changes that no backend test reads. `backend` runs every test except the upgrade tests that read no current repository file. `all` runs the full suite. The required check keeps its name, and its log and summary name the test files left out and why.
+
+The full suite runs when any of these is true:
+
+- the event is a push (each push to a release branch also keeps its own run, so a later push does not cancel it);
+- the base has no selector, or the selector fails or reports nothing;
+- the pull request changes the selector or its map, a workflow file, the test configuration (`conftest.py`, `pyproject.toml`, requirements or lock files), an upgrade-relevant file, or a file that the map does not know;
+- the list of changed files is incomplete.
+
+A pull request can still edit a workflow file, and the workflow of a pull request run comes from that pull request. The selection does not protect against this: the verifier checks every workflow change by hand. A green reduced run on a pull request is not a full-suite result.
 
 ## Code style and project structure
 
