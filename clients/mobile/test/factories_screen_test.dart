@@ -9,6 +9,7 @@ import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factories_screen.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/factory_pairing.dart';
+import 'package:synth_mobile/read_components.dart';
 import 'package:synth_mobile/recent_controllers.dart';
 
 import 'factory_fixture.dart';
@@ -189,7 +190,7 @@ void main() {
       expect(find.text('Atlas Factory'), findsOneWidget);
       expect(find.text('Private lab'), findsNothing);
       expect(find.text('Untrusted name'), findsNothing);
-      expect(find.text('Needs you 3'), findsOneWidget);
+      expect(find.text('Needs attention 3'), findsOneWidget);
       expect(find.text('In review 1'), findsOneWidget);
       expect(find.text('Sign in needed'), findsOneWidget);
       expect(find.text('Not reachable from this network'), findsOneWidget);
@@ -256,7 +257,7 @@ void main() {
       expect(wire.signed, {_b});
       expect(find.text('Sign in needed'), findsOneWidget);
       expect(find.text('Signed in'), findsOneWidget);
-      expect(find.text('Needs you 0'), findsOneWidget);
+      expect(find.text('Needs attention 0'), findsOneWidget);
       expect(find.text('Atlas Factory'), findsOneWidget);
       expect(
         (jsonDecode(wire.disk) as List).first['sign_in_state'],
@@ -351,6 +352,48 @@ void main() {
     },
   );
 
+  testWidgets('no count chips while the factory is being removed', (t) async {
+    final wire = _Wire();
+    await _open(t, wire);
+    final signOut = Completer<FactoryResponse>();
+    wire.intercept = (uri) =>
+        uri.path == AuthPost.signOut.path ? signOut.future : null;
+    final row = find.byKey(ValueKey('factory-${Uri.parse(_a)}'));
+    Finder chip(String text) =>
+        find.descendant(of: row, matching: find.textContaining(text));
+    expect(chip('Needs attention'), findsOneWidget);
+    await t.tap(find.byTooltip('Remove $_a'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Remove'));
+    await t.pumpAndSettle();
+    expect(chip('Removing'), findsOneWidget);
+    expect(chip('Needs attention'), findsNothing);
+    expect(chip('In review'), findsNothing);
+    signOut.complete(const FactoryResponse(204, []));
+    await t.pumpAndSettle();
+    expect(row, findsNothing);
+  });
+
+  testWidgets('both count chips fit a 320 pixel phone at 200% text', (t) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(320, 640);
+    t.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+    addTearDown(t.view.reset);
+    await _open(t, _Wire(), origins: [_a]);
+    Rect chip(String label) => t.getRect(
+      find.ancestor(of: find.text(label), matching: find.byType(StatusChip)),
+    );
+    final attention = chip('Needs attention 3');
+    final review = chip('In review 1');
+    for (final rect in [attention, review]) {
+      expect(rect.left, greaterThanOrEqualTo(0));
+      expect(rect.right, lessThanOrEqualTo(320));
+    }
+    expect(review.top, greaterThanOrEqualTo(attention.bottom));
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets(
     'malformed counts or 403 cannot leak prior data or imply sign-out',
     (t) async {
@@ -369,7 +412,7 @@ void main() {
       expect(find.text('Counts unavailable'), findsOneWidget);
       expect(find.text('Not allowed'), findsOneWidget);
       expect(find.text('Atlas Factory'), findsNothing);
-      expect(find.textContaining('Needs you'), findsNothing);
+      expect(find.textContaining('Needs attention'), findsNothing);
       expect(wire.signed, {_a, _b});
     },
   );

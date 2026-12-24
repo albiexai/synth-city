@@ -165,7 +165,7 @@ void main() {
         Finder label(String text) =>
             find.descendant(of: row(origin), matching: find.text(text));
         await waitFor(label(origin.origin));
-        await waitFor(label('Needs you ${counts.attention}'));
+        await waitFor(label('Needs attention ${counts.attention}'));
         expect(label('In review ${counts.review}'), findsOneWidget);
         expect(label('Signed in'), findsOneWidget);
       }
