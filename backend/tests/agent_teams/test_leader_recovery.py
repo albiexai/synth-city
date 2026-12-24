@@ -547,7 +547,7 @@ async def test_finalize_is_digest_bound_replay_safe_and_notifies_once(db, ready)
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_finalize_refuses_each_guard_without_a_notice(tmp_path_factory):
-    cases = ('owner', 'not_merged', 'stale_digest', 'no_supervisor', 'reason')
+    cases = ('owner', 'not_merged', 'stale_digest', 'no_supervisor', 'reason', 'no_pr')
     for refusal in cases:
         tmp_path = tmp_path_factory.mktemp("scenario")
         with pytest.MonkeyPatch.context() as monkeypatch:
@@ -571,12 +571,21 @@ async def _check_finalize_refuses_each_guard_without_a_notice(db, ready, refusal
     elif refusal == "no_supervisor":
         a.preset.supervisor_actor_id = None
         await db.commit()
+    elif refusal == "no_pr":  # the reader the routes use, on an item that never opened a pull request
+        from app.api.v1.factory_maintenance import read_merged_pull
+        a.item.pr_number = None
+        await db.commit()
+
+        async def read():  # noqa: F811
+            return await read_merged_pull(db, a.scope, a.item)
     else:
         over["reason"] = " "
     with pytest.raises((lr.LeaderRecoveryError, ValueError)):
         await lr.finalize_merged(db, a.item, session, read_pull=read, operation_id="fin-2", **over)
     await db.refresh(a.item)
     assert a.item.dispatch_status != "merged" and await _notices(db) == []
+    assert await db.scalar(select(GithubMaintenanceEvent.id).where(
+        GithubMaintenanceEvent.operation_id.like("%fin-2%"))) is None  # a refused operation id keeps no claim
 
 
 # --- exposure --------------------------------------------------------------------------------------------------
