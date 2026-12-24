@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import AgentPaneBinding, AgentTeamSlot, TeamDirector
 from app.services.agent_bridge import discovery
-from app.services.bridge_terminal_tokens import TicketPrincipal
+from app.services.bridge_terminal_tokens import LOCAL_REQUEST_REQUIRED, TERMINAL_PROTOCOL_PREFIX, TicketPrincipal
 from app.services.principal import Principal
 from app.services.supervisor_sessions.tmux import SUPERVISOR_SESSION_PREFIX
 from app.services.user_bootstrap import bootstrap_user_id
@@ -52,6 +52,13 @@ async def allow_legacy_terminal(websocket: WebSocket, target: str) -> bool:
         await websocket.close(code=4403, reason=_SUPERVISOR_FENCE)
         return False
     return True
+
+
+async def close_not_local(websocket: WebSocket, token: str) -> None:
+    """Refuse the ticket of a local session so that the client can read why. A close before the handshake would reach
+    it as a plain HTTP 403, and a browser drops a handshake that does not return its protocol."""
+    await websocket.accept(subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
+    await websocket.close(code=4403, reason=LOCAL_REQUEST_REQUIRED)
 
 
 @dataclass(frozen=True)
@@ -130,7 +137,8 @@ async def user_ticket_principal(db: AsyncSession, identity: Principal | str) -> 
     if identity == "emergency_key":
         return TicketPrincipal(await bootstrap_user_id(db), None, True)
     if isinstance(identity, Principal):
-        return TicketPrincipal(identity.user_id, identity.session_id, identity.credential == "emergency_key")
+        return TicketPrincipal(identity.user_id, identity.session_id, identity.credential == "emergency_key",
+                               local_only=identity.sign_in_method == "local")
     raise HTTPException(403, detail={"code": "admin_required"})
 
 

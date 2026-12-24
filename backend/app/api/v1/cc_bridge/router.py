@@ -13,6 +13,7 @@ from app.services import access_revocation
 from app.services.agent_bridge.terminal_access import (
     allow_legacy_terminal,
     authorize_terminal_ticket,
+    close_not_local,
     refuse_supervisor_pane,
     discovered_pane,
     require_preview_pane_id,
@@ -23,6 +24,7 @@ from app.services.cc_bridge.pty_relay import PtyRelay
 from app.services.bridge_terminal_tokens import (
     TERMINAL_PROTOCOL_PREFIX,
     TerminalTokenStore,
+    refused_as_not_local,
     token_from_protocol_header,
 )
 
@@ -120,6 +122,9 @@ async def session_terminal(
     grant = _terminal_tokens.consume_grant(token, target, mode) if mode in ("readonly", "interactive") else None
     if grant is None:
         await websocket.close(code=access_revocation.AUTHORITY_ENDED, reason="Invalid or expired token")
+        return
+    if refused_as_not_local(grant.principal, websocket):
+        await close_not_local(websocket, token)
         return
 
     read_only = mode != "interactive"
