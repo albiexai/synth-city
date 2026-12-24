@@ -83,6 +83,11 @@ def test_item_text_names_a_visible_blocker_with_the_reason_of_the_item():
     assert info.reason == "blocker_cancelled"
     assert info.text == "o/other#7 was cancelled. Remove or replace the link"
     assert [blocker.number for blocker in info.blockers] == [5, None, 7, 6]
+    # The two readings of one issue can disagree. The reason of the item must keep its blocker.
+    for link, mark in ((NOT_PLANNED, OPEN), (OPEN, NOT_PLANNED)):
+        info = project(judge(issue(link), mark=issue(mark), mark_event_id=3), FULL, held=True)
+        assert info.text == "#5 was cancelled. Remove or replace the link"
+        assert [(blocker.reason, blocker.text) for blocker in info.blockers] == [("blocker_cancelled", info.text)]
 
 
 @pytest.mark.parametrize("started", [False, True], ids=["held", "warning"])

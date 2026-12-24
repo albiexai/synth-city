@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -95,8 +95,13 @@ def project(evaluation: Evaluation, reader: Reader, *, held: bool) -> Dependency
     hold = evaluation.hold if held else evaluation.warning
     if hold is None:
         return None
-    # An issue can be a link and the mark at once.
-    results = {(result.blocker.repository, result.blocker.number): result for result in hold.blockers}
+    # An issue can be a link and the mark at once, from two readings. As for the item, the first reason counts.
+    order = get_args(HoldReason).index
+    results: dict[IssueKey, BlockerResult] = {}
+    for result in hold.blockers:
+        key = (result.blocker.repository, result.blocker.number)
+        if key not in results or order(result.reason) < order(results[key].reason):
+            results[key] = result
     blockers = [_project_blocker(result, evaluation, reader, held=held) for result in results.values()]
     # The issue that the text names: one with the reason of the item, and a visible one if there is any.
     named = min((blocker for blocker in blockers if blocker.reason == hold.reason),
