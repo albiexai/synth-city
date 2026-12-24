@@ -111,6 +111,11 @@ With sign-in on, Synth City refuses a request that has no valid session, comes f
      - **No blocked provider upgrade (missing or partial install):** Open **Harnesses → `<harness>` → Set up** in the UI and re-run Mail setup for that provider.
   3. Update any custom charters, skills, or scripts referencing `deck_*` tools or `X-Deck-*` headers, then relaunch affected agent sessions.
 
+### `401 session_token_invalid`, `session_token_closed` or `session_token_stale` on an admin or Director action
+
+- **Cause:** The request also carried an `X-Synth-City-Session-Token` that is unknown, closed or stale. A person's write with such a token is refused, even when the key or the user session is valid.
+- **Fix:** Send the request without that header. Agents reconnect Mail to get a current token.
+
 ### `401 session_token_stale` or agents register unbound
 
 - **Cause:** Either the agent's `tmux` pane exited/restarted after registration, or Synth City is running on macOS/Windows where Linux `/proc/net/tcp` and `/proc/<pid>/stat` do not exist.

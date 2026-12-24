@@ -139,7 +139,9 @@ The operator key authorizes the write. With sign-in on, the route's authority in
 
 The server validates the session for `mail_tool`. The `ui` and `api` labels describe the request's `Origin` header, which callers can set. The labels supply attribution context. They grant no access and identify no person.
 
-An unknown, closed or stale Mail session token leaves attribution at `ui` or `api` with no session ID. An offline mailbox or a missing live pane for a slot-bound session counts as stale. This attribution check applies regardless of the Mail token enforcement setting. The campaign settings audit also flags an invalid session in its context. Audit events omit the token itself.
+A person's write with an unknown, closed or stale Mail session token is refused. The audit records one `rejected` event with the reason `session_token_invalid`, `session_token_closed` or `session_token_stale`. The event has the verified person, `ui` or `api`, and no session ID. An offline mailbox or a missing live pane for a slot-bound session counts as stale. This check applies regardless of the Mail token enforcement setting. Audit events omit the token itself.
+
+Up to v4.6 such a write was accepted. Its event can carry `session_invalid` in its context, and those events still show it.
 
 On a Quick start installation, the controller and agents share an OS user. Agents running as that user can read the operator token. The Teams page and Director key prompt show this warning. Dedicated installations run the controller and agents under separate OS users.
 
