@@ -91,22 +91,41 @@ func campaignWire(t *testing.T, overrides map[string]any) []byte {
 }
 
 // A list the answer does not have is nil, so the page can tell it from an empty one.
-func TestCampaignDecodeKeepsTheIDAndTheDispatchOrder(t *testing.T) {
+func TestCampaignDecodeKeepsTheIDAndTheLists(t *testing.T) {
 	order := []any{map[string]any{"scope_id": 1, "issue_number": 2634, "dispatch_position": 3, "title": "Ne\x1b[2Jxt"}}
+	done := []any{
+		map[string]any{"title": "Ne\x1b[2Jwest", "merged_at": "2026-12-24T09:10:00"}, // no suffix is UTC
+		map[string]any{"title": "No time", "merged_at": nil},
+		map[string]any{"title": "Zoned", "merged_at": "2026-12-24T10:00:00+02:00"},
+		map[string]any{"title": "A fourth is not shown", "merged_at": nil},
+	}
+	groups := []any{
+		map[string]any{"area": "Other", "count": 2}, map[string]any{"area": "empty", "count": 0},
+		map[string]any{"area": "co\x1b[2Jre", "count": 9},
+	}
 	for name, tc := range map[string]struct {
-		fields map[string]any
-		id     int64
-		next   []QueuedIssue
+		fields    map[string]any
+		id        int64
+		next      []QueuedIssue
+		delivered []Delivery
+		areas     []AreaCount
 	}{
-		"both":  {map[string]any{"campaign_id": 7, "dispatch_order": order}, 7, []QueuedIssue{{Position: 3, Number: 2634, Title: "Next"}}},
-		"empty": {map[string]any{"campaign_id": nil, "dispatch_order": []any{}}, 0, []QueuedIssue{}},
-		"older": {nil, 0, nil},
+		"all": {map[string]any{"campaign_id": 7, "dispatch_order": order, "latest_done": done, "not_started_groups": groups}, 7,
+			[]QueuedIssue{{Position: 3, Number: 2634, Title: "Next"}},
+			[]Delivery{{"Newest", time.Date(2026, 12, 24, 9, 10, 0, 0, time.UTC)}, {Title: "No time"}, {"Zoned", time.Date(2026, 12, 24, 8, 0, 0, 0, time.UTC)}},
+			[]AreaCount{{"core", 9}, {"Other", 2}}},
+		"empty": {map[string]any{"campaign_id": nil, "dispatch_order": []any{}, "latest_done": []any{}, "not_started_groups": []any{}}, 0,
+			[]QueuedIssue{}, []Delivery{}, nil},
+		"older": {nil, 0, nil, nil, nil},
 	} {
 		fields := map[string]any{"campaign_status": "active"}
 		maps.Copy(fields, tc.fields)
 		row := decodeCampaign(campaignWire(t, fields), Team{ID: 4, Name: "Launch"})
 		if row.Err != nil || row.ID != tc.id || !reflect.DeepEqual(row.Next, tc.next) {
 			t.Errorf("%s: id %d, next %#v, %v", name, row.ID, row.Next, row.Err)
+		}
+		if !reflect.DeepEqual(row.Delivered, tc.delivered) || !reflect.DeepEqual(row.NotStarted, tc.areas) {
+			t.Errorf("%s: delivered %#v, areas %#v", name, row.Delivered, row.NotStarted)
 		}
 	}
 }
