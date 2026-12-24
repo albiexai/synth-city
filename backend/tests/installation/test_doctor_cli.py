@@ -15,7 +15,9 @@ from sqlalchemy.exc import OperationalError
 from app.config import settings
 from app.cli import doctor
 from app.services.installation import checks, layout
+from app.services.installation.checks import permissions
 from app.services.installation.engine import CheckResult
+from tests.installation.test_checks_machine import fake_tmux
 
 
 @pytest.fixture(autouse=True)
@@ -187,3 +189,45 @@ def test_doctor_launcher_loads_backend_dotenv_from_tmp(tmp_path):
     assert data["layout"] == {"source": "file", "path": "fixture-layout.toml", "errors": []}
     assert data["mode"] == "dedicated"
     assert not (backend / "fixture.sqlite3").exists()
+
+
+GITHUB = {
+    "github_oauth_client_id": "synthetic-client", "github_oauth_client_secret": "synthetic-oauth-secret",
+    "synth_city_public_url": "https://factory.invalid", "operator_token": "synthetic-operator-key",
+    "mail_capability_tokens_required": True,
+}
+
+
+@pytest.mark.parametrize("mode,required,github,tmux,ordinary,exit_code,state", [
+    ("quick_start", True, False, "plain", "reachable", 0, "pass"),
+    ("quick_start", True, True, "plain", "reachable", 0, "pass"),
+    ("quick_start", True, False, "wrapper, no server", "reachable", 0, "pass"),
+    ("quick_start", True, False, "plain", "refused", 2, "unknown"),
+    ("quick_start", True, False, "socket refused", "reachable", 2, "unknown"),
+    ("dedicated", True, False, "wrapper, server", "reachable", 0, "pass"),
+    ("dedicated", True, False, "wrapper, no server", "reachable", 1, "fail"),
+    ("dedicated", True, False, "plain", "reachable", 2, "unknown"),
+    # With the switch off, the answers of v4.6.1: also its unknown for plain tmux with all the GitHub settings.
+    ("quick_start", False, False, "plain", "reachable", 0, "pass"),
+    ("quick_start", False, True, "plain", "reachable", 2, "unknown"),
+])
+def test_doctor_exit_for_the_tmux_check(
+    tmp_path, monkeypatch, capsys, mode, required, github, tmux, ordinary, exit_code, state,
+):
+    path = tmp_path / "layout.toml"
+    path.write_text(
+        f'mode = "{mode}"\ncontroller_user = "controller"\nagent_user = "agent"\nshared_group = "operators"\n'
+        f'install_root = "{tmp_path}"\nstate_dir = "{tmp_path}"\nwork_root = "{tmp_path}"\n'
+        'controller_unit = "controller.service"\ntmux_unit = "agent-tmux.service"\n', encoding="utf-8")
+    monkeypatch.setattr(settings, "installation_layout_path", str(path))
+    monkeypatch.setattr(settings, "signin_required", required)
+    for name, value in GITHUB.items():
+        monkeypatch.setattr(settings, name, value if github else type(value)())
+    fake_tmux(tmp_path, monkeypatch, tmux, ordinary)
+    [check] = [row for row in permissions.CHECKS if row.id == "permissions.tmux_socket_reachable"]
+
+    assert doctor.main(["--json"], registry=[check]) == exit_code
+    output = capsys.readouterr()
+    [row] = json.loads(output.out)["results"]
+    assert (row["severity"], row["state"]) == ("required", state)
+    assert "usage" not in output.out + output.err and "Permission denied" not in output.out + output.err
