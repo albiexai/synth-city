@@ -16,13 +16,17 @@ import (
 	"synth.local/client/internal/githubissue"
 )
 
-// CampaignProgress is one team's visible campaign. ToDo is a lower bound when
-// BacklogKnown is false. When Err is set, the team's progress is unavailable.
+// CampaignProgress is one team's visible campaign. ToDo is the queued and the not
+// started issues; it is a lower bound when BacklogKnown is false. InScope and
+// Closed are zero when the answer has no such count. When Err is set, the team's
+// progress is unavailable.
 type CampaignProgress struct {
 	Team                            Team
 	Name, Status                    string
 	ParentIssue                     string // owner/repo#number, when configured
+	Selector                        string // "milestone:v2"; empty without a campaign record
 	Done, UnderWay, ToDo, Attention int
+	Queued, InScope, Closed         int // Closed counts the issues closed without delivery
 	BacklogKnown, BacklogStale      bool
 	StartedAt, AsOf                 time.Time // UTC; from the same live campaign list snapshot
 	Err                             error
@@ -153,7 +157,10 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 		Description    string
 		ParentIssueURL string `json:"parent_issue_url"`
 		Campaign       *struct {
-			Status        *string    `json:"campaign_status"`
+			Status        *string `json:"campaign_status"`
+			Selector      string
+			InScope       *int       `json:"in_scope_count"`
+			Closed        *int       `json:"closed_without_delivery_count"`
 			Done          *int       `json:"done_count"`
 			UnderWay      *int       `json:"under_way_count"`
 			Attention     *int       `json:"attention_count"`
@@ -204,6 +211,12 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 	if status == "observed" && *c.UnderWay == 0 && *c.Attention == 0 && *c.Queued == 0 && len(c.DispatchOrder) == 0 {
 		return CampaignProgress{}
 	}
+	optional := func(n *int) int {
+		if n == nil {
+			return 0
+		}
+		return max(0, *n)
+	}
 	name := strings.TrimSpace(Plain(summary.Description))
 	if name == "" {
 		name = team.Name
@@ -211,7 +224,9 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 	return CampaignProgress{
 		Team: team, Name: name, Status: status,
 		ParentIssue: campaignParentRef(summary.ParentIssueURL),
+		Selector:    strings.TrimSpace(Plain(c.Selector)),
 		Done:        *c.Done, UnderWay: *c.UnderWay, Attention: *c.Attention, ToDo: todo,
+		Queued: *c.Queued, InScope: optional(c.InScope), Closed: optional(c.Closed),
 		BacklogKnown: c.BacklogState == "available", BacklogStale: c.BacklogStale,
 	}
 }
