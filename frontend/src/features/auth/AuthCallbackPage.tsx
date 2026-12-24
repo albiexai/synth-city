@@ -36,8 +36,7 @@ export function AuthCallbackPage() {
       return
     }
     completeWebSignin(code, state, pending.verifier).then(({ session_token }) => {
-      finishSignin(session_token)
-      void navigate(pending.returnTo, { replace: true })
+      finishSignin(session_token, pending.returnTo, navigate)
     }, (failure) => {
       refuse(failure instanceof ApiHttpError ? failure.detailCode ?? 'github_unavailable' : 'github_unavailable')
     })

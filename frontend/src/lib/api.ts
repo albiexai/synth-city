@@ -56,7 +56,7 @@ let signinRedirectSent = false
 
 /** Store the session a sign-in returned, and allow the next sign-in redirect (R4). */
 export function signedIn(session: string): void {
-  setUserSession(session)
+  void setUserSession(session)
   signinRedirectSent = false
 }
 
@@ -393,7 +393,7 @@ async function sendOnce(endpoint: string, options: RequestInit | undefined, gene
     if (typeof body?.detail === 'string' && SIGNIN_REQUIRED_CODES.has(body.detail) && !ended() && stillStored(carried)
       && !signinRedirectSent) {
       signinRedirectSent = true
-      clearUserSession()
+      await clearUserSession()
       window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
     }
   } else if (response.status === 403) {
@@ -419,6 +419,7 @@ const SIGNOUT_WAIT_MS = 5_000
 const REVOKE_RETRY_MS = 1_000
 const REVOKE_TIMEOUT_MS = 5_000
 let signingOut = false
+let loadingAgain = false
 let sessionGeneration = 0
 const inFlight = new Set<Promise<Response>>()
 
@@ -426,10 +427,24 @@ export function isSigningOut(): boolean {
   return signingOut
 }
 
+/** Whether a sign-out is what stops the requests, and not a page that is about to load again. */
+export function signOutRunning(): boolean {
+  return signingOut && !loadingAgain
+}
+
+/** No request starts any more, and no late answer counts: this page is about to be loaded again (#2643). */
+export function stopSending(): void {
+  signingOut = true
+  loadingAgain = true
+  sessionGeneration++
+  window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
+}
+
 /** Only for tests: forget requests an earlier test left pending, and any sign-out it left running. */
 export function resetRequestTracking(): void {
   inFlight.clear()
   signingOut = false
+  loadingAgain = false
   signinRedirectSent = false
 }
 
@@ -461,36 +476,41 @@ async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => P
   }
 }
 
+/** Whether the session has ended on the factory: it said so, it answered something else, or it did not answer. */
+export type SignOutResult = 'ended' | 'refused' | 'unreachable'
+
 /**
- * End this tab's session. (1) No request starts from now until the end. (2) The stored session is cleared at once and
- * never restored. (3) Requests already sent are waited for, at most five seconds, so none is answered after the
- * revocation; one still pending then is answered as an ended session's request (see sendOnce). (4) The session is
- * revoked: an answer of 2xx, or 401 (it had already ended), or another 4xx is final; a network error, a 5xx or a try
- * that does not answer within five seconds is tried once more after a second. When both tries fail, the tab is still
- * signed out and the server ends the session at its idle limit. (5) Whatever happens, requests may start again at the
- * end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds.
+ * End the session this tab uses. (1) No request starts from now until the end. (2) The stored session is cleared at once,
+ * a remembered one for every tab, and never restored. (3) Requests already sent are waited for, at most five seconds, so
+ * none is answered after the revocation; one still pending then is answered as an ended session's request (see sendOnce).
+ * (4) The session is revoked: an answer of 2xx, or 401 (it had already ended), ends it. Another 4xx is final too. A network
+ * error, a 5xx or a try that does not answer within five seconds is tried once more after a second. When both tries fail,
+ * the tab is still signed out and the server ends the session at its own limit. (5) Whatever happens, requests may start
+ * again at the end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds.
  */
-export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession): Promise<void> {
+export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession): Promise<SignOutResult> {
   const session = getUserSession()
-  if (session === null) return
+  if (session === null) return 'ended'
   signingOut = true
   sessionGeneration++
   window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
-  clearUserSession()
+  const cleared = clearUserSession()
   try {
     let waited: ReturnType<typeof setTimeout> | undefined
     await Promise.race([
-      Promise.allSettled([...inFlight]),
+      Promise.allSettled([...inFlight, cleared]),
       new Promise<void>((resolve) => { waited = setTimeout(resolve, SIGNOUT_WAIT_MS) }),
     ])
     clearTimeout(waited)
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const response = await revokeAttempt(revoke, session)
-        if (response.status < 500) return
+        if (response.ok || response.status === 401) return 'ended'
+        if (response.status < 500) return 'refused'
       } catch { /* The network failed, or the try did not answer in time: try once more. */ }
       if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, REVOKE_RETRY_MS))
     }
+    return 'unreachable'
   } finally {
     signingOut = false
     window.dispatchEvent(new Event(SIGNING_OUT_EVENT))

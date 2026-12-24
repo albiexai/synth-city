@@ -67,8 +67,7 @@ export function LocalSignIn({ returnTo, signingOut, ref }: { returnTo: string; s
     try {
       const { session_token } = await completeLocalSignin(code)
       if (running.current !== attempt) return discardSession(session_token)
-      finishSignin(session_token)
-      void navigate(returnTo, { replace: true })
+      finishSignin(session_token, returnTo, navigate)
     } catch (failure) {
       if (running.current !== attempt) return
       running.current = null
