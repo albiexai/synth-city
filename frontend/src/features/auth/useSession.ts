@@ -1,11 +1,13 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { type NavigateFunction, useLocation, useNavigate } from 'react-router-dom'
+import { clearNavStorage } from '@/components/layout/navTable'
+import { recentsCleared } from '@/components/layout/recentPages'
 import { clearOperatorToken, getOperatorToken, subscribeOperatorToken } from '@/features/agent-teams/operatorAuth'
 import {
-  ApiHttpError, clearUserSession, getUserSession, setSigninEnabled, signedIn, signedInForAllTabs, SIGNIN_REQUIRED_EVENT, signOutRunning, stopSending,
+  afterSignins, ApiHttpError, clearUserSession, getUserSession, setSigninEnabled, signedIn, signedInForAllTabs, SIGNIN_REQUIRED_EVENT, signOutRunning, stopSending,
 } from '@/lib/api'
 import { storedCredential } from '@/lib/authHeaders'
-import { isBlocked, loadsWhenRestored, mightShare, offerRemembered, rememberedChanged, resetPage } from '@/lib/pageCredential'
+import { cancelRemember, isBlocked, loadsWhenRestored, mightShare, offerRemembered, rememberedChanged, resetPage, sessionToOffer } from '@/lib/pageCredential'
 import { loadPage } from '@/lib/pageLoad'
 import { fetchAuthStatus, fetchMe, sameOriginPath } from './api'
 import type { AuthStatus, UserIdentity } from './types'
@@ -21,6 +23,8 @@ type AuthState = {
   identityReadFinished: boolean
   /** The page to open when the person has read that their sign-in is for this tab only (#2958). */
   tabOnlyPath: string | null
+  /** The page loads again when a running sign-in has answered. */
+  leaving: boolean
 }
 
 function heldCredential(): string | null {
@@ -31,7 +35,7 @@ function heldCredential(): string | null {
 function initialState(): AuthState {
   return {
     status: null, me: null, session: getUserSession() !== null, key: getOperatorToken() !== null,
-    credential: heldCredential(), known: false, statusFailed: false, identityReadFinished: false, tabOnlyPath: null,
+    credential: heldCredential(), known: false, statusFailed: false, identityReadFinished: false, tabOnlyPath: null, leaving: false,
   }
 }
 
@@ -56,20 +60,46 @@ export function refreshCredentials(): void {
  * The last step of every way to sign in: open `path` as this person, and forget a Director key this tab had (R9).
  * `remember` keeps them signed in for all tabs of this browser, where the factory offers that.
  */
-export function finishSignin(session: string, path: string, navigate: NavigateFunction, remember = false): void | Promise<void> {
-  if (remember && state.status?.remembered_sessions === true) return finishForAllTabs(session, path)
+export function finishSignin(session: string, path: string, navigate: NavigateFunction, remember = false, userId?: number): void | Promise<void> {
+  const another = isAnotherPerson(userId)
+  if (remember && state.status?.remembered_sessions === true) return finishForAllTabs(session, path, another)
   clearOperatorToken()
   signedIn(session)
+  if (another && !isBlocked()) forgetPages()
   refreshCredentials()
   goAsNewPerson(path, navigate)
 }
 
-async function finishForAllTabs(session: string, path: string): Promise<void> {
+async function finishForAllTabs(session: string, path: string, another: boolean): Promise<void> {
   const kept = await signedInForAllTabs(session)
   if (kept === 'unused' || kept === 'blocked') return
+  if (another) forgetPages()
   stopSending()
   if (kept === 'tab') update({ tabOnlyPath: path })
-  else loadPage(path)
+  else load(path)
+}
+
+/** A page that has to wait shows nothing of the person before, and their terminals close now. */
+function load(path?: string): void {
+  if (afterSignins(() => loadPage(path))) update({ leaving: true })
+}
+
+/** Whether somebody else was signed in here, or is the one this tab asks about. A person who is not known counts as another. */
+function isAnotherPerson(userId: number | undefined): boolean {
+  if (state.status === null) return true
+  if (state.status.remembered_sessions !== true) return false
+  return state.credential === null ? sessionToOffer() !== null : state.me === null || state.me.user_id !== userId
+}
+/** The recent pages and the open sections belong to the person before. */
+function forgetPages(): void {
+  clearNavStorage()
+  recentsCleared()
+}
+
+/** Whether the factory keeps people signed in. A page that comes back from GitHub may not know it yet. */
+export async function remembersSessions(): Promise<boolean> {
+  if (state.status === null) await requestAuthRefresh('credential')
+  return state.status?.remembered_sessions === true
 }
 
 /**
@@ -80,7 +110,7 @@ export function goAsNewPerson(path: string, navigate: NavigateFunction): void {
   if (isBlocked()) return
   if (state.status?.remembered_sessions !== true) { void navigate(path, { replace: true }); return }
   stopSending()
-  loadPage(path)
+  load(path)
 }
 
 /**
@@ -98,7 +128,8 @@ function loadAgain(): boolean {
   stopSending()
   // Whoever was asked to sign in here is signed in now, so the page they wanted opens.
   const { pathname, search } = window.location
-  loadPage(pathname === '/sign-in' ? sameOriginPath(new URLSearchParams(search).get('returnTo')) : undefined)
+  const path = pathname === '/sign-in' ? sameOriginPath(new URLSearchParams(search).get('returnTo')) : undefined
+  load(path)
   return true
 }
 
@@ -215,7 +246,7 @@ export function useReadsHeld(): boolean {
 /** Whether the pages wait (#2643): this tab would use the remembered session, and the factory has not said yet if it may. */
 export function useSharedSessionPending(): boolean {
   // Only this answer, not the whole state: the layout must not be drawn again for every change of it.
-  return useSyncExternalStore(subscribe, () => state.status === null && !state.statusFailed && mightShare(), () => false)
+  return useSyncExternalStore(subscribe, () => state.leaving || (state.status === null && !state.statusFailed && mightShare()), () => false)
 }
 
 /** Set while the page says that the sign-in is for this tab only. */
@@ -286,6 +317,8 @@ export function useSessionGate(): void {
     window.addEventListener('storage', followOtherTabs, mounted)
     window.addEventListener('pageshow', followOtherTabs, mounted)
     document.addEventListener('visibilitychange', followOtherTabs, mounted)
+    // The person closes or reloads the page: a sign-in that waits for the lock is not wanted any more.
+    window.addEventListener('pagehide', cancelRemember, mounted)
     return () => mounted.abort()
   }, [])
 }
