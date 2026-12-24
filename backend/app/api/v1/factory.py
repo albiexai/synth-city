@@ -687,6 +687,7 @@ async def list_factory_audit_events(
             event_kind=row.event_kind, source=row.source, record_kind=row.record_kind,
             fact_source=row.fact_source, fact_time=row.fact_time,
             actor_kind=row.actor_kind, actor_reference=row.actor_reference,
+            actor_credential=row.actor_credential if required_signin() else None,
             team_preset_id=row.team_preset_id, team_slot_id=row.team_slot_id,
             scope_id=row.scope_id, item_id=row.item_id, revision_id=row.revision_id,
             request_id=row.request_id,
