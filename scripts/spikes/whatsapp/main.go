@@ -1,0 +1,380 @@
+// Command whatsapp-spike is the throwaway WhatsApp spike (CV-X2a). W1 deletes it.
+//
+// This part has the fake library only, so give -dry. CV-X2a2 adds the phone.
+// The result file holds ids and times. It never holds message text, a phone
+// number or an account id.
+//
+//	go run . -dry -state DIR -send 3              # separate number
+//	go run . -dry -state DIR -send 3 -own         # the "message yourself" chat
+//	go run . -dry -state DIR -send 3 -twice       # one more, sent twice with one id
+//	go run . -dry -state DIR -send 3 -kill before-send # also: after-send, in-handler
+//
+// Run it again with the same -state folder after a kill. It sends each
+// unfinished message again with the same id.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	resultFile = "results.jsonl"
+	peerFile   = "peer" // separate number: the owner's chat, so a restart knows it
+	fakeOwner  = "15550001111@s.whatsapp.net"
+	fakeSelf   = "15550002222@s.whatsapp.net"
+)
+
+var (
+	numbered = regexp.MustCompile(`^spike-(\d+)$`)
+	accounts = regexp.MustCompile(`\S*@\S+|\d{5,}`)
+)
+
+func scrub(text string) string { return accounts.ReplaceAllString(text, "#") }
+
+// incoming is one message, with no library types. Only Text holds content.
+type incoming struct {
+	ID, Chat, Alt, Kind, Text string
+	Sent                      time.Time
+	FromMe, Group, Forwarded  bool
+}
+
+// record is one line of the result file. Do not add a field for text or accounts.
+type record struct {
+	At        time.Time  `json:"at"`
+	Event     string     `json:"event"`
+	ID        string     `json:"id,omitempty"`
+	N         int        `json:"n,omitempty"`
+	Sent      *time.Time `json:"sent,omitempty"` // the channel's time
+	Kind      string     `json:"kind,omitempty"`
+	Form      string     `json:"id_form,omitempty"` // the server part only
+	Detail    string     `json:"detail,omitempty"`
+	Forwarded bool       `json:"forwarded,omitempty"`
+	Repeat    bool       `json:"repeat,omitempty"`
+}
+
+type library interface {
+	Connect(context.Context) error
+	Own() []string // our chat, in each id form
+	NewID() string
+	Send(ctx context.Context, to, id, text string) (time.Time, error)
+}
+
+type spike struct {
+	dir    string
+	own    bool
+	killAt string
+	die    func()
+	lib    library
+	found  chan struct{} // closed when the peer is known
+
+	mu         sync.Mutex
+	file       *os.File
+	peer       []string
+	ours       map[string]int // ids we chose, saved before each send
+	done, seen map[string]bool
+	last       int
+}
+
+// open makes the state folder private and reads what earlier runs recorded.
+func open(dir string, own bool) (*spike, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	dir, err := filepath.Abs(dir)
+	if err == nil {
+		dir, err = filepath.EvalSymlinks(dir)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for at := dir; ; at = filepath.Dir(at) {
+		if _, err := os.Lstat(filepath.Join(at, ".git")); err == nil {
+			return nil, errors.New("the state folder must be outside every repository")
+		}
+		if at == filepath.Dir(at) {
+			break
+		}
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, err
+	}
+	s := &spike{dir: dir, own: own, found: make(chan struct{}),
+		ours: map[string]int{}, done: map[string]bool{}, seen: map[string]bool{}}
+	s.die = func() {
+		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		select {}
+	}
+	s.file, err = os.OpenFile(filepath.Join(dir, resultFile), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for lines := bufio.NewScanner(s.file); lines.Scan(); {
+		var r record
+		if json.Unmarshal(lines.Bytes(), &r) != nil {
+			continue // a line cut by a kill
+		}
+		switch r.Event {
+		case "sending":
+			s.ours[r.ID], s.last = r.N, max(s.last, r.N)
+		case "sent":
+			s.done[r.ID] = true
+		case "input":
+			s.seen[r.ID] = true
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, peerFile)); err == nil {
+		s.peer = strings.Fields(string(data))
+		close(s.found)
+	}
+	return s, nil
+}
+
+// write saves one record to the disk before it returns. The caller holds mu.
+func (s *spike) write(r record) error {
+	r.At = time.Now().UTC()
+	line, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if _, err := s.file.Write(append(line, '\n')); err != nil {
+		return err
+	}
+	return s.file.Sync()
+}
+
+func (s *spike) note(event, id, detail string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.write(record{Event: event, ID: id, Detail: detail}); err != nil {
+		log.Print("record failed: ", scrub(err.Error()))
+	}
+}
+
+func (s *spike) reach(point string) {
+	if s.killAt == point {
+		s.die()
+	}
+}
+
+// refuse says why a message is not input. In separate mode the first
+// numbered message chooses the peer.
+func (s *spike) refuse(m incoming) string {
+	server := m.Chat[strings.LastIndexByte(m.Chat, '@')+1:]
+	switch {
+	case m.Group || (server != "s.whatsapp.net" && server != "lid"):
+		return "not_one_to_one"
+	case s.own:
+		if !m.FromMe || !slices.Contains(s.lib.Own(), m.Chat) {
+			return "other_chat"
+		}
+	case m.FromMe:
+		return "from_me"
+	case s.peer == nil:
+		if !numbered.MatchString(m.Text) {
+			return "no_peer_yet"
+		}
+		s.peer = strings.Fields(m.Chat + " " + m.Alt)
+		if err := os.WriteFile(filepath.Join(s.dir, peerFile), []byte(strings.Join(s.peer, " ")), 0o600); err != nil {
+			log.Print("peer not saved: ", scrub(err.Error()))
+		}
+		close(s.found)
+	case !slices.Contains(s.peer, m.Chat) && !slices.Contains(s.peer, m.Alt):
+		return "other_chat"
+	}
+	return ""
+}
+
+// message is the handler. False means: send no receipt to WhatsApp.
+func (s *spike) message(m incoming) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m.Kind == "history" || m.Kind == "protocol" {
+		return s.write(record{Event: m.Kind + "_message"}) == nil
+	}
+	if _, ok := s.ours[m.ID]; ok {
+		return s.write(record{Event: "own_reply_dropped", ID: m.ID}) == nil
+	}
+	if reason := s.refuse(m); reason != "" {
+		return s.write(record{Event: "dropped", Detail: reason}) == nil
+	}
+	form := m.Chat[strings.LastIndexByte(m.Chat, '@')+1:]
+	if m.Alt != "" {
+		form += "+" + m.Alt[strings.LastIndexByte(m.Alt, '@')+1:]
+	}
+	r := record{Event: "input", ID: m.ID, Kind: m.Kind, Form: form, Sent: &m.Sent,
+		Forwarded: m.Forwarded, Repeat: s.seen[m.ID]}
+	if match := numbered.FindStringSubmatch(m.Text); match != nil {
+		r.N, _ = strconv.Atoi(match[1])
+	}
+	if err := s.write(r); err != nil {
+		return false
+	}
+	s.seen[m.ID] = true
+	s.reach("in-handler")
+	return true
+}
+
+func (s *spike) send(ctx context.Context, to, id string, n int) {
+	s.mu.Lock()
+	s.ours[id] = n
+	err := s.write(record{Event: "sending", ID: id, N: n})
+	s.mu.Unlock()
+	if err != nil {
+		log.Print("not sent, record failed: ", scrub(err.Error()))
+		return
+	}
+	s.reach("before-send")
+	at, err := s.lib.Send(ctx, to, id, fmt.Sprintf("spike-%d", n))
+	if err != nil {
+		log.Print("send failed: ", scrub(err.Error()))
+		s.note("send_failed", id, "")
+		return
+	}
+	s.reach("after-send")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.done[id] = true
+	if err := s.write(record{Event: "sent", ID: id, N: n, Sent: &at}); err != nil {
+		log.Print("record failed: ", scrub(err.Error()))
+	}
+}
+
+// run connects, sends unfinished messages again, then sends count new ones.
+func (s *spike) run(ctx context.Context, count int, twice bool, every time.Duration) error {
+	if err := s.lib.Connect(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	var pending []string
+	for id := range s.ours {
+		if !s.done[id] {
+			pending = append(pending, id)
+		}
+	}
+	sort.Slice(pending, func(i, j int) bool { return s.ours[pending[i]] < s.ours[pending[j]] })
+	s.mu.Unlock()
+	if count == 0 && !twice && len(pending) == 0 {
+		return nil
+	}
+	var to string
+	if s.own {
+		to = s.lib.Own()[0]
+	} else {
+		select {
+		case <-s.found:
+		default:
+			log.Print(`waiting: send "spike-1" from the owner's phone`)
+		}
+		select {
+		case <-s.found:
+			to = s.peer[0]
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	for _, id := range pending {
+		s.send(ctx, to, id, s.ours[id])
+	}
+	for i := 0; i < count && ctx.Err() == nil; i++ {
+		s.last++
+		s.send(ctx, to, s.lib.NewID(), s.last)
+		time.Sleep(every)
+	}
+	if twice {
+		s.last++
+		id := s.lib.NewID()
+		s.send(ctx, to, id, s.last)
+		s.send(ctx, to, id, s.last)
+	}
+	return nil
+}
+
+// fake is the dry mode. Each send echoes back and gets an answer.
+type fake struct {
+	spike *spike
+	sent  []string
+}
+
+func (f *fake) Connect(context.Context) error {
+	if !f.spike.own {
+		f.spike.message(incoming{ID: "dry-hello", Chat: fakeOwner, Kind: "text", Text: "spike-0"})
+	}
+	return nil
+}
+func (f *fake) Own() []string { return []string{fakeSelf} }
+func (f *fake) NewID() string { return fmt.Sprintf("dry-%d", time.Now().UnixNano()) }
+func (f *fake) Send(_ context.Context, to, id, text string) (time.Time, error) {
+	f.sent = append(f.sent, id)
+	now := time.Now().UTC()
+	reply := incoming{ID: "re-" + id, Chat: to, Kind: "text", Text: text, Sent: now, FromMe: f.spike.own}
+	if f.spike.own {
+		f.spike.message(incoming{ID: id, Chat: to, Kind: "text", Text: text, FromMe: true})
+	}
+	f.spike.message(reply)
+	f.spike.message(incoming{ID: "group-" + id, Chat: "1@g.us", Group: true, Kind: "text"})
+	return now, nil
+}
+
+func run(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("whatsapp-spike", flag.ContinueOnError)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	usual := filepath.Join(home, ".local", "state", "synth-whatsapp-spike")
+	dir := flags.String("state", usual, "private folder for the results")
+	own := flags.Bool("own", false, `use the owner's "message yourself" chat`)
+	dry := flags.Bool("dry", false, "use a fake library; needs its own -state folder")
+	count := flags.Int("send", 0, "send this many numbered messages")
+	twice := flags.Bool("twice", false, "send one message twice with one id")
+	every := flags.Duration("every", 0, "pause between sends")
+	kill := flags.String("kill", "", "SIGKILL this program at: before-send, after-send or in-handler")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if !slices.Contains([]string{"", "before-send", "after-send", "in-handler"}, *kill) {
+		return errors.New("unknown kill point")
+	}
+	if !*dry {
+		return errors.New("the real library arrives with CV-X2a2: give -dry")
+	}
+	// A dry run saves a fake peer. A later real run must not find it.
+	if at, err := filepath.Abs(*dir); err != nil || at == usual {
+		return errors.New("-dry needs its own -state folder")
+	}
+	syscall.Umask(0o077)
+	s, err := open(*dir, *own)
+	if err != nil {
+		return err
+	}
+	defer s.file.Close()
+	s.killAt, s.lib = *kill, &fake{spike: s}
+	s.note("run", "", fmt.Sprintf("dry=%v own=%v kill=%s", *dry, *own, *kill))
+	log.Print("results: ", filepath.Join(s.dir, resultFile))
+	return s.run(ctx, *count, *twice, *every)
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil {
+		log.Fatal(scrub(err.Error()))
+	}
+}
