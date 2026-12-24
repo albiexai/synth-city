@@ -15,7 +15,8 @@ from app.api.v1 import supervisor_sessions as routes
 from app.api.v1.mobile_session_authority import MobileSessionAuthority
 from app.api.v1.read_authority import require_read_authority
 from app.api.v1.router import router
-from app.models.database import FactoryAuditEvent, SupervisorSession, SupervisorWriterReservation
+from app.models.database import FactoryAuditEvent, SupervisorSession, SupervisorWriterReservation, UserSession
+from app.services import factory_audit_service as audit
 from app.services.bridge_terminal_tokens import TERMINAL_PROTOCOL_PREFIX, TerminalTokenStore
 from app.services.principal import Principal
 from app.services.supervisor_caller import supervisor_header_gate
@@ -186,6 +187,85 @@ async def test_busy_owner_tab_and_emergency_takeover(env, terminal_client):
             FactoryAuditEvent.event_kind == "supervisor_terminal.attach",
         ).order_by(FactoryAuditEvent.id))).all()
     assert [row.after_values["break_glass"] for row in attaches] == [False, False, True]
+
+
+async def chat_takes_the_pane(env):
+    async with env.sessions() as db:
+        await writer.acquire(db, session_id=1, holder_kind="chat", holder_ref="chat-1", user_id=OWNER,
+                             now=datetime.utcnow(), actor=audit.derive_actor(actor_kind="system"))
+
+
+def during_the_wait(monkeypatch, step):
+    """Run ``step`` in place of the first pause. It uses its own database session, so an open transaction would show."""
+    pauses = []
+
+    async def pause(seconds):
+        pauses.append(seconds)
+        if len(pauses) == 1:
+            await step()
+
+    monkeypatch.setattr(writer, "_pause", pause)
+    return pauses
+
+
+async def end_chat(env):
+    async with env.sessions() as db:
+        await writer.release_ref(db, 1, holder_ref="chat-1", reason="done", now=datetime.utcnow(),
+                                 actor=audit.derive_actor(actor_kind="system"))
+
+
+async def test_type_mode_waits_for_a_chat_holder(env, terminal_client, monkeypatch):
+    client, hub = terminal_client
+    await chat_takes_the_pane(env)
+    waiting, typed = asyncio.Event(), Event()
+
+    async def step():
+        waiting.set()
+        assert await asyncio.to_thread(typed.wait, 5)
+        assert hub.writes == []
+        await end_chat(env)
+
+    pauses = during_the_wait(monkeypatch, step)
+    with connect(client, issue(client, headers(env), "type"), "type") as socket:
+        socket.receive_bytes()
+        socket.send_json({"type": "mode", "readOnly": False})
+        socket.send_bytes(b"typed while waiting")
+        typed.set()
+        assert socket.receive_json() == {"type": "mode", "readOnly": False}
+        assert socket.receive_json() == {"type": "fixture_written"}
+        assert hub.writes == [("text", "typed while waiting")]
+        assert waiting.is_set() and len(pauses) == 1
+        assert [row.holder_kind for row in await current_writers(env)] == ["terminal"]
+
+
+async def test_access_that_ends_during_the_wait_takes_no_reservation(env, terminal_client, monkeypatch):
+    client, _ = terminal_client
+    await chat_takes_the_pane(env)
+
+    async def step():
+        async with env.sessions() as db:
+            (await db.get(UserSession, env.session_ids[OWNER])).revoked_at = datetime.utcnow()
+            await db.commit()
+        await end_chat(env)
+
+    during_the_wait(monkeypatch, step)
+    with connect(client, issue(client, headers(env), "type"), "type") as socket:
+        socket.receive_bytes()
+        socket.send_json({"type": "mode", "readOnly": False})
+        assert_closed(socket, 4401, "access_ended")
+    async with env.sessions() as db:
+        assert (await db.scalars(select(SupervisorWriterReservation.holder_kind))).all() == ["chat"]
+
+
+async def test_the_emergency_key_does_not_wait_for_chat(env, terminal_client, monkeypatch):
+    client, _ = terminal_client
+    await chat_takes_the_pane(env)
+    pauses = during_the_wait(monkeypatch, lambda: pytest.fail("The emergency key waited"))
+    identity = {"X-Synth-City-Operator-Token": env.signin.operator_token}
+    with connect(client, issue(client, identity, "type"), "type") as socket:
+        socket.receive_bytes()
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        assert [row.holder_kind for row in await current_writers(env)] == ["emergency"] and pauses == []
 
 
 async def test_writer_heartbeat_and_real_signout_send_closed_and_release(env, terminal_client, monkeypatch):

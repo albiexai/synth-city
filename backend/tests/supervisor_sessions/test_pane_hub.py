@@ -357,7 +357,27 @@ async def test_heartbeat_timeout_closes_only_the_idle_subscriber(harness):
 
 @pytest.fixture
 def reservation(harness):
-    return SimpleNamespace(id=12, supervisor_session_id=harness.record.id, holder_ref="fixture")
+    return SimpleNamespace(id=12, supervisor_session_id=harness.record.id, holder_ref="fixture", holder_kind="terminal")
+
+
+async def test_last_input_is_a_keystroke_not_a_heartbeat(harness, reservation):
+    hub, clock = harness.hub, harness.clock
+    assert hub.last_input_at == 0.0  # The hub's creation.
+    await hub.subscribe("viewer")
+    clock.now = 10.0
+    await hub._heartbeat()
+    reservation.holder_kind = "paste"
+    await hub.write(reservation, [("text", "pasted")])
+    reservation.holder_kind = "terminal"
+    harness.hold.return_value = False
+    with pytest.raises(writer.WriterLost):
+        await hub.write(reservation, [("text", "too late")])
+    harness.hold.return_value = True
+    assert hub.last_input_at == 0.0
+    for now, kind in ((20.0, "terminal"), (30.0, "emergency")):
+        clock.now, reservation.holder_kind = now, kind
+        await hub.write(reservation, [("key", "Up")])
+        assert hub.last_input_at == now
 
 
 async def test_write_refuses_a_lost_or_different_session_reservation(harness, reservation):
