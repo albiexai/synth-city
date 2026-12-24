@@ -1,9 +1,8 @@
 import { useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { clearOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { ApiHttpError, signedIn } from '@/lib/api'
+import { ApiHttpError } from '@/lib/api'
 import { clearPending, completeWebSignin, readPending, stateClaims } from './api'
-import { refreshCredentials } from './useSession'
+import { finishSignin } from './useSession'
 
 // #2088 (S2-d1): GitHub sends the browser back here with `code` and `state` (step 2 plan Task 4 and R3).
 // The code and state leave the address bar before anything else happens, so they never reach history, a bookmark or
@@ -37,11 +36,7 @@ export function AuthCallbackPage() {
       return
     }
     completeWebSignin(code, state, pending.verifier).then(({ session_token }) => {
-      // R4: storing the session also allows the next sign-in redirect.
-      signedIn(session_token)
-      // R9: a signed-in person acts as themself; a Director key stored in this tab earlier is dropped.
-      clearOperatorToken()
-      refreshCredentials()
+      finishSignin(session_token)
       void navigate(pending.returnTo, { replace: true })
     }, (failure) => {
       refuse(failure instanceof ApiHttpError ? failure.detailCode ?? 'github_unavailable' : 'github_unavailable')

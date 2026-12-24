@@ -1,8 +1,10 @@
 import '@testing-library/jest-dom/vitest'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, expect, test, vi } from 'vitest'
 
+import { wakeReasonText } from '@/lib/agentStatus'
+import type { AgentStatus } from '@/types/agentStatus'
 import type { AgentTeamSlot } from '@/types/agentTeams'
 import { resetFactoryReads } from '@/features/factory/reads'
 import { fixtureFetch, jsonResponse } from '../../../tests/helpers/factory'
@@ -64,4 +66,34 @@ test('shows the member queue inside the card of an enabled member only', async (
   expect(screen.getByRole('group', { name: 'Queue of Builder' })).toBeVisible()
   rerender(queues({ ...slot, enabled: false }))
   expect(screen.queryByRole('group', { name: 'Queue of Builder' })).not.toBeInTheDocument()
+})
+
+const cannotWake = (wake_reason: string, validForMs = 60_000): AgentStatus => ({
+  session_state: 'online',
+  activity_state: 'unknown',
+  activity_reason: 'observation_unavailable',
+  wake_state: 'cannot_wake',
+  wake_reason,
+  idle_since: null,
+  checked_at: new Date().toISOString(),
+  valid_until: new Date(Date.now() + validForMs).toISOString(),
+})
+
+test.each(['mail_token_missing', 'mail_retry_unverified'])('shows the %s guidance as text in the expanded row only', (reason) => {
+  noWork()
+  const props = { teamId: 1, slot, isLeader: false, first: true, last: true, actions }
+  const { rerender } = render(inRouter(<TeamMemberRow {...props} status={cannotWake(reason)} />))
+  expect(screen.queryByText(wakeReasonText(reason))).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Details for Builder' }))
+  expect(screen.getByText(wakeReasonText(reason))).toBeVisible()
+  rerender(inRouter(<TeamMemberRow {...props} status={cannotWake(reason, -60_000)} />))
+  expect(screen.queryByText(wakeReasonText(reason))).not.toBeInTheDocument()
+})
+
+test('keeps other wake reasons out of the expanded row', () => {
+  noWork()
+  const props = { teamId: 1, slot, isLeader: false, first: true, last: true, actions }
+  render(inRouter(<TeamMemberRow {...props} status={cannotWake('wake_opted_out')} />))
+  fireEvent.click(screen.getByRole('button', { name: 'Details for Builder' }))
+  expect(screen.queryByText(wakeReasonText('wake_opted_out'))).not.toBeInTheDocument()
 })

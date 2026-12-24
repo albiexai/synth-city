@@ -153,7 +153,7 @@ With no active campaign, the board shows all time and explains why. If the board
 | `n` | Open **Needs you** for the current team filter (`Enter` opens the referenced work item, agent list, or Supervisor panel) |
 | `S` (`Shift+s`) | Open the team's **Supervisor**: check-ins and last report, and for its owner Watch, Type, Launch, Stop, Restart and Reconnect (with sign-in on, uses your session; with sign-in off, requires `SYNTH_CITY_OPERATOR_TOKEN` and HTTPS or loopback) |
 | `H` | Open the **Overview**: the controller's counts and each active campaign's progress (see below) |
-| `p` | View active campaign progress by team (`r` refreshes) |
+| `p` | View active campaign progress: a page for one campaign, a list by team for several (`r` refreshes) |
 | `v` | Hide / show **Observed Changes** (hidden changes are still recorded) |
 | `i` | Show or hide the Issue pane: the selected item's GitHub issue (`c` toggles comments, `[`/`]` pages comments, `r` reloads, `o` opens in browser, `y` copies URL). In `synth watch`, `i` opens the issue full screen (`Esc`/`i` closes) |
 | `D` | Show or hide the PR pane: the pull request's files and diff (`.`/`,` select a file, `o` opens the files page) |

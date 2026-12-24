@@ -192,6 +192,7 @@
   "GET /api/v1/auth/sessions": "any_user",
   "DELETE /api/v1/auth/sessions/{id}": "any_user",
   "POST /api/v1/auth/sign-out": "any_user",
+  "POST /api/v1/auth/sign-out-everywhere": "any_user",
   "GET /api/v1/auth/status": "open",
   "POST /api/v1/backup/create": "settings",
   "GET /api/v1/backup/list": "read=admin",
