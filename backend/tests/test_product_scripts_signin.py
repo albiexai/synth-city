@@ -218,10 +218,14 @@ def _key_file(tmp_path, text=KEY + "\n", mode=0o600):
     return path
 
 
-def _commands_api(stub, *arguments, base_url=None, bash=("bash",), extra=None):
-    env = {name: value for name, value in os.environ.items()
-           if name.lower() not in ("http_proxy", "no_proxy", "curl_home", "xdg_config_home")}
-    env.update(extra or {}, BASE_URL=base_url or stub.url + "/api/v1")
+def _environment(tmp_path, **extra):
+    """A script's whole environment. Nothing else of the caller's reaches it, and its settings folders are the test's."""
+    folders = dict.fromkeys(("HOME", "CURL_HOME", "XDG_CONFIG_HOME", "TMPDIR"), str(tmp_path))
+    return {"PATH": os.environ["PATH"], **folders, **extra}
+
+
+def _commands_api(tmp_path, stub, *arguments, base_url=None, bash=("bash",), extra=None):
+    env = _environment(tmp_path, **{"BASE_URL": base_url or stub.url + "/api/v1", **(extra or {})})
     if arguments:
         env["http_proxy"] = "http://127.0.0.1:9"  # a request with the key must not go to a proxy
     # -x: a trace must not print the key either.
@@ -236,8 +240,7 @@ def test_the_commands_api_script_needs_the_key_file_only_when_sign_in_is_on(tmp_
         stub.cut_off = {"/api/v1/auth/status"}
     (tmp_path / ".curlrc").write_text("verbose\n")  # it would print the key header if curl read it
 
-    result = _commands_api(stub, *(["--operator-token-file", str(_key_file(tmp_path))] if with_file else []),
-                           extra={"HOME": str(tmp_path)})
+    result = _commands_api(tmp_path, stub, *(["--operator-token-file", str(_key_file(tmp_path))] if with_file else []))
 
     protected = [keyed for _, path, keyed in stub.requests if path.startswith("/api/v1/commands")]
     assert KEY not in result.stdout + result.stderr
@@ -251,16 +254,23 @@ def test_the_commands_api_script_needs_the_key_file_only_when_sign_in_is_on(tmp_
 
 
 @pytest.mark.parametrize("bash,extra", [(("bash",), {"operator_token": "exported"}), (("bash", "-a"), {})])
-def test_the_key_never_reaches_a_child_process(tmp_path, stub, bash, extra):
-    seen = tmp_path / "seen-by-curl"
-    (tmp_path / "curl").write_text(f'#!/bin/sh\n{{ env; echo "$@"; }} >> "{seen}"\nexec {shutil.which("curl")} "$@"\n')
+def test_the_key_never_reaches_a_child_process(tmp_path, monkeypatch, stub, bash, extra):
+    monkeypatch.setenv("SYNTHETIC_UNRELATED", "of the caller")
+    facts = tmp_path / "curl-facts"  # the double writes these words only, never an argument or a variable
+    (tmp_path / "curl").write_text(f"""#!/bin/sh
+echo ran >> '{facts}'
+env | grep -q '{KEY}' && echo key-in-environment >> '{facts}'
+case "$*" in *'{KEY}'*) echo key-in-arguments >> '{facts}' ;; esac
+case "$*" in *'::1,factory.invalid'*) echo own-proxy-kept >> '{facts}' ;; esac
+[ -n "$SYNTHETIC_UNRELATED" ] && echo caller-environment >> '{facts}'
+exec '{shutil.which("curl")}' "$@"
+""")
     (tmp_path / "curl").chmod(0o755)
 
-    result = _commands_api(stub, "--operator-token-file", str(_key_file(tmp_path)), bash=bash, extra={
+    result = _commands_api(tmp_path, stub, "--operator-token-file", str(_key_file(tmp_path)), bash=bash, extra={
         **extra, "PATH": f"{tmp_path}:{os.environ['PATH']}", "no_proxy": "factory.invalid"})
 
-    assert result.returncode == 0 and KEY not in seen.read_text()
-    assert "::1,factory.invalid" in seen.read_text()  # the person's own proxy exceptions are kept
+    assert result.returncode == 0 and set(facts.read_text().split()) == {"ran", "own-proxy-kept"}
 
 
 @pytest.mark.parametrize("problem", ["open mode", "link", "missing", "empty", "two lines", "plain http elsewhere",
@@ -279,14 +289,18 @@ def test_an_unsafe_key_file_or_address_is_refused_before_any_request(tmp_path, s
     else:
         base_url = ("http://192.0.2.1:9" if problem == "plain http elsewhere" else "http://127.0.0.1.invalid") + "/api/v1"
 
-    result = _commands_api(stub, "--operator-token-file", str(path), base_url=base_url)
+    result = _commands_api(tmp_path, stub, "--operator-token-file", str(path), base_url=base_url)
 
     assert result.returncode != 0 and "operator token" in result.stderr
     assert stub.requests == [] and KEY not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("with_file", [True, False])
-def test_the_agent_mail_script_sends_the_key_from_its_file(tmp_path, stub, with_file):
+def test_the_agent_mail_script_sends_the_key_from_its_file(tmp_path, monkeypatch, stub, with_file):
+    foreign = tmp_path / "callers-curl-settings"
+    foreign.mkdir()
+    (foreign / ".curlrc").write_text('verbose\nuser-agent = "read-outside-the-test"\n')
+    monkeypatch.setenv("CURL_HOME", str(foreign))
     for tool in ("tmux", "codex", "rg"):
         (tmp_path / tool).write_text("#!/bin/sh\nexit 0\n")
         (tmp_path / tool).chmod(0o755)
@@ -295,9 +309,10 @@ def test_the_agent_mail_script_sends_the_key_from_its_file(tmp_path, stub, with_
 
     result = subprocess.run(
         ["bash", str(ROOT / "scripts" / "e2e-agent-mail-same-repo-codex.sh"), *arguments, str(tmp_path)],
-        env={**os.environ, "DECK_URL": stub.url, "TMPDIR": str(tmp_path), "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        env=_environment(tmp_path, DECK_URL=stub.url, PATH=f"{tmp_path}:{os.environ['PATH']}"),
         capture_output=True, text=True, timeout=60)
 
     writes = [(method, path, keyed) for method, path, keyed in stub.requests if method != "GET"]
     assert result.returncode != 0 and KEY not in result.stdout + result.stderr
+    assert "read-outside-the-test" not in result.stderr
     assert writes == ([("POST", "/api/v1/agent-teams/presets", True)] if with_file else [])
