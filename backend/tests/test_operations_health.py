@@ -418,7 +418,7 @@ async def test_the_watcher_reports_what_it_listed_after_its_admissions_commit(op
         monkeypatch.setattr(watcher, name, _async_noop)
     from app.services import github_watcher_service as watcher_module
     monkeypatch.setattr(watcher_module.github_dispatch_service, "promote_deferred_retries", _async_noop)
-    monkeypatch.setattr(watcher_module.agent_team_campaign_service, "refresh_scope", _async_noop)
+    monkeypatch.setattr(watcher_module, "resolve_upgrade_campaign", _async_noop)
 
     class Lister:
         async def list_issues_with_label(self, owner, repo, label):

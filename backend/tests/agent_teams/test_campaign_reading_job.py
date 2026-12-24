@@ -9,9 +9,9 @@ from datetime import timedelta
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import update
+from sqlalchemy import select, update
 
-from app.models.database import AgentTeamPreset, Campaign, TeamGithubScope
+from app.models.database import AgentTeamPreset, Campaign, CampaignBacklogReading, TeamGithubScope
 from app.services import campaign_reading_job as job_module
 from app.services import campaign_reading_service as readings
 from app.services.github_client import GithubClient
@@ -88,8 +88,8 @@ async def test_the_switches_stop_only_a_team_without_a_campaign_record(sessions,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,numbers", [("finishing", [2]), ("finished", None)])
-async def test_reads_while_finishing_and_not_after(sessions, status, numbers):
+@pytest.mark.parametrize("status,finished", [("finishing", False), ("finished", True)])
+async def test_a_campaign_is_read_until_it_is_finished_and_then_its_team_is_read(sessions, status, finished):
     async with sessions() as db:
         _, scope, campaign = await team(db, selector="milestone:v4.7")
         await db.execute(update(Campaign).where(Campaign.id == campaign.id).values(status=status))
@@ -98,7 +98,10 @@ async def test_reads_while_finishing_and_not_after(sessions, status, numbers):
 
     await poll(job(), Github([_issue(2)]), sessions)
 
-    assert await stored(sessions, scope.id) == numbers
+    async with sessions() as db:
+        keys = list(await db.scalars(select(CampaignBacklogReading.campaign_key)))
+    # 0 is the reading of a team without an active record.
+    assert keys == [0 if finished else campaign.id]
 
 
 @pytest.mark.asyncio

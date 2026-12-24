@@ -732,9 +732,8 @@ async def test_a_failing_step_never_blocks_the_poll(store, monkeypatch):
     async def refresh(db, scope, client):
         reached.append(scope.id)  # the scope is still readable after the recovery
 
-    from app.services.agent_team_campaign_service import agent_team_campaign_service
     monkeypatch.setattr(GithubWatcherService, "_record_due_pull_facts", broken)
-    monkeypatch.setattr(agent_team_campaign_service, "refresh_scope", refresh)
+    monkeypatch.setattr("app.services.github_watcher_service.resolve_upgrade_campaign", refresh)
     async with store() as db:
         scope = await db.get(TeamGithubScope, 5)
         await GithubWatcherService().poll_scope(db, scope, _PollClient())

@@ -961,17 +961,30 @@ async def test_repeated_poll_keeps_one_pending_code_item(db):
 
 
 @pytest.mark.asyncio
-async def test_campaign_read_failure_cannot_discard_poll_results(db, monkeypatch):
+async def test_campaign_upgrade_failure_cannot_discard_poll_results(db, monkeypatch):
     scope = await _make_scope(db)
     scope_id = scope.id
     async def unavailable(*args):
-        raise OSError("synthetic cache failure")
-    monkeypatch.setattr("app.services.github_watcher_service.agent_team_campaign_service.refresh_scope", unavailable)
+        raise OSError("synthetic storage failure")
+    monkeypatch.setattr("app.services.campaign_upgrade_service.resolve_pending", unavailable)
     await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[_issue(1, ["claude-deck-ready"])]))
     item = await db.scalar(select(GithubWorkItem))
     assert item.dispatch_status == "pending"
     fresh = await db.get(TeamGithubScope, scope_id)
     assert fresh.last_polled_at is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_poll_makes_no_campaign_request(db):
+    scope = await _make_scope(db, milestone="v4.7")
+    client = _FakeClient(labeled=[_issue(1, ["claude-deck-ready"])])
+    reads = [AsyncMock(return_value=[]) for _ in range(5)]
+    (client.get_issue, client.list_milestones, client.list_milestone_issues, client.list_label_issues,
+     client.label_exists) = reads
+    await github_watcher_service.poll_scope(db, scope, client)
+    assert [read.await_count for read in reads] == [0] * 5
+    assert (await db.get(TeamGithubScope, scope.id)).last_polled_at is not None
 
 
 @pytest.mark.asyncio

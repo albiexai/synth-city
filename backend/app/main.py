@@ -31,6 +31,7 @@ from app.services.installation.runner import installation_runner_lifespan
 from app.services.memory_diagnostics import memory_diagnostics
 from app.services.operations_health_service import operations_health_service
 from app.services.campaign_finish_service import poller as campaign_finish_poller
+from app.services.campaign_reading_job import campaign_reading_job
 from app.services.campaign_snapshot_service import stop_live_snapshot_reads
 from app.services.test_instance_campaign_service import test_instance_campaign_poller
 from app.services.supervisor_caller import supervisor_header_gate
@@ -104,6 +105,8 @@ async def lifespan(app: FastAPI):
             cleanup_orphaned_relays()
             await cleanup.enter_async_context(installation_runner_lifespan())
             await cleanup.enter_async_context(revocation_sweep())
+            # Not in a test instance: it stores its readings offline, from its seed (#2848).
+            await cleanup.enter_async_context(campaign_reading_job.poller())
         await cleanup.enter_async_context(campaign_finish_poller())
         yield
 
