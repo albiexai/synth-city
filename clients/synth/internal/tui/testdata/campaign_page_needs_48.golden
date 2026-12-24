@@ -1,10 +1,10 @@
 SYNTH CITY · main factory           ● Live · 4 s
 v4.7  Milestone   active              9 h 30 min
-╭ Needs you · 3 ───────────────────────────────╮
-│ ! #2824  Inspect stopped attempt             │
-│ ! #2830  Review pull request · Requested · P…│
-│ ! Waiting for input · Slot #2 · Question     │
-╰──────────────────────────────────────────────╯
+┏ ▶ Needs you · 3 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃>! #2824  Inspect stopped attempt             ┃
+┃ ! #2830  Review pull request · Requested · P…┃
+┃ ! Waiting for input · Slot #2 · Question     ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 ╭ Progress ────────────────────────────────────╮
 │ 15%  done   27 of 175 issues                 │
 │ At this pace: Sat 26 Dec                     │
@@ -21,4 +21,4 @@ v4.7  Milestone   active              9 h 30 min
 │ B2  checks    [DP-D7b] Decide what existing …│
 │ B5  review    CI: use the test selection in …│
 ╰──────────────────────────────────────────────╯
-r reload  Esc back
+↑/↓ select  Tab pane  r reload  Esc back
