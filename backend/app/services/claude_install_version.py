@@ -19,10 +19,12 @@ imports it:
 
 * the controller's `tmux` is `exec /usr/bin/sudo -n -u <agent user> <wrapper> "$@"` and nothing else;
 * the wrapper is the shipped `scripts/product-factory/agent-tmux`; only the installation's own values differ;
+* neither file has a CR byte or a coding declaration, which change what the kernel or Python reads;
 * the agent user's shell reads no startup file for a command, so it keeps that PATH;
 * no tmux configuration file exists for the agent user, because one can set another shell.
 
-Anything else is unproven. The status pages do not use this proof yet (#2865).
+Anything else is unproven. `agent_can_run` says whether the agent user can execute a file. The status pages use
+neither yet (#2876).
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ import os
 import pwd
 import re
 import stat
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,7 +47,10 @@ _SCRIPT_LIMIT = 262_144
 _SHIPPED_WRAPPER = Path(__file__).resolve().parents[3] / "scripts" / "product-factory" / "agent-tmux"
 _INSTALL_CONSTANTS = {"LIVE_SOCKET", "_LEGACY_LIVE_SOCKET", "_TOOLS_DIR"}     # values that an installation sets
 _INSTALL_ENVIRONMENT = {"PATH", "LANG", "SYNTH_CITY_URL", "SYNTH_CITY_PROVIDER"}
-_PLAIN_SHELLS = {"sh", "dash", "bash"}         # no startup file for `-c`, unlike zsh or fish
+_PLAIN_SHELLS = {f"{folder}/{name}" for folder in ("/bin", "/usr/bin")     # no startup file for `-c`, unlike zsh or fish
+                 for name in ("sh", "dash", "bash")}
+_CODING = re.compile(rb"^[ \t\f]*#.*?coding[:=]")                              # Python reads it on line 1 or 2 (PEP 263)
+_ACCESS_LISTS = {"system.posix_acl_access", "system.nfs4_acl", "system.richacl"}
 _SYSTEM_TMUX_CONFIG = Path("/etc/tmux.conf")
 _HOME_TMUX_CONFIGS = (".tmux.conf", ".config/tmux/tmux.conf")
 _TMUX_COMMAND = re.compile(r'exec /usr/bin/sudo -n -u ([a-z_][a-z0-9_-]*) (/[A-Za-z0-9_./-]+) "\$@"')
@@ -117,7 +123,10 @@ def _read_script(path: Path) -> str:
     info = os.stat(path)
     if not stat.S_ISREG(info.st_mode) or info.st_size > _SCRIPT_LIMIT:      # never wait on a FIFO or read a program
         raise ValueError("not a script")
-    return path.read_text(encoding="utf-8")
+    data = path.read_bytes()
+    if b"\r" in data or any(_CODING.match(line) for line in data.split(b"\n", 2)[:2]):
+        raise ValueError("not the text that runs")
+    return data.decode("utf-8")
 
 
 def _shape(source: str) -> tuple[str, str]:
@@ -182,13 +191,62 @@ def _has_no_tmux_config(home: Path) -> bool:
     return True
 
 
-def proven_launch(tmux: str | None, agent_user: str, home: Path) -> tuple[str, pwd.struct_passwd] | None:
+def proven_launch(tmux: str | None, agent_user: str) -> tuple[str, pwd.struct_passwd] | None:
     """The PATH of an agent pane and the agent's account, or None when a part is unproven. It never raises."""
     path = agent_launch_path(tmux, agent_user) if tmux else None
     try:
         agent = pwd.getpwnam(agent_user)
     except KeyError:
         return None
-    if path is None or os.path.basename(agent.pw_shell) not in _PLAIN_SHELLS or not _has_no_tmux_config(home):
+    if path is None or agent.pw_shell not in _PLAIN_SHELLS or not _has_no_tmux_config(Path(agent.pw_dir)):
         return None
     return path, agent
+
+
+def agent_can_run(path: Path, agent: pwd.struct_passwd) -> bool | None:
+    """Whether the agent user can execute the file at this absolute path. None when mode bits cannot settle it.
+
+    It judges each folder that the path searches, also through links, and then the file and its mount. An access control
+    list, or anything that the controller cannot read, gives None. A missing file is False: a PATH search passes over it.
+    """
+    if agent.pw_uid == 0:                      # mode bits do not limit root
+        return None
+    try:
+        groups = set(os.getgrouplist(agent.pw_name, agent.pw_gid))
+
+        def allows(entry: Path, info: os.stat_result) -> bool | None:
+            if _ACCESS_LISTS.intersection(os.listxattr(entry)):
+                return None
+            if info.st_uid == agent.pw_uid:
+                return bool(info.st_mode & stat.S_IXUSR)
+            return bool(info.st_mode & (stat.S_IXGRP if info.st_gid in groups else stat.S_IXOTH))
+
+        current, pending, links = Path(path.anchor), deque(path.parts[1:]), 0
+        while pending:
+            info = os.stat(current)
+            if not stat.S_ISDIR(info.st_mode):
+                return False
+            if (searched := allows(current, info)) is not True:
+                return searched
+            part = pending.popleft()
+            if part in ("", "."):              # from "//", "/." or a final "/" in a link
+                continue
+            if part == "..":
+                current = current.parent
+            elif stat.S_ISLNK(os.lstat(current / part).st_mode):
+                if (links := links + 1) > 40:  # the kernel's limit
+                    return None
+                target = os.readlink(current / part)
+                if target.startswith("/"):
+                    current = Path("/")
+                pending.extendleft(reversed(target.split("/")))     # Path would drop a final "/"
+            else:
+                current = current / part
+        info = os.stat(current)
+        if not stat.S_ISREG(info.st_mode) or os.statvfs(current).f_flag & os.ST_NOEXEC:
+            return False
+        return allows(current, info)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, AttributeError):          # AttributeError: a system without extended attributes
+        return None
