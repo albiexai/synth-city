@@ -131,7 +131,7 @@ def test_two_members_are_read_over_the_window_only(team):
     assert b2.cost_usd == pytest.approx(_price((500, 0, 1000, 50)))
     assert (b1.unknown_reasons, b2.unknown_reasons) == ([], [])
     assert (report.members_priced, report.members_total) == (2, 2)
-    assert report.prices_as_of == PricingService.PRICES_AS_OF == date(2026, 11, 29)
+    assert report.prices_as_of == PricingService.PRICES_AS_OF == date(2026, 12, 24)
 
 
 @pytest.mark.invariant
@@ -487,13 +487,15 @@ def test_an_earlier_claude_session_in_a_codex_members_workspace_is_unattributed(
 
 
 @pytest.mark.invariant
-def test_unattributed_usage_with_an_unpriced_model_says_why(tmp_path):
+# #2782: an OpenAI row has no cache write price, so a Claude Code session on it reads unknown, not a guess or an error
+@pytest.mark.parametrize("model", [UNPRICED, "gpt-6.3-astra"])
+def test_unattributed_usage_with_an_unpriced_model_says_why(tmp_path, model):
     home, workspace = tmp_path / "home", tmp_path / "w"
     workspace.mkdir()
-    _session(home, workspace, S2, [_row("x", START + timedelta(hours=1), model=UNPRICED)])
+    _session(home, workspace, S2, [_row("x", START + timedelta(hours=1), model=model)])
     report = _read(home, [reader.ClaudeMember("B1", str(workspace), None)])
     (other,) = report.unattributed
-    assert other.models[0].cost_usd is None and other.unknown_reasons == [f"price_unknown:{UNPRICED}"]
+    assert other.models[0].cost_usd is None and other.unknown_reasons == [f"price_unknown:{model}"]
 
 
 # The long-context tier is chosen once per request, from its whole prompt
@@ -502,19 +504,25 @@ def test_unattributed_usage_with_an_unpriced_model_says_why(tmp_path):
     [((120_000, 0, 100_000, 100), 120_000 * 6e-6 + 100_000 * 0.6e-6 + 100 * 22.5e-6),  # V1's case: 0.78225
      ((100_000, 50_000, 50_001, 100), 100_000 * 6e-6 + 50_000 * 7.5e-6 + 50_001 * 0.6e-6 + 100 * 22.5e-6)],
     [((100_000, 50_000, 50_000, 100), 100_000 * 3e-6 + 50_000 * 3.75e-6 + 50_000 * 0.3e-6 + 100 * 15e-6)],
-], ids=["over_200k", "at_threshold"])
-def test_the_long_context_tier_applies_to_every_class_when_the_prompt_is_over_200k(tmp_path, monkeypatch, variants):
+    # #2782: Haiku 5.5's threshold is 100,000, and its cache reads and writes count toward it.
+    [((10_000, 30_000, 60_000, 100), 10_000 * 0.1e-6 + 30_000 * 0.125e-6 + 60_000 * 0.01e-6 + 100 * 0.5e-6,
+      "claude-haiku-5-5"),
+     ((10_000, 30_000, 60_001, 100), 10_000 * 0.5e-6 + 30_000 * 0.625e-6 + 60_001 * 0.05e-6 + 100 * 2.5e-6,
+      "claude-haiku-5-5")],
+], ids=["over_200k", "at_threshold", "haiku_5_5"])
+def test_the_long_context_tier_applies_to_every_class_when_the_prompt_is_over_its_threshold(tmp_path, monkeypatch, variants):
     # Scenario: prompts over 200k (cache read crosses; mixed cache one over), then exactly 200k, each with its own
     # directory; the tiered and the standard outcome stay separate cases (was 3 parametrized cases).
     _run_cases(tmp_path, monkeypatch, [
-        (_case_the_long_context_tier_applies_to_every_class_when_the_prompt_is_over_200k,
-         {"tokens": tokens, "expected": expected}) for tokens, expected in variants])
+        (_case_the_long_context_tier_applies_to_every_class_when_the_prompt_is_over_its_threshold,
+         {"tokens": tokens, "expected": expected, "model": model[0] if model else SONNET_4})
+        for tokens, expected, *model in variants])
 
 
-def _case_the_long_context_tier_applies_to_every_class_when_the_prompt_is_over_200k(tmp_path, tokens, expected):
+def _case_the_long_context_tier_applies_to_every_class_when_the_prompt_is_over_its_threshold(tmp_path, tokens, expected, model):
     home, workspace = tmp_path / "home", tmp_path / "w"
     workspace.mkdir()
-    _session(home, workspace, S1, [_row("x", START + timedelta(hours=1), model=SONNET_4, tokens=tokens)])
+    _session(home, workspace, S1, [_row("x", START + timedelta(hours=1), model=model, tokens=tokens)])
     (member,) = _read(home, [reader.ClaudeMember("B1", str(workspace), S1)]).members
     assert member.cost_usd == pytest.approx(expected)
 
@@ -536,9 +544,9 @@ def test_the_dated_price_is_an_exact_lookup():
     assert pricing.dated_price(OPUS) == PricingService.MODEL_PRICING[OPUS]
     assert pricing.dated_price(f"anthropic/{OPUS}") == PricingService.MODEL_PRICING[OPUS]
     assert pricing.dated_price("claude-sonnet-5-9") is None  # get_model_pricing would give claude-sonnet-5's
-    assert pricing.get_model_pricing("claude-sonnet-5-9") == PricingService.MODEL_PRICING["claude-sonnet-5"]
+    assert pricing.get_model_pricing("claude-sonnet-5-9") is None  # #2782: nor does the Usage page borrow it
     assert pricing.dated_price("claude-sonnet-5-5") == PricingService.MODEL_PRICING["claude-sonnet-5-5"]  # its own
-    assert pricing.dated_price("claude-fable-5-1") is None
+    assert pricing.dated_price("claude-fable-5-9") is None
     # v4.4.1: a provider-prefixed GPT id is priced as its model, and only as its model
     assert pricing.dated_price("openai.gpt-6.1-terra") == PricingService.MODEL_PRICING["gpt-6.1-terra"]
     assert pricing.dated_price("openai/gpt-6.2-sol") == PricingService.MODEL_PRICING["gpt-6.2-sol"]
