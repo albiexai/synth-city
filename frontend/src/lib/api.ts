@@ -364,7 +364,7 @@ async function sendWithCredentials(endpoint: string, options?: RequestInit): Pro
 async function sendOnce(endpoint: string, options: RequestInit | undefined, generation: number): Promise<Response> {
   // A request sent before a sign-out began belongs to an ended session: its answer no longer acts on this tab's
   // credentials (no stored-key retry, no clearing, no sign-in redirect), whenever it arrives.
-  const ended = () => generation !== sessionGeneration || !maySend()
+  const ended = () => generation !== sessionGeneration
   assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
   const url = `${API_BASE_URL}${endpoint}`
   const method = (options?.method ?? 'GET').toUpperCase()
