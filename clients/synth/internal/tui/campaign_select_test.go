@@ -154,21 +154,34 @@ func TestCampaignPageTellsEqualIssueNumbersApart(t *testing.T) {
 	press("Under way", "down", "First A again")
 	press("Under way", "down", "Third")
 
-	// Next names no repository yet, so movement goes by the place of a row.
-	queued := func(number int64, title string) factory.QueuedIssue {
-		return factory.QueuedIssue{Number: number, Title: title}
+	queued := func(repo string, number int64, title string) factory.QueuedIssue {
+		return factory.QueuedIssue{Repository: repo, Number: number, Title: title}
 	}
-	waits := []factory.QueuedIssue{queued(31, "Waits A"), queued(31, "Waits B"), queued(32, "Waits C")}
-	lists.progress[0].Next = waits
+	next := func(want string, rows ...factory.QueuedIssue) {
+		t.Helper()
+		lists.progress[0].Next = rows
+		refresh()
+		wantChosen(t, want, m.view(), "Next", want)
+	}
+	waitA, waitB := queued("acme/one", 31, "Waits A"), queued("acme/two", 31, "Waits B")
+	waitC, waitD := queued("acme/one", 32, "Waits C"), queued("acme/one", 33, "Waits D")
+	lists.progress[0].Next = []factory.QueuedIssue{waitA, waitB, waitC}
 	refresh()
 	m.key("tab", epoch) // to Next
 	for _, step := range [][2]string{{"down", "Waits B"}, {"down", "Waits C"}, {"up", "Waits B"}} {
 		press("Next", step[0], step[1])
 	}
-	// A number that two rows have names neither of them: the place stays.
-	lists.progress[0].Next = []factory.QueuedIssue{queued(32, "Waits C"), queued(33, "Waits D"), waits[0], waits[1]}
-	refresh()
-	wantChosen(t, "a number of two rows", m.view(), "Next", "Waits D")
+	next("Waits B", waitC, waitD, waitA, waitB)
+	// The row left: the same number of another repository is not it.
+	next("Waits D", waitC, waitA, waitD)
+
+	// An answer can omit the repository. A number that two rows have then names
+	// neither of them: the place stays.
+	oldA, oldB := queued("", 31, "Old A"), queued("", 31, "Old B")
+	oldC := queued("", 32, "Old C")
+	next("Old C", oldA, oldB, oldC)
+	press("Next", "up", "Old B")
+	next("Old D", oldC, queued("", 33, "Old D"), oldA, oldB)
 
 	// A Needs you row that changes its kind stays with the repository of its scope.
 	need := func(scope int, kind, title string) factory.InboxRow {
