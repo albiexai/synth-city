@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -14,16 +17,19 @@ import (
 	"synth.local/client/internal/factory"
 )
 
-// The sign-in panel follows the Android device sign-in: a code, a fixed GitHub
-// address, polling at the controller's pace, a check of the factory, then the
-// header shows who is signed in. The session never leaves the factory package:
-// this file only passes factory.NewSession from one call to the next.
+// The sign-in panel offers the ways that the controller and this address allow.
+// GitHub follows the Android device sign-in: a code, a fixed GitHub address and
+// polling at the controller's pace. A local code is typed here, masked. Both end
+// with a check of the factory, then the header shows who is signed in. The
+// session never leaves the factory package: this file only passes
+// factory.NewSession from one call to the next.
 
 // signer is the part of the client that signs in. A client without it has no
 // sign-in keys.
 type signer interface {
 	SignInOptions(context.Context) (factory.SignInOptions, error)
 	StartDevice(context.Context, factory.SignInOptions) (factory.Challenge, error)
+	RedeemLocalCode(context.Context, factory.SignInOptions, string) (factory.NewSession, error)
 	PollSignIn(context.Context, factory.Challenge, time.Duration) (factory.PollOutcome, error)
 	FinishSignIn(context.Context, string, factory.NewSession) (factory.Identity, error)
 	SignOut(context.Context) error
@@ -55,13 +61,11 @@ const (
 	signInFailed     = "Could not sign in. Please try again."
 )
 
-// The panel offers GitHub only. A local code is typed at the command line.
-var errLocalOnly = errors.New("Only a local code works here. Run synth sign in in a shell, with this factory's --server.")
-
 type signInPanel struct {
-	phase     string // starting, code, confirming or failed
+	phase     string // starting, local, code, confirming or failed
+	options   factory.SignInOptions
+	typed     []rune // the local code so far; never drawn
 	challenge factory.Challenge
-	instance  string // the factory that offered the sign-in
 	interval  time.Duration
 	wait      time.Duration // the pause before the next poll
 	expiresAt time.Time
@@ -73,9 +77,13 @@ type signInPanel struct {
 type (
 	signInStarted struct {
 		panel     *signInPanel
-		instance  string
+		options   factory.SignInOptions
 		challenge factory.Challenge
 		err       error
+	}
+	signInChoice struct { // a local code can be used; nothing has started
+		panel   *signInPanel
+		options factory.SignInOptions
 	}
 	signInTick   struct{ panel *signInPanel }
 	signInPolled struct {
@@ -98,8 +106,11 @@ type (
 func accountLabel(id factory.Identity) string { return plain(id.Name) + " (" + plain(id.Role) + ")" }
 
 func (m *model) closeSignIn() {
-	if p := m.signIn; p != nil && p.cancel != nil {
-		p.cancel()
+	if p := m.signIn; p != nil {
+		p.typed = nil
+		if p.cancel != nil {
+			p.cancel()
+		}
 	}
 	m.signIn = nil
 }
@@ -116,28 +127,87 @@ func (m *model) openSignIn(now time.Time) tea.Cmd {
 	client := m.signer
 	return func() tea.Msg {
 		o, err := client.SignInOptions(ctx)
-		var ch factory.Challenge
 		switch {
-		case err == nil && o.Device:
-			ch, err = client.StartDevice(ctx, o)
-		case err == nil:
-			err = errLocalOnly
+		case err != nil:
+			return signInStarted{panel: p, err: err}
+		case o.Local: // GitHub waits for the choice
+			return signInChoice{p, o}
 		}
-		return signInStarted{p, o.Instance, ch, err}
+		return startDevice(ctx, client, p, o)
 	}
+}
+
+func startDevice(ctx context.Context, client signer, p *signInPanel, o factory.SignInOptions) signInStarted {
+	ch, err := client.StartDevice(ctx, o)
+	return signInStarted{p, o, ch, err}
+}
+
+// submit takes the code out of the panel. Without one it starts GitHub.
+func (m *model) submit() tea.Cmd {
+	p := m.signIn
+	code := string(p.typed)
+	p.typed = nil
+	ctx, client, o := p.ctx, m.signer, p.options
+	if strings.TrimSpace(code) == "" {
+		if !o.Device {
+			return nil
+		}
+		p.phase = "starting"
+		return func() tea.Msg { return startDevice(ctx, client, p, o) }
+	}
+	p.phase = "confirming"
+	redeeming := &m.redeeming
+	return func() tea.Msg {
+		redeeming.RLock()
+		defer redeeming.RUnlock()
+		var id factory.Identity
+		session, err := client.RedeemLocalCode(ctx, o, code)
+		if err == nil {
+			id, err = client.FinishSignIn(ctx, o.Instance, session)
+		}
+		return signInFinished{p, id, err}
+	}
+}
+
+// waitForRedemption returns when no local code is being redeemed. The board's
+// context is cancelled by then, so the client signs a new session out. The
+// request limits bound the wait, and an interrupt does not cut it short.
+func (m *model) waitForRedemption() {
+	_, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer stop()
+	m.redeeming.Lock()
+	defer m.redeeming.Unlock()
 }
 
 // signInKey handles keys while the panel is open. Esc ends it, and so does q.
 func (m *model) signInKey(key string, now time.Time) tea.Cmd {
-	switch key {
-	case "esc":
+	p := m.signIn
+	switch {
+	case key == "esc":
 		m.closeSignIn()
-	case "I":
-		if m.signIn.phase == "failed" {
-			return m.openSignIn(now)
+	case p.phase == "local":
+		switch key {
+		case "enter":
+			return m.submit()
+		case "backspace", "ctrl+h":
+			p.typed = p.typed[:max(0, len(p.typed)-1)]
+		case "ctrl+u":
+			p.typed = nil
+		default:
+			if r := []rune(key); len(r) == 1 { // a named key is longer
+				p.typed = append(p.typed, r[0])
+			}
 		}
+	case key == "I" && p.phase == "failed":
+		return m.openSignIn(now)
 	}
 	return nil
+}
+
+func (m *model) receiveSignInChoice(msg signInChoice) {
+	if p := msg.panel; p == m.signIn {
+		p.phase, p.options = "local", msg.options
+	}
 }
 
 func (m *model) afterSignIn(p *signInPanel, wait time.Duration) tea.Cmd {
@@ -159,7 +229,7 @@ func (m *model) receiveSignInStarted(msg signInStarted, now time.Time) tea.Cmd {
 		m.failSignIn(p, signInReason(msg.err))
 		return nil
 	}
-	p.phase, p.instance, p.challenge, p.interval = "code", msg.instance, msg.challenge, msg.challenge.Interval
+	p.phase, p.options, p.challenge, p.interval = "code", msg.options, msg.challenge, msg.challenge.Interval
 	p.expiresAt = now.Add(msg.challenge.ExpiresIn)
 	return m.afterSignIn(p, p.interval)
 }
@@ -196,7 +266,7 @@ func (m *model) receiveSignInPolled(msg signInPolled, now time.Time) tea.Cmd {
 		m.failSignIn(p, msg.out.Reason)
 	case msg.out.Kind == factory.PollApproved:
 		p.phase = "confirming"
-		ctx, client, instance, session := p.ctx, m.signer, p.instance, msg.out.Session
+		ctx, client, instance, session := p.ctx, m.signer, p.options.Instance, msg.out.Session
 		return func() tea.Msg {
 			id, err := client.FinishSignIn(ctx, instance, session)
 			return signInFinished{p, id, err}
@@ -221,11 +291,7 @@ func (m *model) receiveSignInFinished(msg signInFinished, now time.Time) tea.Cmd
 		return nil
 	}
 	if msg.err != nil {
-		reason := signInFailed
-		if errors.Is(msg.err, factory.ErrWrongFactory) {
-			reason = msg.err.Error()
-		}
-		m.failSignIn(p, reason)
+		m.failSignIn(p, signInReason(msg.err))
 		return nil
 	}
 	m.closeSignIn()
@@ -265,12 +331,14 @@ func (m *model) readAccount() tea.Cmd {
 	}
 }
 
-// signInReason words a failure to start. Nothing from the controller's body is shown.
+// signInReason words a failed sign-in. Nothing from the controller's body is shown.
 func signInReason(err error) string {
 	var he *factory.HTTPError
 	switch {
-	case errors.Is(err, factory.ErrSignInOff), errors.Is(err, factory.ErrNoSignInWay), errors.Is(err, errLocalOnly):
+	case errors.Is(err, factory.ErrSignInOff), errors.Is(err, factory.ErrNoSignInWay), errors.Is(err, factory.ErrWrongFactory):
 		return err.Error()
+	case errors.As(err, &he) && (he.Code == "local_code_invalid" || he.Code == "signin_not_configured" || he.Code == "local_signin_requires_local_request"):
+		return he.Error()
 	case errors.Is(err, factory.ErrUnavailable):
 		return "Cannot reach the controller."
 	case errors.Is(err, factory.ErrSchema):
@@ -321,6 +389,13 @@ func renderSignIn(s screen, p ink) string {
 	switch l.phase {
 	case "starting":
 		note(quiet, "Contacting the controller…")
+	case "local":
+		note(heading, "Run synth-city sign-in on the factory's computer, then type the code.")
+		note(heading, "Code: "+strings.Repeat("•", len(l.typed)))
+		hints = "Enter sign in  Esc cancel"
+		if l.options.Device {
+			note(quiet, "Press Enter with no code to sign in with GitHub.")
+		}
 	case "code":
 		note(heading, "1. Open "+factory.DevicePage)
 		note(heading, "2. Enter the code "+plain(l.challenge.Code))
