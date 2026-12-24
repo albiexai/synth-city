@@ -37,7 +37,7 @@ export default defineConfig({
         changeOrigin: false,
         ws: true,
         // The controller must not take a browser on another computer for a local one.
-        configure: markRemotePeer,
+        bypass: markRemotePeer,
       },
     },
   },

@@ -109,14 +109,15 @@ async def test_local_session_works_only_from_this_computer(address, session_make
     assert vite.marks == [[] if address == HERE else [b"1"]] * 3
 
 
+@pytest.mark.parametrize("added", [{}, {"Expect": "100-continue"}], ids=["a browser's request", "with Expect"])
 @pytest.mark.parametrize("address", [here, elsewhere])
-async def test_local_terminal_works_only_from_this_computer(address, session_maker, reached, tmp_path):  # noqa: F811
+async def test_local_terminal_works_only_from_this_computer(address, added, session_maker, reached, tmp_path):  # noqa: F811
     async with signed_in_admin(session_maker, "local") as (app, person), behind_vite(app, address, tmp_path) as vite:
         protocol = f"deck-terminal.{await get_ticket(person, 'agent-bridge')}"
         page = f"localhost:{vite.port}"
         async with connect(
             f"ws://{page}{settings.api_v1_prefix}{CONSUMERS['agent-bridge'][1]}", host=address, port=vite.port,
-            origin=f"http://{page}", subprotocols=[protocol], proxy=None,
+            origin=f"http://{page}", subprotocols=[protocol], proxy=None, additional_headers=added,
         ) as terminal:
             with pytest.raises(ConnectionClosed) as closed:
                 while True:

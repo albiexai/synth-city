@@ -81,9 +81,10 @@ describe('the product\'s proxy in front of a stand-in controller', () => {
 
   const requests = [
     ['HTTP', 'http', {}],
-    // The proxy sends no proxyReq event for this one.
-    ['HTTP with Expect', 'http', { Expect: '100-continue' }],
     ['a WebSocket', 'websocket', {}],
+    // With this header, the proxy's own events come too late to change a request, or not at all.
+    ['HTTP with Expect', 'http', { Expect: '100-continue' }],
+    ['a WebSocket with Expect', 'websocket', { Expect: '100-continue' }],
   ] as const
 
   it.each(requests)('%s from this computer has no mark, also when the browser sends one', async (_name, kind, added) => {
