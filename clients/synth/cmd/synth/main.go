@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -284,11 +286,32 @@ var (
 // Tests replace these: a local code is read from the terminal without echo.
 var (
 	isTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
-	readHidden = func() (string, error) {
-		typed, err := term.ReadPassword(int(os.Stdin.Fd()))
-		return string(typed), err
-	}
+	readHidden = func() (string, error) { return readWithoutEcho(int(os.Stdin.Fd())) }
 )
+
+// readWithoutEcho reads one line. By default an interrupt ends the process while
+// echo is off, and a shell such as sh leaves it off. So catch it and restore.
+func readWithoutEcho(fd int) (string, error) {
+	state, err := term.GetState(fd)
+	if err != nil {
+		return "", err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer stop()
+	var typed []byte
+	read := make(chan error, 1)
+	go func() {
+		var err error
+		typed, err = term.ReadPassword(fd) // it restores on its own return
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		return string(typed), err
+	case <-ctx.Done():
+		return "", errors.Join(ctx.Err(), term.Restore(fd, state))
+	}
+}
 
 // signIn signs in with a local code, or runs the device flow in plain text. It
 // prints the device code and the fixed GitHub address, never the session and
@@ -307,11 +330,12 @@ func signIn(ctx context.Context, c *factory.Client, out io.Writer) error {
 			return err
 		}
 		code, err := readHidden()
+		// Enter is not echoed, so end the prompt's line here.
+		if _, printErr := fmt.Fprintln(out); printErr != nil {
+			return printErr
+		}
 		if err != nil {
 			return errors.New("could not read the code")
-		}
-		if _, err := fmt.Fprintln(out); err != nil {
-			return err
 		}
 		if strings.TrimSpace(code) != "" {
 			session, err := c.RedeemLocalCode(ctx, o, code)
