@@ -205,7 +205,7 @@ func TestCampaignPageShowsTheLatestDeliveriesAndWhatIsNotStarted(t *testing.T) {
 	assertText(t, render(s), []string{"From an old backlog reading."}, nil)
 	// An answer without these fields has no pane. An empty list is known to be empty.
 	s.campaigns.rows[0].Delivered, s.campaigns.rows[0].NotStarted = nil, nil
-	assertText(t, render(s), []string{"╭ Under way"}, []string{"Just delivered", "Not started"})
+	assertText(t, render(s), []string{"┏ ▶ Under way"}, []string{"Just delivered", "Not started"})
 	s.campaigns.rows[0].Delivered = []factory.Delivery{}
 	assertText(t, render(s), []string{"Just delivered", "Nothing is delivered yet."}, []string{"Not started"})
 	// The controller also sends an empty list when it cannot know the deliveries.
@@ -232,7 +232,7 @@ func TestCampaignPageGivesRoomInTheOrderOfImportance(t *testing.T) {
 	// Below Needs you, Progress and the pane titles keep their order.
 	v := render(needing(campaignPageScreen(t, 80, 50)))
 	at := -1
-	for _, title := range []string{"╭ Needs you", "╭ Progress", "╭ Under way", "╭ Next", "╭ Just delivered", "╭ Not started"} {
+	for _, title := range []string{"┏ ▶ Needs you", "╭ Progress", "╭ Under way", "╭ Next", "╭ Just delivered", "╭ Not started"} {
 		next := strings.Index(v, title)
 		if next <= at {
 			t.Fatalf("%q is out of order:\n%s", title, v)
@@ -248,10 +248,10 @@ func TestCampaignPageShowsAFailedCheckInTheAlertColour(t *testing.T) {
 	for _, tc := range []struct {
 		w    int
 		text string
-	}{{120, "A check failed · PR #2858"}, {80, "checks  "}} {
+	}{{120, "A check failed · PR #2863"}, {80, "checks  "}} {
 		s := campaignPageScreen(t, tc.w, 30)
-		s.campaigns.work, s.campaigns.workTotal = s.campaigns.work[:1], 1
-		s.campaigns.work[0].Reason = "checks_failing"
+		s.campaigns.work, s.campaigns.workTotal = s.campaigns.work[:2], 2
+		s.campaigns.work[1].Reason = "checks_failing" // the first row is selected, so it has no tones
 		if v := render(s); !strings.Contains(v, alert.Render(tc.text)) {
 			t.Errorf("%d columns: a failed check is not an alert:\n%q", tc.w, v)
 		}
