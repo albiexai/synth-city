@@ -187,6 +187,12 @@ async def _current_index(db: AsyncSession) -> _Index:
             return index
 
 
+async def recorded_issues(db: AsyncSession) -> frozenset[IssueKey]:
+    """Every issue that has a factory pull request in the ledger, under the name it had then. It can be redacted."""
+    index = await _current_index(db)
+    return frozenset(index.named.keys() | index.superseded.keys() | index.read_for.keys())
+
+
 async def _current_pulls(db: AsyncSession, issues: Collection[IssueKey]) -> dict[IssueKey, set[int]]:
     """The pull requests that current work items name. An item can name one before any event does."""
     rows = (await db.execute(

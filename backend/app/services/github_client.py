@@ -35,6 +35,8 @@ _BLOCKED_BY_FIELDS = (
     "nodes { number title state stateReason repository { databaseId nameWithOwner } } }"
 )
 _GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_REPOSITORY_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,100}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}")
+_REPOSITORY_BY_NUMBER_RE = re.compile(r"https://api\.github\.com(/repositories/([1-9][0-9]{0,17}))")
 _GITHUB_LOGIN_RE = re.compile(r"[a-zA-Z0-9-]{1,39}")
 _GIT_ENTRY_MODES = {
     "blob": {"100644", "100755", "120000"},
@@ -46,6 +48,11 @@ _GIT_ENTRY_MODES = {
 def is_positive_int(value: object) -> bool:
     """Whether this can be a GitHub issue number or database id. A bool is not one."""
     return type(value) is int and value > 0
+
+
+def is_repository_name(value: object) -> bool:
+    """Whether this can be a repository's "owner/name", and so a part of a request path."""
+    return isinstance(value, str) and _REPOSITORY_NAME_RE.fullmatch(value) is not None
 
 
 class GithubClientResponseError(RuntimeError):
@@ -960,6 +967,37 @@ class GithubClient:
         finally:
             if self._http is None:
                 await client.aclose()
+
+    async def resolve_repository(self, owner: str, repo: str) -> tuple[int, str] | None:
+        """The number and the current name of the repository, or ``None`` when GitHub does not show one.
+
+        GitHub redirects an old name to the number. Every other address is refused, because the token goes along.
+        """
+        if not is_repository_name(f"{owner}/{repo}"):
+            raise ValueError("Invalid repository name")
+        client = self._client()
+        endpoint, number = f"/repos/{owner}/{repo}", None
+        try:
+            response = await client.get(endpoint, headers=self._headers(), follow_redirects=False)
+            if response.is_redirect:
+                target = _REPOSITORY_BY_NUMBER_RE.fullmatch(response.headers.get("location", ""))
+                if target is None:
+                    raise GithubClientResponseError("Unsafe GitHub repository redirect")
+                endpoint, number = target[1], int(target[2])
+                response = await client.get(endpoint, headers=self._headers(), follow_redirects=False)
+            if response.status_code == 404:
+                return None
+            github_rate_limit_service.raise_for_status(response)
+            self._require_expected_response(response, endpoint=endpoint, label="repository")
+            repository = self._json_object(response, "repository")
+        finally:
+            if self._http is None:
+                await client.aclose()
+        found, name = repository.get("id"), repository.get("full_name")
+        if (not is_positive_int(found) or not is_repository_name(name)
+                or (found != number if number is not None else name.lower() != f"{owner}/{repo}".lower())):
+            raise GithubClientResponseError("GitHub repository identity was invalid")
+        return found, name
 
     @asynccontextmanager
     async def test_evidence_session(self):
