@@ -62,24 +62,27 @@ export function refreshCredentials(): void {
  * `remember` keeps them signed in for all tabs of this browser, where the factory offers that.
  */
 export function finishSignin(session: string, path: string, navigate: NavigateFunction, remember = false, userId?: number): void | Promise<void> {
-  // #3004: where the lists say whose they are, the id decides, also before the status has come.
-  const owner = state.status !== null && state.status.remembered_sessions !== true ? null : pageOwner()
-  const newOwner = owner === null ? undefined : userId
-  const another = newOwner === undefined ? isAnotherPerson(userId) : newOwner !== owner
-  const before = state.status === null && newOwner === undefined ? { held: state.credential !== null, shared: wasShared() } : null
-  if (remember && state.status?.remembered_sessions === true) return finishForAllTabs(session, path, another, newOwner)
+  // #3004: with required sign-in the lists say whose they are, and the id decides. Before the status, the page does not
+  // know whether sign-in is required: a list that has an id then waits for applyStatus.
+  const required = state.status?.remembered_sessions === true
+  const owner = pageOwner()
+  const byId = owner !== null && userId !== undefined
+  const another = byId ? owner !== userId : isAnotherPerson(userId)
+  const before = state.status === null && !byId ? { held: state.credential !== null, shared: wasShared() } : null
+  if (remember && required) return finishForAllTabs(session, path, another, userId)
   clearOperatorToken()
   signedIn(session)
+  signedInBeforeStatus = state.status === null && !isBlocked() ? userId : undefined
   if (before) void forgetPagesLater(before.held, before.shared)
-  else if (!isBlocked()) takeOverPages(another, newOwner)
+  else if (required && !isBlocked()) takeOverPages(another, userId)
   refreshCredentials()
   goAsNewPerson(path, navigate)
 }
 
-async function finishForAllTabs(session: string, path: string, another: boolean, newOwner: number | undefined): Promise<void> {
+async function finishForAllTabs(session: string, path: string, another: boolean, userId: number | undefined): Promise<void> {
   const kept = await signedInForAllTabs(session)
   if (kept === 'unused' || kept === 'blocked') return
-  takeOverPages(another, newOwner)
+  takeOverPages(another, userId)
   stopSending()
   if (kept === 'tab') update({ tabOnlyPath: path })
   else load(path)
@@ -110,6 +113,14 @@ function takeOverPages(another: boolean, userId: number | undefined): void {
   if (another) forgetPages()
   if (userId !== undefined) setPageOwner(userId)
 }
+
+/** The person this tab acts as has this id. A list with another id goes; a list with none becomes theirs. */
+function claimPages(userId: number): void {
+  takeOverPages((pageOwner() ?? userId) !== userId, userId)
+}
+
+// The id of a person who signed in on this page before the status came.
+let signedInBeforeStatus: number | undefined
 
 /** The same when the person signed in before the status came: they do not wait for it. Without a status, what the browser shows counts. */
 async function forgetPagesLater(held: boolean, shared: boolean): Promise<void> {
@@ -168,6 +179,8 @@ function applyStatus(next: AuthStatus): void {
   setSigninEnabled(next.signin_enabled)
   update({ status: next })
   refreshCredentials()
+  if (signedInBeforeStatus !== undefined && next.remembered_sessions === true) claimPages(signedInBeforeStatus)
+  signedInBeforeStatus = undefined
   if (somebodyElse) loadAgain()
 }
 
@@ -220,7 +233,7 @@ async function readAuth(withStatus: boolean): Promise<void> {
     // #3004: the first read for a list, and a person who did not sign in on this page. Not after another tab has changed
     // the remembered person: then the answer is about somebody who has left.
     if (state.status?.remembered_sessions === true && me.credential === 'session' && !rememberedChanged()) {
-      takeOverPages((pageOwner() ?? me.user_id) !== me.user_id, me.user_id)
+      claimPages(me.user_id)
     }
     update({ me, known: true, identityReadFinished: true })
   } catch (error) {
@@ -292,6 +305,7 @@ export function useTabOnlyPath(): string | null {
 export function resetAuthState(): void {
   resetPage()
   state = initialState()
+  signedInBeforeStatus = undefined
   running = null
   queued = false
   refusalsSeen = 0

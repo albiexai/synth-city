@@ -1050,7 +1050,12 @@ describe('whose the recent pages are', () => {
   it.each([['remembered for all tabs', true], ['of one tab', false]])('are kept for them and dropped for another person after the factory ended a session %s', async (_kind, remembered) => {
     for (const [userId, left] of [[2, null], [1, '["/teams"]']] as const) {
       sessionStorage.clear(); localStorage.clear(); answers = {}
-      await firstPerson(remembered)
+      // The first person of this browser. Their identity read fails, so the sign-in alone says whose the pages are.
+      answers['auth/me'] = () => json(500)
+      await load('/sign-in')
+      await act(async () => { await finishSignin(ANA, '/work', vi.fn(), remembered, 1) })
+      await follow()
+      localStorage.setItem(RECENT, '["/teams"]')
       answers['auth/me'] = () => json(401, { detail: 'user_session_invalid' })
       await act(async () => { await requestAuthRefresh(); await turn() })
       expect([getUserSession(), localStorage.getItem(RECENT)]).toEqual([null, '["/teams"]'])
@@ -1069,28 +1074,43 @@ describe('whose the recent pages are', () => {
     expect(lists()).toEqual([null, '2'])
   })
 
-  it('are left alone when sign-in is not required', async () => {
+  it.each([['known', false], ['still to come at the sign-in', true]])('are left alone when sign-in is not required and the status is %s', async (_when, late) => {
     status = { ...ON, remembered_sessions: undefined }
     localStorage.setItem(OWNER, '1') // From a time when sign-in was required.
     await firstPerson(false)
     answers['auth/me'] = me(2)
     await act(async () => { await requestAuthRefresh(); await turn() })
+    const statusCame = late ? later('auth/status', status) : undefined
     await load('/sign-in')
     await act(async () => { await finishSignin(BEN, '/work', vi.fn(), false, 3) })
+    if (statusCame) {
+      // The reply for the session before is dropped, and the page asks again.
+      delete answers['auth/status']
+      await statusCame()
+    }
     expect(lists()).toEqual(['["/teams"]', '1'])
   })
 
-  it('are dropped at a sign-in whose first status read fails, and then stay', async () => {
-    await firstPerson(false)
-    answers['auth/status'] = () => json(500)
+  // The status of the page fails or is slow. The sign-in does not wait, and the lists are decided when the status comes.
+  it.each<[string, string | null, number, 'fails' | 'is late', [string | null, string]]>([
+    ['another person', '1', 2, 'fails', [null, '2']],
+    ['another person', '1', 2, 'is late', [null, '2']],
+    ['the same person', '1', 1, 'is late', ['["/teams"]', '1']],
+    ['the first person with an id', null, 2, 'fails', ['["/teams"]', '2']],
+  ])('wait for the status at a sign-in by %s (before: %s, id %i) when it %s', async (_who, owner, userId, how, expected) => {
+    sessionStorage.setItem(OWN.session, OLGA)
+    localStorage.setItem(RECENT, '["/teams"]')
+    if (owner) localStorage.setItem(OWNER, owner)
+    answers['auth/me'] = () => json(500) // The status alone decides.
+    const statusCame = how === 'is late' ? later('auth/status', ON) : undefined
+    if (!statusCame) answers['auth/status'] = () => json(500)
     await load('/sign-in')
-    await act(async () => { await finishSignin(BEN, '/work', vi.fn(), false, 2) })
-    expect(lists()).toEqual([null, '2'])
-    localStorage.setItem(RECENT, '["/work"]') // The newcomer's own.
-    delete answers['auth/status']
-    answers['auth/me'] = me(2)
-    await act(async () => { await requestAuthRefresh(); await turn() })
-    expect(lists()).toEqual(['["/work"]', '2'])
+    await act(async () => { await finishSignin(BEN, '/work', vi.fn(), false, userId) })
+    expect(lists()).toEqual(['["/teams"]', owner])
+    delete answers['auth/status'] // A reply for the session before is dropped, and the page asks again.
+    if (statusCame) await statusCame()
+    else await act(async () => { await requestAuthRefresh(); await turn() })
+    expect(lists()).toEqual(expected)
   })
 
   it.each<[string, boolean, () => unknown]>([
