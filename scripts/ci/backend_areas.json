@@ -134,6 +134,7 @@
   "project_wide": {
     "tests/test_dev_script.py": "runs copies of scripts/dev.sh and scripts/install.sh",
     "tests/upgrade/test_upgrade_check.py": "reads scripts/synth-city and the v4.6.1 source",
+    "tests/installation/test_dependencies_cli.py": "reads the v4.6.1 source",
     "tests/upgrade/test_opaque_constants.py": "the opaque-constants check",
     "tests/upgrade/test_database_startup.py": "reads current files: scripts/dev.sh and the service file, through the startup harness",
     "tests/upgrade/test_home_startup.py": "reads current files: scripts/install.sh and the startup harness files",
