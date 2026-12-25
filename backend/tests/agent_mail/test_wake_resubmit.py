@@ -193,14 +193,14 @@ async def test_a_second_real_wake_stops_the_first_follow_up(world, second):
 
     await wake(world)
     guard = {"expected_session_id": world.mcp.id, "delivery_guard": allow} if second == "guarded" else {}
+    before = agent_mail_service.wake_generation("%8")
     await wake(world, **guard)
     del world.scheduled[1:]  # the first wake's follow-up is the one under test
     world.pane.typed = INBOX_CHECK_PROMPT  # the box shows exactly the first wake's text
 
     pressed, _ = await follow_up(world)
 
-    first_typed, second_typed = world.pane.generations_at_typing
-    assert second_typed > first_typed  # raised before any text of the second wake was typed
+    assert world.pane.generations_at_typing[-1] > before  # raised before the second wake typed its text
     assert pressed is False and world.pane.enters == 2  # one for each wake and no more
 
 
