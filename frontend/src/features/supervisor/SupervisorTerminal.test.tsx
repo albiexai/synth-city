@@ -237,6 +237,9 @@ it('says when live output is unavailable and reconnects on request', async () =>
   act(() => next.receive({ type: 'output_unavailable', reason: 'stream_folder_refused' }))
   expect(screen.getByText(/Live output is unavailable/).closest('[role="status"]'))
     .toHaveTextContent('The factory refused the Supervisor’s stream folder. An admin can find the folder and the reason in the controller log.')
+  act(() => next.receive({ type: 'output_unavailable', reason: 'stream_setup_failed' }))
+  expect(screen.getByText(/Live output is unavailable/).closest('[role="status"]'))
+    .toHaveTextContent('The factory could not set up the Supervisor’s live output. An admin can find the cause in the controller log.')
 })
 
 it('clears the banner when output returns', async () => {
