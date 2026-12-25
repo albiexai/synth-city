@@ -267,6 +267,12 @@ describe('the end of a remembered session', () => {
     })
   })
 
+  it('an old address does not say that a new session has ended', async () => {
+    localStorage.setItem(REMEMBERED, ANA)
+    await load('/sign-in?reason=everywhere')
+    expect(screen.queryByText('Signed out everywhere')).toBeNull()
+  })
+
   it('a sign-out everywhere asks first, names what ends, and Cancel sends nothing', async () => {
     localStorage.setItem(REMEMBERED, ANA)
     await load()

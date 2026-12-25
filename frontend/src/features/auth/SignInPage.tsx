@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button'
 import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { afterSignins, ApiHttpError, apiErrorMessage, endSession, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
-import { isBlocked, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
+import { getUserSession, isBlocked, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
 import { loadPage } from '@/lib/pageLoad'
 import { fetchMe, sameOriginPath, startWebSignin } from './api'
 import { ContinueAs } from './ContinueAs'
@@ -53,7 +53,8 @@ function noticeFor(error: string | null, reason: string | null): Notice | null {
   if (reason === 'signed_out') {
     return { title: "You've been signed out", text: 'Your session ended. Sign in again to continue where you were.' }
   }
-  if (reason === 'everywhere') {
+  // An old address says nothing about a session that began later.
+  if (reason === 'everywhere' && getUserSession() === null) {
     return { title: 'Signed out everywhere', text: 'The factory has ended all your sessions.', done: true }
   }
   if (reason === 'unconfirmed') {
