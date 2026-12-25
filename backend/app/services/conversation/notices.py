@@ -81,10 +81,12 @@ def _text(reason: str, expires_at: datetime | None, detail: str | None) -> str:
 
 async def notify(
     db: AsyncSession, message: ConversationMessage, reason: str, *, now: datetime, detail: str | None = None,
+    link: ConversationLink | None = None,
 ) -> None:
     """Tell the owner once for each reason, in the caller's transaction. Every ``prompt_*`` is one reason.
 
     A waiting notice goes only to a message that still waits, after 15 seconds, and at most three times.
+    The notice is sent on the message's own link, or on ``link``.
     """
     if reason.startswith("prompt_"):
         reason = "prompt"
@@ -103,7 +105,7 @@ async def notify(
         if waiting and (stored.state != "waiting" or stored.waiting_notices >= limits.WAITING_NOTICES_PER_MESSAGE
                         or now < stored.created_at + limits.WAITING_NOTICE_DELAY):
             return
-        link = await db.get_one(ConversationLink, message.link_id)
+        link = link or await db.get_one(ConversationLink, message.link_id)
         await enqueue(db, link, kind="notice", body=_text(reason, stored.expires_at, detail), in_reply_to=message,
                       now=now)
         await db.execute(update(table).where(table.id == message.id).values(
