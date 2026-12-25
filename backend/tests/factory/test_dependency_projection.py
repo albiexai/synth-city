@@ -12,7 +12,7 @@ from app.models.database import (
     AgentTeamPreset, FactoryUser, MailAgentSession, MailExternalActor, TeamDirector, TeamGithubScope,
 )
 from app.services.dependency_projection import SHARED_READER, Reader, project, project_cycle, reader_for
-from app.services.dependency_rules import HoldReason
+from app.services.dependency_rules import HoldReason, from_json, to_json
 from app.services.issue_links_service import Blocker
 from app.services.principal import Principal
 from tests.agent_teams.test_dependency_rules import (
@@ -66,6 +66,20 @@ def test_each_reason_has_its_text(reason, started):
         "state": "warning" if started else "held", "reason": reason, "text": text, "blockers": blockers,
         "read_at": None if reason == "links_unread" else "2026-12-24T04:29:59.123456Z",
     }
+
+
+def test_merge_without_a_verified_link_says_so():
+    unlinked = {**UNREAD_PULL, "link_unverified": True}
+    for state, facts, text in (
+            (OPEN, unlinked,
+             "The merge of #5 cannot be proven: no verified link between the issue and its pull request"),
+            (NOT_PLANNED, unlinked, "#5 was cancelled. Remove or replace the link")):
+        evaluation = judge(issue(state), facts={5: facts})
+        assert from_json(to_json(evaluation)) == evaluation
+        info = project(evaluation, FULL, held=True)
+        assert info.text == info.blockers[0].text == text
+    hidden = project(judge(SECRET, facts={4321: unlinked}), FULL, held=True)
+    assert (hidden.reason, hidden.text) == ("merge_unproven", HIDDEN)
 
 
 def test_nothing_to_say_without_an_undone_blocker():
