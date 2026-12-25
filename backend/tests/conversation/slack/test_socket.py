@@ -19,6 +19,7 @@ from tests.conversation.slack.conftest import ADDRESS, APP_TOKEN, BOT_TOKEN
 pytestmark = pytest.mark.asyncio
 OURS = {"team_id": "T1", "user_id": "UBOT", "is_bot": True}
 SECRET = "words of the owner"
+GROWING = (1, 2, 5, 10, 30, 60, 60)
 
 
 def event(number: int, *entries, **payload) -> str:
@@ -114,12 +115,13 @@ async def test_no_ack_when_the_store_fails(slack):
 
 async def test_reconnects_on_disconnect(slack):
     async with run(slack) as running:
-        first = await running.next()
-        await first.send(DISCONNECT)
-        second = await running.next()
-        assert await running.send(second, event(1, OURS)) == "e1"
-        await asyncio.wait_for(first.wait_closed(), 5)
-        assert slack.open_before == [0, 1] and running.waits == []
+        for number in range(3):
+            old = await running.next()
+            assert await running.send(old, event(number, OURS)) == f"e{number}"
+            await old.send(DISCONNECT)
+        await running.next()
+        await asyncio.wait_for(old.wait_closed(), 5)
+        assert slack.open_before == [0, 1, 1, 1] and running.waits == []
 
 
 @pytest.mark.parametrize("code", ["invalid_auth", "account_inactive", "token_revoked", "not_allowed_token_type"])
@@ -197,14 +199,34 @@ async def test_another_app_starts_the_proof_again(slack):
         assert running.handled == [1, 3]
 
 
-async def test_planned_reconnect_is_no_gap(slack):
-    async with run(slack) as running:
+@pytest.mark.parametrize("age", [5, 100], ids=["early", "late"])
+async def test_planned_reconnect_is_no_gap(slack, age):
+    async with run(slack, age=age) as running:
         first = await running.next()
         await running.send(first, event(1, OURS))
         since = running.socket.connected_since
         await first.send(DISCONNECT)
         await running.send(await running.next(), event(2))
         assert running.handled == [1, 2] and running.socket.connected_since == since is not None
+        assert slack.open_before == [0, 1] and running.waits == []
+
+
+async def test_repeated_early_refreshes_wait_with_the_connection_open(slack):
+    async with run(slack, age=0) as running:
+        server = await running.next()
+        await running.send(server, event(1, OURS))
+        since = running.socket.connected_since
+        for _ in range(7):
+            await server.send(DISCONNECT)
+            server = await running.next()
+        await server.send(DISCONNECT)
+        await asyncio.wait_for(running.seven_waits.wait(), 5)
+        assert all(low <= wait <= low * 1.25 for low, wait in zip(GROWING, running.waits, strict=True))
+        assert slack.open_before == [0] + [1] * 7 and running.socket.connected_since == since
+        await server.close()  # Slack does not wait for us: now it is a loss
+        await running.send(await running.next(), event(2))
+        assert running.handled == [1, 2] and running.socket.connected_since > since
+        assert len(running.waits) == 8  # a loss has its own wait
 
 
 @pytest.mark.parametrize("planned", [False, True], ids=["lost", "closed-before-the-new-one"])
@@ -227,22 +249,19 @@ async def test_lost_connection_is_a_gap(slack, planned):
         assert running.handled == [1, 2] and running.socket.connected_since > since
 
 
-GROWING = (1, 2, 5, 10, 30, 60, 60)
-
-
 @pytest.mark.parametrize("app_id, answer, code, least", [
     ("A1", (500, "", {}), "no_clear_answer", GROWING),
     ("A1", (429, "Retry-After: 40\r\n", {}), "ratelimited", (40, 40, 40, 40, 40, 60, 60)),
     (None, None, "hello_without_app", GROWING),
-    ("A1", None, "connection_too_short", GROWING),
+    ("A1", None, "connection_lost", GROWING),
 ], ids=["no-connection", "slack-names-a-time", "no-app", "ends-at-once"])
 async def test_waits_grow_between_attempts(slack, app_id, answer, code, least):
     slack.app_id = app_id
     if answer:
         slack.answers["apps.connections.open"] = answer
     async with run(slack, age=0) as running:
-        for _ in range(7 if code == "connection_too_short" else 0):
-            await (await running.next()).send(DISCONNECT)
+        for _ in range(7 if code == "connection_lost" else 0):
+            await (await running.next()).close()
         await asyncio.wait_for(running.seven_waits.wait(), 5)
         assert all(low <= wait <= low * 1.25 for low, wait in zip(least, running.waits, strict=True))
         assert running.shown == ("connecting", code) and running.handled == []
