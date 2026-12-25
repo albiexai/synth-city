@@ -23,9 +23,9 @@ FIND_LIMIT = timedelta(seconds=30)
 HISTORY_PAGES = 5
 PART_EVENT = "synth_city_part"
 TOKEN_REFUSED = frozenset({"invalid_auth", "account_inactive", "token_revoked", "not_allowed_token_type"})
-_NOT_ACCEPTED = frozenset({"no_connection", "ratelimited"})
-# Slack says of the last two that a part of the work can be done.
-_UNCLEAR = frozenset({"no_clear_answer", "internal_error", "fatal_error"})
+_NOT_ACCEPTED = frozenset({"no_connection", "ratelimited", "rate_limited"})  # Slack has two names for it
+# At an internal or fatal error, a part of the work can be done. An unavailable service does not say what it did.
+_UNCLEAR = frozenset({"no_clear_answer", "internal_error", "fatal_error", "service_unavailable"})
 _KNOWN = TOKEN_REFUSED | _NOT_ACCEPTED | _UNCLEAR | {
     "access_denied", "channel_not_found", "is_archived", "missing_scope", "msg_too_long", "no_permission", "not_authed",
     "not_in_channel", "restricted_action", "team_added_to_org", "token_expired",
