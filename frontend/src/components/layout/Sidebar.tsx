@@ -6,7 +6,7 @@ import { useSidebar } from '@/contexts/SidebarContext'
 import { usePermissions } from '@/features/auth/usePermissions'
 import { linkClass, navTable, readNavOpen, writeNavOpen, type NavViewer } from './navTable'
 import { SidebarSection, type OpenState } from './SidebarSection'
-import { recentLabel, recentPathOf, recentPaths, subscribeRecent } from './recentPages'
+import { recentLabel, recentPathOf, recentPaths, subscribeRecent, subscribeReplaced } from './recentPages'
 import { isMacPlatform, openSwitcher } from './quickSwitcherSearch'
 
 const inside = (key: string, pathname: string) => pathname === key || pathname.startsWith(`${key}/`)
@@ -29,6 +29,8 @@ function useOpenState(): OpenState {
   const [stored, setStored] = useState<string[]>(readNavOpen)
   const [closedHere, setClosedHere] = useState<string[]>([])
   const [route, setRoute] = useState(pathname)
+  // #3004: the stored sections can change under the sidebar. Old state must not be written back.
+  useEffect(() => subscribeReplaced(() => setStored(readNavOpen())), [])
   if (route !== pathname) {
     setRoute(pathname)
     setClosedHere((keys) => keys.filter((key) => inside(key, pathname)))

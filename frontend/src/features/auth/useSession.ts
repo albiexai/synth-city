@@ -1,7 +1,7 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { type NavigateFunction, useLocation, useNavigate } from 'react-router-dom'
-import { clearNavStorage } from '@/components/layout/navTable'
-import { pageOwner, recentsCleared, setPageOwner } from '@/components/layout/recentPages'
+import { clearNavStorage, holdPages, pageOwner, releasePages, setPageOwner, waitingPerson } from '@/components/layout/navTable'
+import { recentsCleared } from '@/components/layout/recentPages'
 import { clearOperatorToken, getOperatorToken, subscribeOperatorToken } from '@/features/agent-teams/operatorAuth'
 import {
   afterSignins, ApiHttpError, clearUserSession, getUserSession, setSigninEnabled, signedIn, signedInForAllTabs, SIGNIN_REQUIRED_EVENT, signOutRunning, stopSending,
@@ -72,7 +72,10 @@ export function finishSignin(session: string, path: string, navigate: NavigateFu
   if (remember && required) return finishForAllTabs(session, path, another, userId)
   clearOperatorToken()
   signedIn(session)
-  signedInBeforeStatus = state.status === null && !isBlocked() ? userId : undefined
+  if (state.status === null && !isBlocked() && userId !== undefined) {
+    holdPages(userId)
+    recentsCleared()
+  }
   if (before) void forgetPagesLater(before.held, before.shared)
   else if (required && !isBlocked()) takeOverPages(another, userId)
   refreshCredentials()
@@ -119,8 +122,16 @@ function claimPages(userId: number): void {
   takeOverPages((pageOwner() ?? userId) !== userId, userId)
 }
 
-// The id of a person who signed in on this page before the status came.
-let signedInBeforeStatus: number | undefined
+/** The status says what happens to a person who waits: with required sign-in the lists are theirs, else nothing changes. */
+function decideWaiting(required: boolean): void {
+  const waiting = waitingPerson()
+  if (waiting === null) return
+  if (required) claimPages(waiting)
+  else {
+    releasePages()
+    recentsCleared()
+  }
+}
 
 /** The same when the person signed in before the status came: they do not wait for it. Without a status, what the browser shows counts. */
 async function forgetPagesLater(held: boolean, shared: boolean): Promise<void> {
@@ -179,8 +190,7 @@ function applyStatus(next: AuthStatus): void {
   setSigninEnabled(next.signin_enabled)
   update({ status: next })
   refreshCredentials()
-  if (signedInBeforeStatus !== undefined && next.remembered_sessions === true) claimPages(signedInBeforeStatus)
-  signedInBeforeStatus = undefined
+  decideWaiting(next.remembered_sessions === true)
   if (somebodyElse) loadAgain()
 }
 
@@ -305,7 +315,6 @@ export function useTabOnlyPath(): string | null {
 export function resetAuthState(): void {
   resetPage()
   state = initialState()
-  signedInBeforeStatus = undefined
   running = null
   queued = false
   refusalsSeen = 0
