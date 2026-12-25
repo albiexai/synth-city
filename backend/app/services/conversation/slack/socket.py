@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 logging.getLogger("websockets").setLevel(logging.WARNING)
 RECONNECT_WAITS = (1, 2, 5, 10, 30, 60)  # seconds
 HELLO_LIMIT = timedelta(seconds=10)
-STEADY = timedelta(seconds=30)  # a connection that ends earlier counts as an error
+STEADY = timedelta(seconds=30)  # after a connection of this length, the waits begin again at the shortest
 _STOP = TOKEN_REFUSED | {"tokens_of_two_apps"}
 
 
@@ -51,6 +51,10 @@ def _json(frame: str | bytes) -> dict:
     if not isinstance(value, dict):
         raise SlackError("unreadable_frame")
     return value
+
+
+def _wait(attempt: int, at_least: float = 0.0) -> float:
+    return max(RECONNECT_WAITS[min(attempt, len(RECONNECT_WAITS)) - 1], at_least) * random.uniform(1, 1.25)
 
 
 class SlackSocket:
@@ -101,9 +105,8 @@ class SlackSocket:
                     return
                 self._report("connecting", code)
                 failures = 0 if self._is_steady() else failures
-                wait = max(RECONNECT_WAITS[min(failures, len(RECONNECT_WAITS) - 1)], at_least)
                 failures += 1
-                await self._sleep(wait * random.uniform(1, 1.25))
+                await self._sleep(_wait(failures, at_least))
         finally:
             if self.status.state != "refused":
                 self._report("off")
@@ -114,16 +117,29 @@ class SlackSocket:
     async def _serve(self, handle: Callable[[dict], Awaitable[None]]) -> None:
         identity = await self._client.auth_test()
         current = await self._open(identity, None)
+        early = 0  # planned changes in a row that came soon after the connection began
         try:
             while True:
                 while await self._take(current, handle):
                     pass
-                if not self._is_steady():
-                    raise SlackError("connection_too_short")
+                early = 0 if self._is_steady() else early + 1
+                if early > 1:
+                    await self._wait_while_open(current, _wait(early - 1))
                 old, current = current, await self._open(identity, current)
                 await old.close()
         finally:
             await current.close()
+
+    async def _wait_while_open(self, connection: ClientConnection, seconds: float) -> None:
+        """Slack asks for new connections again and again. Slow down, but keep the one that we have."""
+        waits = [asyncio.ensure_future(self._sleep(seconds)), asyncio.ensure_future(connection.wait_closed())]
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for wait in waits:
+                wait.cancel()
+        if connection.state is not State.OPEN:
+            raise SlackError("connection_lost")
 
     async def _open(self, identity: SlackIdentity, old: ClientConnection | None) -> ClientConnection:
         connection = await self._connect(await self._client.open_connection())
