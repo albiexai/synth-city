@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import pytest
 from app import upgrade_bootstrap as upgrade
 from app.cli import dependencies as cli
 from app.config import settings
+from app.models.database import AgentTeamPreset
 from app.services.github_client import GithubClientResponseError
 from tests.agent_teams.test_dependency_poll import (  # noqa: F401 - the fixtures of the gated poll
     ISSUES, JANUARY, READY, host_has_enough_memory, no_discovered_panes, reason, store, team,
@@ -33,8 +35,9 @@ def pending(number, **changes):
 class FakeGithub:
     """``issues`` maps "owner/name" to {number: blocker numbers}. An issue in ``ready`` carries the ready label."""
 
-    def __init__(self, issues, *, ready=None, unread=(), failing=(), folder=None):
+    def __init__(self, issues, *, ready=None, unread=(), failing=(), nameless=(), folder=None):
         self.issues, self.unread, self.failing, self.folder = issues, set(unread), set(failing), folder
+        self.nameless = set(nameless)
         self.ready = ready if ready is not None else {name: set(found) for name, found in issues.items()}
         self.files = None
 
@@ -73,6 +76,8 @@ class FakeGithub:
 
     async def resolve_repository(self, owner, repo, *, token=None, before_request=lambda: None):
         before_request()
+        if f"{owner}/{repo}" in self.nameless:
+            raise GithubClientResponseError("GitHub did not answer")
         return 1, f"{owner}/{repo}"
 
     async def get_ref(self, owner, repo, branch, *, token=None):
@@ -120,19 +125,28 @@ def test_runs_on_a_v461_database(factory):
     assert github.files == sorted(path.name for path in factory.database.parent.iterdir()) == ["synth_city.db"]
 
 
+@pytest.mark.parametrize("milestone, expected", [
+    (None, {1: "blocked", 4: "blocker_cancelled", 7: "blocked", 9: "blocked"}),
+    # The poll defers what left the team's milestone, and does not try it again.
+    ("v4.7", {1: "blocked", 9: "blocked"}),
+], ids=["any-milestone", "team-milestone"])
 @pytest.mark.asyncio
-async def test_lists_what_the_first_poll_then_holds(team, tmp_path, monkeypatch, capsys):  # noqa: F811
+async def test_lists_what_the_first_poll_then_holds(
+        team, tmp_path, monkeypatch, capsys, milestone, expected):  # noqa: F811
     """The check first, then the real round of the scheduler with its gate, on the same database and GitHub."""
     monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{tmp_path}/names.db")
     monkeypatch.setattr(settings, "github_token", "fake-token")
     github = team.github
+    await team.change(AgentTeamPreset, team.ids.preset, backlog_milestone=milestone)
+    github.changes[1] = {"milestone": milestone and {"number": 1, "title": milestone}}
     open_one, cancelled = github.blocker(40), github.blocker(42, "CLOSED", "NOT_PLANNED")
     github.listed = {1: [open_one], 2: [], 3: [github.blocker(41, "CLOSED", "COMPLETED")], 4: [cancelled],
                      5: [open_one], 7: [open_one], 8: [open_one], 9: [open_one]}
     await team.add(4)
     await team.add(5, first_brief_at=JANUARY)  # a new link stops nothing that has started
-    await team.add(6)  # its ready label was removed: the poll withdraws it
-    github.answers[f"{ISSUES}/6"] = github.issue(6, 1, labels=())  # one link
+    if not milestone:  # with one, the watcher asks for an unlisted issue inside a transaction, which this GitHub refuses
+        await team.add(6)  # its ready label was removed: the poll withdraws it
+        github.answers[f"{ISSUES}/6"] = github.issue(6, 1, labels=())  # one link
     await team.add(7, dispatch_status="escalated")  # its issue changed since, so the poll tries it again
     await team.add(8, dispatch_status="escalated", github_updated_at=datetime(2027, 1, 1))
     github.answers[f"{ISSUES}/8"] = github.issue(8, labels=(READY,))
@@ -140,13 +154,15 @@ async def test_lists_what_the_first_poll_then_holds(team, tmp_path, monkeypatch,
     await team.add(9, dispatch_status="escalated", github_updated_at=datetime(2027, 1, 1), retry_requested_at=JANUARY)
     github.answers[f"{ISSUES}/9"] = github.issue(9, labels=(READY,))
 
-    assert await asyncio.to_thread(cli.main, ["before-upgrade", "--json"], client=github.client) == 1
+    code = await asyncio.to_thread(cli.main, ["before-upgrade", "--json"], client=github.client)
+    output = capsys.readouterr().out
+    assert code == 1
     listed = {entry["issue"]: entry["reason"] for entry in
-              json.loads(capsys.readouterr().out)["repositories"][0]["held"]}
+              json.loads(output)["repositories"][0]["held"]}
     rows = await team.poll()
 
     assert listed == {number: reason(row) for number, row in rows.items() if row.dependency_hold}
-    assert listed == {1: "blocked", 4: "blocker_cancelled", 7: "blocked", 9: "blocked"}
+    assert listed == expected
 
 
 def test_disabled_team_is_checked(factory):
@@ -157,7 +173,8 @@ def test_disabled_team_is_checked(factory):
     assert (code, held(report), held(report, "o/s")) == (1, {12: ("Waiting for #11", False)}, {})
 
 
-@pytest.mark.parametrize("fault", [{"unread": [12]}, {"failing": ["o/r"]}], ids=["links", "ready-list"])
+@pytest.mark.parametrize("fault", [{"unread": [12]}, {"failing": ["o/r"]}, {"nameless": ["o/r"]}],
+                         ids=["links", "ready-list", "repository"])
 def test_incomplete_links_fail_the_check(factory, fault):
     github = FakeGithub({"o/r": {11: [], 12: [11]}, "o/s": {21: [], 22: [21]}},
                         ready={"o/r": {12}, "o/s": {22}}, **fault)
@@ -219,17 +236,57 @@ def test_a_deferred_issue_that_returns_is_judged(factory, ended_at, expected):
     assert (code, held(report)) == expected
 
 
-def test_pending_file_move_is_refused(v461_schema, tmp_path):  # noqa: F811
+# The command in a process of its own, which has imported nothing of the application before.
+_FRESH = """
+import sys
+from app.cli import dependencies as cli
+
+
+class GitHub:
+    async def list_ready_issues(self, owner, repo, label):
+        return [{"number": 12, "title": "t", "state": "open", "milestone": None, "updated_at": "2026-12-01T00:00:00Z",
+                 "repository_url": "https://api.github.com/repos/o/r",
+                 "html_url": "https://github.com/o/r/issues/12", "labels": [],
+                 "issue_dependencies_summary": {"total_blocked_by": 0}}]
+
+    async def resolve_repository(self, owner, repo, **_):
+        return 1, f"{owner}/{repo}"
+
+    async def get_ref(self, owner, repo, branch, **_):
+        return {"ref": f"refs/heads/{branch}", "object": {"type": "commit", "sha": "a" * 40}}
+
+
+sys.exit(cli.main(["before-upgrade"], client=GitHub()))
+"""
+
+
+@pytest.mark.parametrize("old_file, code, words", [
+    (True, 2, "move files"), (False, 0, "nothing would be held"),
+], ids=["move-pending", "success"])
+def test_a_fresh_process_changes_no_file(v461_schema, tmp_path, old_file, code, words):  # noqa: F811
     """A current database does not prove that nothing is left to move; the import of the application would move it."""
-    database, home = tmp_path / "synth_city.db", tmp_path / "home"
+    database, home = tmp_path / "data" / "synth_city.db", tmp_path / "home"
+    database.parent.mkdir()
     database.write_bytes(v461_schema)
-    kept = home / upgrade.OLD_HOME / "backups/keep.zip"
-    kept.parent.mkdir(parents=True)
-    kept.write_bytes(b"old")
+    with sqlite3.connect(database) as db:
+        for table, values in (TEAM, SCOPE):
+            db.execute(f"INSERT INTO {table} ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
+                       tuple(values.values()))
+    db.close()
+    home.mkdir()
+    if old_file:
+        kept = home / upgrade.OLD_HOME / "backups/keep.zip"
+        kept.parent.mkdir(parents=True)
+        kept.write_bytes(b"old")
+
+    def files():
+        return {str(path.relative_to(tmp_path)): path.is_file() and path.read_bytes() for path in tmp_path.rglob("*")}
+
+    before = files()
     result = subprocess.run(
-        [sys.executable, "-B", "-m", "app.cli.dependencies", "before-upgrade"], cwd=tmp_path, capture_output=True,
-        text=True, timeout=120, env={"HOME": str(home), "PATH": "", "PYTHONPATH": str(BACKEND),
-                                     "DATABASE_URL": f"sqlite+aiosqlite:///{database}", "GITHUB_TOKEN": "fake-token"})
-    assert result.returncode == 2, result.stderr[-2000:]
-    assert "move files" in result.stdout
-    assert kept.read_bytes() == b"old" and not (home / upgrade.NEW_HOME).exists()
+        [sys.executable, "-B", "-c", _FRESH], cwd=tmp_path, capture_output=True, text=True, timeout=120,
+        env={"HOME": str(home), "PATH": os.environ["PATH"], "PYTHONPATH": str(BACKEND),  # git checks the branch name
+             "DATABASE_URL": f"sqlite+aiosqlite:///{database}", "GITHUB_TOKEN": "fake-token"})
+    assert result.returncode == code, result.stderr[-2000:]
+    assert words in result.stdout
+    assert files() == before
