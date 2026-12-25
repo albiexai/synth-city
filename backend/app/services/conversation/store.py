@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TypeVar
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import and_, func, insert, or_, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
@@ -17,6 +18,8 @@ from app.services.team_directors_service import serialize_policy_write
 READABLE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 _NOT_STORABLE = re.compile(r"[\x00\ud800-\udfff]")  # NUL, and half of a surrogate pair
 T = TypeVar("T")
+# By transaction of the session: the outer transaction of the connection that took the policy lock.
+_locked = WeakKeyDictionary()
 
 
 class MessageNotStored(Exception):
@@ -45,6 +48,11 @@ def storable_text(text: str) -> str:
     A value that is not text raises ``TypeError``, so it does not reach the database.
     """
     return _NOT_STORABLE.sub("\ufffd", text)
+
+
+def note_lock(db: AsyncSession, connection: AsyncConnection) -> None:
+    """The lock is taken outside a savepoint, so the end of a later savepoint cannot commit this transaction."""
+    _locked[db.sync_session.get_transaction()] = connection.sync_connection.get_transaction()
 
 
 async def guarded_write(db: AsyncSession, write: Callable[[AsyncConnection], Awaitable[T]]) -> T:
@@ -78,7 +86,13 @@ async def add_message(
 
     The policy lock is held from here to the commit. So ``seq`` is unique, and ``id`` is the order of receipt.
     ``MessageExists`` and ``MessageNotStored`` leave the transaction usable: the caller commits or rolls back.
+    Inside a savepoint it is an error, unless ``lock_transaction`` came first. On SQLite the end of a savepoint that
+    began the transaction is a commit, and nothing shows which one did.
     """
+    connection = await db.connection()
+    if connection.in_nested_transaction() and (
+            _locked.get(db.sync_session.get_transaction()) is not connection.sync_connection.get_transaction()):
+        raise RuntimeError("conversation_savepoint_refused")
     # PostgreSQL writes a refused row into its own log, so a known mistake must not get there.
     if None in (direction, speaker, kind, state):
         raise MessageNotStored("The message is not complete")
