@@ -112,7 +112,9 @@ async def redeem_code(
         return None
     await serialize_policy_write(db)
     chat = {"channel": channel, "account_key": account_key, "chat_key": chat_key}
-    if await db.scalar(select(ConversationMessage.id).filter_by(**chat, external_message_id=external_message_id)):
+    # An edit has the id of its original. It never links, but its code can be cancelled below.
+    if not edited and await db.scalar(
+            select(ConversationMessage.id).filter_by(**chat, external_message_id=external_message_id)):
         return None  # the channel repeats an event
 
     old = (await db.execute(select(
