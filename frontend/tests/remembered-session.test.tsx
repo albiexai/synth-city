@@ -257,20 +257,79 @@ describe('the end of a remembered session', () => {
       vi.useRealTimers()
       expect(atRevoke).toBeNull()
       expect(calls.filter((call) => call.path.startsWith('auth/sign-out'))).toEqual(Array(tries).fill({ path, credential: ANA }))
-      const reason = everywhere ? (ended ? 'everywhere' : 'everywhere_unconfirmed') : ended ? null : 'unconfirmed'
+      const reason = ended ? null : everywhere ? 'everywhere_unconfirmed' : 'unconfirmed'
       expect(loadPage).toHaveBeenCalledExactlyOnceWith(reason ? `/sign-in?reason=${reason}` : '/sign-in')
       // What the next page shows.
       await load(vi.mocked(loadPage).mock.lastCall![0]!)
-      expect(screen.queryByRole('status')?.textContent ?? '').toContain(reason === 'everywhere' ? 'Signed out everywhere' : '')
+      expect(screen.queryByText('Signed out everywhere') !== null).toBe(everywhere && ended)
       if (ended) expect(screen.queryByRole('alert')).toBeNull()
       else expect(screen.getByRole('alert')).toHaveTextContent(everywhere ? /did not confirm it, so all your sessions.* may still be valid/ : /did not confirm it, so the session may still be valid/)
     })
   })
 
-  it('an old address does not say that a new session has ended', async () => {
+  const everywhereConfirmed = async () => {
     localStorage.setItem(REMEMBERED, ANA)
-    await load('/sign-in?reason=everywhere')
-    expect(screen.queryByText('Signed out everywhere')).toBeNull()
+    await load()
+    answers['auth/sign-out-everywhere'] = () => json(200, { ended_sessions: 3 })
+    await signOut('Sign out everywhere')
+    await click('Sign out everywhere')
+    await waitFor(() => expect(loadPage).toHaveBeenCalledOnce())
+  }
+  const says = () => screen.queryByText('Signed out everywhere') !== null
+
+  it.each(['a new tab', 'after a refusal', 'without required sign-in'])('an address never says "Signed out everywhere": %s', async (when) => {
+    if (when.startsWith('after')) {
+      localStorage.setItem(REMEMBERED, ANA)
+      await load()
+      answers['auth/sign-out-everywhere'] = () => json(403)
+      await signOut('Sign out everywhere')
+      await click('Sign out everywhere')
+      await waitFor(() => expect(loadPage).toHaveBeenCalledWith('/sign-in?reason=everywhere_unconfirmed'))
+      await load('/sign-in?reason=everywhere_unconfirmed')
+      expect(screen.getByRole('alert')).toBeVisible()
+    }
+    if (when.startsWith('without')) {
+      status = { signin_enabled: true, device_flow_enabled: false }
+      sessionStorage.setItem('synthCityEndedEverywhere', '1')
+    }
+    for (const reason of ['everywhere', ...(when.startsWith('without') ? ['unconfirmed', 'everywhere_unconfirmed'] : [])]) {
+      await load(`/sign-in?reason=${reason}`)
+      expect([reason, says(), screen.queryByRole('alert')]).toEqual([reason, false, null])
+    }
+  })
+
+  it('still warns when the factory does not answer the next page either', async () => {
+    answers['auth/status'] = () => json(500)
+    await load('/sign-in?reason=everywhere_unconfirmed')
+    expect(screen.getByText('Signed out here')).toBeVisible()
+  })
+
+  it('says "Signed out everywhere" once', async () => {
+    await everywhereConfirmed()
+    const address = vi.mocked(loadPage).mock.lastCall![0]!
+    await load(address)
+    expect(says()).toBe(true)
+    await load(address)
+    expect(says()).toBe(false) // Loaded again.
+  })
+
+  it('says nothing about a session that began later', async () => {
+    await everywhereConfirmed()
+    localStorage.setItem(REMEMBERED, BEN)
+    await load('/sign-in')
+    expect(says()).toBe(false)
+    await load('/sign-in?reason=everywhere_unconfirmed')
+    expect(screen.queryByRole('alert')).toBeNull()
+    localStorage.removeItem(REMEMBERED)
+    await load('/sign-in')
+    expect(says()).toBe(false) // The note is gone, also when it was not shown.
+  })
+
+  it.each(['setItem', 'getItem', 'removeItem'] as const)('does not claim it when the browser refuses the note: %s', async (method) => {
+    refuse(method, (_area, key) => key === 'synthCityEndedEverywhere')
+    await everywhereConfirmed()
+    await load(vi.mocked(loadPage).mock.lastCall![0]!)
+    expect([says(), screen.queryByRole('alert')]).toEqual([false, null])
   })
 
   it('a sign-out everywhere asks first, names what ends, and Cancel sends nothing', async () => {
@@ -1126,7 +1185,7 @@ async function trial(own: (typeof ROWS)[number][1], remembered: boolean, step: s
   const seen: string[] = []
   let [ended, marksRefused] = [false, 0]
   for (const method of ['getItem', 'setItem', 'removeItem'] as const) refuse(method, (area, key) => {
-    if (/actor|provider|nav/.test(key)) return false
+    if (/actor|provider|nav|EndedEverywhere/.test(key)) return false // No credentials.
     const call = `${area === localStorage ? 'browser' : 'tab'} ${method}`
     const at = seen.push(`${call} ${key}`) - 1
     const refusal = refusals.find(({ at: from, how }) => how === 'once' || how === 'ignored' ? from === at : seen[from]?.startsWith(call) && (how === 'for good' || !ended))
