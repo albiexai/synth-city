@@ -161,6 +161,25 @@ export interface CampaignUnderWayItem {
 }
 export interface CampaignDecision { text: string; state: 'later' | 'now' | 'done' }
 
+// The exact count (#2621): the five groups of the repositories that are read, and why they may not be the whole truth.
+export interface CampaignCounts {
+  done: number
+  under_way: number
+  attention: number
+  held_or_queued: number
+  not_started: number
+  total: number
+}
+export type CampaignNote = 'reading' | 'no_scope' | 'partial' | 'not_found' | 'too_large' | 'failed'
+export interface CampaignBacklogRepository {
+  scope_id: number
+  repository: string
+  state: 'read' | 'unread' | 'not_found' | 'too_large'
+  missing?: string | null
+  observed_at?: string | null
+  stale?: boolean
+}
+
 // The progress of one team's campaign (#548, #587). Counts come from the server.
 export interface TeamCampaignSummary {
   /** The open campaign's ID and selector. Older responses omit these fields. */
@@ -169,6 +188,11 @@ export interface TeamCampaignSummary {
   backlog_state: 'available' | 'backlog unavailable'
   backlog_observed_at?: string | null
   backlog_stale?: boolean
+  /** Older controllers omit these four fields. */
+  counts?: CampaignCounts | null
+  backlog_note?: CampaignNote | null
+  backlog_repositories?: CampaignBacklogRepository[]
+  uncertain_closed_count?: number
   done_count: number
   in_scope_count?: number | null
   closed_without_delivery_count?: number | null

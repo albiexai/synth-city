@@ -22,13 +22,17 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
 from app.models.database import (
-    AgentTeamPreset, Base, FactoryAuditEvent, FactoryUser, MailExternalActor, TeamDirector, UserSession,
+    AgentTeamPreset, Base, FactoryAuditEvent, FactoryUser, MailExternalActor, MailMessage, MailTeamMember, TeamDirector,
+    UserSession,
 )
-from app.models.schemas import MailExternalActorCreate
+from app.models.schemas import MailExternalActorCreate, UnansweredRequestView
 from app.services import team_directors_service as policy
+from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
 from app.services.external_agent_mail_service import external_agent_mail_service as external_mail
 from app.services.factory_audit_service import derive_actor
+from app.services.github_team_idle_service import github_team_idle_service
+from app.services.mail_request_stall_service import mail_request_stall_service
 from app.services.principal import Principal
 from app.services.user_sessions import USER_SESSION_HEADER, _utc_now, create_session, revoke_user_sessions
 from tests import auth_clients as callers
@@ -291,3 +295,85 @@ async def test_ending_access_never_deadlocks_with_a_request_of_that_person(
     async with postgres() as db:
         assert not (await db.scalars(select(UserSession.id).where(UserSession.revoked_at.is_(None)))).all()
         assert not (await db.scalars(select(MailExternalActor.id).where(MailExternalActor.revoked_at.is_(None)))).all()
+
+
+@pytest.mark.parametrize("first", ["the change", "the write"])
+@pytest.mark.parametrize("change", ["revoke", "rotate"])
+@pytest.mark.parametrize("write, refusal", [
+    ("actor-ack", (403, "external_actor_credential_changed")), ("check-in", (403, "supervisor_actor_not_bound"))])
+async def test_a_mail_write_and_the_end_of_its_credential_take_turns(
+    write, refusal, change, first, store, signin_config, monkeypatch,
+):
+    """The first one has the actor's row, and the other waits for its commit. Only a write that came first is stored."""
+    signin_config.signin_required = True
+    monkeypatch.setattr(settings, "signin_required", True)
+    # A check-in reads these after its commit, and the reads know only SQLite.
+    monkeypatch.setattr(github_team_idle_service, "projection", AsyncMock(return_value=[]))
+    monkeypatch.setattr(mail_request_stall_service, "projection", AsyncMock(
+        return_value=UnansweredRequestView(items=[], complete=True)))
+    mail = external_mail
+    async with store() as db:
+        tool = await mail.create_actor(db, MailExternalActorCreate(actor_key="fixture-tool", display_name="Tool"))
+    async with store.begin() as db:
+        member = MailTeamMember(identity_key="fixture", display_name="Recipient", repo_id="fixture",
+                                repo_path="/fixture", repo_name="fixture", team_preset_id=TEAM_ID)
+        db.add(member)
+        await db.flush()
+        question = MailMessage(kind="context_request", sender_actor_id=tool.actor.id, sender_type="external_actor",
+                               recipient_member_id=member.id, audience_type="member", audience_id=str(member.id),
+                               body_markdown="Fixture question", request_status="answered")
+        db.add(question)
+        (await db.get_one(AgentTeamPreset, TEAM_ID)).supervisor_actor_id = tool.actor.id
+    path, body = {"actor-ack": (f"requests/{question.id}/actor-ack", None), "check-in": ("supervisor-checkin", {
+        "preset_id": TEAM_ID, "next_check_at": f"{_utc_now() + timedelta(minutes=5)}Z"})}[write]
+    owner, name = (mail, "_audit_credential_change") if first == "the change" else (agent_mail_service, "_lock_actor")
+    has_row, original = asyncio.Event(), getattr(owner, name)
+
+    async def hold(*args):
+        result = await original(*args)
+        if not has_row.is_set():
+            has_row.set()
+            done, _ = await asyncio.wait({later}, timeout=0.3)
+            assert not done  # It waits for this commit.
+        return result
+
+    async def end():
+        async with store() as db:
+            await mail.change_actor_credential(db, tool.actor.id, change, derive_actor(actor_kind="operator"))
+
+    async def request():
+        async with callers._caller(app, {"Authorization": f"Bearer {tool.token}"}) as caller:
+            return await caller.post(f"{API}/external/agent-mail/{path}", json=body)
+
+    async def after(event, call):
+        await asyncio.wait_for(event.wait(), 5)
+        return await call()
+
+    async def let_in_first(*args, **options):
+        """The request is let in before the change has the row, and it writes after that."""
+        actor = await authenticate(*args, **options)
+        let_in.set()
+        await asyncio.wait_for(has_row.wait(), 5)
+        return actor
+
+    let_in, authenticate = asyncio.Event(), mail.authenticate_actor
+    monkeypatch.setattr(owner, name, hold)
+    with callers.gated_app(store) as app:
+        if first == "the change":
+            monkeypatch.setattr(mail, "authenticate_actor", let_in_first)
+            later = asyncio.create_task(request())
+            await asyncio.wait_for(after(let_in, end), 20)
+            response = await asyncio.wait_for(later, 20)
+        else:
+            later = asyncio.create_task(after(has_row, end))
+            response = await asyncio.wait_for(request(), 20)
+            await asyncio.wait_for(later, 20)
+    async with store() as db:
+        status = (await db.get_one(MailMessage, question.id)).request_status
+        checked = (await db.get_one(AgentTeamPreset, TEAM_ID)).supervisor_checked_at
+    if first == "the write":
+        assert response.status_code == 200, response.json()
+        assert status == "acknowledged" if write == "actor-ack" else checked is not None
+    else:
+        assert (response.status_code, response.json()["detail"]) == refusal
+        assert (status, checked) == ("answered", None)

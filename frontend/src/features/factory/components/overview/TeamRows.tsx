@@ -4,7 +4,7 @@ import type { AgentTeamPreset, AgentTeamSummary } from "@/types/agentTeams";
 import type { ReadState } from "../../reads";
 import { Section } from "../campaign/SectionShell";
 import { anchor } from "../styles";
-import { campaignProgress, campaignShown } from "./campaign";
+import { campaignCount, campaignProgress, campaignShown } from "./campaign";
 import { CampaignBar } from "./CampaignBar";
 import { FinishedCampaigns } from "./FinishedCampaigns";
 import type { CampaignHealthRead } from "./CampaignProgress";
@@ -13,12 +13,16 @@ import type { CampaignHealthRead } from "./CampaignProgress";
 // Needs you makes. Unknown is never shown as zero: a summary that is not read says so.
 function Progress({ summary, retrospective }: { summary: AgentTeamSummary; retrospective?: number }) {
   const campaign = summary.campaign;
-  if (!campaign || !campaignShown(campaign)) return <span className="text-sm text-muted-foreground">No active campaign</span>;
+  // #2683: a team with nothing to select says so here; it is often idle, so this comes before campaignShown.
+  if (!campaign || !campaignShown(campaign)) {
+    const idle = campaign?.backlog_note === "no_scope" ? campaignCount(campaign) : "No active campaign";
+    return <span className="text-sm text-muted-foreground">{idle}</span>;
+  }
   const { text, backlogUnknown } = campaignProgress(campaign);
   const closed = campaign.closed_without_delivery_count ?? 0;
   return (
     <div className="min-w-0 space-y-1">
-      <p className="text-sm">
+      <p className="text-sm wrap-anywhere">
         {retrospective === undefined ? text : <Link className={anchor} to={`/insights/retrospectives/${retrospective}`}>{text}</Link>}
         {backlogUnknown && <span className="ml-2 rounded border px-2 text-xs font-medium">backlog unknown</span>}
       </p>
