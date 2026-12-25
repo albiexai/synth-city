@@ -38,13 +38,16 @@ class _Round:
     complete: bool  # GitHub was asked for everything that was missing
 
 
-async def _unfinished(db: AsyncSession, scope_id: int, open_issues: Collection[int]) -> dict[int, bool]:
-    """The open issues and those with an unfinished work item, without the delivered ones. The value: has it started."""
+async def _unfinished(db: AsyncSession, scope_id: int, open_issues: Mapping[int, bool]) -> dict[int, bool]:
+    """The open issues and those with an unfinished work item. The value: has it started.
+
+    A delivered issue that merely stayed open is finished. A reopened one is not (rule 2a), and keeps its delivered row.
+    """
     rows = (await db.execute(select(
         GithubWorkItem.issue_number, GithubWorkItem.dispatch_status, GithubWorkItem.first_brief_at,
     ).where(GithubWorkItem.scope_id == scope_id, GithubWorkItem.milestone_replaced_at.is_(None)))).all()
     delivered = {row.issue_number for row in rows if is_done(row.dispatch_status)}
-    return dict.fromkeys(set(open_issues) - delivered, False) | {
+    return {number: False for number, reopened in open_issues.items() if reopened or number not in delivered} | {
         row.issue_number: row.first_brief_at is not None
         for row in rows if row.dispatch_status not in FINISHED_STATUSES}
 
@@ -107,8 +110,8 @@ class DependencyDisplay:
         self._last: dict[int, _Round] = {}
         self._turns: dict[int, IssueKey] = {}  # not those of the poll: a page never moves the turn of a waiting item
 
-    async def refresh(self, client, sessions, open_issues: Mapping[int, Collection[int]]) -> None:
-        """Decide for the unfinished issues of these scopes. ``open_issues``: of the last campaign reading."""
+    async def refresh(self, client, sessions, open_issues: Mapping[int, Mapping[int, bool]]) -> None:
+        """Decide for the unfinished issues of these scopes. ``open_issues``: by number, whether it was reopened."""
         for scope_id in sorted(open_issues):
             try:
                 async with sessions() as db:
@@ -135,7 +138,7 @@ class DependencyDisplay:
         spare = ROUND_REQUESTS if quota is None else quota.remaining - int(quota.limit * self._reserve)
         return RequestRoom(min(ROUND_REQUESTS, max(0, spare)))
 
-    async def _decide(self, db: AsyncSession, client, scope_id: int, open_issues: Collection[int]) -> None:
+    async def _decide(self, db: AsyncSession, client, scope_id: int, open_issues: Mapping[int, bool]) -> None:
         # Its start orders the rounds: new facts can change a decision while the links stay the same.
         started_at = self._clock().astimezone(timezone.utc).replace(tzinfo=None)
         scope = await db.get(TeamGithubScope, scope_id, populate_existing=True)

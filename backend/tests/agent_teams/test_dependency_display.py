@@ -45,10 +45,11 @@ class Campaign(GitHub):
         self.heads, self.issues, self.links = {"main": HEAD}, {}, {}
         self.links_fail, self.remaining, self.during, self.sessions = False, None, None, []
 
-    def add(self, number, *blockers, state="open"):
+    def add(self, number, *blockers, state="open", reason=None):
         """An issue, with the numbers of the issues that block it."""
-        self.issues[number] = _issue(number, state=state, html_url=f"https://github.com/Acme/App/issues/{number}",
-                                     issue_dependencies_summary={"total_blocked_by": len(blockers)})
+        self.issues[number] = _issue(
+            number, state=state, state_reason=reason, html_url=f"https://github.com/Acme/App/issues/{number}",
+            issue_dependencies_summary={"total_blocked_by": len(blockers)})
         self.links[number] = answer(number, *(
             node(each, repository={"databaseId": 1, "nameWithOwner": "Acme/App"}) for each in blockers))
 
@@ -224,10 +225,8 @@ async def test_older_decision_never_replaces_a_newer_one(factory):
 
 async def test_finished_work_has_no_decision(factory):
     scope = await factory.team()
-    for number in (1, 2, 4):
-        factory.github.add(number, 3)
-    factory.github.add(5, 3, state="closed")
-    factory.github.add(6, 3, state="closed")
+    for number in (1, 2, 4, 5, 6):
+        factory.github.add(number, 3, state="closed" if number > 4 else "open")
     await factory.item(scope, 2, "in_progress", first_brief_at=JANUARY)
     await factory.item(scope, 5, "escalated")  # closed on GitHub, but the factory still works on it
     await factory.item(scope, 6, "in_progress", milestone_replaced_at=JANUARY)
@@ -235,17 +234,19 @@ async def test_finished_work_has_no_decision(factory):
     assert await factory.decisions(scope) == {
         (scope, 1): WAITS, (scope, 2): [WAITS], (scope, 4): WAITS, (scope, 5): WAITS}
 
-    await factory.item(scope, 2, "completed")  # the issue is still open
+    await factory.item(scope, 2, "completed", first_brief_at=JANUARY)  # the issue is still open
+    factory.github.add(7, 3, reason="reopened")  # its row stays the delivered one
+    await factory.item(scope, 7, "completed", first_brief_at=JANUARY)
     await factory.item(scope, 5, "cancelled")
     factory.github.add(4, 3, state="closed")
     await factory.poll()
-    assert await factory.decisions(scope) == {(scope, 1): WAITS}
+    assert await factory.decisions(scope) == {(scope, 1): WAITS, (scope, 7): WAITS}
 
 
 async def test_unread_links_are_never_no_links(factory):
     scope = await factory.team()
     factory.github.add(1, 3)
-    await factory.job._display.refresh(factory.github.client, factory.store, {scope: {1}})
+    await factory.job._display.refresh(factory.github.client, factory.store, {scope: {1: False}})
     assert await factory.decisions(scope) == {}  # nobody has tried to read them
     factory.github.links_fail = True
     await factory.poll()
