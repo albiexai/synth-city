@@ -30,16 +30,29 @@ class Aliases:
     unresolved: frozenset[str]  # nobody can say whose they are; also the name itself while it has no number
 
 
-async def _names(db: AsyncSession) -> tuple[set[str], set[str], dict]:
-    """The names of current scopes, the names in delivery events, and what GitHub said about each name."""
-    scopes = await db.execute(select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name))
+async def _known(db: AsyncSession) -> dict:
+    """What GitHub said about each name."""
     # A v4.6.1 database does not have the table. A failed query would end the caller's transaction on PostgreSQL.
     known = (await db.execute(select(
         GithubRepositoryName.name, GithubRepositoryName.repository_id, GithubRepositoryName.conflict,
         GithubRepositoryName.checked_at))).all() if await db.run_sync(
             lambda session: inspect(session.connection()).has_table(GithubRepositoryName.__tablename__)) else ()
+    return {row.name: row for row in known}
+
+
+async def _names(db: AsyncSession) -> tuple[set[str], set[str], dict]:
+    """The names of current scopes, the names in delivery events, and what GitHub said about each name."""
+    scopes = await db.execute(select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name))
     return ({f"{owner}/{name}".lower() for owner, name in scopes},
-            {repository for repository, _ in await recorded_issues(db)}, {row.name: row for row in known})
+            {repository for repository, _ in await recorded_issues(db)}, await _known(db))
+
+
+async def checked_number(db: AsyncSession, repository: str) -> int | None:
+    """The number that GitHub gave for this name within the last hour. ``None``: ask, the name can have moved."""
+    row = (await _known(db)).get(repository.lower())
+    if row is None or row.conflict or row.checked_at <= datetime.utcnow() - _RECHECK:
+        return None
+    return row.repository_id
 
 
 async def aliases(db: AsyncSession, repository: str, repository_id: int | None) -> Aliases:

@@ -69,7 +69,7 @@ def test_each_reason_has_its_text(reason, started):
 
 
 def test_merge_without_a_verified_link_says_so():
-    unlinked = {**UNREAD_PULL, "link_unverified": True}
+    unlinked = {**UNREAD_PULL, "link_unverified": True, "unproven": "unreadable"}  # the missing link comes first
     for state, facts, text in (
             (OPEN, unlinked,
              "The merge of #5 cannot be proven: no verified link between the issue and its pull request"),
@@ -80,6 +80,25 @@ def test_merge_without_a_verified_link_says_so():
         assert info.text == info.blockers[0].text == text
     hidden = project(judge(SECRET, facts={4321: unlinked}), FULL, held=True)
     assert (hidden.reason, hidden.text) == ("merge_unproven", HIDDEN)
+
+
+@pytest.mark.parametrize("started", [False, True], ids=["held", "warning"])
+@pytest.mark.parametrize("records", [UNREAD_PULL, UNRESOLVED], ids=["merge", "repository"])
+@pytest.mark.parametrize("unproven, detail", [
+    ("unreadable", "the factory could not read it on GitHub"),
+    ("too_many_requests", "the check needs more requests than one round allows"),
+])
+def test_text_says_why_a_merge_is_not_proven(unproven, detail, records, started):
+    facts = {**records, "unproven": unproven}
+    evaluation = judge(issue(COMPLETED), facts={5: facts}, started=started)
+    assert from_json(to_json(evaluation)) == evaluation
+    info, plain = (project(each, FULL, held=not started) for each in (
+        evaluation, judge(issue(COMPLETED), facts={5: records}, started=started)))
+    assert info.text == info.blockers[0].text == f"{plain.text}: {detail}" and info.reason == plain.reason
+    # A reader who may not see the issue learns nothing more.
+    secret = replace(SECRET, state="closed", state_reason="COMPLETED")
+    hidden = project(judge(secret, facts={4321: facts}), FULL, held=True)
+    assert hidden.text == hidden.blockers[0].text == HIDDEN and not any(word in raw(hidden) for word in SECRETS)
 
 
 def test_nothing_to_say_without_an_undone_blocker():
