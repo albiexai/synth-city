@@ -9,6 +9,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
+from typing import TypeVar
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -26,6 +27,7 @@ from app.services.supervisor_sessions.chat_delivery import DeliveryProgress, Del
 from app.services.supervisor_sessions.chat_screen import CHAT_HARNESSES
 from app.services.supervisor_sessions.pane_hub import PaneHub, get_pane_hub
 
+_Result = TypeVar("_Result")
 logger = logging.getLogger(__name__)
 
 # Only a session that was started with these chat rules gets chat. The charter (CV-D1) will own this number.
@@ -85,7 +87,7 @@ async def _tell_nothing(*_) -> None:
     """The change is stored without its notice."""
 
 
-async def _to_the_end(work: Awaitable[bool]) -> bool:
+async def _to_the_end(work: Awaitable[_Result]) -> _Result:
     """Wait for the work also when this task is cancelled meanwhile, and then pass the cancellation on."""
     task, cancelled = asyncio.ensure_future(work), None
     while not task.done():
@@ -94,6 +96,8 @@ async def _to_the_end(work: Awaitable[bool]) -> bool:
         except asyncio.CancelledError as again:
             cancelled = again
     if cancelled:
+        if not task.cancelled():
+            task.exception()  # looked at, or asyncio logs it, and it can quote the text
         raise cancelled
     return task.result()
 
@@ -188,7 +192,9 @@ class ConversationWorker:
             else:
                 result = await hub.deliver_chat(
                     provider=session.provider, holder_ref=holder_ref, progress=progress,
-                    reserve=partial(self._reserve, message, session), recheck=partial(self._recheck, message, session))
+                    # A statement that is stopped in the middle keeps SQLite's write lock, and the end needs it.
+                    reserve=lambda: _to_the_end(self._reserve(message, session)),
+                    recheck=partial(self._recheck, message, session))
         except Exception as error:
             # Only the type. The error of a database can quote the text.
             logger.error("Chat message %s: its delivery failed (%s)", message.id, type(error).__name__)
