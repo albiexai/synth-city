@@ -173,6 +173,8 @@ async def apply_binding(db, preset_id: int, *, actor_id: int | None, grace_secon
     The check and the write are one atomic update (``_current_binding`` holds the version), so a removal and a
     rebinding of the same actor cannot be mistaken for the reviewed binding. Omitted: the write is not checked.
     """
+    from app.services.conversation.authority import cancel_for
+
     current = utc_datetime(now or datetime.now(timezone.utc))
     team = await _team(db, preset_id)
     if team is None:
@@ -221,6 +223,9 @@ async def apply_binding(db, preset_id: int, *, actor_id: int | None, grace_secon
         ))
     if actor_id != old_actor:
         access_revocation.recheck_after_commit(db)
+        # A failed launch only takes back the binding that it made a moment ago.
+        if old_actor is not None and reason != "supervisor_session_launch_failed":
+            await cancel_for(db, actor_id=old_actor, reason="team_lost", now=current.replace(tzinfo=None))
     return {"actor_id": actor_id, "grace_seconds": new_grace,
             "binding_version": team.supervisor_binding_version + 1}
 
