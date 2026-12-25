@@ -45,7 +45,10 @@ class RoundOver(Exception):
 
 @dataclass
 class RequestRoom:
-    """The requests that one scope can still send in this round. Each one is counted directly before it is sent."""
+    """The requests that one scope can still send in this round. Each one is counted directly before it is sent.
+
+    Make one for each round, and give it to ``read_target`` and to ``prove``. They have no allowance of their own.
+    """
 
     left: int = ROUND_REQUESTS
     ended: Literal["limit", "refused", "network"] | None = None
@@ -184,16 +187,15 @@ async def _read_number(github: _CountedClient, repository: str, token: str | Non
 
 
 async def read_target(
-    db: AsyncSession, client: GithubClient, scope: TeamGithubScope, *, base_ref: str | None = None,
-    room: RequestRoom | None = None,
+    db: AsyncSession, client: GithubClient, scope: TeamGithubScope, *, room: RequestRoom, base_ref: str | None = None,
 ) -> BaseTarget:
     """The branch from which the items of the scope start, and its head now. What could not be read is ``None``.
 
-    ``db`` must have no pending writes: this commits. Give the same ``room`` to ``prove``.
+    ``db`` must have no pending writes: this commits.
     """
     from app.services.github_verification_service import github_verification_service
 
-    github = _CountedClient(client, room or RequestRoom())
+    github = _CountedClient(client, room)
     repository, branch, head = f"{scope.repo_owner}/{scope.repo_name}", base_ref or scope.base_ref, None
     number = await checked_number(db, repository)
     await db.commit()
@@ -281,7 +283,7 @@ async def _prove_one(  # noqa: PLR0913
 
 async def prove(  # noqa: PLR0913
     db: AsyncSession, client: GithubClient, scope: TeamGithubScope, blockers: Collection[Blocker], target: BaseTarget,
-    *, store: bool = True, room: RequestRoom | None = None,
+    *, room: RequestRoom, store: bool = True,
 ) -> ProofRound:
     """Ask GitHub for what the rules do not know about these blockers. Give the result to ``load_facts``.
 
@@ -289,7 +291,7 @@ async def prove(  # noqa: PLR0913
     the next round, but not when it was the only one asked: then it needs more than a round, and others must come first.
     ``store=False`` writes nothing to the database.
     """
-    proofs, room = ProofRound({}, {}, {}), room or RequestRoom()
+    proofs = ProofRound({}, {}, {})
     github, scope_id = _CountedClient(client, room), scope.id
     links: dict[IssueKey, list[Blocker]] = defaultdict(list)
     for blocker in blockers:
