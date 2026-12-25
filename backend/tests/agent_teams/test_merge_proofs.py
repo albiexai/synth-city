@@ -177,9 +177,9 @@ async def test_target_has_the_exact_head_and_the_current_number(store, github, a
         assert (target.repository_id, target.branch, target.head_sha) == (expected, "main", HEAD)
         assert len(github.sent) == requests == facts.ROUND_REQUESTS - room.left
         github.branch = "other"  # an answer about another branch says nothing about this one
-        assert (await facts.read_target(db, github.client, scope)).head_sha is None
+        assert (await facts.read_target(db, github.client, scope, room=facts.RequestRoom())).head_sha is None
         github.tokens["acme/app"] = "nobody"
-        target = await facts.read_target(db, github.client, scope)
+        target = await facts.read_target(db, github.client, scope, room=facts.RequestRoom())
         # What could not be read is not known. A number that was checked lately stays.
         assert (target.repository_id, target.head_sha) == (APP if age == 59 else None, None)
         if number < 0:  # the limit also stops the second request of a redirect
@@ -216,8 +216,19 @@ async def test_missing_commit_of_a_merge_is_read(store, github):  # noqa: F811
     assert await play(github, scope_id, blocker()) == [DONE] and not asked(github, "pulls")
 
 
-async def test_moving_head_and_120_blockers_are_all_proven_in_turn(store, github):  # noqa: F811
-    numbers = range(100, 220)
+async def test_no_call_has_an_allowance_of_its_own(store, github):  # noqa: F811
+    async with store() as db:
+        scope = await db.get(TeamGithubScope, await _scope(store))
+        with pytest.raises(TypeError, match="'room'"):
+            await facts.read_target(db, github.client, scope)
+        with pytest.raises(TypeError, match="'room'"):
+            await facts.prove(db, github.client, scope, [], facts.BaseTarget("acme/app", APP, "main", HEAD))
+    assert not github.sent
+
+
+@pytest.mark.parametrize("number, compared", [(APP, 48), (-APP, 47)], ids=["direct", "redirected"])
+async def test_moving_head_and_120_blockers_are_all_proven_in_turn(store, github, number, compared):  # noqa: F811
+    github.numbers["acme/app"], numbers = number, range(100, 220)
     await _delivered(store, numbers)
     scope_id, blockers, proven = await _scope(store), [blocker(number) for number in numbers], []
     for turn in range(3):
@@ -225,7 +236,9 @@ async def test_moving_head_and_120_blockers_are_all_proven_in_turn(store, github
         results = await play(github, scope_id, *blockers)
         assert set(results) == {DONE, UNPROVEN}
         proven.append({number for number, result in zip(numbers, results, strict=True) if result == DONE})
-        assert len(proven[-1]) == 48 and len(github.sent) == 50  # the number and the head of the branch cost two
+        # The number, its redirect and the head of the branch count too. The first blocker without a turn is next.
+        assert len(proven[-1]) == len(asked(github, "compare")) == compared and len(github.sent) == 50
+        assert asked(github, "compare")[0].startswith(sha(100 + turn * compared))
     assert set.union(*proven) == set(numbers)
 
 
@@ -249,7 +262,8 @@ async def test_outcome_is_read_in_the_same_round(  # noqa: PLR0913
     assert await play(github, scope_id, done) == [expected] and asked(github, "pulls") == ["7"]
     assert {each.after_values["outcome"] for each in await _stored(store)} == {*before, *stored}
     async with store() as db:
-        target = await facts.read_target(db, github.client, await db.get(TeamGithubScope, scope_id))
+        scope = await db.get(TeamGithubScope, scope_id)
+        target = await facts.read_target(db, github.client, scope, room=facts.RequestRoom())
         later = (await facts.load_facts(db, [done], target))["acme/app", 40]
     # Another round knows a stored merge. A close must be read again each time.
     assert later.unresolved_pulls == (frozenset() if stored == ["merged"] else {7})
