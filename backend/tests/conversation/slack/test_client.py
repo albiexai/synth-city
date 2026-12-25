@@ -43,10 +43,12 @@ async def test_rate_limit_uses_retry_after(slack, answer, result):
     ({"ok": False, "error": "channel_not_found"}, Refused("channel_not_found")),
     ({"ok": False, "error": "words of <somebody>"}, Refused("slack_error")),
     ({"ok": False, "error": "fatal_error"}, Unclear()),
+    ({"ok": False, "error": "rate_limited"}, Retry(None)),
+    ({"ok": False, "error": "service_unavailable"}, Unclear()),
     ((503, "", {"ok": False, "error": "channel_not_found"}), Unclear()),
     ({"ok": True}, Unclear()),
     ((302, "Location: http://127.0.0.1:1/\r\n", ""), Unclear()),
-], ids=["known", "unknown", "partly", "server", "no-ts", "redirect"])
+], ids=["known", "unknown", "partly", "too-many", "unavailable", "server", "no-ts", "redirect"])
 async def test_other_answers_to_a_post(slack, answer, result):
     slack.answers["chat.postMessage"] = answer
     assert await slack.client().post_message("D1", "text", part_key="7:1") == result
