@@ -48,7 +48,7 @@ export function SessionHeader() {
         const response = await (everywhere ? revokeEverywhere : revokeSession)(ending, signal)
         ended = response.ok
         return response
-      })
+      }, everywhere)
       if (everywhere && ended) noteEndedEverywhere()
       const reason = ended ? null : everywhere ? 'everywhere_unconfirmed' : 'unconfirmed'
       if (status?.remembered_sessions) goAsNewPerson(reason ? `/sign-in?reason=${reason}` : '/sign-in', navigate)

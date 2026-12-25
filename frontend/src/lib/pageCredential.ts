@@ -25,7 +25,8 @@ const START = {
   // The session this page last read or used and that has not ended, only for the revocation. Null: there is none.
   // Undefined: the browser never let this page read it.
   lastSession: undefined as string | null | undefined,
-  answered: null as { session: string; ended: boolean } | null,  // The last sign-out. It counts also if the browser kept the entry.
+  // The last sign-out. It counts also if the browser kept the entry. `everywhere`: it asked for every session of the person.
+  answered: null as { session: string; ended: boolean; everywhere: boolean } | null,
   waiting: null as AbortController | null,  // A sign-in for all tabs that waits for the lock.
 }
 let my = { ...START }
@@ -295,11 +296,13 @@ export function clearKey(): boolean {
 }
 
 /** What the factory said about the session that this page last used. */
-export function sessionAnswered(session: string, ended: boolean): void {
-  my.answered = { session, ended }
+export function sessionAnswered(session: string, ended: boolean, everywhere = false): void {
+  my.answered = { session, ended, everywhere }
   if (ended) my.lastSession = null
   become(my.page)
 }
 export const signOutEnded = () => my.answered?.ended
+/** A blocked page repeats what the person asked for (#3016). */
+export const askedEverywhere = () => my.answered?.everywhere === true
 /** On a blocked page and before the first status: the session that a sign-out can still end at the factory. See `lastSession`. */
 export const sessionToRevoke = () => isBlocked() || my.offered === undefined ? my.lastSession : null
