@@ -2,6 +2,8 @@
 
 GitHub is a fake that has only reading methods.
 """
+import asyncio
+from datetime import datetime
 import hashlib
 import json
 import sqlite3
@@ -14,6 +16,9 @@ from app import upgrade_bootstrap as upgrade
 from app.cli import dependencies as cli
 from app.config import settings
 from app.services.github_client import GithubClientResponseError
+from tests.agent_teams.test_dependency_poll import (  # noqa: F401 - the fixtures of the gated poll
+    ISSUES, JANUARY, READY, host_has_enough_memory, no_discovered_panes, reason, store, team,
+)
 from tests.upgrade.test_upgrade_check import ITEM, SCOPE, TEAM, row, v461_schema  # noqa: F401 - a fixture
 from tests.upgrade.v461_fixture import BACKEND
 
@@ -115,6 +120,35 @@ def test_runs_on_a_v461_database(factory):
     assert github.files == sorted(path.name for path in factory.database.parent.iterdir()) == ["synth_city.db"]
 
 
+@pytest.mark.asyncio
+async def test_lists_what_the_first_poll_then_holds(team, tmp_path, monkeypatch, capsys):  # noqa: F811
+    """The check first, then the real round of the scheduler with its gate, on the same database and GitHub."""
+    monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{tmp_path}/names.db")
+    monkeypatch.setattr(settings, "github_token", "fake-token")
+    github = team.github
+    open_one, cancelled = github.blocker(40), github.blocker(42, "CLOSED", "NOT_PLANNED")
+    github.listed = {1: [open_one], 2: [], 3: [github.blocker(41, "CLOSED", "COMPLETED")], 4: [cancelled],
+                     5: [open_one], 7: [open_one], 8: [open_one], 9: [open_one]}
+    await team.add(4)
+    await team.add(5, first_brief_at=JANUARY)  # a new link stops nothing that has started
+    await team.add(6)  # its ready label was removed: the poll withdraws it
+    github.answers[f"{ISSUES}/6"] = github.issue(6, 1, labels=())  # one link
+    await team.add(7, dispatch_status="escalated")  # its issue changed since, so the poll tries it again
+    await team.add(8, dispatch_status="escalated", github_updated_at=datetime(2027, 1, 1))
+    github.answers[f"{ISSUES}/8"] = github.issue(8, labels=(READY,))
+    # A requested retry that waited for its workspace: the poll makes it waiting whatever its issue says.
+    await team.add(9, dispatch_status="escalated", github_updated_at=datetime(2027, 1, 1), retry_requested_at=JANUARY)
+    github.answers[f"{ISSUES}/9"] = github.issue(9, labels=(READY,))
+
+    assert await asyncio.to_thread(cli.main, ["before-upgrade", "--json"], client=github.client) == 1
+    listed = {entry["issue"]: entry["reason"] for entry in
+              json.loads(capsys.readouterr().out)["repositories"][0]["held"]}
+    rows = await team.poll()
+
+    assert listed == {number: reason(row) for number, row in rows.items() if row.dependency_hold}
+    assert listed == {1: "blocked", 4: "blocker_cancelled", 7: "blocked", 9: "blocked"}
+
+
 def test_disabled_team_is_checked(factory):
     github = FakeGithub({"o/r": {11: [], 12: [11]}, "o/s": {21: []}}, ready={"o/r": {12}, "o/s": {21}})
     code, report = factory(github, TEAM, SCOPE, OTHER_TEAM, OTHER_SCOPE)
@@ -158,9 +192,9 @@ def test_uncertain_items_are_listed(factory):
 
 
 def test_old_waiting_mark_holds_until_done(factory):
-    github = FakeGithub({"o/r": {9: [], 11: [], 12: [11], 14: []}}, ready={"o/r": {12}})
+    github = FakeGithub({"o/r": {9: [], 11: [], 12: [11], 14: []}}, ready={"o/r": set()})
     mark = json.dumps({"kind": "waiting", "dependency_issue_number": 9, "reason": "later", "audit_event_id": 1})
-    # Item 12 has started, so its new link stops nothing. Its mark does.
+    # Item 12 has started: the poll keeps it without its ready label, and its new link stops nothing. Its mark holds.
     started = pending(12, attention_disposition=mark, ack_received_at=ITEM[1]["created_at"])
     code, report = factory(github, TEAM, SCOPE, started, pending(14, dispatch_status="escalated", attention_disposition=mark))
     assert (code, held(report)) == (1, {12: ("Waiting for #9", True)})
