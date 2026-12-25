@@ -586,6 +586,23 @@ class GithubIssueLinks(Base):
     attempted_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
+class DependencyDisplayDecision(Base):
+    """#2693: what an unfinished issue waits for in one repository scope, for the pages. No start reads it.
+
+    ``evaluation`` also has the ``base_ref`` of the scope for which it was made. ``observed_at`` is the start of the
+    round that made it.
+    """
+
+    __tablename__ = "dependency_display_decisions"
+
+    scope_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("team_github_scopes.id", ondelete="CASCADE"), primary_key=True, autoincrement=False,
+    )
+    issue_number: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    evaluation: Mapped[dict] = mapped_column(JSON, nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
 class GithubRepositoryName(Base):
     """GitHub's number for a repository name (#2688). The number stays when the repository gets another name.
 
