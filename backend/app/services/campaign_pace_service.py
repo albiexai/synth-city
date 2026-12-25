@@ -10,10 +10,10 @@ from app.models.database import (
 )
 from app.models.schemas import MailMessageCreate
 from app.services import factory_audit_service as audit
-from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_mail_service import ActorCredentialChanged, agent_mail_service
 from app.services.campaign_pace_catalog import ANCHORS, Submission, figure_failures, quotable_figures
 from app.services.operations_health_service import record_uncovered_notice
-from app.services.supervisor_ownership import lock_owned_actor, teams_acting
+from app.services.supervisor_ownership import teams_acting
 
 logger = logging.getLogger(__name__)
 MAIL_KIND = "campaign_pace_summary"
@@ -222,7 +222,7 @@ def _raw_findings(findings):
                                   for figure in finding["figures"]]} for finding in findings]
 
 
-async def submit(db, request_id, request: Submission, *, session=None, actor_id=None, now=None):
+async def submit(db, request_id, request: Submission, *, session=None, actor_id=None, credential=None, now=None):
     now = now or _now()
     # The authentication dependencies may already have read the caller in this session.
     campaign_id = select(CampaignPaceRequest.campaign_id).where(
@@ -247,7 +247,11 @@ async def submit(db, request_id, request: Submission, *, session=None, actor_id=
     else:
         allowed = row.author_role == "supervisor" and actor_id is not None and actor_id == row.author_actor_id
         if allowed:
-            await lock_owned_actor(db, actor_id)
+            # The campaign row comes before the user, the session and the actor. No write takes it after one of them.
+            try:
+                await agent_mail_service.lock_actor_credential(db, actor_id, credential)
+            except ActorCredentialChanged:
+                raise PaceError("campaign_summary_wrong_author", 403) from None
             owned_teams = await teams_acting(db, actor_id)
             if owned_teams is not None:
                 preset = await _team(db, campaign)
