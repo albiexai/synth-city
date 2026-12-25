@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from functools import partial
 from hashlib import sha256
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -14,12 +16,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database import _run_sqlite_compat_migrations
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, FactoryUser, MailExternalActor, MailMessage, MailReceipt, UserSession,
+    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, GithubWorkItem, MailExternalActor, MailMessage,
+    MailReceipt, TeamGithubScope, UserSession,
 )
 from app.models.schemas import MailMessageCreate
 from app.services import external_agent_mail_service as external_mail
-from app.services import user_sessions
+from app.services import github_issue_difficulty_service as difficulty
+from app.services import operations_health_service, user_sessions
 from app.services.agent_mail_service import ActorCredential, agent_mail_service
+from app.services.github_client import github_client
 from app.services.team_directors_service import BROWSER_ACTOR_CAPACITY_RETIREMENT
 from app.services.user_sessions import USER_SESSION_HEADER, create_session, revoke_session
 from tests import auth_clients as callers
@@ -388,11 +393,13 @@ async def test_a_credential_that_ends_in_flight_writes_only_without_required_sig
 
 
 @pytest.mark.parametrize("name, wait", [
-    ("ack", "actor"), ("ack", "request"), ("actor-ack", "actor"), ("actor-ack", "request"), ("check-in", "actor")])
+    ("ack", "actor"), ("ack", "request"), ("actor-ack", "actor"), ("actor-ack", "request"), ("check-in", "actor"),
+    ("check-in", "last")])
 async def test_a_session_that_expires_in_a_lock_wait_writes_nothing(
     name, wait, session_maker, monkeypatch,  # noqa: F811
 ):
-    lock_actor, get = agent_mail_service._lock_actor, AsyncSession.get
+    lock_actor, get, flush = agent_mail_service._lock_actor, AsyncSession.get, AsyncSession.flush
+    resolve = operations_health_service.resolve_uncovered_notices
 
     def expire():
         monkeypatch.setattr(user_sessions, "_utc_now", lambda: datetime.utcnow() + timedelta(days=8))
@@ -408,16 +415,124 @@ async def test_a_session_that_expires_in_a_lock_wait_writes_nothing(
             expire()
         return row
 
+    async def waited_for_the_last_write(db, *args):
+        await flush(db, *args)
+        expire()
+
+    async def after_the_team_row(*args, **options):
+        await resolve(*args, **options)
+        monkeypatch.setattr(AsyncSession, "flush", waited_for_the_last_write)
+
     async with open_tab(session_maker) as tab:
         await supervise(tab)
         before = await written(tab, answered=True)
         if wait == "actor":
             monkeypatch.setattr(agent_mail_service, "_lock_actor", waited_for_the_actor)
+        elif wait == "last":
+            monkeypatch.setattr(operations_health_service, "resolve_uncovered_notices", after_the_team_row)
         else:
             monkeypatch.setattr(AsyncSession, "get", waited_for_the_request)
         response = await write(tab, name)
         assert (response.status_code, response.json()) == REFUSALS[name]
         assert await written(tab) == before
+
+
+async def triage(tab, monkeypatch):
+    """An issue of the tab's team in triage, on a GitHub that runs ``remote.during[step]`` in the step's request."""
+    async with tab.sessions.begin() as db:
+        (await db.get_one(AgentTeamPreset, TEAM_ID)).autonomy_enabled = True
+        scope = TeamGithubScope(preset_id=TEAM_ID, repo_owner="o", repo_name="r", repo_path="/fixture",
+                                github_auth_mode="ambient")
+        db.add(scope)
+        await db.flush()
+        item = GithubWorkItem(scope_id=scope.id, issue_number=5, issue_title="Fixture", dispatch_status="dispatched",
+                              issue_url="https://github.com/o/r/issues/5", github_updated_at=datetime.utcnow())
+        db.add(item)
+    remote = SimpleNamespace(labels={"difficulty:low"}, during={}, item_id=item.id)
+
+    async def get_issue(*_, **__):
+        await remote.during.pop("read", AsyncMock())()
+        return {"state": "open", "labels": [{"name": label} for label in remote.labels]}
+
+    async def set_labels(*_, previous, requested, **__):
+        remote.labels = remote.labels - previous | {requested}
+        await remote.during.pop("write", AsyncMock())()
+
+    monkeypatch.setattr(github_client, "get_issue", get_issue)
+    monkeypatch.setattr(github_client, "update_issue_difficulty_labels", set_labels)
+    return remote
+
+
+@pytest.mark.parametrize("change, step, required", [
+    *(("session", step, required) for step in ("entry", "read", "write") for required in (True, False)),
+    ("expiry", "entry", True), ("expiry", "read", True), ("expiry", "write", True),
+    ("revoke", "write", True), ("rotate", "entry", True), ("rotate", "write", True)])
+async def test_a_difficulty_change_stops_when_its_credential_ends(
+    change, step, required, session_maker, monkeypatch,  # noqa: F811
+):
+    """GitHub keeps a label that it already has, so an end during that request makes the result uncertain."""
+    for name, value in {
+        "github_oauth_client_id": "synthetic-client", "github_oauth_client_secret": "synthetic-secret",
+        "operator_token": "synthetic-key", "synth_city_public_url": "https://factory.invalid",
+        "mail_capability_tokens_required": True, "signin_required": required,
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+    let_in, lock_actor, lock_repository = (
+        service.authenticate_actor, agent_mail_service.lock_actor_credential, difficulty._lock_repository)
+    locks = []
+
+    async def expired_in_the_last_wait(*args):
+        locks.append("repository")
+        locked = await lock_repository(*args)
+        if change == "expiry" and len(locks) == {"entry": 2, "read": 4, "write": 6}[step]:
+            monkeypatch.setattr(user_sessions, "_utc_now", lambda: datetime.utcnow() + timedelta(days=8))
+        return locked
+
+    async def lock_the_actor(*args):
+        locks.append("actor")
+        await lock_actor(*args)
+
+    async with open_tab(session_maker, "github") as tab:
+        await supervise(tab)
+        remote = await triage(tab, monkeypatch)
+
+        async def end():  # On its own connection, so the request holds no write lock here.
+            if change == "session":
+                await tab.session()
+            elif change != "expiry":
+                assert (await tab.person.post(f"{MAIL}/actors/{tab.id}/{change}")).status_code == 200
+
+        async def ended_after_the_entry_check(*args, **options):
+            actor = await let_in(*args, **options)
+            await end()
+            return actor
+
+        if step == "entry":
+            monkeypatch.setattr(service, "authenticate_actor", ended_after_the_entry_check)
+        else:
+            remote.during[step] = end
+        monkeypatch.setattr(difficulty, "_lock_repository", expired_in_the_last_wait)
+        monkeypatch.setattr(agent_mail_service, "lock_actor_credential", lock_the_actor)
+        response = await tab.mail(
+            "PUT", f"{MAIL}/work-items/{remote.item_id}/difficulty", json={"difficulty": "high"})
+        async with session_maker() as db:
+            proof = (await db.get_one(GithubWorkItem, remote.item_id)).issue_difficulty_provenance
+            outcomes = (await db.scalars(select(FactoryAuditEvent.action_outcome).where(
+                FactoryAuditEvent.event_kind == "issue_difficulty_changed"))).all()
+    if not required:  # as in v4.6
+        assert (response.status_code, remote.labels, outcomes) == (200, {"difficulty:high"}, ["applied"])
+        assert proof["source"] == "supervisor" and "actor" not in locks
+        return
+    if step == "write":
+        assert (response.status_code, response.json()) == (502, {"detail": "difficulty_write_uncertain"})
+        assert (remote.labels, proof, outcomes) == ({"difficulty:high"}, None, ["uncertain"])
+    else:
+        assert (response.status_code, response.json()) == (403, {"detail": "supervisor_actor_not_bound"})
+        assert (remote.labels, proof, outcomes) == ({"difficulty:low"}, None, [])
+    # A send locks its actor before the issue's scope, so the other order could deadlock on PostgreSQL.
+    assert locks[0] == "actor"
+    if step == "write":  # The refusal rolls back, so the record takes the repository again.
+        assert locks == ["actor", "repository"] * 3 + ["repository"] * (change == "expiry")
 
 
 async def test_a_rotation_refuses_one_running_request_of_a_pane(
