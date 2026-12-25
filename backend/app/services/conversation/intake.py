@@ -71,6 +71,11 @@ async def _known(db: AsyncSession, event: InboundEvent) -> ConversationMessage |
         **_chat(event), external_message_id=event.external_message_id).execution_options(populate_existing=True))
 
 
+def _original_never_came(message: ConversationMessage) -> bool:
+    """``changed`` stored this row. A message that was accepted keeps its text, and a refused one has another reason."""
+    return message.state == "failed" and message.state_reason in ("edited", "deleted") and message.body is None
+
+
 async def _link_of_sender(db: AsyncSession, event: InboundEvent) -> ConversationLink | None:
     """The live link of this chat, if this person made it. A channel can name the same person by either id."""
     link = await db.scalar(select(ConversationLink).filter_by(**_chat(event)).where(
@@ -136,7 +141,11 @@ async def _refusal(db: AsyncSession, link: ConversationLink, event: InboundEvent
 
 
 async def _receive(db: AsyncSession, event: InboundEvent, now: datetime) -> tuple[IntakeResult, int | None]:
-    if await _known(db, event) is not None:
+    known = await _known(db, event)
+    if known is not None:
+        if _original_never_came(known) and is_code_text(event.text or ""):
+            # As for an edit: the code never links and counts no attempt, but it can be cancelled.
+            await redeem_code(db, **asdict(replace(event, edited=True)), now=now)
         return "repeated", None
     link = await _link_of_sender(db, event)
     if is_code_text(event.text or ""):
@@ -186,7 +195,8 @@ async def _change(db: AsyncSession, event: InboundEvent, change: Change, now: da
     if event.edited and is_code_text(event.text or ""):
         await redeem_code(db, **asdict(event), now=now)  # an edited code never links, but it can be cancelled
         if await _works(db, link):
-            await notify(db, message, "code_not_sent", now=now)
+            # The message can belong to an older link of this chat. Nothing is sent on that one.
+            await notify(db, message, "code_not_sent", link=link, now=now)
     return actor_id
 
 
