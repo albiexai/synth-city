@@ -16,6 +16,7 @@ from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, GithubOwnerObservationPause, GithubWorkItem, MailAgentSession, MailMessage,
     MailReceipt, MailTeamMember, MailWakeAttempt, TeamGithubScope,
 )
+from app.services import agent_mail_service as agent_mail_module
 from app.services import unsent_prompt_service as unsent
 from app.services.agent_mail_service import INBOX_CHECK_PROMPT, agent_mail_service
 from app.utils import peer_process
@@ -32,7 +33,8 @@ class Pane:
         self.typed, self.swallow, self.busy = "", True, False
         self.identity, self.start = "%8|41000", "27"
         self.enters = self.typings = self.lookups = self.captures = 0
-        self.on_lookup = self.on_enter = None
+        self.on_lookup = self.on_enter = self.on_capture = self.on_typing = None
+        self.elapsed = 0  # seconds on the fake monotonic clock of the wake and its follow-up
         self.generations_at_typing = []
         monkeypatch.setattr(subprocess, "run", self.run)
         monkeypatch.setattr(peer_process, "pane_is_alive",
@@ -48,12 +50,16 @@ class Pane:
             shown = self.identity + "\n"
         elif args[1] == "capture-pane":
             self.captures += 1
+            if self.on_capture:
+                self.on_capture(self.captures)
             rule = "─" * 40
             shown = f"{'* Working (esc to interrupt)' if self.busy else ''}\n{rule}\n❯ {self.typed}\n{rule}\n"
         elif "-l" in args:
             self.generations_at_typing.append(agent_mail_service.wake_generation("%8"))
             self.typed += args[-1]
             self.typings += 1
+            if self.on_typing:
+                self.on_typing()
         elif args[-1] == "Enter":
             self.enters += 1
             if not self.swallow:
@@ -94,8 +100,11 @@ async def world(db, monkeypatch):
         scheduled.append((wake, session_factory))
 
     monkeypatch.setattr(unsent, "follow_up_wake", record)
+    pane = Pane(monkeypatch)
+    monkeypatch.setattr(agent_mail_module, "time",
+                        SimpleNamespace(monotonic=lambda: pane.elapsed, sleep=lambda seconds: None))
     return SimpleNamespace(db=db, preset=preset, slot=slot, member=member, mcp=mcp, observed=observed, receipt=receipt,
-                           pane=Pane(monkeypatch), scheduled=scheduled)
+                           pane=pane, scheduled=scheduled)
 
 
 async def wake(world, **options):
@@ -110,16 +119,19 @@ async def follow_up(world):
 
     async def sleep(seconds):
         slept.append(seconds)
+        world.pane.elapsed += seconds
 
-    return await FOLLOW_UP(sent, session_factory=session_factory, sleep=sleep), slept
+    pressed = await FOLLOW_UP(sent, session_factory=session_factory, sleep=sleep, clock=lambda: world.pane.elapsed)
+    return pressed, slept
 
 
 async def test_text_left_in_box_gets_one_enter(world):
+    world.pane.on_typing = lambda: setattr(world.pane, "elapsed", 3)  # the wake's Enter comes 3 seconds in
     await wake(world)
 
     pressed, slept = await follow_up(world)
 
-    assert pressed is True and slept == [2]
+    assert pressed is True and slept == [2]  # timed from that Enter
     assert (world.pane.enters, world.pane.typings) == (2, 1)  # the wake's Enter and one more; nothing typed again
 
 
@@ -182,8 +194,57 @@ async def test_stops_after_three_checks(world):
 
     pressed, slept = await follow_up(world)
 
-    assert pressed is False and slept == [2, 3, 10]  # 2, 5 and 15 seconds after the wake
+    assert pressed is False and slept == [2, 3, 9]  # 2, 5 and 14 seconds after the wake
     assert (world.pane.captures, world.pane.enters) == (3, 1)
+
+
+async def test_a_slow_check_does_not_move_the_later_ones(world):
+    await wake(world)
+    world.pane.busy = True
+    world.pane.on_capture = lambda count: setattr(world.pane, "elapsed", world.pane.elapsed + 4)
+
+    _, slept = await follow_up(world)
+
+    assert slept == [2, 0, 4]  # the checks start at 2, 6 (due at 5, the first ended at 6) and 14 seconds
+
+
+@pytest.mark.parametrize("capture_seconds,presses", [(0.5, True), (1, False)], ids=["ends-at-15", "ends-at-16"])
+async def test_no_enter_later_than_15_seconds(world, capture_seconds, presses):
+    await wake(world)
+    world.pane.busy = True
+
+    def capture(count):
+        if count >= 3:  # the two captures of the third check, which starts at 14 seconds
+            world.pane.busy = False
+            world.pane.elapsed += capture_seconds
+
+    world.pane.on_capture = capture
+
+    pressed, _ = await follow_up(world)
+
+    assert pressed is presses and world.pane.enters == (2 if presses else 1)
+
+
+@pytest.mark.parametrize("times_out", ["the Enter", "the first capture"])
+async def test_a_timeout_never_leads_to_a_second_enter(world, times_out):
+    def timeout(count=1):
+        if count == 1:
+            raise subprocess.TimeoutExpired("tmux", 5)
+
+    await wake(world)
+    if times_out == "the Enter":
+        world.pane.on_enter = timeout  # tmux got the Enter and the call still failed
+    else:
+        world.pane.on_capture = timeout  # nothing was sent, so the next check still may
+
+    pressed, slept = await follow_up(world)
+
+    [attempt] = (await world.db.scalars(select(MailWakeAttempt).execution_options(populate_existing=True))).all()
+    assert world.pane.enters == 2  # the wake's and one more, never a third
+    if times_out == "the Enter":
+        assert pressed is False and slept == [2] and attempt.resubmitted_at is None
+    else:
+        assert pressed is True and slept == [2, 3] and attempt.resubmitted_at is not None
 
 
 @pytest.mark.parametrize("second", ["ordinary", "guarded"])
