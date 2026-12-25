@@ -1,6 +1,9 @@
 package main
 
 import (
+	"io"
+	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,4 +44,19 @@ func TestCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	check([]string{"run"}, 1, "", "mode 0755")
+}
+
+// net/http quotes received bytes in the standard log, which slog uses too.
+func TestStandardLogIsDiscarded(t *testing.T) {
+	var written strings.Builder
+	before := log.Writer()
+	t.Cleanup(func() { log.SetOutput(before) })
+	log.SetOutput(&written)
+
+	run([]string{"version"}, func(string) string { return "" }, "", io.Discard, io.Discard)
+	log.Printf("zebra-marker")
+	slog.Error("zebra-marker")
+	if written.Len() != 0 {
+		t.Errorf("the standard log wrote %q", written.String())
+	}
 }
