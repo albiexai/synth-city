@@ -7,9 +7,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import update
 
-from app.models.database import (
-    AgentTeamPreset, Campaign, CampaignSnapshot, GithubWorkItem, TeamGithubScope,
-)
+from app.models.database import AgentTeamPreset, Campaign, CampaignSnapshot, GithubWorkItem, TeamGithubScope
 from app.models.schemas import FactoryMetricSample
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
@@ -108,7 +106,6 @@ async def test_work_page_answers_when_github_is_down(client, factory_store, gith
         await read(factory_store, one=[1, 2])
 
     body = await page(client, ids)
-
     campaign = body["campaign"]
     assert numbers(body["items"]) == [1, 9] and campaign["in_scope"] is None
     if read_one:
@@ -173,7 +170,6 @@ async def test_finished_campaign_keeps_its_own_reading(client, factory_store):
     await read(factory_store, at=END + timedelta(days=1), one=[1, 2, 3, 4])
 
     body = await page(client, ids)
-
     campaign = body["campaign"]
     assert (campaign["in_scope"], campaign["observed_at"]) == (2, "2026-09-02T12:00:00Z")
     assert numbers(body["items"]) == [1] and numbers(campaign["not_started"]) == [2]
