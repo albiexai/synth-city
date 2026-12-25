@@ -77,7 +77,7 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
     from app.services.dependency_rules import evaluate
     from app.services.github_client import GithubClientResponseError
     from app.services.github_watcher_service import (
-        _blocked_admission_numbers, matches_milestone_route, milestone_routes)
+        _blocked_admission_numbers, _load_milestone_deferrals, _parse_gh_ts, matches_milestone_route, milestone_routes)
     from app.services.github_work_item_disposition_service import disposition_kind
     from app.services.issue_links_service import blocker_from, read_links, total_blocked_by
     from app.services.ready_list_service import read_ready_list
@@ -102,7 +102,12 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
 
     ready = await read_ready_list(client, scope, absent=absent)
     routes = await milestone_routes(db, scope)
-    new = set(ready.listed) - current.keys()
+    # An issue that was deferred to another milestone and came back gets a new item beside its cancelled one.
+    deferrals = await _load_milestone_deferrals(db, scope, ready.listed.keys())
+    returned = {number for number, deferral in deferrals.items()
+                if number in ready.listed and number in current and deferral.current_item_id == current[number].id
+                and _parse_gh_ts(ready.listed[number]["updated_at"]) >= deferral.latest_updated_at}
+    new = set(ready.listed) - (current.keys() - returned)
     new -= await _blocked_admission_numbers(db, scope, new)
     new = {number for number in new
            if matches_milestone_route(routes, scope.preset_id, milestone_title(ready.listed[number]))}
@@ -139,7 +144,8 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
     held = []
     reader = Reader(frozenset(blocker.repository for blocker in blockers))  # the operator sees every repository
     for number in judged:
-        row, mark = current.get(number), marks.get(number)
+        # A new item has no history: an older cancelled item of its issue says nothing about it.
+        row, mark = (current[number], marks.get(number)) if number in pending else (None, None)
         evaluation = evaluate(
             (repository, number), target, links[number], mark and marked.get(mark["dependency_issue_number"]), facts,
             started=row is not None and started.get(row.id, "started") != "not_started",
