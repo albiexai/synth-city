@@ -10,7 +10,9 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
 
-from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkItem, GithubWorkspace, TeamGithubScope
+from app.models.database import (
+    AgentTeamPreset, AgentTeamSlot, GithubRepositoryName, GithubWorkItem, GithubWorkspace, TeamGithubScope,
+)
 from app.services import github_coordination_service
 from app.services.dependency_hold_service import load_waiting, release_held
 from app.services.dependency_rules import from_json
@@ -351,6 +353,20 @@ async def test_status_note_hides_a_blocker_in_another_repository(factory, later_
     factory.github.listed = {1: []}
 
     assert (await factory.poll(item)).status_note == later_note
+
+
+@pytest.mark.parametrize("conflict", [True, False], ids=["recorded", "not-yet-recorded"])
+async def test_status_note_hides_a_repository_that_took_over_the_name(factory, conflict):
+    """The scope and the blocker have the same name and number now, but the items are perhaps of the old repository.
+
+    The stored number is older than an hour, so the round asks GitHub for the number of the scope's name.
+    """
+    async with factory.store.begin() as db:
+        db.add(GithubRepositoryName(name="acme/app", repository_id=999, conflict=conflict, checked_at=JANUARY))
+    item = await factory.reserve()
+    factory.github.listed = {1: [factory.blocker(40)]}
+    row = await factory.poll(item)
+    assert row.status_note == "Waiting for an issue in another repository" and is_released(row)
 
 
 async def test_one_round_has_one_request_limit(factory):
