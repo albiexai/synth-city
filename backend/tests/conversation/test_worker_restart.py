@@ -22,15 +22,16 @@ DELIVERED, ABANDONED = ("delivered", None), ("may_not_have_arrived", None, MAYBE
 AGE = timedelta(seconds=15)
 
 
-def reservation(number, kind="chat", at=NOW):
-    return SupervisorWriterReservation(id=number, supervisor_session_id=number, holder_kind=kind,
-                                       holder_ref=f"{kind}-{number}", acquired_at=at, heartbeat_at=at)
+def reservation(session_id, kind="chat", at=NOW):
+    return SupervisorWriterReservation(supervisor_session_id=session_id, holder_kind=kind, holder_ref=f"{kind}-seeded",
+                                       acquired_at=at, heartbeat_at=at)
 
 
 async def released(desk) -> dict:
+    """The reason for each session, None while its reservation is live."""
     row = SupervisorWriterReservation
     async with desk.sessions() as db:
-        return dict((await db.execute(select(row.id, row.release_reason).order_by(row.id))).all())
+        return dict((await db.execute(select(row.supervisor_session_id, row.release_reason))).all())
 
 
 async def abandon(desk, *, at=NOW) -> int:
