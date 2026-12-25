@@ -1,6 +1,9 @@
-import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { CampaignProgress } from '../src/features/factory/components/overview/CampaignProgress'
 import { OverviewPage } from '../src/features/factory/pages/OverviewPage'
+import { WorkPage } from '../src/features/factory/pages/WorkPage'
 import { resetFactoryReads } from '../src/features/factory/reads'
 import type { AgentTeamPreset, AgentTeamSummary, TeamCampaignSummary } from '../src/types/agentTeams'
 import overview from './fixtures/factory/v1-p04/overview.json'
@@ -13,6 +16,7 @@ vi.mock('../src/features/agent-teams/WorkPublicationPanel', () => ({ WorkPublica
 beforeEach(() => resetFactoryReads())
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
 })
 
@@ -682,6 +686,125 @@ describe('team rows', () => { // invariant
     expect(rows[0]).toHaveTextContent('6 of 12 done · 2 under way')
     expect(rows[0]).toHaveTextContent('May be out of date')
     expect(rows[1]).not.toHaveTextContent('out of date')
+  })
+})
+
+// #2683: the exact count and its notes. The card and the row word them as one.
+type Exact = Partial<TeamCampaignSummary>
+const at = (day: number) => new Date(2026, 9, day, 10, 42).toISOString()
+const clock = (day: number, date: boolean) => new Date(at(day)).toLocaleString(undefined,
+  { ...(date ? { month: 'short', day: 'numeric' } as const : {}), hour: '2-digit', minute: '2-digit' })
+const read = (repository: string, over: object = {}) =>
+  ({ scope_id: 1, repository, state: 'read' as const, observed_at: at(12), ...over })
+const five = { done: 12, under_way: 2, attention: 0, held_or_queued: 3, not_started: 23, total: 40 }
+const exact = (over: Exact = {}): TeamCampaignSummary => ({
+  ...emptyCampaign, campaign_status: 'active', done_count: 12, in_scope_count: 40, under_way_count: 2,
+  queued_count: 3, not_started_count: 23, counts: five, backlog_note: null, backlog_repositories: [read('o/web')],
+  backlog_observed_at: at(12), backlog_stale: false, ...over,
+})
+const unread: Exact = { backlog_state: 'backlog unavailable', in_scope_count: null, not_started_count: null }
+const noCount: Exact = { ...unread, counts: null, backlog_observed_at: null, backlog_repositories: [] }
+const gone = (observed_at: string | null) =>
+  read('o/web', { state: 'not_found', missing: "milestone 'v4.7'", observed_at })
+
+// The row is on the Overview and the card is on the team page: both are drawn here from one summary.
+async function openTeam(campaign: TeamCampaignSummary) {
+  const team = preset(1, 'crew', true)
+  serve({ presets: [team], summaries: { 1: summary({ campaign }) }, overview: overviewWith({}) })
+  await open()
+  render(<MemoryRouter><CampaignProgress presets={[team]} summaries={[summary({ campaign })]} /></MemoryRouter>)
+  const section = screen.getByRole('heading', { name: 'Teams at a glance' }).closest('section')!
+  return { row: within(section).getByRole('listitem'), card: screen.queryByRole('article', { name: /^Progress:/ }) }
+}
+
+describe('the campaign count', () => { // invariant
+  it.each<[string, Exact, () => string]>([
+    ['all read', {}, () => '12 of 40 done'],
+    ['old, read today', { backlog_stale: true }, () => `12 of 40 done, as of ${clock(12, false)}`],
+    ['old, read on another day', { backlog_stale: true, backlog_observed_at: at(10) },
+      () => `12 of 40 done, as of ${clock(10, true)}`],
+    ['one repository unread', { ...unread, backlog_note: 'partial',
+      backlog_repositories: [read('o/web'), read('owner/name', { state: 'unread', observed_at: null })] },
+      () => '12 of 40 done, without owner/name'],
+    ['unmatched deliveries', { uncertain_closed_count: 3 }, () => '12 of 40 done · 3 closed issues could not be matched'],
+    ['one unmatched delivery', { uncertain_closed_count: 1 }, () => '12 of 40 done · 1 closed issue could not be matched'],
+    ['never read', { ...noCount, backlog_note: 'reading' }, () => 'Reading the backlog'],
+    ['nothing to select', { ...noCount, backlog_note: 'no_scope' }, () => 'No campaign scope set'],
+    ['not found', { backlog_note: 'not_found', backlog_repositories: [gone(at(12))] },
+      () => `12 of 40 done, as of ${clock(12, false)} · milestone 'v4.7' no longer exists`],
+    ['not found and never read', { ...noCount, backlog_note: 'not_found', backlog_repositories: [gone(null)] },
+      () => "Milestone 'v4.7' no longer exists"],
+    ['too large', { backlog_note: 'too_large' },
+      () => 'This campaign has more than 1,000 issues. The count is not complete'],
+    ['failed and never read', { ...noCount, backlog_note: 'failed' }, () => 'The backlog could not be read'],
+  ])('words %s the same on the card and the row', async (_facts, over, words) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(2026, 9, 12, 12, 0))
+    const { row, card } = await openTeam(exact(over))
+    expect(within(card!).getByText(words())).toBeInTheDocument()
+    expect(within(row).getByText(`${words()} · 2 under way`)).toBeInTheDocument()
+    expect(document.body.innerHTML).not.toMatch(/backlog unknown|The backlog cannot be read|Backlog as of/)
+  })
+
+  it('says on the row of an idle team that no scope is set, and shows no card', async () => {
+    const { row, card } = await openTeam({ ...emptyCampaign, ...noCount, backlog_note: 'no_scope' })
+    expect(row).toHaveTextContent('No campaign scope set')
+    expect(row).not.toHaveTextContent('No active campaign')
+    expect(card).toBeNull()
+  })
+
+  it('keeps the texts of a controller that sends no new field', async () => {
+    const old: TeamCampaignSummary = { ...emptyCampaign, done_count: 6, under_way_count: 2, queued_count: 1,
+      not_started_count: 3, backlog_stale: true, backlog_observed_at: at(12) }
+    const known = await openTeam(old)
+    expect(known.row).toHaveTextContent('6 of 12 done · 2 under way')
+    expect(known.card).toHaveTextContent('6 of 12 done')
+    expect(known.card).toHaveTextContent('Backlog as of')
+    cleanup()
+    resetFactoryReads()
+    const unknown = await openTeam({ ...old, ...unread })
+    expect(unknown.row).toHaveTextContent('6 of 9 known items done · 2 under way')
+    expect(unknown.row).toHaveTextContent('backlog unknown')
+    expect(unknown.card).toHaveTextContent('6 of 9 known items done')
+    expect(unknown.card).toHaveTextContent('The backlog cannot be read')
+  })
+
+  it('draws the bar from the counts, so that its parts add up to the total', async () => {
+    const counts = { done: 12, under_way: 2, attention: 1, held_or_queued: 3, not_started: 22, total: 40 }
+    // The older fields also count work of a repository that was not read. The bar does not.
+    const widths = (bar: HTMLElement) => [...bar.children].map((part) => (part as HTMLElement).style.width)
+    const all = await openTeam(exact({ counts, done_count: 15 }))
+    for (const bar of [within(all.row).getByRole('img'), within(all.card!).getByRole('img')]) {
+      expect(widths(bar)).toEqual(['30%', '5%', '2.5%', '62.5%'])
+      expect(bar).toHaveAccessibleName('12 done, 2 under way, 1 need attention, 25 still to do, backlog known')
+      expect(within(bar).queryByTestId('unknown-remainder')).toBeNull()
+    }
+    cleanup()
+    resetFactoryReads()
+    const part = await openTeam(exact({ counts, done_count: 15, ...unread, backlog_note: 'partial' }))
+    const bar = within(part.row).getByRole('img')
+    expect(widths(bar).slice(0, 4)).toEqual(['24%', '4%', '2%', '50%'])
+    expect(within(bar).getByTestId('unknown-remainder')).toBeInTheDocument()
+    expect(bar).toHaveAccessibleName('12 done, 2 under way, 1 need attention, 25 still to do, count not complete')
+  })
+
+  it('gives the card, the row and the Work page one text from one set of facts', async () => {
+    const facts = { backlog_note: 'partial' as const, uncertain_closed_count: 2,
+      backlog_repositories: [read('o/web'), read('o/app', { state: 'unread', observed_at: null })] }
+    const words = '12 of 40 done, without o/app · 2 closed issues could not be matched'
+    const { row, card } = await openTeam(exact({ ...unread, ...facts }))
+    expect(within(card!).getByText(words)).toBeInTheDocument()
+    expect(within(row).getByText(`${words} · 2 under way`)).toBeInTheDocument()
+    cleanup()
+    resetFactoryReads()
+    const campaign = { id: 1, selector: 'milestone:v4.7', in_scope: null, done: 12, counts: five,
+      note: facts.backlog_note, repositories: facts.backlog_repositories, uncertain_closed_count: 2,
+      observed_at: at(12) }
+    fixtureFetch(() => jsonResponse({ ...work.empty.response, campaign }))
+    renderRoute(<WorkPage />, '/work?category=all')
+    await settle()
+    expect(screen.getByText(words)).toBeInTheDocument()
+    expect(screen.queryByText('Campaign total unavailable.')).not.toBeInTheDocument()
   })
 })
 

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import ConversationLink, ConversationLinkCode, ConversationMessage, MailExternalActor
 from app.services.conversation import limits
+from app.services.conversation.authority import cancel_for
 from app.services.conversation.store import READABLE_ALPHABET, add_message
 from app.services.factory_audit_service import record_event
 from app.services.supervisor_ownership import teams_acting
@@ -112,7 +113,9 @@ async def redeem_code(
         return None
     await serialize_policy_write(db)
     chat = {"channel": channel, "account_key": account_key, "chat_key": chat_key}
-    if await db.scalar(select(ConversationMessage.id).filter_by(**chat, external_message_id=external_message_id)):
+    # An edit has the id of its original. It never links, but its code can be cancelled below.
+    if not edited and await db.scalar(
+            select(ConversationMessage.id).filter_by(**chat, external_message_id=external_message_id)):
         return None  # the channel repeats an event
 
     old = (await db.execute(select(
@@ -167,4 +170,17 @@ async def remove_link(db: AsyncSession, link_id: int, *, reason: str, now: datet
     if len(left) == 1:
         await db.execute(update(ConversationLink).where(ConversationLink.id == left[0]).values(
             receives_unprompted=True))
+    await cancel_for(db, link_id=link_id, reason=reason if reason == "user_removed" else "link_removed", now=now)
     await _record(db, "removed", removed.channel, removed.actor_id, recording_actor, now, reason)
+
+
+async def remove_user_access(db: AsyncSession, user_id: int, *, now: datetime, recording_actor: dict) -> None:
+    """End all links and all unused codes of a removed user. Adding the user again uses the same user row."""
+    await serialize_policy_write(db)
+    for link_id in (await db.scalars(select(ConversationLink.id).where(
+            ConversationLink.owner_user_id == user_id, ConversationLink.removed_at.is_(None)))).all():
+        await remove_link(db, link_id, reason="user_removed", now=now, recording_actor=recording_actor)
+    # Also for a channel where the user never had a link.
+    await db.execute(update(ConversationLinkCode).where(
+        ConversationLinkCode.user_id == user_id, ConversationLinkCode.used_at.is_(None),
+        ConversationLinkCode.cancelled_at.is_(None)).values(cancelled_at=now))

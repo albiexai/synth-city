@@ -3,7 +3,7 @@ import { formatServerTime } from "@/lib/serverTime";
 import type { AgentTeamPreset, AgentTeamSummary, CampaignUnderWayItem } from "@/types/agentTeams";
 import { RelativeTime } from "../RelativeTime";
 import { anchor } from "../styles";
-import { campaignShown, finishedCampaigns } from "./campaign";
+import { campaignCount, campaignShown, finishedCampaigns } from "./campaign";
 import { CampaignBar } from "./CampaignBar";
 import { FinishedCampaigns } from "./FinishedCampaigns";
 import type { CampaignHealthResponse } from "@/types/factory";
@@ -47,6 +47,7 @@ function CampaignCard({ preset, summary }: { preset: AgentTeamPreset; summary: A
   const notStarted = c.not_started_count ?? 0;
   // Escalated or failed items need attention (#1129); older responses omit the count.
   const attention = c.attention_count ?? 0;
+  const count = campaignCount(c);
   const total = c.done_count + c.under_way_count + attention + c.queued_count + notStarted;
   const knownTotal = c.done_count + c.under_way_count + attention + c.queued_count;
   const parent = summary.parent_issue_url;
@@ -63,24 +64,26 @@ function CampaignCard({ preset, summary }: { preset: AgentTeamPreset; summary: A
             {parent && <> · parent issue {parentLabel(parent)}</>}
           </span>
         </h4>
-        <p className="text-sm text-muted-foreground">
-          <strong className="text-base text-foreground">{c.done_count}</strong>
-          {c.backlog_state === "available"
-            ? ` of ${total} done`
-            : knownTotal > 0 ? ` of ${knownTotal} known ${knownTotal === 1 ? "item" : "items"} done` : " done"}
-          {c.backlog_state !== "available" && (
-            <span className="ml-2 rounded border px-2 text-xs font-medium">backlog unknown</span>
-          )}
-        </p>
+        {count !== null ? <p className="min-w-0 text-sm font-semibold wrap-anywhere">{count}</p> : (
+          <p className="text-sm text-muted-foreground">
+            <strong className="text-base text-foreground">{c.done_count}</strong>
+            {c.backlog_state === "available"
+              ? ` of ${total} done`
+              : knownTotal > 0 ? ` of ${knownTotal} known ${knownTotal === 1 ? "item" : "items"} done` : " done"}
+            {c.backlog_state !== "available" && (
+              <span className="ml-2 rounded border px-2 text-xs font-medium">backlog unknown</span>
+            )}
+          </p>
+        )}
       </div>
       <CampaignBar campaign={c} />
-      {c.backlog_state === "available" && c.backlog_stale && c.backlog_observed_at && (
+      {count === null && c.backlog_state === "available" && c.backlog_stale && c.backlog_observed_at && (
         <p className="text-sm text-muted-foreground">
           Backlog as of{" "}
           <time dateTime={c.backlog_observed_at}>{formatServerTime(c.backlog_observed_at)}</time>
         </p>
       )}
-      {c.backlog_state !== "available" && (
+      {count === null && c.backlog_state !== "available" && (
         <p role="note" className="text-sm text-muted-foreground">
           The backlog cannot be read, so Synth City shows only the work it has seen.
         </p>
