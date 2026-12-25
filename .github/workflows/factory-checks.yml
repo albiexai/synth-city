@@ -29,6 +29,10 @@ jobs:
         run: python scripts/ci/old_names.py
       - name: Docs changelog matches CHANGELOG.md
         run: python scripts/sync-docs-changelog.py --check
+      - name: Only the WhatsApp connector lists its GPL modules
+        run: |
+          python -B scripts/ci/test_go_licences.py
+          python -B scripts/ci/go_licences.py
   python:
     name: Changed Python undefined names
     runs-on: ubuntu-latest
