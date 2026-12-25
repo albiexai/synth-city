@@ -495,6 +495,25 @@ class CampaignDecision(FactoryModel):
     state: Literal["later", "now", "done"]
 
 
+class CampaignCounts(FactoryModel):
+    done: int = Field(ge=0)
+    under_way: int = Field(ge=0)
+    attention: int = Field(ge=0)
+    held_or_queued: int = Field(ge=0)
+    not_started: int = Field(ge=0)
+    total: int = Field(ge=0)
+
+
+class CampaignBacklogRepository(FactoryModel):
+    scope_id: PositiveId
+    repository: str
+    # A repository with a stored reading and a newer not_found or too_large attempt keeps its count.
+    state: Literal["read", "unread", "not_found", "too_large"]
+    missing: str | None = None
+    observed_at: Timestamp | None = None
+    stale: bool = False
+
+
 class TeamCampaignSummary(FactoryModel):
     # Identity of the open campaign. Finished campaigns are represented by status and count below.
     campaign_id: PositiveId | None = None
@@ -525,6 +544,14 @@ class TeamCampaignSummary(FactoryModel):
     # Every recorded finish in the current lifetime, for the "N finished campaigns" line: a new campaign never hides an
     # earlier finish, and a team with two finishes counts two (V1 review 6089398890).
     finished_campaign_count: int = Field(default=0, ge=0)
+    # DP-C3b. The five groups and their sum, for the repositories that have a stored reading.
+    counts: CampaignCounts | None = Field(default=None, exclude_if=lambda value: value is None)
+    backlog_note: Literal["reading", "no_scope", "partial", "not_found", "too_large", "failed"] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+    backlog_repositories: list[CampaignBacklogRepository] = Field(
+        default_factory=list, exclude_if=lambda value: not value)
+    # Closed issues that an unmatched delivery may belong to. They are beside the total, never in it.
+    uncertain_closed_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
 
 
 class TeamRequiredCIUnreadable(RequiredCIUnreadableSignal):

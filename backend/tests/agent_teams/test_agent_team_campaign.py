@@ -5,7 +5,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.models.database import AgentTeamSlot, GithubWorkItem
+from app.models.database import AgentTeamSlot, GithubWorkItem, TeamGithubScope
+from app.services import campaign_reading_service as readings
 from app.services import campaign_record_service as campaigns
 from app.services import factory_audit_service as audit
 from app.services.agent_team_campaign_service import AgentTeamCampaignService
@@ -456,3 +457,138 @@ async def test_finishes_of_another_lifetime_or_outside_the_filter_are_not_counte
     await _record_campaigns(db, team.id, ("finished",))
     assert (await summary.summary(db, team.id)).campaign.finished_campaign_count == 1
     assert (await summary.summary(db, team.id, provider="no-such-harness")).campaign.finished_campaign_count == 0
+
+
+READ_AT = START.replace(tzinfo=timezone.utc)
+
+
+async def stored(db, scope_id, numbers=(), *, at=READ_AT, closed=(), outcome="complete", missing=None):
+    """One ended attempt of one repository, as the reading job stores it."""
+    [target] = await readings.current_targets(db, [scope_id])
+    issues = None if outcome != "complete" else tuple(readings.StoredIssue(
+        n, f"Issue {n}", "closed" if n in closed else "open", None, (), None, None) for n in numbers)
+    await readings.store_result(db, target, readings.ReadingResult(outcome, issues, missing), started_at=at)
+
+
+def five(counts):
+    return (counts.done, counts.under_way, counts.attention, counts.held_or_queued, counts.not_started, counts.total)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_one_unread_repository_is_named_and_the_known_groups_stay(db, monkeypatch):
+    team, scope, items, summary = await fixed_campaign(db, monkeypatch, ("merged", "dispatched", "pending", "escalated", "escalated"))
+    team.backlog_milestone = "Campaign"
+    items[3].attention_disposition = {"kind": "waiting", "dependency_issue_number": 2}
+    items[4].milestone_replaced_at = START  # a replaced row says nothing about its issue now
+    other = TeamGithubScope(preset_id=team.id, repo_owner="example", repo_name="other", repo_path="/private/other")
+    db.add(other)
+    await db.flush()
+    db.add(GithubWorkItem(scope_id=other.id, issue_number=11, issue_title="Elsewhere", issue_url="https://x/11",
+                          github_updated_at=START, dispatch_status="dispatched", dispatch_nonce="n11"))
+    await db.commit()
+    await stored(db, scope.id, range(1, 7))
+    c = (await summary.summary(db, team.id)).campaign
+    assert (c.backlog_state, c.backlog_note) == ("backlog unavailable", "partial")
+    assert (c.in_scope_count, c.not_started_count, c.not_started_groups) == (None, None, [])
+    assert five(c.counts) == (1, 1, 0, 2, 2, 6)  # the read repository only
+    # The old counts also hold the other repository's work, and the marked item is in the queued group.
+    assert (c.done_count, c.under_way_count, c.attention_count, c.queued_count) == (1, 2, 0, 2)
+    assert [item.title for item in c.queued] == ["Work 3"]
+    assert [item.issue_number for item in c.dispositions] == [4]
+    assert [(r.repository, r.state, r.observed_at) for r in c.backlog_repositories] == [
+        ("example/repo", "read", READ_AT), ("example/other", "unread", None)]
+    assert c.backlog_observed_at == READ_AT
+
+
+@pytest.mark.asyncio
+async def test_unmatched_delivery_gives_a_number_beside_the_total(db, monkeypatch):
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
+    team.backlog_milestone = "Campaign"
+    await audit.record_event(  # a delivery that names no issue
+        db, event_kind="delivery_evidence", source="test", occurred_at=START, team_preset_id=team.id,
+        actor=audit.derive_actor(actor_kind="operator"), delivery_outcome="delivered", action_outcome="applied")
+    await db.commit()
+    await stored(db, scope.id, (1, 2, 3, 9), closed=(9,))
+    c = (await summary.summary(db, team.id)).campaign
+    assert (c.backlog_state, c.backlog_note, c.uncertain_closed_count) == ("available", None, 1)
+    assert (c.in_scope_count, c.counts.total, c.not_started_count, c.closed_without_delivery_count) == (3, 3, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_old_reading_keeps_the_count_and_live_merges_move_it(db, monkeypatch):
+    team, scope, items, summary = await fixed_campaign(db, monkeypatch)
+    team.backlog_milestone = "Campaign"
+    await db.commit()
+    summary.campaign = AgentTeamCampaignService(wall_clock=lambda: READ_AT + timedelta(days=1))
+    await stored(db, scope.id, range(1, 5))
+    before = (await summary.summary(db, team.id)).campaign
+    assert five(before.counts) == (1, 1, 0, 1, 1, 4)
+    items[1].dispatch_status, items[1].auto_merged_at = "merged", START + timedelta(hours=20)
+    await db.commit()
+    after = (await summary.summary(db, team.id)).campaign
+    assert five(after.counts) == (2, 0, 0, 1, 1, 4)
+    assert (after.backlog_state, after.backlog_stale, after.backlog_observed_at) == ("available", True, READ_AT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("outcome, back", [("deferred", True), ("superseded", False)])
+async def test_returned_issue_is_counted_once(db, monkeypatch, outcome, back):
+    team, scope, items, summary = await fixed_campaign(db, monkeypatch, ("merged", "cancelled"))
+    actor = audit.derive_actor(actor_kind="operator")
+    campaign = await campaigns.start(db, team.id, "milestone:Campaign", started_at=START, actor=actor)
+    await audit.record_event(
+        db, event_kind="stopped_work_item_ended", source="test", occurred_at=START + timedelta(hours=1),
+        actor=actor, item_id=items[1].id, action_outcome="applied",
+        after_values={"dispatch_status": "cancelled", "outcome": outcome})
+    await db.commit()
+
+    async def totals():
+        c = (await summary.summary(db, team.id)).campaign
+        backlog = await summary.campaign.campaign_backlog(db, campaign, None)  # the Work page's source
+        return c.counts.total, c.counts.not_started, ("example/repo", 2) in backlog
+
+    items[1].dispatch_status = "dispatched"
+    await db.commit()
+    assert (await summary.summary(db, team.id)).campaign.under_way_count == 0  # it left; no reading says otherwise
+    items[1].dispatch_status = "cancelled"
+    await db.commit()
+    await stored(db, scope.id, (1, 2), at=READ_AT)  # read before the issue left
+    assert await totals() == (1, 0, False)
+    await stored(db, scope.id, (1, 2), at=READ_AT + timedelta(hours=2))
+    assert await totals() == ((2, 1, True) if back else (1, 0, False))
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_note_reading_then_no_scope(db, monkeypatch):
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
+
+    async def read():
+        c = (await summary.summary(db, team.id)).campaign
+        return c.backlog_note, c.counts, [r.state for r in c.backlog_repositories], c.under_way_count
+
+    assert await read() == ("reading", None, ["unread"], 1)  # the parent issue is something to select
+    await stored(db, scope.id, outcome="failed")
+    assert await read() == ("failed", None, ["unread"], 1)
+    team.parent_issue_url = "https://github.com/example/elsewhere/issues/506"
+    await db.commit()
+    assert await read() == ("no_scope", None, ["unread"], 1)
+    team.parent_issue_url = None
+    await db.commit()
+    assert await read() == ("no_scope", None, ["unread"], 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, missing", [("not_found", "milestone 'Campaign'"), ("too_large", None)])
+async def test_missing_milestone_with_an_old_reading_keeps_the_count(db, monkeypatch, outcome, missing):
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
+    team.backlog_milestone = "Campaign"
+    await db.commit()
+    await stored(db, scope.id, range(1, 5))
+    await stored(db, scope.id, at=READ_AT + timedelta(minutes=1), outcome=outcome, missing=missing)
+    c = (await summary.summary(db, team.id)).campaign
+    assert (c.backlog_state, c.backlog_note, c.in_scope_count) == ("available", outcome, 4)
+    [repository] = c.backlog_repositories
+    assert (repository.state, repository.missing, repository.observed_at) == (outcome, missing, READ_AT)

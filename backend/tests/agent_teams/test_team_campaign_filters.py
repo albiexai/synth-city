@@ -199,6 +199,24 @@ async def test_a_repository_filter_keeps_only_that_repositorys_work_backlog_and_
 
 
 @pytest.mark.asyncio
+async def test_filters_keep_the_sum(db, world):
+    service = await _service(db, world)
+
+    async def counts(**filters):
+        c = (await service.summary(db, world.team, **filters)).campaign.counts.model_dump()
+        total = c.pop("total")
+        assert total == sum(c.values())
+        return c
+
+    whole = await counts()
+    by_repository = [await counts(scope_id=world.scopes[name]) for name in ("a1", "a2")]
+    assert {group: sum(part[group] for part in by_repository) for group in whole} == whole
+    by_harness = [await counts(provider=name) for name in ("codex-cli", "claude-code")]
+    ownerless = {"held_or_queued": 2, "not_started": 2}
+    assert {group: sum(part[group] for part in by_harness) + ownerless.get(group, 0) for group in whole} == whole
+
+
+@pytest.mark.asyncio
 async def test_a_harness_filter_keeps_only_owned_work_and_does_not_count_ownerless_work(db, world):
     service = await _service(db, world)
     codex = await service.summary(db, world.team, provider="codex-cli")
