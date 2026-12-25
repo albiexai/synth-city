@@ -1,12 +1,12 @@
 """List what v4.7 will hold, before a factory is upgraded to it. It only reads, here and on GitHub.
 
-Importing ``app.database`` can move the files of an older installation, and the services import it. So the settings,
-the credential and the files are checked first, and only then are the services imported.
+Importing ``app.database`` can move or lock files, and the services import it. So the settings,
+the credential and the files are checked first. Then ``app.database`` is imported without its file preparation.
 """
 from __future__ import annotations
 
-import argparse
 import asyncio
+import importlib
 import io
 import json
 import sys
@@ -52,6 +52,14 @@ def _database(settings) -> str | URL:
             settings.database_url, settings.bridge_attachment_dir, test_instance=settings.test_instance,
             database_explicit=explicit, attachment_explicit="bridge_attachment_dir" in settings.model_fields_set):
         raise _Refused(f"This installation would still have to move files of an older one. {_SAME_FILES}")
+    # The services import app.database, which takes the upgrade locks and so creates files. Nothing is left to move,
+    # so import it here without that preparation.
+    prepare = upgrade.prepare_resource_locations
+    upgrade.prepare_resource_locations = lambda address, attachments, **_: (address, attachments)
+    try:
+        importlib.import_module("app.database")
+    finally:
+        upgrade.prepare_resource_locations = prepare
     url, configured = upgrade._database_choice(settings.database_url, None)
     if url.get_backend_name() != "sqlite":
         return settings.database_url
@@ -122,7 +130,7 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
     admitted = {number for number in admitted
                 if matches_milestone_route(routes, scope.preset_id, milestone_title(ready.listed[number]))}
     # The poll also makes a requested retry waiting when its workspace is free, whatever its issue says.
-    retried |= set(ready.listed) & set(await db.scalars(select(item.issue_number)
+    requested = set(ready.listed) & set(await db.scalars(select(item.issue_number)
         .outerjoin(GithubWorkspace, GithubWorkspace.leased_item_id == item.id)
         .where(item.scope_id == scope.id, item.milestone_replaced_at.is_(None), GithubWorkspace.id.is_(None),
                item.dispatch_status.in_(_RECOVERABLE_STATUSES), item.retry_requested_at.is_not(None),
@@ -134,13 +142,20 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
     begun = {number for number, row in current.items() if started.get(row.id, "started") != "not_started"}
     # The poll withdraws a waiting item whose issue lost the ready label, unless its work has started.
     waiting = {number for number in pending if number in ready.listed or number in begun}
-    judged = sorted(number for number in admitted | retried | waiting
+    if own := routes.get(scope.preset_id):  # the poll first defers every item whose issue left the team's milestone
+        left = {number for number in waiting | requested if (issue := ready.issue(number))
+                and milestone_title(issue) != own
+                and _parse_gh_ts(issue["updated_at"]) >= current[number].github_updated_at}
+        waiting, requested = waiting - left, requested - left
+    judged = sorted(number for number in admitted | requested | waiting
                     if (issue := ready.issue(number)) and issue["state"] == "open")
     links = await read_links(client, owner, repo, {n: total_blocked_by(ready.issue(n)) for n in judged})
     problems += [f"the links of #{number} were not read completely" for number, found in links.items()
                  if found.status != "read" or not found.complete]
     room = RequestRoom(_REQUESTS)
     target = await read_target(db, client, scope, room=room)
+    if target.repository_id is None:
+        problems.append("GitHub did not say which repository this is")
     if target.head_sha is None:
         problems.append("the branch that work starts from could not be read")
 
@@ -169,7 +184,7 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
         mark = marks.get(number) if number in waiting else None
         evaluation = evaluate(
             (repository, number), target, links[number], mark and marked.get(mark["dependency_issue_number"]), facts,
-            started=number in waiting | retried and number in begun,
+            started=number in waiting | retried | requested and number in begun,
             observed_at=ready.read_started_at, mark_event_id=mark and mark.get("audit_event_id", 0))
         if info := project(evaluation, reader, held=True):
             held.append({"issue": number, "reason": info.reason, "text": info.text, "waiting_now": number in waiting,
