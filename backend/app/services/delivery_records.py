@@ -58,7 +58,7 @@ class PullFacts:
     records: tuple[DeliveryRecord, ...]  # the newest first
     candidates: frozenset[int]  # without a known outcome, or with reports of two different merges
     unlinked: frozenset[int]  # the candidates that are merged, but that no exact record links to the issue
-    conflicting: frozenset[int]  # the candidates with reports of two different merges
+    undecided: frozenset[int]  # the candidates that can be the newest merge, so that no record decides
     closed: frozenset[int]  # seen closed without a merge, which can be out of date
 
 
@@ -279,7 +279,7 @@ def _settle(
             delivered[pull] += index.merged.get((name, pull), {}).values()
         for pull, proofs in ends.items():
             ended[pull] += proofs.values()
-    records, candidates, unlinked, conflicting, closed = [], set(), set(), set(), set()
+    records, candidates, unlinked, undecided, closed = [], set(), {}, set(), set()
     for pull in seen:
         outcomes = [index.outcomes[name, pull] for name in sorted(names) if (name, pull) in index.outcomes]
         outcomes += [(read[name, pull].state, _Proof(index.last[0] + 1 if index.last else 1, datetime.utcnow(),
@@ -291,12 +291,12 @@ def _settle(
         proofs += merges if pull in linked else []
         if len({each.merge_commit_sha for each in proofs if each.merge_commit_sha}) > 1:
             candidates.add(pull)
-            conflicting.add(pull)  # a pull request has one merge, so one of the two reports is wrong
+            undecided.add(pull)  # a pull request has one merge, so one of the two reports is wrong
         elif proofs:
             records.append(_record(issue, pull, proofs, superseded=not delivered[pull] and pull in ended))
         elif merges:
             candidates.add(pull)
-            unlinked.add(pull)
+            unlinked[pull] = max(each.merged_at or each.observed_at for each in merges)
         elif any(((name, number), pull) in index.accepted_designs for name in exact):
             continue
         elif (any((name, pull) in index.closed for name in exact)
@@ -305,7 +305,11 @@ def _settle(
         else:
             candidates.add(pull)
     records.sort(key=lambda each: (each.merged_at or each.observed_at, each.event_id), reverse=True)
-    return PullFacts(tuple(records), *map(frozenset, (candidates, unlinked, conflicting, closed)))
+    # A merge without a link does not deliver the issue. But if it can be newer than every record, an older record must
+    # not decide in its place. An older one must not hold the issue for ever.
+    newest = records[0].merged_at if records else None
+    undecided |= {pull for pull, merged_at in unlinked.items() if newest is None or merged_at >= newest}
+    return PullFacts(tuple(records), *map(frozenset, (candidates, unlinked, undecided, closed)))
 
 
 async def pull_facts(

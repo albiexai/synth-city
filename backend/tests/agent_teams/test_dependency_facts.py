@@ -207,10 +207,11 @@ async def test_merge_without_a_verified_link_holds_and_says_so(store, renamed): 
     assert await decide(store, repository=current) == MERGE_TO_COMPARE
 
 
-@pytest.mark.parametrize("old_name", [REDACTED, "acme/old"], ids=["redacted", "exact"])
-@pytest.mark.parametrize("change", ["conflict", "no number"])
+@pytest.mark.parametrize("old_name, change", [
+    (REDACTED, "conflict"), ("acme/old", "conflict"), (REDACTED, "no number"), ("acme/old", "no number"),
+    (REDACTED, "none")])
 async def test_stored_outcome_is_no_link_without_its_record(store, old_name, change):  # noqa: F811
-    """Only a record under the old name named the pull request, and that name stops counting for the repository."""
+    """Only a record under the old name named the pull request, and it proves nothing or stops counting."""
     await _names(store, **{"acme/lib": OTHER, old_name: OTHER})
     await _merge(store, await _item(store, pull=7, repository=old_name), 7, at=JANUARY)
     await _delete_teams(store)
@@ -218,11 +219,23 @@ async def test_stored_outcome_is_no_link_without_its_record(store, old_name, cha
     async with store.begin() as db:
         if change == "conflict":
             (await db.get(GithubRepositoryName, old_name)).conflict = True
-        else:
+        elif change == "no number":
             await db.delete(await db.get(GithubRepositoryName, "acme/lib"))
-    number = OTHER if change == "conflict" else None
-    result, = await judge(store, blocker(repository="acme/lib", repository_id=number))
-    assert (result.reason, result.link_unverified) == ("merge_unproven", True)
+    waiting, released = ("merge_unproven", True), ("repository_unresolved" if change == "no number" else None, False)
+
+    async def result():
+        number = None if change == "no number" else OTHER
+        each, = await judge(store, blocker(repository="acme/lib", repository_id=number))
+        return each.reason, each.link_unverified
+
+    assert await result() == waiting
+    # A delivery decides only if it is certainly the newer merge.
+    item_id = await _item(store, repository="Acme/Lib")
+    for pull, merged_at, expected in (
+            (6, None, waiting), (6, JANUARY - timedelta(days=30), waiting), (8, JANUARY, waiting),
+            (9, JANUARY + timedelta(days=30), released)):
+        await _merge(store, item_id, pull, at=merged_at, source=f"observer {merged_at}")
+        assert await result() == expected, pull
 
 
 async def test_loads_on_a_v461_schema(store):  # noqa: F811
