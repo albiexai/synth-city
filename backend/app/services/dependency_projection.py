@@ -62,10 +62,13 @@ class Reader:
 
     def is_own(self, blocker: Blocker, target: BaseTarget) -> bool:
         name = target.repository.lower()
-        number = self.numbers.get(name)
-        if number is None and name in self.numbers:
-            return False  # The target was read by its name, so its number can be the one of the new repository.
-        return _same_repository(blocker, replace(target, repository_id=target.repository_id or number)) is True
+        if name in self.numbers:
+            number = self.numbers[name]
+            # The target can be read by its name, so another number is the one of a repository that has the name now.
+            if number is None or target.repository_id not in (None, number):
+                return False
+            target = replace(target, repository_id=number)
+        return _same_repository(blocker, target) is True
 
 
 async def reader_for(db: AsyncSession, principal: ReadIdentity | None) -> Reader:

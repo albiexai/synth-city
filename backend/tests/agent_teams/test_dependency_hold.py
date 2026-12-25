@@ -355,10 +355,14 @@ async def test_status_note_hides_a_blocker_in_another_repository(factory, later_
     assert (await factory.poll(item)).status_note == later_note
 
 
-async def test_status_note_hides_a_repository_that_took_over_the_name(factory):
-    """The scope and the blocker have the same name and number now, but the items are perhaps of the old repository."""
+@pytest.mark.parametrize("conflict", [True, False], ids=["recorded", "not-yet-recorded"])
+async def test_status_note_hides_a_repository_that_took_over_the_name(factory, conflict):
+    """The scope and the blocker have the same name and number now, but the items are perhaps of the old repository.
+
+    The stored number is older than an hour, so the round asks GitHub for the number of the scope's name.
+    """
     async with factory.store.begin() as db:
-        db.add(GithubRepositoryName(name="acme/app", repository_id=999, conflict=True, checked_at=JANUARY))
+        db.add(GithubRepositoryName(name="acme/app", repository_id=999, conflict=conflict, checked_at=JANUARY))
     item = await factory.reserve()
     factory.github.listed = {1: [factory.blocker(40)]}
     row = await factory.poll(item)

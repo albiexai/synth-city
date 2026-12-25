@@ -289,6 +289,8 @@ async def test_taken_name_is_not_the_own_repository(session_maker, two_scopes): 
                 ("only names", [], None, 7, True),
                 ("other than the stored number", [("o/r", 7)], None, 70, False),
                 # The target was read by its name, so it is the new repository too.
+                ("taken, not yet recorded", [("o/r", 7)], 70, 70, False),
+                ("taken, and a blocker of the old one", [("o/r", 7)], 70, 7, False),
                 ("conflict", [("o/r", 7, True)], 70, 70, False),
                 ("conflict without numbers", [("o/r", 7, True)], None, None, False)):
             evaluation = judge(replace(SECRET, repository="o/r", repository_id=blocker),
