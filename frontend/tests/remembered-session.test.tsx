@@ -651,11 +651,24 @@ describe('the box "Keep me signed in on this computer"', () => {
     const statusCame = later('auth/status', ON)
     await comeBackFromGitHub()
     // With the tick the page first has to know whether the factory keeps people signed in.
-    expect(sent(GITHUB_WAY)).toHaveLength(ticked ? 0 : 1)
+    expect([sent(GITHUB_WAY).length, stored()]).toEqual(ticked ? [0, [null, null, null, null]] : [1, [null, BEN, null, null]])
     await statusCame()
     await waitFor(() => expect(sent(GITHUB_WAY).map(({ remember }) => remember)).toEqual([ticked ? true : undefined]))
     await waitFor(() => expect(stored()).toEqual(ticked ? [BEN, null, null, null] : [null, BEN, null, null]))
-    expect(vi.mocked(loadPage).mock.calls).toEqual([['/teams']])
+    expect(vi.mocked(loadPage).mock.calls).toEqual(ticked ? [['/teams']] : [])
+  })
+
+  it('is given up after five seconds without a status, and the sign-in goes on for this tab', async () => {
+    await load('/sign-in?returnTo=%2Fteams')
+    await userEvent.click(boxes().GitHub!)
+    answers[GITHUB_WAY] = () => json(200, NEWCOMER)
+    later('auth/status')
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    await comeBackFromGitHub()
+    await act(() => vi.advanceTimersByTimeAsync(4_000))
+    expect(sent(GITHUB_WAY)).toEqual([])
+    await act(() => vi.advanceTimersByTimeAsync(1_100))
+    expect([sent(GITHUB_WAY).map(({ remember }) => remember), stored()]).toEqual([[undefined], [null, BEN, null, null]])
   })
 
   it.each([['fails', 500, ON], ['no longer offers it', 200, { ...ON, remembered_sessions: undefined }]])('is not used after GitHub when the status %s', async (_what, code, body) => {
@@ -809,6 +822,20 @@ describe('a sign-in with the box that is not wanted any more', () => {
     expect(vi.mocked(loadPage).mock.calls).toEqual([['/teams']])
   })
 
+  it.each([[true, 2], [false, 1]])('is ended with one more try after a cancelled code, only with the box: %s', async (ticked, tries) => {
+    vi.stubEnv('DEV', !ticked)
+    sessionStorage.setItem(OWN.key, KEY)
+    await load('/sign-in')
+    const answer = later(CODE_WAY)
+    await signInWithCode()
+    await click('Forget key')
+    answers['auth/sign-out'] = () => json(500)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    await answer()
+    await act(() => vi.advanceTimersByTimeAsync(3_000))
+    expect(revoked()).toEqual(Array(tries).fill(BEN))
+  })
+
   it.each([['the factory fails', 500, 2], ['the network fails', 0, 2], ['the factory refuses', 403, 1], ['the page loads again', 500, 1]])('is ended with one more try only while the page is there: %s', async (what, code, tries) => {
     holdLock()
     await load('/sign-in')
@@ -846,18 +873,39 @@ describe('the recent pages of the person before', () => {
     }
   })
 
-  it.each([['comes later', 200], ['fails', 500]])('are cleared when a person comes back from GitHub before the status, which %s', async (_what, code) => {
-    localStorage.setItem(REMEMBERED, ANA)
-    sessionStorage.setItem(OWN.ask, '1')
-    await load('/sign-in')
+  // The status of the page that comes back from GitHub, without a tick. OFFERED: required sign-in. OFF: GitHub sign-in, but nothing required.
+  const OFFERS = { OFFERED: ON, OFF: { ...ON, remembered_sessions: undefined } }
+  const nobody = () => undefined
+  const own = () => sessionStorage.setItem(OWN.session, OLGA)
+  const remembered = () => { localStorage.setItem(REMEMBERED, ANA); sessionStorage.setItem(OWN.ask, '1') }
+  const asked = () => sessionStorage.setItem(OWN.ask, '1')
+  it.each<[string, number, keyof typeof OFFERS, string, () => unknown, boolean]>([
+    ['comes late', 200, 'OFFERED', 'a remembered person', remembered, true],
+    ['comes late', 200, 'OFFERED', 'an own session', own, true],
+    ['comes late', 200, 'OFFERED', 'nobody', nobody, false],
+    ['comes late', 200, 'OFF', 'an own session', own, false],
+    ['comes late', 200, 'OFF', 'an old remembered person', remembered, false],
+    ['fails', 500, 'OFF', 'an own session', own, false],
+    ['fails', 500, 'OFF', 'nobody', nobody, false],
+    ['fails', 500, 'OFFERED', 'a remembered person', remembered, true],
+    ['never comes', 0, 'OFF', 'an own session', own, false],
+    ['never comes', 0, 'OFF', 'nobody', nobody, false],
+    ['never comes', 0, 'OFFERED', 'a remembered person', remembered, true],
+    ['never comes', 0, 'OFFERED', 'only the mark', asked, true],
+  ])('do not hold up a person who comes back from GitHub, when the status %s (%i, %s) after %s', async (_when, code, offers, _who, before, cleared) => {
+    const body = status = OFFERS[offers]
+    await load('/sign-in?returnTo=%2Fteams')
+    before()
     localStorage.setItem(RECENT, '["/teams"]')
     answers[GITHUB_WAY] = () => json(200, NEWCOMER)
-    const statusCame = later('auth/status', ON, code)
+    const statusCame = later('auth/status', body, code || 200)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
     await comeBackFromGitHub()
-    expect(sent(GITHUB_WAY)).toHaveLength(1)
-    await statusCame()
-    await waitFor(() => expect(sessionStorage.getItem(OWN.session)).toBe(BEN))
-    expect(localStorage.getItem(RECENT)).toBeNull()
+    expect([sessionStorage.getItem(OWN.session), window.location.pathname, localStorage.getItem(RECENT)]).toEqual([BEN, '/teams', '["/teams"]'])
+    if (code) { delete answers['auth/status']; if (code === 500) answers['auth/status'] = () => json(500); await statusCame() }
+    else await act(() => vi.advanceTimersByTimeAsync(5_100))
+    await act(turn)
+    expect(localStorage.getItem(RECENT)).toBe(cleared ? null : '["/teams"]')
   })
 
   it('stay when the new session was not taken', async () => {

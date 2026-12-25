@@ -36,9 +36,8 @@ export function AuthCallbackPage() {
       return
     }
     const complete = async () => {
-      const remember = pending.remember && await remembersSessions()
+      const remember = pending.remember && await remembersSessions() === true
       const { session_token, user } = await completeWebSignin(code, state, pending.verifier, remember)
-      await remembersSessions() // Whose recent pages are here depends on it.
       void finishSignin(session_token, pending.returnTo, navigate, remember, user?.user_id)
     }
     complete().catch((failure) => {

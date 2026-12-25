@@ -7,7 +7,7 @@ import {
   afterSignins, ApiHttpError, clearUserSession, getUserSession, setSigninEnabled, signedIn, signedInForAllTabs, SIGNIN_REQUIRED_EVENT, signOutRunning, stopSending,
 } from '@/lib/api'
 import { storedCredential } from '@/lib/authHeaders'
-import { cancelRemember, isBlocked, loadsWhenRestored, mightShare, offerRemembered, rememberedChanged, resetPage, sessionToOffer } from '@/lib/pageCredential'
+import { cancelRemember, isBlocked, loadsWhenRestored, mightShare, offerRemembered, rememberedChanged, resetPage, sessionToOffer, wasShared } from '@/lib/pageCredential'
 import { loadPage } from '@/lib/pageLoad'
 import { fetchAuthStatus, fetchMe, sameOriginPath } from './api'
 import type { AuthStatus, UserIdentity } from './types'
@@ -39,6 +39,7 @@ function initialState(): AuthState {
   }
 }
 
+const STATUS_WAIT_MS = 5_000
 let state: AuthState = initialState()
 const listeners = new Set<() => void>()
 
@@ -62,10 +63,12 @@ export function refreshCredentials(): void {
  */
 export function finishSignin(session: string, path: string, navigate: NavigateFunction, remember = false, userId?: number): void | Promise<void> {
   const another = isAnotherPerson(userId)
+  const before = state.status === null ? { held: state.credential !== null, shared: wasShared() } : null
   if (remember && state.status?.remembered_sessions === true) return finishForAllTabs(session, path, another)
   clearOperatorToken()
   signedIn(session)
-  if (another && !isBlocked()) forgetPages()
+  if (before) void forgetPagesLater(before.held, before.shared)
+  else if (another && !isBlocked()) forgetPages()
   refreshCredentials()
   goAsNewPerson(path, navigate)
 }
@@ -90,8 +93,7 @@ function load(path?: string): void {
 
 /** Whether somebody else was signed in here, or is the one this tab asks about. A person who is not known counts as another. */
 function isAnotherPerson(userId: number | undefined): boolean {
-  if (state.status === null) return true
-  if (state.status.remembered_sessions !== true) return false
+  if (state.status?.remembered_sessions !== true) return false
   return state.credential === null ? sessionToOffer() !== null : state.me === null || state.me.user_id !== userId
 }
 /** The recent pages and the open sections belong to the person before. */
@@ -100,10 +102,23 @@ function forgetPages(): void {
   recentsCleared()
 }
 
-/** Whether the factory keeps people signed in. A page that comes back from GitHub may not know it yet. */
-export async function remembersSessions(): Promise<boolean> {
-  if (state.status === null) await requestAuthRefresh('credential')
-  return state.status?.remembered_sessions === true
+/** The same when the person signed in before the status came: they do not wait for it. Without a status, what the browser shows counts. */
+async function forgetPagesLater(held: boolean, shared: boolean): Promise<void> {
+  const offered = await remembersSessions()
+  if (offered === undefined ? shared : offered && (held || shared)) forgetPages()
+}
+
+/** Whether the factory keeps people signed in. A page that comes back from GitHub may not know it yet. Undefined: no answer in five seconds. */
+export async function remembersSessions(): Promise<boolean | undefined> {
+  if (state.status === null) {
+    let look = () => {}
+    const answered = new Promise<void>((resolve) => { look = () => { if (state.status !== null || state.statusFailed) resolve() } })
+    listeners.add(look)
+    void requestAuthRefresh('credential')
+    await Promise.race([answered, new Promise((resolve) => { setTimeout(resolve, STATUS_WAIT_MS) })])
+    listeners.delete(look)
+  }
+  return state.status ? state.status.remembered_sessions === true : undefined
 }
 
 /**
