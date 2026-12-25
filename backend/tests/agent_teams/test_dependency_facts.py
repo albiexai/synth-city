@@ -155,6 +155,34 @@ async def test_two_different_merges_are_unresolved(store, older):  # noqa: F811
         assert (await decide(store, COMPLETED, "acme/lib", OTHER, **read))[1] == reason
 
 
+@pytest.mark.parametrize("agree", [True, False], ids=["same commit", "two commits"])
+@pytest.mark.parametrize("reports", [
+    "delivery, then end", "end, then delivery", "end of another issue", "end in another repository",
+    "outcomes without a link"])
+async def test_all_reports_of_a_merge_are_compared(store, reports, agree):  # noqa: F811
+    """A delivery in another repository releases the item, but not if any two reports of one merge disagree."""
+    await _names(store, **{"acme/lib": OTHER, REDACTED: OTHER, "acme/elsewhere": 3})
+    read = {}
+    if reports == "outcomes without a link":
+        await _merge(store, await _item(store, pull=7, repository=REDACTED), 7, at=JANUARY)
+        await _delete_teams(store)
+        await _save(store, 7, MERGED, "acme/lib")
+        read["pull_7"] = MERGED if agree else PullOutcome("merged", OTHER_SHA, JANUARY)
+        await _merge(store, await _item(store, repository="Acme/Lib"), 8, at=JANUARY + timedelta(days=30))
+    else:
+        ended = await _item(store, repository="Acme/Elsewhere" if "repository" in reports else "Acme/Lib",
+                            number=41 if "issue" in reports else 40)
+        delivered = await _item(store, repository="Acme/Lib")
+        for step in ("delivery", "end") if reports == "delivery, then end" else ("end", "delivery"):
+            if step == "end":
+                await _supersede(store, ended, 7)  # with the commit OTHER_SHA
+            else:
+                await _merge(store, delivered, 7, at=JANUARY, commit=OTHER_SHA if agree else SHA)
+    await _delete_teams(store)
+    released = agree or "repository" in reports
+    assert (await decide(store, COMPLETED, "acme/lib", OTHER, **read))[1] == (None if released else "merge_unproven")
+
+
 @pytest.mark.parametrize("stored_as", ["acme/app", "acme/old"], ids=["read after the rename", "read before it"])
 async def test_renamed_repository_is_found(store, stored_as):  # noqa: F811
     """The records of the factory have the old name. GitHub's links have the new one."""
