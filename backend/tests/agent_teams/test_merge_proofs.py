@@ -47,7 +47,7 @@ class GitHub:
         self.sent, self.credentials, self.compare_fails = [], set(), None
         self.client = GithubClient(httpx.AsyncClient(
             base_url="https://api.github.com", transport=httpx.MockTransport(self.answer)), token="own")
-        self.db = None
+        self.db, self.branch = None, "main"
 
     async def answer(self, request):
         assert self.db is None or not self.db.in_transaction()
@@ -66,7 +66,8 @@ class GitHub:
             return httpx.Response(200, json={"id": number, "full_name": full_name}) if number > 0 else httpx.Response(
                 301, headers={"location": f"https://api.github.com/repositories/{-number}"})
         if rest[0] == "git":
-            return httpx.Response(200, json={"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.head}})
+            return httpx.Response(200, json={
+                "ref": f"refs/heads/{self.branch}", "object": {"type": "commit", "sha": self.head}})
         if rest[0] == "pulls":
             answer = self.pulls[repository, int(rest[1])]
             if not isinstance(answer, dict):
@@ -175,6 +176,8 @@ async def test_target_has_the_exact_head_and_the_current_number(store, github, a
         target = await facts.read_target(db, github.client, scope, room=room)
         assert (target.repository_id, target.branch, target.head_sha) == (expected, "main", HEAD)
         assert len(github.sent) == requests == facts.ROUND_REQUESTS - room.left
+        github.branch = "other"  # an answer about another branch says nothing about this one
+        assert (await facts.read_target(db, github.client, scope)).head_sha is None
         github.tokens["acme/app"] = "nobody"
         target = await facts.read_target(db, github.client, scope)
         # What could not be read is not known. A number that was checked lately stays.
@@ -323,7 +326,8 @@ async def test_blocker_that_needs_more_than_a_round_does_not_stop_the_others(sto
     await _delivered(store, range(100, 130))
     scope_id = await _scope(store)
     blockers = [blocker(40, COMPLETED), *(blocker(number) for number in range(100, 130))]
-    assert await play(github, scope_id, *blockers) == [TOO_MANY] + [UNPROVEN] * 30
+    # A blocker that is done without a request comes before it, and does not count as asked.
+    assert await play(github, scope_id, *blockers, blocker(39, COMPLETED)) == [TOO_MANY] + [UNPROVEN] * 30 + [DONE]
     # It was the only one asked and did not finish, so the next one starts. What one round read is not kept for it.
     assert await play(github, scope_id, *blockers) == [UNPROVEN] + [DONE] * 30
     assert asked(github, "compare")[0] == f"{sha(100)}...{HEAD}" and len(asked(github, "pulls")) == 19
