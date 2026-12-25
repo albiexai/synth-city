@@ -23,7 +23,7 @@ type AuthState = {
   identityReadFinished: boolean
   /** The page to open when the person has read that their sign-in is for this tab only (#2958). */
   tabOnlyPath: string | null
-  /** The page loads again when a running sign-in has answered. */
+  /** The page is about to load again. */
   leaving: boolean
 }
 
@@ -79,9 +79,13 @@ async function finishForAllTabs(session: string, path: string, another: boolean)
   else load(path)
 }
 
-/** A page that has to wait shows nothing of the person before, and their terminals close now. */
+/**
+ * The browser keeps the old page until the factory answers the load. So the pages of the person before close now, and their
+ * terminals with them.
+ */
 function load(path?: string): void {
-  if (afterSignins(() => loadPage(path))) update({ leaving: true })
+  update({ leaving: true })
+  afterSignins(() => loadPage(path))
 }
 
 /** Whether somebody else was signed in here, or is the one this tab asks about. A person who is not known counts as another. */

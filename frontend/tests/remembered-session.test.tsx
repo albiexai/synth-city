@@ -10,7 +10,7 @@ import { AuthCallbackPage } from '../src/features/auth/AuthCallbackPage'
 import { base64url } from '../src/features/auth/api'
 import { SessionHeader } from '../src/features/auth/SessionHeader'
 import { SignInPage, UnlessBlocked } from '../src/features/auth/SignInPage'
-import { finishSignin, requestAuthRefresh, resetAuthState, useSessionGate, useSharedSessionPending } from '../src/features/auth/useSession'
+import { finishSignin, goAsNewPerson, requestAuthRefresh, resetAuthState, useSessionGate, useSharedSessionPending } from '../src/features/auth/useSession'
 import { deleteBridgeAttachment } from '../src/features/cc-bridge/api'
 import { useTerminal } from '../src/features/cc-bridge/useTerminal'
 import { anonymousApiClient, apiFetch, clearUserSession, endSession, getUserSession, isSigningOut, resetRequestTracking, setSigninEnabled, stopSending } from '../src/lib/api'
@@ -766,6 +766,20 @@ describe('a sign-in with the box that is not wanted any more', () => {
     await answer()
     await waitFor(() => expect(assign).toHaveBeenCalledExactlyOnceWith('https://github.test/authorize'))
     expect(revoked()).toEqual([BEN])
+  })
+
+  it.each<[string, () => unknown]>([
+    ['another tab changes the person', () => otherTab(ANA)],
+    ['this tab signs in for all tabs', () => act(async () => { await finishSignin(ANA, '/teams', vi.fn(), true, 1) })],
+    ['this tab goes on as a new person', () => act(() => goAsNewPerson('/teams', vi.fn()))],
+  ])('closes the page of the person before without waiting for the load, when %s', async (_what, change) => {
+    // A factory that hangs keeps the load waiting, and the browser keeps the old page until then.
+    localStorage.setItem(REMEMBERED, BEN)
+    await load()
+    await signedInAs('ben')
+    await change()
+    expect(loadPage).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('group')).toBeNull()
   })
 
   it('closes the page of the person before at once, with its terminals, and only then waits', async () => {

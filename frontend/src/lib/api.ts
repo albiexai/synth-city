@@ -591,12 +591,11 @@ export function anonymousApiClient<T>(endpoint: string, options?: Pick<RequestIn
 const signins = new Set<Promise<unknown>>()
 const SIGNIN_WAIT_MS = 5_000
 
-/** Go to another page, but first let a running sign-in answer, so that its unused session is ended. At most five seconds. True: it waits. */
-export function afterSignins(go: () => void): boolean {
-  if (signins.size === 0) { go(); return false }
+/** Go to another page, but first let a running sign-in answer, so that its unused session is ended. At most five seconds. */
+export function afterSignins(go: () => void): void {
+  if (signins.size === 0) { go(); return }
   const late = new Promise((resolve) => { setTimeout(resolve, SIGNIN_WAIT_MS) })
   void Promise.race([Promise.allSettled(signins), late]).then(go)
-  return true
 }
 
 async function sendAnonymously<T>(endpoint: string, options?: Pick<RequestInit, 'method' | 'body'>): Promise<T> {
