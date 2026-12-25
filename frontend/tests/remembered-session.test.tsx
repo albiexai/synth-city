@@ -1,9 +1,13 @@
 import { useEffect, useSyncExternalStore } from 'react'
 import { act, cleanup, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { BrowserRouter, Route, Routes } from 'react-router-dom'
+import { BrowserRouter, MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App'
+import { recordPath } from '../src/components/layout/recentPages'
+import { Sidebar } from '../src/components/layout/Sidebar'
+import { ProviderProvider } from '../src/contexts/ProviderContext'
+import { SidebarContext } from '../src/contexts/SidebarContext'
 import { actorFetch } from '../src/features/agent-mail/actorAuth'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { AuthCallbackPage } from '../src/features/auth/AuthCallbackPage'
@@ -1029,6 +1033,147 @@ describe('the recent pages of the person before', () => {
     cancelRemember()
     await act(async () => { await signin })
     expect(localStorage.getItem(RECENT)).toBe('["/teams"]')
+  })
+})
+
+// #3004: the factory ends a session and the lists stay in the browser, so they say whose they are.
+describe('whose the recent pages are', () => {
+  const [RECENT, OWNER] = [PRODUCT_STORAGE_KEYS.navRecent, PRODUCT_STORAGE_KEYS.navOwner]
+  const person = (user_id: number) => ({ user_id, github_login: user_id === 1 ? 'ana' : 'ben', display_name: '', role: 'member', credential: 'session' })
+  const me = (user_id: number) => () => json(200, person(user_id))
+  const lists = () => [localStorage.getItem(RECENT), localStorage.getItem(OWNER)]
+  /** Person 1 is signed in and has been to a page. */
+  const firstPerson = async (remembered: boolean) => {
+    if (remembered) localStorage.setItem(REMEMBERED, ANA)
+    else sessionStorage.setItem(OWN.session, OLGA)
+    answers['auth/me'] = me(1)
+    await load('/teams')
+    localStorage.setItem(RECENT, '["/teams"]')
+  }
+
+  it.each([['remembered for all tabs', true], ['of one tab', false]])('are kept for them and dropped for another person after the factory ended a session %s', async (_kind, remembered) => {
+    for (const [userId, left] of [[2, null], [1, '["/teams"]']] as const) {
+      sessionStorage.clear(); localStorage.clear(); answers = {}
+      // The first person of this browser. Their identity read fails, so the sign-in alone says whose the pages are.
+      answers['auth/me'] = () => json(500)
+      await load('/sign-in')
+      await act(async () => { await finishSignin(ANA, '/work', vi.fn(), remembered, 1) })
+      await follow()
+      localStorage.setItem(RECENT, '["/teams"]')
+      answers['auth/me'] = () => json(401, { detail: 'user_session_invalid' })
+      await act(async () => { await requestAuthRefresh(); await turn() })
+      expect([getUserSession(), localStorage.getItem(RECENT)]).toEqual([null, '["/teams"]'])
+      answers['auth/me'] = me(userId)
+      await load('/sign-in')
+      await act(async () => { await finishSignin(BEN, '/work', vi.fn(), remembered, userId) })
+      expect(lists()).toEqual([left, String(userId)])
+    }
+  })
+
+  it('are dropped when the page finds that another person signed in in another tab', async () => {
+    await firstPerson(true)
+    localStorage.setItem(REMEMBERED, BEN)
+    answers['auth/me'] = me(2)
+    await load('/teams')
+    expect(lists()).toEqual([null, '2'])
+  })
+
+  it.each([['known', false], ['still to come at the sign-in', true]])('are left alone when sign-in is not required and the status is %s', async (_when, late) => {
+    status = { ...ON, remembered_sessions: undefined }
+    localStorage.setItem(OWNER, '1') // From a time when sign-in was required.
+    await firstPerson(false)
+    answers['auth/me'] = me(2)
+    await act(async () => { await requestAuthRefresh(); await turn() })
+    const statusCame = late ? later('auth/status', status) : undefined
+    await load('/sign-in')
+    await act(async () => { await finishSignin(BEN, '/work', vi.fn(), false, 3) })
+    if (statusCame) {
+      // The reply for the session before is dropped, and the page asks again.
+      delete answers['auth/status']
+      await statusCame()
+    }
+    expect(lists()).toEqual(['["/teams"]', '1'])
+  })
+
+  // The status of the page fails or is slow. The sign-in does not wait, and the lists are decided when the status comes.
+  it.each<[string, string | null, number, 'fails' | 'is late', [string | null, string]]>([
+    ['another person', '1', 2, 'fails', [null, '2']],
+    ['another person', '1', 2, 'is late', [null, '2']],
+    ['the same person', '1', 1, 'is late', ['["/teams"]', '1']],
+    ['the first person with an id', null, 2, 'fails', ['["/teams"]', '2']],
+  ])('wait for the status at a sign-in by %s (before: %s, id %i) when it %s', async (_who, owner, userId, how, expected) => {
+    sessionStorage.setItem(OWN.session, OLGA)
+    localStorage.setItem(RECENT, '["/teams"]')
+    if (owner) localStorage.setItem(OWNER, owner)
+    answers['auth/me'] = () => json(500) // The status alone decides.
+    const statusCame = how === 'is late' ? later('auth/status', ON) : undefined
+    if (!statusCame) answers['auth/status'] = () => json(500)
+    await load('/sign-in')
+    await act(async () => { await finishSignin(BEN, '/work', vi.fn(), false, userId) })
+    expect(lists()).toEqual(['["/teams"]', owner])
+    delete answers['auth/status'] // A reply for the session before is dropped, and the page asks again.
+    if (statusCame) await statusCame()
+    else await act(async () => { await requestAuthRefresh(); await turn() })
+    expect(lists()).toEqual(expected)
+  })
+
+  // The sidebar of the page that opens after a sign-in, while the status is still unknown.
+  const showSidebar = async () => {
+    cleanup()
+    await act(async () => { render(<MemoryRouter><ProviderProvider><SidebarContext.Provider value={{ collapsed: false, setCollapsed: () => {} }}>
+      <Sidebar />
+    </SidebarContext.Provider></ProviderProvider></MemoryRouter>) })
+  }
+  const shown = () => [
+    screen.queryByRole('navigation', { name: 'Recent' })?.textContent ?? null,
+    screen.getByRole('button', { name: /^(Expand|Collapse) Insights$/ }).getAttribute('aria-expanded'),
+  ]
+  const stored = () => [...lists(), localStorage.getItem(PRODUCT_STORAGE_KEYS.navOpen)]
+
+  it.each<[string, object, boolean, boolean, (string | null)[], (string | null)[]]>([
+    ['is required', ON, false, false, [null, '2', null], [null, 'false']],
+    ['is required, after a reload', ON, true, false, [null, '2', null], [null, 'false']],
+    ['is not required', { ...ON, remembered_sessions: undefined }, false, false, ['["/work"]', '1', '["/insights"]'], ['RecentWork', 'true']],
+    ['is required, after the first person signs in again', ON, false, true, ['["/work"]', '1', '["/insights"]'], ['RecentWork', 'true']],
+  ])('are not shown or written in the sidebar until the status says that sign-in %s', async (_name, answer, reload, firstAgain, kept, visible) => {
+    answers['agent-teams/presets'] = () => json(200, { presets: [] })
+    answers['factory/campaigns'] = () => json(200, { campaigns: [] })
+    answers['auth/me'] = () => json(500)
+    const firstStatus = later('auth/status', ON) // For a session that has changed when it comes: it decides nothing.
+    localStorage.setItem(RECENT, '["/work"]'); localStorage.setItem(OWNER, '1'); localStorage.setItem(PRODUCT_STORAGE_KEYS.navOpen, '["/insights"]')
+    await load('/sign-in')
+    await act(async () => { await finishSignin(BEN, '/work', vi.fn(), false, 2) })
+    if (firstAgain) await act(async () => { await finishSignin(ANA, '/work', vi.fn(), false, 1) })
+    if (reload) await load('/sign-in')
+    await showSidebar()
+    expect(shown()).toEqual(firstAgain ? visible : [null, 'false'])
+    if (!firstAgain) {
+      await userEvent.click(screen.getByRole('button', { name: 'Expand Teams' }))
+      await act(async () => { recordPath('/teams', ''); await turn() }) // A page that is opened while the sign-in waits.
+    }
+    expect(stored()).toEqual(['["/work"]', '1', '["/insights"]'])
+
+    status = answer
+    delete answers['auth/status']
+    await firstStatus()
+    expect([...stored(), localStorage.getItem(PRODUCT_STORAGE_KEYS.navPending)]).toEqual([...kept, null])
+    expect(shown()).toEqual(visible)
+    // The next change writes only what the sidebar shows now.
+    await userEvent.click(screen.getByRole('button', { name: /^(Expand|Collapse) Teams$/ }))
+    expect(JSON.parse(localStorage.getItem(PRODUCT_STORAGE_KEYS.navOpen)!)).toEqual([...JSON.parse(kept[2] ?? '[]'), '/teams'])
+  })
+
+  it.each<[string, boolean, () => unknown]>([
+    ['another tab', true, () => localStorage.setItem(REMEMBERED, BEN)],
+    ['this tab', false, () => finishSignin(BEN, '/work', vi.fn(), false, 2)],
+  ])('keep their owner when a late answer is about the person before a sign-in in %s', async (_where, remembered, signIn) => {
+    await firstPerson(remembered)
+    const answer = later('auth/me', person(1))
+    await act(async () => { void requestAuthRefresh(); await turn() })
+    await act(async () => { await signIn(); await turn() })
+    localStorage.setItem(OWNER, '2'); localStorage.setItem(RECENT, '["/work"]')
+    await answer()
+    expect(lists()).toEqual(['["/work"]', '2'])
   })
 })
 

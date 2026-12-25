@@ -6,6 +6,10 @@ export const PRODUCT_STORAGE_KEYS = {
   actorToken: 'albiex-synth-city-agent-mail-actor-token',
   navOpen: 'albiex-synth-city:nav-open',
   navRecent: 'albiex-synth-city:nav-recent',
+  // #3004, new: the user id that the two entries above belong to.
+  navOwner: 'albiex-synth-city:nav-owner',
+  // #3004, new: a user id that signed in before the page knew whether sign-in is required.
+  navPending: 'albiex-synth-city:nav-pending',
   // #2088: the step 2 plan names this sessionStorage key. It is new, so it has no legacy name to convert.
   userSession: 'synthCityUserSession',
   // #2643, both new too. The session that all tabs of this browser share (localStorage), and the mark of a tab whose own
