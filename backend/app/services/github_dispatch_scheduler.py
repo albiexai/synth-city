@@ -113,6 +113,8 @@ class GithubDispatchScheduler:
                 replace_existing=True,
                 max_instances=1,
                 coalesce=True,
+                # A late run starts late and is not skipped (the default limit is 1 s, #3046).
+                misfire_grace_time=None,
             )
 
     async def run_repo_job(self, owner: str, repo: str) -> None:
