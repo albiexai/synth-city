@@ -298,7 +298,10 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
     await resolve_uncovered_notices(db, preset_id, now=current.replace(tzinfo=None))
     if via == "token":
         await operations_health_service.stage_supervisor_overlap(db, actor_id=actor.id, now=current.replace(tzinfo=None))
-    if managed is not None:
+    if managed is None:  # The session can expire while the writes above wait for a lock.
+        await db.flush()
+        await agent_mail_service.require_live_session(db, credential)
+    else:
         from app.models.database import SupervisorRunEvent
         db.add(SupervisorRunEvent(run_id=managed[0], event="report_authorized"))
     if previous_status != "healthy":

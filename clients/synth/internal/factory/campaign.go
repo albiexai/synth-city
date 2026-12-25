@@ -37,6 +37,11 @@ type CampaignProgress struct {
 	NeedsYou                        int         // the rows of Needs you in the same summary
 	NeedsUnknown                    bool        // that summary cannot say all that needs you
 	Err                             error
+
+	// SinceStart counts the done issues delivered at or after the campaign start.
+	// It means nothing when SinceStartKnown is false.
+	SinceStart      int
+	SinceStartKnown bool
 }
 
 // Delivery is one delivered issue. At is zero when the answer has no merge time.
@@ -205,6 +210,11 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 			} `json:"latest_done"`
 			Groups []AreaCount `json:"not_started_groups"`
 
+			SinceStart *struct {
+				Count      *int
+				Incomplete *bool
+			} `json:"delivered_since_start"`
+
 			InScope json.RawMessage `json:"in_scope_count"`
 		}
 	}
@@ -278,6 +288,13 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 		}
 	}
 	slices.SortStableFunc(areas, func(a, b AreaCount) int { return cmp.Compare(b.Count, a.Count) })
+	// The count is usable only when it is complete and fits inside the done issues.
+	var since int
+	sinceKnown := false
+	if d := c.SinceStart; d != nil && d.Count != nil && d.Incomplete != nil &&
+		!*d.Incomplete && *d.Count >= 0 && *d.Count <= *c.Done {
+		since, sinceKnown = *d.Count, true
+	}
 	name := strings.TrimSpace(Plain(summary.Description))
 	if name == "" {
 		name = team.Name
@@ -290,5 +307,7 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 		Queued: *c.Queued, InScope: optional(inScope), Closed: optional(c.Closed),
 		BacklogKnown: c.BacklogState == "available" && !uncertain, BacklogStale: c.BacklogStale,
 		ID: max(0, c.ID), Next: c.DispatchOrder, Delivered: delivered, NotStarted: areas,
+
+		SinceStart: since, SinceStartKnown: sinceKnown,
 	}
 }

@@ -226,7 +226,7 @@ async def test_start_columns_are_added_empty_and_an_older_controller_can_still_w
     try:
         async with engine.connect() as conn:
             await conn.run_sync(Base.metadata.create_all)
-            for column in ("first_brief_at", "unstarted_attempt"):
+            for column in ("first_brief_at", "unstarted_attempt", "dependency_hold", "dependency_checked_at"):
                 await conn.execute(text(f"ALTER TABLE github_work_items DROP COLUMN {column}"))
             await conn.execute(insert, {"number": 7})
             await conn.commit()
@@ -234,8 +234,9 @@ async def test_start_columns_are_added_empty_and_an_older_controller_can_still_w
                 await _run_sqlite_compat_migrations(conn)
             await conn.execute(insert, {"number": 8})  # v4.6 names only the columns it knows
             assert (await conn.execute(text(
-                "SELECT issue_number, first_brief_at, unstarted_attempt FROM github_work_items ORDER BY issue_number"
-            ))).all() == [(7, None, None), (8, None, None)]
+                "SELECT issue_number, first_brief_at, unstarted_attempt, dependency_hold, dependency_checked_at "
+                "FROM github_work_items ORDER BY issue_number"
+            ))).all() == [(7, None, None, None, None), (8, None, None, None, None)]
     finally:
         await engine.dispose()
 

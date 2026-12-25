@@ -38,12 +38,17 @@ def _updated_at(issue: dict) -> datetime:
 
 
 def _require_issue(issue: dict, repository: str) -> None:
-    """Refuse an issue whose identity, state, labels, milestone or time is missing or malformed."""
+    """Refuse an issue whose identity, text, state, labels, milestone or time is missing or malformed."""
     state, labels, milestone = issue.get("state"), issue.get("labels"), issue.get("milestone", False)
     if type(issue.get("number")) is not int:
         raise GithubClientResponseError("GitHub ready issue number was invalid")
     if str(issue.get("repository_url", "")).casefold() != f"https://api.github.com/repos/{repository}".casefold():
         raise GithubClientResponseError("GitHub ready issue repository was invalid")
+    address = f"https://github.com/{repository}/issues/{issue['number']}"
+    if str(issue.get("html_url", "")).casefold() != address.casefold():
+        raise GithubClientResponseError("GitHub ready issue address was invalid")
+    if not isinstance(issue.get("title"), str) or not issue["title"].strip():
+        raise GithubClientResponseError("GitHub ready issue title was invalid")
     if not isinstance(state, str) or state not in {"open", "closed"}:
         raise GithubClientResponseError("GitHub ready issue state was invalid")
     if not isinstance(labels, list) or not all(

@@ -1496,6 +1496,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("handoff_expires_at", "DATETIME"),
         ("first_brief_at", "DATETIME"),
         ("unstarted_attempt", "INTEGER"),
+        ("dependency_hold", "JSON"),
+        ("dependency_checked_at", "DATETIME"),
     ):
         if work_item_columns and column not in work_item_columns:
             await conn.execute(text(f"ALTER TABLE github_work_items ADD COLUMN {column} {definition}"))
@@ -1785,7 +1787,9 @@ async def init_db() -> None:
                 ))
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS first_brief_at TIMESTAMP, "
-                    "ADD COLUMN IF NOT EXISTS unstarted_attempt INTEGER"
+                    "ADD COLUMN IF NOT EXISTS unstarted_attempt INTEGER, "
+                    "ADD COLUMN IF NOT EXISTS dependency_hold JSON, "
+                    "ADD COLUMN IF NOT EXISTS dependency_checked_at TIMESTAMP"
                 ))
                 await conn.execute(text(
                     "ALTER TABLE github_head_reviews ADD COLUMN IF NOT EXISTS review_kind VARCHAR DEFAULT 'general' NOT NULL"

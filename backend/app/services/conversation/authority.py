@@ -56,7 +56,9 @@ async def resolve_link(db: AsyncSession, link_id: int, *, now: datetime) -> Deli
             last_start.label("last_start"), team, session,
         ).select_from(link).join(user, user.id == link.owner_user_id).join(actor, actor.id == link.actor_id)
         .outerjoin(team, acting_team())
-        .outerjoin(session, and_(session.actor_id == actor.id, session.ended_at.is_(None)))
+        # A launch that was lost while its pane is open also has no end time. It is no target.
+        .outerjoin(session, and_(session.actor_id == actor.id, session.ended_at.is_(None),
+                                 session.state.in_(("running", "starting", "stopping"))))
         .where(link.id == link_id).execution_options(populate_existing=True))).all()
     if not rows or rows[0].link_removed_at is not None:
         return "link_removed"

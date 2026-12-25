@@ -9,18 +9,19 @@ import pytest_asyncio
 from sqlalchemy import select, update
 
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubWorkItem, GithubWorkspace, TeamGithubScope,
+    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubWorkItem, GithubWorkspace, MailMessage, TeamGithubScope,
 )
 from app.services import factory_audit_service, github_coordination_service, github_workspace_service as workspace_module
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_app_auth_service import GithubAppAuthService
 from app.services.github_dispatch_service import _item_identity, github_dispatch_service
+from app.services.github_operator_attention_service import github_operator_attention_service
 from app.services.github_workspace_service import GithubWorkspaceCredentialRevokeError, github_workspace_service
 from app.services.unstarted_release import Reservation, release_unstarted
 from tests.agent_teams.test_dispatch_started import ControllerStopped, _fail_first, _locked, factory  # noqa: F401
 from tests.agent_teams.test_github_app_auth_service import _key_pair, _settings
 from tests.agent_teams.test_github_dispatch_service import (  # noqa: F401  (two autouse fixtures)
-    _pending_item, host_has_enough_memory, no_discovered_panes,
+    _create_registered_slot_member, _pending_item, host_has_enough_memory, no_discovered_panes,
 )
 
 pytestmark = [pytest.mark.invariant, pytest.mark.asyncio]
@@ -312,3 +313,88 @@ async def test_failed_mail_of_a_started_retry_keeps_its_attempt(factory, monkeyp
     assert state.item.dispatch_status == "dispatched" and len(state.mails) == 2
     assert (state.lease.lease_token == leases[0]) is not revocable
     assert factory.launcher.await_count == 2
+
+
+@pytest_asyncio.fixture
+async def notices(factory, unreleased):  # noqa: F811
+    """The failed release, seen by the reminder and by the operator's attention query."""
+    async with factory.maker() as db:
+        item = await db.get(GithubWorkItem, factory.ids.item)
+        owner = await _create_registered_slot_member(db, await db.get(AgentTeamSlot, item.owner_slot_id))
+        await db.commit()
+        owner_id = owner.id
+
+    async def remind():
+        """The reminders sent now, then every reminder Mail so far."""
+        async with factory.maker() as db:
+            sent = await github_dispatch_service.remind_held_leases(db, await db.get(TeamGithubScope, factory.ids.scope))
+            return sent, list((await db.scalars(select(MailMessage).where(
+                MailMessage.subject == "Release needed: issue #2694").order_by(MailMessage.id))).all())
+
+    async def attention():
+        async with factory.maker() as db:
+            scope = await db.get(TeamGithubScope, factory.ids.scope)
+            return (await github_operator_attention_service.reminder_snapshot(db, [scope]))["rows"]
+
+    async def change(model, **values):
+        key = GithubWorkItem.id if model is GithubWorkItem else GithubWorkspace.leased_item_id
+        async with factory.maker() as db:
+            await db.execute(update(model).where(key == factory.ids.item).values(**values))
+            await db.commit()
+
+    return SimpleNamespace(remind=remind, attention=attention, change=change, owner_id=owner_id)
+
+
+async def test_failed_release_reminds_the_builder_and_reaches_the_operator(factory, unreleased, notices):  # noqa: F811
+    token = (await factory.seen()).lease.lease_token
+    sent, mails = await notices.remind()
+    assert sent == 1 and [mail.recipient_member_id for mail in mails] == [notices.owner_id]
+    text = mails[0].body_markdown
+    assert "Reminder 1 of 4" in text and "tries again" in text and "must wait" in text
+    for wrong in ("workspace_released", "lease token", "Commit", token):
+        assert wrong not in text
+    assert (await notices.remind())[0] == 0  # the usual delay
+    assert await notices.attention() == []  # the usual limit
+
+    long_ago = datetime.utcnow() - timedelta(days=2)
+    await notices.change(GithubWorkspace, lease_release_reminder_count=3, lease_release_reminded_at=long_ago)
+    assert (await notices.remind())[0] == 1
+    [row] = await notices.attention()
+    assert (row.kind, row.issue_number, row.reminder_count, row.reminder_cap) == ("workspace_release", 2694, 4, 4)
+    await notices.change(GithubWorkspace, lease_release_reminded_at=long_ago)
+    assert (await notices.remind())[0] == 0
+
+    unreleased.broken = False
+    await factory.poll()
+    assert (await factory.seen()).lease is None
+    sent, mails = await notices.remind()
+    assert (sent, len(mails), await notices.attention()) == (0, 2, [])
+
+
+@pytest.mark.parametrize("reason", [None, "queued_slot_busy", "dispatch_paused"])
+async def test_ordinary_pending_item_with_a_lease_is_in_neither(notices, reason):
+    await notices.change(GithubWorkItem, pending_reason=reason)
+    assert await notices.remind() == (0, [])
+    await notices.change(GithubWorkspace, lease_release_reminder_count=4)
+    assert await notices.attention() == []
+
+
+@pytest.mark.parametrize("moment", ["before_the_fresh_read", "before_the_write"])
+async def test_reminder_is_not_sent_when_the_reason_changes_first(factory, notices, monkeypatch, moment):  # noqa: F811
+    async with factory.maker() as db:
+        scope = await db.get(TeamGithubScope, factory.ids.scope)
+        owner, name = (db, "get") if moment == "before_the_fresh_read" else (github_dispatch_service, "_owner_member")
+        original, calls = getattr(owner, name), []
+
+        async def change_first(*args, **kwargs):
+            calls.append(name)
+            if len(calls) == 1:
+                await notices.change(GithubWorkItem, pending_reason=None)
+            return await original(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, name, change_first)
+            assert await github_dispatch_service.remind_held_leases(db, scope) == 0
+    assert calls
+    assert await notices.remind() == (0, [])
+    assert (await factory.seen()).lease.lease_release_reminder_count == 0

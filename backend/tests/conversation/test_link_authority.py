@@ -1,5 +1,6 @@
 """A chat reaches a Supervisor only with its owner's authority, and what a removal ends (v4.7, #2742)."""
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -17,7 +18,7 @@ from app.services.conversation import links, states, store
 from app.services.conversation.authority import DeliveryTarget, cancel_for, resolve_link
 from app.services.github_client import GithubUserProfile
 from app.services.principal import Principal
-from app.services.supervisor_sessions import service
+from app.services.supervisor_sessions import reconcile, service
 from tests.conversation.conftest import ACTOR, NOW, link
 
 pytestmark = pytest.mark.asyncio
@@ -320,6 +321,26 @@ async def test_active_session_is_the_target(factory, state):
     session = await add_session(factory, state=state)
     target = await resolved(factory, now=LATER)
     assert (target.session.id, target.situation) == (session, state)
+
+
+@pytest.mark.parametrize("checked, situation", [(None, "ended"), (-1, "ended"), (1, "outside")],
+                         ids=["never", "before", "after"])
+async def test_lost_launch_with_an_open_pane_is_no_target(factory, checked, situation):
+    """It has no end time, because its pane still holds the place (#3026). The numbers are minutes from its start."""
+    session = await add_session(factory, state="starting")
+    now = NOW + timedelta(minutes=2)
+    if checked is not None:
+        when = NOW + timedelta(minutes=checked)
+        async with factory.begin() as db:
+            await db.execute(update(AgentTeamPreset).where(AgentTeamPreset.id == 1).values(
+                supervisor_checked_at=when, supervisor_checkin_via="token", supervisor_next_check_at=when))
+    async with factory() as db:
+        name = service.session_name(await db.get_one(SupervisorSession, session))
+        await reconcile.reconcile_all(db, probe=SimpleNamespace(panes=lambda: {name: [("%1", 1)]}), now=now)
+    async with factory() as db:
+        lost = await db.get_one(SupervisorSession, session)
+    assert (lost.state, lost.ended_at) == ("lost", None)
+    assert await resolved(factory, now=now) == DeliveryTarget(1, ACTOR, None, situation)
 
 
 @pytest.mark.parametrize("change", [

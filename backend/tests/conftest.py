@@ -11,6 +11,7 @@ from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import pytest
 from pydantic_settings import BaseSettings
 
@@ -172,6 +173,79 @@ def isolated_github_rate_limit_state(monkeypatch):
     # The rate-limit service is process-wide; a 403 recorded by one test must not pause /health in the next.
     from app.services.github_rate_limit_service import github_rate_limit_service
     monkeypatch.setattr(github_rate_limit_service, "_observations", OrderedDict())
+
+
+class GatedGithub:
+    """A dependency gate, and a GitHub with the list and the links of the test. Any other request fails the test."""
+
+    def __init__(self):
+        from app.services.dependency_gate import DependencyGate
+        from app.services.github_client import GithubClient
+
+        self.gate, self.sent, self.db = DependencyGate(), [], None
+        self.listed: dict[int, list[dict]] = {}  # each ready issue with its blockers
+        self.changes: dict[int, dict] = {}  # other fields of a ready issue
+        self.links_failure = None  # the answer to every reading of links
+        self.answers = {}  # path: the JSON or the httpx.Response of a request that a test expects
+        self.during = {}  # a part of a path: what happens once, while that request runs
+        self.client = GithubClient(httpx.AsyncClient(
+            base_url="https://api.github.com", transport=httpx.MockTransport(self._answer)), token="fixture")
+
+    @staticmethod
+    def blocker(number, state="OPEN", reason=None, repository="Acme/App", repository_id=1):
+        return {"number": number, "title": f"Blocker {number}", "state": state, "stateReason": reason,
+                "repository": {"databaseId": repository_id, "nameWithOwner": repository}}
+
+    @staticmethod
+    def issue(number, total=0, labels=("albiex-synth-city-ready",)):
+        return {"number": number, "title": f"Issue {number}", "state": "open", "milestone": None,
+                "html_url": f"https://github.com/Acme/App/issues/{number}", "updated_at": "2026-12-01T00:00:00Z",
+                "repository_url": "https://api.github.com/repos/Acme/App",
+                "labels": [{"name": name} for name in labels],
+                "issue_dependencies_summary": {"total_blocked_by": total}}
+
+    async def _answer(self, request):
+        assert self.db is None or not self.db.in_transaction(), "a request inside a transaction"
+        path = request.url.path
+        self.sent.append(path)
+        for part in [part for part in self.during if part in path]:
+            await self.during.pop(part)()
+        answer = self.answers.get(path)
+        if path == "/repos/Acme/App/issues":
+            page = int(request.url.params.get("page", 1))
+            rows = [{**self.issue(number, len(blockers)), **self.changes.get(number, {})}
+                    for number, blockers in self.listed.items()]
+            following = request.url.copy_set_param("page", page + 1)
+            answer = httpx.Response(200, json=rows[(page - 1) * 100:page * 100], headers={
+                "link": f'<{following}>; rel="next"'} if len(rows) > page * 100 else {})
+        elif path == "/graphql":
+            answer = self.links_failure or {"data": {"repository": {f"i{number}": {
+                "number": number, "issueDependenciesSummary": {"totalBlockedBy": len(blockers)},
+                "blockedBy": {"totalCount": len(blockers), "pageInfo": {"hasNextPage": False}, "nodes": blockers},
+            } for number, blockers in self.listed.items()}}}
+        elif path.startswith("/repos/Acme/App/git/ref/heads/") and answer is None:
+            answer = {"ref": path.removeprefix("/repos/Acme/App/git/").replace("ref/", "refs/", 1),
+                      "object": {"type": "commit", "sha": "e" * 40}}
+        elif path.lower() == "/repos/acme/app" and answer is None:
+            answer = self.answers.get("/repos/Acme/App") or {
+                "id": 1, "full_name": "Acme/App", "default_branch": "main"}
+        if answer is None:
+            pytest.fail(f"Unexpected GitHub request: {path}")
+        return answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
+
+    async def read(self, db, scope):
+        """What a poll reads before its evaluation: the ready list and the links of its issues."""
+        self.db = db
+        return await self.gate.read_scope(db, scope, self.client)
+
+
+@pytest.fixture
+def gated_github(monkeypatch):
+    from app.services import dependency_facts
+
+    monkeypatch.setattr(dependency_facts, "_COMPARED", {})
+    monkeypatch.setattr(dependency_facts, "_NEXT", {})
+    return GatedGithub()
 
 
 @pytest.fixture(autouse=True)

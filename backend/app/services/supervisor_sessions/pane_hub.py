@@ -44,6 +44,7 @@ _RENAME_NOREPLACE = 1
 logger = logging.getLogger(__name__)
 OUTPUT_UNAVAILABLE: dict[str, str | int] = {"type": "output_unavailable", "reason": "pipe_closed"}
 STREAM_REFUSED: dict[str, str | int] = {"type": "output_unavailable", "reason": "stream_folder_refused"}
+STREAM_FAILED: dict[str, str | int] = {"type": "output_unavailable", "reason": "stream_setup_failed"}
 OUTPUT_AVAILABLE: dict[str, str | int] = {"type": "output_available"}
 
 Frame = bytes | dict[str, str | int]
@@ -59,6 +60,10 @@ class PaneUnanswered(PaneGone):
 
 class PaneBusy(Exception):
     """The pane is in copy mode and can still be watched."""
+
+
+class StreamFolderRefused(OSError):
+    """The factory refused the stream folder. Any other OSError during stream setup has another cause (#2864)."""
 
 
 class Subscriber:
@@ -158,7 +163,7 @@ def _create_stream_root(parent: int, name: str, owner: int, group: int | None) -
             info = os.fstat(directory)
             # A setgid parent passes its setgid bit to the new folder; nothing else may differ from mkdir's 0700.
             if info.st_uid != owner or stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o700 or os.listdir(directory):
-                raise OSError("Supervisor stream directory changed during creation")
+                raise StreamFolderRefused("Supervisor stream directory changed during creation")
             created = (info.st_dev, info.st_ino)
             if group is not None:
                 os.fchown(directory, -1, group)
@@ -189,6 +194,21 @@ def _root_problem(info: os.stat_result, owner: int, group: int | None) -> str | 
     return None
 
 
+def _open_folder(parent: int, name: str, owner: int, group: int | None) -> int:
+    try:
+        return os.open(name, _DIRECTORY_FLAGS, dir_fd=parent)
+    except OSError as exc:
+        # An entry that fails the folder check is refused also when it cannot be opened: a file, a link, a closed
+        # folder of another account. A correct folder that cannot be opened now is a setup failure.
+        try:
+            problem = _root_problem(os.stat(name, dir_fd=parent, follow_symlinks=False), owner, group)
+        except OSError:
+            problem = None
+        if problem is None:
+            raise
+        raise StreamFolderRefused(exc.errno, exc.strerror) from exc
+
+
 def _open_stream_root(layout: InstallationLayout, *, create: bool) -> tuple[int, int | None]:
     """Open the stream root once and check it on the fd (#2568).
 
@@ -201,18 +221,18 @@ def _open_stream_root(layout: InstallationLayout, *, create: bool) -> tuple[int,
     parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         try:
-            root = os.open(path.name, _DIRECTORY_FLAGS, dir_fd=parent)
+            root = _open_folder(parent, path.name, owner, group)
         except FileNotFoundError:
             if not create:
                 raise
             with suppress(FileExistsError):
                 # Someone else's folder appeared at the name: it gets the same checks as any existing folder.
                 _create_stream_root(parent, path.name, owner, group)
-            root = os.open(path.name, _DIRECTORY_FLAGS, dir_fd=parent)
+            root = _open_folder(parent, path.name, owner, group)
         try:
             problem = _root_problem(os.fstat(root), owner, group)
             if problem is not None:
-                raise OSError(f"Supervisor stream directory {problem}")
+                raise StreamFolderRefused(f"Supervisor stream directory {problem}")
         except BaseException:
             os.close(root)
             raise
@@ -251,7 +271,7 @@ def _open_fifo(name: str, directory: int, owner: int, flags: int = os.O_RDONLY) 
     try:
         info = os.fstat(fd)
         if not stat.S_ISFIFO(info.st_mode) or info.st_uid != owner:
-            raise OSError("Supervisor stream is not a controller-owned FIFO")
+            raise StreamFolderRefused("Supervisor stream is not a controller-owned FIFO")
     except BaseException:
         os.close(fd)
         raise
@@ -263,7 +283,7 @@ def _make_fifo(root: int, name: str, owner: int, group: int | None) -> tuple[int
     directory = os.open(name, _DIRECTORY_FLAGS, dir_fd=root)
     try:
         if os.fstat(directory).st_uid != owner:
-            raise OSError("Supervisor stream folder is not controller-owned")
+            raise StreamFolderRefused("Supervisor stream folder is not controller-owned")
         if group is not None:
             os.fchown(directory, -1, group)
             os.fchmod(directory, 0o2750)
@@ -275,7 +295,7 @@ def _make_fifo(root: int, name: str, owner: int, group: int | None) -> tuple[int
             keeper = _open_fifo("output", directory, owner, os.O_WRONLY)
             if not os.path.samestat(os.fstat(reader), os.fstat(keeper)):
                 os.close(keeper)
-                raise OSError("Supervisor stream FIFO changed while it was opened")
+                raise StreamFolderRefused("Supervisor stream FIFO changed while it was opened")
         except BaseException:
             os.close(reader)
             raise
@@ -309,7 +329,7 @@ class _Stream:
         try:
             # Only the controller writes here, so anything but session folders means this is not the stream folder.
             if any(not _SESSION_NAME.fullmatch(entry) for entry in os.listdir(root)):
-                raise OSError("Supervisor stream directory holds unexpected entries")
+                raise StreamFolderRefused("Supervisor stream directory holds unexpected entries")
             name = f"session-{session_id}-{secrets.token_hex(8)}"
             os.mkdir(name, 0o700, dir_fd=root)
             try:
@@ -455,9 +475,9 @@ class PaneHub:
                 if self._stream is None:
                     try:
                         opened = _Stream.open(self._layout, self._pane.bound.session_id)
-                    except OSError:
-                        # #2568: a refused stream folder denies live output only, never the attach or input.
-                        self._unavailable = STREAM_REFUSED
+                    except OSError as exc:
+                        # #2568: a stream setup failure denies live output only, never the attach or input.
+                        self._unavailable = STREAM_REFUSED if isinstance(exc, StreamFolderRefused) else STREAM_FAILED
                     else:
                         await self._pane.replace_pipe(opened.path)
                 snapshot = await self._pane.snapshot()

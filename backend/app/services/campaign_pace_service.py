@@ -290,6 +290,12 @@ async def submit(db, request_id, request: Submission, *, session=None, actor_id=
     row.status, row.answered_at = "answered", now
     await db.execute(update(MailMessage).where(MailMessage.id == request_id).values(request_status="answered"))
     result = _summary(row, latest, _labels(figures))
+    if row.author_role == "supervisor":  # The session can expire while the writes above wait for a lock.
+        await db.flush()
+        try:
+            await agent_mail_service.require_live_session(db, credential)
+        except ActorCredentialChanged:
+            raise PaceError("campaign_summary_wrong_author", 403) from None
     await db.commit()
     return result
 
