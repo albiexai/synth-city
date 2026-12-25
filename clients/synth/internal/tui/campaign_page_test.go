@@ -28,7 +28,8 @@ func campaignPageScreen(t *testing.T, w, h int) screen {
 	start := time.Date(2026, 12, 23, 23, 49, 0, 0, time.UTC)
 	now := start.Add(9*time.Hour + 30*time.Minute)
 	row := factory.CampaignProgress{Team: factory.Team{ID: 1, Name: "release-team"}, Status: "active", Selector: "milestone:v4.7",
-		Done: 27, UnderWay: 5, Queued: 11, ToDo: 143, InScope: 175, Closed: 17, BacklogKnown: true, StartedAt: start, AsOf: now}
+		Done: 27, UnderWay: 5, Queued: 11, ToDo: 143, InScope: 175, Closed: 17, BacklogKnown: true, StartedAt: start, AsOf: now,
+		SinceStart: 27, SinceStartKnown: true}
 	row.ID = 7
 	for i, title := range []string{"[SI-A5b] Browser Mail follows the session", "[SI-A13a] Vite marks a browser on another computer",
 		"[CV-R3] Screen classifier for chat", "fix(dispatch): keep the workspace when the tmux launch times out",
@@ -345,9 +346,10 @@ func TestCampaignPageNeverShowsAnotherTeamsPageForATeamItCannotRead(t *testing.T
 func TestCampaignPageGoldens(t *testing.T) {
 	for _, size := range [][2]int{{120, 36}, {80, 24}, {48, 24}} {
 		for name, s := range map[string]screen{
-			fmt.Sprintf("campaign_page_tabs_%d", size[0]):  tabbed(campaignPageScreen(t, size[0], size[1]), 3),
-			fmt.Sprintf("campaign_page_%d", size[0]):       campaignPageScreen(t, size[0], size[1]),
-			fmt.Sprintf("campaign_page_needs_%d", size[0]): needing(campaignPageScreen(t, size[0], size[1])),
+			fmt.Sprintf("campaign_page_tabs_%d", size[0]):        tabbed(campaignPageScreen(t, size[0], size[1]), 3),
+			fmt.Sprintf("campaign_page_%d", size[0]):             campaignPageScreen(t, size[0], size[1]),
+			fmt.Sprintf("campaign_page_needs_%d", size[0]):       needing(campaignPageScreen(t, size[0], size[1])),
+			fmt.Sprintf("campaign_page_unseparated_%d", size[0]): unseparated(campaignPageScreen(t, size[0], size[1])),
 		} {
 			t.Run(name, func(t *testing.T) { assertGolden(t, name, render(s)) })
 			for _, mode := range []string{"dark", "light"} {
@@ -360,12 +362,37 @@ func TestCampaignPageGoldens(t *testing.T) {
 	}
 }
 
+// unseparated is the answer of a controller that cannot separate the deliveries
+// before the start.
+func unseparated(s screen) screen {
+	s.campaigns.rows[0].SinceStart, s.campaigns.rows[0].SinceStartKnown = 0, false
+	return s
+}
+
+// The pace counts the deliveries since the start. The page still shows all done.
+func TestCampaignPageFinishDayCountsDeliveriesSinceStart(t *testing.T) {
+	for since, want := range map[int]string{
+		27: "At this pace: Sat 26 Dec",
+		9:  "At this pace: Wed 30 Dec",
+		5:  "At this pace: Tue 5 Jan",
+		4:  "No date yet: fewer than 5 deliveries",
+	} {
+		s := campaignPageScreen(t, 100, 20)
+		s.campaigns.rows[0].SinceStart = since
+		if v := render(s); !strings.Contains(v, want) || !strings.Contains(v, "27 of 175 issues") {
+			t.Errorf("%d since the start: want %q and 27 of 175:\n%s", since, want, v)
+		}
+	}
+}
+
 // The approved picture has no held items, so their line has its own golden.
 func TestCampaignPageNamesTheItemsOutsideTheOtherGroups(t *testing.T) {
 	s := campaignPageScreen(t, 48, 24)
 	s.campaigns.rows[0].InScope += 3
 	assertGolden(t, "campaign_page_held_48", render(s))
 }
+
+const unseparatedText = "No date: deliveries before the start are not separated"
 
 func TestCampaignPageSaysWhyThereIsNoFinishDay(t *testing.T) {
 	if v := render(campaignPageScreen(t, 100, 20)); !strings.Contains(v, "At this pace: Sat 26 Dec") {
@@ -376,8 +403,16 @@ func TestCampaignPageSaysWhyThereIsNoFinishDay(t *testing.T) {
 		change func(*factory.CampaignProgress)
 		want   string
 	}{
-		{func(r *factory.CampaignProgress) { r.Done = 4 }, "No date yet: fewer than 5 deliveries"},
-		{func(r *factory.CampaignProgress) { r.Done = 0 }, "No date yet: fewer than 5 deliveries"},
+		{func(r *factory.CampaignProgress) { r.SinceStart = 4 }, "No date yet: fewer than 5 deliveries"},
+		{func(r *factory.CampaignProgress) { r.SinceStart = 0 }, "No date yet: fewer than 5 deliveries"},
+		{func(r *factory.CampaignProgress) { r.SinceStartKnown = false }, unseparatedText},
+		// Without the count, the total of done issues cannot stand in for it.
+		{func(r *factory.CampaignProgress) { r.Done, r.SinceStartKnown = 4, false }, unseparatedText},
+		{func(r *factory.CampaignProgress) { r.BacklogKnown, r.SinceStartKnown = false, false }, "No date: the backlog is unknown"},
+		{func(r *factory.CampaignProgress) { r.BacklogStale, r.SinceStartKnown = true, false }, "No date: the backlog reading is old"},
+		{func(r *factory.CampaignProgress) { nothingLeft(r); r.SinceStartKnown = false }, "No work remaining"},
+		// A controller with no start also sends no count: the start is the reason.
+		{func(r *factory.CampaignProgress) { r.StartedAt, r.SinceStartKnown = time.Time{}, false }, "No date: the start time is unknown"},
 		{func(r *factory.CampaignProgress) { nothingLeft(r); r.BacklogKnown = false }, "No date: the backlog is unknown"},
 		{func(r *factory.CampaignProgress) { r.BacklogStale = true }, "No date: the backlog reading is old"},
 		{func(r *factory.CampaignProgress) { r.StartedAt = time.Time{} }, "No date: the start time is unknown"},
