@@ -455,6 +455,7 @@ async def _lock_teams_for_role_removal(db: AsyncSession, user_id: int, affected_
 
 
 async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) -> None:
+    from app.services.conversation.links import remove_user_access
     from app.services.factory_supervisor import sync_factory_supervisor
 
     # Take the user-policy lock, then actors by ID, then team rows by ID.
@@ -492,6 +493,8 @@ async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) ->
         delete(TeamDirector).where(TeamDirector.user_id == user_id).returning(TeamDirector.preset_id)
     )).all()
     recording_actor = derive_actor(actor_kind="operator", via=principal.via)
+    # Before the teams: a removed user gets no notice about a lost team.
+    await remove_user_access(db, user_id, now=datetime.utcnow(), recording_actor=recording_actor)
     await unbind_teams_no_longer_directed(db, user_id, reason="user_removed", recording_actor=recording_actor)
     await sync_factory_supervisor(db, recording_actor=recording_actor)
     for team_id in sorted(team_ids) or [None]:
