@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type KeyboardEvent } from 'react'
+import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { MoreHorizontal } from 'lucide-react'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
@@ -12,8 +12,8 @@ export interface RowMenuItem {
 
 const FOCUSABLE_ITEM = '[role="menuitem"]:not(:disabled)'
 
-/** A roster action menu with keyboard navigation and readable permission refusals. */
-export function RowMenu({ label, items }: { label: string; items: RowMenuItem[] }) {
+/** An action menu with keyboard navigation and readable permission refusals. The button shows three dots, or `children`. */
+export function RowMenu({ label, items, children, className = 'p-1.5' }: { label: string; items: RowMenuItem[]; children?: ReactNode; className?: string }) {
   const [open, setOpen] = useState(false)
   const id = useId()
   const menu = useRef<HTMLDivElement>(null)
@@ -42,9 +42,9 @@ export function RowMenu({ label, items }: { label: string; items: RowMenuItem[] 
           type="button"
           aria-label={label}
           aria-haspopup="menu"
-          className="rounded-md border p-1.5 hover:bg-accent focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+          className={`rounded-md border hover:bg-accent focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring ${className}`}
         >
-          <MoreHorizontal aria-hidden="true" className="h-4 w-4" />
+          {children ?? <MoreHorizontal aria-hidden="true" className="h-4 w-4" />}
         </button>
       </PopoverTrigger>
       <PopoverContent
