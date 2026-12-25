@@ -47,6 +47,9 @@ test('@active campaign progress shows campaign scope without an empty-filter pro
         ...summary.campaign, campaign_status: 'active', backlog_state: 'available',
         done_count: 2, in_scope_count: 3, closed_without_delivery_count: 3,
         under_way_count: 0, attention_count: 0, queued_count: 0, not_started_count: 1,
+        // The exact count agrees with the older fields, as a controller's answer does (#2683).
+        counts: { done: 2, under_way: 0, attention: 0, held_or_queued: 0, not_started: 1, total: 3 },
+        backlog_note: null, backlog_repositories: [], backlog_stale: false, uncertain_closed_count: 0,
       },
     },
   }))

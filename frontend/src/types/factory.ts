@@ -1,6 +1,7 @@
 // Generated from accepted P01 schema1; provenance: tests/fixtures/factory/PROVENANCE.md.
 import type { AgentStatus } from './agentStatus';
 import type { RequiredCIUnreadableSignal } from './agentTeams';
+import type { CampaignBacklogRepository, CampaignCounts, CampaignNote } from "./agentTeams";
 export type FactoryErrorDetail = {
   code:
     | "invalid_filter"
@@ -354,6 +355,12 @@ export type WorkCampaign = {
   in_scope: number | null;
   done: number;
   not_started?: WorkNotStartedIssue[];
+  /** As on TeamCampaignSummary; "not_recorded" is a finished campaign with nothing stored to count. */
+  counts?: CampaignCounts | null;
+  note?: CampaignNote | "not_recorded" | null;
+  repositories?: CampaignBacklogRepository[];
+  uncertain_closed_count?: number;
+  observed_at?: string | null;
 };
 
 export type WorkListResponse = {

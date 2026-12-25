@@ -1,5 +1,5 @@
 import type { TeamCampaignSummary } from "@/types/agentTeams";
-import { campaignBarLabel } from "./campaign";
+import { campaignBarLabel, campaignParts } from "./campaign";
 
 // The bar is always drawn when there is known work. With a readable backlog it
 // shows the whole campaign. Without one it shows only the work that Albiex Synth City has
@@ -7,9 +7,8 @@ import { campaignBarLabel } from "./campaign";
 // suggests that the campaign is nearly done.
 export function CampaignBar({ campaign: c }: { campaign: TeamCampaignSummary }) {
   const known = c.backlog_state === "available";
-  const todo = c.queued_count + (c.not_started_count ?? 0);
-  const attention = c.attention_count ?? 0;
-  const total = c.done_count + c.under_way_count + attention + todo;
+  const { done, underWay, attention, todo } = campaignParts(c);
+  const total = done + underWay + attention + todo;
   if (total === 0) return null;
   // With an unknown remainder the known work fills 80% of the bar.
   const scale = known ? 100 : 80;
@@ -20,8 +19,8 @@ export function CampaignBar({ campaign: c }: { campaign: TeamCampaignSummary }) 
       aria-label={campaignBarLabel(c)}
       className="flex h-2 overflow-hidden rounded bg-muted"
     >
-      <span className="bg-success" style={{ width: width(c.done_count) }} />
-      <span className="bg-violet-500" style={{ width: width(c.under_way_count) }} />
+      <span className="bg-success" style={{ width: width(done) }} />
+      <span className="bg-violet-500" style={{ width: width(underWay) }} />
       <span className="bg-amber-500" style={{ width: width(attention) }} />
       <span data-testid="campaign-bar-todo" className="bg-muted-foreground/50" style={{ width: width(todo) }} />
       {!known && (
