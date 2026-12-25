@@ -37,7 +37,11 @@ test('@active repository setup saves a disabled scope and reports a rejected sub
     await page.goto('/repositories/new')
     await expect(main.getByRole('textbox', { name: /path|branch/i })).toHaveCount(0)
     await main.getByRole('textbox', { name: 'GitHub repository' }).fill(`example-org/${repo}`)
-    await main.getByRole('combobox', { name: 'Local checkout' }).selectOption({ index: 1 })
+    // By name, not by position: until the lists arrive, position 1 is "Other path…" (#2995).
+    const checkout = main.getByRole('combobox', { name: 'Local checkout' })
+    const sampleApp = checkout.locator('option', { hasText: /^sample-app \(/ })
+    await expect(sampleApp).toHaveCount(1)
+    await checkout.selectOption((await sampleApp.getAttribute('value'))!)
     await expect(main.getByRole('combobox', { name: 'Branch', exact: true })).toHaveValue('origin/HEAD')
     await main.getByRole('button', { name: 'Continue to configuration' }).click()
     await main.getByRole('combobox', { name: 'Team setup' }).selectOption('existing')
