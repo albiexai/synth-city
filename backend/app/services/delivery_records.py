@@ -279,6 +279,13 @@ def _settle(
             delivered[pull] += index.merged.get((name, pull), {}).values()
         for pull, proofs in ends.items():
             ended[pull] += proofs.values()
+    # A pull request has one merge. So all its reports in this repository must have the same commit, also those that
+    # prove nothing for this issue. If two of them disagree, one is wrong, and nobody can say which.
+    reports = {pull: [proof for name in exact for proof in index.merged.get((name, pull), {}).values()]
+               for pull in seen}
+    for (name, _), ends in index.superseded.items():
+        for pull in ends.keys() & seen if name in exact else ():
+            reports[pull] += ends[pull].values()
     records, candidates, unlinked, undecided, closed = [], set(), {}, set(), set()
     for pull in seen:
         outcomes = [index.outcomes[name, pull] for name in sorted(names) if (name, pull) in index.outcomes]
@@ -289,9 +296,9 @@ def _settle(
         # A real delivery wins over a superseded end for the same pull request.
         proofs = sorted(delivered[pull] or ended.get(pull, []), key=lambda each: each.event_id)
         proofs += merges if pull in linked else []
-        if len({each.merge_commit_sha for each in proofs if each.merge_commit_sha}) > 1:
+        if len({each.merge_commit_sha for each in reports[pull] + merges if each.merge_commit_sha}) > 1:
             candidates.add(pull)
-            undecided.add(pull)  # a pull request has one merge, so one of the two reports is wrong
+            undecided.add(pull)
         elif proofs:
             records.append(_record(issue, pull, proofs, superseded=not delivered[pull] and pull in ended))
         elif merges:
