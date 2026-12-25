@@ -37,6 +37,7 @@ function closeText(code: number, reason: string): string {
 const UNAVAILABLE_TEXT: Readonly<Record<string, string>> = {
   pipe_closed: 'The pane’s output pipe stopped. An admin can check the layout.work_root check on the Installation page.',
   stream_folder_refused: 'The factory refused the Supervisor’s stream folder. An admin can find the folder and the reason in the controller log.',
+  stream_setup_failed: 'The factory could not set up the Supervisor’s live output. An admin can find the cause in the controller log.',
 }
 
 export function SupervisorTerminal({ session, waiting }: { session: SupervisorSession; waiting: boolean }) {
