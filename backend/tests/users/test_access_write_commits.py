@@ -1,20 +1,25 @@
-"""A write that gives or ends access is saved before its answer (#2969).
+"""A write is saved before its answer: access writes (#2969) and then every write route (#2971).
 
-get_db commits after FastAPI has sent the answer. So each write here is committed first: another connection sees the
-change when the answer starts, and a commit that fails is not answered as a success.
+get_db commits after FastAPI has sent the answer. The API router therefore commits a write's session first: another
+connection sees the change when the answer starts, and a commit that fails is not answered as a success.
 """
 # ruff: noqa: F811  (`session_maker` and `web` are shared pytest fixtures)
 
 from contextlib import contextmanager
 from itertools import count
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
+from fastapi.routing import APIRoute, iter_route_contexts
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, select
+from starlette.requests import HTTPConnection
 
+from app import database, main
 from app.api.v1 import auth_github_device
 from app.config import settings
+from app.database import commit_before_answer, get_db
 from app.models.database import FactoryUser, MailExternalActor, TeamDirector, UserSession
 from app.models.schemas import MailExternalActorCreate
 from app.services import github_device_signin, local_signin
@@ -44,7 +49,8 @@ async def saved(store):
         (FactoryUser.id, FactoryUser.role, FactoryUser.removed_at, FactoryUser.github_user_id),
         (TeamDirector.preset_id, TeamDirector.user_id),
         (UserSession.id, UserSession.user_id, UserSession.revoked_at),
-        (MailExternalActor.id, MailExternalActor.token_hash, MailExternalActor.revoked_at),
+        (MailExternalActor.id, MailExternalActor.token_hash, MailExternalActor.revoked_at,
+         MailExternalActor.owner_user_id),
     )
     async with store() as db:
         return [sorted(tuple(row) for row in await db.execute(select(*columns))) for columns in groups]
@@ -84,8 +90,8 @@ def failing_commits(store):
 
 
 class Factory:
-    def __init__(self, store, client, answers, provider, monkeypatch):
-        self.store, self.client, self.answers = store, client, answers
+    def __init__(self, store, client, answers, sessions, provider, monkeypatch):
+        self.store, self.client, self.answers, self.sessions = store, client, answers, sessions
         self.provider, self.monkeypatch = provider, monkeypatch
 
     async def person(self, role="member", *, directs=False, sessions=1):
@@ -113,7 +119,9 @@ class Factory:
 @pytest_asyncio.fixture
 async def factory(session_maker, web, monkeypatch):
     with callers.gated_app(session_maker) as app:
-        answers = []
+        # The app's own get_db, on the test database: only it records the session that must be committed.
+        del app.dependency_overrides[database.get_db]
+        answers, sessions = [], []
 
         async def observed(scope, receive, send):
             async def at_answer(message):
@@ -122,10 +130,11 @@ async def factory(session_maker, web, monkeypatch):
                 await send(message)
 
             await app(scope, receive, at_answer)
+            sessions.append(len(scope.get(database.REQUEST_SESSIONS, ())))
 
         transport = ASGITransport(app=observed, client=("127.0.0.1", 50000), raise_app_exceptions=False)
         async with AsyncClient(transport=transport, base_url="http://localhost:8000") as client:
-            yield Factory(session_maker, client, answers, web[1], monkeypatch)
+            yield Factory(session_maker, client, answers, sessions, web[1], monkeypatch)
 
 
 async def add_user(factory):
@@ -221,10 +230,17 @@ async def restore_actor(factory):
     return admin, "POST", f"{ACTORS}/{await factory.tool(revoked=True)}/restore", None
 
 
+# Its route leaves the write to get_db.
+async def assign_actor_owner(factory):
+    _, admin, _ = await factory.person("admin")
+    user_id, _, _ = await factory.person()
+    return admin, "PUT", f"{ACTORS}/{await factory.tool()}/owner", {"user_id": user_id}
+
+
 WRITES = [
     add_user, claim_bootstrap, unclaim_bootstrap, change_user, remove_user, add_director, remove_director,
     sign_out, revoke_session, sign_out_everywhere, local_sign_in, web_sign_in, device_sign_in,
-    revoke_actor, rotate_actor, restore_actor,
+    revoke_actor, rotate_actor, restore_actor, assign_actor_owner,
 ]
 
 
@@ -233,6 +249,7 @@ async def test_an_access_write_is_saved_when_its_answer_starts(factory, write):
     headers, method, path, body = await write(factory)
     before = await saved(factory.store)
     factory.answers.clear()
+    factory.sessions.clear()
 
     response = await factory.client.request(method, path, headers=headers, json=body)
 
@@ -240,6 +257,7 @@ async def test_an_access_write_is_saved_when_its_answer_starts(factory, write):
     after = await saved(factory.store)
     assert after != before
     assert factory.answers == [after]
+    assert factory.sessions == [1]  # the guards and the route share it
 
 
 @pytest.mark.parametrize("write", WRITES, ids=lambda write: write.__name__)
@@ -252,3 +270,48 @@ async def test_an_access_write_that_cannot_be_saved_is_not_a_success(factory, wr
 
     assert response.status_code >= 500
     assert await saved(factory.store) == before
+
+
+def _dependencies(dependant):
+    for child in dependant.dependencies:
+        yield child
+        yield from _dependencies(child)
+
+
+async def test_every_write_route_commits_before_its_answer():
+    """A new write route is covered, or this test names it."""
+    without_get_db = set()
+    for context in iter_route_contexts(main.app.routes):
+        if not isinstance(getattr(context, "original_route", context), APIRoute):
+            continue
+        if context.methods <= {"GET", "HEAD", "OPTIONS"}:
+            continue
+        found = list(_dependencies(context.dependant))
+        commit = [dependency for dependency in found if dependency.call is commit_before_answer]
+        sessions = [dependency for dependency in found if dependency.call is get_db]
+        assert [(d.scope, d.dependencies) for d in commit] == [("function", [])], context.path_format
+        # One session for the whole request: the guards and the route share it.
+        assert all(d.use_cache and d.scope is None for d in sessions), context.path_format
+        if not sessions:
+            without_get_db.add(context.path_format)
+    assert without_get_db == {f"{API}/auth/github/web/start"}
+
+
+@pytest.mark.parametrize("kind,method,pending,raises,commits", [
+    ("http", "POST", True, False, 1),
+    ("http", "DELETE", True, False, 1),
+    ("http", "POST", False, False, 0),  # already committed: its commit listeners must not run again
+    ("http", "POST", True, True, 0),  # the handler refused or failed
+    ("http", "GET", True, False, 0),
+    ("websocket", None, True, False, 0),
+], ids=["post", "delete", "nothing-pending", "handler-raised", "read", "websocket"])
+async def test_what_is_committed_before_the_answer(kind, method, pending, raises, commits):
+    session = Mock(in_transaction=Mock(return_value=pending), commit=AsyncMock())
+    scope = {"type": kind, "method": method, "headers": [], database.REQUEST_SESSIONS: [session]}
+    dependency = commit_before_answer(HTTPConnection(scope))
+    await anext(dependency)
+
+    with pytest.raises(LookupError if raises else StopAsyncIteration):
+        await (dependency.athrow(LookupError()) if raises else anext(dependency))
+
+    assert session.commit.await_count == commits
