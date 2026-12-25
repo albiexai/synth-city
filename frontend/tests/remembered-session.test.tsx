@@ -110,6 +110,12 @@ function refuse(method: 'getItem' | 'setItem' | 'removeItem', refuses: (area: St
 }
 const signedInAs = (name: string) => screen.findByRole('group', { name: `Signed in as ${name}, member` })
 const click = async (name: string | RegExp) => userEvent.click(await screen.findByRole('button', { name }))
+/** By the header's menu, which a factory with required sign-in shows, or by the one button. */
+const signOut = async (item = 'Sign out') => {
+  await click(/^Sign out( options)?$/)
+  const choice = screen.queryByRole('menuitem', { name: item })
+  if (choice) await userEvent.click(choice)
+}
 
 describe('tabs that share the remembered session', () => {
   it.each([['/sign-in?returnTo=%2Fteams', '/teams'], ['/sign-in', '/']])('follow a sign-in and a sign-out in another tab: %s', async (address, opens) => {
@@ -197,7 +203,7 @@ describe('a tab with a credential of its own', () => {
     await apiFetch('teams')
     expect(loadPage).not.toHaveBeenCalled()
     expect(calls.at(-1)!.credential).toBe(kind === 'key' ? KEY : OLGA)
-    await click(kind === 'key' ? 'Forget key' : 'Sign out')
+    await (kind === 'key' ? click('Forget key') : signOut())
     await waitFor(() => expect(loadPage).toHaveBeenCalledOnce())
     await follow()
     calls = []
@@ -231,18 +237,58 @@ describe('the end of a remembered session', () => {
     expect(loadPage).toHaveBeenCalledOnce() // Ben has signed in, so this tab follows instead of asking for a sign-in.
   })
 
-  it.each<[string, () => Response | Promise<Response>]>([
-    ['204', () => new Response(null, { status: 204 })], ['401', () => json(401)], ['403', () => json(403)], ['500', () => json(500)], ['no answer in time', () => new Promise(() => {})],
-  ])('a sign-out clears first, then revokes, and loads the sign-in page: %s', async (_name, answer) => {
+  // Only a 2xx says that the factory did it: a 401 can also refuse only this request.
+  describe.each([['this session', false], ['everywhere', true]])('a sign-out of %s', (_what, everywhere) => {
+    it.each<[string, () => Response | Promise<Response>, number, boolean]>([
+      ['2xx', () => json(200, { ended_sessions: 3 }), 1, true], ['401', () => json(401), 1, false], ['403', () => json(403), 1, false],
+      ['500', () => json(500), 2, false], ['no answer in time', () => new Promise(() => {}), 2, false],
+    ])('clears first, then asks the factory, and the sign-in page says what it did: %s', async (_name, answer, tries, ended) => {
+      localStorage.setItem(REMEMBERED, ANA)
+      await load()
+      const path = everywhere ? 'auth/sign-out-everywhere' : 'auth/sign-out'
+      let atRevoke: string | null = 'not asked'
+      answers[path] = () => { atRevoke = localStorage.getItem(REMEMBERED); return answer() }
+      if (everywhere) await signOut('Sign out everywhere')
+      else await click('Sign out options')
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      if (everywhere) screen.getByRole('button', { name: 'Sign out everywhere' }).click()
+      else screen.getByRole('menuitem', { name: 'Sign out' }).click()
+      await act(async () => { await vi.advanceTimersByTimeAsync(12_000) })
+      vi.useRealTimers()
+      expect(atRevoke).toBeNull()
+      expect(calls.filter((call) => call.path.startsWith('auth/sign-out'))).toEqual(Array(tries).fill({ path, credential: ANA }))
+      const reason = everywhere ? (ended ? 'everywhere' : 'everywhere_unconfirmed') : ended ? null : 'unconfirmed'
+      expect(loadPage).toHaveBeenCalledExactlyOnceWith(reason ? `/sign-in?reason=${reason}` : '/sign-in')
+      // What the next page shows.
+      await load(vi.mocked(loadPage).mock.lastCall![0]!)
+      expect(screen.queryByRole('status')?.textContent ?? '').toContain(reason === 'everywhere' ? 'Signed out everywhere' : '')
+      if (ended) expect(screen.queryByRole('alert')).toBeNull()
+      else expect(screen.getByRole('alert')).toHaveTextContent(everywhere ? /did not confirm it, so all your sessions.* may still be valid/ : /did not confirm it, so the session may still be valid/)
+    })
+  })
+
+  it('a sign-out everywhere asks first, names what ends, and Cancel sends nothing', async () => {
     localStorage.setItem(REMEMBERED, ANA)
     await load()
-    let atRevoke: string | null = 'not asked'
-    answers['auth/sign-out'] = () => { atRevoke = localStorage.getItem(REMEMBERED); return answer() }
-    vi.useFakeTimers({ shouldAdvanceTime: true })
-    screen.getByRole('button', { name: 'Sign out' }).click()
-    await act(async () => { await vi.advanceTimersByTimeAsync(12_000) })
-    expect(atRevoke).toBeNull()
-    expect(loadPage).toHaveBeenCalledExactlyOnceWith('/sign-in')
+    await signOut('Sign out everywhere')
+    const question = await screen.findByRole('alertdialog', { name: 'Sign out everywhere?' })
+    for (const ends of [/browsers/, /phones/, /terminal clients/, /Mail/, /open terminals/i, /Supervisors .*keep/]) expect(question).toHaveTextContent(ends)
+    await click('Cancel')
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Sign out options' })).toHaveFocus()
+    expect(calls.filter(({ path }) => path.startsWith('auth/sign-out'))).toEqual([])
+    expect(localStorage.getItem(REMEMBERED)).toBe(ANA)
+  })
+
+  it('a factory without required sign-in keeps the one button', async () => {
+    status = { signin_enabled: true, device_flow_enabled: false }
+    sessionStorage.setItem(OWN.session, OLGA)
+    await load()
+    expect(await screen.findByRole('button', { name: 'Sign out' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Sign out options' })).toBeNull()
+    answers['auth/sign-out'] = () => json(403)
+    await click('Sign out')
+    await waitFor(() => expect(window.location.pathname + window.location.search).toBe('/sign-in'))
   })
 
   it.each([['Ben signs in in another tab', true], ['Back restores the page', false]])('a running sign-out ends before the page loads: %s', async (_name, signsIn) => {
@@ -250,7 +296,7 @@ describe('the end of a remembered session', () => {
     await load()
     let finish: (response: Response) => void = () => {}
     answers['auth/sign-out'] = () => new Promise((resolve) => { finish = resolve })
-    await click('Sign out')
+    await signOut()
     await waitFor(() => expect(calls.at(-1)).toEqual({ path: 'auth/sign-out', credential: 'ana-session' }))
     otherTab(signsIn ? 'ben-session' : null, signsIn ? undefined : new PageTransitionEvent('pageshow', { persisted: true }))
     expect(loadPage).not.toHaveBeenCalled()
@@ -268,7 +314,7 @@ describe('a page that must not send', () => {
     refuse('removeItem', (_area, key) => !key.includes('actor'))
     answers['auth/sign-out'] = answer
     if (name === '401') await act(async () => { answers.teams = answer; await apiFetch('teams') }) // This blocks the page. It does not say that the session has ended.
-    await click('Sign out')
+    await signOut()
     if (name.endsWith('status')) await waitFor(() => expect(isSigningOut()).toBe(false)).then(() => { delete answers['auth/status']; return act(() => requestAuthRefresh()) })
     if (!name.startsWith('200')) {
       expect(await screen.findByText(/You asked to sign out\. The factory did not confirm it, so/, {}, { timeout: 4_000 })).toBeVisible()
@@ -393,8 +439,9 @@ describe('a page that must not send', () => {
     const release = holdLock()
     localStorage.setItem(REMEMBERED, ANA)
     await load()
+    await click('Sign out options')
     vi.useFakeTimers()
-    screen.getByRole('button', { name: 'Sign out' }).click()
+    screen.getByRole('menuitem', { name: 'Sign out' }).click()
     await act(() => vi.advanceTimersByTimeAsync(4_900))
     expect([isBlocked(), getUserSession(), localStorage.getItem(REMEMBERED)]).toEqual([false, null, ANA])
     await act(() => vi.advanceTimersByTimeAsync(100))
@@ -1042,7 +1089,7 @@ const STEPS: Record<string, () => unknown> = {
   'continue': async () => { await act(turn); [...document.querySelectorAll('button')].find(({ textContent }) => textContent === 'Continue as ana')?.click() },
   'key dialog': () => setOperatorToken(NEW),
   'forget key': () => clearOperatorToken(),
-  'sign-out': () => document.querySelector<HTMLElement>('[title="Sign out"]')!.click(),
+  'sign-out': async () => { await act(async () => screen.getByRole('button', { name: 'Sign out options' }).click()); screen.getByRole('menuitem', { name: 'Sign out' }).click() },
   'a 401': () => { answers.teams = () => json(401, { detail: 'user_session_invalid' }); return apiFetch('teams').finally(() => { delete answers.teams }) },
   'other tab': () => window.dispatchEvent(new StorageEvent('storage', { key: REMEMBERED })),
   'back': () => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),

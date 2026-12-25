@@ -23,6 +23,12 @@ COMPLETE = f"{settings.api_v1_prefix}/auth/local/complete"
 STATUS = f"{settings.api_v1_prefix}/auth/status"
 INVALID = (400, {"detail": "local_code_invalid"})
 UNKNOWN = "x" * 32
+# Sign-in as in v4.6: GitHub only, with all five settings.
+SWITCH_OFF = {
+    "signin_required": False, "github_oauth_client_id": "synthetic-client",
+    "github_oauth_client_secret": "synthetic-secret", "operator_token": "synthetic-key",
+    "synth_city_public_url": "https://factory.invalid", "mail_capability_tokens_required": True,
+}
 
 
 @pytest_asyncio.fixture
@@ -184,11 +190,7 @@ async def test_route_is_404_with_the_switch_off(factory, monkeypatch):
     with callers.gated_app(factory) as app:
         async with here(app) as browser, here(app, address="203.0.113.9") as remote:
             with monkeypatch.context() as patch:
-                for name, value in {
-                    "signin_required": False, "github_oauth_client_id": "synthetic-client",
-                    "github_oauth_client_secret": "synthetic-secret", "operator_token": "synthetic-key",
-                    "synth_city_public_url": "https://factory.invalid", "mail_capability_tokens_required": True,
-                }.items():
+                for name, value in SWITCH_OFF.items():
                     patch.setattr(settings, name, value)
                 for caller in (browser, remote):
                     assert answer(await caller.post(COMPLETE, json=body)) == (404, {"detail": "signin_not_configured"})
@@ -250,6 +252,22 @@ async def test_redeemed_session_is_the_bootstrap_admin(linked, factory):
     assert (session.sign_in_method, session.client) == ("local", "browser")
     async with factory() as db:
         assert (await db.get_one(FactoryUser, admin.id)).last_signed_in_at is not None
+
+
+async def test_me_says_how_the_person_signed_in(factory, monkeypatch):
+    """The web offers the claim card to a local session. The key has no way of signing in, and v4.6 has no field."""
+    async def method(caller):
+        answered = await caller.get(f"{settings.api_v1_prefix}/auth/me")
+        assert answered.status_code == 200
+        return answered.json().get("sign_in_method", "left out")
+
+    with callers.gated_app(factory) as app:
+        async with factory() as db, callers.local_person(app, db, "admin") as local, callers.admin(app, db) as github, \
+                callers.emergency_key(app) as key:
+            assert [await method(caller) for caller in (local, github, key)] == ["local", "github", "left out"]
+            for name, value in SWITCH_OFF.items():
+                monkeypatch.setattr(settings, name, value)
+            assert await method(github) == "left out"
 
 
 async def test_code_is_not_in_the_database_the_audit_or_the_log(factory, tmp_path, caplog):

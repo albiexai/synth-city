@@ -17,6 +17,8 @@ export type UserIdentity = {
   credential: 'emergency_key' | 'session'
   directed_preset_ids: number[] | 'all'
   github_avatar_url: string | null
+  // Left out for the emergency key, and by a controller that does not require sign-in.
+  sign_in_method?: 'github' | 'local'
 }
 
 export type WebStart = { authorize_url: string; state: string }
