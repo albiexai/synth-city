@@ -149,37 +149,44 @@ class ChatDelivery:
         except (PaneInputRefused, OSError):
             return self._left(await self._look(), "input_refused")
 
-        enter_by = pasted_at + ENTER_WITHIN_SECONDS.get(self.provider, OPERATION_SECONDS)
+        enter_by = pasted_at + ENTER_WITHIN_SECONDS.get(self.provider, TEXT_SHOWS_SECONDS)
         equal_reads = 0
         while True:
-            look = await self._look()
+            look = await self._look_until(enter_by)
+            if look is None:
+                return self._left(await self._look(), "no_match")
             equal_reads = equal_reads + 1 if self._holds(look, text) else 0
             if equal_reads == 2:
                 break
-            if self.clock() >= min(enter_by, pasted_at + TEXT_SHOWS_SECONDS):
-                return self._left(look, "text_not_shown")
             await _pause(READ_PAUSE_SECONDS)
         # The screen comes last: a prompt can open while the database answers.
         reason = await refused()
-        before = await self._look()
-        if reason is None and self.clock() > enter_by:
-            reason = "too_late"
-        if reason or not self._holds(before, text):
-            return self._left(before, reason or "text_not_shown")
+        before = await self._look_until(enter_by)
+        if reason or before is None or not self._holds(before, text):
+            return self._left(before or await self._look(), reason or "no_match")
         try:
             await send_input(self.tmux, self.pane.bound, [("key", "Enter")])
         except (PaneInputRefused, OSError):
             return self._left(await self._look(), "input_refused")
 
-        entered_at = self.clock()
+        sent_by = self.clock() + SENT_SECONDS
         while True:
-            after = await self._look()
+            after = await self._look_until(sent_by)
+            if after is None:
+                return self._left(await self._look(), "no_proof")
             if after.mode == "0" and sent_after_enter(
                     self.provider, before.screen, after.screen, text, line_was_empty=True):
                 return DeliveryResult("delivered", "sent")
-            if self.clock() - entered_at >= SENT_SECONDS:
-                return self._left(after, "not_sent")
             await _pause(READ_PAUSE_SECONDS)
+
+    async def _look_until(self, deadline: float) -> _Look | None:
+        """None when the screen came too late. It is no proof then, also when it shows the right thing."""
+        try:
+            async with asyncio.timeout(max(0, deadline - self.clock())):
+                look = await self._look()
+        except TimeoutError:
+            return None
+        return look if self.clock() <= deadline else None
 
     async def _look(self) -> _Look:
         """The state of the pane and its screen, in one tmux command."""
