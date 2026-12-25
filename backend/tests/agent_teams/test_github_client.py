@@ -578,7 +578,7 @@ async def test_reordered_responses_preserve_the_current_window_and_lowest_count(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case_rows", [
-    pytest.param(('ahead', 'identical'), id="ancestor"),
+    pytest.param(('ahead', 'identical', 'other_spelling'), id="ancestor"),
     pytest.param(('behind', 'diverged', 'wrong_common'), id="not-ancestor"),
     pytest.param((
         'wrong_base',
@@ -615,6 +615,7 @@ async def _check_exact_source_import_ancestry_response(case):
         elif case == "wrong_common": body["merge_base_commit"]["sha"] = BLOB_SHA
         elif case == "wrong_base": body["base_commit"]["sha"] = BLOB_SHA
         elif case == "foreign_url": body["url"] = "https://example.invalid" + endpoint
+        elif case == "other_spelling": body["url"] = "https://api.github.com" + endpoint.replace("owner/repo", "Owner/Repo")
         elif case == "missing_url": body.pop("url")
         elif case == "malformed_url": body["url"] = {"url": "invalid"}
         elif case == "user_url": body["url"] = "https://user@api.github.com" + endpoint
@@ -626,9 +627,9 @@ async def _check_exact_source_import_ancestry_response(case):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url=(
         "https://example.invalid" if case == "foreign_endpoint" else "https://api.github.com")) as http:
         client = GithubClient(http=http, token="ambient-token")
-        if case in {"ahead", "identical", "behind", "diverged", "wrong_common"}:
+        if case in {"ahead", "identical", "other_spelling", "behind", "diverged", "wrong_common"}:
             assert await client.is_commit_ancestor("owner", "repo", COMMIT_SHA, TREE_SHA,
-                token="explicit-token") is (case in {"ahead", "identical"})
+                token="explicit-token") is (case in {"ahead", "identical", "other_spelling"})
         else:
             with pytest.raises(GithubClientResponseError):
                 await client.is_commit_ancestor("owner", "repo", COMMIT_SHA, TREE_SHA,
