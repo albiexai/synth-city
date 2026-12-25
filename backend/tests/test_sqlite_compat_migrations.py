@@ -2686,3 +2686,23 @@ async def test_conversation_tables_and_chat_revision_reach_an_older_database():
             assert (await conn.execute(text("SELECT id, chat_revision FROM supervisor_sessions"))).all() == [(4, None)]
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_wake_attempts_from_an_older_database_get_the_resubmit_time():
+    """#2725: the column is added, a row that was there keeps no time, and a second start changes nothing."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("ALTER TABLE mail_wake_attempts DROP COLUMN resubmitted_at"))
+            await conn.execute(text(
+                "INSERT INTO mail_wake_attempts (id, member_id, actor_type, source, reason_code, correlation_id, "
+                "unread_count, pending_count, result, created_at) "
+                "VALUES (7, 1, 'server', 'auto_nudge', 'auto_nudge', 'c', 1, 0, 'delivered', CURRENT_TIMESTAMP)"
+            ))
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text("SELECT id, resubmitted_at FROM mail_wake_attempts"))).all() == [(7, None)]
+    finally:
+        await engine.dispose()
