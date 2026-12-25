@@ -1,0 +1,118 @@
+"""Store whether a waiting item is held by its dependencies, and give back what a held item had reserved (#2698).
+
+A round reads GitHub for a while, so everything here is a conditional write: it changes the item only while the item,
+its mark and its scope are those that the round read, and only when no later round has decided.
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal
+
+from sqlalchemy import ColumnElement, case, exists, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
+from app.services import github_coordination_service
+from app.services.dependency_projection import SHARED_READER, project
+from app.services.dependency_rules import Evaluation, to_json
+from app.services.github_dispatch_service import (
+    _ATTEMPT_MARKERS, WORKSPACE_NOT_RELEASED, _identity_value_clause, _item_identity_clause,
+)
+from app.services.unstarted_release import Reservation, release_unstarted, reservation_of
+
+
+@dataclass(frozen=True)
+class WaitingItem:
+    """A pending item as one round read it. The decision of the round is for exactly this item."""
+
+    issue_number: int
+    started: bool
+    retry_requested_at: datetime | None
+    reservation: Reservation
+    reserved: bool  # an attempt was prepared, or a workspace is leased
+    scope: tuple[int, str, str, str]  # id, owner, name and base branch
+
+
+async def load_waiting(db: AsyncSession, scope: TeamGithubScope) -> list[WaitingItem]:
+    """The current pending items of a scope. ``db`` must have no pending writes: this ends the transaction."""
+    rows = (await db.execute(
+        select(GithubWorkItem, GithubWorkspace)
+        .outerjoin(GithubWorkspace, GithubWorkspace.leased_item_id == GithubWorkItem.id)
+        .where(GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status == "pending",
+               GithubWorkItem.milestone_replaced_at.is_(None))
+        .order_by(GithubWorkItem.issue_number).execution_options(populate_existing=True))).all()
+    waiting = [WaitingItem(
+        issue_number=item.issue_number, started=item.first_brief_at is not None,
+        retry_requested_at=item.retry_requested_at, reservation=reservation_of(item, workspace),
+        reserved=workspace is not None or any(getattr(item, marker) is not None for marker in _ATTEMPT_MARKERS),
+        scope=(scope.id, scope.repo_owner, scope.repo_name, scope.base_ref),
+    ) for item, workspace in rows]
+    await db.commit()
+    return waiting
+
+
+def _as_read(item: WaitingItem) -> Sequence[ColumnElement[bool]]:
+    """What ``release_unstarted`` does not compare itself."""
+    scope_id, owner, name, base_ref = item.scope
+    started = GithubWorkItem.first_brief_at.is_not(None)
+    return (
+        GithubWorkItem.milestone_replaced_at.is_(None), started if item.started else ~started,
+        _identity_value_clause(GithubWorkItem.retry_requested_at, item.retry_requested_at),
+        exists().where(TeamGithubScope.id == scope_id, TeamGithubScope.repo_owner == owner,
+                       TeamGithubScope.repo_name == name, TeamGithubScope.base_ref == base_ref),
+    )
+
+
+def hold_text(evaluation: Evaluation) -> str | None:
+    """Every reader gets this text, so it does not name an issue of another repository. ``None``: not held."""
+    held = project(evaluation, SHARED_READER, held=True)
+    return held and held.text
+
+
+async def store_decision(
+    db: AsyncSession, item: WaitingItem, evaluation: Evaluation,
+    *, source: Literal["poll", "start", "assignment", "workspace"],
+) -> bool:
+    """Hold the item or let it go. False: the item changed meanwhile, or a later round decided. Commits."""
+    text, table = hold_text(evaluation), GithubWorkItem
+    not_released = table.pending_reason.is_not_distinct_from(WORKSPACE_NOT_RELEASED)
+    old_text = table.dependency_hold["status_note"].as_string()
+    same_text = func.coalesce(old_text, "") == (text or "")
+    if text is None:
+        values = {"dependency_hold": None, "status_note": case((table.status_note == old_text, None),
+                                                               else_=table.status_note)}
+    else:
+        values = {
+            "dependency_hold": {**to_json(evaluation), "source": source, "status_note": text},
+            # A failed release says why the workspace is still taken, until the release succeeds.
+            "status_note": case((not_released, table.status_note), else_=text),
+            "pending_reason": case((not_released, table.pending_reason), else_=None),
+        }
+    await db.commit()  # close a WAL read snapshot before the conditional write
+    result = await db.execute(update(table).where(
+        _item_identity_clause(item.reservation.identity),  # with its status, so only a pending row is written
+        table.attention_disposition["audit_event_id"].as_integer().is_not_distinct_from(item.reservation.mark_event_id),
+        *_as_read(item),
+        or_(table.dependency_checked_at.is_(None), table.dependency_checked_at < evaluation.observed_at),
+    ).values(**values, dependency_checked_at=evaluation.observed_at,
+             updated_at=case((same_text, table.updated_at), else_=datetime.utcnow()),
+             ).execution_options(synchronize_session=False))
+    await db.commit()
+    return result.rowcount == 1
+
+
+async def release_held(db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, evaluation: Evaluation) -> bool:
+    """Give back the reservation of an item that ``evaluation`` holds, while that is still its stored decision.
+
+    A release that failed is tried again by the next round that holds the item. False: nothing was given back.
+    """
+    text = hold_text(evaluation)
+    if text is None or not item.reserved or github_coordination_service.hold_code():
+        return False
+    return await release_unstarted(
+        db, scope, item.reservation,
+        then={"dispatch_status": "pending", "pending_reason": None, "status_note": text},
+        only_if=(*_as_read(item), GithubWorkItem.dependency_hold.is_not(None),
+                 GithubWorkItem.dependency_checked_at == evaluation.observed_at))

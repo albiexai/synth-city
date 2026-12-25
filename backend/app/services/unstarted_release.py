@@ -5,12 +5,12 @@ transaction of the lease release, after that release has read the owner: without
 """
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import exists, update
+from sqlalchemy import ColumnElement, exists, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
@@ -53,11 +53,13 @@ def reservation_of(item: GithubWorkItem, workspace: GithubWorkspace | None) -> R
 async def release_unstarted(
     db: AsyncSession, scope: TeamGithubScope, reservation: Reservation, *,
     then: Mapping[str, Any], audit: Callable[[], Awaitable[Any]] | None = None,
+    only_if: Sequence[ColumnElement[bool]] = (),
 ) -> bool:
     """Write ``then``, free the builder and release the exact lease in one transaction. False: nothing was given back.
 
     When the credential cannot be revoked or the configuration cannot be restored, the item keeps its owner, attempt
     and lease and waits as `workspace_not_released`. dispatch_pending then retries the release before any launch.
+    ``only_if``: more conditions on the item, for each of these writes.
     """
     status = dict(zip(_START_IDENTITY_FIELDS, reservation.identity))["dispatch_status"]
     if status != "pending" and not (status == "dispatched" and reservation.own_claim):
@@ -67,7 +69,7 @@ async def release_unstarted(
     unchanged = (
         GithubWorkItem.id == item_id, _item_identity_clause(reservation.identity),
         GithubWorkItem.scope_id == scope_id, GithubWorkItem.first_brief_at.is_(None),
-        mark.is_not_distinct_from(reservation.mark_event_id),
+        mark.is_not_distinct_from(reservation.mark_event_id), *only_if,
     )
     applied = False
 
