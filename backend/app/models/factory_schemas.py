@@ -323,6 +323,25 @@ class OverviewResponse(FactoryEnvelope):
     reminder_attention_complete: bool = True
 
 
+class CampaignCounts(FactoryModel):
+    done: int = Field(ge=0)
+    under_way: int = Field(ge=0)
+    attention: int = Field(ge=0)
+    held_or_queued: int = Field(ge=0)
+    not_started: int = Field(ge=0)
+    total: int = Field(ge=0)
+
+
+class CampaignBacklogRepository(FactoryModel):
+    scope_id: PositiveId
+    repository: str
+    # A repository with a stored reading and a newer not_found or too_large attempt keeps its count.
+    state: Literal["read", "unread", "not_found", "too_large"]
+    missing: str | None = None
+    observed_at: Timestamp | None = None
+    stale: bool = False
+
+
 class WorkNotStartedIssue(FactoryModel):
     issue_number: PositiveId
     title: str
@@ -338,6 +357,13 @@ class WorkCampaign(FactoryModel):
     in_scope: int | None
     done: int
     not_started: list[WorkNotStartedIssue] | None = Field(default=None, exclude_if=lambda value: value is None)
+    # DP-C4. As on TeamCampaignSummary; "not_recorded" is a finished campaign with nothing stored to count.
+    counts: CampaignCounts | None = Field(default=None, exclude_if=lambda value: value is None)
+    note: Literal["reading", "no_scope", "partial", "not_found", "too_large", "failed", "not_recorded"] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+    repositories: list[CampaignBacklogRepository] = Field(default_factory=list, exclude_if=lambda value: not value)
+    uncertain_closed_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
+    observed_at: Timestamp | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkListResponse(FactoryEnvelope):
@@ -493,25 +519,6 @@ class CampaignAreaGroup(FactoryModel):
 class CampaignDecision(FactoryModel):
     text: str
     state: Literal["later", "now", "done"]
-
-
-class CampaignCounts(FactoryModel):
-    done: int = Field(ge=0)
-    under_way: int = Field(ge=0)
-    attention: int = Field(ge=0)
-    held_or_queued: int = Field(ge=0)
-    not_started: int = Field(ge=0)
-    total: int = Field(ge=0)
-
-
-class CampaignBacklogRepository(FactoryModel):
-    scope_id: PositiveId
-    repository: str
-    # A repository with a stored reading and a newer not_found or too_large attempt keeps its count.
-    state: Literal["read", "unread", "not_found", "too_large"]
-    missing: str | None = None
-    observed_at: Timestamp | None = None
-    stale: bool = False
 
 
 class TeamCampaignSummary(FactoryModel):
