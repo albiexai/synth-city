@@ -152,6 +152,52 @@
           "title": "CampaignDecision",
           "type": "object"
         },
+        "CampaignDelivery": {
+          "additionalProperties": false,
+          "properties": {
+            "issue_number": {
+              "exclusiveMinimum": 0,
+              "title": "Issue Number",
+              "type": "integer"
+            },
+            "merged_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Merged At"
+            },
+            "pull_number": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pull Number"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            }
+          },
+          "required": [
+            "issue_number",
+            "title",
+            "pull_number",
+            "merged_at"
+          ],
+          "title": "CampaignDelivery",
+          "type": "object"
+        },
         "CampaignDispatchItem": {
           "additionalProperties": false,
           "properties": {
@@ -284,6 +330,35 @@
           "title": "CampaignDoneItem",
           "type": "object"
         },
+        "CampaignHourlyDeliveries": {
+          "additionalProperties": false,
+          "properties": {
+            "counts": {
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 12,
+              "title": "Counts",
+              "type": "array"
+            },
+            "incomplete": {
+              "default": false,
+              "title": "Incomplete",
+              "type": "boolean"
+            },
+            "until": {
+              "format": "date-time",
+              "title": "Until",
+              "type": "string"
+            }
+          },
+          "required": [
+            "until",
+            "counts"
+          ],
+          "title": "CampaignHourlyDeliveries",
+          "type": "object"
+        },
         "CampaignQueuedItem": {
           "additionalProperties": false,
           "properties": {
@@ -296,6 +371,26 @@
             "title"
           ],
           "title": "CampaignQueuedItem",
+          "type": "object"
+        },
+        "CampaignStartDeliveries": {
+          "additionalProperties": false,
+          "properties": {
+            "count": {
+              "minimum": 0,
+              "title": "Count",
+              "type": "integer"
+            },
+            "incomplete": {
+              "title": "Incomplete",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "count",
+            "incomplete"
+          ],
+          "title": "CampaignStartDeliveries",
           "type": "object"
         },
         "CampaignUnderWayItem": {
@@ -853,6 +948,43 @@
               },
               "title": "Decisions Ahead",
               "type": "array"
+            },
+            "delivered_per_hour": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CampaignHourlyDeliveries"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "delivered_recent": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/$defs/CampaignDelivery"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Delivered Recent"
+            },
+            "delivered_since_start": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CampaignStartDeliveries"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "dispatch_order": {
               "items": {

@@ -12,8 +12,9 @@ from sqlalchemy import and_, select
 from app.config import settings
 from app.models.database import AgentTeamPreset, AgentTeamSlot, Campaign, FactoryContextKey, GithubWorkItem, TeamGithubScope
 from app.models.factory_schemas import (
-    CampaignAreaGroup, CampaignBacklogRepository, CampaignCounts, CampaignDecision, CampaignDispatchItem,
-    CampaignDisposition, CampaignDoneItem, CampaignQueuedItem, CampaignUnderWayItem, TeamCampaignSummary,
+    CampaignAreaGroup, CampaignBacklogRepository, CampaignCounts, CampaignDecision, CampaignDelivery,
+    CampaignDispatchItem, CampaignDisposition, CampaignDoneItem, CampaignHourlyDeliveries, CampaignQueuedItem,
+    CampaignStartDeliveries, CampaignUnderWayItem, TeamCampaignSummary,
 )
 from app.models.schemas import PlannedCampaignDecision
 from app.services import campaign_membership, campaign_partition
@@ -87,6 +88,29 @@ def _note(scopes, readings, complete):
     if not complete:
         return "failed" if "failed" in outcomes else "reading"
     return "partial" if len(complete) < len(scopes) else None
+
+
+def _deliveries(delivered, started, now):
+    """The three delivery fields (#2869). ``delivered`` has (time, issue key, pull, title) once for each issue of
+    done_count; time and pull are None when no merge time is known."""
+    times = [at for at, *_ in delivered if at is not None]
+    unknown = len(times) < len(delivered)
+    until = now.replace(minute=0, second=0, microsecond=0)
+    hour = timedelta(hours=1)
+    hours = [until - back * hour for back in range(12, 0, -1)]
+    if started is not None:
+        hours = [begin for begin in hours if begin + hour > started]
+        times = [at for at in times if at >= started]
+    newest = sorted(delivered, key=lambda row: (row[0] or datetime.min, row[1]), reverse=True)[:20]
+    fields = {
+        "delivered_recent": [CampaignDelivery(issue_number=key[1], title=title, pull_number=pull, merged_at=at)
+                             for at, key, pull, title in newest],
+        "delivered_per_hour": CampaignHourlyDeliveries(until=until, incomplete=unknown,
+            counts=[sum(begin <= at < begin + hour for at in times) for begin in hours]),
+    }
+    if started is not None:
+        fields["delivered_since_start"] = CampaignStartDeliveries(count=len(times), incomplete=unknown)
+    return fields
 
 
 class AgentTeamCampaignService:
@@ -179,10 +203,11 @@ class AgentTeamCampaignService:
         available = bool(scopes) and all(scope.id in complete for scope in scopes)
         observed_at = min((reading.observed_at for reading in complete.values()), default=None)
         backlog = _backlog(scopes, complete)
-        departed = set()
+        departed, started = set(), None
         if scopes and scopes[0].campaign_id is not None:
             campaign = await db.get(Campaign, scopes[0].campaign_id)
             if campaign is not None:
+                started = campaign.started_at
                 departed = await self._departed(db, campaign, scopes, complete)
                 for key in departed:
                     backlog.pop(key, None)
@@ -215,23 +240,31 @@ class AgentTeamCampaignService:
         recorded: dict[progress.IssueKey, datetime] = {}
         done_work: dict[progress.IssueKey, datetime] = {}
         unplaced_delivery = False
+        known: dict[progress.IssueKey, tuple[datetime, int | None]] = {}
         team_key = await audit.current_context_key(db, "team", preset_id) if scopes else None
         if team_key is None:
             known_done = {key for key, held in work.items() if is_done(held[-1].dispatch_status)}
         else:
             repositories = {_repository(scope) for scope in scopes}
-            recorded, done_work, unplaced_delivery = await progress.delivery_evidence(db, team_key, issues, repositories)
+            recorded, done_work, unplaced_delivery = await progress.delivery_evidence(
+                db, team_key, issues, repositories, known=known)
             known_done = set(done_work)
         grouped = campaign_partition.partition(
             issues, [(key, row) for key, held in work.items() for row in held],
             recorded.keys() | known_done, unplaced_delivery=unplaced_delivery)
         members = Counter(grouped.groups.values())
         done: list[tuple[datetime | None, int, str]] = []
+        delivered: list[tuple[datetime | None, progress.IssueKey, int | None, str]] = []
         under_way, queued, dispositions = [], [], []
         other_branch = 0
         for key, group in grouped.groups.items():
             if group != "done":
                 continue
+            for row in work.get(key, ()):
+                if row.auto_merged_at:
+                    progress.keep_latest(known, key, row.auto_merged_at, row.pr_number)
+            at, pull = known.get(key, (None, None))
+            delivered.append((at, key, pull, work[key][-1].issue_title if key in work else backlog[key].title))
             if key not in work:
                 at = recorded.get(key) or done_work.get(key)
                 done.append((at, key[1], backlog[key].title))
@@ -289,6 +322,7 @@ class AgentTeamCampaignService:
                 missing=attempt.missing if attempt else None,
                 observed_at=reading.observed_at if reading else None, stale=stale(reading and reading.observed_at)))
         decisions = await self._decisions(db, preset_id, human_actions, matches)
+        deliveries = _deliveries(delivered, started, progress.naive_utc(self.wall_clock())) if scopes else {}
         return TeamCampaignSummary(backlog_state="available" if available else "backlog unavailable",
             backlog_observed_at=observed_at, backlog_stale=stale(observed_at),
             counts=counts, backlog_note=_note(scopes, attempts, complete) if matches else None,
@@ -302,14 +336,15 @@ class AgentTeamCampaignService:
             dispatch_order=dispatch_order, dispositions=dispositions,
             not_started_count=len(not_started) if available else None,
             not_started_groups=[CampaignAreaGroup(area=area, count=count) for area, count in sorted(groups.items())],
-            decisions_ahead=decisions, **campaign_record)
+            decisions_ahead=decisions, **deliveries, **campaign_record)
 
     @staticmethod
     async def _work_rows(db, preset_id, scope_id, provider):
         query = select(GithubWorkItem.id, GithubWorkItem.scope_id,
             GithubWorkItem.issue_number, GithubWorkItem.issue_title, GithubWorkItem.dispatch_status,
             GithubWorkItem.dispatch_priority, GithubWorkItem.attention_disposition, GithubWorkItem.milestone_replaced_at,
-            GithubWorkItem.dispatch_base_ref, GithubWorkItem.auto_merged_at, AgentTeamSlot.display_name,
+            GithubWorkItem.dispatch_base_ref, GithubWorkItem.auto_merged_at, GithubWorkItem.pr_number,
+            AgentTeamSlot.display_name,
             GithubWorkItem.created_at, TeamGithubScope.repo_owner, TeamGithubScope.repo_name
         ).join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id
         ).outerjoin(AgentTeamSlot, AgentTeamSlot.id == GithubWorkItem.owner_slot_id

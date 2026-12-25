@@ -1,6 +1,7 @@
 """Campaign data counts stored work and a fixed GitHub backlog."""
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -592,3 +593,111 @@ async def test_missing_milestone_with_an_old_reading_keeps_the_count(db, monkeyp
     assert (c.backlog_state, c.backlog_note, c.in_scope_count) == ("available", outcome, 4)
     [repository] = c.backlog_repositories
     assert (repository.state, repository.missing, repository.observed_at) == (outcome, missing, READ_AT)
+
+
+DELIVERY_FIELDS = {"delivered_recent", "delivered_per_hour", "delivered_since_start"}
+
+
+async def delivered_campaign(db, monkeypatch, times, *, now, started_at=None):
+    """A campaign part whose items merged at the given times; issue n has pull 100 + n."""
+    team, scope, items, summary = await fixed_campaign(db, monkeypatch, ("merged",) * len(times))
+    for item, at in zip(items, times):
+        item.auto_merged_at, item.pr_number = at, 100 + item.issue_number
+    await db.commit()
+    if started_at:
+        await campaigns.start(db, team.id, "milestone:Campaign", started_at=started_at,
+                              actor=audit.derive_actor(actor_kind="operator"))
+        await db.commit()
+    summary.campaign = AgentTeamCampaignService(wall_clock=lambda: now.replace(tzinfo=timezone.utc))
+    return team, scope, items, summary
+
+
+def recent(campaign):
+    return [(row["issue_number"], row["pull_number"], row["merged_at"]) for row in campaign["delivered_recent"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("started", [True, False])
+async def test_deliveries_since_the_campaign_start(db, monkeypatch, started):
+    # #2869: before, exactly at and after the start, and one with an unknown time. Without a start there is no count.
+    second = timedelta(seconds=1)
+    team, scope, _, summary = await delivered_campaign(
+        db, monkeypatch, (START - second, START, START + second, None),
+        now=START + timedelta(hours=2, minutes=5), started_at=START if started else None)
+    campaign = (await summary.summary(db, team.id)).campaign.model_dump(mode="json")
+    assert campaign["done_count"] == 4
+    assert recent(campaign) == [(3, 103, "2026-10-12T12:00:01Z"), (2, 102, "2026-10-12T12:00:00Z"),
+                                (1, 101, "2026-10-12T11:59:59Z"), (4, None, None)]
+    assert campaign["delivered_recent"][0]["title"] == "Work 3"
+    # Only hours that end after the start are listed.
+    assert campaign["delivered_per_hour"] == {
+        "until": "2026-10-12T14:00:00Z", "counts": [2, 0] if started else [0] * 9 + [1, 2, 0], "incomplete": True}
+    assert campaign.get("delivered_since_start") == ({"count": 2, "incomplete": True} if started else None)
+    outside = (await summary.summary(db, team.id, scope_id=scope.id + 1)).campaign.model_dump(mode="json")
+    assert not DELIVERY_FIELDS & outside.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("started, counts", [(False, [1] + [0] * 10 + [2]), (True, [1])])
+async def test_hourly_deliveries_cover_the_last_twelve_full_hours(db, monkeypatch, started, counts):
+    until, second = START + timedelta(hours=12), timedelta(seconds=1)
+    first = until - timedelta(hours=12)
+    # A start inside an hour keeps that hour, without what was delivered before the start.
+    start = until - timedelta(minutes=30) if started else None
+    team, _, _, summary = await delivered_campaign(
+        db, monkeypatch, (first - second, first, until - timedelta(minutes=31), until - second, until),
+        now=until + timedelta(minutes=59), started_at=start)
+    campaign = (await summary.summary(db, team.id)).campaign.model_dump(mode="json")
+    assert campaign["delivered_per_hour"] == {"until": "2026-10-13T00:00:00Z", "counts": counts}
+    assert campaign.get("delivered_since_start") == ({"count": 2, "incomplete": False} if started else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("merged, latest", [(1, (1, 9, "2026-10-12T15:00:00Z")), (4, (1, 101, "2026-10-12T16:00:00Z"))])
+async def test_an_issue_counts_once_with_its_latest_delivery(db, monkeypatch, merged, latest):
+    # Two pull requests for one issue. A delivery without a merge time never takes the time it was recorded.
+    hour = timedelta(hours=1)
+    team, scope, items, summary = await delivered_campaign(
+        db, monkeypatch, (START + merged * hour, None), now=START + 6 * hour, started_at=START)
+    items[1].dispatch_status = "completed"
+    for item, pull, at in ((items[0], 9, START + 3 * hour), (items[0], 7, START + 2 * hour),
+                           (items[0], 6, None), (items[1], 8, None)):
+        await audit.record_delivery_fact(
+            db, item_id=item.id, scope_id=scope.id, delivery_outcome="delivered", completion_kind="merged_code",
+            fact_source="github_pull_request_merged", fact_time=at, artifact=f"example/repo/pull/{pull}")
+    await db.commit()
+    campaign = (await summary.summary(db, team.id)).campaign.model_dump(mode="json")
+    assert campaign["done_count"] == 2
+    assert recent(campaign) == [latest, (2, None, None)]
+    assert sum(campaign["delivered_per_hour"]["counts"]) == 1
+    assert campaign["delivered_since_start"] == {"count": 1, "incomplete": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_recent_deliveries_stop_at_twenty(db, monkeypatch):
+    times = tuple(START + timedelta(minutes=n) for n in range(22))
+    team, _, _, summary = await delivered_campaign(db, monkeypatch, times, now=START + timedelta(hours=1))
+    campaign = (await summary.summary(db, team.id)).campaign
+    assert campaign.done_count == 22
+    assert [row.issue_number for row in campaign.delivered_recent] == list(range(22, 2, -1))
+    assert len(campaign.latest_done) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_no_github_request(db, monkeypatch):
+    team, _, _, summary = await delivered_campaign(
+        db, monkeypatch, (START,), now=START + timedelta(hours=1), started_at=START)
+    sent = []
+
+    async def refuse(*args, **kwargs):
+        sent.append(args)
+        raise OSError("no request is allowed")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", refuse)
+    campaign = (await summary.summary(db, team.id)).campaign
+    assert campaign.delivered_since_start.count == 1 and sent == []
