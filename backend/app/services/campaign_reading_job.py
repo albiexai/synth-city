@@ -7,6 +7,8 @@ with its offline client (#2848).
 reading in memory, so a restart starts a new hour.
 
 #2692: after the campaigns, the job reads the "blocked by" links of their issues, with a budget of their own.
+
+#2693: at last it decides what each unfinished issue waits for, from those links and for display only.
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ from app.services import campaign_record_service as campaigns
 from app.services.campaign_reading_service import (
     RawReading, ReadingTarget, current_targets, fetch_selected, load_readings, select_issues, store_result,
 )
+from app.services.dependency_display_service import DependencyDisplay
 from app.services.github_client import MAX_BLOCKED_BY_ISSUES, GithubClient, github_client
 from app.services.github_rate_limit_service import GithubRateLimited, github_rate_limit_service
 from app.services.issue_links_service import IssueLinks, load_links, read_links, store_links
@@ -87,6 +90,7 @@ class CampaignReadingJob:
         # By repository and issue number: the total and the state for which the links were read. GitHub's total in the
         # links can differ from the one in the list for ever, so the two are never compared.
         self._linked_facts: dict[tuple[str, int], tuple] = {}
+        self._display = DependencyDisplay(clock=clock, interval=self.interval, reserve=CAMPAIGN_READING_RESERVE)
 
     def requests_in_the_last_hour(self) -> int:
         cutoff = self.clock() - _HOUR
@@ -160,6 +164,22 @@ class CampaignReadingJob:
     async def poll_once(self, *, client, sessions) -> None:
         await self._read_campaigns(self._counted(client), sessions)
         await self._read_links(client, sessions)  # after them, so that a failure here never costs a campaign reading
+        await self._display.refresh(client, sessions, await self._open_issues(sessions))
+
+    async def _open_issues(self, sessions) -> dict[int, dict[int, bool]]:
+        """For each scope that the job reads, the open issues of the last reading and whether each was reopened."""
+        async with sessions() as db:
+            targets, scope_ids = await self._targets(db)
+            if self.every_scope:
+                scope_ids = set(await db.scalars(select(TeamGithubScope.id)))
+            found = {scope_id: {} for scope_id in scope_ids | {target.scope_id for target in targets}}
+            stored = await load_readings(db, targets)
+        for target in targets:
+            reading = stored.get((target.scope_id, target.campaign_key))
+            if reading is not None and reading.issues is not None:
+                found[target.scope_id] = {
+                    issue.number: issue.state_reason == "reopened" for issue in reading.issues if issue.state == "open"}
+        return found
 
     async def _linked_issues(self, db) -> dict[tuple[str, str], dict[int, _LinkedIssue]]:
         """By repository, the issues of the last complete readings and those with an unfinished work item."""
