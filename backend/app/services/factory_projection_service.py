@@ -937,6 +937,8 @@ async def _campaign_readings(db, campaign: Campaign, scopes):
 async def _finished_campaign_view(db, filters: wire.WorkFilters, campaign: Campaign, scopes):
     """A finished campaign, from stored facts up to its end: its readings, else its finish result, else no total."""
     team, end = campaign.preset_id, campaign.finished_at
+    if end is not None:  # a repository that joined later was not part of the campaign
+        scopes = [scope for scope in scopes if scope.created_at <= end]
     repositories = {_repository(scope): scope for scope in reversed(scopes)}
     rows = await _campaign_rows(db, filters, team, end)
     held = {row.issue for row in rows}
@@ -950,9 +952,9 @@ async def _finished_campaign_view(db, filters: wire.WorkFilters, campaign: Campa
     attempts = await _campaign_readings(db, campaign, scopes)
     read = [scope for scope in scopes if scope.id in attempts and attempts[scope.id].issues is not None]
     if not read:
-        values = await _finish_result(db, filters, campaign, scopes)
-        if values is None:
-            values = {"in_scope": None, "note": "not_recorded"}
+        values = await _finish_result(db, filters, campaign, scopes) or {"in_scope": None}
+        if values["in_scope"] is None:  # an unknown total always has a reason
+            values["note"] = "not_recorded"
         values.setdefault("done", len(delivered))
         return period, wire.WorkCampaign(id=campaign.id, selector=campaign.selector, **values)
 
@@ -972,7 +974,10 @@ async def _finished_campaign_view(db, filters: wire.WorkFilters, campaign: Campa
     read_repositories = {_repository(scope) for scope in read}
     others = {issue for issue in period if issue[0] not in read_repositories}
     members = Counter(grouped.groups.values())
-    complete = len(read) == len(scopes)
+    # Finish named each repository. One that left the team since took its reading with it.
+    finish = None if filters.scope_id is not None else await campaign_snapshots._first(db, campaign.id)
+    named = {entry["repo"].lower() for entry in finish.payload.get("repositories", [])} if finish else set()
+    complete = len(read) == len(scopes) and named <= read_repositories
     outcomes = {reading.outcome for reading in attempts.values()}
     note = next((outcome for outcome in ("not_found", "too_large") if outcome in outcomes),
                 None if complete else "partial")
