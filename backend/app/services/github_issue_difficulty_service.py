@@ -14,12 +14,14 @@ from app.config import settings
 from app.models.database import AgentTeamPreset, GithubWorkItem, MailAgentSession, MailExternalActor, TeamGithubScope
 from app.models.schemas import CapabilityTier, IssueDifficultyProvenance
 from app.services import factory_audit_service as audit
+from app.services.agent_mail_service import ActorCredential, ActorCredentialChanged, agent_mail_service
 from app.services.github_app_auth_service import GithubAppAuthError, github_app_auth_service
 from app.services.github_client import GithubClientResponseError, github_client
 from app.services.github_coordination_service import CoordinationError, github_coordination_service, hold_code
 from app.services.github_dispatch_difficulty import difficulty_from_labels, difficulty_labels, observe_issue_difficulty
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
 from app.services.github_watcher_service import _lock_repository
+from app.services.user_sessions import required_signin
 
 
 _issue_writes: WeakValueDictionary[tuple[str, str, int], asyncio.Lock] = WeakValueDictionary()
@@ -146,6 +148,7 @@ async def set_issue_difficulty(
     session_hash = session.capability_token_hash if session else None
     external_id = external_actor.id if external_actor else None
     external_hash = external_actor.token_hash if external_actor else None
+    credential = ActorCredential.of(external_actor) if external_actor and required_signin() else None
 
     item = await db.get(GithubWorkItem, work_item_id)
     scope = await db.get(TeamGithubScope, item.scope_id) if item else None
@@ -160,7 +163,15 @@ async def set_issue_difficulty(
     repository = SimpleNamespace(repo_owner=owner, repo_name=repo)
 
     async def authorize() -> dict:
-        _, current_scope, preset = await _locked_target(db, work_item_id, snapshot, repository)
+        """Lock the caller before the repository, as a send and a policy write do. An ended credential rolls back."""
+        try:
+            if credential is not None:
+                await agent_mail_service.lock_actor_credential(db, external_id, credential)
+            _, current_scope, preset = await _locked_target(db, work_item_id, snapshot, repository)
+            if credential is not None:
+                await agent_mail_service.require_live_session(db, credential)
+        except ActorCredentialChanged:
+            raise CoordinationError("supervisor_actor_not_bound", 403) from None
         return await _actor(
             db, source, current_scope, preset, session_id, session_hash, external_id, external_hash, via,
         )
@@ -232,13 +243,15 @@ async def set_issue_difficulty(
         except (GithubClientResponseError, httpx.HTTPError, TimeoutError):
             uncertain = True
 
-        async with db.begin():
+        # Not ``db.begin()``: an ended credential rolls back inside ``authorize``, and the record must still be written.
+        try:
             # The actor was authorized before the write. A later refusal cannot undo it.
             context_changed = False
             try:
                 await authorize()
             except CoordinationError:
                 context_changed = True
+                await _lock_repository(db, repository)  # A rollback let it go.
             peers = await _issue_peers(db, owner, repo, number, url)
             if any(
                 peer.issue_difficulty_provenance and peer.issue_difficulty_provenance != proofs.get(peer.id)
@@ -257,6 +270,10 @@ async def set_issue_difficulty(
             await _record_result(
                 db, audit_item_id, peers, actor, proof, previous, uncertain=uncertain, context_changed=context_changed,
             )
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
 
         if uncertain:
             raise CoordinationError("difficulty_write_uncertain", 502)
