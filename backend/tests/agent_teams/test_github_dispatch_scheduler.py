@@ -1,7 +1,8 @@
 """Hosted autonomous GitHub dispatch scheduler tests."""
 from __future__ import annotations
 
-from datetime import datetime
+import asyncio
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -196,6 +197,35 @@ class _FakeScheduler:
 
     def shutdown(self, wait=False):
         self.running = False
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [5, 200], ids=["one missed run", "four missed runs"])
+async def test_a_late_poll_runs_once_and_is_not_skipped(db, late):
+    """#3046: with the library's one-second limit, a host clock that jumps forward skipped every poll."""
+    await _scope(db)
+    service = GithubDispatchScheduler(interval_seconds=60)  # the real scheduler
+    calls, ran = [], asyncio.Event()
+
+    async def record(owner, repo):
+        calls.append((owner, repo))
+        ran.set()
+
+    service.run_repo_job = record
+    await service.sync_jobs(db)
+    scheduler = service.scheduler
+    scheduler.start(paused=True)
+    try:
+        [job] = scheduler.get_jobs()
+        scheduler.modify_job(job.id, next_run_time=datetime.now(timezone.utc) - timedelta(seconds=late))
+        scheduler.resume()
+        await asyncio.wait_for(ran.wait(), 5)
+        assert calls == [("o", "r")]
+        assert scheduler.get_job(job.id).next_run_time > datetime.now(timezone.utc)
+    finally:
+        scheduler.shutdown(wait=False)
+        await asyncio.sleep(0)  # the loop runs the shutdown
 
 
 @pytest.mark.invariant
