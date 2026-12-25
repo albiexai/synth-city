@@ -2778,7 +2778,7 @@ class AgentMailService:
 
     async def _schedule_wake_follow_up(
         self, db: AsyncSession, pane: MailAgentSession, *, attempt_id: int, member_id: int, prompt: str,
-        generation: int,
+        generation: int, entered_at: float,
     ) -> None:
         """After a sent wake, look later whether its text stayed in the input line. This never fails the wake."""
         try:
@@ -2793,7 +2793,7 @@ class AgentMailService:
             preset = await db.get(AgentTeamPreset, member.team_preset_id) if member.team_preset_id else None
             sent = unsent.SentWake(
                 attempt_id=attempt_id, member_id=member_id, provider=pane.provider, pane_id=pane.pane_id,
-                pane_pid=pane.pid, pane_start=pane_start, prompt=prompt, generation=generation,
+                pane_pid=pane.pid, pane_start=pane_start, prompt=prompt, generation=generation, entered_at=entered_at,
                 team_was_autonomous=bool(preset and preset.autonomy_enabled),
             )
             factory = async_sessionmaker(db.bind, expire_on_commit=False)
@@ -3026,6 +3026,7 @@ class AgentMailService:
                     session, nudge_prompt, expected_start, delivery_guard, transport_guard)
             else:
                 result = self._send_tmux_inbox_check(session, nudge_prompt)
+            entered_at = time.monotonic()  # the follow-up's checks and cutoff count from this Enter
         except MailWakeError as exc:
             audit.result = "refused"
             audit.failure_code = exc.code
@@ -3036,7 +3037,8 @@ class AgentMailService:
         # A wake with its caller's own guard gets no follow-up: that guard cannot be asked again later.
         if expected_session_id is None and delivery_guard is None and transport_guard is None:
             await self._schedule_wake_follow_up(
-                db, session, attempt_id=audit.id, member_id=member_id, prompt=nudge_prompt, generation=generation)
+                db, session, attempt_id=audit.id, member_id=member_id, prompt=nudge_prompt, generation=generation,
+                entered_at=entered_at)
         return {"method": "tmux", **result}
 
     async def auto_nudge_members(
