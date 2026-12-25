@@ -102,7 +102,7 @@ async def delivery_evidence(db, team_key: str, issues: Collection[IssueKey], rep
     """Return recorded delivery times, done Work times, and unplaced delivery for these repositories.
 
     ``until`` is a finished campaign's end: a later delivery or done Work time does not count. A current campaign
-    passes none. ``known`` receives, from the same read, each issue's latest delivery whose own time is known.
+    passes none. ``known`` receives, from the same read, each issue's latest merge whose own time is known.
     """
     until = until and naive_utc(until)
     recorded: dict[IssueKey, datetime] = {}
@@ -114,8 +114,8 @@ async def delivery_evidence(db, team_key: str, issues: Collection[IssueKey], rep
             continue
         if key in issues:
             recorded[key] = max(recorded.get(key, datetime.min), at)
-            # The time of the record is no delivery time.
-            if known is not None and fact.fact_time:
+            # Only a merge has a merge time: not the time of the record, and not a design acceptance.
+            if known is not None and fact.fact_source == "github_pull_request_merged" and fact.fact_time:
                 keep_latest(known, key, fact.fact_time, delivery_pull(fact))
         elif key is None:
             evidence = fact.context_snapshot or {}
