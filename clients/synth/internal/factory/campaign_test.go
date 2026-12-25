@@ -149,6 +149,35 @@ func TestCampaignDecodeKeepsTheRepositoryOfNextRows(t *testing.T) {
 	}
 }
 
+// The finish day counts only the done issues delivered at or after the start. A
+// count that the answer cannot give must not read as zero.
+func TestCampaignDecodeCountsDeliveriesSinceStart(t *testing.T) {
+	for name, tc := range map[string]struct {
+		value any // delivered_since_start; done_count is 4
+		count int
+		known bool
+	}{
+		"some before the start": {map[string]any{"count": 3, "incomplete": false}, 3, true},
+		"all before the start":  {map[string]any{"count": 0, "incomplete": false}, 0, true},
+		"none before the start": {map[string]any{"count": 4, "incomplete": false}, 4, true},
+		"null":                  {nil, 0, false},
+		"incomplete":            {map[string]any{"count": 3, "incomplete": true}, 0, false},
+		"no incomplete mark":    {map[string]any{"count": 3}, 0, false},
+		"no count":              {map[string]any{"incomplete": false}, 0, false},
+		"negative":              {map[string]any{"count": -1, "incomplete": false}, 0, false},
+		"more than done":        {map[string]any{"count": 5, "incomplete": false}, 0, false},
+	} {
+		row := decodeCampaign(campaignWire(t, map[string]any{"campaign_status": "active", "delivered_since_start": tc.value}), Team{ID: 4})
+		if row.Err != nil || row.Done != 4 || row.SinceStart != tc.count || row.SinceStartKnown != tc.known {
+			t.Errorf("%s: done %d, since start %d known %t, %v", name, row.Done, row.SinceStart, row.SinceStartKnown, row.Err)
+		}
+	}
+	// A 4.6 controller does not send the field.
+	if row := decodeCampaign(campaignWire(t, map[string]any{"campaign_status": "active"}), Team{ID: 4}); row.Err != nil || row.SinceStartKnown {
+		t.Errorf("older answer: since start %d known %t, %v", row.SinceStart, row.SinceStartKnown, row.Err)
+	}
+}
+
 func TestCampaignVisibility(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
