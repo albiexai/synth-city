@@ -42,6 +42,8 @@ LINK_ATTEMPTS_PER_FACTORY = 30
 
 # Confirmations and clean-up
 ACCEPTED_YES_PATTERN = r"\s*[Yy][Ee][Ss][.!]?\s*"  # the whole message
+ACTION_MAX_CHARS = 200
+TARGET_MAX_CHARS = 300
 CONFIRMATION_MAX_AGE = timedelta(minutes=10)
 CLAIM_DEADLINE = timedelta(minutes=30)  # after the "yes"
 RETENTION = timedelta(days=30)  # from the creation of the row
