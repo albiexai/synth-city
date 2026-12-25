@@ -13,8 +13,8 @@ never types text.
 
 ``follow_up_wake`` runs it after an ordinary wake that sent its Enter (#2725). Before each press it reads again,
 in a new database session, that the wake is still wanted: the same pane is still the member's wake target, there
-is still unread or pending Mail, and nothing pauses or holds the factory. It sends at most one Enter, never later
-than 15 seconds after the wake's own. A wake that came with its caller's own guard gets no follow-up, because
+is still unread or pending Mail, and nothing pauses or holds the factory. It sends at most one Enter, and only
+within 15 seconds of the wake's own. A wake that came with its caller's own guard gets no follow-up, because
 that guard cannot be asked again later.
 
 Limits, point in time: the checks verify the pane's identity, not what is happening in it. The text can change
@@ -42,7 +42,7 @@ from app.utils import peer_process
 
 logger = logging.getLogger(__name__)
 
-# Seconds after the wake's Enter at which the input line is read again, and after which no Enter is sent.
+# Seconds after the wake's Enter at which the input line is read again, and from which on no Enter is sent.
 # The last read starts a second early, so that its two captures fit before the cutoff.
 RESUBMIT_DELAYS_SECONDS = (2, 5, 14)
 RESUBMIT_CUTOFF_SECONDS = 15
@@ -199,7 +199,7 @@ class SentWake:
     pane_start: str
     prompt: str
     generation: int
-    entered_at: float  # time.monotonic() when the wake's Enter had been sent
+    entered_at: float  # time.monotonic() directly before the wake's Enter command
     team_was_autonomous: bool = False
 
 
@@ -239,7 +239,7 @@ async def follow_up_wake(wake: SentWake, *, session_factory, sleep=asyncio.sleep
     def current() -> bool:
         # A newer wake to the pane, a HOLD or the end of the window stops this one, also in its thread.
         return (agent_mail_service.wake_generation(wake.pane_id) == wake.generation and hold_code() is None
-                and clock() <= wake.entered_at + RESUBMIT_CUTOFF_SECONDS)
+                and clock() < wake.entered_at + RESUBMIT_CUTOFF_SECONDS)
 
     pane = SimpleNamespace(provider=wake.provider, pane_id=wake.pane_id, pid=wake.pane_pid, tmux_target=wake.pane_id)
     try:

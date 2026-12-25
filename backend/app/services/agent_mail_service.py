@@ -2839,6 +2839,7 @@ class AgentMailService:
                 subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
             time.sleep(TMUX_ENTER_DELAY_SECONDS)
             require_current_pane()
+            entered_at = time.monotonic()  # before the command: a slow one must not move the follow-up's window later
             subprocess.run(
                 ["tmux", "send-keys", "-t", session.pane_id, "Enter"],
                 capture_output=True,
@@ -2848,7 +2849,7 @@ class AgentMailService:
             )
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             raise MailWakeError("wake_transport_failed") from exc
-        return {"target": session.tmux_target, "prompt": nudge_prompt}
+        return {"target": session.tmux_target, "prompt": nudge_prompt, "entered_at": entered_at}
 
     async def record_wake_denial(
         self,
@@ -3026,7 +3027,7 @@ class AgentMailService:
                     session, nudge_prompt, expected_start, delivery_guard, transport_guard)
             else:
                 result = self._send_tmux_inbox_check(session, nudge_prompt)
-            entered_at = time.monotonic()  # the follow-up's checks and cutoff count from this Enter
+            entered_at = result.pop("entered_at", None)  # for the follow-up only, not part of the answer
         except MailWakeError as exc:
             audit.result = "refused"
             audit.failure_code = exc.code
@@ -3035,7 +3036,8 @@ class AgentMailService:
         audit.result = "delivered"
         await db.commit()
         # A wake with its caller's own guard gets no follow-up: that guard cannot be asked again later.
-        if expected_session_id is None and delivery_guard is None and transport_guard is None:
+        unguarded = expected_session_id is None and delivery_guard is None and transport_guard is None
+        if unguarded and entered_at is not None:  # without the Enter's time there is no window to keep
             await self._schedule_wake_follow_up(
                 db, session, attempt_id=audit.id, member_id=member_id, prompt=nudge_prompt, generation=generation,
                 entered_at=entered_at)
