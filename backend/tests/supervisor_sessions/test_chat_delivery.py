@@ -106,6 +106,55 @@ async def chat(env, layout, monkeypatch, request):
     await hub.close(1001, "fixture_done")
 
 
+def _delivery_asyncio(monkeypatch, **changed):
+    """Change ``asyncio`` for the delivery code only."""
+    monkeypatch.setattr(chat_delivery, "asyncio", SimpleNamespace(**{**vars(chat_delivery.asyncio), **changed}))
+
+
+def operation_limit(monkeypatch):
+    """The 8 s limit of a delivery ends only when the test asks, so a slow runner cannot end it too early.
+
+    ``end()`` ends it now. ``block`` is a step action: it ends the limit and then waits.
+    """
+    assert chat_delivery.OPERATION_SECONDS == 8
+    never, deadlines = 60.125, []  # the value marks the operation's own deadline
+
+    def timeout(delay):
+        deadline = asyncio.timeout(delay)
+        if delay == never:
+            deadlines.append(deadline)
+        return deadline
+
+    def end():
+        for deadline in deadlines:
+            deadline.reschedule(asyncio.get_running_loop().time())
+
+    async def block():
+        end()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(chat_delivery, "OPERATION_SECONDS", never)
+    _delivery_asyncio(monkeypatch, timeout=timeout)
+    return SimpleNamespace(end=end, block=block)
+
+
+def clean_up_limit(monkeypatch, seconds, reached):
+    """Shorten the clean-up limit. Its time starts only when ``reached`` is set, at the step that the test blocks."""
+    assert chat_delivery.CLEAN_UP_SECONDS == 2
+    started = []
+
+    def clock():
+        if not reached.is_set():
+            return 0.0
+        now = asyncio.get_running_loop().time()
+        if not started:
+            started.append(now)
+        return now - started[0]
+
+    monkeypatch.setattr(chat_delivery, "CLEAN_UP_SECONDS", seconds)
+    _delivery_asyncio(monkeypatch, get_running_loop=lambda: SimpleNamespace(time=clock))
+
+
 @BOTH
 async def test_empty_line_gets_text_then_one_enter(chat, provider):
     assert await chat.deliver() == DELIVERED
@@ -393,26 +442,8 @@ async def test_lost_pane_closes_the_hub(chat, step, outcome):
 
 @pytest.mark.parametrize(("step", "outcome"), [(("read", 1), "wait"), (("read", 2), "not_written"), (("paste", 1), "unclear")])
 async def test_the_operation_ends_after_its_time(chat, monkeypatch, step, outcome):
-    assert chat_delivery.OPERATION_SECONDS == 8
-    never = 60.125  # it does not end the operation; the value marks the operation's own deadline
-    monkeypatch.setattr(chat_delivery, "OPERATION_SECONDS", never)
+    chat.terminal.at[step] = operation_limit(monkeypatch).block
     monkeypatch.setattr(chat_delivery, "CLEAN_UP_SECONDS", 30)  # a slow runner still releases the reservation
-    deadlines, real_timeout = [], asyncio.timeout
-
-    def recorded_timeout(delay):
-        deadline = real_timeout(delay)
-        if delay == never:
-            deadlines.append(deadline)
-        return deadline
-
-    async def block():
-        # The time ends only now: a slow runner cannot use it up before the operation reaches this step.
-        for deadline in deadlines:
-            deadline.reschedule(asyncio.get_running_loop().time())
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(asyncio, "timeout", recorded_timeout)
-    chat.terminal.at[step] = block
     assert await asyncio.wait_for(chat.deliver(), 30) == DeliveryResult(outcome, "timeout")
     assert not chat.hub._closed and not chat.hub._lock.locked()
     assert not any(live for live, _ in (await rows(chat.env)).values())
