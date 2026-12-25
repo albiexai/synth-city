@@ -394,8 +394,25 @@ async def test_lost_pane_closes_the_hub(chat, step, outcome):
 @pytest.mark.parametrize(("step", "outcome"), [(("read", 1), "wait"), (("read", 2), "not_written"), (("paste", 1), "unclear")])
 async def test_the_operation_ends_after_its_time(chat, monkeypatch, step, outcome):
     assert chat_delivery.OPERATION_SECONDS == 8
-    monkeypatch.setattr(chat_delivery, "OPERATION_SECONDS", 0.2)
-    chat.terminal.at[step] = asyncio.Event().wait
-    assert await asyncio.wait_for(chat.deliver(), 5) == DeliveryResult(outcome, "timeout")
+    never = 60.125  # it does not end the operation; the value marks the operation's own deadline
+    monkeypatch.setattr(chat_delivery, "OPERATION_SECONDS", never)
+    monkeypatch.setattr(chat_delivery, "CLEAN_UP_SECONDS", 30)  # a slow runner still releases the reservation
+    deadlines, real_timeout = [], asyncio.timeout
+
+    def recorded_timeout(delay):
+        deadline = real_timeout(delay)
+        if delay == never:
+            deadlines.append(deadline)
+        return deadline
+
+    async def block():
+        # The time ends only now: a slow runner cannot use it up before the operation reaches this step.
+        for deadline in deadlines:
+            deadline.reschedule(asyncio.get_running_loop().time())
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(asyncio, "timeout", recorded_timeout)
+    chat.terminal.at[step] = block
+    assert await asyncio.wait_for(chat.deliver(), 30) == DeliveryResult(outcome, "timeout")
     assert not chat.hub._closed and not chat.hub._lock.locked()
     assert not any(live for live, _ in (await rows(chat.env)).values())
