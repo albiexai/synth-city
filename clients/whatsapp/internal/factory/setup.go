@@ -88,13 +88,13 @@ func (f *Factory) CheckSetup(ctx context.Context, token string) (Setup, error) {
 	}
 	var answer struct {
 		OwnNumber    *bool `json:"own_number"`
-		AccountBound bool  `json:"account_bound"`
+		AccountBound *bool `json:"account_bound"`
 	}
-	// A missing own_number must not read as "separate number".
-	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<16)).Decode(&answer); err != nil || answer.OwnNumber == nil {
+	// A missing field must not read as "separate number" or "not bound".
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<16)).Decode(&answer); err != nil || answer.OwnNumber == nil || answer.AccountBound == nil {
 		return Setup{}, errors.New("Synth City sent an answer that is not a set-up answer")
 	}
-	return Setup{OwnNumber: *answer.OwnNumber, AccountBound: answer.AccountBound}, nil
+	return Setup{OwnNumber: *answer.OwnNumber, AccountBound: *answer.AccountBound}, nil
 }
 
 // refusal explains a status other than 200 with a fixed text.

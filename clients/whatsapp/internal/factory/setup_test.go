@@ -13,6 +13,8 @@ import (
 const (
 	fakeToken = "fake-token"
 	marker    = "zebra-marker"
+	// fullAnswer is a set-up answer with both fields.
+	fullAnswer = `{"own_number":true,"account_bound":false}`
 )
 
 // fake is a factory on a loopback port.
@@ -62,13 +64,16 @@ func refused(t *testing.T, factory *Factory, token, what string) string {
 	return err.Error()
 }
 
+// answering is a factory that gives one answer.
+func answering(t *testing.T, status int, body string) *Factory {
+	t.Helper()
+	return fake(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	})
+}
+
 func TestSetupCheckRefusals(t *testing.T) {
-	answer := func(status int, body string) *Factory {
-		return fake(t, func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(status)
-			io.WriteString(w, body)
-		})
-	}
 	for status, say := range map[int]string{
 		401: "refused the token",
 		403: "its own host",
@@ -80,19 +85,19 @@ func TestSetupCheckRefusals(t *testing.T) {
 	} {
 		body := fmt.Sprintf(`{"detail":"%s %s","own_number":true}`, marker, fakeToken)
 		what := fmt.Sprintf("status %d", status)
-		if text := refused(t, answer(status, body), fakeToken, what); !strings.Contains(text, say) {
+		if text := refused(t, answering(t, status, body), fakeToken, what); !strings.Contains(text, say) {
 			t.Errorf("%s: error %q does not say %q", what, text, say)
 		}
 	}
 	for _, body := range []string{`{}`, `{"account_bound":true}`, `{"own_number":null}`, marker} {
-		refused(t, answer(200, body), fakeToken, "answer "+body)
+		refused(t, answering(t, 200, body), fakeToken, "answer "+body)
 	}
 
 	// The token must not follow a redirect.
 	followed := 0
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		followed++
-		io.WriteString(w, `{"own_number":true}`)
+		io.WriteString(w, fullAnswer)
 	}))
 	defer target.Close()
 	for _, status := range []int{302, 307} {
@@ -105,7 +110,7 @@ func TestSetupCheckRefusals(t *testing.T) {
 	sent := 0
 	counting := fake(t, func(w http.ResponseWriter, _ *http.Request) {
 		sent++
-		io.WriteString(w, `{"own_number":true}`)
+		io.WriteString(w, fullAnswer)
 	})
 	for _, token := range []string{"", "two words", "line\nbreak", "tab\t", "né"} {
 		refused(t, counting, token, fmt.Sprintf("token %q", token))
@@ -122,6 +127,33 @@ func TestSetupCheckRefusals(t *testing.T) {
 	}
 	if text := refused(t, factory, fakeToken, "no factory"); !strings.Contains(text, "did not answer") {
 		t.Errorf("no factory: %q", text)
+	}
+}
+
+func TestSetupCheckRefusesUnknownBinding(t *testing.T) {
+	for _, body := range []string{`{"own_number":true}`, `{"own_number":true,"account_bound":null}`} {
+		refused(t, answering(t, 200, body), fakeToken, "answer "+body)
+	}
+}
+
+func TestSetupCheckRefusesWrongType(t *testing.T) {
+	body := `{"own_number":true,"account_bound":"yes"}`
+	refused(t, answering(t, 200, body), fakeToken, "answer "+body)
+}
+
+// The cause of a failed request can quote what the other side sent.
+func TestSetupCheckDropsTheCause(t *testing.T) {
+	factory := fake(t, func(w http.ResponseWriter, _ *http.Request) {
+		connection, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer connection.Close()
+		io.WriteString(connection, marker+" "+marker+"\r\n\r\n")
+	})
+	if text := refused(t, factory, fakeToken, "a malformed answer"); !strings.Contains(text, "did not answer") {
+		t.Errorf("a malformed answer: %q", text)
 	}
 }
 

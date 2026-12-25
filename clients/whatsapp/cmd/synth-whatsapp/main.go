@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"log"
 	"os"
 
 	"synth.local/whatsapp/internal/config"
@@ -23,6 +24,8 @@ func main() {
 
 // run does one command and returns the exit code.
 func run(args []string, getenv func(string) string, home string, stdout, stderr io.Writer) int {
+	// The standard log is outside logx, and net/http quotes received bytes in it.
+	log.SetOutput(io.Discard)
 	if len(args) == 1 {
 		switch command := args[0]; command {
 		case "version":
