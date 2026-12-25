@@ -224,7 +224,29 @@ async def test_the_reserve_holds_while_a_bad_issue_is_searched(sessions, now):  
     await poll(job(now), api, sessions)
 
     assert api.remaining == 500 and len(api.asked) == 2
-    assert await links_of(sessions, *range(1, 9)) == {}
+    found = await links_of(sessions, *range(1, 9))  # their request failed, so they are not known any more
+    assert [found[number].links.status for number in range(1, 9)] == ["unread"] * 8
+
+
+@pytest.mark.parametrize("remaining", [501, 500, 499])
+async def test_a_failure_counts_also_when_it_uses_up_the_quota(sessions, now, remaining):  # noqa: F811
+    async with sessions() as db:
+        await team(db, selector="milestone:v4.7")
+    api, reader = Api(linked(2, total=0), linked(3)), job(now)
+    await poll(reader, api, sessions)
+
+    api.rest.issues = [linked(2), linked(3, total=2), linked(4)]
+    api.remaining = remaining  # what is left after the answer, which has no issue 2 and no issue 4
+    api.links.fail = lambda numbers: httpx.Response(200, json={"data": {"repository": {
+        "i2": None, "i3": answer(3, node(90), node(91)), "i4": None}}})
+    now[0] = T1 + 2 * MINUTE
+    await poll(reader, api, sessions)
+
+    found = await links_of(sessions, 2, 3, 4)
+    at = now[0].replace(tzinfo=None)
+    assert {number: (links.links.status, links.links.complete, links.links.read_at, links.attempted_at)
+            for number, links in found.items()} == {
+        2: ("unread", False, T1.replace(tzinfo=None), at), 3: ("read", True, at, at), 4: ("unread", False, None, at)}
 
 
 async def test_one_round_asks_one_batch(sessions, now):  # noqa: F811
