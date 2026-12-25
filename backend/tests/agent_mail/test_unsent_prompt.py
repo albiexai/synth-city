@@ -411,6 +411,22 @@ def test_a_busy_screen_fails_closed(provider, text, marker):
     assert unsent_wake_prompt_visible(provider, busy) is False
 
 
+_LONG_ROWS = [f"row {n} of a long wake text" for n in range(20)]
+
+
+@pytest.mark.parametrize("provider,lines", [
+    ("claude-code", [_RULE, "❯ " + _LONG_ROWS[0], *("  " + row for row in _LONG_ROWS[1:]), _RULE, "  ? for shortcuts"]),
+    ("codex-cli", [_RULE, "› " + _LONG_ROWS[0], *("  " + row for row in _LONG_ROWS[1:]), _RULE, _FOOTER, _WARNING]),
+], ids=["claude", "codex-0180"])
+@pytest.mark.invariant
+def test_a_long_wake_text_does_not_hide_the_busy_line(provider, lines):
+    prompt = " ".join(_LONG_ROWS)
+    idle = "\n".join(lines)
+
+    assert unsent_wake_prompt_visible(provider, idle, prompt) is True
+    assert unsent_wake_prompt_visible(provider, "• Working (3s • esc to interrupt)\n\n" + idle, prompt) is False
+
+
 @pytest.mark.parametrize("provider,text", [
     pytest.param("claude-code", CLAUDE_UNSENT, id="claude"), pytest.param("codex-cli", CODEX_UNSENT, id="codex")])
 @pytest.mark.invariant

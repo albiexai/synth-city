@@ -75,8 +75,8 @@ def _plain_lines(screen: str) -> list[str]:
     return lines
 
 
-def _claude_box_text(lines: list[str]) -> str | None:
-    """The text in the Claude Code input box: between the last two rule lines, after the glyph."""
+def _claude_box(lines: list[str]) -> tuple[int, str] | None:
+    """The Claude Code input box, between the last two rule lines: its first line and its text after the glyph."""
     rules = [index for index, line in enumerate(lines) if _RULE.match(line.strip())]
     if len(rules) < 2:
         return None
@@ -86,11 +86,11 @@ def _claude_box_text(lines: list[str]) -> str | None:
     box = lines[top + 1:bottom]
     if not box or not box[0].startswith("❯"):
         return None
-    return " ".join([box[0][1:]] + [line.strip() for line in box[1:]])
+    return top, " ".join([box[0][1:]] + [line.strip() for line in box[1:]])
 
 
-def _codex_box_text(lines: list[str]) -> str | None:
-    """The text in the Codex input box: the last prompt line and its indented continuation lines."""
+def _codex_box(lines: list[str]) -> tuple[int, str] | None:
+    """The Codex input box, the last prompt line and its indented continuation lines: first line and text."""
     starts = [index for index, line in enumerate(lines) if line.startswith("›")]
     if not starts:
         return None
@@ -109,7 +109,7 @@ def _codex_box_text(lines: list[str]) -> str | None:
     )
     if not (blank_then_footer or between_rules):
         return None
-    return " ".join([lines[start][1:]] + [line.strip() for line in lines[start + 1:end]])
+    return start, " ".join([lines[start][1:]] + [line.strip() for line in lines[start + 1:end]])
 
 
 def unsent_wake_prompt_visible(provider: str, screen: str, prompt: str = INBOX_CHECK_PROMPT) -> bool:
@@ -117,10 +117,14 @@ def unsent_wake_prompt_visible(provider: str, screen: str, prompt: str = INBOX_C
     if provider not in SUPPORTED_PROVIDERS or not screen or len(screen) > MAX_SCREEN_CHARS:
         return False
     lines = _plain_lines(screen)
-    if any(_BUSY.search(line) for line in lines[-_BUSY_LOOKBACK_LINES:]):
+    box = _claude_box(lines) if provider == "claude-code" else _codex_box(lines)
+    if box is None:
         return False
-    text = _claude_box_text(lines) if provider == "claude-code" else _codex_box_text(lines)
-    return text is not None and bool(_collapse(prompt)) and _collapse(text) == _collapse(prompt)
+    top, text = box
+    # Counted from the top of the box, so that a long wake text cannot push the busy line out of view.
+    if any(_BUSY.search(line) for line in lines[max(0, top - _BUSY_LOOKBACK_LINES):]):
+        return False
+    return bool(_collapse(prompt)) and _collapse(text) == _collapse(prompt)
 
 
 def _tmux(arguments: list[str]):

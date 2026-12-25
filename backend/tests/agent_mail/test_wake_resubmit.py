@@ -33,6 +33,7 @@ class Pane:
         self.identity, self.start = "%8|41000", "27"
         self.enters = self.typings = self.lookups = self.captures = 0
         self.on_lookup = self.on_enter = None
+        self.generations_at_typing = []
         monkeypatch.setattr(subprocess, "run", self.run)
         monkeypatch.setattr(peer_process, "pane_is_alive",
                             lambda pid, start: None if self.start is None else start == self.start)
@@ -50,6 +51,7 @@ class Pane:
             rule = "─" * 40
             shown = f"{'* Working (esc to interrupt)' if self.busy else ''}\n{rule}\n❯ {self.typed}\n{rule}\n"
         elif "-l" in args:
+            self.generations_at_typing.append(agent_mail_service.wake_generation("%8"))
             self.typed += args[-1]
             self.typings += 1
         elif args[-1] == "Enter":
@@ -182,6 +184,24 @@ async def test_stops_after_three_checks(world):
 
     assert pressed is False and slept == [2, 3, 10]  # 2, 5 and 15 seconds after the wake
     assert (world.pane.captures, world.pane.enters) == (3, 1)
+
+
+@pytest.mark.parametrize("second", ["ordinary", "guarded"])
+async def test_a_second_real_wake_stops_the_first_follow_up(world, second):
+    async def allow():
+        return True
+
+    await wake(world)
+    guard = {"expected_session_id": world.mcp.id, "delivery_guard": allow} if second == "guarded" else {}
+    await wake(world, **guard)
+    del world.scheduled[1:]  # the first wake's follow-up is the one under test
+    world.pane.typed = INBOX_CHECK_PROMPT  # the box shows exactly the first wake's text
+
+    pressed, _ = await follow_up(world)
+
+    first_typed, second_typed = world.pane.generations_at_typing
+    assert second_typed > first_typed  # raised before any text of the second wake was typed
+    assert pressed is False and world.pane.enters == 2  # one for each wake and no more
 
 
 def _hold(tmp_path, monkeypatch):
