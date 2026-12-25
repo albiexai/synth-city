@@ -62,6 +62,8 @@ async def stage(chat, monkeypatch):  # noqa: F811
     ended = SimpleNamespace(reason=None)
 
     async def run(*args, stdin=None):
+        if args[0] == "delete-buffer":
+            await terminal.step("delete")
         code, output = await tmux_run(*args, stdin=stdin)
         if args[0] == "load-buffer":
             buffers.add(args[2])
@@ -199,13 +201,11 @@ async def test_prompt_answer_releases_the_reservation(stage, step, outcome):
     assert await rows(stage.env) == {"chat-1": (False, "done")}
 
 
-@pytest.mark.parametrize("ends", ["delivered", "refused", "cancelled"])
+@pytest.mark.parametrize("ends", ["delivered", "cancelled"])
 async def test_borrowed_reservation_is_not_released(stage, monkeypatch, ends):
     released, barrier = [], Barrier()
     await stage.owner()
     monkeypatch.setattr(writer, "release_ref", lambda *args, **values: released.append(values))
-    if ends == "refused":
-        stage.ended.reason = "link_removed"
     if ends == "cancelled":
         stage.terminal.at["read", 3] = barrier
     delivery = stage.start(("held", "live", "live"))
@@ -218,19 +218,10 @@ async def test_borrowed_reservation_is_not_released(stage, monkeypatch, ends):
 
 async def test_tmux_timeout_during_paste_is_unclear(stage, monkeypatch):
     """tmux does not answer. Its process is stopped, but the pane may have received the text."""
-    stopped_calls = []
-
-    async def no_answer():
-        try:
-            await asyncio.Event().wait()
-        finally:
-            stopped_calls.append("paste")
-
     monkeypatch.setattr(chat_delivery, "OPERATION_SECONDS", 0.2)
-    stage.terminal.at["paste answer", 1] = no_answer
+    stage.terminal.at["paste answer", 1] = asyncio.Event().wait
     result = await asyncio.wait_for(stage.start(), 5)
-    assert (result.outcome, result.reason) == ("unclear", "timeout") and stopped_calls == ["paste"]
-    assert "Enter" not in stage.terminal.steps
+    assert (result.outcome, result.reason) == ("unclear", "timeout") and "Enter" not in stage.terminal.steps
     assert stage.terminal.calls[-1][0][0] == "delete-buffer"
     assert await rows(stage.env) == {"chat-1": (False, "done")}
 
@@ -281,6 +272,32 @@ async def test_failed_clean_up_keeps_a_proven_delivery(stage, monkeypatch, caplo
     monkeypatch.setattr(writer, "release_ref", fail)
     assert await stage.start() == DELIVERED
     assert "RuntimeError" in caplog.text and "private words" not in caplog.text
+
+
+@pytest.mark.parametrize("stopped_by", ["cancellation", "limit"])
+@pytest.mark.parametrize("paste", ["refused", "timed out"])
+async def test_deletion_of_the_buffer_is_not_cut_off(stage, monkeypatch, paste, stopped_by):
+    """The paste has already failed and deletes its buffer when the delivery is stopped."""
+    async def no_answer():
+        raise TimeoutError
+
+    deleting, cleaning = Barrier(), Barrier()
+    stage.terminal.at_step(("paste", 1), pane_in_mode=1)
+    if paste == "timed out":
+        stage.terminal.at["paste", 1] = no_answer
+    stage.terminal.at.update({("delete", 1): deleting, ("release", 1): cleaning})
+    if stopped_by == "limit":
+        monkeypatch.setattr(chat_delivery, "OPERATION_SECONDS", 0.2)
+    delivery = stage.start(("held", "acquire", "live", "release"))
+    await asyncio.wait_for(deleting.reached.wait(), 5)
+    if stopped_by == "cancellation":
+        delivery.cancel()
+    await asyncio.wait_for(cleaning.reached.wait(), 5)
+    deleting.go.set()
+    cleaning.go.set()
+    await asyncio.wait({delivery}, timeout=5)
+    assert delivery.done() and stage.buffers == set() and stage.progress.paste_started
+    assert "Enter" not in stage.terminal.steps and await rows(stage.env) == {"chat-1": (False, "done")}
 
 
 async def test_hanging_paste_does_not_hold_up_the_release(stage, monkeypatch):

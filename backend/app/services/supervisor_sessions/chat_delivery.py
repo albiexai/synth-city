@@ -72,6 +72,17 @@ class _Look:
     screen: str = field(repr=False)
 
 
+@dataclass
+class _PasteTmux:
+    """Notes when the paste has failed and deletes its buffer. The clean-up must not stop that."""
+    tmux: PaneTmux
+    deleting: bool = False
+
+    async def run(self, *args: str, stdin: bytes | None = None) -> tuple[int, bytes]:
+        self.deleting = args[0] == "delete-buffer"
+        return await self.tmux.run(*args, stdin=stdin)
+
+
 @dataclass(repr=False)
 class ChatDelivery:
     pane: _Pane
@@ -87,6 +98,7 @@ class ChatDelivery:
     # Two steps can take effect after a cancellation. As tasks of their own, the clean-up can still end them.
     _taking: asyncio.Task | None = field(default=None, init=False)
     _pasting: asyncio.Task | None = field(default=None, init=False)
+    _paste_tmux: _PasteTmux | None = field(default=None, init=False)
 
     async def run(self) -> DeliveryResult:
         try:
@@ -104,7 +116,8 @@ class ChatDelivery:
         """
         work = []
         if self._pasting and not self._pasting.done():
-            self._pasting.cancel()  # This ends its tmux process. Then it deletes its buffer.
+            if not self._paste_tmux.deleting:
+                self._pasting.cancel()  # This ends its tmux process. Then it deletes its buffer.
             work.append(self._pasting)
         if self._taking:
             work += [self._taking, asyncio.create_task(self._release(self._taking))]
@@ -186,7 +199,8 @@ class ChatDelivery:
         progress.paste_started = True
         pasted_at = self.clock()
         try:
-            self._pasting = asyncio.create_task(paste_block(self.tmux, self.pane.bound, text))
+            self._paste_tmux = _PasteTmux(self.tmux)
+            self._pasting = asyncio.create_task(paste_block(self._paste_tmux, self.pane.bound, text))
             await asyncio.shield(self._pasting)
         except BracketedPasteOff as off:
             progress.paste_started = False  # tmux itself says that it did not paste
