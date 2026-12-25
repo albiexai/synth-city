@@ -69,8 +69,7 @@ async def load_facts(
               for issue in numbers.keys() - names.keys()}
     for issue, each in names.items():
         facts = pulls[issue]
-        # A merge with two different reports can be the newest one, so an older delivery must not decide in its place.
-        newest = facts.records[0] if facts.records and not facts.conflicting else None
+        newest = facts.records[0] if facts.records and not facts.undecided else None
         unresolved = _unresolved(issue, facts, proofs)
         result[issue] = BlockerFacts(
             unfinished=any((name, issue[1]) in unfinished for name in each.names),
