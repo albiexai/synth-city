@@ -108,8 +108,43 @@ const NAV_OPEN_KEY = PRODUCT_STORAGE_KEYS.navOpen
 // The open sections and the recent pages: sign-out clears both.
 const NAV_STORAGE_KEYS: string[] = [NAV_OPEN_KEY, PRODUCT_STORAGE_KEYS.navRecent]
 
+// #3004: the two lists belong to one user id. A person who signs in before the page knows whether sign-in is required
+// waits. While another id waits, the lists read as empty and are not written, also after a reload.
+const OWNER_KEY = PRODUCT_STORAGE_KEYS.navOwner
+const PENDING_KEY = PRODUCT_STORAGE_KEYS.navPending
+
+function readId(key: string): number | null {
+  try {
+    const stored = Number(window.localStorage.getItem(key) ?? NaN)
+    return Number.isInteger(stored) ? stored : null
+  } catch { return null }
+}
+
+/** The user id that the lists belong to. Null: it is not known. */
+export const pageOwner = () => readId(OWNER_KEY)
+export const waitingPerson = () => readId(PENDING_KEY)
+
+export function pagesHeld(): boolean {
+  const [owner, waiting] = [pageOwner(), waitingPerson()]
+  return owner !== null && waiting !== null && owner !== waiting
+}
+
+export function holdPages(userId: number): void {
+  try { window.localStorage.setItem(PENDING_KEY, String(userId)) } catch { /* Storage can be unavailable. */ }
+}
+
+export function releasePages(): void {
+  try { window.localStorage.removeItem(PENDING_KEY) } catch { /* Storage can be unavailable. */ }
+}
+
+export function setPageOwner(userId: number): void {
+  try { window.localStorage.setItem(OWNER_KEY, String(userId)) } catch { return /* Storage can be unavailable. */ }
+  releasePages()
+}
+
 /** The sections the user opened by hand. A value that is not a list of names is discarded. */
 export function readNavOpen(): string[] {
+  if (pagesHeld()) return []
   try {
     const raw = window.localStorage.getItem(NAV_OPEN_KEY)
     if (raw === null) return []
@@ -121,6 +156,7 @@ export function readNavOpen(): string[] {
 }
 
 export function writeNavOpen(keys: string[]): void {
+  if (pagesHeld()) return
   try {
     window.localStorage.setItem(NAV_OPEN_KEY, JSON.stringify(keys))
   } catch { /* Storage can be unavailable: the state lasts for this page only. */ }
