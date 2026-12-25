@@ -22,6 +22,112 @@
           "title": "CampaignAreaGroup",
           "type": "object"
         },
+        "CampaignBacklogRepository": {
+          "additionalProperties": false,
+          "properties": {
+            "missing": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Missing"
+            },
+            "observed_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Observed At"
+            },
+            "repository": {
+              "title": "Repository",
+              "type": "string"
+            },
+            "scope_id": {
+              "exclusiveMinimum": 0,
+              "title": "Scope Id",
+              "type": "integer"
+            },
+            "stale": {
+              "default": false,
+              "title": "Stale",
+              "type": "boolean"
+            },
+            "state": {
+              "enum": [
+                "read",
+                "unread",
+                "not_found",
+                "too_large"
+              ],
+              "title": "State",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope_id",
+            "repository",
+            "state"
+          ],
+          "title": "CampaignBacklogRepository",
+          "type": "object"
+        },
+        "CampaignCounts": {
+          "additionalProperties": false,
+          "properties": {
+            "attention": {
+              "minimum": 0,
+              "title": "Attention",
+              "type": "integer"
+            },
+            "done": {
+              "minimum": 0,
+              "title": "Done",
+              "type": "integer"
+            },
+            "held_or_queued": {
+              "minimum": 0,
+              "title": "Held Or Queued",
+              "type": "integer"
+            },
+            "not_started": {
+              "minimum": 0,
+              "title": "Not Started",
+              "type": "integer"
+            },
+            "total": {
+              "minimum": 0,
+              "title": "Total",
+              "type": "integer"
+            },
+            "under_way": {
+              "minimum": 0,
+              "title": "Under Way",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "done",
+            "under_way",
+            "attention",
+            "held_or_queued",
+            "not_started",
+            "total"
+          ],
+          "title": "CampaignCounts",
+          "type": "object"
+        },
         "CampaignDecision": {
           "additionalProperties": false,
           "properties": {
@@ -634,6 +740,26 @@
               "title": "Attention Count",
               "type": "integer"
             },
+            "backlog_note": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "reading",
+                    "no_scope",
+                    "partial",
+                    "not_found",
+                    "too_large",
+                    "failed"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Backlog Note"
+            },
             "backlog_observed_at": {
               "anyOf": [
                 {
@@ -646,6 +772,13 @@
               ],
               "default": null,
               "title": "Backlog Observed At"
+            },
+            "backlog_repositories": {
+              "items": {
+                "$ref": "#/$defs/CampaignBacklogRepository"
+              },
+              "title": "Backlog Repositories",
+              "type": "array"
             },
             "backlog_stale": {
               "default": false,
@@ -702,6 +835,17 @@
               ],
               "default": null,
               "title": "Closed Without Delivery Count"
+            },
+            "counts": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CampaignCounts"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "decisions_ahead": {
               "items": {
@@ -803,6 +947,12 @@
               ],
               "default": null,
               "title": "Selector"
+            },
+            "uncertain_closed_count": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Uncertain Closed Count",
+              "type": "integer"
             },
             "under_way": {
               "items": {
