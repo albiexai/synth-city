@@ -4,9 +4,9 @@ import { Button } from '@/components/ui/button'
 import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { afterSignins, ApiHttpError, apiErrorMessage, endSession, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
-import { isBlocked, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
+import { getUserSession, isBlocked, isStopped, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
 import { loadPage } from '@/lib/pageLoad'
-import { fetchMe, sameOriginPath, startWebSignin } from './api'
+import { fetchMe, sameOriginPath, startWebSignin, takeEndedEverywhere } from './api'
 import { ContinueAs } from './ContinueAs'
 import { KeepSignedIn } from './KeepSignedIn'
 import { LocalSignIn, type LocalSignInHandle } from './LocalSignIn'
@@ -17,12 +17,12 @@ import { goAsNewPerson, refreshCredentials, useAuthState, useTabOnlyPath } from 
 const PRODUCT = 'Albiex Synth City'
 const signInAction = 'h-12 w-full rounded-lg text-[15px] max-sm:shadow-none sm:h-11 sm:rounded-md sm:text-sm'
 
-type Notice = { title: string; text: string; retry?: 'again' | 'different'; keyFirst?: boolean }
+type Notice = { title: string; text: string; done?: boolean; retry?: 'again' | 'different'; keyFirst?: boolean }
 
 const NEVER_READ = 'If you were signed in, that session may still be valid.'
 
 /** The plain-words state for a refusal code or a reason. A code the page does not know reads as "start again". */
-function noticeFor(error: string | null, reason: string | null): Notice | null {
+function noticeFor(error: string | null, reason: string | null, required: boolean | undefined): Notice | null {
   if (error === 'not_admitted') {
     // The mockup names the GitHub login here; the backend returns only the code (R2: nothing about an unknown account
     // is kept or returned), so the page says "the GitHub account you used".
@@ -52,6 +52,17 @@ function noticeFor(error: string | null, reason: string | null): Notice | null {
   if (sessionToRevoke() === undefined) return null  // The page could never read its session, so it does not know that.
   if (reason === 'signed_out') {
     return { title: "You've been signed out", text: 'Your session ended. Sign in again to continue where you were.' }
+  }
+  // Only a factory that requires sign-in answers these (without its status we cannot know), and not about a later session.
+  if (required === false || getUserSession() !== null) return null
+  if (reason === 'unconfirmed') {
+    return { title: 'Signed out here', text: 'The factory did not confirm it, so the session may still be valid there.' }
+  }
+  if (reason === 'everywhere_unconfirmed') {
+    return {
+      title: 'Signed out here',
+      text: 'The factory did not confirm it, so all your sessions, also this one, may still be valid. Sign in and choose "Sign out everywhere" again.',
+    }
   }
   return null
 }
@@ -116,7 +127,13 @@ export function SignInPage() {
   const [params] = useSearchParams()
   const { status, statusFailed, key } = useAuthState()
   const returnTo = sameOriginPath(params.get('returnTo'))
-  const notice = noticeFor(params.get('error'), params.get('reason'))
+  // Not from the address: anybody can write that. Not in noticeFor: the note can be taken only once.
+  const [endedEverywhere, setEndedEverywhere] = useState(false)
+  // The page that signs out shows this page too, but the note is for the one that loads after it.
+  useEffect(() => { if (!isStopped() && takeEndedEverywhere()) setEndedEverywhere(true) }, [])
+  const notice = noticeFor(params.get('error'), params.get('reason'), status ? status.remembered_sessions === true : undefined)
+    ?? (endedEverywhere && status?.remembered_sessions && getUserSession() === null
+      ? { title: 'Signed out everywhere', text: 'The factory has ended all your sessions.', done: true } : null)
   const [starting, setStarting] = useState(false)
   const [startError, setStartError] = useState<string | null>(null)
   const [keepGitHub, setKeepGitHub] = useState(false)
@@ -190,7 +207,12 @@ export function SignInPage() {
         <section aria-labelledby="sign-in-title" className="flex w-full flex-col gap-4.5 sm:max-w-105 sm:gap-5 sm:rounded-xl sm:border sm:bg-card sm:p-8">
           <div>
             <h1 id="sign-in-title" className="text-[22px] leading-8 font-semibold sm:text-xl sm:leading-7 sm:font-bold">Sign in to {PRODUCT}</h1>
-            {notice ? (
+            {notice?.done ? (
+              <div role="status" className="mt-4.5 space-y-1 rounded-lg border bg-muted/50 px-3.5 py-3 text-sm sm:mt-3 sm:rounded-md sm:px-3">
+                <p className="font-semibold">{notice.title}</p>
+                <p className="text-muted-foreground">{notice.text}</p>
+              </div>
+            ) : notice ? (
               <div role="alert" className="mt-4.5 space-y-1.5 rounded-lg border border-destructive bg-destructive/7 px-3.5 py-3 dark:max-sm:bg-destructive/12 sm:mt-3 sm:space-y-1 sm:rounded-md sm:border-destructive/40 sm:bg-destructive/5 sm:px-3">
                 <p className="text-[15px] font-bold text-destructive sm:text-sm sm:font-semibold sm:text-foreground">{notice.title}</p>
                 <p className="text-sm sm:text-muted-foreground">{notice.text}</p>

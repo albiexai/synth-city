@@ -64,6 +64,15 @@ class AuthenticatedFactoryIdentity(UserIdentity):
     factory_name: str | None
     # #2402: signed-in clients compare their version with this one; the public /health omits it with sign-in on.
     controller_version: str
+    # Only for a session, and left out while SIGNIN_REQUIRED is off.
+    sign_in_method: SignInMethod | None = None
+
+    @model_serializer(mode="wrap")
+    def _leave_out_no_method(self, handler):
+        answer = handler(self)
+        if self.sign_in_method is None:
+            del answer["sign_in_method"]
+        return answer
 
 
 class AuthStatus(BaseModel):
@@ -135,6 +144,7 @@ async def auth_me(principal: UserPrincipal, db: Database) -> AuthenticatedFactor
         instance_id=await read_factory_instance_id(db),
         factory_name=configured_factory_name(),
         controller_version=settings.app_version,
+        sign_in_method=principal.sign_in_method if required_signin() else None,
     )
 
 

@@ -472,6 +472,13 @@ export function revokeSession(session: string, signal?: AbortSignal, init?: Requ
   })
 }
 
+/** The same for every session of this person, and their browser Mail and terminals. `endSession` takes it as its `revoke`. */
+export function revokeEverywhere(session: string, signal: AbortSignal): Promise<Response> {
+  return fetch(`${API_BASE_URL}auth/sign-out-everywhere`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...credentialHeaders({ kind: 'session', token: session }) }, signal,
+  })
+}
+
 /** One revoke try, given five seconds. A try that has not answered by then is cancelled and counts as a network failure;
  * whatever it answers later is never read, so it cannot change the barrier, the stored session or a later session. */
 async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => Promise<Response>, session: string): Promise<Response> {
