@@ -130,7 +130,7 @@ export function SignInPage() {
   // Not from the address: anybody can write that. Not in noticeFor: the note can be taken only once.
   const [endedEverywhere, setEndedEverywhere] = useState(false)
   // The page that signs out shows this page too, but the note is for the one that loads after it.
-  useEffect(() => { if (!signOutRunning() && !isStopped() && takeEndedEverywhere()) setEndedEverywhere(true) }, [])
+  useEffect(() => { if (!isStopped() && takeEndedEverywhere()) setEndedEverywhere(true) }, [])
   const notice = noticeFor(params.get('error'), params.get('reason'), status ? status.remembered_sessions === true : undefined)
     ?? (endedEverywhere && status?.remembered_sessions && getUserSession() === null
       ? { title: 'Signed out everywhere', text: 'The factory has ended all your sessions.', done: true } : null)
