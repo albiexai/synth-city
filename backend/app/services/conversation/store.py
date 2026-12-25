@@ -10,11 +10,11 @@ from sqlalchemy import and_, func, insert, or_, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.models.database import ConversationLink, ConversationMessage, ConversationPart
+from app.services.conversation.split import part_text
 from app.services.team_directors_service import serialize_policy_write
 
 # 32 characters. The ones that look alike (0 and O, 1 and I) are left out.
 READABLE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _NOT_STORABLE = re.compile(r"[\x00\ud800-\udfff]")  # NUL, and half of a surrogate pair
 T = TypeVar("T")
 
@@ -117,35 +117,11 @@ async def next_waiting(db: AsyncSession, actor_id: int) -> ConversationMessage |
     ).order_by(ConversationMessage.id).limit(1))
 
 
-def _open_fence(text: str) -> tuple[str, str] | None:
-    """The opening line and the marks of the code fence that is still open at the end of ``text``."""
-    opened = None
-    for line in text.split("\n"):
-        if not (match := _FENCE.fullmatch(line)):
-            continue
-        marks, rest = match.groups()
-        if opened is None:
-            if marks[0] == "~" or "`" not in rest:  # otherwise it is code inside a line
-                opened = (line, marks)
-        elif marks.startswith(opened[1]) and not rest.strip():
-            opened = None
-    return opened
-
-
-def _part_text(body: str, part: ConversationPart, parts_total: int) -> str:
-    text = body[part.start:part.end]
-    if parts_total == 1:
-        return text
-    if before := _open_fence(body[:part.start]):
-        text = f"{before[0]}\n{text}"
-    if after := _open_fence(body[:part.end]):
-        text += after[1] if text.endswith("\n") else f"\n{after[1]}"
-    return f"({part.part_no}/{parts_total})\n{text}"
-
-
 async def outbound_part(db: AsyncSession, part: ConversationPart) -> OutboundPart:
     """The part with its text. The text comes only from stored values, so it is the same after a restart."""
     message = await db.get_one(ConversationMessage, part.message_id)
     total = await db.scalar(select(func.count()).where(ConversationPart.message_id == message.id))
-    return OutboundPart(part.id, message.id, part.part_no, total, _part_text(message.body or "", part, total),
-                        message.created_at)
+    text = message.body or ""
+    if total > 1:
+        text = part_text(text, part.start, part.end, f"({part.part_no}/{total})")
+    return OutboundPart(part.id, message.id, part.part_no, total, text, message.created_at)
