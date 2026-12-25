@@ -1,0 +1,214 @@
+"""Type one chat message into a Supervisor's terminal as one operation (CV-R4b, #2746).
+
+``PaneHub.deliver_chat`` calls this and holds the hub's lock, so the owner's keystrokes wait until it ends.
+Every doubt ends without a paste or without the Enter. The Enter is pressed once: a second one can answer a prompt.
+
+The times come from docs/superpowers/spikes/2026-12-24-supervisor-chat-input.md. No result has chat text.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Literal
+
+from sqlalchemy import select
+
+from app.models.database import SupervisorWriterReservation as Reservation
+from app.services import factory_audit_service as audit
+
+from . import writer
+from .chat_screen import MIN_WIDTH, box_holds, read_chat_screen, sent_after_enter
+from .pane_tmux import BracketedPasteOff, PaneInputRefused, PaneTmux, clean_chat_text, paste_block, send_input
+
+if TYPE_CHECKING:
+    from .pane_hub import _Pane
+
+OPERATION_SECONDS = 8
+KEYSTROKE_PAUSE_SECONDS = 60
+TEXT_SHOWS_SECONDS = 3
+SENT_SECONDS = 2
+READ_PAUSE_SECONDS = 0.05
+# Codex holds a new prompt back for one second after a paste. A later Enter can answer that prompt.
+ENTER_WITHIN_SECONDS = {"codex-cli": 0.8}
+_STATE = "#{pane_in_mode} #{pane_width} #{bracket_paste_flag} #{version}"
+_pause = asyncio.sleep
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    # wait: the message was never reserved. not_written: it was, and nothing was pasted.
+    # unclear: it was possibly pasted, and nothing proves that it was sent.
+    outcome: Literal["wait", "not_written", "delivered", "unclear"]
+    reason: str
+    # The terminal's width, the tmux version, or why a pasted text got no Enter.
+    detail: str | None = None
+
+
+@dataclass
+class DeliveryProgress:
+    """How far the delivery came. The caller can read it after a cancellation too."""
+    reserved: bool = False
+    paste_started: bool = False
+
+
+def stopped(progress: DeliveryProgress, reason: str, detail: str | None = None) -> DeliveryResult:
+    outcome = "unclear" if progress.paste_started else "not_written" if progress.reserved else "wait"
+    return DeliveryResult(outcome, reason, detail)
+
+
+@dataclass(frozen=True)
+class _Look:
+    mode: str
+    width: str
+    bracketed: bool
+    version: str
+    screen: str = field(repr=False)
+
+
+@dataclass(frozen=True, repr=False)
+class ChatDelivery:
+    pane: _Pane
+    tmux: PaneTmux
+    sessions: Callable
+    clock: Callable[[], float]
+    last_input_at: float
+    provider: str
+    holder_ref: str
+    reserve: Callable[[], Awaitable[str | None]]
+    recheck: Callable[[], Awaitable[str | None]]
+    progress: DeliveryProgress
+
+    async def run(self) -> DeliveryResult:
+        try:
+            async with asyncio.timeout(OPERATION_SECONDS):
+                return await self._with_writer()
+        except TimeoutError:
+            return self._stop("timeout")
+
+    def _stop(self, reason: str, detail: str | None = None) -> DeliveryResult:
+        return stopped(self.progress, reason, detail)
+
+    async def _with_writer(self) -> DeliveryResult:
+        """Wait without a write to the database. Then borrow the owner's reservation or take one."""
+        session_id = self.pane.bound.session_id
+        async with self.sessions() as db:
+            alive = datetime.utcnow() - timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS)
+            held = (await db.execute(select(Reservation.id, Reservation.holder_kind, Reservation.holder_ref).where(
+                Reservation.supervisor_session_id == session_id, Reservation.released_at.is_(None),
+                Reservation.heartbeat_at >= alive))).one_or_none()
+        if held and (held.holder_kind != "terminal" or self.clock() - self.last_input_at < KEYSTROKE_PAUSE_SECONDS):
+            return self._busy(held.holder_kind)
+        if blocked := self._blocked(await self._look()):
+            return self._stop(*blocked)
+        if held:
+            return await self._deliver(held.id, held.holder_ref)
+        actor = audit.derive_actor(actor_kind="system")
+        try:
+            async with self.sessions() as db:
+                taken = await writer.acquire(db, session_id=session_id, holder_kind="chat", holder_ref=self.holder_ref,
+                                             user_id=None, now=datetime.utcnow(), actor=actor)
+            return await self._deliver(taken.reservation.id, self.holder_ref)
+        except writer.WriterBusy as busy:
+            return self._busy(busy.kind)
+        finally:
+            async with self.sessions() as db:
+                await writer.release_ref(db, session_id, holder_ref=self.holder_ref, reason="done",
+                                         now=datetime.utcnow(), actor=actor)
+
+    def _busy(self, kind: str | None) -> DeliveryResult:
+        return self._stop("typing" if kind == "terminal" else kind or "writer_busy")
+
+    async def _deliver(self, reservation_id: int, holder_ref: str) -> DeliveryResult:
+        async def refused() -> str | None:
+            if reason := await self.recheck():
+                return reason
+            async with self.sessions() as db:
+                live = await writer.is_live(db, reservation_id, holder_ref=holder_ref, now=datetime.utcnow())
+            return None if live else "writer_lost"
+
+        progress = self.progress
+        progress.reserved = True
+        text = await self.reserve()
+        if text is None:
+            progress.reserved = False
+            return self._stop("not_now")
+        text = clean_chat_text(text)
+        if blocked := self._blocked(await self._look()):
+            return self._stop(*blocked)
+        if reason := await refused():
+            return self._stop(reason)
+        progress.paste_started = True
+        pasted_at = self.clock()
+        try:
+            await paste_block(self.tmux, self.pane.bound, text)
+        except BracketedPasteOff as off:
+            progress.paste_started = False  # tmux itself says that it did not paste
+            return self._stop("no_bracketed_paste", f"tmux {off.tmux_version}")
+        except (PaneInputRefused, OSError):
+            return self._left(await self._look(), "input_refused")
+
+        enter_by = pasted_at + ENTER_WITHIN_SECONDS.get(self.provider, OPERATION_SECONDS)
+        equal_reads = 0
+        while True:
+            look = await self._look()
+            equal_reads = equal_reads + 1 if self._holds(look, text) else 0
+            if equal_reads == 2:
+                break
+            if self.clock() >= min(enter_by, pasted_at + TEXT_SHOWS_SECONDS):
+                return self._left(look, "text_not_shown")
+            await _pause(READ_PAUSE_SECONDS)
+        # The screen comes last: a prompt can open while the database answers.
+        reason = await refused()
+        before = await self._look()
+        if reason is None and self.clock() > enter_by:
+            reason = "too_late"
+        if reason or not self._holds(before, text):
+            return self._left(before, reason or "text_not_shown")
+        try:
+            await send_input(self.tmux, self.pane.bound, [("key", "Enter")])
+        except (PaneInputRefused, OSError):
+            return self._left(await self._look(), "input_refused")
+
+        entered_at = self.clock()
+        while True:
+            after = await self._look()
+            if after.mode == "0" and sent_after_enter(
+                    self.provider, before.screen, after.screen, text, line_was_empty=True):
+                return DeliveryResult("delivered", "sent")
+            if self.clock() - entered_at >= SENT_SECONDS:
+                return self._left(after, "not_sent")
+            await _pause(READ_PAUSE_SECONDS)
+
+    async def _look(self) -> _Look:
+        """The state of the pane and its screen, in one tmux command."""
+        target = self.pane.bound.pane_id
+        output = await self.pane.command(f"display-message -p -t {target} '{_STATE}' ; capture-pane -p -e -t {target}")
+        state, _, screen = output.decode("utf-8", "replace").partition("\n")
+        # Before tmux 3.7 the sign of bracketed paste is empty.
+        mode, width, sign, version = (state.split(" ", 3) + [""] * 4)[:4]
+        return _Look(mode, width, sign == "1", version, screen)
+
+    def _blocked(self, look: _Look) -> tuple[str, str | None] | None:
+        """Why nothing may be typed now. None only for a proven empty line that takes a block."""
+        shown = read_chat_screen(self.provider, look.screen)
+        if look.mode == "1":
+            return "copy_mode", None
+        if look.mode != "0" or not look.width.isdecimal():
+            return "unknown_screen", None
+        if int(look.width) < MIN_WIDTH:
+            return "narrow_terminal", look.width
+        if shown.kind != "empty_input":
+            return {"prompt": f"prompt_{shown.prompt}", "unknown": "unknown_screen"}.get(shown.kind, shown.kind), None
+        return None if look.bracketed else ("no_bracketed_paste", f"tmux {look.version}")
+
+    def _holds(self, look: _Look, text: str) -> bool:
+        return look.mode == "0" and box_holds(self.provider, look.screen, text, line_was_empty=True)
+
+    def _left(self, look: _Look, why: str) -> DeliveryResult:
+        """After the paste. The owner must know when the text is still in the input line."""
+        if read_chat_screen(self.provider, look.screen).box:
+            return self._stop("text_left_in_line", why)
+        blocked = self._blocked(look)
+        return self._stop(blocked[0], blocked[1] or why) if blocked else self._stop(why)

@@ -25,6 +25,7 @@ from app.services import factory_audit_service as audit
 from app.services.installation.layout import InstallationLayout, load_layout, supervisor_stream_directory_matches
 
 from . import writer
+from .chat_delivery import ChatDelivery, DeliveryProgress, DeliveryResult, stopped
 from .pane_input import InputItem
 from .pane_tmux import BoundPane, PaneInputRefused, PaneTmux, SupervisorTmux, send_input
 from .tmux import PaneProbe
@@ -50,6 +51,10 @@ Frame = bytes | dict[str, str | int]
 
 class PaneGone(OSError):
     """The recorded pane is unavailable or its identity changed."""
+
+
+class PaneUnanswered(PaneGone):
+    """tmux gave no answer. Callers that cannot wait treat it as a lost pane."""
 
 
 class PaneBusy(Exception):
@@ -369,7 +374,7 @@ class _Pane:
                 "if-shell", "-F", "-t", pane.pane_id, condition, command, f"display-message -p {_REFUSAL}",
             )
         except (OSError, TimeoutError):
-            raise PaneGone(PANE_GONE_REASON) from None
+            raise PaneUnanswered(PANE_GONE_REASON) from None
         if code or output.strip() == _REFUSAL.encode():
             raise PaneGone(PANE_GONE_REASON)
         return output
@@ -635,6 +640,32 @@ class PaneHub:
         if submit:
             items.append(("key", "Enter"))
         await self.write(reservation, items, authorize=authorize)
+
+    async def deliver_chat(
+        self, *, provider: str, holder_ref: str, reserve: Callable[[], Awaitable[str | None]],
+        recheck: Callable[[], Awaitable[str | None]], progress: DeliveryProgress,
+    ) -> DeliveryResult:
+        """Type one chat message and press Enter once, or say why not. See ``chat_delivery``.
+
+        ``reserve`` commits the message as in delivery and returns its text, or None. ``recheck`` gives a reason to stop.
+        """
+        async def hold() -> None:
+            """The owner's reservation is borrowed. A renewal would keep a dead terminal's reservation alive."""
+
+        async with self._lock:
+            if self._closed:
+                return stopped(progress, "pane_gone")
+            try:
+                return await ChatDelivery(
+                    pane=self._pane, tmux=_InputTransport(self._pane, hold), sessions=self._session_factory,
+                    clock=self._clock, last_input_at=self.last_input_at, provider=provider, holder_ref=holder_ref,
+                    reserve=reserve, recheck=recheck, progress=progress,
+                ).run()
+            except PaneUnanswered:
+                return stopped(progress, "tmux_unanswered")
+            except PaneGone:
+                await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
+                return stopped(progress, "pane_gone")
 
     async def _close_locked(self, code: int, reason: str, *, release_writer: bool) -> None:
         if self._closed:
