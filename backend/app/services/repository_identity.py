@@ -112,11 +112,12 @@ async def refresh_names(db: AsyncSession, client: GithubClient, *, limit: int = 
         await db.commit()
     after = set((await db.scalars(select(GithubRepositoryName.name).where(GithubRepositoryName.conflict))).all())
     await db.commit()
-    # A conflict is reported once, when it is found. Later the name says nothing about the scope that watches it.
+    # A conflict is reported when it is found. Later the name says nothing about the scope that watches it, so then
+    # only a report that is missing is made (#2984).
     for name in after & before:
         if (current.get(name) or name).lower() == name:
             current.pop(name, None)
-    await operations_health_service.record_repository_names(current | dict.fromkeys(after - before))
+    await operations_health_service.record_repository_names(current | dict.fromkeys(after - before), after)
 
 
 async def _learn(db: AsyncSession, name: str, number: int | None, now: datetime) -> None:
