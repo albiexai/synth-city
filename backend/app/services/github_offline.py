@@ -99,9 +99,22 @@ class OfflineCampaignClient:
             raise LookupError("Offline campaign backlog unavailable")
         return row
 
-    async def get_repository(self, owner, repo):
+    async def get_repository(self, owner, repo, *, token=None):
         self._repo(owner, repo)
-        return {"full_name": f"{owner}/{repo}"}
+        return {"full_name": f"{owner}/{repo}", "default_branch": "main"}
+
+    # What a decision about "blocked by" links asks. The seed has no numbers of repositories and no commits.
+    async def resolve_repository(self, owner, repo, *, token=None, before_request=lambda: None):
+        return None
+
+    async def get_ref(self, owner, repo, head, *, token=None):
+        return {"ref": f"refs/heads/{head}", "object": {"type": "commit", "sha": "0" * 40}}
+
+    async def is_commit_ancestor(self, owner, repo, ancestor, descendant, *, token=None):
+        return True  # a seeded merge is in every branch
+
+    async def get_pull(self, owner, repo, number, *, token=None):
+        return {}  # no clear answer: the seed has no pull requests
 
     async def label_exists(self, owner, repo, name):
         # The seed lists no labels of its own: a label exists when a seeded issue carries it.
