@@ -65,12 +65,15 @@ func campaignPace(row factory.CampaignProgress, total int) (string, lipgloss.Sty
 		return "No date: no issues in scope", quiet
 	case remaining == 0:
 		return "No work remaining", ready
-	case row.Done < 5:
-		return "No date yet: fewer than 5 deliveries", quiet
 	case row.StartedAt.IsZero() || !row.AsOf.After(row.StartedAt):
 		return "No date: the start time is unknown", quiet
+	// Done also counts deliveries before the start, so it cannot give the pace.
+	case !row.SinceStartKnown:
+		return "No date: deliveries before the start are not separated", quiet
+	case row.SinceStart < 5:
+		return "No date yet: fewer than 5 deliveries", quiet
 	}
-	ns := float64(row.AsOf.Sub(row.StartedAt)) * float64(remaining) / float64(row.Done)
+	ns := float64(row.AsOf.Sub(row.StartedAt)) * float64(remaining) / float64(row.SinceStart)
 	if ns >= float64(math.MaxInt64) {
 		return "No date: too far ahead", quiet
 	}
