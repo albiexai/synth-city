@@ -79,7 +79,6 @@ class GithubOperatorAttentionService:
         from app.models.factory_schemas import ReminderAttention
         from app.services.factory_audit_service import sanitize_text
         from app.services.github_dispatch_service import github_dispatch_service, LEASE_RELEASE_REMINDER_CAP
-        from app.services.github_workspace_service import _RELEASABLE_STATUSES
         from app.services.github_coordination_service import _MAX_SNAPSHOT_REQUESTS
         from datetime import timezone
 
@@ -95,7 +94,7 @@ class GithubOperatorAttentionService:
             AgentTeamSlot, AgentTeamSlot.id == GithubWorkItem.owner_slot_id,
         ).where(GithubWorkspace.scope_id.in_(scope_ids),
             GithubWorkItem.scope_id == GithubWorkspace.scope_id,
-            GithubWorkItem.dispatch_status.in_(_RELEASABLE_STATUSES),
+            github_dispatch_service.lease_must_end(),
             GithubWorkspace.lease_release_reminder_count >= LEASE_RELEASE_REMINDER_CAP,
         ).order_by(GithubWorkspace.id).limit(65)
         if provider is not None:
