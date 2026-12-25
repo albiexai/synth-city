@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.services import github_coordination_service
-from app.services.dependency_projection import SHARED_READER, project
+from app.services.dependency_projection import project, reader_for
 from app.services.dependency_rules import Evaluation, to_json
 from app.services.github_dispatch_service import (
     _ATTEMPT_MARKERS, WORKSPACE_NOT_RELEASED, _identity_value_clause, _item_identity_clause,
@@ -65,9 +65,13 @@ def _as_read(item: WaitingItem) -> Sequence[ColumnElement[bool]]:
     )
 
 
-def hold_text(evaluation: Evaluation) -> str | None:
-    """Every reader gets this text, so it does not name an issue of another repository. ``None``: not held."""
-    held = project(evaluation, SHARED_READER, held=True)
+async def hold_text(db: AsyncSession, evaluation: Evaluation) -> str | None:
+    """Every reader gets this text, so it does not name an issue of another repository. ``None``: not held.
+
+    ``db`` must have no pending writes: this ends the transaction.
+    """
+    held = project(evaluation, await reader_for(db, None), held=True)
+    await db.commit()
     return held and held.text
 
 
@@ -76,7 +80,7 @@ async def store_decision(
     *, source: Literal["poll", "start", "assignment", "workspace"],
 ) -> bool:
     """Hold the item or let it go. False: the item changed meanwhile, or a later round decided. Commits."""
-    text, table = hold_text(evaluation), GithubWorkItem
+    text, table = await hold_text(db, evaluation), GithubWorkItem
     not_released = table.pending_reason.is_not_distinct_from(WORKSPACE_NOT_RELEASED)
     old_text = table.dependency_hold["status_note"].as_string()
     same_text = func.coalesce(old_text, "") == (text or "")
@@ -108,7 +112,7 @@ async def release_held(db: AsyncSession, scope: TeamGithubScope, item: WaitingIt
 
     A release that failed is tried again by the next round that holds the item. False: nothing was given back.
     """
-    text = hold_text(evaluation)
+    text = await hold_text(db, evaluation)
     if text is None or not item.reserved or github_coordination_service.hold_code():
         return False
     return await release_unstarted(

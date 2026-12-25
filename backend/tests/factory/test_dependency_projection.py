@@ -1,18 +1,21 @@
 """What each reader may know about the issues that an item waits for (v4.7 DP-D15a)."""
 import json
 from dataclasses import replace
+from datetime import datetime
 from typing import get_args
 
 import pytest
 from pydantic import BaseModel
+from sqlalchemy import delete, text as sql, update
 
 import app.main  # noqa: F401  # it loads every response model
 from app.api.v1.read_authority import ActorReadIdentity
 from app.models.database import (
-    AgentTeamPreset, FactoryUser, MailAgentSession, MailExternalActor, TeamDirector, TeamGithubScope,
+    AgentTeamPreset, FactoryUser, GithubRepositoryName, MailAgentSession, MailExternalActor, TeamDirector,
+    TeamGithubScope,
 )
-from app.services.dependency_projection import SHARED_READER, Reader, project, project_cycle, reader_for
-from app.services.dependency_rules import HoldReason, from_json, to_json
+from app.services.dependency_projection import Reader, project, project_cycle, reader_for
+from app.services.dependency_rules import BaseTarget, HoldReason, from_json, to_json
 from app.services.issue_links_service import Blocker
 from app.services.principal import Principal
 from tests.agent_teams.test_dependency_rules import (
@@ -149,7 +152,7 @@ def test_cycle_with_an_outside_issue_is_cut_for_a_limited_reader():
     assert whole.text == "o/r#1, secret-owner/secret-name#4321 and o/r#2 wait for each other"
     assert (len(whole.issues), whole.hidden) == (3, False)
     assert project_cycle(cycle[:1], FULL).text == "#1 waits for itself"
-    assert json.loads(raw(project_cycle(cycle, SHARED_READER))) == {"text": HIDDEN, "issues": [], "hidden": True}
+    assert json.loads(raw(project_cycle(cycle, Reader(frozenset())))) == {"text": HIDDEN, "issues": [], "hidden": True}
 
 
 OWN, TEAM, OFF, OTHER = "o/r", "team/one", "team/off", "other/two"  # OWN is the item's repository and has no scope
@@ -165,6 +168,10 @@ IDENTITIES = {
     "Mail member without a team": (lambda ids: MailAgentSession(team_preset_id=None), set()),
     "nobody": (lambda ids: None, set()),
 }
+
+
+def stored_name(name, number, conflict=False):
+    return GithubRepositoryName(name=name, repository_id=number, conflict=conflict, checked_at=datetime(2026, 12, 24))
 
 
 class Ids:
@@ -194,12 +201,18 @@ async def test_each_kind_of_reader(kind, session_maker):  # noqa: F811
         db.add_all(TeamGithubScope(preset_id=team, repo_owner=owner, repo_name=name, repo_path="/fixture", enabled=on)
                    for team, owner, name, on in ((TEAM_ID, "Team", "One", True), (TEAM_ID, "team", "off", False),
                                                  (2, "other", "Two", True)))
+        repositories = (OWN, TEAM, OFF, OTHER)
+        db.add_all(stored_name(name, 7 + n) for n, name in enumerate(repositories) if n)
         await db.commit()
-        reader = await reader_for(db, identity(Ids(user.id, owned.id, legacy.id)))
-    repositories = (OWN, TEAM, OFF, OTHER)
+        ids = Ids(user.id, owned.id, legacy.id)
+        reader = await reader_for(db, identity(ids))
+        await db.execute(update(GithubRepositoryName).values(conflict=True))
+        await db.commit()
+        after_takeover = await reader_for(db, identity(ids))
     blockers = [issue(OPEN, 11 + n, name, 7 + n) for n, name in enumerate(repositories)]
     text = raw(project(judge(*blockers, SECRET), reader, held=True))
     assert {name for name in repositories if f'"{name}"' in text} == {OWN} | visible
+    assert after_takeover.repositories == frozenset()
     # Also a signed-in person: the factory can read private repositories of GitHub that this person cannot.
     assert not [secret for secret in ("secret", "4321") if secret in text]
 
@@ -210,6 +223,8 @@ async def test_unknown_principal_sees_the_least(identity, session_maker):  # noq
     async with session_maker() as db:
         db.add(TeamGithubScope(preset_id=TEAM_ID, repo_owner="o", repo_name="other", repo_path="/fixture"))
         await db.commit()
+        db.add(stored_name("o/other", 8))
+        await db.commit()
         reader = await reader_for(db, identity)
     renamed = issue(OPEN, 6, "o/new-name", 7)  # the item's own repository by GitHub's number
     taken = issue(OPEN, 8, "o/r", 70)  # another repository that has the name now
@@ -217,6 +232,77 @@ async def test_unknown_principal_sees_the_least(identity, session_maker):  # noq
     info = project(judge(issue(OPEN), issue(OPEN, 7, "o/other", 8), renamed, taken, unclear), reader, held=True)
     assert [(blocker.number, blocker.text) for blocker in info.blockers] == [
         (5, "Waiting for #5"), (None, HIDDEN), (6, "Waiting for #6"), (None, HIDDEN), (None, HIDDEN)]
+
+
+TAKEN = "acme/taken"  # a scope name
+READERS = {
+    "person": Principal(1, "member", "session", "api"), "Supervisor": ActorReadIdentity(1, frozenset({TEAM_ID})),
+    "Mail member": MailAgentSession(team_preset_id=TEAM_ID)}
+
+
+async def readers(db, names, identities=READERS):
+    """Each reader of a team with two scopes, while the factory knows these names."""
+    await db.execute(delete(GithubRepositoryName))
+    db.add_all(stored_name(*name) for name in (("o/other", 8), *names))
+    await db.commit()
+    return {kind: await reader_for(db, identity) for kind, identity in identities.items()}
+
+
+@pytest.fixture
+def two_scopes():
+    return [TeamGithubScope(preset_id=TEAM_ID, repo_owner=owner, repo_name=name, repo_path="/fixture")
+            for owner, name in (("Acme", "Taken"), ("o", "other"))]
+
+
+@pytest.mark.asyncio
+async def test_repository_that_took_over_a_name_is_hidden(session_maker, two_scopes):  # noqa: F811
+    """Only a name with one verified number is shown, and only for the repository with that number."""
+    async with session_maker() as db:
+        db.add_all(two_scopes)
+        for case, names, number, visible in (
+                ("never read", [], 9, False),
+                ("no number", [(TAKEN, None)], 9, False),
+                ("verified", [(TAKEN, 9)], 9, True),
+                ("blocker without a number", [(TAKEN, 9)], None, True),
+                ("taken, not yet recorded", [(TAKEN, 9)], 70, False),
+                ("conflict", [(TAKEN, 9, True)], 70, False)):
+            for kind, reader in (await readers(db, names)).items():
+                taken = replace(SECRET, repository=TAKEN, repository_id=number)
+                text = raw(project(judge(taken, issue(OPEN, 6, "o/other", 8)), reader, held=True))
+                assert "o/other#6" in text, (case, kind)
+                shown = [word in text for word in ("acme", "taken", "4321", "secret title")]
+                assert shown == [visible] * 4, (case, kind)
+                if case == "taken, not yet recorded":
+                    continue  # a cycle has no numbers, so it needs the recorded conflict
+                cycle = raw(project_cycle((("o/other", 6), (TAKEN, 4321), ("o/other", 7), (TAKEN, 4322)), reader))
+                assert [word in cycle for word in ("taken", "4321", "4322")] == [visible] * 3, (case, kind)
+                assert visible or "#6, #7 and an issue in another repository wait for each other" in cycle
+
+
+@pytest.mark.asyncio
+async def test_taken_name_is_not_the_own_repository(session_maker, two_scopes):  # noqa: F811
+    async with session_maker() as db:
+        db.add_all(two_scopes)
+        for case, names, target, blocker, own in (
+                ("same number", [], 7, 7, True),
+                ("stored number", [("o/r", 7)], None, 7, True),
+                ("only names", [], None, 7, True),
+                ("other than the stored number", [("o/r", 7)], None, 70, False),
+                # The target was read by its name, so it is the new repository too.
+                ("taken, not yet recorded", [("o/r", 7)], 70, 70, False),
+                ("taken, and a blocker of the old one", [("o/r", 7)], 70, 7, False),
+                ("conflict", [("o/r", 7, True)], 70, 70, False),
+                ("conflict without numbers", [("o/r", 7, True)], None, None, False)):
+            evaluation = judge(replace(SECRET, repository="o/r", repository_id=blocker),
+                               target=BaseTarget("O/R", target, "main", None))
+            for kind, reader in (await readers(db, names, {**READERS, "shared": None})).items():
+                text = raw(project(evaluation, reader, held=True))
+                shown = [word in text for word in ("Waiting for #4321", "secret title", "o/r")]
+                assert shown == [own] * 3, (case, kind)
+                assert own or HIDDEN in text
+        # A v4.6 database does not have the table.
+        await db.execute(sql("DROP TABLE github_repository_names"))
+        assert await reader_for(db, READERS["person"]) == Reader(frozenset())
 
 
 def test_no_response_model_has_the_raw_hold():
