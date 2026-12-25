@@ -5,14 +5,16 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Sidebar } from '@/components/layout/Sidebar'
 import { flattenNav } from '@/components/layout/navTable'
 import { SidebarContext } from '@/contexts/SidebarContext'
+import type { AuthStatus } from '@/features/auth/types'
 import type { Permissions } from '@/features/auth/usePermissions'
+import { DOC_PATHS, docsUrl } from '@/lib/constants'
 import { UsersPage } from './UsersPage'
 import type { FactoryUser, GithubAccount, UserHistory } from './api'
 
 const auth = vi.hoisted(() => ({ mode: 'session' as Permissions['mode'], role: 'admin' as Permissions['role'] }))
 vi.mock('@/features/auth/usePermissions', () => ({ usePermissions: () => auth }))
 // The page reads the status and the identity read from the auth state: a known state, as after a finished read.
-const authState = vi.hoisted(() => ({ status: { signin_enabled: true, device_flow_enabled: false } as { signin_enabled: boolean; device_flow_enabled: boolean } | null, statusFailed: false, identityReadFinished: true }))
+const authState = vi.hoisted(() => ({ status: { signin_enabled: true, device_flow_enabled: false } as AuthStatus | null, me: null as { sign_in_method?: string } | null, statusFailed: false, identityReadFinished: true }))
 vi.mock('@/features/auth/useSession', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/features/auth/useSession')>(),
   useAuthState: () => authState,
@@ -64,7 +66,7 @@ function show() {
 beforeEach(() => {
   auth.mode = 'session'
   auth.role = 'admin'
-  Object.assign(authState, { status: { signin_enabled: true, device_flow_enabled: false }, statusFailed: false, identityReadFinished: true })
+  Object.assign(authState, { status: { signin_enabled: true, device_flow_enabled: false }, me: null, statusFailed: false, identityReadFinished: true })
   localStorage.clear()
 })
 afterEach(() => {
@@ -248,13 +250,73 @@ it('test_remove_last_director_lists_teams_with_links', async () => {
   expect(dialog.queryByRole('button', { name: 'Remove user' })).not.toBeInTheDocument()
 })
 
-it.each(['session', 'emergency_key'] as const)('test_bootstrap_claim_only_with_emergency_key (%s)', async (mode) => {
+it.each([
+  ['a GitHub session', 'session', 'github', false],
+  ['a session of a factory without required sign-in', 'session', undefined, false],
+  ['a local session', 'session', 'local', true],
+  ['the emergency key', 'emergency_key', undefined, true],
+] as const)('test_bootstrap_claim_only_with_emergency_key or a local session: %s', async (_name, mode, method, offered) => {
   auth.mode = mode
+  authState.me = { sign_in_method: method }
   serve()
   show()
   await screen.findAllByText('First admin', { exact: false })
-  expect(screen.queryByRole('heading', { name: 'Claim your GitHub login' }) !== null).toBe(mode === 'emergency_key')
+  const card = screen.queryByRole('region', { name: 'Claim your GitHub login' })
+  expect(card !== null).toBe(offered)
+  if (card) expect(card).toHaveTextContent(method === 'local' ? "signed in from the factory's own computer" : 'signed in with the emergency key')
   expect(screen.getByRole('link', { name: 'Users' })).toHaveAttribute('href', '/users')
+})
+
+it('a local session can undo the claim, and reads that it stays signed in', async () => {
+  authState.me = { sign_in_method: 'local' }
+  serve((call) => call.path === 'users' ? json([{ ...bootstrap, github_login: 'kchen-dev', github_user_id: 48213907 }]) : undefined)
+  show()
+  const card = within(await screen.findByRole('region', { name: 'Bootstrap claim' }))
+  expect(card.getByRole('button', { name: 'Undo claim' })).toBeEnabled()
+  expect(card.getByText(/ends its other sessions. You stay signed in here/)).toBeVisible()
+})
+
+it.each([
+  ['github_unavailable', 502, { code: 'github_unavailable', message: 'GitHub could not be reached, so the account could not be checked.' }, 'GitHub could not be reached, so the account could not be checked.'],
+  ['github_login_not_found', 404, 'github_login_not_found', 'GitHub account “kchen-dev” was not found'],
+])('a local session reads why GitHub could not confirm the account: %s', async (_code, status, detail, reason) => {
+  authState.me = { sign_in_method: 'local' }
+  const calls = serve((call) => call.path === 'users/github/kchen-dev' ? json({ detail }, status) : undefined)
+  const actor = show()
+  const claim = within(await screen.findByRole('region', { name: 'Claim your GitHub login' }))
+  await actor.type(claim.getByRole('textbox', { name: 'Your GitHub login' }), 'kchen-dev')
+  await actor.click(claim.getByRole('button', { name: 'Check account' }))
+  expect(await claim.findByRole('alert')).toHaveTextContent(reason)
+  expect(calls.some(({ method }) => method === 'POST')).toBe(false)
+})
+
+it.each([
+  ['is available', true, false],
+  ['is not available', false, true],
+  ['is not mentioned, because sign-in is not required', undefined, false],
+])('says that other people need GitHub sign-in, and who gets in, when it %s', async (_name, available, shown) => {
+  authState.status = { signin_enabled: true, device_flow_enabled: false, github_signin_available: available }
+  serve((call) => call.path === 'users' ? json([bootstrap, member, { ...member, id: 3, github_login: 'old-name', github_user_id: null }]) : undefined)
+  show()
+  await screen.findAllByText('First admin', { exact: false })
+  const add = screen.getByRole('button', { name: 'Add user' })
+  const notice = screen.queryByRole('region', { name: 'Adding other people needs GitHub sign-in' })
+  expect([notice !== null, add.hasAttribute('disabled')]).toEqual([shown, shown])
+  expect(screen.queryByText(/Only the GitHub accounts listed here can sign in/) === null).toBe(shown)
+  if (!notice) return
+  expect(add).toHaveAccessibleDescription('Adding other people needs GitHub sign-in')
+  expect(within(notice).getByRole('link', { name: /guide/ })).toHaveAttribute('href', docsUrl(DOC_PATHS.githubSignIn))
+  // The first admin has no GitHub login yet, so nobody gets in as them.
+  expect(within(notice).getAllByRole('listitem').map(({ textContent }) => textContent)).toEqual(['mpatel', 'old-name not verified'])
+  expect(notice).toHaveTextContent('Whoever holds that name on GitHub gets in')
+})
+
+it('names nobody when no user has a GitHub login', async () => {
+  authState.status = { signin_enabled: true, device_flow_enabled: false, github_signin_available: false }
+  serve((call) => call.path === 'users' ? json([bootstrap]) : undefined)
+  show()
+  await screen.findAllByText('First admin', { exact: false })
+  expect(screen.getByRole('region', { name: 'Adding other people needs GitHub sign-in' })).not.toHaveTextContent(/can sign in|not verified/)
 })
 
 it('test_claim_shows_account_before_confirm and can undo the completed claim', async () => {
