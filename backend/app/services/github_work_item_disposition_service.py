@@ -95,6 +95,13 @@ def pending_dispatch_allowed():
     )
 
 
+def dependency_dispatch_allowed():
+    """No dependency holds the item. One that has started is not held: its links stop nothing."""
+    item = GithubWorkItem
+    return and_(item.milestone_replaced_at.is_(None),
+                or_(item.dependency_hold.is_(None), item.first_brief_at.is_not(None)))
+
+
 async def load_deferred_displays(db: AsyncSession, items) -> dict[int, DeferredWorkItemDisplay]:
     """The move of each deferred item in one query. The newest applied event names the target milestone."""
     ids = [item.id for item in items if item.dispatch_status == "cancelled"]
