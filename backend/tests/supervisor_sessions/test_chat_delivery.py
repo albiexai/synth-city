@@ -296,6 +296,13 @@ async def test_another_writer_is_not_borrowed(chat, kind):
     assert chat.terminal.steps == [] and await rows(chat.env) == {"other": (True, None)}
 
 
+async def test_terminal_of_another_session_does_not_hold_up_a_message(chat):
+    await take(chat.env, "other", at=datetime.utcnow(), session_id=2)
+    chat.hub.last_input_at = chat.clock.now
+    assert await chat.deliver() == DELIVERED
+    assert await rows(chat.env) == {"other": (True, None), "chat-1": (False, "done")}
+
+
 async def test_terminal_that_opens_first_makes_the_message_wait(chat):
     chat.terminal.at["read", 1] = chat.owner
     assert await chat.deliver() == DeliveryResult("wait", "typing")
@@ -358,6 +365,18 @@ async def test_refusal_before_paste_keeps_the_hub_open(chat, starts, step, outco
     assert (result.outcome, result.reason) == (outcome, reason)
     assert chat.terminal.steps.count("Enter") == (step in (("Enter", 1), ("read", 6)))
     assert not chat.hub._closed and await rows(chat.env) == {"owner": (True, None)}
+
+
+async def test_new_viewer_without_an_answer_from_tmux_closes_the_hub(chat):
+    """Only a delivery takes silence for a passing fault. All other callers treat it as a lost pane, as before."""
+    async def no_answer():
+        raise TimeoutError
+
+    await chat.owner()
+    chat.terminal.at["read", 1] = no_answer
+    with pytest.raises(pane_hub.PaneGone):
+        await chat.hub.subscribe("viewer")
+    assert chat.hub._closed and await rows(chat.env) == {"owner": (False, "session_ended")}
 
 
 @pytest.mark.parametrize(("step", "outcome"), [

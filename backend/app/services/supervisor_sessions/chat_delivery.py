@@ -1,4 +1,4 @@
-"""Type one chat message into a Supervisor's terminal as one operation (CV-R4b, #2746).
+"""Type one chat message into a Supervisor's terminal as one operation (CV-R4b, #2746; clean-up CV-R4c, #2747).
 
 ``PaneHub.deliver_chat`` calls this and holds the hub's lock, so the owner's keystrokes wait until it ends.
 Every doubt ends without a paste or without the Enter. The Enter is pressed once: a second one can answer a prompt.
@@ -8,6 +8,7 @@ The times come from docs/superpowers/spikes/2026-12-24-supervisor-chat-input.md.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -25,7 +26,11 @@ from .pane_tmux import BracketedPasteOff, PaneInputRefused, PaneTmux, clean_chat
 if TYPE_CHECKING:
     from .pane_hub import _Pane
 
+logger = logging.getLogger(__name__)
+
 OPERATION_SECONDS = 8
+# After that. A reservation that could not be released ends when it has no heartbeat for WRITER_TIMEOUT_SECONDS.
+CLEAN_UP_SECONDS = 2
 KEYSTROKE_PAUSE_SECONDS = 60
 TEXT_SHOWS_SECONDS = 3
 SENT_SECONDS = 2
@@ -67,7 +72,18 @@ class _Look:
     screen: str = field(repr=False)
 
 
-@dataclass(frozen=True, repr=False)
+@dataclass
+class _PasteTmux:
+    """Notes when the paste has failed and deletes its buffer. The clean-up must not stop that."""
+    tmux: PaneTmux
+    deleting: bool = False
+
+    async def run(self, *args: str, stdin: bytes | None = None) -> tuple[int, bytes]:
+        self.deleting = args[0] == "delete-buffer"
+        return await self.tmux.run(*args, stdin=stdin)
+
+
+@dataclass(repr=False)
 class ChatDelivery:
     pane: _Pane
     tmux: PaneTmux
@@ -79,6 +95,10 @@ class ChatDelivery:
     reserve: Callable[[], Awaitable[str | None]]
     recheck: Callable[[], Awaitable[str | None]]
     progress: DeliveryProgress
+    # Two steps can take effect after a cancellation. As tasks of their own, the clean-up can still end them.
+    _taking: asyncio.Task | None = field(default=None, init=False)
+    _pasting: asyncio.Task | None = field(default=None, init=False)
+    _paste_tmux: _PasteTmux | None = field(default=None, init=False)
 
     async def run(self) -> DeliveryResult:
         try:
@@ -86,6 +106,43 @@ class ChatDelivery:
                 return await self._with_writer()
         except TimeoutError:
             return self._stop("timeout")
+        finally:
+            await self._clean_up()
+
+    async def _clean_up(self) -> None:
+        """Delete the paste buffer and release the own reservation, also when the caller is cancelled again.
+
+        A failure does not change the result. What is not done at the limit is stopped, so nothing runs on after it.
+        """
+        work = []
+        if self._pasting and not self._pasting.done():
+            if not self._paste_tmux.deleting:
+                self._pasting.cancel()  # This ends its tmux process. Then it deletes its buffer.
+            work.append(self._pasting)
+        if self._taking:
+            work += [self._taking, asyncio.create_task(self._release(self._taking))]
+        clock, cancelled = asyncio.get_running_loop().time, None
+        ends = clock() + CLEAN_UP_SECONDS
+        while (pending := {task for task in work if not task.done()}) and (left := ends - clock()) > 0:
+            try:
+                await asyncio.wait(pending, timeout=left)
+            except asyncio.CancelledError as again:
+                cancelled = again
+        if pending:
+            logger.warning("A chat delivery could not delete its buffer or release its reservation in time")
+        for task in pending:
+            task.cancel()
+        if cancelled:
+            raise cancelled
+
+    async def _release(self, taking: asyncio.Task) -> None:
+        try:
+            await asyncio.wait({taking})  # Its row can appear after the cancellation.
+            async with self.sessions() as db:
+                await writer.release_ref(db, self.pane.bound.session_id, holder_ref=self.holder_ref, reason="done",
+                                         now=datetime.utcnow(), actor=audit.derive_actor(actor_kind="system"))
+        except Exception as error:
+            logger.warning("A chat delivery could not release its reservation: %s", type(error).__name__)
 
     def _stop(self, reason: str, detail: str | None = None) -> DeliveryResult:
         return stopped(self.progress, reason, detail)
@@ -104,18 +161,18 @@ class ChatDelivery:
             return self._stop(*blocked)
         if held:
             return await self._deliver(held.id, held.holder_ref)
-        actor = audit.derive_actor(actor_kind="system")
+        self._taking = asyncio.create_task(self._take())
         try:
-            async with self.sessions() as db:
-                taken = await writer.acquire(db, session_id=session_id, holder_kind="chat", holder_ref=self.holder_ref,
-                                             user_id=None, now=datetime.utcnow(), actor=actor)
-            return await self._deliver(taken.reservation.id, self.holder_ref)
+            taken = await asyncio.shield(self._taking)
         except writer.WriterBusy as busy:
             return self._busy(busy.kind)
-        finally:
-            async with self.sessions() as db:
-                await writer.release_ref(db, session_id, holder_ref=self.holder_ref, reason="done",
-                                         now=datetime.utcnow(), actor=actor)
+        return await self._deliver(taken.reservation.id, self.holder_ref)
+
+    async def _take(self) -> writer.Acquired:
+        async with self.sessions() as db:
+            return await writer.acquire(
+                db, session_id=self.pane.bound.session_id, holder_kind="chat", holder_ref=self.holder_ref, user_id=None,
+                now=datetime.utcnow(), actor=audit.derive_actor(actor_kind="system"))
 
     def _busy(self, kind: str | None) -> DeliveryResult:
         return self._stop("typing" if kind == "terminal" else kind or "writer_busy")
@@ -142,7 +199,9 @@ class ChatDelivery:
         progress.paste_started = True
         pasted_at = self.clock()
         try:
-            await paste_block(self.tmux, self.pane.bound, text)
+            self._paste_tmux = _PasteTmux(self.tmux)
+            self._pasting = asyncio.create_task(paste_block(self._paste_tmux, self.pane.bound, text))
+            await asyncio.shield(self._pasting)
         except BracketedPasteOff as off:
             progress.paste_started = False  # tmux itself says that it did not paste
             return self._stop("no_bracketed_paste", f"tmux {off.tmux_version}")
