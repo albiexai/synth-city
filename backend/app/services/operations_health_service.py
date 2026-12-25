@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter, deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -70,6 +70,7 @@ SKIPPED_POLLS = 5                   # verification skipped the same item this ma
 MISSING_ADMISSION_POLLS = 3         # a labeled ready issue had no work item for this many polls in a row
 SWEEP_LIMIT = 8                     # PR reads per poll for the merged check
 NOTICE_SUBJECT = "Operations finding"
+_NAME_TAKEN = "another repository has also had that name"
 _SUMMARY_WINDOW = 300
 _SUMMARY_FAILURE_THRESHOLD = 10
 _SUMMARY_RECOVERY = 600
@@ -598,8 +599,11 @@ class OperationsHealthService:
 
     # ---- detector: a watched repository has another name -------------------------------------------------
 
-    async def record_repository_names(self, current: Mapping[str, str | None]) -> None:
-        """``current`` has GitHub's present name for a name in lower case. None: another repository took the name."""
+    async def record_repository_names(self, current: Mapping[str, str | None], conflicts: Set[str]) -> None:
+        """``current`` has GitHub's present name for a name in lower case. None: the name has had two repositories.
+
+        ``conflicts``: every name that has had two, also without an answer in this round.
+        """
         try:
             async with self._session() as db:
                 scopes = (await db.execute(select(
@@ -613,10 +617,18 @@ class OperationsHealthService:
                         continue
                     kept.add(subject)
                     if now_named == "":  # not asked in this round
-                        continue
+                        # #2984: the finding of a conflict can fail after the conflict is stored, so make a missing
+                        # one. An open finding keeps its text, and a resolved conflict finding stays resolved.
+                        if watched.lower() not in conflicts or await db.scalar(select(OperationsFinding.id).where(
+                                OperationsFinding.kind == REPOSITORY_RENAMED, OperationsFinding.subject == subject,
+                                or_(OperationsFinding.status == "open",
+                                    OperationsFinding.detail.contains(_NAME_TAKEN))).limit(1)):
+                            continue
+                        now_named = None
                     detail = (
-                        f"Scope {scope_id} watches {watched}, but another repository now has that name. Point the "
-                        "scope to the right repository. If it is the new one, remove the scope and add it again."
+                        f"Scope {scope_id} watches {watched}, and {_NAME_TAKEN}. Records under the name can belong "
+                        "to either one, so a dependency on them waits. Make sure that the scope points to the right "
+                        "repository. If it has work of the other one, remove the scope and add it again."
                         if now_named is None else
                         f"Scope {scope_id} watches {watched}, but the repository is now {now_named}. Change the scope "
                         "to the new name when its current work is finished.")
