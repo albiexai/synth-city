@@ -153,6 +153,48 @@ async def test_queued_reply_is_sent_after_a_restart_without_new_activity(world, 
     assert world.channel.sent[1] == ["first", "later"]
 
 
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("at, before, after", [
+    ("links", "waiting", "waiting"), ("take", "waiting", "sending"), ("store", "sending", "sent")])
+async def test_stopped_sender_ends_its_database_work_first(world, monkeypatch, at, before, after, fails):
+    """The driver can answer a cancelled statement with an error of its own. That must not keep the sender alive."""
+    message = await world.write("words")
+    reached, go, locks = asyncio.Event(), asyncio.Event(), []
+    lock, links_with_parts = sender.lock_transaction, world.sender._links_with_parts
+
+    async def stop_here():
+        reached.set()
+        await go.wait()
+        if fails:
+            raise RuntimeError(SECRET)
+
+    async def locked(db):
+        locks.append(db)
+        if len(locks) == {"take": 1, "store": 2}.get(at):
+            await stop_here()
+        return await lock(db)
+
+    async def links(*states):
+        if at == "links":
+            await stop_here()
+        return await links_with_parts(*states)
+
+    monkeypatch.setattr(sender, "lock_transaction", locked)
+    monkeypatch.setattr(world.sender, "_links_with_parts", links)
+    others = asyncio.all_tasks()
+    task = asyncio.create_task(world.sender.run())
+    async with asyncio.timeout(30):
+        await reached.wait()
+        task.cancel()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not task.done()
+        go.set()
+        await asyncio.wait({task})
+    assert task.cancelled() and asyncio.all_tasks() == others and world.waits == []
+    assert (await world.state(message))[1] == [before if fails else after]
+
+
 @pytest.mark.parametrize("found, end", [(0, SENT), (None, UNCLEAR), (OSError(SECRET), UNCLEAR)],
                          ids=["found", "not found", "no answer"])
 @pytest.mark.parametrize("answer", [Unclear(), OSError(SECRET), None, "hang"],
