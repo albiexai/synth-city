@@ -58,6 +58,7 @@ class PullFacts:
     records: tuple[DeliveryRecord, ...]  # the newest first
     candidates: frozenset[int]  # without a known outcome, or with reports of two different merges
     unlinked: frozenset[int]  # the candidates that are merged, but that no exact record links to the issue
+    conflicting: frozenset[int]  # the candidates with reports of two different merges
     closed: frozenset[int]  # seen closed without a merge, which can be out of date
 
 
@@ -255,13 +256,15 @@ def _settle(
 ) -> PullFacts:
     """Put each pull request of the issue in at most one group. One that was accepted as a design is in none."""
     number = issue[1]
-    seen, linked, unproven, exact = set(), set(), set(), set()
+    seen, linked, exact = set(), set(), set()
     delivered, ended = defaultdict(list), defaultdict(list)
     for name in sorted(names):
         stored = _stored_name(name), number
         own = index.named.get(stored, set()) | current.get((name, number), set())
-        ends, read_for = index.superseded.get(stored, {}), index.read_for.get((name, number), set())
-        seen |= own | ends.keys() | read_for
+        ends = index.superseded.get(stored, {})
+        # A stored outcome names the issue for which it was read. That can come from a redacted record, or from a name
+        # that does not count for this repository any more. So it adds a pull request, but it is no link to the issue.
+        seen |= own | ends.keys() | index.read_for.get((name, number), set())
         linked |= current.get((name, number), set())
         for pull in ends:
             ended[pull] += []
@@ -269,7 +272,6 @@ def _settle(
         # name pull requests to read, but they prove nothing. Only a current row has the full name, so only it links
         # the issue to a pull request that was read as merged. Without that link the pull request stays a candidate.
         if stored[0] != name:
-            unproven |= own | ends.keys() | read_for
             continue
         exact.add(name)
         linked |= own | ends.keys()
@@ -277,9 +279,7 @@ def _settle(
             delivered[pull] += index.merged.get((name, pull), {}).values()
         for pull, proofs in ends.items():
             ended[pull] += proofs.values()
-    # An outcome names the issue for which it was read, and that can come from a redacted fact under another name.
-    linked |= seen - unproven
-    records, candidates, unlinked, closed = [], set(), set(), set()
+    records, candidates, unlinked, conflicting, closed = [], set(), set(), set(), set()
     for pull in seen:
         outcomes = [index.outcomes[name, pull] for name in sorted(names) if (name, pull) in index.outcomes]
         outcomes += [(read[name, pull].state, _Proof(index.last[0] + 1 if index.last else 1, datetime.utcnow(),
@@ -290,7 +290,8 @@ def _settle(
         proofs = sorted(delivered[pull] or ended.get(pull, []), key=lambda each: each.event_id)
         proofs += merges if pull in linked else []
         if len({each.merge_commit_sha for each in proofs if each.merge_commit_sha}) > 1:
-            candidates.add(pull)  # a pull request has one merge, so one of the two reports is wrong
+            candidates.add(pull)
+            conflicting.add(pull)  # a pull request has one merge, so one of the two reports is wrong
         elif proofs:
             records.append(_record(issue, pull, proofs, superseded=not delivered[pull] and pull in ended))
         elif merges:
@@ -304,7 +305,7 @@ def _settle(
         else:
             candidates.add(pull)
     records.sort(key=lambda each: (each.merged_at or each.observed_at, each.event_id), reverse=True)
-    return PullFacts(tuple(records), frozenset(candidates), frozenset(unlinked), frozenset(closed))
+    return PullFacts(tuple(records), *map(frozenset, (candidates, unlinked, conflicting, closed)))
 
 
 async def pull_facts(
