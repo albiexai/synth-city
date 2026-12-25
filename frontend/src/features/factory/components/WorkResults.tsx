@@ -40,7 +40,9 @@ export function WorkResults({
   const tracked = state.data?.total ?? 0;
   const total = (showCampaignTotal ? campaign?.in_scope : undefined) ?? tracked;
   const exact = showCampaignTotal && campaign ? campaignCount(campaign) : null;
-  const count = campaign && notStarted.length > 0
+  // #2683: beside the shared words, which are the only campaign total, these numbers say only what the list holds.
+  const listed = `${tracked} matching work ${tracked === 1 ? "item" : "items"}${notStarted.length > 0 ? ` · ${notStarted.length} not started` : ""}`;
+  const count = exact ? listed : campaign && notStarted.length > 0
     ? `${tracked + notStarted.length} in ${campaign.selector} · ${tracked} work ${tracked === 1 ? "item" : "items"} · ${notStarted.length} not started`
     : `${total} ${total === 1 ? "item" : "items"}${campaign ? ` in ${campaign.selector}` : ", all time"}`;
   useLayoutEffect(() => {
@@ -128,7 +130,7 @@ export function WorkResults({
           )}
           <Pagination state={state} countLabel={count} />
           {exact && <p className="text-sm font-semibold wrap-anywhere">{exact}</p>}
-          {showCampaignTotal && campaign && notStarted.length === 0 && (campaign.in_scope === null ? !exact : state.data.total !== total) && (
+          {!exact && showCampaignTotal && campaign && notStarted.length === 0 && (campaign.in_scope === null || state.data.total !== total) && (
             <p className="text-sm text-muted-foreground">
               {campaign.in_scope === null ? "Campaign total unavailable." : `${state.data.total} tracked Work items match.`}
             </p>
