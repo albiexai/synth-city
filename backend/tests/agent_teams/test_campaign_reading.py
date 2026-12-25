@@ -36,6 +36,8 @@ class Github:
 
     def __call__(self, request):
         path = request.url.path
+        if path == "/graphql":  # the links of the issues, which test_stored_links.py reads
+            return httpx.Response(502)
         self.paths.append(str(request.url))
         if not self.readable:
             return httpx.Response(404)

@@ -118,7 +118,28 @@ class OfflineCampaignClient:
         for issue in issues:
             # Legacy seeds described open backlog issues without an explicit state.
             issue.setdefault("state", "open")
+            if "blocked_by" in issue:
+                issue["issue_dependencies_summary"] = {"total_blocked_by": len(issue["blocked_by"])}
         return issues
+
+    async def read_blocked_by(self, owner, repo, numbers):
+        """GraphQL's answer. ``blocked_by`` of a seeded issue names issues of its repository; one without a row stays
+        unknown."""
+        issues = {issue.get("number"): issue for issue in self._backlog(self._repo(owner, repo)["issues"])}
+
+        def node(number):
+            issue = issues.get(number)
+            return issue and {"number": number, "title": issue.get("title"), "state": issue["state"],
+                              "stateReason": issue.get("state_reason"),
+                              "repository": {"databaseId": None, "nameWithOwner": f"{owner}/{repo}"}}
+
+        def answer(number):
+            blockers = issues[number].get("blocked_by", [])
+            return {"number": number, "issueDependenciesSummary": {"totalBlockedBy": len(blockers)},
+                    "blockedBy": {"totalCount": len(blockers), "pageInfo": {"hasNextPage": False},
+                                  "nodes": [node(blocker) for blocker in blockers]}}
+
+        return {number: answer(number) if number in issues else None for number in numbers}
 
     async def list_milestones(self, owner, repo):
         return copy.deepcopy(self._repo(owner, repo)["milestones"])
