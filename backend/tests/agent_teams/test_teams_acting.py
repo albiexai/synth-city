@@ -19,7 +19,7 @@ from app.services import campaign_snapshot_service as snapshots
 from app.services import github_issue_difficulty_service as difficulty
 from app.services import github_leader_recovery_service as recovery
 from app.services import agent_team_supervisor_service, external_agent_mail_service, supervisor_ownership
-from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_mail_service import ActorCredential, agent_mail_service
 from tests.agent_teams.test_agent_team_supervisor import make_actor
 from tests.agent_teams.test_campaign_pace_summary import NOW, _payload, _submission
 from tests.agent_teams.test_campaign_pace_summary import db as db
@@ -332,15 +332,15 @@ async def test_campaign_submission_checks_current_team_scope(db, team, directed,
     db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, payload=_payload(campaign),
                             calculation_version=snapshots.CALCULATION_VERSION, created_by="operator"))
     await db.commit()
-    campaign_id, actor_id = campaign.id, actor.id
+    campaign_id, caller = campaign.id, {"actor_id": actor.id, "credential": ActorCredential.of(actor)}
     await pace.ask_again(db, campaign_id, now=NOW)
     request_id = await db.scalar(select(CampaignPaceRequest.mail_root_id))
     steps = _observe_owned_actor_lock(db, remove_lock)
     if directed:
-        assert (await pace.submit(db, request_id, _submission(), actor_id=actor_id, now=NOW))["author_role"] == "supervisor"
+        assert (await pace.submit(db, request_id, _submission(), **caller, now=NOW))["author_role"] == "supervisor"
     else:
         with pytest.raises(pace.PaceError, match="campaign_summary_wrong_author"):
-            await pace.submit(db, request_id, _submission(), actor_id=actor_id, now=NOW)
+            await pace.submit(db, request_id, _submission(), **caller, now=NOW)
         assert (await db.get(MailMessage, request_id)).request_status == "pending"
     if remove_lock and "omitted" not in steps:
         pytest.fail("The fixture did not reach the campaign actor lock under test.")
