@@ -61,7 +61,8 @@ from app.services.github_dispatch_difficulty import (
 )
 from app.services.github_dispatch_priority import dispatch_order_key, priority_from_labels
 from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt
-from app.services.github_work_item_disposition_service import pending_dispatch_allowed
+from app.services.github_work_item_disposition_service import dependency_dispatch_allowed, pending_dispatch_allowed
+from app.services.ready_list_service import ReadyList
 from app.services.session_recovery import recover_session
 from app.services.work_item_states import disposition_kind
 from app.services.github_workspace_service import (
@@ -1393,8 +1394,14 @@ class GithubDispatchService:
         issue_labels_by_number: dict[int, list[str]] | None = None,
         issue_details_by_number: dict[int, dict] | None = None,
         require_autonomy: bool = False,
+        ready: ReadyList | None = None,
     ) -> None:
+        """``ready``: the ready list of this round. Then only what the dependency gate let go in this round starts."""
         launcher = launcher or agent_team_service.launch
+        if ready is not None:
+            issue_details_by_number = {**ready.confirmed, **ready.listed}
+            issue_labels_by_number = {number: [label["name"] for label in issue["labels"]]
+                                      for number, issue in issue_details_by_number.items()}
         issue_labels_by_number = issue_labels_by_number or {}
         issue_details_are_authoritative = issue_details_by_number is not None
         issue_details_by_number = issue_details_by_number or {}
@@ -1421,6 +1428,8 @@ class GithubDispatchService:
             for item in (await db.execute(select(GithubWorkItem).where(
                 GithubWorkItem.scope_id == scope.id,
                 GithubWorkItem.dispatch_status == "pending", ~still_reserved,
+                or_(GithubWorkItem.dependency_hold.is_(None),  # a held item looked changed in every poll (#3041)
+                    GithubWorkItem.pending_reason.is_distinct_from("leader_unavailable")),
             ))).scalars().all():
                 await self._update_current_item(db, item, _item_identity(item), pending_reason="leader_unavailable")
             await db.commit()
@@ -1431,24 +1440,36 @@ class GithubDispatchService:
         if not await _lock_repository(db, scope):
             await db.rollback()
             return
+        gated = ()
+        if ready is not None:
+            # The walk below does not see a held item, so the reason of an earlier poll goes away here.
+            await db.execute(update(GithubWorkItem).where(
+                GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status == "pending",
+                GithubWorkItem.pending_reason == "leader_unavailable", GithubWorkItem.dependency_hold.is_not(None),
+            ).values(pending_reason=None, updated_at=datetime.utcnow()).execution_options(synchronize_session=False))
+            gated = (dependency_dispatch_allowed(), GithubWorkItem.dependency_checked_at >= ready.read_started_at)
         pending = (
             await db.execute(
                 select(GithubWorkItem).where(
                     GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.dispatch_status == "pending",
-                    pending_dispatch_allowed(), ~still_reserved, GithubWorkItem.id.not_in(release_retried),
+                    pending_dispatch_allowed(), ~still_reserved, GithubWorkItem.id.not_in(release_retried), *gated,
                 ).order_by(GithubWorkItem.issue_number, GithubWorkItem.id)
                 .execution_options(populate_existing=True)
             )
         ).scalars().all()
 
+        if ready is not None:
+            # Another controller can have evaluated an issue that this round did not read. That is no removed label.
+            pending = [item for item in pending if item.issue_number in issue_details_by_number]
         # The scheduler re-reads pending issues after the watcher poll. Use those
         # labels when present, including removal, before ranking this batch.
         for item in pending:
             if item.issue_number in issue_labels_by_number:
                 item.dispatch_priority = priority_from_labels(issue_labels_by_number[item.issue_number])
                 observe_issue_difficulty(
-                    item, issue_labels_by_number[item.issue_number], read_started_at=scope.last_polled_at,
+                    item, issue_labels_by_number[item.issue_number],
+                    read_started_at=scope.last_polled_at if ready is None else ready.read_started_at,
                 )
         pending.sort(key=dispatch_order_key)
         await db.commit()
