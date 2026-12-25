@@ -3,7 +3,9 @@ import { useLocation, useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ApiHttpError, apiErrorMessage, discardSession } from '@/lib/api'
+import { cancelRemember } from '@/lib/pageCredential'
 import { completeLocalSignin } from './api'
+import { KeepSignedIn } from './KeepSignedIn'
 import { finishSignin, useAuthState } from './useSession'
 
 // SI-A9 (#2642): sign in with the one-time code that `synth-city sign-in` prints on the factory's own computer.
@@ -22,14 +24,18 @@ export function LocalSignIn({ returnTo, signingOut, ref }: { returnTo: string; s
   const [typed, setTyped] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // Another project can later use the address of a development server, and read what the browser kept for this one.
+  const [ticked, setTicked] = useState(!import.meta.env.DEV)
+  const offered = status?.remembered_sessions === true
 
   // The sign-in whose answer may still be used. Whoever leaves the page, or chooses something else on it, wants it no more.
   const running = useRef<symbol | null>(null)
-  useEffect(() => () => { running.current = null }, [])
+  useEffect(() => () => { running.current = null; cancelRemember() }, [])
   useImperativeHandle(ref, () => ({
     cancel: () => {
       if (running.current === null) return
       running.current = null
+      cancelRemember()
       setLinkCode(null)
       setTyped('')
       setBusy(false)
@@ -65,9 +71,10 @@ export function LocalSignIn({ returnTo, signingOut, ref }: { returnTo: string; s
     setBusy(true)
     setError(null)
     try {
-      const { session_token } = await completeLocalSignin(code)
-      if (running.current !== attempt) return discardSession(session_token)
-      finishSignin(session_token, returnTo, navigate)
+      const remember = offered && ticked
+      const { session_token, user } = await completeLocalSignin(code, remember)
+      if (running.current !== attempt) return discardSession(session_token, remember)
+      await finishSignin(session_token, returnTo, navigate, remember, user?.user_id)
     } catch (failure) {
       if (running.current !== attempt) return
       running.current = null
@@ -93,6 +100,7 @@ export function LocalSignIn({ returnTo, signingOut, ref }: { returnTo: string; s
           className="h-12 sm:h-11" value={typed} onChange={(event) => setTyped(event.target.value)} />
       </>}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {offered && <KeepSignedIn checked={ticked} disabled={busy || signingOut} onChange={setTicked} />}
       <Button type="submit" className="h-12 w-full rounded-lg text-[15px] max-sm:shadow-none sm:h-11 sm:rounded-md sm:text-sm" disabled={!code || busy || signingOut}>
         {signingOut ? 'Signing out…' : busy ? 'Signing in…' : 'Sign in'}
       </Button>
