@@ -161,14 +161,14 @@ async def test_no_sign_of_bracketed_paste_gets_nothing(chat, sign, version, step
 @BOTH
 async def test_enter_only_when_the_line_holds_the_text(chat, provider):
     chat.terminal.after_paste = "idle-sixty_lines-header-pasted"  # another text
-    assert await chat.deliver() == DeliveryResult("unclear", "text_left_in_line", "text_not_shown")
+    assert await chat.deliver() == DeliveryResult("unclear", "text_left_in_line", "no_match")
     assert "Enter" not in chat.terminal.steps
     assert chat.clock.now == pytest.approx(1000 + {"claude-code": 3, "codex-cli": 0.8}[provider], abs=0.06)
 
 
 async def test_text_that_shows_only_once_gets_no_enter(chat):
     chat.terminal.at_step(("read", 4), show="idle-120x40")
-    assert await chat.deliver() == DeliveryResult("unclear", "text_not_shown")
+    assert await chat.deliver() == DeliveryResult("unclear", "no_match")
     assert "Enter" not in chat.terminal.steps
 
 
@@ -182,17 +182,41 @@ async def test_prompt_before_the_enter_gets_no_enter(chat, provider):
 
 
 @BOTH
-async def test_codex_gets_no_late_enter(chat, provider):
-    chat.terminal.at["recheck", 2] = lambda: setattr(chat.clock, "now", 1001)
-    assert await chat.deliver() == {
-        "codex-cli": DeliveryResult("unclear", "text_left_in_line", "too_late"), "claude-code": DELIVERED}[provider]
-    assert ("Enter" in chat.terminal.steps) is (provider != "codex-cli")
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("step", [("paste", 1), ("read", 3), ("read", 4), ("recheck", 2), ("read", 5)])
+async def test_text_that_shows_too_late_gets_no_enter(chat, provider, step, late):
+    """This step takes the time. The limit starts before the paste and is checked after each look."""
+    limit = {"claude-code": 3, "codex-cli": 0.8}[provider]
+    chat.terminal.at[step] = lambda: setattr(chat.clock, "now", 1000 + limit + (0.01 if late else -0.06))
+    assert await chat.deliver() == (DeliveryResult("unclear", "text_left_in_line", "no_match") if late else DELIVERED)
+    assert ("Enter" in chat.terminal.steps) is not late
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_empty_line_that_shows_too_late_is_not_delivered(chat, late):
+    chat.terminal.at["read", 6] = lambda: setattr(chat.clock, "now", 1000.05 + 2 + (0.01 if late else -0.01))
+    assert await chat.deliver() == (DeliveryResult("unclear", "no_proof") if late else DELIVERED)
+    assert chat.terminal.steps.count("Enter") == 1
+
+
+@BOTH
+@pytest.mark.parametrize(("step", "result"), [
+    (("read", 4), DeliveryResult("unclear", "text_left_in_line", "no_match")),
+    (("read", 5), DeliveryResult("unclear", "text_left_in_line", "no_match")),
+    (("read", 6), DeliveryResult("unclear", "no_proof"))])
+async def test_read_that_stalls_ends_at_its_limit(chat, provider, monkeypatch, step, result):
+    monkeypatch.setattr(chat_delivery, "TEXT_SHOWS_SECONDS", 0.3)
+    monkeypatch.setitem(chat_delivery.ENTER_WITHIN_SECONDS, "codex-cli", 0.3)
+    monkeypatch.setattr(chat_delivery, "SENT_SECONDS", 0.3)
+    chat.terminal.at[step] = asyncio.Event().wait
+    assert await asyncio.wait_for(chat.deliver(), 5) == result
+    assert chat.terminal.steps.count("Enter") == (step == ("read", 6))
 
 
 @BOTH
 async def test_text_that_stays_after_enter_gets_no_second_enter(chat, provider):
     chat.terminal.after_enter = chat.terminal.after_paste
-    assert await chat.deliver() == DeliveryResult("unclear", "text_left_in_line", "not_sent")
+    assert await chat.deliver() == DeliveryResult("unclear", "text_left_in_line", "no_proof")
     assert chat.terminal.steps.count("Enter") == 1 and chat.clock.now >= 1002
 
 
