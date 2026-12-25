@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import re
 
 from sqlalchemy import or_, select
 
@@ -81,12 +82,27 @@ def delivery_issue(row) -> IssueKey | None:
     return None
 
 
+def delivery_pull(row) -> int | None:
+    """The pull request number of a delivery fact, or None when it names none."""
+    recorded = row.context_snapshot or {}
+    match = re.search(r"/pull/([1-9][0-9]*)\Z", str(recorded.get("artifact") or ""))
+    number = int(match[1]) if match else recorded.get("pr_number")
+    return number if isinstance(number, int) and number > 0 else None
+
+
+def keep_latest(times: dict, key: IssueKey, at: datetime, pull: int | None) -> None:
+    """Keep the latest delivery of an issue and its pull request; at one time, the one that names a pull request."""
+    held = times.get(key)
+    if held is None or (at, pull or 0) > (held[0], held[1] or 0):
+        times[key] = (at, pull)
+
+
 async def delivery_evidence(db, team_key: str, issues: Collection[IssueKey], repositories: Collection[str],
-                            until: datetime | None = None):
+                            until: datetime | None = None, known: dict | None = None):
     """Return recorded delivery times, done Work times, and unplaced delivery for these repositories.
 
     ``until`` is a finished campaign's end: a later delivery or done Work time does not count. A current campaign
-    passes none.
+    passes none. ``known`` receives, from the same read, each issue's latest merge whose own time is known.
     """
     until = until and naive_utc(until)
     recorded: dict[IssueKey, datetime] = {}
@@ -98,6 +114,9 @@ async def delivery_evidence(db, team_key: str, issues: Collection[IssueKey], rep
             continue
         if key in issues:
             recorded[key] = max(recorded.get(key, datetime.min), at)
+            # Only a merge has a merge time: not the time of the record, and not a design acceptance.
+            if known is not None and fact.fact_source == "github_pull_request_merged" and fact.fact_time:
+                keep_latest(known, key, fact.fact_time, delivery_pull(fact))
         elif key is None:
             evidence = fact.context_snapshot or {}
             owner = evidence.get("repo_owner") or fact.repo_owner

@@ -485,6 +485,25 @@ class CampaignDoneItem(FactoryModel):
     merged_at: Timestamp | None
 
 
+class CampaignDelivery(FactoryModel):
+    issue_number: PositiveId
+    title: str
+    pull_number: PositiveId | None
+    merged_at: Timestamp | None
+
+
+class CampaignHourlyDeliveries(FactoryModel):
+    # The end of the last full hour. The counts are by hour, the oldest first.
+    until: Timestamp
+    counts: list[int] = Field(max_length=12)
+    incomplete: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
+class CampaignStartDeliveries(FactoryModel):
+    count: int = Field(ge=0)
+    incomplete: bool
+
+
 class CampaignUnderWayItem(FactoryModel):
     title: str
     owner_short_name: str | None
@@ -559,6 +578,11 @@ class TeamCampaignSummary(FactoryModel):
         default_factory=list, exclude_if=lambda value: not value)
     # Closed issues that an unmatched delivery may belong to. They are beside the total, never in it.
     uncertain_closed_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
+    # #2869. The deliveries of done_count. All three are absent when the view has no repository, never zero.
+    delivered_recent: list[CampaignDelivery] | None = Field(default=None, exclude_if=lambda value: value is None)
+    delivered_per_hour: CampaignHourlyDeliveries | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Absent also without a known campaign start.
+    delivered_since_start: CampaignStartDeliveries | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TeamRequiredCIUnreadable(RequiredCIUnreadableSignal):
