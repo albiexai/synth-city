@@ -668,6 +668,12 @@ async def test_an_issue_counts_once_with_its_latest_delivery(db, monkeypatch, me
         await audit.record_delivery_fact(
             db, item_id=item.id, scope_id=scope.id, delivery_outcome="delivered", completion_kind="merged_code",
             fact_source="github_pull_request_merged", fact_time=at, artifact=f"example/repo/pull/{pull}")
+    # An accepted design artifact is a delivery but no merge: with or without a merge, its time is no merge time.
+    for item in items:
+        await audit.record_delivery_fact(
+            db, item_id=item.id, scope_id=scope.id, delivery_outcome="delivered",
+            completion_kind="design_artifact_accepted", fact_source="operator_declaration",
+            fact_time=START + 5 * hour, artifact="example/repo/pull/5")
     await db.commit()
     campaign = (await summary.summary(db, team.id)).campaign.model_dump(mode="json")
     assert campaign["done_count"] == 2
@@ -701,3 +707,38 @@ async def test_no_github_request(db, monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "send", refuse)
     campaign = (await summary.summary(db, team.id)).campaign
     assert campaign.delivered_since_start.count == 1 and sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_the_delivery_fields_change_no_earlier_campaign_field(db, monkeypatch):
+    # #2869: a released client reads the earlier names, types and values as before.
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
+    team.backlog_milestone = "Campaign"
+    team.planned_decisions = [{"text": "Decide promotion.", "state": "later"}]
+    await db.commit()
+    read_at = START.replace(tzinfo=timezone.utc)
+    await campaigns.start(db, team.id, "milestone:Campaign", started_at=START,
+                          actor=audit.derive_actor(actor_kind="operator"))
+    await db.commit()
+    summary.campaign = AgentTeamCampaignService(interval_seconds=60, wall_clock=lambda: read_at)
+    await store_readings(db, Backlog([issue(n, f"Work {n}") for n in (1, 2, 3)]
+                                     + [issue(4, "Not started", "area:backend")]), at=read_at)
+    payload = (await summary.summary(db, team.id)).campaign.model_dump(mode="json")
+    assert DELIVERY_FIELDS <= payload.keys()
+    at = "2026-10-12T12:00:00Z"
+    assert {key: value for key, value in payload.items() if key not in DELIVERY_FIELDS} == {
+        "campaign_id": 1, "selector": "milestone:Campaign", "campaign_status": "active", "finished_campaign_count": 0,
+        "backlog_state": "available", "backlog_observed_at": at, "backlog_stale": False,
+        "done_count": 1, "in_scope_count": 4, "closed_without_delivery_count": 0, "done_on_other_branch_count": 0,
+        "latest_done": [{"title": "Work 1", "merged_at": "2026-10-12T12:01:00Z"}],
+        "under_way_count": 1,
+        "under_way": [{"title": "Work 2", "owner_short_name": "B1", "state_phrase": "building it"}],
+        "attention_count": 0, "queued_count": 1, "queued": [{"title": "Work 3"}],
+        "dispatch_order": [{"title": "Work 3", "scope_id": scope.id, "repository": "example/repo", "issue_number": 3,
+                            "priority": None, "dispatch_position": 1}],
+        "not_started_count": 1, "not_started_groups": [{"area": "area:backend", "count": 1}],
+        "decisions_ahead": [{"text": "Decide promotion.", "state": "later"}],
+        "counts": {"done": 1, "under_way": 1, "attention": 0, "held_or_queued": 1, "not_started": 1, "total": 4},
+        "backlog_repositories": [{"scope_id": scope.id, "repository": "example/repo", "state": "read",
+                                  "missing": None, "observed_at": at, "stale": False}]}
