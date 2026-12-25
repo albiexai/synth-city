@@ -7,9 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import ConversationLink, ConversationMessage
 from app.services.conversation import limits
-from app.services.conversation.outbound import enqueue
+from app.services.conversation.outbound import enqueue, lock_transaction
 from app.services.supervisor_sessions.chat_screen import MIN_WIDTH
-from app.services.team_directors_service import serialize_policy_write
 
 _WAITS = " Your message waits until {time}."
 _CANCELLED = "You changed the message before it was delivered, so it was cancelled."
@@ -93,8 +92,8 @@ async def notify(
         raise ValueError("conversation_notice_unknown")
     waiting = "{time}" in _TEXTS[reason]
     table = ConversationMessage
+    await lock_transaction(db)
     with db.no_autoflush:
-        await serialize_policy_write(db)
         # The object of the caller can be older than the lock.
         stored = (await db.execute(select(
             table.state, table.notified_reasons, table.waiting_notices, table.created_at, table.expires_at,

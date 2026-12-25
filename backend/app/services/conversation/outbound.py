@@ -3,7 +3,7 @@ from datetime import datetime
 from weakref import WeakKeyDictionary
 
 from sqlalchemy import event, insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import Session
 
 from app.models.database import ConversationLink, ConversationMessage, ConversationPart
@@ -16,13 +16,9 @@ _LINKS_TO_WAKE = "conversation_links_to_wake"
 
 
 def _wake(session: Session) -> None:
+    # At the end of a savepoint it is the one that ends, and it has no links.
     transaction = session.get_nested_transaction() or session.get_transaction()
-    pending = session.info[_LINKS_TO_WAKE]
-    links = pending.pop(transaction, set())
-    if transaction.parent is not None:  # the end of a savepoint is not the commit
-        pending.setdefault(transaction.parent, set()).update(links)
-        return
-    for link_id in links:
+    for link_id in session.info[_LINKS_TO_WAKE].pop(transaction, ()):
         signals.wake_sender(link_id)
 
 
@@ -32,8 +28,20 @@ def _wake_after_commit(db: AsyncSession, link_id: int) -> None:
         # By transaction, so a rollback drops only its own links.
         session.info[_LINKS_TO_WAKE] = WeakKeyDictionary()
         event.listen(session, "after_commit", _wake)
-    transaction = session.get_nested_transaction() or session.get_transaction()
-    session.info[_LINKS_TO_WAKE].setdefault(transaction, set()).add(link_id)
+    session.info[_LINKS_TO_WAKE].setdefault(session.get_transaction(), set()).add(link_id)
+
+
+async def lock_transaction(db: AsyncSession) -> AsyncConnection:
+    """Take the policy lock in the caller's transaction. Inside a savepoint of the caller it is an error.
+
+    SQLite commits when the savepoint that began the transaction ends, and nothing shows which one did.
+    """
+    connection = await db.connection()
+    if connection.in_nested_transaction():
+        raise RuntimeError("conversation_savepoint_refused")
+    with db.no_autoflush:
+        await serialize_policy_write(db)
+    return connection
 
 
 async def enqueue(
@@ -44,10 +52,7 @@ async def enqueue(
 
     ``MessageExists`` and ``MessageNotStored`` leave the transaction as it was.
     """
-    # Before the savepoint: SQLite commits when the savepoint that began the transaction ends.
-    with db.no_autoflush:
-        await serialize_policy_write(db)
-    connection = await db.connection()
+    connection = await lock_transaction(db)
     async with connection.begin_nested():
         message = await add_message(
             db, link, direction="out", speaker="factory" if kind == "notice" else "supervisor", kind=kind,
