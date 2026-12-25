@@ -11,6 +11,7 @@ from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import pytest
 from pydantic_settings import BaseSettings
 
@@ -172,6 +173,78 @@ def isolated_github_rate_limit_state(monkeypatch):
     # The rate-limit service is process-wide; a 403 recorded by one test must not pause /health in the next.
     from app.services.github_rate_limit_service import github_rate_limit_service
     monkeypatch.setattr(github_rate_limit_service, "_observations", OrderedDict())
+
+
+class GatedGithub:
+    """A dependency gate, and a GitHub with the list and the links of the test. Any other request fails the test."""
+
+    def __init__(self):
+        from app.services.dependency_gate import DependencyGate
+        from app.services.github_client import GithubClient
+
+        self.gate, self.sent, self.db = DependencyGate(), [], None
+        self.listed: dict[int, list[dict]] = {}  # each ready issue with its blockers
+        self.links_failure = None  # the answer to every reading of links
+        self.answers = {}  # path: the JSON or the httpx.Response of a request that a test expects
+        self.during = {}  # a part of a path: what happens once, while that request runs
+        self.client = GithubClient(httpx.AsyncClient(
+            base_url="https://api.github.com", transport=httpx.MockTransport(self._answer)), token="fixture")
+
+    @staticmethod
+    def blocker(number, state="OPEN", reason=None, repository="Acme/App", repository_id=1):
+        return {"number": number, "title": f"Blocker {number}", "state": state, "stateReason": reason,
+                "repository": {"databaseId": repository_id, "nameWithOwner": repository}}
+
+    @staticmethod
+    def issue(number, total=0, labels=("albiex-synth-city-ready",)):
+        return {"number": number, "title": f"Issue {number}", "state": "open", "milestone": None,
+                "html_url": f"https://github.com/Acme/App/issues/{number}", "updated_at": "2026-12-01T00:00:00Z",
+                "repository_url": "https://api.github.com/repos/Acme/App",
+                "labels": [{"name": name} for name in labels],
+                "issue_dependencies_summary": {"total_blocked_by": total}}
+
+    async def _answer(self, request):
+        assert self.db is None or not self.db.in_transaction(), "a request inside a transaction"
+        path = request.url.path
+        self.sent.append(path)
+        for part in [part for part in self.during if part in path]:
+            await self.during.pop(part)()
+        answer = self.answers.get(path)
+        if path == "/repos/Acme/App/issues":
+            answer = [self.issue(number, len(blockers)) for number, blockers in self.listed.items()]
+        elif path == "/graphql":
+            answer = self.links_failure or {"data": {"repository": {f"i{number}": {
+                "number": number, "issueDependenciesSummary": {"totalBlockedBy": len(blockers)},
+                "blockedBy": {"totalCount": len(blockers), "pageInfo": {"hasNextPage": False}, "nodes": blockers},
+            } for number, blockers in self.listed.items()}}}
+        elif path.startswith("/repos/Acme/App/git/ref/heads/"):
+            answer = {"ref": path.removeprefix("/repos/Acme/App/git/").replace("ref/", "refs/", 1),
+                      "object": {"type": "commit", "sha": "e" * 40}}
+        elif path == "/repos/Acme/App" and answer is None:
+            answer = {"id": 1, "full_name": "Acme/App", "default_branch": "main"}
+        if answer is None:
+            pytest.fail(f"Unexpected GitHub request: {path}")
+        return answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
+
+    async def read(self, db, scope):
+        """What a poll reads before its evaluation: the ready list and the links of its issues."""
+        from app.services.issue_links_service import read_links, total_blocked_by
+        from app.services.ready_list_service import absent_rows, read_ready_list
+
+        self.db = db
+        ready = await read_ready_list(self.client, scope, absent=absent_rows(db, scope))
+        links = await read_links(self.client, scope.repo_owner, scope.repo_name, {
+            number: total_blocked_by(issue) for number, issue in ready.listed.items()})
+        return ready, links
+
+
+@pytest.fixture
+def gated_github(monkeypatch):
+    from app.services import dependency_facts
+
+    monkeypatch.setattr(dependency_facts, "_COMPARED", {})
+    monkeypatch.setattr(dependency_facts, "_NEXT", {})
+    return GatedGithub()
 
 
 @pytest.fixture(autouse=True)

@@ -466,6 +466,10 @@ class GithubWorkItem(Base):
     first_brief_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # The dispatch_attempt that v4.7 prepared. For that attempt, an empty first_brief_at is a fact.
     unstarted_attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # The dependency evaluation that holds the item. Empty: free, or not evaluated yet.
+    dependency_hold: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    # When the readings of the newest decision began, also of a free one.
+    dependency_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ack_approver_member_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ack_evidence_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     dispatch_nonce: Mapped[str | None] = mapped_column(String, nullable=True)
