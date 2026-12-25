@@ -7,17 +7,19 @@ Native activity is faked in every test; none reads /proc or depends on a host PI
 import asyncio
 import hashlib
 import json
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
 import pytest_asyncio
 import sqlite3
 
-from sqlalchemy import text, update
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy import select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import settings
 from app.database import Base, get_db
@@ -37,19 +39,31 @@ from app.services.agent_mail_service import agent_mail_service
 from app.services.mail_request_stall_service import MailRequestStallService
 
 THRESHOLD = 1200
+# With this setting the file runs on PostgreSQL, without it on SQLite.
+POSTGRES = os.environ.get("SYNTH_CITY_TEST_POSTGRES_URL", "")
+sqlite_only = pytest.mark.skipif(bool(POSTGRES), reason="Uses a tool or a row that only SQLite has")
+postgresql_only = pytest.mark.skipif(
+    not POSTGRES, reason="Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated PostgreSQL database")
 
 
 @asynccontextmanager
 async def fresh_db(directory):
     """A database of its own at ``directory / 'stall.db'``, for one variant of a folded test."""
     directory.mkdir(parents=True, exist_ok=True)
-    engine = create_async_engine(f"sqlite+aiosqlite:///{directory / 'stall.db'}")
+    schema = f"stall_{uuid4().hex}"
+    options = {"connect_args": {"server_settings": {"search_path": schema}}} if POSTGRES else {}
+    engine = create_async_engine(POSTGRES or f"sqlite+aiosqlite:///{directory / 'stall.db'}", **options)
     async with engine.begin() as conn:
+        if POSTGRES:
+            await conn.execute(text(f"CREATE SCHEMA {schema}"))
         await conn.run_sync(Base.metadata.create_all)
     try:
         async with async_sessionmaker(engine, expire_on_commit=False)() as session:
             yield session
     finally:
+        if POSTGRES:
+            async with engine.begin() as conn:
+                await conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
         await engine.dispose()
 
 
@@ -180,6 +194,20 @@ async def test_work_item_request_view_keeps_linked_and_unbound_requests(db):
     await add_reply(db, recipient, own_id)
     await db.commit()
     assert await stall.request_fence(db, team_id, target) != initial_fence
+
+
+@pytest.mark.asyncio
+async def test_only_a_proven_link_to_another_item_takes_a_request_out_of_an_items_view(db):
+    team, (sender, recipient, _) = await make_team(db)
+    counted = [None, {}, [101], 7, {"work_item_id": 101}]
+    counted += [{"work_item_id": link} for link in (None, "102", "x", 102.0, 102.5, 0, -102, True, [102], {"id": 102})]
+    others = [{"work_item_id": link} for link in (102, 1, 2**40)]
+    rows = [await add_request(db, sender, recipient, payload=payload) for payload in counted + others]
+    await db.commit()
+    stall = MailRequestStallService()
+    linked = await db.execute(select(MailMessage.id).where(stall.request_scope_filter(101)).order_by(MailMessage.id))
+    assert list(linked.scalars()) == [row.id for row in rows[:len(counted)]]
+    assert [entry[0] for entry in await stall.request_fence(db, team.id, 101)] == [row.id for row in rows[:len(counted)]]
 
 
 # --- threshold and recipient state -----------------------------------------------------------
@@ -397,6 +425,7 @@ async def test_a_legacy_reply_by_the_addressee_clears_at_any_depth(tmp_path):
             assert view.items == [] and view.complete is True and view.reason is None, depth
 
 
+@sqlite_only
 @pytest.mark.asyncio
 async def test_a_reply_that_is_not_part_of_the_requests_thread_neither_clears_nor_blocks_the_proof(db):
     # Adapted for the indexed descent: a reply by the addressee under a missing parent cannot belong to
@@ -1036,6 +1065,7 @@ async def test_a_new_session_of_the_same_member_after_the_names_read_is_not_old_
 
 
 @pytest.mark.invariant
+@sqlite_only
 @pytest.mark.asyncio
 async def test_an_input_change_before_the_final_read_changes_the_fence(db, monkeypatch):
     team, people = await bound_fixture(db, monkeypatch, pid=19503)
@@ -1050,6 +1080,7 @@ async def test_an_input_change_before_the_final_read_changes_the_fence(db, monke
 
 
 @pytest.mark.invariant
+@sqlite_only
 @pytest.mark.asyncio
 async def test_a_change_between_the_builders_component_reads_discards_the_attempt(db, monkeypatch):
     from app.services import agent_activity_service as activity
@@ -1074,6 +1105,7 @@ async def test_a_change_between_the_builders_component_reads_discards_the_attemp
 
 
 @pytest.mark.invariant
+@sqlite_only
 @pytest.mark.asyncio
 async def test_three_incoherent_attempts_fail_closed(db, monkeypatch):
     from app.services import agent_activity_service as activity
@@ -1222,6 +1254,7 @@ async def test_the_snapshot_attempt_is_pinned_to_one_physical_connection(db, mon
 
 
 @pytest.mark.invariant
+@sqlite_only
 @pytest.mark.asyncio
 async def test_an_open_transaction_pinning_an_old_snapshot_is_never_certified(db, monkeypatch):
     team, people = await bound_fixture(db, monkeypatch, pid=19510)
@@ -1236,6 +1269,41 @@ async def test_an_open_transaction_pinning_an_old_snapshot_is_never_certified(db
     await db.rollback()
     inputs, identity = await service._coherent_snapshot(db, team_id)    # fresh again after the rollback
     assert slot_id in identity
+
+
+@postgresql_only
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [{}, {"work_item_id": 101}], ids=["team", "one item"])
+async def test_a_postgresql_snapshot_is_one_committed_state_and_leaves_the_callers_transaction(db, monkeypatch, scoped):
+    from app.services import agent_activity_service as activity
+
+    team, people = await bound_fixture(db, monkeypatch, pid=19511)
+    service, original, read = MailRequestStallService(), activity._team_inputs, []
+
+    async def commit_between_two_reads(session, *args, **kwargs):
+        read.append(await original(session, *args, **kwargs))
+        async with second_session(db) as other:
+            await other.execute(update(AgentTeamSlot).where(AgentTeamSlot.id == people[1].slot.id)
+                                .values(launch_options={"session_id": f"changed-{len(read)}"}))
+            await other.commit()
+        read.append(await original(session, *args, **kwargs))
+        return read[-1]
+
+    monkeypatch.setattr(activity, "_team_inputs", commit_between_two_reads)
+    await db.execute(update(AgentTeamPreset).where(AgentTeamPreset.id == team.id).values(description="not committed"))
+    first, _ = await service._coherent_snapshot(db, team.id, **scoped)
+    second, _ = await service._coherent_snapshot(db, team.id, **scoped)
+    assert read[0] == read[1] and read[2] == read[3] and first != second
+    assert db.bind.pool.checkedout() == 1                 # only the caller's connection is in use
+    assert await db.scalar(select(AgentTeamPreset.description)) == "not committed"
+
+    # Without the isolation each query has a snapshot of its own. The read refuses to certify them.
+    connection = AsyncSession.connection
+    monkeypatch.setattr(AsyncSession, "connection", lambda self, **_: connection(self))
+    with pytest.raises(ValueError):
+        await service._coherent_snapshot(db, team.id, **scoped)
+    assert db.bind.pool.checkedout() == 1
 
 
 # --- the summary takes its identity baseline before its native await (F2, revision C2b) -------------
@@ -1384,6 +1452,7 @@ def candidate_of(request, person):
     return SimpleNamespace(id=request.id, recipient_member_id=person.id)
 
 
+@sqlite_only
 @pytest.mark.asyncio
 async def test_unrelated_rows_never_cost_the_proof(tmp_path):
     # Scenario: 200 unrelated replies spend no row budget; the proof's VM work does not grow from 600 to 6,000
@@ -1419,7 +1488,7 @@ async def test_unrelated_rows_never_cost_the_proof(tmp_path):
         request = await add_request(db, people[0], people[1])
         await db.commit()
         query = MailRequestStallService._reply_probe(request.id, request.id, 33)
-        sql = str(query.compile(compile_kwargs={"literal_binds": True}))
+        sql = str(query.compile(db.bind, compile_kwargs={"literal_binds": True}))
         detail = " ".join(row[3] for row in (await db.execute(text("EXPLAIN QUERY PLAN " + sql))).all())
         assert "SEARCH" in detail and "ix_mail_messages_thread_root_id" in detail
         assert "TEMP B-TREE" not in detail and "SCAN" not in detail
@@ -2058,6 +2127,7 @@ async def test_the_authenticated_checkin_returns_the_view_next_to_an_unchanged_t
     assert [item["request_id"] for item in body["unanswered_requests"]["items"]] == [request.id]
     assert body["unanswered_requests"]["complete"] is True
     assert "PRIVATE-BODY" not in response.text and "PRIVATE-SUBJECT" not in response.text
+    assert db.bind.pool.checkedout() <= 1                 # the reads gave their connections and transactions back
 
 
 @pytest.mark.invariant
