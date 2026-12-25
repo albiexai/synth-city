@@ -374,24 +374,31 @@ describe('the end of a remembered session', () => {
 })
 
 describe('a page that must not send', () => {
-  it.each([['403', () => json(403), OLGA], ['no answer', () => Promise.reject(new Error('down')), ANA], ['401', () => json(401, { detail: 'user_session_invalid' }), OLGA], ['403 before the status', () => json(403), OLGA], ['200 before the status', () => json(200), OLGA]])('a blocked page only signs out, until the factory confirms it: %s', async (name, answer, who) => {
+  it.each([['403', () => json(403), OLGA], ['no answer', () => Promise.reject(new Error('down')), ANA], ['401', () => json(401, { detail: 'user_session_invalid' }), OLGA], ['403 before the status', () => json(403), OLGA], ['200 before the status', () => json(200), OLGA], ['403 for every session', () => json(403), ANA], ['200 for every session', () => json(200), ANA]])('a blocked page only signs out, until the factory confirms it: %s', async (name, answer, who) => {
+    const everywhere = name.endsWith('every session')
+    const [path, item] = everywhere ? ['auth/sign-out-everywhere', 'Sign out everywhere'] : ['auth/sign-out', 'Sign out']
     ;(who === OLGA ? sessionStorage : localStorage).setItem(who === OLGA ? OWN.session : REMEMBERED, who)
     if (name.endsWith('status')) answers['auth/status'] = () => json(500)
     await load()
     refuse('removeItem', (_area, key) => !key.includes('actor'))
-    answers['auth/sign-out'] = answer
+    answers[path] = answer
     if (name === '401') await act(async () => { answers.teams = answer; await apiFetch('teams') }) // This blocks the page. It does not say that the session has ended.
-    await signOut()
+    await signOut(item)
+    if (everywhere) await click(item) // The question.
     if (name.endsWith('status')) await waitFor(() => expect(isSigningOut()).toBe(false)).then(() => { delete answers['auth/status']; return act(() => requestAuthRefresh()) })
     if (!name.startsWith('200')) {
-      expect(await screen.findByText(/You asked to sign out\. The factory did not confirm it, so/, {}, { timeout: 4_000 })).toBeVisible()
+      const unconfirmed = everywhere
+        ? /You asked to sign out everywhere\. The factory did not confirm it, so all your sessions, also this one, may still be valid/
+        : /You asked to sign out\. The factory did not confirm it, so the session/
+      expect(await screen.findByText(unconfirmed, {}, { timeout: 4_000 })).toBeVisible()
       act(() => { offerRemembered(false) }) // A status that the page had asked for before it was blocked.
-      answers['auth/sign-out'] = () => json(200)
-      await click('Sign out')
+      answers[path] = () => json(200)
+      await click(item)
     }
-    expect(await screen.findByText('The factory has ended your session.')).toBeVisible()
+    expect(await screen.findByText(everywhere ? 'The factory has ended all your sessions.' : 'The factory has ended your session.')).toBeVisible()
     expect(screen.queryByRole('button')).toBeNull()
-    expect([new Set(calls.filter(({ path }) => path === 'auth/sign-out').map(({ credential }) => credential)), loadsWhenRestored(), vi.mocked(loadPage).mock.calls]).toEqual([new Set([who]), false, []])
+    const asked = calls.filter((call) => call.path.startsWith('auth/sign-out'))
+    expect([new Set(asked.map((call) => call.path)), new Set(asked.map(({ credential }) => credential)), loadsWhenRestored(), vi.mocked(loadPage).mock.calls]).toEqual([new Set([path]), new Set([who]), false, []])
   })
 
   const stops = { works: () => {}, blocked: () => { refuse('removeItem', (_area, key) => !key.includes('actor')); clearOperatorToken() }, 'about to load': stopSending }

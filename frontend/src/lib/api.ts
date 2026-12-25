@@ -508,7 +508,7 @@ async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => P
  * signed out and the server ends the session at its own limit. (5) Whatever happens, requests may start again at the
  * end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds.
  */
-export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession): Promise<void> {
+export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession, everywhere = false): Promise<void> {
   cancelRemember()
   const session = getUserSession() ?? sessionToRevoke()
   if (!session) return
@@ -533,7 +533,7 @@ export async function endSession(revoke: (session: string, signal: AbortSignal) 
       } catch { /* The network failed, or the try did not answer in time: try once more. */ }
       if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, REVOKE_RETRY_MS))
     }
-    sessionAnswered(session, ended)
+    sessionAnswered(session, ended, everywhere)
   } finally {
     signingOut = false
     window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
