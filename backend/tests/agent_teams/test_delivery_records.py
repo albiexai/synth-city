@@ -429,6 +429,8 @@ async def test_index_sees_an_event_added_later(store, tmp_path, monkeypatch):
 @pytest.mark.parametrize("read_before_reuse", [False, True])
 @pytest.mark.parametrize("interleaved", [False, True])
 async def test_rolled_back_event_does_not_hide_a_later_one(store, monkeypatch, interleaved, read_before_reuse):
+    for pull in (7, 8):  # an outcome alone does not link a pull request to the issue
+        await _item(store, pull=pull)
     await _save(store, 1, CLOSED)
     assert await _delivered(store) == ()
     if interleaved:
