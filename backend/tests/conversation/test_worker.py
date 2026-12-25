@@ -3,12 +3,14 @@
 The hub is the real one. Its terminal is a fake pane that shows the captured screens of CV-X1b.
 """
 import asyncio
+import gc
 import logging
 import re
 from datetime import datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 
+import aiosqlite
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
@@ -427,6 +429,40 @@ async def test_cancelled_while_reserving(desk, monkeypatch, committed):
     assert await desk.end() == WAITS and desk.terminal.pasted == []
     await desk.tick()
     assert await desk.end() == ("delivered", None)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("statement", [
+    "SELECT conversation_messages", "SELECT conversation_links", "UPDATE conversation_messages"])
+async def test_cancelled_during_a_statement_of_reserve(desk, monkeypatch, caplog, statement, fails):
+    """An unfinished statement kept SQLite's write lock, and the end waited for it twice, 15 seconds each time."""
+    if desk.sessions.kw["bind"].dialect.name != "sqlite":
+        pytest.skip("The driver of SQLite")
+    await desk.receive()
+    lock, execute, seen = worker.lock_transaction, aiosqlite.Connection._execute, []
+
+    async def locked(db):
+        await lock(db)
+        seen.append("locked")
+
+    async def cancelled_meanwhile(connection, work, *args, **kwargs):
+        if seen == ["locked"] and args and str(args[0]).startswith(statement):
+            seen.append(statement)
+            task.cancel()
+            if fails:
+                await asyncio.sleep(0)
+                raise RuntimeError(WORDS)
+        return await execute(connection, work, *args, **kwargs)
+
+    monkeypatch.setattr(worker, "lock_transaction", locked)
+    monkeypatch.setattr(aiosqlite.Connection, "_execute", cancelled_meanwhile)
+    task = asyncio.create_task(desk.worker.tick(ACTOR))
+    done, _ = await asyncio.wait({task}, timeout=8)
+    assert done and task.cancelled() and seen[1] == statement
+    assert await desk.end() == WAITS and desk.terminal.pasted == []
+    del task, done
+    gc.collect()  # asyncio logs an error that nobody looked at when its task goes away
+    assert WORDS not in caplog.text
 
 
 @pytest.mark.parametrize(("event", "reason", "notices"), [
