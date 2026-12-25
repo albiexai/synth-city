@@ -68,16 +68,18 @@ def _database(settings) -> str | URL:
 async def _check_scope(db, client, scope, settings, started: dict[int, str], uncertain: set[int]) -> dict:
     """One configured repository, read and judged as the first poll of v4.7 will do it."""
     import httpx
-    from sqlalchemy import select
+    from sqlalchemy import exists, select
 
-    from app.models.database import GithubWorkItem
+    from app.models.database import GithubApprovalRequest, GithubWorkItem, GithubWorkspace
     from app.services.campaign_record_service import milestone_title
     from app.services.dependency_facts import RequestRoom, load_facts, prove, read_target
     from app.services.dependency_projection import Reader, project
     from app.services.dependency_rules import evaluate
     from app.services.github_client import GithubClientResponseError
+    from app.services.github_dispatch_service import github_dispatch_service
     from app.services.github_watcher_service import (
-        _blocked_admission_numbers, _load_milestone_deferrals, _parse_gh_ts, matches_milestone_route, milestone_routes)
+        _RECOVERABLE_STATUSES, _blocked_admission_numbers, _load_milestone_deferrals, _parse_gh_ts,
+        matches_milestone_route, milestone_routes)
     from app.services.github_work_item_disposition_service import disposition_kind
     from app.services.issue_links_service import blocker_from, read_links, total_blocked_by
     from app.services.ready_list_service import read_ready_list
@@ -89,7 +91,8 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
     item = GithubWorkItem
     # Named columns: a v4.6 database does not have the new ones.
     current = {row.issue_number: row for row in await db.execute(select(
-        item.id, item.issue_number, item.dispatch_status, item.attention_disposition,
+        item.id, item.issue_number, item.dispatch_status, item.attention_disposition, item.github_updated_at,
+        item.pr_number, item.active_scope_revision, item.retry_requested_at,
     ).where(item.scope_id == scope.id, item.milestone_replaced_at.is_(None)))}
     marks = {number: row.attention_disposition for number, row in sorted(current.items())
              if disposition_kind(row.dispatch_status, row.attention_disposition) == "waiting"}
@@ -102,18 +105,36 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
 
     ready = await read_ready_list(client, scope, absent=absent)
     routes = await milestone_routes(db, scope)
-    # An issue that was deferred to another milestone and came back gets a new item beside its cancelled one.
+    # What the poll admits: a new item, or a stopped one that a change of its issue starts again.
     deferrals = await _load_milestone_deferrals(db, scope, ready.listed.keys())
-    returned = {number for number, deferral in deferrals.items()
-                if number in ready.listed and number in current and deferral.current_item_id == current[number].id
-                and _parse_gh_ts(ready.listed[number]["updated_at"]) >= deferral.latest_updated_at}
-    new = set(ready.listed) - (current.keys() - returned)
-    new -= await _blocked_admission_numbers(db, scope, new)
-    new = {number for number in new
-           if matches_milestone_route(routes, scope.preset_id, milestone_title(ready.listed[number]))}
+    new, retried = set(), set()
+    for number, issue in ready.listed.items():
+        row, deferral, updated = current.get(number), deferrals.get(number), _parse_gh_ts(issue["updated_at"])
+        if deferral and updated < deferral.latest_updated_at:
+            continue  # the list is older than a move to another milestone
+        if row is None or (row.dispatch_status == "cancelled" and deferral and deferral.current_item_id == row.id):
+            new.add(number)
+        elif (row.dispatch_status in _RECOVERABLE_STATUSES and updated > row.github_updated_at
+              and await github_dispatch_service.can_auto_retry_from_issue_update(db, row)):
+            retried.add(number)
+    admitted = new | retried
+    admitted -= await _blocked_admission_numbers(db, scope, admitted)
+    admitted = {number for number in admitted
+                if matches_milestone_route(routes, scope.preset_id, milestone_title(ready.listed[number]))}
+    # The poll also makes a requested retry waiting when its workspace is free, whatever its issue says.
+    retried |= set(ready.listed) & set(await db.scalars(select(item.issue_number)
+        .outerjoin(GithubWorkspace, GithubWorkspace.leased_item_id == item.id)
+        .where(item.scope_id == scope.id, item.milestone_replaced_at.is_(None), GithubWorkspace.id.is_(None),
+               item.dispatch_status.in_(_RECOVERABLE_STATUSES), item.retry_requested_at.is_not(None),
+               item.attention_disposition.is_(None), item.pr_number.is_(None), item.active_scope_revision == 0,
+               ~exists(select(GithubApprovalRequest.id).where(GithubApprovalRequest.work_item_id == item.id,
+                                                              GithubApprovalRequest.status == "pending")))))
     await db.commit()
     problems += [f"issue #{number} could not be read" for number in sorted(ready.unreadable)]
-    judged = sorted(number for number in new | pending
+    begun = {number for number, row in current.items() if started.get(row.id, "started") != "not_started"}
+    # The poll withdraws a waiting item whose issue lost the ready label, unless its work has started.
+    waiting = {number for number in pending if number in ready.listed or number in begun}
+    judged = sorted(number for number in admitted | retried | waiting
                     if (issue := ready.issue(number)) and issue["state"] == "open")
     links = await read_links(client, owner, repo, {n: total_blocked_by(ready.issue(n)) for n in judged})
     problems += [f"the links of #{number} were not read completely" for number, found in links.items()
@@ -145,13 +166,13 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
     reader = Reader(frozenset(blocker.repository for blocker in blockers))  # the operator sees every repository
     for number in judged:
         # A new item has no history: an older cancelled item of its issue says nothing about it.
-        row, mark = (current[number], marks.get(number)) if number in pending else (None, None)
+        mark = marks.get(number) if number in waiting else None
         evaluation = evaluate(
             (repository, number), target, links[number], mark and marked.get(mark["dependency_issue_number"]), facts,
-            started=row is not None and started.get(row.id, "started") != "not_started",
+            started=number in waiting | retried and number in begun,
             observed_at=ready.read_started_at, mark_event_id=mark and mark.get("audit_event_id", 0))
         if info := project(evaluation, reader, held=True):
-            held.append({"issue": number, "reason": info.reason, "text": info.text, "waiting_now": row is not None,
+            held.append({"issue": number, "reason": info.reason, "text": info.text, "waiting_now": number in waiting,
                          "blockers": [{"repository": blocker.repository, "number": blocker.number,
                                        "reason": blocker.reason, "text": blocker.text} for blocker in info.blockers]})
     return {"problems": problems, "held": held, "uncertain": escalating, "waiting_marks": [

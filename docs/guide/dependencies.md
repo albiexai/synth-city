@@ -38,6 +38,10 @@ closed as completed is done. The factory never closes a reopened issue again.
 
 "Waiting for an issue in another repository" means that the reader may not see that repository.
 
+Two limits concern a repository name that another repository takes over. The factory cannot recognise a takeover that
+happened before the upgrade. In a cycle, and for a blocker that GitHub gives without a repository number, it learns of a
+takeover only at its next hourly lookup, and until then the name stays visible.
+
 The older **waiting** mark on a work item now follows the same rules as a link. Unlike a link, it also holds an item
 whose work has started.
 
@@ -69,6 +73,10 @@ For each repository it lists:
 - the waiting marks, and what they will mean;
 - the items for which nobody can tell whether a builder received the work. v4.7 stops these at its first start for
   someone to check.
+
+The list follows the queue of the first poll. It includes a stopped item that the poll tries again because its issue
+changed. It leaves out a waiting item whose issue is closed, or lost its ready label before any builder received it: the
+poll removes it from the queue. The answer holds for the moment of the check, so a later change on GitHub can differ.
 
 | Exit code | Meaning |
 |---|---|
