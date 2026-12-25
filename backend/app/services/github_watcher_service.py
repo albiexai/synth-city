@@ -25,6 +25,7 @@ from app.models.database import (
 )
 from app.models.schemas import GithubDesignReviewSettings
 from app.services.campaign_record_service import milestone_title
+from app.services.dependency_gate import DependencyGate
 from app.services.github_client import GithubClient, GithubClientResponseError, github_client
 from app.services.github_design_reference import observe_design_references
 from app.services.github_dispatch_difficulty import difficulty_from_labels, observe_issue_difficulty
@@ -34,7 +35,10 @@ from app.services.github_work_item_disposition_service import deferral_facts
 from app.services.campaign_upgrade_service import resolve_upgrade_campaign
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
+from app.services.github_withdrawal_service import withdraw_absent
+from app.services.issue_links_service import IssueLinks
 from app.services.operations_health_service import operations_health_service, record_uncovered_notice
+from app.services.ready_list_service import ReadyList
 from app.services.session_recovery import recover_session
 
 _ACTIVE_STATUSES = ("dispatched", "verifying", "awaiting_human_review")
@@ -480,17 +484,21 @@ class GithubWatcherService:
         self._pull_facts_after: dict[int, int] = {}
 
     async def poll_scope(
-        self, db: AsyncSession, scope: TeamGithubScope, client: GithubClient | None = None
-    ) -> None:
+        self, db: AsyncSession, scope: TeamGithubScope, client: GithubClient | None = None,
+        *, dependencies: DependencyGate | None = None,
+    ) -> tuple[ReadyList, dict[int, IssueLinks]] | None:
+        """Give the reading of the gate for the rest of the round. None: no gate, or the scope changed meanwhile."""
         client = client or github_client
         # #1337: the repository this poll reads. A scope PATCH can change it while the remote read waits.
         scope_id, polled_owner, polled_name = scope.id, scope.repo_owner, scope.repo_name
-        design_settings = scope.design_review
-        label_read_started = datetime.utcnow()
-        labeled = await client.list_issues_with_label(
-            polled_owner, polled_name, scope.dispatch_label
-        )
-        open_labeled = {issue["number"]: issue for issue in labeled}
+        design_settings, polled_label = scope.design_review, scope.dispatch_label
+        label_read_started, reading = datetime.utcnow(), None
+        if dependencies is None:
+            labeled = await client.list_issues_with_label(polled_owner, polled_name, polled_label)
+            open_labeled = {issue["number"]: issue for issue in labeled}
+        else:
+            reading = await dependencies.read_scope(db, scope, client)
+            label_read_started, open_labeled = reading[0].read_started_at, dict(reading[0].listed)
         design_references = {}
         if open_labeled:
             already_observed = set(await db.scalars(select(GithubWorkItem.issue_number).where(
@@ -500,6 +508,8 @@ class GithubWatcherService:
                 GithubWorkItem.dispatch_status != "cancelled",
                 GithubWorkItem.design_reference_observed.is_(True),
             )))
+            if reading:
+                await db.commit()  # no request runs in a transaction
             design_references = await observe_design_references(
                 client, polled_owner, polled_name, open_labeled, already_observed,
                 GithubDesignReviewSettings.model_validate(design_settings or {}),
@@ -508,15 +518,16 @@ class GithubWatcherService:
         deferrals_read, confirmed_returns = await _confirm_same_second_returns(db, scope, client, open_labeled)
         if not await _lock_repository(db, scope):
             await db.rollback()
-            return
+            return None
         # Under the writer lock, read the scope again. A poll of a moved or removed scope writes nothing.
         current = (await db.execute(select(
             TeamGithubScope.repo_owner, TeamGithubScope.repo_name, TeamGithubScope.design_review,
+            TeamGithubScope.dispatch_label,
         ).where(TeamGithubScope.id == scope_id))).one_or_none()
         if current is None or (current.repo_owner.lower(), current.repo_name.lower()) != (
-                polled_owner.lower(), polled_name.lower()):
+                polled_owner.lower(), polled_name.lower()) or (reading and current.dispatch_label != polled_label):
             await db.rollback()
-            return
+            return None
         # A settings change invalidates only the optional design observations.
         if current.design_review != design_settings:
             design_references.clear()
@@ -561,6 +572,8 @@ class GithubWatcherService:
         await db.commit()
         # #941: a labeled issue still without a work item after its commit, poll after poll, is a finding.
         await operations_health_service.record_admissions(scope_id, admission_candidates)
+        if reading:
+            await withdraw_absent(db, scope, reading[0])
         await self._recheck_active_items(db, scope, client, milestone=milestone)
         await self._reconcile_closed_issues(
             db,
@@ -595,6 +608,7 @@ class GithubWatcherService:
         # A team recorded at the upgrade gets its campaign once, through this poll's client (#1243). It runs in a
         # session of its own and keeps its failures. The campaign backlog is read by its own job.
         await resolve_upgrade_campaign(db, scope, client)
+        return reading
 
     async def _upsert_item(
         self, db: AsyncSession, scope: TeamGithubScope, issue: dict, *, read_started_at: datetime | None = None,
@@ -661,7 +675,9 @@ class GithubWatcherService:
         issue_is_current = github_updated_at >= existing.github_updated_at
         existing.github_updated_at = github_updated_at
         existing.issue_title = issue["title"]
-        existing.updated_at = datetime.utcnow()
+        held = existing.dispatch_status == "pending" and existing.dependency_hold is not None
+        if not held or db.is_modified(existing):  # a held item waits for days and must not look changed (#3041)
+            existing.updated_at = datetime.utcnow()
         return existing, issue_is_current
 
     async def _recheck_active_items(

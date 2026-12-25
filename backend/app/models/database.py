@@ -466,6 +466,10 @@ class GithubWorkItem(Base):
     first_brief_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # The dispatch_attempt that v4.7 prepared. For that attempt, an empty first_brief_at is a fact.
     unstarted_attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # The dependency evaluation that holds the item. Empty: free, or not evaluated yet.
+    dependency_hold: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    # When the readings of the newest decision began, also of a free one.
+    dependency_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ack_approver_member_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ack_evidence_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     dispatch_nonce: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -580,6 +584,23 @@ class GithubIssueLinks(Base):
     blockers: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
     read_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     attempted_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class DependencyDisplayDecision(Base):
+    """#2693: what an unfinished issue waits for in one repository scope, for the pages. No start reads it.
+
+    ``evaluation`` also has the ``base_ref`` of the scope for which it was made. ``observed_at`` is the start of the
+    round that made it.
+    """
+
+    __tablename__ = "dependency_display_decisions"
+
+    scope_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("team_github_scopes.id", ondelete="CASCADE"), primary_key=True, autoincrement=False,
+    )
+    issue_number: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    evaluation: Mapped[dict] = mapped_column(JSON, nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
 class GithubRepositoryName(Base):

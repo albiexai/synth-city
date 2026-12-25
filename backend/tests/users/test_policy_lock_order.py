@@ -22,15 +22,17 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
 from app.models.database import (
-    AgentTeamPreset, Base, FactoryAuditEvent, FactoryUser, MailExternalActor, MailMessage, MailTeamMember, TeamDirector,
-    UserSession,
+    AgentTeamPreset, Base, FactoryAuditEvent, FactoryUser, GithubWorkItem, MailExternalActor, MailMessage,
+    MailTeamMember, TeamDirector, TeamGithubScope, UserSession,
 )
 from app.models.schemas import MailExternalActorCreate, UnansweredRequestView
+from app.services import github_issue_difficulty_service as difficulty
 from app.services import team_directors_service as policy
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
 from app.services.external_agent_mail_service import external_agent_mail_service as external_mail
 from app.services.factory_audit_service import derive_actor
+from app.services.github_client import github_client
 from app.services.github_team_idle_service import github_team_idle_service
 from app.services.mail_request_stall_service import mail_request_stall_service
 from app.services.principal import Principal
@@ -297,10 +299,36 @@ async def test_ending_access_never_deadlocks_with_a_request_of_that_person(
         assert not (await db.scalars(select(MailExternalActor.id).where(MailExternalActor.revoked_at.is_(None)))).all()
 
 
+async def issue_in_triage(db, monkeypatch):
+    """An issue of the team, on a GitHub that keeps its labels in the returned set."""
+    team = await db.get_one(AgentTeamPreset, TEAM_ID)
+    team.autonomy_enabled = True
+    scope = TeamGithubScope(preset_id=TEAM_ID, repo_owner="o", repo_name="r", repo_path="/fixture",
+                            github_auth_mode="ambient")
+    db.add(scope)
+    await db.flush()
+    item = GithubWorkItem(scope_id=scope.id, issue_number=5, issue_title="Fixture", dispatch_status="dispatched",
+                          issue_url="https://github.com/o/r/issues/5", github_updated_at=_utc_now())
+    db.add(item)
+    await db.flush()
+    labels = set()
+
+    async def get_issue(*_, **__):
+        return {"state": "open", "labels": [{"name": label} for label in labels]}
+
+    async def set_labels(*_, requested, **__):
+        labels.add(requested)
+
+    monkeypatch.setattr(github_client, "get_issue", get_issue)
+    monkeypatch.setattr(github_client, "update_issue_difficulty_labels", set_labels)
+    return item.id, labels
+
+
 @pytest.mark.parametrize("first", ["the change", "the write"])
 @pytest.mark.parametrize("change", ["revoke", "rotate"])
 @pytest.mark.parametrize("write, refusal", [
-    ("actor-ack", (403, "external_actor_credential_changed")), ("check-in", (403, "supervisor_actor_not_bound"))])
+    ("actor-ack", (403, "external_actor_credential_changed")), ("check-in", (403, "supervisor_actor_not_bound")),
+    ("difficulty", (403, "supervisor_actor_not_bound"))])
 async def test_a_mail_write_and_the_end_of_its_credential_take_turns(
     write, refusal, change, first, store, signin_config, monkeypatch,
 ):
@@ -324,14 +352,21 @@ async def test_a_mail_write_and_the_end_of_its_credential_take_turns(
                                body_markdown="Fixture question", request_status="answered")
         db.add(question)
         (await db.get_one(AgentTeamPreset, TEAM_ID)).supervisor_actor_id = tool.actor.id
-    path, body = {"actor-ack": (f"requests/{question.id}/actor-ack", None), "check-in": ("supervisor-checkin", {
-        "preset_id": TEAM_ID, "next_check_at": f"{_utc_now() + timedelta(minutes=5)}Z"})}[write]
+        item_id, labels = await issue_in_triage(db, monkeypatch)
+    method, path, body = {
+        "actor-ack": ("POST", f"requests/{question.id}/actor-ack", None),
+        "check-in": ("POST", "supervisor-checkin", {
+            "preset_id": TEAM_ID, "next_check_at": f"{_utc_now() + timedelta(minutes=5)}Z"}),
+        "difficulty": ("PUT", f"work-items/{item_id}/difficulty", {"difficulty": "high"})}[write]
+    locks_left = 3 if (write, first) == ("difficulty", "the write") else 1  # It has three transactions. Hold the last.
     owner, name = (mail, "_audit_credential_change") if first == "the change" else (agent_mail_service, "_lock_actor")
     has_row, original = asyncio.Event(), getattr(owner, name)
 
     async def hold(*args):
+        nonlocal locks_left
         result = await original(*args)
-        if not has_row.is_set():
+        locks_left -= 1
+        if locks_left == 0:
             has_row.set()
             done, _ = await asyncio.wait({later}, timeout=0.3)
             assert not done  # It waits for this commit.
@@ -343,7 +378,7 @@ async def test_a_mail_write_and_the_end_of_its_credential_take_turns(
 
     async def request():
         async with callers._caller(app, {"Authorization": f"Bearer {tool.token}"}) as caller:
-            return await caller.post(f"{API}/external/agent-mail/{path}", json=body)
+            return await caller.request(method, f"{API}/external/agent-mail/{path}", json=body)
 
     async def after(event, call):
         await asyncio.wait_for(event.wait(), 5)
@@ -371,9 +406,49 @@ async def test_a_mail_write_and_the_end_of_its_credential_take_turns(
     async with store() as db:
         status = (await db.get_one(MailMessage, question.id)).request_status
         checked = (await db.get_one(AgentTeamPreset, TEAM_ID)).supervisor_checked_at
+        proof = (await db.get_one(GithubWorkItem, item_id)).issue_difficulty_provenance
+    stored = {"actor-ack": status == "acknowledged", "check-in": checked is not None,
+              "difficulty": proof is not None and labels == {"difficulty:high"}}
     if first == "the write":
         assert response.status_code == 200, response.json()
-        assert status == "acknowledged" if write == "actor-ack" else checked is not None
+        assert [name for name, done in stored.items() if done] == [write]
     else:
         assert (response.status_code, response.json()["detail"]) == refusal
-        assert (status, checked) == ("answered", None)
+        assert not any(stored.values()) and not labels
+
+
+@needs_postgres
+async def test_a_difficulty_change_never_deadlocks_with_a_send_about_the_same_issue(
+    postgres, signin_config, monkeypatch,
+):
+    """A send locks its actor and then the issue's scope. A deadlock is an exception here, in one or the other."""
+    signin_config.signin_required = True
+    monkeypatch.setattr(settings, "signin_required", True)
+    async with postgres() as db:
+        tool = await external_mail.create_actor(
+            db, MailExternalActorCreate(actor_key="fixture-tool", display_name="Tool"))
+    async with postgres.begin() as db:
+        (await db.get_one(AgentTeamPreset, TEAM_ID)).supervisor_actor_id = tool.actor.id
+        item_id, labels = await issue_in_triage(db, monkeypatch)
+    has_repository, lock_repository = asyncio.Event(), difficulty._lock_repository
+
+    async def hold(*args):
+        locked = await lock_repository(*args)
+        if not has_repository.is_set():
+            has_repository.set()
+            await asyncio.sleep(0.3)  # The send comes in now and takes what it can.
+        return locked
+
+    async def send(caller):
+        await asyncio.wait_for(has_repository.wait(), 5)
+        return await caller.post(f"{API}/external/agent-mail/broadcasts", json={
+            "audience_type": "work_item", "audience_id": str(item_id), "body_markdown": "Fixture"})
+
+    monkeypatch.setattr(difficulty, "_lock_repository", hold)
+    with callers.gated_app(postgres) as app:
+        async with callers._caller(app, {"Authorization": f"Bearer {tool.token}"}) as caller:
+            change, sent = await asyncio.wait_for(asyncio.gather(caller.put(
+                f"{API}/external/agent-mail/work-items/{item_id}/difficulty", json={"difficulty": "high"},
+            ), send(caller)), 20)
+    assert (change.status_code, labels) == (200, {"difficulty:high"}), change.json()
+    assert sent.status_code == 200, sent.json()

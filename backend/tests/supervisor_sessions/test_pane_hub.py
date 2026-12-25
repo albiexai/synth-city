@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
+import errno
 import grp
 import os
 from pathlib import Path
@@ -282,7 +283,8 @@ async def test_open_refuses_bad_fifo_before_any_read(tmp_path, kind):
         name.write_bytes(b"fixture")
     directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with pytest.raises(OSError):
+        # The link does not open at all; the other two open and are refused.
+        with pytest.raises(OSError if kind == "symlink" else pane_hub.StreamFolderRefused):
             pane_hub._open_fifo("output", directory, owner)
     finally:
         os.close(directory)
@@ -692,15 +694,57 @@ async def test_cleanup_upgrades_from_4_6_0_session_folders(layout):
     pane_hub._Stream.open(layout, 17).close()
 
 
-async def test_refused_stream_folder_keeps_the_attach_and_says_why(harness, layout, caplog):
-    """Supervisor decision on V2 1311: a refused folder denies live output only, never the attach."""
-    layout.supervisor_stream_dir.mkdir(mode=0o700)
-    layout.supervisor_stream_dir.chmod(0o755)
+def _cannot_set_up_the_stream(cause, harness, layout, monkeypatch):
+    """Make the next stream setup fail for one cause."""
+    folder = layout.supervisor_stream_dir
+    if cause == "wrong mode":
+        folder.mkdir(mode=0o700)
+        folder.chmod(0o755)
+    elif cause == "a file at the folder name":
+        folder.write_bytes(b"fixture")
+    elif cause == "another file in the folder":
+        folder.mkdir(mode=0o700)
+        (folder / "note").write_bytes(b"fixture")
+    elif cause == "full disk":
+        def full(*_args, **_values):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        monkeypatch.setattr(pane_hub.os, "mkfifo", full)
+    elif cause == "no free file handle":
+        folder.mkdir(mode=0o700)  # A correct folder that only cannot be opened now.
+        real_open = os.open
+
+        def no_handle(path, *args, **values):
+            if path == folder.name:
+                raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+            return real_open(path, *args, **values)
+
+        monkeypatch.setattr(pane_hub.os, "open", no_handle)
+    else:
+        assert cause == "no shared group"
+        harness.hub._layout = layout.model_copy(update={"mode": "dedicated", "shared_group": None})
+
+
+@pytest.mark.parametrize("cause, reason, logged", [
+    ("wrong mode", "stream_folder_refused", "has the wrong mode"),
+    ("a file at the folder name", "stream_folder_refused", "Not a directory"),
+    ("another file in the folder", "stream_folder_refused", "holds unexpected entries"),
+    ("full disk", "stream_setup_failed", "No space left on device"),
+    ("no free file handle", "stream_setup_failed", "Too many open files"),
+    ("no shared group", "stream_setup_failed", "require the installation shared group"),
+])
+async def test_stream_setup_failure_keeps_the_attach_and_says_why(
+    harness, layout, reservation, caplog, monkeypatch, cause, reason, logged,
+):
+    """Supervisor decision on V2 1311: it denies live output only, never the attach or input. #2864: say which."""
+    _cannot_set_up_the_stream(cause, harness, layout, monkeypatch)
     with caplog.at_level("WARNING", logger=pane_hub.logger.name):
         watcher = await harness.hub.subscribe("watcher")
     assert b"fixture screen" in await receive(watcher)
-    assert await receive(watcher) == {"type": "output_unavailable", "reason": "stream_folder_refused"}
-    assert "has the wrong mode" in caplog.text and harness.tmux.attachments == 0
+    assert await receive(watcher) == {"type": "output_unavailable", "reason": reason}
+    assert logged in caplog.text and harness.tmux.attachments == 0
+    await harness.hub.write(reservation, [("key", "Up")])
+    assert any("send-keys" in " ".join(args) for args, _ in harness.tmux.calls)
     # With no stream there is no pipe, so the heartbeat must not add a pipe_closed frame.
     await harness.hub._heartbeat()
     assert await receive(watcher) == {"type": "ping"}

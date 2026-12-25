@@ -111,3 +111,22 @@ def test_an_incomplete_file_list_runs_the_suites(tmp_path, monkeypatch):
     monkeypatch.setattr(docs_only, "pull_request_files", lambda *_args: [change("docs/a.md")])
     docs_only.main()
     assert output.read_text() == "run_suites=true\n"
+
+
+@pytest.mark.invariant
+def test_whatsapp_only_pull_request_skips_suites(tmp_path, monkeypatch):
+    output = tmp_path / "out"
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 7, "changed_files": 2}}))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(
+        docs_only, "pull_request_files",
+        lambda *_args: [change("clients/whatsapp/go.mod"), change("clients/whatsapp/internal/store/store.go")],
+    )
+    docs_only.main()
+    assert output.read_text() == "run_suites=false\n"
+    for name in ("clients/whatsapp-tools/run.sh", ".github/workflows/whatsapp.yml"):
+        assert docs_only.is_non_product_only([change(name)]) is False, name

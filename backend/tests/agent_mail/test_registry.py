@@ -1817,8 +1817,13 @@ async def test_sync_observed_removes_stale_observed_only_members(db, svc, tmp_pa
         await svc.sync_observed_sessions(db)
     assert len(await svc.list_team(db)) == 1
 
+    # The host can have a real process 4242, so the test answers for it (#2972).
     with patch("app.services.agent_mail_service.discover_agent_sessions", return_value=[]):
-        await svc.sync_observed_sessions(db)
+        with patch.object(svc, "_pid_is_running", side_effect=lambda pid: pid == 4242):
+            await svc.sync_observed_sessions(db)
+        assert len((await svc.list_team(db))[0].sessions) == 1  # A live process stays after one missed discovery.
+        with patch.object(svc, "_pid_is_running", return_value=False):
+            await svc.sync_observed_sessions(db)
 
     assert await svc.list_team(db) == []
 
@@ -1854,7 +1859,9 @@ async def test_sync_observed_keeps_stale_member_with_mail_history(db, svc, tmp_p
     )
     await db.commit()
 
-    with patch("app.services.agent_mail_service.discover_agent_sessions", return_value=[]):
+    with patch("app.services.agent_mail_service.discover_agent_sessions", return_value=[]), patch.object(
+        svc, "_pid_is_running", return_value=False  # Not the host's process 4242 (#2972).
+    ):
         await svc.sync_observed_sessions(db)
 
     members = await svc.list_team(db)

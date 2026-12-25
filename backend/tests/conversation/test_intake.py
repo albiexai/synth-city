@@ -230,6 +230,35 @@ async def test_deletion_before_the_original(chats, age):
     await comes_before_the_original(chats, "deleted", age)
 
 
+@pytest.mark.parametrize("how", ["edited", "deleted"])
+@pytest.mark.parametrize("works", [True, False], ids=["working-link", "dead-link"])
+async def test_code_that_arrives_after_its_change(chats, how, works):
+    """In a chat with a working link the code is dead. It never links, and the owner is not told a second time."""
+    original = message(text=await new_code(chats))
+    await edit(chats, replace(original, text="other words"), how)
+    if not works:
+        await change(chats, update(ConversationLink).where(ConversationLink.id == 101).values(actor_id=IDLE_ACTOR))
+    before = await live(chats)
+    assert await take(chats, original, original) == ["repeated"] * 2
+    [code] = await rows(chats, ConversationLinkCode)
+    assert (code.used_at, code.cancelled_at) == (None, NOW if works else None)
+    [row] = await inbound(chats)
+    assert (row.kind, row.state, row.state_reason, row.body) == ("text", "failed", how, None)
+    assert await told(chats) == ["You changed the"] and await live(chats) == before and not links._attempts
+
+
+@pytest.mark.parametrize("columns, how", [({}, "edited"), ({}, "deleted"), ({"content_kind": "image"}, None)])
+async def test_repeat_of_a_handled_message_cancels_no_code(chats, columns, how):
+    """Also when the channel repeats it with the text that it has now."""
+    await take(chats, message(**columns))
+    if how:
+        await edit(chats, message(), how)
+    before, notices = await states(chats), await told(chats)
+    assert await take(chats, message(text=await new_code(chats), **columns)) == ["repeated"]
+    assert (await rows(chats, ConversationLinkCode))[0].cancelled_at is None
+    assert await states(chats) == before and await told(chats) == notices
+
+
 @pytest.mark.parametrize("columns", [{}, {"forwarded": True}, {"content_kind": "image"}])
 async def test_code_in_a_linked_chat_is_never_an_instruction(chats, columns):
     code = await new_code(chats)
@@ -255,6 +284,21 @@ async def test_message_edited_into_a_code(chats, state):
     assert row.state == ({"waiting": "failed"}.get(state, state) or "failed") and row.body != code
     assert (await told(chats)).count("That was a link") == 1
     assert await take(chats, message(2, code, chat_key="D9")) == ["ignored"]
+
+
+@pytest.mark.parametrize("linked_again", [True, False])
+async def test_notice_for_a_code_goes_to_the_live_link(chats, linked_again):
+    """The message belongs to an older link of the chat. Nothing is sent on that one."""
+    await take(chats, message())
+    await set_state(chats, state="delivered")
+    async with chats.begin() as db:
+        await links.remove_link(db, 101, reason="user_removed", now=NOW, recording_actor={"actor_kind": "system"})
+        if linked_again:
+            db.add(link(103, chat_key="D1"))
+    await edit(chats, message(text=await new_code(chats)))
+    notices = [row for row in await rows(chats, ConversationMessage) if row.kind == "notice"]
+    assert [(row.link_id, row.body[12:27]) for row in notices] == [(103, "That was a link")] * linked_again
+    assert [code.cancelled_at for code in await rows(chats, ConversationLinkCode)] == [NOW if linked_again else None]
 
 
 async def test_repeated_code_event_after_linking(chats):

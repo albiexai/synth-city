@@ -11,7 +11,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 
-from sqlalchemy import String, and_, cast, exists, func, literal, or_, select, update
+from sqlalchemy import ColumnElement, String, and_, cast, exists, func, literal, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -61,7 +61,8 @@ from app.services.github_dispatch_difficulty import (
 )
 from app.services.github_dispatch_priority import dispatch_order_key, priority_from_labels
 from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt
-from app.services.github_work_item_disposition_service import pending_dispatch_allowed
+from app.services.github_work_item_disposition_service import dependency_dispatch_allowed, pending_dispatch_allowed
+from app.services.ready_list_service import ReadyList
 from app.services.session_recovery import recover_session
 from app.services.work_item_states import disposition_kind
 from app.services.github_workspace_service import (
@@ -1393,8 +1394,14 @@ class GithubDispatchService:
         issue_labels_by_number: dict[int, list[str]] | None = None,
         issue_details_by_number: dict[int, dict] | None = None,
         require_autonomy: bool = False,
+        ready: ReadyList | None = None,
     ) -> None:
+        """``ready``: the ready list of this round. Then only what the dependency gate let go in this round starts."""
         launcher = launcher or agent_team_service.launch
+        if ready is not None:
+            issue_details_by_number = {**ready.confirmed, **ready.listed}
+            issue_labels_by_number = {number: [label["name"] for label in issue["labels"]]
+                                      for number, issue in issue_details_by_number.items()}
         issue_labels_by_number = issue_labels_by_number or {}
         issue_details_are_authoritative = issue_details_by_number is not None
         issue_details_by_number = issue_details_by_number or {}
@@ -1421,6 +1428,8 @@ class GithubDispatchService:
             for item in (await db.execute(select(GithubWorkItem).where(
                 GithubWorkItem.scope_id == scope.id,
                 GithubWorkItem.dispatch_status == "pending", ~still_reserved,
+                or_(GithubWorkItem.dependency_hold.is_(None),  # a held item looked changed in every poll (#3041)
+                    GithubWorkItem.pending_reason.is_distinct_from("leader_unavailable")),
             ))).scalars().all():
                 await self._update_current_item(db, item, _item_identity(item), pending_reason="leader_unavailable")
             await db.commit()
@@ -1431,24 +1440,36 @@ class GithubDispatchService:
         if not await _lock_repository(db, scope):
             await db.rollback()
             return
+        gated = ()
+        if ready is not None:
+            # The walk below does not see a held item, so the reason of an earlier poll goes away here.
+            await db.execute(update(GithubWorkItem).where(
+                GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status == "pending",
+                GithubWorkItem.pending_reason == "leader_unavailable", GithubWorkItem.dependency_hold.is_not(None),
+            ).values(pending_reason=None, updated_at=datetime.utcnow()).execution_options(synchronize_session=False))
+            gated = (dependency_dispatch_allowed(), GithubWorkItem.dependency_checked_at >= ready.read_started_at)
         pending = (
             await db.execute(
                 select(GithubWorkItem).where(
                     GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.dispatch_status == "pending",
-                    pending_dispatch_allowed(), ~still_reserved, GithubWorkItem.id.not_in(release_retried),
+                    pending_dispatch_allowed(), ~still_reserved, GithubWorkItem.id.not_in(release_retried), *gated,
                 ).order_by(GithubWorkItem.issue_number, GithubWorkItem.id)
                 .execution_options(populate_existing=True)
             )
         ).scalars().all()
 
+        if ready is not None:
+            # Another controller can have evaluated an issue that this round did not read. That is no removed label.
+            pending = [item for item in pending if item.issue_number in issue_details_by_number]
         # The scheduler re-reads pending issues after the watcher poll. Use those
         # labels when present, including removal, before ranking this batch.
         for item in pending:
             if item.issue_number in issue_labels_by_number:
                 item.dispatch_priority = priority_from_labels(issue_labels_by_number[item.issue_number])
                 observe_issue_difficulty(
-                    item, issue_labels_by_number[item.issue_number], read_started_at=scope.last_polled_at,
+                    item, issue_labels_by_number[item.issue_number],
+                    read_started_at=scope.last_polled_at if ready is None else ready.read_started_at,
                 )
         pending.sort(key=dispatch_order_key)
         await db.commit()
@@ -4274,9 +4295,17 @@ class GithubDispatchService:
         return receipt is not None and receipt.read_at is not None
 
     @staticmethod
+    def lease_must_end() -> ColumnElement[bool]:
+        """A stopped item, or an unstarted one whose release failed. Another pending item keeps its lease in silence."""
+        return or_(
+            GithubWorkItem.dispatch_status.in_(_RELEASABLE_STATUSES),
+            and_(GithubWorkItem.dispatch_status == "pending", GithubWorkItem.pending_reason == WORKSPACE_NOT_RELEASED),
+        )
+
+    @staticmethod
     def release_reminder_needed(scope, item) -> bool:
-        """A reminder never changes attempt or lease authority."""
-        return item.dispatch_status in _RELEASABLE_STATUSES and not (
+        """For an item of ``lease_must_end``. A reminder never changes attempt or lease authority."""
+        return not (
             scope.continuation_enabled
             and item.dispatch_status == "escalated"
             and item.escalation_reason in continuation_reasons(scope)
@@ -4302,8 +4331,7 @@ class GithubDispatchService:
             AgentTeamPreset.id == scope.preset_id))
         held = (await db.scalars(select(GithubWorkspace.id).join(
             GithubWorkItem, GithubWorkspace.leased_item_id == GithubWorkItem.id,
-        ).where(GithubWorkspace.scope_id == scope_id,
-            GithubWorkItem.dispatch_status.in_(_RELEASABLE_STATUSES),
+        ).where(GithubWorkspace.scope_id == scope_id, self.lease_must_end(),
         ).order_by(GithubWorkspace.id))).all()
         reminded = 0
         for workspace_id in held:
@@ -4314,7 +4342,7 @@ class GithubDispatchService:
             pair = (await db.execute(select(GithubWorkspace, GithubWorkItem).join(
                 GithubWorkItem, GithubWorkspace.leased_item_id == GithubWorkItem.id,
             ).where(GithubWorkspace.id == workspace_id, GithubWorkspace.scope_id == scope_id,
-                GithubWorkItem.scope_id == scope_id,
+                GithubWorkItem.scope_id == scope_id, self.lease_must_end(),
             ).execution_options(populate_existing=True))).one_or_none()
             if pair is None:
                 continue
@@ -4353,6 +4381,7 @@ class GithubDispatchService:
                 exists(select(GithubWorkItem.id).where(
                     GithubWorkItem.id == item.id, GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.dispatch_status == item.dispatch_status,
+                    GithubWorkItem.pending_reason == item.pending_reason,
                     GithubWorkItem.owner_slot_id == item.owner_slot_id,
                     GithubWorkItem.dispatch_nonce == item.dispatch_nonce,
                     GithubWorkItem.pr_number == item.pr_number,
@@ -4378,6 +4407,11 @@ class GithubDispatchService:
                        "It cannot start until you release the workspace."
                        if item.retry_requested_at is not None else "")
             body = (
+                f"Reminder {count + 1} of {LEASE_RELEASE_REMINDER_CAP}.\n\n"
+                f"Issue #{number} has not started, and Albiex Synth City could not release its workspace.\n"
+                "Albiex Synth City tries again by itself. You do not need to release anything.\n"
+                "Work on this issue must wait until you receive a new assignment for it."
+            ) if item.dispatch_status == "pending" else (
                 f"Reminder {count + 1} of {LEASE_RELEASE_REMINDER_CAP}.\n\n"
                 f"Issue #{number} is `{item.dispatch_status}` and still holds its workspace.\n"
                 "Commit and push the work you need to keep.\n"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextvars import ContextVar
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -20,6 +21,7 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services.agent_mail_service import agent_mail_service
+from app.services.dependency_gate import DependencyGate
 from app.services.github_approval_service import github_approval_service
 from app.services.github_client import GithubClient, github_client
 from app.services.github_coordination_service import github_coordination_service
@@ -33,6 +35,8 @@ from app.services.github_verification_service import github_verification_service
 from app.services.github_work_item_disposition_service import pending_dispatch_allowed
 from app.services.github_watcher_service import github_watcher_service
 from app.services.operations_health_service import operations_health_service
+from app.services.ready_list_service import ReadyList
+from app.services.repository_identity import refresh_names
 from app.services.wake_followup_service import wake_followup_service
 
 logger = logging.getLogger(__name__)
@@ -44,6 +48,10 @@ _JOB_PREFIX = "github-dispatch:"
 _poll_stage: ContextVar[str | None] = ContextVar("poll_stage", default=None)
 
 
+def _what_is_polled(scope: TeamGithubScope) -> tuple[str, str, str, str]:
+    return scope.repo_owner.lower(), scope.repo_name.lower(), scope.dispatch_label, scope.base_ref
+
+
 class GithubDispatchScheduler:
     def __init__(
         self,
@@ -53,12 +61,14 @@ class GithubDispatchScheduler:
         watcher=github_watcher_service,
         dispatch=github_dispatch_service,
         verification=github_verification_service,
+        dependencies: DependencyGate | None = None,
     ) -> None:
         self.scheduler = scheduler
         self.interval_seconds = interval_seconds or settings.github_dispatch_interval_seconds
         self.watcher = watcher
         self.dispatch = dispatch
         self.verification = verification
+        self.dependencies = dependencies  # None until DP-D17: links hold nothing
         self.recovery_only_attempt = configured_recovery_only_attempt()
 
     def _ensure_scheduler(self):
@@ -113,6 +123,8 @@ class GithubDispatchScheduler:
                 replace_existing=True,
                 max_instances=1,
                 coalesce=True,
+                # A late run starts late and is not skipped (the default limit is 1 s, #3046).
+                misfire_grace_time=None,
             )
 
     async def run_repo_job(self, owner: str, repo: str) -> None:
@@ -166,16 +178,33 @@ class GithubDispatchScheduler:
             if not await self._scope_remains_autonomous(db, scope_id):
                 continue
             scope, _slots = await self._reload_scope_context(db, scope_id)
-            preset_id = scope.preset_id
+            preset_id, polled = scope.preset_id, _what_is_polled(scope)
+            gate = {} if self.dependencies is None else {"dependencies": self.dependencies}
             _poll_stage.set("poll_scope")
-            await self.watcher.poll_scope(db, scope, client)
+            reading = await self.watcher.poll_scope(db, scope, client, **gate)
             await db.commit()
             if isinstance(client, GithubClient):
                 client.require_poll_available()
             if not await self._scope_remains_autonomous(db, scope_id):
                 continue
             scope, slots = await self._reload_scope_context(db, scope_id)
-            issues_by_number = await self._pending_issues_by_number(db, scope, client)
+            if gate:
+                # Without a reading of this very scope nothing was decided, so an empty list starts nothing.
+                ready = ReadyList({}, {}, frozenset(), datetime.utcnow())
+                if reading and _what_is_polled(scope) == polled:
+                    _poll_stage.set("evaluate_dependencies")
+                    await refresh_names(db, client)  # the facts need the numbers of the repositories
+                    await self.dependencies.evaluate_scope(db, scope, client, *reading)
+                    await db.commit()
+                    if isinstance(client, GithubClient):
+                        client.require_poll_available()
+                    if not await self._scope_remains_autonomous(db, scope_id):
+                        continue
+                    scope, slots = await self._reload_scope_context(db, scope_id)
+                    if _what_is_polled(scope) == polled:
+                        ready = reading[0]
+                gate = {"ready": ready}
+            issues_by_number = {} if gate else await self._pending_issues_by_number(db, scope, client)
             issue_labels_by_number = {
                 number: [label["name"] for label in issue.get("labels", []) if "name" in label]
                 for number, issue in issues_by_number.items()
@@ -191,6 +220,7 @@ class GithubDispatchScheduler:
                 issue_labels_by_number=issue_labels_by_number,
                 issue_details_by_number=issues_by_number,
                 require_autonomy=True,
+                **gate,
             )
             await db.commit()
             if not await self._scope_remains_autonomous(db, scope_id):

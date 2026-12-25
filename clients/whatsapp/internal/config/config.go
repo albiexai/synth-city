@@ -1,0 +1,88 @@
+// Package config finds the connector's state folder and refuses one that
+// another user could read or change. The folder holds the factory token and the
+// session, and the session gives access to the whole WhatsApp account.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"syscall"
+)
+
+const folderName = "synth-whatsapp"
+
+// Files are the state files that Check looks at.
+var Files = []string{"config.json", "token", "session.db", "connector.db"}
+
+// Dir returns the state folder: STATE_DIRECTORY, else the folder below
+// XDG_STATE_HOME, else the folder below the home folder.
+func Dir(getenv func(string) string, home string) (string, error) {
+	if dir := getenv("STATE_DIRECTORY"); dir != "" {
+		if !filepath.IsAbs(dir) {
+			return "", errors.New("STATE_DIRECTORY must be an absolute path")
+		}
+		return filepath.Clean(dir), nil
+	}
+	// The XDG specification says to ignore a relative path.
+	if base := getenv("XDG_STATE_HOME"); filepath.IsAbs(base) {
+		return filepath.Join(base, folderName), nil
+	}
+	if !filepath.IsAbs(home) {
+		return "", errors.New("the home folder is not known")
+	}
+	return filepath.Join(home, ".local", "state", folderName), nil
+}
+
+// Prepare makes a missing state folder with mode 0700, and then checks it.
+func Prepare(dir string, uid int) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return Check(dir, uid)
+}
+
+// Check refuses a state folder or a state file that is a symbolic link, has the
+// wrong type, has another owner than uid or is open to other users. A state
+// file that does not exist yet passes.
+func Check(dir string, uid int) error {
+	// A trailing slash would make Lstat follow a link.
+	dir = filepath.Clean(dir)
+	if err := private(dir, uid, fs.ModeDir); err != nil {
+		return err
+	}
+	for _, name := range Files {
+		err := private(filepath.Join(dir, name), uid, 0)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// private checks one path. kind is fs.ModeDir for a folder and 0 for a file.
+func private(path string, uid int, kind fs.FileMode) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symbolic link", path)
+	}
+	if info.Mode().Type() != kind {
+		return fmt.Errorf("%s has the wrong type", path)
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != uid {
+		return fmt.Errorf("%s belongs to another user", path)
+	}
+	widest := fs.FileMode(0o600)
+	if kind == fs.ModeDir {
+		widest = 0o700
+	}
+	if mode := info.Mode().Perm(); mode&^widest != 0 {
+		return fmt.Errorf("%s has mode %04o; use %04o", path, mode, widest)
+	}
+	return nil
+}
