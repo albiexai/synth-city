@@ -153,3 +153,5 @@ The usage tracking feature ports algorithms from [ccusage](https://github.com/ry
 ## License
 
 MIT License
+
+The `clients/whatsapp` folder is a separate program under the GNU General Public License 3.0; see [its licence](clients/whatsapp/LICENSE). The rest of this repository is under the MIT License.
