@@ -7,6 +7,7 @@ export const DOC_PATHS = {
   charterTemplates: '/features/charter-templates',
   installationConfiguration: '/guide/installation#configuration',
   autonomy: '/autonomy',
+  githubSignIn: '/guide/remote-access#set-up-the-server',
   factoryAudit: '/guide/factory-audit-and-metrics',
 } as const
 

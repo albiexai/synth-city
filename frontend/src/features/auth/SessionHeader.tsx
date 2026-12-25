@@ -1,11 +1,18 @@
-import { KeyRound, LogOut } from 'lucide-react'
+import { useRef, useState } from 'react'
+import { ChevronDown, KeyRound, LogOut } from 'lucide-react'
 import { flushSync } from 'react-dom'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { clearNavStorage } from '@/components/layout/navTable'
 import { recentsCleared } from '@/components/layout/recentPages'
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
+import { RowMenu } from '@/features/agent-mail/RowMenu'
 import { clearOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { endSession } from '@/lib/api'
+import { endSession, revokeSession } from '@/lib/api'
+import { revokeEverywhere } from './api'
 import { goAsNewPerson, refreshCredentials, signInPath, useAuthState } from './useSession'
 
 // #2088 (S2-d1): who the header says is using the page (mockup header-states.html). With sign-in off it shows nothing,
@@ -18,6 +25,8 @@ export function SessionHeader() {
   const navigate = useNavigate()
   const location = useLocation()
   const { status, statusFailed, me, session, key } = useAuthState()
+  const [asking, setAsking] = useState(false)
+  const group = useRef<HTMLDivElement>(null)
   // #2284, #2642: a stored session or key keeps its way out when /auth/status failed. While the status is still pending nothing shows,
   // so a factory with sign-in off never flashes the header.
   if (!status?.signin_enabled && !(statusFailed && (session || key))) return null
@@ -25,7 +34,7 @@ export function SessionHeader() {
   // #2284: a stored session always has its way out, also when /auth/me failed and the name and role are not known.
   if (session) {
     const login = me ? (me.github_login ?? me.display_name) : null
-    const leave = async () => {
+    const leave = async (everywhere = false) => {
       // #2202: leave the page first, so its reads stop (flushSync commits the route change before returning); then end
       // the session, which also refuses any request still trying to start. See endSession for the order it keeps.
       flushSync(() => { void navigate('/sign-in', { replace: true }) })
@@ -33,12 +42,19 @@ export function SessionHeader() {
       // take several seconds, so a tab that closes meanwhile leaves nothing for the next person.
       clearNavStorage()
       recentsCleared()
-      await endSession()
-      if (status?.remembered_sessions) goAsNewPerson('/sign-in', navigate)
+      // Only a 2xx says that the factory did it. The next page tells the person.
+      let ended = false
+      await endSession(async (ending, signal) => {
+        const response = await (everywhere ? revokeEverywhere : revokeSession)(ending, signal)
+        ended = response.ok
+        return response
+      })
+      const reason = everywhere ? (ended ? 'everywhere' : 'everywhere_unconfirmed') : ended ? null : 'unconfirmed'
+      if (status?.remembered_sessions) goAsNewPerson(reason ? `/sign-in?reason=${reason}` : '/sign-in', navigate)
       refreshCredentials()
     }
     return (
-      <div role="group" aria-label={me && login ? `Signed in as ${login}, ${me.role}` : 'Signed in'} className="flex shrink-0 items-center gap-2 sm:min-w-0 sm:shrink">
+      <div ref={group} role="group" aria-label={me && login ? `Signed in as ${login}, ${me.role}` : 'Signed in'} className="flex shrink-0 items-center gap-2 sm:min-w-0 sm:shrink">
         {me && login && <>
           <span aria-hidden="true" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary/15 text-xs font-semibold text-primary">
             {initials(login)}
@@ -48,10 +64,37 @@ export function SessionHeader() {
           </span>
         </>}
         {/* Below sm the button shows its icon only, so the header fits a 390 px phone. */}
-        <Button variant="outline" size="sm" onClick={leave} aria-label="Sign out" title="Sign out" className="w-8 shrink-0 gap-1.5 px-0 sm:w-auto sm:px-3">
-          <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-          <span className="hidden sm:inline">Sign out</span>
-        </Button>
+        {status?.remembered_sessions ? (
+          <RowMenu
+            label="Sign out options"
+            items={[{ label: 'Sign out', onSelect: () => void leave() }, { label: 'Sign out everywhere', onSelect: () => setAsking(true) }]}
+            className="flex h-8 w-8 shrink-0 items-center justify-center gap-1.5 text-xs font-medium sm:w-auto sm:px-3"
+          >
+            <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">Sign out</span>
+            <ChevronDown className="hidden h-3.5 w-3.5 sm:block" aria-hidden="true" />
+          </RowMenu>
+        ) : (
+          <Button variant="outline" size="sm" onClick={() => void leave()} aria-label="Sign out" title="Sign out" className="w-8 shrink-0 gap-1.5 px-0 sm:w-auto sm:px-3">
+            <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">Sign out</span>
+          </Button>
+        )}
+        <AlertDialog open={asking} onOpenChange={setAsking}>
+          <AlertDialogContent onCloseAutoFocus={(event) => { event.preventDefault(); group.current?.querySelector('button')?.focus() }}>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Sign out everywhere?</AlertDialogTitle>
+              <AlertDialogDescription>
+                This ends all your sessions: in all browsers, on phones and in terminal clients. Your browser Mail and your
+                open terminals end too. Supervisors and teams keep working.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction onClick={() => void leave(true)}>Sign out everywhere</AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </div>
     )
   }

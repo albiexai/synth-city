@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { fetchAgentTeamPresets } from '@/features/agent-teams/api'
 import { usePermissions } from '@/features/auth/usePermissions'
 import { useAuthState } from '@/features/auth/useSession'
 import { ApiHttpError } from '@/lib/api'
+import { DOC_PATHS, docsUrl } from '@/lib/constants'
 import { AddUserDialog } from './AddUserDialog'
 import { BootstrapClaimCard } from './BootstrapClaimCard'
 import { UserEditDialog } from './UserEditDialog'
@@ -94,6 +95,31 @@ function UserList({ users, teamNames, onEdit }: {
   )
 }
 
+/** Without GitHub sign-in nobody can be added, but whoever is listed with a GitHub login gets in once it is on. */
+function NeedsGitHub({ id, users }: { id: string; users: FactoryUser[] }) {
+  const admitted = users.filter((user) => user.github_login)
+  return (
+    <section aria-labelledby={id} className="space-y-2 rounded-lg border bg-card p-4 text-sm">
+      <h2 id={id} className="font-semibold">Adding other people needs GitHub sign-in</h2>
+      <p className="text-muted-foreground">
+        This factory has no working GitHub sign-in yet.{' '}
+        <a className="text-primary underline" href={docsUrl(DOC_PATHS.githubSignIn)} target="_blank" rel="noreferrer">Set it up with the guide</a>.
+      </p>
+      {admitted.length > 0 && <>
+        <p>Once it is on, these GitHub accounts can sign in:</p>
+        <ul className="list-disc space-y-1 pl-5">
+          {admitted.map((user) => <li key={user.id} className="wrap-anywhere">
+            {user.github_login}{user.github_user_id === null && <>{' '}<Badge variant="outline" className="border-warning/40 bg-warning/15">not verified</Badge></>}
+          </li>)}
+        </ul>
+        {admitted.some((user) => user.github_user_id === null) && <p className="text-muted-foreground">
+          Not verified: the factory knows only the name, not the account. Whoever holds that name on GitHub gets in.
+        </p>}
+      </>}
+    </section>
+  )
+}
+
 function RemovedUsers({ history, failure, loading, onOlder, onRetry }: {
   history: UserHistory | null
   failure: string | null
@@ -135,7 +161,8 @@ function RemovedUsers({ history, failure, loading, onOlder, onRetry }: {
   )
 }
 
-function AdminUsers({ emergency, canReadHistory }: { emergency: boolean; canReadHistory: boolean }) {
+function AdminUsers({ emergency, local, canAdd, canReadHistory }: { emergency: boolean; local: boolean; canAdd: boolean; canReadHistory: boolean }) {
+  const needsGitHubId = useId()
   const [users, setUsers] = useState<FactoryUser[] | null>(null)
   const [teamNames, setTeamNames] = useState<ReadonlyMap<number, string>>(() => new Map())
   const [failure, setFailure] = useState<string | null>(null)
@@ -218,17 +245,18 @@ function AdminUsers({ emergency, canReadHistory }: { emergency: boolean; canRead
         <div className="min-w-0 flex-1">
           <h1 className="text-2xl font-semibold">Users</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Only the GitHub accounts listed here can sign in. Admins manage the factory.
+            {canAdd && 'Only the GitHub accounts listed here can sign in. '}Admins manage the factory.
             Anyone can direct the teams they are added to.
           </p>
         </div>
-        <Button type="button" onClick={() => setDialog('add')}>Add user</Button>
+        <Button type="button" disabled={!canAdd} aria-describedby={canAdd ? undefined : needsGitHubId} onClick={() => setDialog('add')}>Add user</Button>
       </div>
       {emergency && <Badge variant="outline" className="border-warning/40 bg-warning/15">
         Emergency key · actions audited as such
       </Badge>}
-      {bootstrap && (emergency || (canReadHistory && bootstrap.github_login)) && (
-        <BootstrapClaimCard user={bootstrap} claimedAt={claimedAt} canManage={emergency} onSaved={reload} />
+      {!canAdd && <NeedsGitHub id={needsGitHubId} users={users ?? []} />}
+      {bootstrap && (emergency || local || (canReadHistory && bootstrap.github_login)) && (
+        <BootstrapClaimCard user={bootstrap} claimedAt={claimedAt} canManage={emergency || local} local={local} onSaved={reload} />
       )}
       {failure ? <div role="alert" className="space-y-2 rounded-lg border bg-card p-4 text-sm">
         <p>{failure}</p>
@@ -248,14 +276,15 @@ function AdminUsers({ emergency, canReadHistory }: { emergency: boolean; canRead
 
 export function UsersPage() {
   const { mode, role } = usePermissions()
-  const { status, statusFailed, identityReadFinished } = useAuthState()
+  const { status, statusFailed, me, identityReadFinished } = useAuthState()
   const holdsCredential = mode === 'session' || mode === 'emergency_key'
   // #2284: the denial names a known non-admin. While the status or the identity is still being read the page waits,
   // and when either read failed it fails open, so that the server answers the users read (#2221: unknown is not denied).
   const waiting = status === null ? !statusFailed : holdsCredential && role === null && !identityReadFinished
   const known = role === 'member' || (status !== null && (!status.signin_enabled || mode === 'signed_out'))
   if (role === 'admin' || (!waiting && !known)) {
-    return <AdminUsers emergency={mode === 'emergency_key'} canReadHistory={role === 'admin'} />
+    return <AdminUsers emergency={mode === 'emergency_key'} local={mode === 'session' && me?.sign_in_method === 'local'}
+      canAdd={status?.github_signin_available !== false} canReadHistory={role === 'admin'} />
   }
   return <section className="p-4 md:p-6">
     <h1 className="text-2xl font-semibold">Users</h1>
