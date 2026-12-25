@@ -258,6 +258,7 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
                              via: str = "token") -> dict:
     """Accept a promise only from the currently bound external actor."""
     from app.services.operations_health_service import operations_health_service, resolve_uncovered_notices
+    from app.services.agent_mail_service import ActorCredential, agent_mail_service
     from app.services.supervisor_ownership import lock_owned_actor, owned_actor_allows_team
 
     current = utc_datetime(now or datetime.now(timezone.utc))
@@ -266,8 +267,12 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
     if (team is None or team.supervisor_actor_id != actor.id
             or not await owned_actor_allows_team(db, actor.id, preset_id)):
         raise PermissionError("supervisor_actor_not_bound")
+    credential = ActorCredential.of(actor)
     await observe_supervisor(db, preset_id, now=current)
-    await lock_owned_actor(db, actor.id)
+    if managed is None:
+        await agent_mail_service.lock_actor_credential(db, actor.id, credential)
+    else:  # The run's report token let this request in, and the update below checks it.
+        await lock_owned_actor(db, actor.id)
     team = await _team(db, preset_id)
     if (team is None or team.supervisor_actor_id != actor.id
             or not await owned_actor_allows_team(db, actor.id, preset_id)):

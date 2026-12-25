@@ -133,6 +133,12 @@ class ActorCredential:
         return await live_session_method(db, self.session_id, self.user_id) is None
 
 
+class ActorCredentialChanged(PermissionError):
+    """The credential that let a request in ended before the request could write."""
+    def __init__(self):
+        super().__init__("external_actor_credential_changed")
+
+
 class ActorSendScopeError(PermissionError):
     """A public send refusal with no recipient information."""
 
@@ -1795,21 +1801,17 @@ class AgentMailService:
             .values(revoked_at=UserSession.revoked_at).execution_options(synchronize_session=False)
         )
 
-    async def lock_actor_send_scope(
-        self, db: AsyncSession, actor_id: int, credential: ActorCredential | None = None,
-    ) -> ActorSendScope | None:
-        """Lock the send authority through receipt creation. None preserves legacy sends."""
-        from app.services.supervisor_ownership import teams_acting
-
-        # The user, the session, the actor. The policy lock can be this user's row, and it comes before the session.
+    async def _lock_actor(self, db: AsyncSession, actor_id: int, credential: ActorCredential | None):
+        """Lock and return the actor's row as it is now. The order is the user, the session, the actor."""
+        # The policy lock can be this user's row, and it comes before the session.
         # For another user, a new tab or an audit event needs this row last, for its foreign key. A key-share lock lets
         # that check pass, and a role change or a removal still waits.
-        # A sign-out waits for the receipts or comes before them.
+        # A sign-out waits for the commit or comes before it.
         if required_signin() and credential is not None:
             await self._lock_browser_session(db, credential)
-        # An update takes a SQLite write lock and also serializes PostgreSQL sends
-        # with changes to this actor's bindings until the receipts are committed.
-        actor = (await db.execute(
+        # An update takes a SQLite write lock and also serializes PostgreSQL writes
+        # with changes to this actor's credential and bindings until the commit.
+        return (await db.execute(
             update(MailExternalActor)
             .where(MailExternalActor.id == actor_id)
             .values(was_bound_as_supervisor=MailExternalActor.was_bound_as_supervisor)
@@ -1817,14 +1819,46 @@ class AgentMailService:
                        MailExternalActor.browser_admission, MailExternalActor.browser_session_id,
                        MailExternalActor.token_hash, MailExternalActor.revoked_at)
         )).one_or_none()
+
+    @staticmethod
+    def _still_let_in(actor, credential: ActorCredential | None) -> bool:
+        """The actor, a tab or a tool, can be revoked or get another token after its request was let in."""
+        return actor.revoked_at is None and credential == ActorCredential.of(actor)
+
+    async def lock_actor_credential(
+        self, db: AsyncSession, actor_id: int, credential: ActorCredential | None,
+    ) -> None:
+        """Lock the authority of an actor's write that is not a send. An ended credential writes nothing."""
+        if not required_signin():
+            from app.services import supervisor_ownership
+
+            await supervisor_ownership.lock_owned_actor(db, actor_id)  # as in v4.6
+            return
+        actor = await self._lock_actor(db, actor_id, credential)
+        if actor is None or not self._still_let_in(actor, credential):
+            await db.rollback()
+            raise ActorCredentialChanged
+        await self.require_live_session(db, credential)
+
+    @staticmethod
+    async def require_live_session(db: AsyncSession, credential: ActorCredential) -> None:
+        """A tab's session can expire while its request waits for a lock, so call this after the last one."""
+        if required_signin() and credential.session_id is not None and await credential.session_ended(db):
+            await db.rollback()
+            raise ActorCredentialChanged
+
+    async def lock_actor_send_scope(
+        self, db: AsyncSession, actor_id: int, credential: ActorCredential | None = None,
+    ) -> ActorSendScope | None:
+        """Lock the send authority through receipt creation. None preserves legacy sends."""
+        from app.services.supervisor_ownership import teams_acting
+
+        actor = await self._lock_actor(db, actor_id, credential)
         supervisor_refusal = "supervisor_actor_not_bound"
         browser_refusal = "external_actor_send_forbidden"
         if actor is None:
             return ActorSendScope(set(), supervisor_refusal)
-        # The sender, a browser or a tool, can be revoked after its request was let in. The row shows it after the wait.
-        if required_signin() and actor.revoked_at is not None:
-            return ActorSendScope(set(), browser_refusal)
-        if required_signin() and is_browser_actor(actor) and credential != ActorCredential.of(actor):
+        if required_signin() and not self._still_let_in(actor, credential):
             return ActorSendScope(set(), browser_refusal)
         bound_teams = set(await db.scalars(
             select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
