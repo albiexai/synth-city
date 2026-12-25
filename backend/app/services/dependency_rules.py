@@ -122,9 +122,9 @@ class Evaluation:
         return Hold(min(reasons, key=get_args(HoldReason).index), blockers) if reasons else None
 
 
-def _same_repository(blocker: Blocker, facts: BlockerFacts, target: BaseTarget) -> bool | None:
+def _same_repository(blocker: Blocker, target: BaseTarget, known_number: int | None = None) -> bool | None:
     """Compare GitHub's numbers, or the names when a number is missing. ``None``: two names, perhaps one repository."""
-    number = facts.repository_id if blocker.repository_id is None else blocker.repository_id
+    number = known_number if blocker.repository_id is None else blocker.repository_id
     if number is not None and target.repository_id is not None:
         return number == target.repository_id
     return True if blocker.repository == target.repository.lower() else None
@@ -141,7 +141,7 @@ def judge(blocker: Blocker, facts: BlockerFacts, target: BaseTarget) -> tuple[Ru
         return "5", "blocker_cancelled", None
     # A superseded end names one merged part. It does not say that the whole issue is done.
     if facts.delivery == "merged" or (facts.delivery == "superseded" and closed_as == "COMPLETED"):
-        same_repository = _same_repository(blocker, facts, target)
+        same_repository = _same_repository(blocker, target, facts.repository_id)
         if same_repository is None:
             return "3", "repository_unresolved", None
         if not same_repository:
