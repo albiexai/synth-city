@@ -474,7 +474,7 @@ async def test_error_during_a_cancellation_is_not_logged(caplog):
         await stopped.wait()
         raise RuntimeError(WORDS)
 
-    task = asyncio.create_task(worker._to_the_end(fails()))
+    task = asyncio.create_task(worker.to_the_end(fails()))
     await asyncio.wait_for(started.wait(), 10)
     task.cancel()
     stopped.set()
