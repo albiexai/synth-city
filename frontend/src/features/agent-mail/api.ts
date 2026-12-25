@@ -48,6 +48,22 @@ export function changeExternalActor(
   })
 }
 
+/**
+ * Register an outside tool (v4.7 SI-A11). Only with the session of a person: with the emergency key the same route
+ * replaces the token of an existing actor.
+ */
+export async function registerExternalActor(
+  profile: Pick<ExternalActor, 'actor_key' | 'display_name' | 'kind'>, credential: DirectorCredential,
+): Promise<{ actor: ExternalActor; token: string }> {
+  if (credential.kind !== 'session') throw new Error('Registering an outside tool needs a session.')
+  return apiClient(externalActorsPath, {
+    method: 'POST',
+    headers: credentialHeaders(credential),
+    body: JSON.stringify({ ...profile, register_external: true }),
+    cache: 'no-store',
+  })
+}
+
 function directorReadHeaders(): Record<string, string> {
   const credential = storedCredential()
   return credential ? credentialHeaders(credential) : {}

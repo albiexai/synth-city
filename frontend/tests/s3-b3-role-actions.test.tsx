@@ -7,6 +7,7 @@ import { AgentMailPage } from '@/features/agent-mail/AgentMailPage'
 import { actorFetch, resetActorToken } from '@/features/agent-mail/actorAuth'
 import { ExternalActorsPage } from '@/features/agent-mail/ExternalActorsPage'
 import { ThreadDialog } from '@/features/agent-mail/ThreadDialog'
+import { registerExternalActor } from '@/features/agent-mail/api'
 import { HarnessMailSetup } from '@/features/agent-mail/HarnessMailSetup'
 import { useAgentMailSetup } from '@/features/agent-mail/useAgentMailSetup'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
@@ -26,7 +27,7 @@ import { FreezeNow } from '@/features/factory/components/campaign/CampaignFinish
 import { CampaignPaceSummary } from '@/features/factory/components/campaign/CampaignPaceSummary'
 import { CampaignRecompute } from '@/features/factory/components/campaign/CampaignRecompute'
 import { endSession, resetRequestTracking } from '@/lib/api'
-import { CREDENTIAL_HEADERS, setUserSession } from '@/lib/authHeaders'
+import { clearUserSession, CREDENTIAL_HEADERS, setUserSession } from '@/lib/authHeaders'
 import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 import type { MailMemberResponse, MailMessageResponse } from '@/types/agentMail'
 import type { WorkProjection } from '@/types/factory'
@@ -82,11 +83,11 @@ function renderPage(page: ReactNode) {
 }
 
 async function authenticate(
-  role: 'admin' | 'member', directed: number[], handlers: Parameters<typeof fixtureFetch>[0],
+  role: 'admin' | 'member', directed: number[], handlers: Parameters<typeof fixtureFetch>[0], status: object = {},
 ) {
   const identity = { role, directed }
   const served = fixtureFetch((path, query, options) => {
-    if (path === 'auth/status') return jsonResponse({ signin_enabled: true, device_flow_enabled: false })
+    if (path === 'auth/status') return jsonResponse({ signin_enabled: true, device_flow_enabled: false, ...status })
     if (path === 'auth/me') return jsonResponse({
       user_id: 1, github_login: 'fixture', display_name: 'Fixture',
       role: identity.role, credential: 'session', directed_preset_ids: identity.directed,
@@ -355,6 +356,111 @@ describe('S3-b3 role actions', () => {
     await activate(toggle)
     expect(toggle).not.toBeChecked()
     expect(requests.some(({ path }) => path.startsWith('agent-mail/'))).toBe(false)
+  })
+})
+
+describe('SI-A11 register an outside tool', () => {
+  const ACTORS = 'external/agent-mail/actors'
+  const REQUIRED = { remembered_sessions: true }
+  const TOKEN = 'synthetic-one-time-token'
+  const REGISTER = 'Register an outside tool'
+  const actor = { id: 9, actor_key: 'release-bot', display_name: 'Release bot', kind: 'supervisor',
+    created_at: STARTED, last_used_at: null, revoked_at: null }
+
+  /** A signed-in admin where sign-in is required, with the form filled in and sent once. */
+  async function register(answer: () => Response | Promise<Response>) {
+    const served = await authenticate('admin', [], (path, _query, options) => {
+      if (path !== ACTORS) return jsonResponse({}, 404)
+      return options?.method === 'POST' ? answer() : jsonResponse([])
+    }, REQUIRED)
+    const user = userEvent.setup()
+    renderPage(<ExternalActorsPage />)
+    expect(await screen.findByText('No external actors.')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: REGISTER }))
+    const form = await screen.findByRole('dialog', { name: REGISTER })
+    expect(within(form).getByLabelText('Kind')).toHaveValue('external_tool')
+    await user.type(within(form).getByLabelText('Key'), actor.actor_key)
+    await user.type(within(form).getByLabelText('Name'), actor.display_name)
+    await user.clear(within(form).getByLabelText('Kind'))
+    await user.type(within(form).getByLabelText('Kind'), actor.kind)
+    await user.click(within(form).getByRole('button', { name: 'Register' }))
+    return { ...served, user, form, posts: () => served.fetch.mock.calls.filter(([, init]) => init?.method === 'POST') }
+  }
+
+  it.each(['the same admin', 'another session', 'a member now', 'an unknown role'])('sends the request once and shows the token only to %s', async (holder) => {
+    let finish!: (response: Response) => void
+    const { user, form, posts, changeRole } = await register(() => new Promise<Response>(resolve => { finish = resolve }))
+    // Neither a second submit nor Escape does anything while the answer is open.
+    fireEvent.submit(form.querySelector('form')!)
+    await user.keyboard('{Escape}')
+    expect(form).toBeVisible()
+    expect(posts()).toHaveLength(1)
+    const [url, init] = posts()[0]
+    expect(String(url)).toMatch(new RegExp(`/${ACTORS}$`))
+    expect(JSON.parse(String(init?.body))).toEqual({
+      actor_key: 'release-bot', display_name: 'Release bot', kind: 'supervisor', register_external: true,
+    })
+    const headers = new Headers(init?.headers)
+    expect(headers.get('X-Synth-City-User-Session')).toBe(SESSION)
+    expect(headers.has('X-Synth-City-Operator-Token')).toBe(false)
+
+    if (holder === 'another session') setUserSession('synthetic-second-session')
+    const role = { 'a member now': 'member', 'an unknown role': 'unknown' }[holder] ?? 'admin'
+    if (holder !== 'the same admin') await changeRole(role as 'admin' | 'member', [])
+    await act(async () => { finish(jsonResponse({ actor, token: TOKEN })) })
+    if (holder === 'the same admin') {
+      const reveal = await screen.findByRole('dialog', { name: 'New token' })
+      expect(within(reveal).getByText(TOKEN)).toBeVisible()
+      await user.click(within(reveal).getByRole('button', { name: 'Done' }))
+      expect(screen.getByRole('heading', { name: 'Release bot' })).toBeVisible()
+      expect(screen.queryByRole('dialog')).toBeNull()
+    }
+    expect(document.body.textContent).not.toContain(TOKEN)
+    for (const storage of [localStorage, sessionStorage]) expect(JSON.stringify(storage)).not.toContain(TOKEN)
+  })
+
+  it.each([
+    [403, 'local_request_required', /factory’s own computer, at localhost/],
+    [403, 'admin_required', /Only an admin/],
+    [409, 'external_actor_key_exists', /already uses this key/],
+    [400, 'actor_key must be 2-80 chars using letters, numbers, _, ., :, or -', /key needs 2 to 80/],
+    [400, 'display_name is required', /Enter a name/],
+    [400, 'kind must be 80 chars or less', /kind can have at most 80/],
+    [503, 'external_actor_busy', /busy.*Nothing was registered/],
+    [503, 'external_actor_audit_unavailable', /audit record.*Nothing was registered/],
+    [500, 'fixture internal text', /Could not confirm.*Refresh the list/],
+  ])('explains refusal %i %s and keeps what was typed', async (status, detail, sentence) => {
+    const { form } = await register(() => jsonResponse({ detail }, status))
+    const alert = await within(form).findByRole('alert')
+    expect(alert).toHaveTextContent(sentence)
+    expect(alert).not.toHaveTextContent(detail)
+    expect(within(form).getByLabelText('Key')).toHaveValue('release-bot')
+    expect(within(form).getByRole('button', { name: 'Register' })).toBeEnabled()
+    expect(screen.queryByRole('dialog', { name: 'New token' })).toBeNull()
+  })
+
+  it.each([
+    ['sign-in is off', 'key', { signin_enabled: false }],
+    ['sign-in is not required', 'admin', {}],
+    ['only the emergency key is held', 'key', REQUIRED],
+    ['a member is signed in', 'member', REQUIRED],
+  ] as const)('is not offered when %s', async (_state, holder, status) => {
+    const { requests } = await authenticate(holder === 'member' ? 'member' : 'admin', [], path =>
+      path === ACTORS ? jsonResponse([actor]) : jsonResponse({}, 404), status)
+    if (holder === 'key') {
+      clearUserSession()
+      setOperatorToken('synthetic-stored-key')
+      await act(refreshAuth)
+    }
+    renderPage(<ExternalActorsPage />)
+    if (holder !== 'member') expect(await screen.findByRole('button', { name: 'Rotate Release bot' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: REGISTER })).toBeNull()
+    expect(requests.some(({ method }) => method === 'POST')).toBe(false)
+    // The request itself refuses the key too: with it, the route would rotate the token of an existing actor.
+    await expect(async () => registerExternalActor(
+      { actor_key: 'release-bot', display_name: 'Release bot', kind: 'supervisor' }, { kind: 'key', token: 'synthetic-stored-key' },
+    )).rejects.toThrow('session')
+    expect(requests.some(({ method }) => method === 'POST')).toBe(false)
   })
 })
 
