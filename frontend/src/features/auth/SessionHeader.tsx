@@ -11,8 +11,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { RowMenu } from '@/features/agent-mail/RowMenu'
 import { clearOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { endSession, revokeSession } from '@/lib/api'
-import { revokeEverywhere } from './api'
+import { endSession, revokeEverywhere, revokeSession } from '@/lib/api'
 import { goAsNewPerson, refreshCredentials, signInPath, useAuthState } from './useSession'
 
 // #2088 (S2-d1): who the header says is using the page (mockup header-states.html). With sign-in off it shows nothing,

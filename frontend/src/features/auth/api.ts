@@ -1,6 +1,5 @@
 import { afterSignins, anonymousApiClient, apiClient } from '@/lib/api'
 import { credentialHeaders } from '@/lib/authHeaders'
-import { API_BASE_URL } from '@/lib/constants'
 import type { AuthStatus, PendingSignin, UserIdentity, WebSession, WebStart } from './types'
 
 // #2088 (S2-d1): the browser half of the web flow (step 2 plan R3). The browser makes the PKCE verifier and a nonce and
@@ -12,11 +11,6 @@ export const fetchMe = () => apiClient<UserIdentity>('auth/me')
 /** Whose session this is, for the question "Continue as …" (#2958). The one request that carries it before the person agrees. */
 export const fetchMeAs = (session: string) =>
   apiClient<UserIdentity>('auth/me', { headers: credentialHeaders({ kind: 'session', token: session }) })
-
-/** End everything of this person at the factory. `endSession` calls it in place of the ordinary sign-out. */
-export const revokeEverywhere = (session: string, signal: AbortSignal) => fetch(`${API_BASE_URL}auth/sign-out-everywhere`, {
-  method: 'POST', headers: { 'Content-Type': 'application/json', ...credentialHeaders({ kind: 'session', token: session }) }, signal,
-})
 
 export function base64url(bytes: Uint8Array): string {
   let text = ''
