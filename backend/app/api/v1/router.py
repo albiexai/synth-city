@@ -45,6 +45,7 @@ from .users import router as users_router
 from .deps import apply_harness_scope, require_route_authority
 from .harness_scope import router as harness_scope_router
 from app.config import settings
+from app.database import commit_before_answer
 from app.services.heavy_read_admission import heavy_read_admission
 from app.services.user_sessions import signin_enabled
 
@@ -54,7 +55,8 @@ ROUTE_GUARD = [Depends(require_route_authority)]
 SCOPED_ROUTE_GUARD = [Depends(require_route_authority), Depends(apply_harness_scope)]
 SCOPED = [Depends(apply_harness_scope)]
 
-router = APIRouter()
+# scope="function": it finishes after the route's handler and before the answer is sent.
+router = APIRouter(dependencies=[Depends(commit_before_answer, scope="function")])
 
 
 @router.get("/health")

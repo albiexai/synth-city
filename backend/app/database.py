@@ -7,6 +7,7 @@ import re
 from sqlalchemy import Column, DateTime, Integer, Table, event, select, text
 from sqlalchemy.exc import OperationalError
 from fastapi import Request
+from starlette.requests import HTTPConnection
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 from app.models.base import Base, configure_sqlite_connection
 
@@ -59,12 +60,36 @@ AsyncSessionLocal = async_sessionmaker(
 )
 
 
+# The sessions that get_db opened for a request, on the request's scope.
+REQUEST_SESSIONS = "synth_city_request_sessions"
+_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+async def commit_before_answer(connection: HTTPConnection):
+    """Save a write before its answer is sent (#2971). Declare it with ``scope="function"``.
+
+    get_db commits only after FastAPI has sent the answer. This dependency ends earlier: after the handler returns and
+    before the answer. A handler that raises commits nothing here. It takes the session that get_db already opened for
+    the request and never opens one, so a route without a session still has none.
+    """
+    yield
+    if connection.scope["type"] != "http" or connection.scope["method"] in _READ_METHODS:
+        return
+    for session in connection.scope.get(REQUEST_SESSIONS, ()):
+        # After a commit of the route itself nothing is pending, and a second one would run the commit listeners.
+        if session.in_transaction():
+            await session.commit()
+
+
 async def get_db(request: Request = None) -> AsyncSession:
     """Dependency for getting async database sessions.
 
-    FastAPI injects the request; a direct caller may pass none. It is used only to name the route in the log.
+    FastAPI injects the request; a direct caller may pass none. It names the route in the log, and it carries the
+    session to commit_before_answer.
     """
     async with AsyncSessionLocal() as session:
+        if request is not None:
+            request.scope.setdefault(REQUEST_SESSIONS, []).append(session)
         try:
             yield session
             await session.commit()
