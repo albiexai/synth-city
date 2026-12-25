@@ -68,10 +68,10 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
     ]
     milestone = AsyncMock(return_value=issues)
     label = AsyncMock(return_value=issues)
-    monkeypatch.setattr(projection.github_client, "list_milestones",
-                        AsyncMock(return_value=[{"number": 7, "title": "current"}]))
-    monkeypatch.setattr(projection.github_client, "list_milestone_issues", milestone)
-    monkeypatch.setattr(projection.github_client, "list_label_issues", label)
+    # The reading job's client. The Work page itself asks GitHub for nothing (#2682).
+    client = SimpleNamespace(
+        list_milestones=AsyncMock(return_value=[{"number": 7, "title": "current"}]),
+        list_milestone_issues=milestone, list_label_issues=label, label_exists=AsyncMock(return_value=True))
     now = NOW.replace(tzinfo=None)
     async with factory_store.maker() as db:
         team = AgentTeamPreset(name="Example tooling", parent_issue_url="https://github.com/acme/tool/issues/999")
@@ -108,10 +108,12 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
             for number in (903, 9054)
         ])
         await db.commit()
+        await store_readings(db, client, every_scope=False)
     params = {"campaign_id": campaign_id, "limit": 1}
     page = await get_ok(factory_client, "work-items", **params)
     assert page["total"] == page["counts"]["total"] == 3
-    assert page["campaign"] == {"id": campaign_id, "selector": selector, "in_scope": 3, "done": 2, "not_started": []}
+    assert {name: page["campaign"][name] for name in ("id", "selector", "in_scope", "done", "not_started")} == {
+        "id": campaign_id, "selector": selector, "in_scope": 3, "done": 2, "not_started": []}
     assert page["items"][0]["team"]["id"] == team_id
     assert (label if selector.startswith("label:") else milestone).await_count == 1
     rest = await get_ok(factory_client, "work-items", campaign_id=campaign_id, cursor=page["next_cursor"])
@@ -142,11 +144,13 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
                        "labels": [{"name": label} for label in labels]})
     scope_params = {"campaign_id": campaign_id, "team_id": team_id, "scope_id": scope_id}
     issue_read = label if selector.startswith("label:") else milestone
+    async with factory_store.maker() as db:
+        await store_readings(db, client, at=datetime.now(timezone.utc) + timedelta(hours=1), every_scope=False)
     reads_before = issue_read.await_count
-    cold = await get_ok(factory_client, "work-items", **scope_params)
-    assert issue_read.await_count == reads_before + 1
-    assert cold["total"] == 3 and cold["campaign"]["in_scope"] == 8
-    rows = cold["campaign"]["not_started"]
+    expire_shared_reads()
+    shown = await get_ok(factory_client, "work-items", **scope_params)
+    assert shown["total"] == 3 and shown["campaign"]["in_scope"] == 8
+    rows = shown["campaign"]["not_started"]
     assert {row["issue_number"]: row["reason"] for row in rows} == {
         9050: "dispatch_label_missing",
         9051: "design_label",
@@ -159,18 +163,8 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
         "labels": ["albiex-synth-city-ready", "lane:data"], "reason": "waiting_for_builder", "lanes": ["lane:data"],
     }
     async with factory_store.maker() as db:
-        # A fake of the reading job's calls only: a call that is not faked never reaches GitHub.
-        await store_readings(db, SimpleNamespace(
-            list_milestones=projection.github_client.list_milestones, list_milestone_issues=milestone,
-            list_label_issues=label, label_exists=AsyncMock(return_value=True)), every_scope=False)
         summary = await observed.summary(db, team_id)
-        assert summary.done_count == 2 and summary.not_started_count == 5
-    reads_before = issue_read.await_count
-    expire_shared_reads()
-    warm = await get_ok(factory_client, "work-items", **scope_params)
-    assert warm["total"] == 3 and warm["campaign"]["in_scope"] == 8
-    assert warm["campaign"]["done"] == summary.done_count
-    assert warm["campaign"]["not_started"] == rows
+    assert shown["campaign"]["done"] == summary.done_count == 2 and summary.not_started_count == 5
     active = await get_ok(factory_client, "work-items", **scope_params, category="open")
     assert active["total"] == 1 and active["campaign"]["not_started"] == rows
     issue_only = await get_ok(factory_client, "work-items", **scope_params, issue_number=9052)
@@ -269,9 +263,10 @@ async def test_a_team_with_only_finished_campaigns_keeps_its_counts(factory_clie
 
     assert (overview["backlog_state"], overview["in_scope_count"]) == ("available", 2)
     assert github.await_count == 0
-    # The finished campaign itself has no stored reading here: the Work page keeps its GitHub read until #2682.
-    await factory_client.get("/api/v1/factory/work-items", params={"campaign_id": campaign_id})
-    assert github.await_count == 1
+    # The finished campaign itself has no stored reading here and no finish result.
+    work = await get_ok(factory_client, "work-items", campaign_id=campaign_id)
+    assert (work["campaign"]["in_scope"], work["campaign"]["note"]) == (None, "not_recorded")
+    assert github.await_count == 0
 
 
 @pytest.mark.invariant
