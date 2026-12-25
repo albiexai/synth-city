@@ -84,7 +84,7 @@ GitHub Actions workflows in `.github/workflows/`:
 - `codeql.yml` — CodeQL security analysis
 - `release.yml` — Manual release (builds frontend, creates GitHub release)
 - The Claude Code workflow (`claude.yml`, which ran on `@claude` mentions) was removed on 2026-11-13, until the Claude GitHub App is installed on the `albiexai` organisation. Restore it from git history (`git log -- .github/workflows/claude.yml`) when the app is installed.
-- Pull requests limited to `docs/`, root Markdown, `clients/mobile/`, or `clients/synth/` skip the expensive frontend and e2e steps. The required jobs still finish `success`. The detector in `scripts/ci/docs_only.py` checks both sides of renames. Pushes, workflow edits and uncertainty run the product suites.
+- Pull requests limited to `docs/`, root Markdown, `clients/mobile/`, `clients/synth/`, or `clients/whatsapp/` skip the expensive frontend and e2e steps. The required jobs still finish `success`. The detector in `scripts/ci/docs_only.py` checks both sides of renames. Pushes, workflow edits and uncertainty run the product suites.
 - The backend jobs choose their tests with `scripts/ci/backend_areas.py` from the base commit of the pull request: only the project-wide tests, everything but most upgrade tests, or the full suite. Any doubt and every push run the full suite. A reviewer checks every workflow change by hand.
 - `mobile.yml` runs the Android checks and `tui.yml` vets, race-tests and builds the Go client. Each workflow runs when its client or workflow file changes.
 
