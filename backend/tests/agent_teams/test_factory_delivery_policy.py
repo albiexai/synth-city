@@ -580,11 +580,20 @@ async def test_native_read_has_a_response_deadline(db, monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_continuation_poll_survives_cancelled_native_sqlite_read(monkeypatch, tmp_path, caplog):
     entered, release = Event(), Event()
+    guard_seconds = 10.125  # it ends a hang only; the value marks the observation's own deadline
+    deadlines, real_timeout = [], asyncio.timeout
+
+    def recorded_timeout(delay):
+        deadline = real_timeout(delay)
+        if delay == guard_seconds:
+            deadlines.append(deadline)
+        return deadline
+
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'contact.db'}")
 
     def delayed_read():
         entered.set()
-        release.wait(2)
+        release.wait(guard_seconds)
         return 1
 
     @event.listens_for(engine.sync_engine, "connect")
@@ -592,8 +601,10 @@ async def test_continuation_poll_survives_cancelled_native_sqlite_read(monkeypat
         configure_sqlite_connection(connection)
         connection.create_function("delayed_native_read", 0, delayed_read)
 
-    async def let_query_finish():
-        assert await asyncio.to_thread(entered.wait, 2)
+    async def cancel_the_running_query():
+        assert await asyncio.to_thread(entered.wait, guard_seconds)
+        # The deadline passes only now: a slow connection setup cannot use it up before the query runs.
+        deadlines[0].reschedule(asyncio.get_running_loop().time())
         await asyncio.sleep(0.35)
         release.set()
 
@@ -612,9 +623,10 @@ async def test_continuation_poll_survives_cancelled_native_sqlite_read(monkeypat
                 await reader.execute(text("SELECT delayed_native_read()"))
                 return {}
 
-            monkeypatch.setattr(native, "_NATIVE_RESPONSE_SECONDS", 0.15)
+            monkeypatch.setattr(native, "_NATIVE_RESPONSE_SECONDS", guard_seconds)
+            monkeypatch.setattr(asyncio, "timeout", recorded_timeout)
             monkeypatch.setattr(native.activity, "observe_private_team", observe)
-            complete_query = asyncio.create_task(let_query_finish())
+            complete_query = asyncio.create_task(cancel_the_running_query())
             try:
                 # The real continuation monitor refreshes the item and lease on
                 # its poll session immediately after the timed-out observation.
