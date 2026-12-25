@@ -30,14 +30,17 @@ func (s State) Final() bool {
 // counts as lost.
 const silence = 3 * time.Minute
 
-// handle takes an event of the library. False means that no receipt goes out.
+// handle takes an event of the library. False means that the library sends no
+// receipt for this delivery.
 func (s *session) handle(event any) bool {
 	switch e := event.(type) {
 	case *events.Message, *events.UndecryptableMessage:
-		// No part reads messages yet, so WhatsApp must keep them.
+		// No part reads messages yet, so none is confirmed. With the event
+		// buffer off, a second delivery does not reach the handler. The trial
+		// has not confirmed what WhatsApp does.
 		return false
 	case *events.Connected:
-		s.set(Connected)
+		s.setConnected()
 	case *events.Disconnected, *events.ConnectFailure, *events.ManualLoginReconnect:
 		s.set(Disconnected)
 	case *events.KeepAliveTimeout:
@@ -60,4 +63,18 @@ func (s *session) handle(event any) bool {
 		s.set(Outdated)
 	}
 	return true
+}
+
+// setConnected takes the library's Connected event. The library sends it from
+// its own goroutine, so it can come after the connection has closed, and then no
+// later event corrects the state. The second look covers a close between the
+// first look and the change. s.mu is not held: a dial makes online wait.
+func (s *session) setConnected() {
+	if !s.online() {
+		return
+	}
+	s.set(Connected)
+	if !s.online() {
+		s.set(Disconnected)
+	}
 }
