@@ -3,8 +3,8 @@ import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
-import { afterSignins, ApiHttpError, apiErrorMessage, endSession, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
-import { getUserSession, isBlocked, isStopped, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
+import { afterSignins, ApiHttpError, apiErrorMessage, endSession, revokeEverywhere, revokeSession, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
+import { askedEverywhere, getUserSession, isBlocked, isStopped, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
 import { loadPage } from '@/lib/pageLoad'
 import { fetchMe, sameOriginPath, startWebSignin, takeEndedEverywhere } from './api'
 import { ContinueAs } from './ContinueAs'
@@ -108,15 +108,21 @@ function ThisTabOnly({ path }: { path: string }) {
 function Blocked() {
   const session = useSyncExternalStore(subscribePage, sessionToRevoke, () => null)
   const ended = useSyncExternalStore(subscribePage, signOutEnded, () => undefined)
+  const everywhere = useSyncExternalStore(subscribePage, askedEverywhere, () => false)
   const signingOut = useSyncExternalStore(subscribeSigningOut, signOutRunning, () => false)
   return (
     <main className="flex min-h-dvh items-center justify-center bg-background px-4 text-foreground">
       <div role="alert" className="w-full space-y-3 sm:max-w-105">
         <h1 className="text-xl font-bold">Close this tab</h1>
         <p className="text-sm text-muted-foreground">The browser did not let this page read or change the stored sign-in, so the page has stopped.</p>
-        {!signingOut && ended !== undefined && <p className="text-sm">{ended ? 'The factory has ended your session.' : 'You asked to sign out. The factory did not confirm it, so the session may still be valid there.'}</p>}
+        {!signingOut && ended !== undefined && <p className="text-sm">{ended
+          ? everywhere ? 'The factory has ended all your sessions.' : 'The factory has ended your session.'
+          : everywhere ? 'You asked to sign out everywhere. The factory did not confirm it, so all your sessions, also this one, may still be valid.'
+            : 'You asked to sign out. The factory did not confirm it, so the session may still be valid there.'}</p>}
         {session === undefined && <p className="text-sm">{NEVER_READ}</p>}
-        {session && <Button className={signInAction} disabled={signingOut} onClick={() => void endSession()}>{signingOut ? 'Signing out…' : 'Sign out'}</Button>}
+        {session && <Button className={signInAction} disabled={signingOut} onClick={() => void endSession(everywhere ? revokeEverywhere : revokeSession, everywhere)}>
+          {signingOut ? 'Signing out…' : everywhere ? 'Sign out everywhere' : 'Sign out'}
+        </Button>}
       </div>
     </main>
   )
