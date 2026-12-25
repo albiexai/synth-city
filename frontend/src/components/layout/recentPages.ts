@@ -4,6 +4,7 @@ import { surfaceInfo, surfaceName } from '@/features/harnesses/surfaceCatalog'
 import { fixedChildren, navTable, type NavChild, type NavViewer } from './navTable'
 
 const KEY = PRODUCT_STORAGE_KEYS.navRecent
+const OWNER_KEY = PRODUCT_STORAGE_KEYS.navOwner
 export const RECENT_LIMIT = 3
 
 /** A path of this app on this origin: it starts with a slash, has no control character, and resolves to this origin
@@ -17,6 +18,18 @@ export function isLocalPath(value: unknown): value is string {
   } catch {
     return false
   }
+}
+
+/** The user id that the recent pages and the open sections belong to (#3004). Null: it is not known. */
+export function pageOwner(): number | null {
+  try {
+    const stored = Number(window.localStorage.getItem(OWNER_KEY) ?? NaN)
+    return Number.isInteger(stored) ? stored : null
+  } catch { return null }
+}
+
+export function setPageOwner(userId: number): void {
+  try { window.localStorage.setItem(OWNER_KEY, String(userId)) } catch { /* Storage can be unavailable. */ }
 }
 
 /** The stored paths, newest first. A value that is not a list of local paths is discarded. */
