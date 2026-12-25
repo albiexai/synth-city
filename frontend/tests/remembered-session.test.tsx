@@ -1,14 +1,16 @@
 import { useEffect, useSyncExternalStore } from 'react'
-import { act, cleanup, render, renderHook, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { BrowserRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App'
 import { actorFetch } from '../src/features/agent-mail/actorAuth'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
+import { AuthCallbackPage } from '../src/features/auth/AuthCallbackPage'
+import { base64url } from '../src/features/auth/api'
 import { SessionHeader } from '../src/features/auth/SessionHeader'
 import { SignInPage, UnlessBlocked } from '../src/features/auth/SignInPage'
-import { finishSignin, requestAuthRefresh, resetAuthState, useSessionGate, useSharedSessionPending } from '../src/features/auth/useSession'
+import { finishSignin, goAsNewPerson, requestAuthRefresh, resetAuthState, useSessionGate, useSharedSessionPending } from '../src/features/auth/useSession'
 import { deleteBridgeAttachment } from '../src/features/cc-bridge/api'
 import { useTerminal } from '../src/features/cc-bridge/useTerminal'
 import { anonymousApiClient, apiFetch, clearUserSession, endSession, getUserSession, isSigningOut, resetRequestTracking, setSigninEnabled, stopSending } from '../src/lib/api'
@@ -42,6 +44,7 @@ beforeEach(() => {
   sessionStorage.clear(); localStorage.clear()
   calls = []; status = ON; answers = {}
   resetRequestTracking()
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} }) // For the checkbox.
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
     const path = url.replace(/^\/api\/v1\//, '')
     const headers = new Headers(init.headers)
@@ -53,7 +56,7 @@ beforeEach(() => {
     return json(200, { projects: [], active_project_id: null, providers: [], token: 'mail-token' })
   }))
 })
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); localStorage.clear(); window.history.pushState({}, '', '/') })
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers(); localStorage.clear(); window.history.pushState({}, '', '/') })
 
 function Gate() { useSessionGate(); return null }
 function Pages() { return useSharedSessionPending() ? null : <SessionHeader /> }
@@ -70,7 +73,7 @@ async function load(address = '/teams') {
     <UnlessBlocked>
       <BrowserRouter>
         <Gate />
-        <Routes><Route path="/sign-in" element={<SignInPage />} /><Route path="*" element={<Pages />} /></Routes>
+        <Routes><Route path="/sign-in" element={<SignInPage />} /><Route path="/auth/callback" element={<AuthCallbackPage />} /><Route path="*" element={<Pages />} /></Routes>
       </BrowserRouter>
     </UnlessBlocked>,
   ) })
@@ -402,14 +405,14 @@ describe('a page that must not send', () => {
     expect([localStorage.getItem(REMEMBERED), vi.mocked(loadPage).mock.calls]).toEqual([left, []])
   })
 
-  it('one place in the app stores a session for all tabs, and nothing asks for it yet', () => {
+  it('one place in the app stores a session for all tabs, and both ways to sign in pass the choice on', () => {
     const sources = import.meta.glob<string>('../src/**/*.{ts,tsx}', { query: '?raw', import: 'default', eager: true })
     const naming = Object.keys(sources).filter((file) => !file.includes('.test.') && /rememberedSession\b|synthCityRememberedSession/.test(sources[file]))
     expect(naming).toEqual(['../src/lib/browserStorageMigration.ts', '../src/lib/pageCredential.ts'])
     expect(sources[naming[1]].match(/localStorage\.setItem|localStorage\[/g)).toHaveLength(1)
     const signins = Object.keys(sources).flatMap((file) => sources[file].match(/(?<!function )finishSignin\(.*/g) ?? [])
     expect(signins).toHaveLength(2)
-    expect(signins.join()).not.toMatch(/true|remember/i)
+    for (const signin of signins) expect(signin).toMatch(/, remember, /)
   })
 })
 
@@ -578,6 +581,344 @@ describe('a sign-in for all tabs', () => {
     })
     await act(async () => { await finishes(BEN) })
     expect([isBlocked(), localStorage.getItem(REMEMBERED), revoked()]).toEqual([true, 'ben-newer', [BEN]])
+  })
+})
+
+const LOCAL_BOX = { name: 'Keep me signed in on this computer' }
+const form = () => document.querySelector('form')!
+const boxes = () => ({ code: within(form()).queryByRole('checkbox', LOCAL_BOX), GitHub: screen.queryAllByRole('checkbox', LOCAL_BOX).find((box) => !form()?.contains(box)) ?? null })
+const sent = (path: string) => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith(path)).map(([, init]) => JSON.parse(String(init!.body)))
+const NEWCOMER = { session_token: BEN, user: { user_id: 2 } }
+/** An answer that comes when the test says so. */
+function later(path: string, body: unknown = NEWCOMER, code = 200) {
+  let answer = () => {}
+  answers[path] = () => new Promise((done) => { answer = () => done(json(code, body)) })
+  return async () => { await act(async () => { answer(); await turn() }) }
+}
+const [CODE_WAY, GITHUB_WAY] = ['auth/local/complete', 'auth/github/web/complete']
+async function signInWithCode() {
+  await userEvent.type(await screen.findByLabelText('Code or link'), 'the-code')
+  await userEvent.click(within(form()).getByRole('button', { name: 'Sign in' }))
+}
+/** Click "Sign in with GitHub" and come back from there, as the browser does. */
+async function comeBackFromGitHub() {
+  answers['auth/github/web/start'] = () => new Promise(() => {})
+  await click('Sign in with GitHub')
+  await waitFor(() => expect(sent('web/start')).toHaveLength(1))
+  const { nonce, challenge } = JSON.parse(sessionStorage.getItem('synthCitySigninPending')!)
+  const state = `${base64url(new TextEncoder().encode(`${nonce}|${challenge}|4102444800`))}.signature`
+  await load(`/auth/callback?code=the-code&state=${state}`)
+}
+const goTo = (path: string) => act(() => { window.history.pushState({}, '', path); window.dispatchEvent(new PopStateEvent('popstate')) })
+
+describe('the box "Keep me signed in on this computer"', () => {
+  it.each([[false, true], [true, false]])('on the development server (%s) it starts ticked for a code: %s, and never for GitHub', async (dev, ticked) => {
+    vi.stubEnv('DEV', dev)
+    await load('/sign-in')
+    expect(boxes().code!.getAttribute('aria-checked')).toBe(String(ticked))
+    expect(boxes().GitHub!.getAttribute('aria-checked')).toBe('false')
+    expect(screen.getAllByText('Use this only on your own computer.')).toHaveLength(2)
+  })
+
+  it('is not there, and nothing is sent, when the factory does not offer it', async () => {
+    vi.stubEnv('DEV', false)
+    status = { ...ON, remembered_sessions: undefined }
+    answers[CODE_WAY] = () => json(200, NEWCOMER)
+    await load('/sign-in?returnTo=%2Fteams')
+    expect(boxes()).toEqual({ code: null, GitHub: null })
+    await signInWithCode()
+    await signedInAs('ben')
+    expect([sent(CODE_WAY), stored()]).toEqual([[{ code: 'the-code', client: 'browser' }], [null, BEN, null, null]])
+  })
+
+  it.each([true, false])('decides who keeps the session of a code: ticked %s', async (ticked) => {
+    vi.stubEnv('DEV', false)
+    sessionStorage.setItem(OWN.key, KEY)
+    answers[CODE_WAY] = () => json(200, NEWCOMER)
+    await load('/sign-in?returnTo=%2Fteams')
+    if (!ticked) await userEvent.click(boxes().code!)
+    await signInWithCode()
+    await waitFor(() => expect(vi.mocked(loadPage).mock.calls).toEqual([['/teams']]))
+    expect(sent(CODE_WAY)).toEqual([{ code: 'the-code', client: 'browser', ...(ticked && { remember: true }) }])
+    expect(stored()).toEqual(ticked ? [BEN, null, null, null] : [null, BEN, null, '1'])
+    expect(JSON.stringify({ ...localStorage })).not.toMatch(/the-key|mail-token|the-code/)
+  })
+
+  it.each([true, false])('is remembered on the way to GitHub and back: ticked %s', async (ticked) => {
+    await load('/sign-in?returnTo=%2Fteams')
+    if (ticked) await userEvent.click(boxes().GitHub!)
+    answers[GITHUB_WAY] = () => json(200, NEWCOMER)
+    const statusCame = later('auth/status', ON)
+    await comeBackFromGitHub()
+    // With the tick the page first has to know whether the factory keeps people signed in.
+    expect([sent(GITHUB_WAY).length, stored()]).toEqual(ticked ? [0, [null, null, null, null]] : [1, [null, BEN, null, null]])
+    await statusCame()
+    await waitFor(() => expect(sent(GITHUB_WAY).map(({ remember }) => remember)).toEqual([ticked ? true : undefined]))
+    await waitFor(() => expect(stored()).toEqual(ticked ? [BEN, null, null, null] : [null, BEN, null, null]))
+    expect(vi.mocked(loadPage).mock.calls).toEqual(ticked ? [['/teams']] : [])
+  })
+
+  it('is given up after five seconds without a status, and the sign-in goes on for this tab', async () => {
+    await load('/sign-in?returnTo=%2Fteams')
+    await userEvent.click(boxes().GitHub!)
+    answers[GITHUB_WAY] = () => json(200, NEWCOMER)
+    later('auth/status')
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    await comeBackFromGitHub()
+    await act(() => vi.advanceTimersByTimeAsync(4_000))
+    expect(sent(GITHUB_WAY)).toEqual([])
+    await act(() => vi.advanceTimersByTimeAsync(1_100))
+    expect([sent(GITHUB_WAY).map(({ remember }) => remember), stored()]).toEqual([[undefined], [null, BEN, null, null]])
+  })
+
+  it.each([['fails', 500, ON], ['no longer offers it', 200, { ...ON, remembered_sessions: undefined }]])('is not used after GitHub when the status %s', async (_what, code, body) => {
+    await load('/sign-in?returnTo=%2Fteams')
+    await userEvent.click(boxes().GitHub!)
+    answers[GITHUB_WAY] = () => json(200, NEWCOMER)
+    answers['auth/status'] = () => json(code, body)
+    await comeBackFromGitHub()
+    await waitFor(() => expect(stored()).toEqual([null, BEN, null, null]))
+    expect(sent(GITHUB_WAY)[0]).not.toHaveProperty('remember')
+  })
+
+  it('says that the sign-in is for this tab when the browser refuses to keep it', async () => {
+    vi.stubEnv('DEV', false)
+    answers[CODE_WAY] = () => json(200, NEWCOMER)
+    await load('/sign-in')
+    refuse('setItem', (area, key) => area === localStorage && key === REMEMBERED)
+    await signInWithCode()
+    expect(await screen.findByRole('heading', { name: 'Signed in for this tab only' })).toBeVisible()
+    expect([sessionStorage.getItem(OWN.session), revoked()]).toEqual([BEN, []])
+  })
+})
+
+describe('a sign-in with the box that is not wanted any more', () => {
+  const choices: Record<string, () => unknown> = {
+    'forgets the key': () => click('Forget key'),
+    'uses the emergency key': async () => {
+      await click('Use the emergency key')
+      await userEvent.type(screen.getByLabelText(/^Director key/, { selector: 'input' }), NEW)
+      await click('Use key')
+    },
+    'goes to GitHub': () => { answers['auth/github/web/start'] = () => new Promise(() => {}); return click('Sign in with GitHub') },
+    'continues as Ana': () => click('Continue as ana'),
+    'leaves the page': () => goTo('/teams'),
+    'closes or reloads the page': () => act(async () => { window.dispatchEvent(new Event('pagehide')); await turn() }),
+  }
+  it.each(Object.keys(choices).flatMap((what) => (['is not answered', 'waits for the lock'] as const).map((when) => [what, when] as const))
+    // The page never learns a session that is answered after it has gone: a limit of the browser.
+    .filter(([what, when]) => !what.startsWith('closes') || when !== 'is not answered'))('ends at the factory when the person %s while it %s', async (what, when) => {
+    vi.stubEnv('DEV', false)
+    const release = holdLock()
+    if (what.startsWith('continues')) { localStorage.setItem(REMEMBERED, ANA); sessionStorage.setItem(OWN.ask, '1') } else sessionStorage.setItem(OWN.key, KEY)
+    await load('/sign-in?returnTo=%2Fteams')
+    const answer = later(CODE_WAY)
+    await signInWithCode()
+    if (when === 'waits for the lock') await answer()
+    expect(revoked()).toEqual([])
+    await choices[what]()
+    await act(turn)
+    if (when === 'is not answered') {
+      expect([revoked(), vi.mocked(loadPage).mock.calls]).toEqual([[], []])
+      await answer()
+    }
+    await waitFor(() => expect(revoked()).toEqual([BEN]))
+    release()
+    await act(turn)
+    expect(stored()).not.toContain(BEN)
+    if (/emergency|continues/.test(what)) await waitFor(() => expect(vi.mocked(loadPage).mock.calls).toEqual([['/teams']]))
+  })
+
+  it.each([['code', '/sign-in?returnTo=%2Fteams'], ['GitHub', '/auth/callback']])('is ended before the page follows another tab: %s', async (way, address) => {
+    vi.stubEnv('DEV', false)
+    await load('/sign-in?returnTo=%2Fteams')
+    if (way === 'GitHub') await userEvent.click(boxes().GitHub!)
+    const answer = later(way === 'GitHub' ? GITHUB_WAY : CODE_WAY, { session_token: 'late', user: { user_id: 3 } })
+    if (way === 'GitHub') await comeBackFromGitHub()
+    else await signInWithCode()
+    expect(window.location.href).toContain(address)
+    otherTab(ANA)
+    await act(turn)
+    await expect(apiFetch('teams')).rejects.toThrow('Signing out.')
+    expect([revoked(), vi.mocked(loadPage).mock.calls]).toEqual([[], []])
+    await answer()
+    await waitFor(() => expect(loadPage).toHaveBeenCalledOnce())
+    expect([revoked(), stored()]).toEqual([['late'], [ANA, null, null, null]])
+    if (way === 'GitHub') expect(window.location.search).toBe('?error=github_state_invalid&returnTo=%2Fteams')
+  })
+
+  it.each(['keeps', 'refuses to keep'])('is ended before a second one loads the page, when the browser %s that one', async (what) => {
+    vi.stubEnv('DEV', false)
+    sessionStorage.setItem(OWN.key, KEY)
+    await load('/sign-in?returnTo=%2Fteams')
+    if (what.startsWith('refuses')) refuse('setItem', (area, key) => area === localStorage && key === REMEMBERED)
+    const answer = later(CODE_WAY, { session_token: 'late' })
+    await signInWithCode()
+    await click('Forget key')
+    answers[CODE_WAY] = () => json(200, NEWCOMER)
+    await signInWithCode()
+    if (what.startsWith('refuses')) await click('Continue')
+    await act(turn)
+    expect([revoked(), vi.mocked(loadPage).mock.calls]).toEqual([[], []])
+    await answer()
+    await waitFor(() => expect(vi.mocked(loadPage).mock.calls).toEqual([['/teams']]))
+    expect([revoked(), getUserSession()]).toEqual([['late'], BEN])
+  })
+
+  it('is ended before the page goes to GitHub', async () => {
+    const assign = vi.fn()
+    await load('/sign-in?returnTo=%2Fteams')
+    const answer = later(CODE_WAY)
+    await signInWithCode()
+    vi.stubGlobal('location', { ...window.location, assign })
+    answers['auth/github/web/start'] = () => json(200, { authorize_url: 'https://github.test/authorize' })
+    await click('Sign in with GitHub')
+    await waitFor(() => expect(sent('web/start')).toHaveLength(1))
+    await act(turn)
+    expect([revoked(), assign.mock.calls]).toEqual([[], []])
+    await answer()
+    await waitFor(() => expect(assign).toHaveBeenCalledExactlyOnceWith('https://github.test/authorize'))
+    expect(revoked()).toEqual([BEN])
+  })
+
+  it.each<[string, () => unknown]>([
+    ['another tab changes the person', () => otherTab(ANA)],
+    ['this tab signs in for all tabs', () => act(async () => { await finishSignin(ANA, '/teams', vi.fn(), true, 1) })],
+    ['this tab goes on as a new person', () => act(() => goAsNewPerson('/teams', vi.fn()))],
+  ])('closes the page of the person before without waiting for the load, when %s', async (_what, change) => {
+    // A factory that hangs keeps the load waiting, and the browser keeps the old page until then.
+    localStorage.setItem(REMEMBERED, BEN)
+    await load()
+    await signedInAs('ben')
+    await change()
+    expect(loadPage).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('group')).toBeNull()
+  })
+
+  it('closes the page of the person before at once, with its terminals, and only then waits', async () => {
+    localStorage.setItem(REMEMBERED, BEN)
+    await load('/sign-in?returnTo=%2Fteams')
+    const answer = later(CODE_WAY, { session_token: 'late' })
+    await signInWithCode()
+    goTo('/teams')
+    await signedInAs('ben')
+    otherTab(ANA)
+    expect(screen.queryByRole('group')).toBeNull()
+    expect([revoked(), vi.mocked(loadPage).mock.calls]).toEqual([[], []])
+    await answer()
+    await waitFor(() => expect(loadPage).toHaveBeenCalledOnce())
+    expect(revoked()).toEqual(['late'])
+  })
+
+  it('does not hold the page for longer than five seconds', async () => {
+    await load('/sign-in?returnTo=%2Fteams')
+    later(CODE_WAY)
+    await signInWithCode()
+    vi.useFakeTimers()
+    otherTab(ANA)
+    await act(() => vi.advanceTimersByTimeAsync(4_900))
+    expect(loadPage).not.toHaveBeenCalled()
+    await act(() => vi.advanceTimersByTimeAsync(200))
+    expect(vi.mocked(loadPage).mock.calls).toEqual([['/teams']])
+  })
+
+  it.each([[true, 2], [false, 1]])('is ended with one more try after a cancelled code, only with the box: %s', async (ticked, tries) => {
+    vi.stubEnv('DEV', !ticked)
+    sessionStorage.setItem(OWN.key, KEY)
+    await load('/sign-in')
+    const answer = later(CODE_WAY)
+    await signInWithCode()
+    await click('Forget key')
+    answers['auth/sign-out'] = () => json(500)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    await answer()
+    await act(() => vi.advanceTimersByTimeAsync(3_000))
+    expect(revoked()).toEqual(Array(tries).fill(BEN))
+  })
+
+  it.each([['the factory fails', 500, 2], ['the network fails', 0, 2], ['the factory refuses', 403, 1], ['the page loads again', 500, 1]])('is ended with one more try only while the page is there: %s', async (what, code, tries) => {
+    holdLock()
+    await load('/sign-in')
+    const signin = finishes(BEN)
+    answers['auth/sign-out'] = () => code ? json(code) : Promise.reject(new TypeError('no network'))
+    vi.useFakeTimers()
+    cancelRemember()
+    await act(async () => { await signin })
+    if (what.startsWith('the page')) stopSending()
+    expect(revoked()).toEqual([BEN])
+    await act(() => vi.advanceTimersByTimeAsync(20_000))
+    expect(revoked()).toEqual(Array(tries).fill(BEN))
+  })
+})
+
+describe('the recent pages of the person before', () => {
+  const RECENT = PRODUCT_STORAGE_KEYS.navRecent
+  it.each<[string, () => unknown, number | undefined, object, boolean]>([
+    ['another person', () => localStorage.setItem(REMEMBERED, ANA), 1, ON, true],
+    ['the same person', () => localStorage.setItem(REMEMBERED, ANA), 2, ON, false],
+    ['somebody whose name did not come', () => localStorage.setItem(REMEMBERED, ANA), undefined, ON, true],
+    ['somebody whom this tab only asks about', () => { localStorage.setItem(REMEMBERED, ANA); sessionStorage.setItem(OWN.ask, '1') }, 1, ON, true],
+    ['nobody', () => undefined, 1, ON, false],
+    ['another person, without the offer', () => sessionStorage.setItem(OWN.session, OLGA), 1, { ...ON, remembered_sessions: undefined }, false],
+  ])('are cleared after a sign-in over %s', async (_who, before, userId, offers, cleared) => {
+    for (const ticked of [true, false]) {
+      sessionStorage.clear(); localStorage.clear()
+      before()
+      localStorage.setItem(RECENT, '["/teams"]')
+      status = offers
+      answers['auth/me'] = () => userId ? json(200, { user_id: userId, github_login: 'ana', display_name: '', role: 'member' }) : json(500)
+      await load('/sign-in')
+      await act(async () => { await finishSignin(BEN, '/work', vi.fn(), ticked, 2) })
+      expect([ticked, localStorage.getItem(RECENT)]).toEqual([ticked, cleared ? null : '["/teams"]'])
+    }
+  })
+
+  // The status of the page that comes back from GitHub, without a tick. OFFERED: required sign-in. OFF: GitHub sign-in, but nothing required.
+  const OFFERS = { OFFERED: ON, OFF: { ...ON, remembered_sessions: undefined } }
+  const nobody = () => undefined
+  const own = () => sessionStorage.setItem(OWN.session, OLGA)
+  const remembered = () => { localStorage.setItem(REMEMBERED, ANA); sessionStorage.setItem(OWN.ask, '1') }
+  const asked = () => sessionStorage.setItem(OWN.ask, '1')
+  const everywhere = () => { sessionStorage.removeItem(OWN.ask); localStorage.setItem(REMEMBERED, ANA) }
+  it.each<[string, number, keyof typeof OFFERS, string, () => unknown, boolean]>([
+    ['comes late', 200, 'OFFERED', 'a remembered person', remembered, true],
+    ['comes late', 200, 'OFFERED', 'an own session', own, true],
+    ['comes late', 200, 'OFFERED', 'nobody', nobody, false],
+    ['comes late', 200, 'OFF', 'an own session', own, false],
+    ['comes late', 200, 'OFF', 'an old remembered person', remembered, false],
+    ['fails', 500, 'OFF', 'an own session', own, false],
+    ['fails', 500, 'OFF', 'nobody', nobody, false],
+    ['fails', 500, 'OFFERED', 'a remembered person', remembered, true],
+    ['never comes', 0, 'OFF', 'an own session', own, false],
+    ['never comes', 0, 'OFF', 'nobody', nobody, false],
+    ['never comes', 0, 'OFFERED', 'a remembered person', remembered, true],
+    ['never comes', 0, 'OFFERED', 'only the mark', asked, true],
+    ['never comes', 0, 'OFFERED', 'a person signed in for all tabs', everywhere, true],
+    ['comes late', 200, 'OFFERED', 'a person signed in for all tabs', everywhere, true],
+  ])('do not hold up a person who comes back from GitHub, when the status %s (%i, %s) after %s', async (_when, code, offers, _who, before, cleared) => {
+    const body = status = OFFERS[offers]
+    await load('/sign-in?returnTo=%2Fteams')
+    before()
+    localStorage.setItem(RECENT, '["/teams"]')
+    answers[GITHUB_WAY] = () => json(200, NEWCOMER)
+    const statusCame = later('auth/status', body, code || 200)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    await comeBackFromGitHub()
+    expect([sessionStorage.getItem(OWN.session), window.location.pathname, localStorage.getItem(RECENT)]).toEqual([BEN, '/teams', '["/teams"]'])
+    if (code) { delete answers['auth/status']; if (code === 500) answers['auth/status'] = () => json(500); await statusCame() }
+    else await act(() => vi.advanceTimersByTimeAsync(5_100))
+    await act(turn)
+    expect(localStorage.getItem(RECENT)).toBe(cleared ? null : '["/teams"]')
+  })
+
+  it('stay when the new session was not taken', async () => {
+    localStorage.setItem(REMEMBERED, ANA); localStorage.setItem(RECENT, '["/teams"]')
+    holdLock()
+    await load('/sign-in')
+    const signin = finishSignin(BEN, '/work', vi.fn(), true, 2)
+    cancelRemember()
+    await act(async () => { await signin })
+    expect(localStorage.getItem(RECENT)).toBe('["/teams"]')
   })
 })
 

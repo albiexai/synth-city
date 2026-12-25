@@ -23,4 +23,4 @@ export type WebStart = { authorize_url: string; state: string }
 export type WebSession = { session_token: string; user: UserIdentity }
 
 /** What this tab keeps between "Sign in with GitHub" and the callback (R3): GitHub never sees the verifier or nonce. */
-export type PendingSignin = { verifier: string; nonce: string; challenge: string; returnTo: string }
+export type PendingSignin = { verifier: string; nonce: string; challenge: string; returnTo: string; remember: boolean }

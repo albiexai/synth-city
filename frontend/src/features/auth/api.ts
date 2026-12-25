@@ -1,4 +1,4 @@
-import { anonymousApiClient, apiClient } from '@/lib/api'
+import { afterSignins, anonymousApiClient, apiClient } from '@/lib/api'
 import { credentialHeaders } from '@/lib/authHeaders'
 import type { AuthStatus, PendingSignin, UserIdentity, WebSession, WebStart } from './types'
 
@@ -41,7 +41,7 @@ export function readPending(): PendingSignin | null {
   try {
     const value = JSON.parse(window.sessionStorage.getItem(PENDING_KEY) ?? 'null')
     return value && typeof value.verifier === 'string' && typeof value.nonce === 'string' && typeof value.challenge === 'string'
-      ? { verifier: value.verifier, nonce: value.nonce, challenge: value.challenge, returnTo: sameOriginPath(value.returnTo) }
+      ? { verifier: value.verifier, nonce: value.nonce, challenge: value.challenge, returnTo: sameOriginPath(value.returnTo), remember: value.remember === true }
       : null
   } catch {
     return null
@@ -55,15 +55,15 @@ export function clearPending(): void {
 }
 
 /** Start the web flow and go to GitHub. `selectAccount` asks GitHub to let the person pick another account. */
-export async function startWebSignin(returnTo: string, selectAccount = false): Promise<void> {
+export async function startWebSignin(returnTo: string, selectAccount = false, remember = false): Promise<void> {
   const verifier = random(48)
   const nonce = random(24)
   const challenge = await challengeOf(verifier)
-  window.sessionStorage.setItem(PENDING_KEY, JSON.stringify({ verifier, nonce, challenge, returnTo: sameOriginPath(returnTo) }))
+  window.sessionStorage.setItem(PENDING_KEY, JSON.stringify({ verifier, nonce, challenge, returnTo: sameOriginPath(returnTo), ...(remember && { remember }) }))
   const { authorize_url } = await anonymousApiClient<WebStart>('auth/github/web/start', {
     method: 'POST', body: JSON.stringify({ nonce, code_challenge: challenge, select_account: selectAccount }),
   })
-  window.location.assign(authorize_url)
+  afterSignins(() => window.location.assign(authorize_url))
 }
 
 /** The nonce and challenge a signed state carries: `base64url(nonce|challenge|expires).signature`. Null when unreadable. */
@@ -78,9 +78,9 @@ export function stateClaims(state: string): { nonce: string; challenge: string }
   }
 }
 
-export const completeWebSignin = (code: string, state: string, verifier: string) =>
-  anonymousApiClient<WebSession>('auth/github/web/complete', { method: 'POST', body: JSON.stringify({ code, state, code_verifier: verifier }) })
+export const completeWebSignin = (code: string, state: string, verifier: string, remember = false) =>
+  anonymousApiClient<WebSession>('auth/github/web/complete', { method: 'POST', body: JSON.stringify({ code, state, code_verifier: verifier, ...(remember && { remember }) }) })
 
 /** Exchange a one-time code from the factory's own computer for a session. */
-export const completeLocalSignin = (code: string) =>
-  anonymousApiClient<WebSession>('auth/local/complete', { method: 'POST', body: JSON.stringify({ code, client: 'browser' }) })
+export const completeLocalSignin = (code: string, remember = false) =>
+  anonymousApiClient<WebSession>('auth/local/complete', { method: 'POST', body: JSON.stringify({ code, client: 'browser', ...(remember && { remember }) }) })

@@ -162,6 +162,11 @@ export function mightShare(): boolean {
   return own !== undefined && isEmpty(own) && Boolean(readRemembered())
 }
 
+/** Whether this browser was used with a factory that keeps people signed in: it remembers a session, or this tab has the mark. */
+export function wasShared(): boolean {
+  try { return Boolean(readRemembered() || window.sessionStorage.getItem(ENTRIES.ask)) } catch { return false }
+}
+
 /**
  * Compare with what the browser remembers now. True: another tab changed the person of this page, so it has to load again.
  * A tab with own entries does not look.
