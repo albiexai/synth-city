@@ -51,6 +51,7 @@ type session struct {
 
 	// The calls of the library. Tests replace them.
 	linked func() bool
+	online func() bool // has a socket
 	dial   func(context.Context) error
 	hangUp func()
 	now    func() time.Time
@@ -99,6 +100,7 @@ func open(ctx context.Context, db *sql.DB, log waLog.Logger) (*session, error) {
 	s.client, s.db = client, db
 	s.linked = func() bool { return client.Store.ID != nil }
 	s.dial, s.hangUp = client.ConnectContext, client.Disconnect
+	s.online = client.IsConnected
 	client.AddEventHandlerWithSuccessStatus(s.handle)
 	return s, nil
 }

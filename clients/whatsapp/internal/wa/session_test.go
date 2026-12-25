@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/types/events"
 
 	"synth.local/whatsapp/internal/logx"
 )
@@ -47,6 +48,20 @@ func TestHistoryOptionsAreOff(t *testing.T) {
 	checkQuiet(t, client)
 
 	checkQuiet(t, openFile(t, filepath.Join(t.TempDir(), "session.db")).client)
+}
+
+// The events go through the real client, which has no socket.
+func TestLibraryEventsReachTheSession(t *testing.T) {
+	s := openFile(t, filepath.Join(t.TempDir(), "session.db"))
+	send := s.client.DangerousInternals().DispatchEvent
+	send(&events.Connected{})
+	if s.State() != Disconnected {
+		t.Fatalf("state %s without a socket", s.State())
+	}
+	send(&events.TemporaryBan{})
+	if s.State() != Banned {
+		t.Fatalf("state %s after a ban", s.State())
+	}
 }
 
 func TestUnlinkedSessionDoesNotConnect(t *testing.T) {
