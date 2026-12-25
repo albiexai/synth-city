@@ -285,9 +285,7 @@ describe('the end of a remembered session', () => {
       await signOut('Sign out everywhere')
       await click('Sign out everywhere')
       await waitFor(() => expect(loadPage).toHaveBeenCalledWith('/sign-in?reason=everywhere_unconfirmed'))
-      await load('/sign-in?reason=everywhere_unconfirmed')
-      expect(screen.getByRole('alert')).toBeVisible()
-    }
+    } // The warning page is not loaded here: it would use up a note that was left by mistake.
     if (when.startsWith('without')) {
       status = { signin_enabled: true, device_flow_enabled: false }
       sessionStorage.setItem('synthCityEndedEverywhere', '1')
@@ -325,8 +323,8 @@ describe('the end of a remembered session', () => {
     expect(says()).toBe(false) // The note is gone, also when it was not shown.
   })
 
-  it.each(['setItem', 'getItem', 'removeItem'] as const)('does not claim it when the browser refuses the note: %s', async (method) => {
-    refuse(method, (_area, key) => key === 'synthCityEndedEverywhere')
+  it.each([['setItem', true], ['getItem', true], ['removeItem', true], ['removeItem', 'ignored']] as const)('does not claim it when the browser refuses the note: %s, %s', async (method, how) => {
+    refuse(method, (_area, key) => key === 'synthCityEndedEverywhere' && how)
     await everywhereConfirmed()
     await load(vi.mocked(loadPage).mock.lastCall![0]!)
     expect([says(), screen.queryByRole('alert')]).toEqual([false, null])
