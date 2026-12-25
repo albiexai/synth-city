@@ -1,0 +1,121 @@
+"""The calls to Slack's Web API, and what their answers mean for a part of a message."""
+import json
+import logging
+import socket
+from datetime import datetime, timedelta
+
+import pytest
+
+from app.services.conversation.channels import Refused, Retry, Sent, Unclear
+from app.services.conversation.slack import client as slack_client
+from app.services.conversation.slack.client import SlackError, SlackIdentity
+from tests.conversation.slack.conftest import ADDRESS, APP_TOKEN, BOT_TOKEN
+
+pytestmark = pytest.mark.asyncio
+SENT = Sent("1766577600.000200", datetime(2025, 12, 24, 12, 0, 0, 200))
+
+
+def stored(part_key: str, bot_id: str = "B1", ts: str = SENT.external_message_id) -> dict:
+    return {"ts": ts, "bot_id": bot_id,
+            "metadata": {"event_type": "synth_city_part", "event_payload": {"part_key": part_key}}}
+
+
+async def test_post_is_plain_text_with_its_key(slack):
+    slack.answers["chat.postMessage"] = {"ok": True, "ts": SENT.external_message_id}
+    assert await slack.client().post_message("D1", "*a* <!channel> & b", part_key="7:1") == SENT
+    method, token, form = slack.calls[0]
+    assert (method, token) == ("chat.postMessage", f"bearer {BOT_TOKEN}")
+    assert json.loads(form.pop("metadata")) == stored("7:1")["metadata"]
+    assert form == {"channel": "D1", "text": "*a* &lt;!channel&gt; &amp; b",
+                    "mrkdwn": "false", "unfurl_links": "false", "unfurl_media": "false"}
+
+
+@pytest.mark.parametrize("answer, result", [
+    ((429, "Retry-After: 30\r\n", {"ok": False, "error": "ratelimited"}), Retry(30)),
+    ((429, "Retry-After: soon\r\n", {}), Retry(None)),
+], ids=["seconds", "unreadable"])
+async def test_rate_limit_uses_retry_after(slack, answer, result):
+    slack.answers["chat.postMessage"] = answer
+    assert await slack.client().post_message("D1", "text", part_key="7:1") == result
+
+
+@pytest.mark.parametrize("answer, result", [
+    ({"ok": False, "error": "channel_not_found"}, Refused("channel_not_found")),
+    ({"ok": False, "error": "words of <somebody>"}, Refused("slack_error")),
+    ({"ok": False, "error": "fatal_error"}, Unclear()),
+    ((503, "", {"ok": False, "error": "channel_not_found"}), Unclear()),
+    ({"ok": True}, Unclear()),
+    ((302, "Location: http://127.0.0.1:1/\r\n", ""), Unclear()),
+], ids=["known", "unknown", "partly", "server", "no-ts", "redirect"])
+async def test_other_answers_to_a_post(slack, answer, result):
+    slack.answers["chat.postMessage"] = answer
+    assert await slack.client().post_message("D1", "text", part_key="7:1") == result
+
+
+async def test_timeout_is_unclear(slack, monkeypatch):
+    monkeypatch.setattr(slack_client, "CALL_LIMIT", timedelta(seconds=0.2))
+    slack.answers["chat.postMessage"] = None
+    assert await slack.client().post_message("D1", "text", part_key="7:1") == Unclear()
+    with socket.socket() as nobody_listens:  # clearly not accepted
+        nobody_listens.bind(("127.0.0.1", 0))
+        slack.api_url = f"http://127.0.0.1:{nobody_listens.getsockname()[1]}/api"
+        assert await slack.client().post_message("D1", "text", part_key="7:1") == Retry(None)
+
+
+async def test_find_part(slack):
+    slack.answers["conversations.history"] = {"ok": True, "messages": [stored("7:2", ts="1766577601.000100"), stored("7:1")]}
+    client, since = slack.client(), datetime(2025, 12, 24, 12)
+    assert await client.find_part("D1", "7:1", since=since) == SENT
+    assert await client.find_part("D1", "7:3", since=since) is None
+    form = slack.calls[-1][2]
+    assert (form["channel"], form["include_all_metadata"], form["oldest"]) == ("D1", "true", "1766577600.000000")
+    slack.answers["conversations.history"] = {"ok": False, "error": "missing_scope"}
+    assert await client.find_part("D1", "7:1", since=since) is None
+
+
+async def test_find_part_reads_more_pages_up_to_a_limit(slack):
+    more = {"ok": True, "messages": [stored("7:2")], "response_metadata": {"next_cursor": "c2"}}
+    client, since = slack.client(), datetime(2025, 12, 24, 12)
+    slack.answers["conversations.history"] = [more, {"ok": True, "messages": [stored("7:1")]}]
+    assert await client.find_part("D1", "7:1", since=since) == SENT
+    assert slack.calls[-1][2]["cursor"] == "c2"
+    slack.answers["conversations.history"], before = more, len(slack.calls)
+    assert await client.find_part("D1", "7:1", since=since) is None
+    assert len(slack.calls) - before == slack_client.HISTORY_PAGES
+
+
+async def test_token_of_a_person_is_refused(slack):
+    assert await slack.client().auth_test() == SlackIdentity("T1", "UBOT", "B1")
+    del slack.answers["auth.test"]["bot_id"]
+    with pytest.raises(SlackError, match="^not_allowed_token_type$"):
+        await slack.client().auth_test()
+
+
+async def test_find_part_ignores_other_senders(slack):
+    slack.answers["conversations.history"] = {"ok": True, "messages": [
+        stored("7:1", bot_id="B2"), {**stored("7:1"), "bot_id": None, "user": "U1"}]}
+    assert await slack.client().find_part("D1", "7:1", since=datetime(2025, 12, 24, 12)) is None
+
+
+@pytest.mark.parametrize("address", [
+    "ws://wss.slack.com/link", "wss://slack.com.example.org/link", "wss://notslack.com/link",
+    "wss://wss.slack.com@example.org/link", "wss://example.org/?slack.com", "wss://[", None,
+])
+async def test_foreign_socket_host_is_refused(slack, address):
+    assert await slack.client().open_connection() == ADDRESS
+    assert slack.calls[-1][1] == f"bearer {APP_TOKEN}"
+    slack.answers["apps.connections.open"] = {"ok": True, "url": address}
+    with pytest.raises(SlackError, match="^foreign_socket_address$"):
+        await slack.client().open_connection()
+
+
+async def test_no_secret_in_logs(slack, caplog):
+    caplog.set_level(logging.DEBUG)
+    slack.answers["chat.postMessage"] = {"ok": False, "error": "words of the owner"}
+    client = slack.client()
+    await client.auth_test()
+    await client.open_connection()
+    await client.post_message("D1", "words of the owner", part_key="7:1")
+    assert not {record.name.split(".")[0] for record in caplog.records} & {"httpx", "httpcore"}
+    for private in ("words of the owner", BOT_TOKEN, APP_TOKEN, "invented-ticket", slack.api_url):
+        assert private not in caplog.text
