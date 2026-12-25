@@ -319,11 +319,14 @@ class MailRequestStallService:
 
         async with AsyncSession(db.bind) as own:
             await own.connection(execution_options={"isolation_level": "REPEATABLE READ", "postgresql_readonly": True})
+            # The driver opens the transaction with the first statement. SHOW does that and takes no snapshot yet.
+            await own.execute(text("SHOW transaction_isolation"))
             driver, identity = await self._pinned_driver(own), {}
             entries = await _team_inputs(own, preset_id, NATIVE_INPUT_ROWS, identity=identity)
+            # Look at the transaction first: the query for the isolation would open a new one.
+            pinned = await self._pinned_driver(own) is driver and driver.is_in_transaction()
             isolation = await own.scalar(text("SELECT current_setting('transaction_isolation')"))
-            if (await self._pinned_driver(own) is not driver or not driver.is_in_transaction()
-                    or isolation != "repeatable read"):
+            if not pinned or isolation != "repeatable read":
                 raise _IncoherentRead("the observation was not pinned to one read transaction")
             return {entry[0]: entry for entry in entries}, identity
 

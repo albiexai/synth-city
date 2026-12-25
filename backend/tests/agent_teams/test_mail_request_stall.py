@@ -1300,7 +1300,19 @@ async def test_a_postgresql_snapshot_is_one_committed_state_and_leaves_the_calle
 
     # Without the isolation each query has a snapshot of its own. The read refuses to certify them.
     connection = AsyncSession.connection
-    monkeypatch.setattr(AsyncSession, "connection", lambda self, **_: connection(self))
+    with monkeypatch.context() as without_isolation:
+        without_isolation.setattr(AsyncSession, "connection", lambda self, **_: connection(self))
+        with pytest.raises(ValueError):
+            await service._coherent_snapshot(db, team.id, **scoped)
+
+    async def end_the_transaction(session, *args, **kwargs):
+        result = await original(session, *args, **kwargs)
+        await (await service._pinned_driver(session)).execute(
+            "ROLLBACK; SET default_transaction_isolation TO 'repeatable read'")
+        return result
+
+    # The same when the transaction ended early, also on a server that has this isolation as its default.
+    monkeypatch.setattr(activity, "_team_inputs", end_the_transaction)
     with pytest.raises(ValueError):
         await service._coherent_snapshot(db, team.id, **scoped)
     assert db.bind.pool.checkedout() == 1
