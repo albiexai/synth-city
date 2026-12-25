@@ -1,0 +1,199 @@
+"""Take the owner's messages from a channel into the queue of their Supervisor (v4.7, #2749).
+
+Each call is one transaction under the policy lock. The channel confirms receipt only after the call has returned.
+"""
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timedelta
+from typing import Literal
+
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+
+from app.models.database import ConversationConfirmation, ConversationLink, ConversationMessage
+from app.services.conversation import limits, signals
+from app.services.conversation.links import is_code_text, redeem_code, users_supervisors
+from app.services.conversation.notices import notify
+from app.services.conversation.outbound import lock_transaction
+from app.services.conversation.states import move
+from app.services.conversation.store import add_message
+
+IntakeResult = Literal["stored", "repeated", "linked", "ignored"]
+Change = Literal["edited", "deleted"]
+
+
+@dataclass(frozen=True)
+class InboundEvent:
+    """A message as the channel names it. For an edit or a deletion: the id and time of the original."""
+
+    channel: str
+    account_key: str
+    chat_key: str
+    sender_key: str
+    sender_alt_key: str | None
+    external_message_id: str
+    sent_at: datetime  # the channel's time, UTC without a zone
+    content_kind: str
+    entry_method: str
+    text: str | None = field(repr=False)  # of an edit: the new text, when the channel gives it
+    forwarded: bool = False
+    edited: bool = False
+
+
+@asynccontextmanager
+async def _transaction(db: AsyncSession) -> AsyncIterator[None]:
+    """Commit, or keep nothing: a caller that catches the error cannot commit a half."""
+    await lock_transaction(db)
+    try:
+        yield
+        await db.commit()
+    except BaseException:
+        await db.rollback()
+        raise
+
+
+def _with_clock_rule(event: InboundEvent, now: datetime) -> InboundEvent:
+    return replace(event, sent_at=now) if event.sent_at > now + limits.CLOCK_AHEAD_ACCEPTED else event
+
+
+def _too_old(event: InboundEvent, now: datetime) -> bool:
+    return event.sent_at + limits.MESSAGE_EXPIRY <= now
+
+
+def _chat(event: InboundEvent) -> dict[str, str]:
+    return {"channel": event.channel, "account_key": event.account_key, "chat_key": event.chat_key}
+
+
+async def _known(db: AsyncSession, event: InboundEvent) -> ConversationMessage | None:
+    return await db.scalar(select(ConversationMessage).filter_by(
+        **_chat(event), external_message_id=event.external_message_id).execution_options(populate_existing=True))
+
+
+async def _link_of_sender(db: AsyncSession, event: InboundEvent) -> ConversationLink | None:
+    """The live link of this chat, if this person made it. A channel can name the same person by either id."""
+    link = await db.scalar(select(ConversationLink).filter_by(**_chat(event)).where(
+        ConversationLink.removed_at.is_(None)))
+    if link is None:
+        return None
+    names = {link.sender_key, link.sender_alt_key} & {event.sender_key, event.sender_alt_key}
+    return link if any(names) else None
+
+
+async def _works(db: AsyncSession, link: ConversationLink | None) -> bool:
+    return link is not None and link.actor_id in await users_supervisors(db, link.owner_user_id)
+
+
+async def _cancel_passed_requests(db: AsyncSession, link: ConversationLink, sent_at: datetime, now: datetime) -> None:
+    """A message that arrives late, but was sent between a request and its "yes", takes the "yes" back.
+
+    Times count in whole seconds. The same second is in between.
+    """
+    request, answer, confirmation = aliased(ConversationMessage), aliased(ConversationMessage), ConversationConfirmation
+    answered = (await db.execute(
+        select(confirmation.id, confirmation.state, confirmation.fully_sent_at, answer.sent_at)
+        .join(request, request.id == confirmation.message_id)
+        .join(answer, answer.id == confirmation.answer_message_id)
+        .where(request.link_id == link.id, confirmation.state.in_(("reserved", "confirmed"))))).all()
+    for number, state, asked_at, yes_at in answered:
+        if asked_at.replace(microsecond=0) <= sent_at.replace(microsecond=0) <= yes_at.replace(microsecond=0):
+            await move(db, confirmation, number, from_=state, to="cancelled", reason="late_message", now=now)
+
+
+async def _store(
+    db: AsyncSession, link: ConversationLink, event: InboundEvent, *, state: str, reason: str | None = None,
+    kind: str = "text", now: datetime,
+) -> ConversationMessage:
+    """Only a message that waits keeps its text. The others count as a message in between."""
+    message = await add_message(
+        db, link, direction="in", speaker="owner", kind=kind, state=state, state_reason=reason, now=now,
+        body=event.text if state == "waiting" else None, content_kind=event.content_kind,
+        entry_method=event.entry_method, external_message_id=event.external_message_id, sent_at=event.sent_at,
+        received_at=now, expires_at=event.sent_at + limits.MESSAGE_EXPIRY, forwarded=event.forwarded,
+        edited=event.edited)
+    await _cancel_passed_requests(db, link, event.sent_at, now)
+    return message
+
+
+async def _refusal(db: AsyncSession, link: ConversationLink, event: InboundEvent, now: datetime) -> str | None:
+    if event.content_kind != "text" or not (event.text or "").strip():
+        return "not_text"
+    if event.forwarded:
+        return "forwarded"
+    if len(event.text) > limits.MESSAGE_MAX_CHARS:
+        return "too_long"
+    table = ConversationMessage
+    count = select(func.count()).select_from(table).where(table.direction == "in")
+    # Only an accepted message has a body, so refused ones do not keep the chat blocked.
+    accepted = count.where(table.link_id == link.id, table.body.is_not(None))
+    for window, most in ((timedelta(minutes=1), limits.MESSAGES_PER_LINK_PER_MINUTE),
+                         (timedelta(hours=1), limits.MESSAGES_PER_LINK_PER_HOUR)):
+        if await db.scalar(accepted.where(table.created_at > now - window)) >= most:
+            return "rate"
+    waiting = count.where(table.actor_id == link.actor_id, table.state == "waiting", table.expires_at > now)
+    return "queue_full" if await db.scalar(waiting) >= limits.WAITING_MESSAGES_PER_SUPERVISOR else None
+
+
+async def _receive(db: AsyncSession, event: InboundEvent, now: datetime) -> tuple[IntakeResult, int | None]:
+    if await _known(db, event) is not None:
+        return "repeated", None
+    link = await _link_of_sender(db, event)
+    if is_code_text(event.text or ""):
+        if await redeem_code(db, **asdict(event), now=now) is not None:
+            return "linked", None
+        if not await _works(db, link):
+            return "ignored", None
+        message = await _store(db, link, event, kind="link_code", state="failed", reason="link_code", now=now)
+        await notify(db, message, "code_not_sent", now=now)
+    elif link is None:
+        return "ignored", None
+    elif reason := await _refusal(db, link, event, now):
+        message = await _store(db, link, event, state="failed", reason=reason, now=now)
+        await notify(db, message, "not_text" if reason == "forwarded" else reason, now=now)
+    elif _too_old(event, now):
+        await notify(db, await _store(db, link, event, state="expired", now=now), "expired", now=now)
+    else:
+        await _store(db, link, event, state="waiting", now=now)
+    return "stored", link.actor_id
+
+
+async def receive(db: AsyncSession, event: InboundEvent, *, now: datetime) -> IntakeResult:
+    """Store one message and commit. When it raises, nothing is stored and the channel must send it again."""
+    async with _transaction(db):
+        result, actor_id = await _receive(db, _with_clock_rule(event, now), now)
+    if actor_id is not None:
+        signals.wake_worker(actor_id)
+    return result
+
+
+async def _change(db: AsyncSession, event: InboundEvent, change: Change, now: datetime) -> int | None:
+    message, link = await _known(db, event), await _link_of_sender(db, event)
+    actor_id = None
+    if message is None:
+        if link is not None:  # the original can still arrive: then it is a repeat, and nobody carries it out
+            message, actor_id = await _store(db, link, event, state="failed", reason=change, now=now), link.actor_id
+            if not _too_old(event, now):
+                await notify(db, message, change, now=now)
+    elif message.state == "waiting":
+        actor_id = message.actor_id
+        await move(db, ConversationMessage, message.id, from_="waiting", to="failed", reason=change, now=now)
+        await notify(db, message, change, now=now)
+    elif message.state == "delivering" and message.cancel_requested_at is None:
+        actor_id = message.actor_id
+        await db.execute(update(ConversationMessage).where(ConversationMessage.id == message.id).values(
+            cancel_requested_at=now, cancel_reason=change))
+    if event.edited and is_code_text(event.text or ""):
+        await redeem_code(db, **asdict(event), now=now)  # an edited code never links, but it can be cancelled
+        if await _works(db, link):
+            await notify(db, message, "code_not_sent", now=now)
+    return actor_id
+
+
+async def changed(db: AsyncSession, event: InboundEvent, *, change: Change, now: datetime) -> None:
+    """The owner edited or deleted a message. It is cancelled when its delivery has not ended. Then commit."""
+    event = replace(_with_clock_rule(event, now), edited=change == "edited")
+    async with _transaction(db):
+        actor_id = await _change(db, event, change, now)
+    if actor_id is not None:
+        signals.wake_worker(actor_id)

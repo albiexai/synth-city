@@ -34,7 +34,7 @@ from app.services import access_revocation, decision_wait_service as decision_wa
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import ActorCredential, ActorSendScopeError, agent_mail_service, is_browser_actor
 from app.services.sqlite_busy_retry import retry_when_busy
-from app.services.supervisor_ownership import lock_owned_actor, teams_acting
+from app.services.supervisor_ownership import teams_acting
 from app.services.team_directors_service import (
     BROWSER_ACTOR_CAPACITY_RETIREMENT,
     BROWSER_ACTOR_LIVE_LIMIT,
@@ -671,12 +671,21 @@ class ExternalAgentMailService:
             status = await read()
         return status
 
+    async def _lock_request(self, db: AsyncSession, root_id: int, credential: ActorCredential) -> MailMessage:
+        """The last lock before an acknowledgement. Without required sign-in this is only a read, as in v4.6."""
+        if not required_signin():
+            return await db.get(MailMessage, root_id)
+        root = await db.get(MailMessage, root_id, populate_existing=True, with_for_update=True)
+        await agent_mail_service.require_live_session(db, credential)
+        return root
+
     async def acknowledge_external_request(
         self,
         db: AsyncSession,
         actor: MailExternalActor,
         message_id: int,
     ) -> ExternalAgentMailRequestStatus:
+        credential = ActorCredential.of(actor)
         root = await db.get(MailMessage, message_id)
         if root is None:
             raise ValueError("Message not found")
@@ -686,8 +695,9 @@ class ExternalAgentMailService:
             raise ValueError("Message is not a request")
         try:
             if root.request_status == "answered":
-                await lock_owned_actor(db, actor.id)
+                await agent_mail_service.lock_actor_credential(db, actor.id, credential)
                 await self.thread(db, actor, message_id)
+                root = await self._lock_request(db, message_id, credential)
                 root.request_status = "acknowledged"
                 await db.commit()
             return await self.request_status(db, actor, message_id)
@@ -705,9 +715,10 @@ class ExternalAgentMailService:
         from app.services.agent_team_supervisor_service import is_supervisor_message
 
         # Apply the same actor access gate before any request state change.
-        await lock_owned_actor(db, actor.id)
+        credential = ActorCredential.of(actor)
+        await agent_mail_service.lock_actor_credential(db, actor.id, credential)
         thread = await self.thread(db, actor, message_id)
-        root = await db.get(MailMessage, thread.root.id)
+        root = await self._lock_request(db, thread.root.id, credential)
         if root.kind not in {"context_request", "handoff"}:
             raise ValueError("Message is not a request")
         # A Supervisor finish request needs a lesson reply. A receipt acknowledgement

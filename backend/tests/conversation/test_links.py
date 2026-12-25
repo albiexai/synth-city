@@ -249,6 +249,17 @@ async def test_code_in_a_linked_chat_is_cancelled(factory, columns, attempts_of)
     assert await live(factory) == [("D1", ACTOR)]
 
 
+async def test_code_in_an_edit_of_a_known_message_is_cancelled(factory):
+    """An edit has the id of its original. The same id without an edit is a repeat and changes nothing."""
+    assert await send(factory, await new_code(factory))
+    code, attempts = await new_code(factory), len(links._attempts)
+    for edited, cancelled_at in ((False, None), (True, NOW)):
+        assert await send(factory, code, edited=edited) is None
+        assert (await rows(factory, ConversationLinkCode))[-1].cancelled_at == cancelled_at
+    assert len(links._attempts) == attempts and len(await rows(factory, ConversationMessage)) == 1
+    assert await live(factory) == [("D1", ACTOR)]
+
+
 async def test_cancelling_belongs_to_the_callers_transaction(factory):
     assert await send(factory, await new_code(factory))
     code = await new_code(factory)
