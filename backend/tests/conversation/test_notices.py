@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models.database import ConversationLink, ConversationMessage
-from app.services.conversation import notices, store
+from app.services.conversation import notices, outbound, store
 from app.services.conversation.limits import MESSAGE_EXPIRY
 from tests.conversation.conftest import NOW
 
@@ -50,7 +50,7 @@ async def test_two_notifiers_tell_once(sessions, monkeypatch):
     """The second one arrives while the first has read the reasons and not yet written its own."""
     message = await receive(sessions)
     first_has_read, second_is_there, go = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    lock, enqueue = notices.serialize_policy_write, notices.enqueue
+    lock, enqueue = outbound.serialize_policy_write, notices.enqueue
 
     async def asks_for_the_lock(db):
         if first_has_read.is_set():
@@ -62,7 +62,7 @@ async def test_two_notifiers_tell_once(sessions, monkeypatch):
         await go.wait()
         return await enqueue(*args, **kwargs)
 
-    monkeypatch.setattr(notices, "serialize_policy_write", asks_for_the_lock)
+    monkeypatch.setattr(outbound, "serialize_policy_write", asks_for_the_lock)
     monkeypatch.setattr(notices, "enqueue", after_the_read)
     async with asyncio.timeout(20):
         notifiers = [asyncio.create_task(tell(sessions, message, "typing"))]

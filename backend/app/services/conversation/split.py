@@ -5,7 +5,9 @@ from app.services.conversation.limits import PART_MAX_CHARS
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _LONGEST_MARK = "(999/999)"
-_FENCE_LINE_MAX_CHARS = 200  # of a line that a part adds. A longer opening line is repeated as its marks only.
+# Of a line that a part adds: two of them must leave room for text. A longer opening line is repeated as its marks only.
+# Longer marks are plain text: no part closes or repeats them. The channel can then show the code as text.
+_FENCE_LINE_MAX_CHARS = 1_000
 # The best place first: after blank lines, after a line, after a space.
 _PLACES = tuple(re.compile(pattern) for pattern in (r"\n(?:[ \t\r]*\n)+", r"\n", r"\s"))
 
@@ -18,13 +20,14 @@ def _open_fence(text: str) -> tuple[str, str] | None:
             continue
         marks, rest = match.groups()
         if opened is None:
-            if marks[0] == "~" or "`" not in rest:  # otherwise it is code inside a line
+            # With a backtick in the rest, it is code inside a line.
+            if len(marks) <= _FENCE_LINE_MAX_CHARS and (marks[0] == "~" or "`" not in rest):
                 opened = (line, marks)
         elif marks.startswith(opened[1]) and not rest.strip():
             opened = None
     if opened is None:
         return None
-    line, marks = opened[0], opened[1][:_FENCE_LINE_MAX_CHARS]
+    line, marks = opened
     return (line if len(line) <= _FENCE_LINE_MAX_CHARS else marks), marks
 
 
@@ -33,7 +36,7 @@ def part_text(body: str, start: int, end: int, mark: str) -> str:
     text = body[start:end]
     if before := _open_fence(body[:start]):
         text = f"{before[0]}\n{text}"
-    if after := _open_fence(body[:end]):
+    if after := _open_fence(text):
         text += after[1] if text.endswith("\n") else f"\n{after[1]}"
     return f"{mark}\n{text}"
 
