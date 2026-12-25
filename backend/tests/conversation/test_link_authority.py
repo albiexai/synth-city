@@ -3,7 +3,7 @@ from datetime import timedelta
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, event, select, update
+from sqlalchemy import delete, event, select, text, update
 
 from app.models.database import (
     AgentTeamPreset, ConversationConfirmation, ConversationLink, ConversationLinkCode, ConversationMessage,
@@ -62,6 +62,8 @@ async def factory(sessions):
         db.add(TeamGithubScope(id=1, preset_id=2, repo_owner="o", repo_name="r", repo_path="/r"))
         for chat in (1, 2, OTHER_LINK):
             await fill(db, chat)
+        if db.get_bind().dialect.name == "postgresql":  # its counter does not know the fixed ids
+            await db.execute(text("SELECT setval(pg_get_serial_sequence('conversation_links', 'id'), 10)"))
     yield sessions
     links._attempts.clear()
 
