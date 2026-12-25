@@ -281,11 +281,47 @@ async def test_rename_opens_a_finding(store):
     [(state, detail)] = await next_hour()
     assert state == "open" and "another repository" in detail
     assert [state for state, _ in await next_hour()] == ["open"]
+    github.rename(9, "Third/Name")  # the second repository moves too: the finding names where the name leads
+    [(state, detail)] = await next_hour()
+    assert "Third/Name" in detail
+    await _refresh(store, github)  # no name is due
+    assert await _findings(store) == [(state, detail)]
 
     async with store.begin() as db:
         await db.execute(update(TeamGithubScope).values(repo_owner="New", repo_name="Name"))
     await _refresh(store, github, limit=0)  # closing it needs no request
     assert [state for state, _ in await _findings(store)] == ["resolved"]
+
+
+async def test_a_conflict_finding_that_was_not_written_opens_in_a_later_round(store, monkeypatch):
+    """#2984: the conflict is stored before its finding, so a failed write must not lose the report."""
+    await _item(store)
+    github = GitHub(names={"acme/app": 1})
+    await _refresh(store, github)
+    github.rename(1, "new/name")
+    github.create(9, "acme/app")
+    stage = operations_health_service._stage_finding
+
+    async def fail(db, **finding):
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr(operations_health_service, "_stage_finding", fail)
+    await _an_hour_later(store)
+    await _refresh(store, github)
+    assert await _findings(store) == []
+    monkeypatch.setattr(operations_health_service, "_stage_finding", stage)
+    await _refresh(store, github)  # no name is due
+    [(state, detail)] = await _findings(store)
+    assert state == "open" and "another repository" in detail
+
+    async with store.begin() as db:  # as a person does
+        await db.execute(update(OperationsFinding).values(status="resolved"))
+    await _refresh(store, github)
+    assert [state for state, _ in await _findings(store)] == ["resolved"]
+    await _item(store, number=41)  # a scope that someone adds later is affected too
+    await _refresh(store, github)
+    await _refresh(store, github)
+    assert sorted(state for state, _ in await _findings(store)) == ["open", "resolved"]
 
 
 async def test_names_are_asked_in_turn(store):
