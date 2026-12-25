@@ -169,6 +169,22 @@ def test_old_waiting_mark_holds_until_done(factory):
     assert "#14 waits for #9" in factory.text
 
 
+@pytest.mark.parametrize("ended_at, expected", [
+    ("2026-11-01 00:00:00", (1, {12: ("Waiting for #11", False)})),
+    ("2026-12-02 00:00:00", (0, {})),  # the list is older than the departure, so the poll admits nothing
+], ids=["returned", "stale-list"])
+def test_a_deferred_issue_that_returns_is_judged(factory, ended_at, expected):
+    """The poll admits it again as a new item, so a link can hold it although a cancelled item exists."""
+    github = FakeGithub({"o/r": {11: [], 12: [11]}}, ready={"o/r": {12}})
+    departure = ("factory_audit_events", dict(
+        id=1, occurred_at=ended_at, recorded_at=ended_at, event_kind="stopped_work_item_ended",
+        source="github_end_stopped_item_service.end_stopped_item", record_kind="observed", actor_kind="system",
+        item_id=12, action_outcome="applied", after_values=json.dumps({"outcome": "deferred"})))
+    code, report = factory(github, TEAM, SCOPE,
+                           pending(12, dispatch_status="cancelled", github_updated_at=ended_at), departure)
+    assert (code, held(report)) == expected
+
+
 def test_pending_file_move_is_refused(v461_schema, tmp_path):  # noqa: F811
     """A current database does not prove that nothing is left to move; the import of the application would move it."""
     database, home = tmp_path / "synth_city.db", tmp_path / "home"
