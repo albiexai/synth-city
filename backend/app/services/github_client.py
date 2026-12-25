@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
 import json
 from dataclasses import dataclass
@@ -818,9 +818,9 @@ class GithubClient:
         return tuple(self._git_sha(parent.get("sha"), "commit parent") for parent in parents)
 
     async def is_commit_ancestor(
-        self, owner: str, repo: str, ancestor: str, descendant: str, *, token: str,
+        self, owner: str, repo: str, ancestor: str, descendant: str, *, token: str | None = None,
     ) -> bool:
-        """Prove ancestry from an exact, bounded comparison response."""
+        """Prove ancestry from an exact, bounded comparison response. GitHub answers with its own spelling of a name."""
         ancestor = self._git_sha(ancestor, "ancestor request")
         descendant = self._git_sha(descendant, "descendant request")
         endpoint = f"/repos/{owner}/{repo}/compare/{ancestor}...{descendant}"
@@ -842,7 +842,7 @@ class GithubClient:
             except ValueError:
                 raise GithubClientResponseError("GitHub comparison binding was malformed") from None
             if (binding.scheme != "https" or binding.netloc != "api.github.com"
-                    or binding.path != endpoint or binding.query or binding.fragment
+                    or binding.path.lower() != endpoint.lower() or binding.query or binding.fragment
                     or base.get("sha") != ancestor):
                 raise GithubClientResponseError("GitHub comparison identities changed")
             status = body.get("status")
@@ -968,23 +968,28 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
-    async def resolve_repository(self, owner: str, repo: str) -> tuple[int, str] | None:
+    async def resolve_repository(
+        self, owner: str, repo: str, *, token: str | None = None, before_request: Callable[[], None] = lambda: None,
+    ) -> tuple[int, str] | None:
         """The number and the current name of the repository, or ``None`` when GitHub does not show one.
 
         GitHub redirects an old name to the number. Every other address is refused, because the token goes along.
+        ``before_request`` runs before each of the one or two requests, and can refuse it with an error.
         """
         if not is_repository_name(f"{owner}/{repo}"):
             raise ValueError("Invalid repository name")
         client = self._client()
         endpoint, number = f"/repos/{owner}/{repo}", None
         try:
-            response = await client.get(endpoint, headers=self._headers(), follow_redirects=False)
+            before_request()
+            response = await client.get(endpoint, headers=self._headers(token), follow_redirects=False)
             if response.is_redirect:
                 target = _REPOSITORY_BY_NUMBER_RE.fullmatch(response.headers.get("location", ""))
                 if target is None:
                     raise GithubClientResponseError("Unsafe GitHub repository redirect")
                 endpoint, number = target[1], int(target[2])
-                response = await client.get(endpoint, headers=self._headers(), follow_redirects=False)
+                before_request()
+                response = await client.get(endpoint, headers=self._headers(token), follow_redirects=False)
             if response.status_code == 404:
                 return None
             github_rate_limit_service.raise_for_status(response)

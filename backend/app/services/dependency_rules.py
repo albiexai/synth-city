@@ -26,6 +26,11 @@ HoldReason = Literal[
     "blocked",  # an undone blocker, by rule 2 or an open issue under rule 5
 ]
 Rule = Literal["2", "2a", "3", "4", "5"]
+# Why a merge or a repository is not known. ``None`` with an undone reason: not asked yet, or a record is missing.
+Unproven = Literal[
+    "unreadable",  # the factory could not read it on GitHub
+    "too_many_requests",  # the check needs more requests than one round allows
+]
 
 
 @dataclass(frozen=True)
@@ -46,6 +51,8 @@ class BlockerFacts:
     contained: bool | None  # is the merge commit in the head of the target; None: not known
     repository_unresolved: bool  # records with this number exist under an unresolved name
     link_unverified: bool = False  # each unresolved one is merged, but no exact record links it to the issue
+    repository_id: int | None = None  # the current number, for a blocker that came without one
+    unproven: Unproven | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +64,7 @@ class BlockerResult:
     rule: Rule
     required_sha: str | None  # the merge that the prepared workspace must contain
     link_unverified: bool = False  # why the merge is not proven: no verified link from the issue to a pull request
+    unproven: Unproven | None = None  # why it is not proven: what the last round could not read
 
 
 @dataclass(frozen=True)
@@ -114,14 +122,15 @@ class Evaluation:
         return Hold(min(reasons, key=get_args(HoldReason).index), blockers) if reasons else None
 
 
-def _same_repository(blocker: Blocker, target: BaseTarget) -> bool | None:
+def _same_repository(blocker: Blocker, facts: BlockerFacts, target: BaseTarget) -> bool | None:
     """Compare GitHub's numbers, or the names when a number is missing. ``None``: two names, perhaps one repository."""
-    if blocker.repository_id is not None and target.repository_id is not None:
-        return blocker.repository_id == target.repository_id
+    number = facts.repository_id if blocker.repository_id is None else blocker.repository_id
+    if number is not None and target.repository_id is not None:
+        return number == target.repository_id
     return True if blocker.repository == target.repository.lower() else None
 
 
-def _judge(blocker: Blocker, facts: BlockerFacts, target: BaseTarget) -> tuple[Rule, HoldReason | None, str | None]:
+def judge(blocker: Blocker, facts: BlockerFacts, target: BaseTarget) -> tuple[Rule, HoldReason | None, str | None]:
     """The first rule that applies, the reason when the blocker is not done, and the merge that the item needs."""
     closed_as = blocker.state_reason if blocker.state == "closed" else None
     if blocker.state == "open" and blocker.state_reason == "REOPENED" and facts.delivery != "none":
@@ -132,7 +141,7 @@ def _judge(blocker: Blocker, facts: BlockerFacts, target: BaseTarget) -> tuple[R
         return "5", "blocker_cancelled", None
     # A superseded end names one merged part. It does not say that the whole issue is done.
     if facts.delivery == "merged" or (facts.delivery == "superseded" and closed_as == "COMPLETED"):
-        same_repository = _same_repository(blocker, target)
+        same_repository = _same_repository(blocker, facts, target)
         if same_repository is None:
             return "3", "repository_unresolved", None
         if not same_repository:
@@ -161,9 +170,10 @@ def evaluate(
     results = []
     for blocker, from_mark in (*((link, False) for link in links.blockers), *(((mark, True),) if mark else ())):
         known = facts[blocker.repository, blocker.number]
-        rule, reason, sha = _judge(blocker, known, target)
+        rule, reason, sha = judge(blocker, known, target)
         results.append(BlockerResult(blocker, from_mark, reason is None, reason, rule, sha,
-                                     reason == "merge_unproven" and known.link_unverified))
+                                     reason == "merge_unproven" and known.link_unverified,
+                                     known.unproven if reason in ("merge_unproven", "repository_unresolved") else None))
     return Evaluation(issue, target, started, links, mark_event_id, tuple(results), observed_at)
 
 
