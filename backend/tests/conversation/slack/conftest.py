@@ -1,10 +1,12 @@
-"""A Slack on this machine: the Web API over HTTP. Every token and id is invented."""
+"""A Slack on this machine: the Web API over HTTP, and the socket. Every token and id is invented."""
 import asyncio
 import json
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qsl
 
 import pytest_asyncio
+from websockets.asyncio.server import serve
+from websockets.protocol import State
 
 from app.services.conversation.slack.client import SlackClient
 
@@ -14,11 +16,15 @@ ADDRESS = "wss://wss-primary.slack.com/link/?ticket=invented-ticket"
 
 class FakeSlack:
     def __init__(self):
+        self.app_id = "A1"
         self.answers = {
             "auth.test": {"ok": True, "team_id": "T1", "user_id": "UBOT", "bot_id": "B1"},
             "apps.connections.open": {"ok": True, "url": ADDRESS},
         }  # a body, or (status, headers, body), or a list of them in order, or None: never an answer
         self.calls: list[tuple[str, str, dict]] = []
+        self.opened: asyncio.Queue = asyncio.Queue()
+        self.open_before: list[int] = []  # at each new connection, the number of older ones still open
+        self._connections: list = []
 
     async def _api(self, reader, writer):
         try:
@@ -39,10 +45,20 @@ class FakeSlack:
         finally:
             writer.close()
 
+    async def _socket(self, connection):
+        self.open_before.append(sum(other.state is State.OPEN for other in self._connections))
+        self._connections.append(connection)
+        connection.acks = asyncio.Queue()
+        await connection.send(json.dumps({"type": "hello", "connection_info": {"app_id": self.app_id}}))
+        self.opened.put_nowait(connection)
+        async for frame in connection:
+            connection.acks.put_nowait(json.loads(frame)["envelope_id"])
+
     @asynccontextmanager
     async def running(self):
-        async with await asyncio.start_server(self._api, "127.0.0.1", 0) as api:
+        async with await asyncio.start_server(self._api, "127.0.0.1", 0) as api, serve(self._socket, "127.0.0.1", 0) as socket:
             self.api_url = f"http://127.0.0.1:{api.sockets[0].getsockname()[1]}/api"
+            self.socket_url = f"ws://127.0.0.1:{socket.sockets[0].getsockname()[1]}/link"
             yield self
 
     def client(self) -> SlackClient:
