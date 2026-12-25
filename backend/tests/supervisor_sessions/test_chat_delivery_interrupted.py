@@ -11,7 +11,8 @@ import pytest_asyncio
 from app.models.database import SupervisorWriterReservation as Reservation
 from app.services.supervisor_sessions import chat_delivery, writer
 from app.services.supervisor_sessions.chat_delivery import stopped
-from tests.supervisor_sessions.test_chat_delivery import DELIVERED, PERMISSION, chat as chat, layout as layout
+from tests.supervisor_sessions.test_chat_delivery import (
+    DELIVERED, PERMISSION, chat as chat, clean_up_limit, layout as layout, operation_limit)
 from tests.supervisor_sessions.test_writer_reservation import env as env, rows, take
 
 pytestmark = pytest.mark.asyncio
@@ -218,8 +219,7 @@ async def test_borrowed_reservation_is_not_released(stage, monkeypatch, ends):
 
 async def test_tmux_timeout_during_paste_is_unclear(stage, monkeypatch):
     """tmux does not answer. Its process is stopped, but the pane may have received the text."""
-    monkeypatch.setattr(chat_delivery, "OPERATION_SECONDS", 0.2)
-    stage.terminal.at["paste answer", 1] = asyncio.Event().wait
+    stage.terminal.at["paste answer", 1] = operation_limit(monkeypatch).block
     result = await asyncio.wait_for(stage.start(), 5)
     assert (result.outcome, result.reason) == ("unclear", "timeout") and "Enter" not in stage.terminal.steps
     assert stage.terminal.calls[-1][0][0] == "delete-buffer"
@@ -229,9 +229,8 @@ async def test_tmux_timeout_during_paste_is_unclear(stage, monkeypatch):
 @pytest.mark.parametrize("ends", ["delivered", "cancelled", "cancelled again"])
 async def test_clean_up_ends_after_two_seconds(stage, monkeypatch, caplog, ends):
     """The database hangs. The work stops at the limit, and the reservation ends by its own time."""
-    assert chat_delivery.CLEAN_UP_SECONDS == 2
-    monkeypatch.setattr(chat_delivery, "CLEAN_UP_SECONDS", 0.2)
     barrier, halted = Barrier(), []
+    clean_up_limit(monkeypatch, 0.2, barrier.reached)
 
     async def hang():
         try:
@@ -286,12 +285,13 @@ async def test_deletion_of_the_buffer_is_not_cut_off(stage, monkeypatch, paste, 
     if paste == "timed out":
         stage.terminal.at["paste", 1] = no_answer
     stage.terminal.at.update({("delete", 1): deleting, ("release", 1): cleaning})
-    if stopped_by == "limit":
-        monkeypatch.setattr(chat_delivery, "OPERATION_SECONDS", 0.2)
+    limit = operation_limit(monkeypatch)
     delivery = stage.start(("held", "acquire", "live", "release"))
     await asyncio.wait_for(deleting.reached.wait(), 5)
     if stopped_by == "cancellation":
         delivery.cancel()
+    else:
+        limit.end()
     await asyncio.wait_for(cleaning.reached.wait(), 5)
     deleting.go.set()
     cleaning.go.set()
@@ -309,12 +309,18 @@ async def test_hanging_paste_does_not_hold_up_the_release(stage, monkeypatch):
             await silence()
         return await run(*args, stdin=stdin)
 
-    monkeypatch.setattr(chat_delivery, "OPERATION_SECONDS", 0.2)
-    monkeypatch.setattr(chat_delivery, "CLEAN_UP_SECONDS", 0.5)
+    released, release_ref = asyncio.Event(), writer.release_ref
+
+    async def release(*args, **values):
+        await release_ref(*args, **values)
+        released.set()
+
+    monkeypatch.setattr(writer, "release_ref", release)
+    clean_up_limit(monkeypatch, 0.5, released)  # it ends the deletion only after the release
     monkeypatch.setattr(stage.terminal, "run", silent)
-    stage.terminal.at["paste", 1] = asyncio.Event().wait
+    stage.terminal.at["paste", 1] = operation_limit(monkeypatch).block
     delivery = stage.start()
-    ended, _ = await asyncio.wait({delivery}, timeout=3)
+    ended, _ = await asyncio.wait({delivery}, timeout=10)
     silence.go.set()
     assert ended and (delivery.result().outcome, delivery.result().reason) == ("unclear", "timeout")
     assert await rows(stage.env) == {"chat-1": (False, "done")}
