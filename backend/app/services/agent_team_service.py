@@ -575,6 +575,7 @@ class AgentTeamService:
             raise TeamDeletionConflictError(blockers)
 
     async def _delete_quiescent_preset(self, db: AsyncSession, preset: AgentTeamPreset) -> None:
+        from app.services.conversation.authority import cancel_for
         from app.services.operations_health_service import resolve_uncovered_notices
 
         preset_id = preset.id
@@ -598,6 +599,8 @@ class AgentTeamService:
         await db.execute(delete(AgentTeamSlot).where(AgentTeamSlot.preset_id == preset_id))
         await db.execute(delete(TeamDirector).where(TeamDirector.preset_id == preset_id))
         await resolve_uncovered_notices(db, preset_id)
+        if preset.supervisor_actor_id is not None:
+            await cancel_for(db, actor_id=preset.supervisor_actor_id, reason="team_lost", now=datetime.utcnow())
         await db.delete(preset)
         await db.commit()
 
