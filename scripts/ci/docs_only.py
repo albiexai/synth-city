@@ -20,7 +20,7 @@ MAX_FILES = 3000  # GitHub lists at most 3000 files for a pull request
 def is_non_product_path(path: object) -> bool:
     # Markdown elsewhere can be application content, so only docs/ and the root count.
     return isinstance(path, str) and (
-        path.startswith(("docs/", "clients/mobile/", "clients/synth/"))
+        path.startswith(("docs/", "clients/mobile/", "clients/synth/", "clients/whatsapp/"))
         or ("/" not in path and path.endswith(".md"))
     )
 
@@ -80,7 +80,7 @@ def main() -> None:
     if not run_suites and os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
             stream.write(
-                f"{message} Every changed path is under docs/, clients/mobile/, or clients/synth/, or is root Markdown.\n"
+                f"{message} Every changed path is under docs/ or a standalone client folder, or is root Markdown.\n"
             )
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
         stream.write(f"run_suites={'true' if run_suites else 'false'}\n")

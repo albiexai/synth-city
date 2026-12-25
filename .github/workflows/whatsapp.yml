@@ -27,8 +27,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/whatsapp/go.mod
-          # The module has no go.sum yet.
-          cache: false
+          cache-dependency-path: clients/whatsapp/go.sum
       - run: go vet ./...
       - run: go test -race -count=1 ./...
-      - run: CGO_ENABLED=0 go build ./cmd/synth-whatsapp
+      - run: CGO_ENABLED=0 go build ./...
