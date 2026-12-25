@@ -52,7 +52,7 @@ async def campaign_team(store, *repos):
         campaign = Campaign(preset_id=team.id, team_context_key=await audit.context_key_for(db, "team", team.id),
                             selector="milestone:current", started_at=START)
         scopes = {repo: TeamGithubScope(preset_id=team.id, repo_owner="acme", repo_name=repo,
-                                        repo_path=f"/fake/{repo}", enabled=True) for repo in repos}
+                                        repo_path=f"/fake/{repo}", enabled=True, created_at=START) for repo in repos}
         db.add_all([campaign, *scopes.values()])
         await db.commit()
         return SimpleNamespace(team=team.id, campaign=campaign.id,
@@ -194,8 +194,43 @@ async def test_delivery_in_the_next_campaign_does_not_change_the_last_one(client
     assert after == before and (before["done"], before["counts"]["under_way"]) == (0, 1)
 
 
-@pytest.mark.parametrize("finish_result", [True, False], ids=["finish-result", "nothing-stored"])
-async def test_campaign_finished_before_the_upgrade_says_not_recorded(client, factory_store, finish_result):
+def finish_record(ids, *repos, total=6):
+    """What Finish stored: its counts and the repositories that the campaign had then."""
+    result = snapshots.Snapshot(
+        campaign_id=ids.campaign, selector="milestone:current", started_at=START, as_of=END,
+        calculation_version="test", recorded_coverage=[], metrics=[
+            FactoryMetricSample(name=name, counting_unit="issue", value=value)
+            for name, value in (("issues_in_scope", total), ("merged", 5))],
+        repositories=[snapshots.SnapshotRepository(repo=f"acme/{repo}", issues=None, complete=True)
+                      for repo in repos])
+    return CampaignSnapshot(campaign_id=ids.campaign, version=1, purpose=snapshots.FINAL,
+                            calculation_version="test", payload=result.model_dump(mode="json"), created_by="operator")
+
+
+@pytest.mark.parametrize("repository", ["joins", "leaves"])
+async def test_finished_campaign_keeps_its_count_when_repositories_change(client, factory_store, repository):
+    ids = await campaign_team(factory_store, "one", "two")
+    await read(factory_store, one=[1, 2, 3], two=[8, 9])
+    await change(factory_store, Campaign, ids.campaign, status="finished", finished_at=END)
+    await add(factory_store, finish_record(ids, "one", "two"))
+    async with factory_store.maker() as db:
+        if repository == "joins":
+            db.add(TeamGithubScope(preset_id=ids.team, repo_owner="acme", repo_name="later",
+                                   repo_path="/fake/later", created_at=END + timedelta(days=1)))
+        else:  # its reading goes with it
+            await db.delete(await db.get(TeamGithubScope, ids.scopes["two"]))
+        await db.commit()
+
+    campaign = (await page(client, ids))["campaign"]
+
+    expected = (5, None) if repository == "joins" else (None, "partial")
+    assert (campaign["in_scope"], campaign.get("note")) == expected
+
+
+@pytest.mark.parametrize("stored, expected", [
+    (6, (6, 5, None)), (None, (None, 5, "not_recorded")), ("nothing", (None, 1, "not_recorded")),
+], ids=["finish-result", "finish-result-without-total", "nothing-stored"])
+async def test_campaign_finished_before_the_upgrade_says_not_recorded(client, factory_store, stored, expected):
     ids = await campaign_team(factory_store, "one")
     scope = ids.scopes["one"]
     left = work(scope, 2, "cancelled")
@@ -209,21 +244,10 @@ async def test_campaign_finished_before_the_upgrade_says_not_recorded(client, fa
             after_values={"dispatch_status": "cancelled", "outcome": "deferred"})
         await db.commit()
     await change(factory_store, Campaign, ids.campaign, status="finished", finished_at=END)
-    if finish_result:
-        result = snapshots.Snapshot(
-            campaign_id=ids.campaign, selector="milestone:current", started_at=START, as_of=END,
-            calculation_version="test", recorded_coverage=[], metrics=[
-                FactoryMetricSample(name=name, counting_unit="issue", value=value)
-                for name, value in (("issues_in_scope", 6), ("merged", 5))])
-        await add(factory_store, CampaignSnapshot(
-            campaign_id=ids.campaign, version=1, purpose=snapshots.FINAL, calculation_version="test",
-            payload=result.model_dump(mode="json"), created_by="operator"))
-
+    if stored != "nothing":
+        await add(factory_store, finish_record(ids, "one", total=stored))
     body = await page(client, ids)
 
     campaign = body["campaign"]
     assert numbers(body["items"]) == [1, 2] and "not_started" not in campaign
-    if finish_result:
-        assert (campaign["in_scope"], campaign["done"], campaign.get("note")) == (6, 5, None)
-    else:
-        assert (campaign["in_scope"], campaign["done"], campaign["note"]) == (None, 1, "not_recorded")
+    assert (campaign["in_scope"], campaign["done"], campaign.get("note")) == expected
