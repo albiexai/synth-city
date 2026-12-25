@@ -1,0 +1,36 @@
+SYNTH CITY · main factory                                                                          ● Live · read 4 s ago
+v4.7  Milestone   active                                                release-team · started 23 Dec 23:49 · 9 h 30 min
+╭ Progress ────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ 15%  done   27 of 175 issues                                  No date: deliveries before the start are not separated │
+│ █████████████████▓▓▓▓▒▒▒▒▒▒▒░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ │
+│ █ 27 delivered   ▓ 5 under way   ▒ 11 queued   ░ 132 not started                                                     │
+│ 17 closed without delivery, not counted                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+┏ ▶ Under way · 5 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓ ╭ Next · 11 ───────────────────────────────────╮
+┃>B1  #2633  [SI-A5a] Terminals follow the session                    ┃ │  1  #2634  [SI-A5b] Browser Mail follows the…│
+┃     Changes asked in review · PR #2858                              ┃ │  2  #2637  [SI-A13a] Vite marks a browser on…│
+┃ B3  #2632  [SI-A4a] The one-time code: issue and redeem             ┃ │  3  #2640  [CV-R3] Screen classifier for chat│
+┃     Checks running · PR #2863                                       ┃ │  4  #2643  fix(dispatch): keep the workspace…│
+┃ B4  #2680  [DP-C3a] One partition and one membership rule           ┃ │  5  #2646  [DP-D4b2] Read and store pull out…│
+┃     Building · no PR yet                                            ┃ │  6  #2649  Show Mail recovery guidance in th…│
+┃ B2  #2695  [DP-D7b] Decide what existing items had started          ┃ │  7  #2652  Plans: leave out finished plans   │
+┃     Checks running · PR #2853                                       ┃ │  8  #2655  [DP-D7c2] Show failed unstarted r…│
+┃ B5  #2797  CI: use the test selection in the backend workflow, with…┃ │  9  #2658  [SI-C0b2] Test the least caller   │
+┃     Waiting for review · PR #2861                                   ┃ │ 10  #2661  [DP-D9] One reader                │
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛ │ 11  #2664  [SI-B2] Upgrade notes             │
+╭ Just delivered ─────────────────────────────────────────────────────╮ ╰──────────────────────────────────────────────╯
+│ 39 min  ✓ [DP-D7c] Release an unstarted reservation in one step     │ ╭ Not started · 132 ───────────────────────────╮
+│ 49 min  ✓ PostgreSQL: starting a campaign fails, because an old row…│ │ core     72  ███████████████████████████████ │
+│    1 h  ✓ [DP-C2a] One job reads campaigns, and today's page shows …│ │ general  37  ███████████████                 │
+╰─────────────────────────────────────────────────────────────────────╯ │ Other    23  █████████                       │
+                                                                        ╰──────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+↑/↓ select  Tab pane  Enter open  i issue  L agent  r reload  ? help  Esc back
