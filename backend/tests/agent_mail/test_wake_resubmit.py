@@ -180,21 +180,27 @@ async def test_replaced_pane_gets_no_enter(world, change):
         assert slept == [2]  # refused by the fresh read, before the pane is looked at
 
 
-async def test_no_start_time_no_follow_up(world):
-    world.pane.on_enter = lambda: setattr(world.pane, "start", None)  # the process can no longer be observed
+@pytest.mark.parametrize("missing", ["process start", "send time"])
+async def test_no_start_time_no_follow_up(world, monkeypatch, missing):
+    if missing == "process start":
+        world.pane.on_enter = lambda: setattr(world.pane, "start", None)  # the process can no longer be observed
+    else:
+        monkeypatch.setattr(agent_mail_service, "_send_tmux_inbox_check", lambda session, prompt: {"target": "t:0.0"})
 
     await wake(world)
 
-    assert world.scheduled == [] and world.pane.enters == 1
+    assert world.scheduled == []
 
 
-async def test_stops_after_three_checks(world):
+@pytest.mark.parametrize("command_seconds,waits", [(0, [2, 3, 9]), (3, [0, 2, 9])], ids=["quick-send", "3s-send"])
+async def test_stops_after_three_checks(world, command_seconds, waits):
+    world.pane.on_enter = lambda: setattr(world.pane, "elapsed", command_seconds)  # the wake's Enter command
     await wake(world)
     world.pane.busy = True
 
     pressed, slept = await follow_up(world)
 
-    assert pressed is False and slept == [2, 3, 9]  # 2, 5 and 14 seconds after the wake
+    assert pressed is False and slept == waits  # 2, 5 and 14 seconds after the wake's Enter command began
     assert (world.pane.captures, world.pane.enters) == (3, 1)
 
 
@@ -208,8 +214,9 @@ async def test_a_slow_check_does_not_move_the_later_ones(world):
     assert slept == [2, 0, 4]  # the checks start at 2, 6 (due at 5, the first ended at 6) and 14 seconds
 
 
-@pytest.mark.parametrize("capture_seconds,presses", [(0.5, True), (1, False)], ids=["ends-at-15", "ends-at-16"])
-async def test_no_enter_later_than_15_seconds(world, capture_seconds, presses):
+@pytest.mark.parametrize("capture_seconds,presses", [(0.49, True), (0.5, False), (0.51, False)],
+                         ids=["ends-before-15", "ends-at-15", "ends-after-15"])
+async def test_no_enter_at_or_after_15_seconds(world, capture_seconds, presses):
     await wake(world)
     world.pane.busy = True
 
