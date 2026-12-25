@@ -11,7 +11,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 
-from sqlalchemy import String, and_, cast, exists, func, literal, or_, select, update
+from sqlalchemy import ColumnElement, String, and_, cast, exists, func, literal, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -4274,9 +4274,17 @@ class GithubDispatchService:
         return receipt is not None and receipt.read_at is not None
 
     @staticmethod
+    def lease_must_end() -> ColumnElement[bool]:
+        """A stopped item, or an unstarted one whose release failed. Another pending item keeps its lease in silence."""
+        return or_(
+            GithubWorkItem.dispatch_status.in_(_RELEASABLE_STATUSES),
+            and_(GithubWorkItem.dispatch_status == "pending", GithubWorkItem.pending_reason == WORKSPACE_NOT_RELEASED),
+        )
+
+    @staticmethod
     def release_reminder_needed(scope, item) -> bool:
-        """A reminder never changes attempt or lease authority."""
-        return item.dispatch_status in _RELEASABLE_STATUSES and not (
+        """For an item of ``lease_must_end``. A reminder never changes attempt or lease authority."""
+        return not (
             scope.continuation_enabled
             and item.dispatch_status == "escalated"
             and item.escalation_reason in continuation_reasons(scope)
@@ -4302,8 +4310,7 @@ class GithubDispatchService:
             AgentTeamPreset.id == scope.preset_id))
         held = (await db.scalars(select(GithubWorkspace.id).join(
             GithubWorkItem, GithubWorkspace.leased_item_id == GithubWorkItem.id,
-        ).where(GithubWorkspace.scope_id == scope_id,
-            GithubWorkItem.dispatch_status.in_(_RELEASABLE_STATUSES),
+        ).where(GithubWorkspace.scope_id == scope_id, self.lease_must_end(),
         ).order_by(GithubWorkspace.id))).all()
         reminded = 0
         for workspace_id in held:
@@ -4314,7 +4321,7 @@ class GithubDispatchService:
             pair = (await db.execute(select(GithubWorkspace, GithubWorkItem).join(
                 GithubWorkItem, GithubWorkspace.leased_item_id == GithubWorkItem.id,
             ).where(GithubWorkspace.id == workspace_id, GithubWorkspace.scope_id == scope_id,
-                GithubWorkItem.scope_id == scope_id,
+                GithubWorkItem.scope_id == scope_id, self.lease_must_end(),
             ).execution_options(populate_existing=True))).one_or_none()
             if pair is None:
                 continue
@@ -4353,6 +4360,7 @@ class GithubDispatchService:
                 exists(select(GithubWorkItem.id).where(
                     GithubWorkItem.id == item.id, GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.dispatch_status == item.dispatch_status,
+                    GithubWorkItem.pending_reason == item.pending_reason,
                     GithubWorkItem.owner_slot_id == item.owner_slot_id,
                     GithubWorkItem.dispatch_nonce == item.dispatch_nonce,
                     GithubWorkItem.pr_number == item.pr_number,
@@ -4378,6 +4386,11 @@ class GithubDispatchService:
                        "It cannot start until you release the workspace."
                        if item.retry_requested_at is not None else "")
             body = (
+                f"Reminder {count + 1} of {LEASE_RELEASE_REMINDER_CAP}.\n\n"
+                f"Issue #{number} has not started, and Albiex Synth City could not release its workspace.\n"
+                "Albiex Synth City tries again by itself. You do not need to release anything.\n"
+                "Work on this issue must wait until you receive a new assignment for it."
+            ) if item.dispatch_status == "pending" else (
                 f"Reminder {count + 1} of {LEASE_RELEASE_REMINDER_CAP}.\n\n"
                 f"Issue #{number} is `{item.dispatch_status}` and still holds its workspace.\n"
                 "Commit and push the work you need to keep.\n"
