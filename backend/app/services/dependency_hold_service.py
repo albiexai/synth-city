@@ -92,7 +92,8 @@ async def store_decision(
             "dependency_hold": {**to_json(evaluation), "source": source, "status_note": text},
             # A failed release says why the workspace is still taken, until the release succeeds.
             "status_note": case((not_released, table.status_note), else_=text),
-            "pending_reason": case((not_released, table.pending_reason), else_=None),
+            # With the same hold, the reason of the dispatcher stays: the item did not change.
+            "pending_reason": case((or_(not_released, same_text), table.pending_reason), else_=None),
         }
     await db.commit()  # close a WAL read snapshot before the conditional write
     result = await db.execute(update(table).where(

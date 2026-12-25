@@ -175,12 +175,15 @@ async def test_every_absent_row_is_confirmed(db, state):  # noqa: F811
 @pytest.mark.parametrize("answer", [
     without(7, "repository_url"), issue(7, repository_url="https://api.github.com/repos/o/other"),
     without(7, "number"), issue(7, number=8),
+    without(7, "title"), issue(7, title=None), issue(7, title=" "),
     without(7, "state"), issue(7, state="merged"), issue(7, state=["open"]),
     without(7, "labels"), issue(7, labels=[{"id": 1}]),
     without(7, "milestone"), issue(7, milestone={"number": 3}), issue(7, milestone={"title": "Now"}),
     without(7, "updated_at"), issue(7, updated_at="soon"), issue(7, updated_at="2026-12-01T00:00:00"),
 ], ids=[
-    "no-repository", "other-repository", "no-number", "other-number", "no-state", "unknown-state", "malformed-state",
+    "no-repository", "other-repository", "no-number", "other-number",
+    "no-title", "title-without-text", "blank-title",
+    "no-state", "unknown-state", "malformed-state",
     "no-labels", "label-without-name", "no-milestone", "milestone-without-title", "milestone-without-number",
     "no-time", "malformed-time", "time-without-zone",
 ])

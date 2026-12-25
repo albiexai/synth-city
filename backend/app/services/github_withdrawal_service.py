@@ -1,7 +1,7 @@
 """Withdraw an item that has not started, when its issue was closed or lost the ready label (DP-D8, #2697).
 
 Nobody is alarmed: no Mail, no attention entry, no finding. The row becomes history, and the next poll that finds the
-label makes a new item. Nothing calls this yet: the poll does with DP-D17, the start check with DP-D10a.
+label makes a new item. The poll calls this only with a dependency gate, and the start check with DP-D10a.
 """
 from __future__ import annotations
 

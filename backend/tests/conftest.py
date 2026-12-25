@@ -184,6 +184,7 @@ class GatedGithub:
 
         self.gate, self.sent, self.db = DependencyGate(), [], None
         self.listed: dict[int, list[dict]] = {}  # each ready issue with its blockers
+        self.changes: dict[int, dict] = {}  # other fields of a ready issue
         self.links_failure = None  # the answer to every reading of links
         self.answers = {}  # path: the JSON or the httpx.Response of a request that a test expects
         self.during = {}  # a part of a path: what happens once, while that request runs
@@ -211,31 +212,31 @@ class GatedGithub:
             await self.during.pop(part)()
         answer = self.answers.get(path)
         if path == "/repos/Acme/App/issues":
-            answer = [self.issue(number, len(blockers)) for number, blockers in self.listed.items()]
+            page = int(request.url.params.get("page", 1))
+            rows = [{**self.issue(number, len(blockers)), **self.changes.get(number, {})}
+                    for number, blockers in self.listed.items()]
+            following = request.url.copy_set_param("page", page + 1)
+            answer = httpx.Response(200, json=rows[(page - 1) * 100:page * 100], headers={
+                "link": f'<{following}>; rel="next"'} if len(rows) > page * 100 else {})
         elif path == "/graphql":
             answer = self.links_failure or {"data": {"repository": {f"i{number}": {
                 "number": number, "issueDependenciesSummary": {"totalBlockedBy": len(blockers)},
                 "blockedBy": {"totalCount": len(blockers), "pageInfo": {"hasNextPage": False}, "nodes": blockers},
             } for number, blockers in self.listed.items()}}}
-        elif path.startswith("/repos/Acme/App/git/ref/heads/"):
+        elif path.startswith("/repos/Acme/App/git/ref/heads/") and answer is None:
             answer = {"ref": path.removeprefix("/repos/Acme/App/git/").replace("ref/", "refs/", 1),
                       "object": {"type": "commit", "sha": "e" * 40}}
-        elif path == "/repos/Acme/App" and answer is None:
-            answer = {"id": 1, "full_name": "Acme/App", "default_branch": "main"}
+        elif path.lower() == "/repos/acme/app" and answer is None:
+            answer = self.answers.get("/repos/Acme/App") or {
+                "id": 1, "full_name": "Acme/App", "default_branch": "main"}
         if answer is None:
             pytest.fail(f"Unexpected GitHub request: {path}")
         return answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
 
     async def read(self, db, scope):
         """What a poll reads before its evaluation: the ready list and the links of its issues."""
-        from app.services.issue_links_service import read_links, total_blocked_by
-        from app.services.ready_list_service import absent_rows, read_ready_list
-
         self.db = db
-        ready = await read_ready_list(self.client, scope, absent=absent_rows(db, scope))
-        links = await read_links(self.client, scope.repo_owner, scope.repo_name, {
-            number: total_blocked_by(issue) for number, issue in ready.listed.items()})
-        return ready, links
+        return await self.gate.read_scope(db, scope, self.client)
 
 
 @pytest.fixture
