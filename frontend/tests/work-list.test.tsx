@@ -149,6 +149,27 @@ describe("compact Work list", () => { // invariant
     expect(screen.queryByText("Campaign total unavailable.") === null).toBe(words !== "Campaign total unavailable.");
   });
 
+  // The shared words are the only campaign total: the list numbers say what they count.
+  const unstarted = [1, 2].map((issue_number) => ({ issue_number, title: `Issue ${issue_number}`,
+    repository: first.items[0].repository, labels: [], reason: "ready", lanes: [] }));
+  const counts = { done: 0, under_way: 0, attention: 0, held_or_queued: 0, not_started: 2, total: 2 };
+  it.each([
+    ["before the first reading", [], { in_scope: null, note: "reading" }, "Reading the backlog", "0 matching work items"],
+    ["with a repository unread", first.items.slice(0, 1), { in_scope: null, note: "partial", counts, not_started: unstarted,
+      repositories: [{ scope_id: 2, repository: "o/shared", state: "unread" }] },
+    "0 of 2 done, without o/shared", "1 matching work item · 2 not started"],
+    ["with every repository read", first.items.slice(0, 2), { in_scope: 40, counts: { ...counts, done: 12, total: 40 } },
+      "12 of 40 done", "2 matching work items"],
+  ])("gives one campaign total %s", async (_case, items, facts, words, listed) => {
+    serve({ ...first, items, total: items.length, has_more: false,
+      campaign: { id: 1, selector: "milestone:v4.6", done: 0, ...facts } });
+    renderRoute(<WorkPage />, "/work?category=all");
+    await settle();
+    expect(screen.getByText(words)).toBeInTheDocument();
+    expect(screen.getByText(listed)).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent(/\d+ (items? )?in milestone|tracked Work items match/);
+  });
+
   it("defaults to active work, and Finished and All are one click away", async () => {
     const { requests } = serve(first);
     renderRoute(<WorkPage />, "/work");
