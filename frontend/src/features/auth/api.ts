@@ -12,6 +12,20 @@ export const fetchMe = () => apiClient<UserIdentity>('auth/me')
 export const fetchMeAs = (session: string) =>
   apiClient<UserIdentity>('auth/me', { headers: credentialHeaders({ kind: 'session', token: session }) })
 
+const ENDED_EVERYWHERE_KEY = 'synthCityEndedEverywhere'
+/** The factory confirmed a "Sign out everywhere". Only the next page of this tab may say so: an address proves nothing. */
+export function noteEndedEverywhere(): void {
+  try { window.sessionStorage.setItem(ENDED_EVERYWHERE_KEY, '1') } catch { /* Then the page says nothing. */ }
+}
+/** True once for each note. The note is gone before anybody reads the message. */
+export function takeEndedEverywhere(): boolean {
+  try {
+    const noted = window.sessionStorage.getItem(ENDED_EVERYWHERE_KEY) !== null
+    window.sessionStorage.removeItem(ENDED_EVERYWHERE_KEY)
+    return noted && window.sessionStorage.getItem(ENDED_EVERYWHERE_KEY) === null
+  } catch { return false }
+}
+
 export function base64url(bytes: Uint8Array): string {
   let text = ''
   for (const byte of bytes) text += String.fromCharCode(byte)
