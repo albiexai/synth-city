@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.models.database import (
     ConversationConfirmation, ConversationLink, ConversationMessage, ConversationPart, MailExternalActor)
-from app.services.conversation import channels, signals, store
+from app.services.conversation import channels, outbound, signals, store
 from tests.conversation.conftest import ACTOR, NOW, link
 
 pytestmark = pytest.mark.asyncio
@@ -248,3 +248,50 @@ async def test_nothing_is_set_up_until_it_registers(monkeypatch):
     assert channels.is_set_up("slack") is True and channels.connected_since("slack") == NOW
     signals.wake_worker(ACTOR), signals.wake_sender(1)
     assert woken == [("worker", ACTOR), ("sender", 1)]
+
+
+@pytest.mark.parametrize("level", ["session", "connection"])
+@pytest.mark.parametrize("wrote_before", [False, True])
+async def test_savepoint_of_the_caller_is_refused_before_a_write(sessions, monkeypatch, level, wrote_before):
+    """On SQLite the end of the first savepoint is a commit, and then the caller's rollback undoes nothing."""
+    async with sessions() as db:
+        if wrote_before:
+            await store.serialize_policy_write(db)
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "serialize_policy_write", None)  # the first write of the call
+            async with (db if level == "session" else await db.connection()).begin_nested():
+                with pytest.raises(RuntimeError, match="^conversation_savepoint_refused$"):
+                    await receive(db)
+        await db.rollback()
+        assert (await db.scalars(select(ConversationMessage.id))).all() == []
+
+
+@pytest.mark.parametrize("savepoint", ["none", "ended before", "after the lock"])
+async def test_rollback_of_the_caller_leaves_no_message(sessions, savepoint):
+    async with sessions() as db:
+        if savepoint == "after the lock":
+            await outbound.lock_transaction(db)
+            async with db.begin_nested():
+                await receive(db)
+        else:
+            if savepoint == "ended before":
+                async with db.begin_nested():
+                    await db.get(ConversationLink, 2)
+            await receive(db)
+        await db.rollback()
+        assert (await db.scalars(select(ConversationMessage.id))).all() == []
+
+
+@pytest.mark.parametrize("ends", ["the session", "the connection"])
+async def test_lock_of_an_ended_transaction_does_not_count(sessions, ends):
+    async with sessions() as db:
+        await outbound.lock_transaction(db)
+        connection = await db.connection()
+        if ends == "the session":
+            await db.commit()
+        else:
+            await connection.get_transaction().commit()  # behind the back of the session
+            await connection.begin()
+        async with (db if ends == "the session" else connection).begin_nested():
+            with pytest.raises(RuntimeError, match="^conversation_savepoint_refused$"):
+                await receive(db)

@@ -2,7 +2,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 
 from app.models.database import ConversationLink
 from app.services.conversation.store import OutboundPart
@@ -39,6 +39,16 @@ class ChannelAdapter(Protocol):
     async def find_sent(self, link: ConversationLink, part: OutboundPart) -> Sent | None: ...
 
 
+@dataclass(frozen=True)
+class ChannelStatus:
+    """What the health check reads. The code is fixed: never a token, an address or chat text."""
+
+    state: Literal["off", "connecting", "connected", "refused"]
+    since: datetime
+    last_error_code: str | None = None
+
+
+_status: dict[str, ChannelStatus] = {}
 _connected_since: dict[str, Callable[[], datetime | None]] = {}
 
 
@@ -54,3 +64,12 @@ def connected_since(channel: str) -> datetime | None:
     """The start of the present connection without a gap, or None."""
     read = _connected_since.get(channel)
     return read() if read else None
+
+
+def set_status(channel: str, status: ChannelStatus) -> None:
+    _status[channel] = status
+
+
+def status(channel: str) -> ChannelStatus | None:
+    """The last report of the channel's connection. None: it never ran in this process."""
+    return _status.get(channel)

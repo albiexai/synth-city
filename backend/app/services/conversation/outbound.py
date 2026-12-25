@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.models.database import ConversationLink, ConversationMessage, ConversationPart
 from app.services.conversation import signals
 from app.services.conversation.split import split
-from app.services.conversation.store import add_message, guarded_write
+from app.services.conversation.store import add_message, guarded_write, note_lock
 from app.services.team_directors_service import serialize_policy_write
 
 _LINKS_TO_WAKE = "conversation_links_to_wake"
@@ -41,6 +41,7 @@ async def lock_transaction(db: AsyncSession) -> AsyncConnection:
         raise RuntimeError("conversation_savepoint_refused")
     with db.no_autoflush:
         await serialize_policy_write(db)
+    note_lock(db, connection)
     return connection
 
 
