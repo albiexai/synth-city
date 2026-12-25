@@ -143,3 +143,35 @@ test('@active problems: a stopped scheduler shows in the status line, an operati
     await expect(page.locator('#automation-details > summary')).toBeFocused()
   })
 })
+
+// #2683: the longest count text, with names that cannot break, on the team row and on the team page's card.
+test('@active the exact count and its notes fit on the row and the card', async ({ page }) => {
+  const missing = `milestone '${'release-with-a-long-name-'.repeat(3)}v4.7'`
+  const unread = `example-org/${'a-repository-with-a-long-name-'.repeat(2)}end`
+  const presets = (await read(page, '/api/v1/agent-teams/presets')).presets as { id: number }[]
+  const id = presets[0].id
+  const summary = await read(page, `/api/v1/agent-teams/presets/${id}/summary`)
+  const observed = '2026-01-02T12:00:00Z'
+  summary.campaign = {
+    ...(summary.campaign as Json), campaign_status: 'active', backlog_state: 'backlog unavailable',
+    in_scope_count: null, not_started_count: null, backlog_note: 'not_found', backlog_observed_at: observed,
+    counts: { done: 12, under_way: 2, attention: 1, held_or_queued: 3, not_started: 22, total: 40 },
+    uncertain_closed_count: 3,
+    backlog_repositories: [
+      { scope_id: 1, repository: 'example-org/sample-app', state: 'not_found', missing, observed_at: observed },
+      { scope_id: 2, repository: unread, state: 'unread', observed_at: null },
+    ],
+  }
+  await page.route(new RegExp(`/api/v1/agent-teams/presets/${id}/summary(\\?|$)`), answer(summary))
+  const words = new RegExp(
+    `12 of 40 done, as of .*Jan.*, without ${unread} · ${missing} no longer exists · 3 closed issues could not be matched`)
+  await atEachWidth(page, 'Exact count row', async () => {
+    await expect(page.locator('main').getByText(words)).toBeVisible()
+  })
+  await page.goto(`/teams/${id}`)
+  await page.getByRole('tab', { name: 'Members' }).click()
+  const card = page.getByRole('article', { name: /^Progress:/ })
+  await expect(card.getByText(words)).toBeVisible()
+  await expect(card.getByRole('img')).toBeVisible()
+  await expectNoSidewaysScroll(page)
+})
