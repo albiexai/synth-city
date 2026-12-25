@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.database import MailAgentSession, TeamGithubScope
 from app.models.factory_schemas import CycleInfo, CycleIssue, DependencyBlocker, DependencyInfo
 from app.services.campaign_progress_service import IssueKey
-from app.services.dependency_rules import BlockerResult, Evaluation, HoldReason, _same_repository
+from app.services.dependency_rules import BlockerResult, Evaluation, HoldReason, Unproven, _same_repository
 from app.services.supervisor_ownership import teams_acting
 
 if TYPE_CHECKING:
@@ -34,6 +34,10 @@ _TEXTS: dict[HoldReason, str] = {
     "blocked": "Waiting for {issue}",
 }
 _UNLINKED_TEXT = "The merge of {issue} cannot be proven: no verified link between the issue and its pull request"
+_DETAILS: dict[Unproven, str] = {
+    "unreadable": ": the factory could not read it on GitHub",
+    "too_many_requests": ": the check needs more requests than one round allows",
+}
 
 
 @dataclass(frozen=True)
@@ -85,6 +89,8 @@ def _project_blocker(
     text = "Started before {issue} was linked" if result.reason == "blocked" and not held else _TEXTS[result.reason]
     if result.link_unverified:
         text = _UNLINKED_TEXT
+    elif result.unproven:
+        text += _DETAILS[result.unproven]
     name = f"#{blocker.number}" if own else f"{blocker.repository}#{blocker.number}"
     return DependencyBlocker(
         repository=blocker.repository, number=blocker.number, title=blocker.title,
