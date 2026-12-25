@@ -248,12 +248,20 @@ class CampaignReadingJob:
         self._linked_facts.update({value.issue: issues[value.issue[1]].facts for value in links})
 
     async def _ask_links(self, client, owner: str, repo: str, totals: dict[int, int | None]) -> list[IssueLinks]:
-        """GitHub's answer. An issue that a limit stopped is left out: it did not fail, and waits for a later round."""
+        """GitHub's answer. An issue is left out when only a limit stopped its requests: it did not fail, and waits for
+        a later round. One failed request is a failure, whatever quota is left after it."""
+        waiting = set(totals)
 
-        async def read_blocked_by(*args):
+        async def read_blocked_by(owner, repo, numbers):
             if self._links_wait(client):  # before each request: one bad issue can cost several
                 raise GithubRateLimited(self.clock(), httpx.Request("POST", "https://api.github.com/graphql"))
-            return await client.read_blocked_by(*args)
+            try:
+                return await client.read_blocked_by(owner, repo, numbers)
+            except GithubRateLimited:
+                numbers = ()  # they still wait
+                raise
+            finally:
+                waiting.difference_update(numbers)
 
         try:
             links = await asyncio.wait_for(read_links(
@@ -262,8 +270,8 @@ class CampaignReadingJob:
             logger.warning("Issue links unavailable: %s", type(error).__name__)
             links = {number: IssueLinks((f"{owner}/{repo}".lower(), number), "unread", False, total, (), None)
                      for number, total in totals.items()}
-        limited = self._links_wait(client)
-        return [value for value in links.values() if value.status == "read" or not limited]
+            waiting.clear()
+        return [value for number, value in links.items() if number not in waiting]
 
     async def _read_campaigns(self, client, sessions) -> None:
         async with sessions() as db:
