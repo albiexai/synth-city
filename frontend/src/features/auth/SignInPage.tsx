@@ -4,9 +4,9 @@ import { Button } from '@/components/ui/button'
 import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { afterSignins, ApiHttpError, apiErrorMessage, endSession, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
-import { getUserSession, isBlocked, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
+import { getUserSession, isBlocked, isStopped, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
 import { loadPage } from '@/lib/pageLoad'
-import { fetchMe, sameOriginPath, startWebSignin } from './api'
+import { fetchMe, sameOriginPath, startWebSignin, takeEndedEverywhere } from './api'
 import { ContinueAs } from './ContinueAs'
 import { KeepSignedIn } from './KeepSignedIn'
 import { LocalSignIn, type LocalSignInHandle } from './LocalSignIn'
@@ -22,7 +22,7 @@ type Notice = { title: string; text: string; done?: boolean; retry?: 'again' | '
 const NEVER_READ = 'If you were signed in, that session may still be valid.'
 
 /** The plain-words state for a refusal code or a reason. A code the page does not know reads as "start again". */
-function noticeFor(error: string | null, reason: string | null): Notice | null {
+function noticeFor(error: string | null, reason: string | null, required: boolean | undefined): Notice | null {
   if (error === 'not_admitted') {
     // The mockup names the GitHub login here; the backend returns only the code (R2: nothing about an unknown account
     // is kept or returned), so the page says "the GitHub account you used".
@@ -53,10 +53,8 @@ function noticeFor(error: string | null, reason: string | null): Notice | null {
   if (reason === 'signed_out') {
     return { title: "You've been signed out", text: 'Your session ended. Sign in again to continue where you were.' }
   }
-  // An old address says nothing about a session that began later.
-  if (reason === 'everywhere' && getUserSession() === null) {
-    return { title: 'Signed out everywhere', text: 'The factory has ended all your sessions.', done: true }
-  }
+  // Only a factory that requires sign-in answers these (without its status we cannot know), and not about a later session.
+  if (required === false || getUserSession() !== null) return null
   if (reason === 'unconfirmed') {
     return { title: 'Signed out here', text: 'The factory did not confirm it, so the session may still be valid there.' }
   }
@@ -129,7 +127,13 @@ export function SignInPage() {
   const [params] = useSearchParams()
   const { status, statusFailed, key } = useAuthState()
   const returnTo = sameOriginPath(params.get('returnTo'))
-  const notice = noticeFor(params.get('error'), params.get('reason'))
+  // Not from the address: anybody can write that. Not in noticeFor: the note can be taken only once.
+  const [endedEverywhere, setEndedEverywhere] = useState(false)
+  // The page that signs out shows this page too, but the note is for the one that loads after it.
+  useEffect(() => { if (!signOutRunning() && !isStopped() && takeEndedEverywhere()) setEndedEverywhere(true) }, [])
+  const notice = noticeFor(params.get('error'), params.get('reason'), status ? status.remembered_sessions === true : undefined)
+    ?? (endedEverywhere && status?.remembered_sessions && getUserSession() === null
+      ? { title: 'Signed out everywhere', text: 'The factory has ended all your sessions.', done: true } : null)
   const [starting, setStarting] = useState(false)
   const [startError, setStartError] = useState<string | null>(null)
   const [keepGitHub, setKeepGitHub] = useState(false)

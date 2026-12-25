@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button'
 import { RowMenu } from '@/features/agent-mail/RowMenu'
 import { clearOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { endSession, revokeEverywhere, revokeSession } from '@/lib/api'
+import { noteEndedEverywhere } from './api'
 import { goAsNewPerson, refreshCredentials, signInPath, useAuthState } from './useSession'
 
 // #2088 (S2-d1): who the header says is using the page (mockup header-states.html). With sign-in off it shows nothing,
@@ -48,7 +49,8 @@ export function SessionHeader() {
         ended = response.ok
         return response
       })
-      const reason = everywhere ? (ended ? 'everywhere' : 'everywhere_unconfirmed') : ended ? null : 'unconfirmed'
+      if (everywhere && ended) noteEndedEverywhere()
+      const reason = ended ? null : everywhere ? 'everywhere_unconfirmed' : 'unconfirmed'
       if (status?.remembered_sessions) goAsNewPerson(reason ? `/sign-in?reason=${reason}` : '/sign-in', navigate)
       refreshCredentials()
     }
