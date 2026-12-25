@@ -1,7 +1,7 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { type NavigateFunction, useLocation, useNavigate } from 'react-router-dom'
 import { clearNavStorage } from '@/components/layout/navTable'
-import { recentsCleared } from '@/components/layout/recentPages'
+import { pageOwner, recentsCleared, setPageOwner } from '@/components/layout/recentPages'
 import { clearOperatorToken, getOperatorToken, subscribeOperatorToken } from '@/features/agent-teams/operatorAuth'
 import {
   afterSignins, ApiHttpError, clearUserSession, getUserSession, setSigninEnabled, signedIn, signedInForAllTabs, SIGNIN_REQUIRED_EVENT, signOutRunning, stopSending,
@@ -62,21 +62,24 @@ export function refreshCredentials(): void {
  * `remember` keeps them signed in for all tabs of this browser, where the factory offers that.
  */
 export function finishSignin(session: string, path: string, navigate: NavigateFunction, remember = false, userId?: number): void | Promise<void> {
-  const another = isAnotherPerson(userId)
-  const before = state.status === null ? { held: state.credential !== null, shared: wasShared() } : null
-  if (remember && state.status?.remembered_sessions === true) return finishForAllTabs(session, path, another)
+  // #3004: where the lists say whose they are, the id decides, also before the status has come.
+  const owner = state.status !== null && state.status.remembered_sessions !== true ? null : pageOwner()
+  const newOwner = owner === null ? undefined : userId
+  const another = newOwner === undefined ? isAnotherPerson(userId) : newOwner !== owner
+  const before = state.status === null && newOwner === undefined ? { held: state.credential !== null, shared: wasShared() } : null
+  if (remember && state.status?.remembered_sessions === true) return finishForAllTabs(session, path, another, newOwner)
   clearOperatorToken()
   signedIn(session)
   if (before) void forgetPagesLater(before.held, before.shared)
-  else if (another && !isBlocked()) forgetPages()
+  else if (!isBlocked()) takeOverPages(another, newOwner)
   refreshCredentials()
   goAsNewPerson(path, navigate)
 }
 
-async function finishForAllTabs(session: string, path: string, another: boolean): Promise<void> {
+async function finishForAllTabs(session: string, path: string, another: boolean, newOwner: number | undefined): Promise<void> {
   const kept = await signedInForAllTabs(session)
   if (kept === 'unused' || kept === 'blocked') return
-  if (another) forgetPages()
+  takeOverPages(another, newOwner)
   stopSending()
   if (kept === 'tab') update({ tabOnlyPath: path })
   else load(path)
@@ -100,6 +103,12 @@ function isAnotherPerson(userId: number | undefined): boolean {
 function forgetPages(): void {
   clearNavStorage()
   recentsCleared()
+}
+
+/** Drop the lists of somebody else, and keep whose they are now. */
+function takeOverPages(another: boolean, userId: number | undefined): void {
+  if (another) forgetPages()
+  if (userId !== undefined) setPageOwner(userId)
 }
 
 /** The same when the person signed in before the status came: they do not wait for it. Without a status, what the browser shows counts. */
@@ -207,7 +216,13 @@ async function readAuth(withStatus: boolean): Promise<void> {
   if (credential === null) { update({ me: null, known: true }); return }
   try {
     const me = await fetchMe()
-    if (state.credential === credential) update({ me, known: true, identityReadFinished: true })
+    if (state.credential !== credential) return
+    // #3004: the first read for a list, and a person who did not sign in on this page. Not after another tab has changed
+    // the remembered person: then the answer is about somebody who has left.
+    if (state.status?.remembered_sessions === true && me.credential === 'session' && !rememberedChanged()) {
+      takeOverPages((pageOwner() ?? me.user_id) !== me.user_id, me.user_id)
+    }
+    update({ me, known: true, identityReadFinished: true })
   } catch (error) {
     countOwnRefusal(error)
     if (state.credential === credential) update({ me: null, identityReadFinished: true })

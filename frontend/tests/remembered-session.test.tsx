@@ -1032,6 +1032,81 @@ describe('the recent pages of the person before', () => {
   })
 })
 
+// #3004: the factory ends a session and the lists stay in the browser, so they say whose they are.
+describe('whose the recent pages are', () => {
+  const [RECENT, OWNER] = [PRODUCT_STORAGE_KEYS.navRecent, PRODUCT_STORAGE_KEYS.navOwner]
+  const person = (user_id: number) => ({ user_id, github_login: user_id === 1 ? 'ana' : 'ben', display_name: '', role: 'member', credential: 'session' })
+  const me = (user_id: number) => () => json(200, person(user_id))
+  const lists = () => [localStorage.getItem(RECENT), localStorage.getItem(OWNER)]
+  /** Person 1 is signed in and has been to a page. */
+  const firstPerson = async (remembered: boolean) => {
+    if (remembered) localStorage.setItem(REMEMBERED, ANA)
+    else sessionStorage.setItem(OWN.session, OLGA)
+    answers['auth/me'] = me(1)
+    await load('/teams')
+    localStorage.setItem(RECENT, '["/teams"]')
+  }
+
+  it.each([['remembered for all tabs', true], ['of one tab', false]])('are kept for them and dropped for another person after the factory ended a session %s', async (_kind, remembered) => {
+    for (const [userId, left] of [[2, null], [1, '["/teams"]']] as const) {
+      sessionStorage.clear(); localStorage.clear(); answers = {}
+      await firstPerson(remembered)
+      answers['auth/me'] = () => json(401, { detail: 'user_session_invalid' })
+      await act(async () => { await requestAuthRefresh(); await turn() })
+      expect([getUserSession(), localStorage.getItem(RECENT)]).toEqual([null, '["/teams"]'])
+      answers['auth/me'] = me(userId)
+      await load('/sign-in')
+      await act(async () => { await finishSignin(BEN, '/work', vi.fn(), remembered, userId) })
+      expect(lists()).toEqual([left, String(userId)])
+    }
+  })
+
+  it('are dropped when the page finds that another person signed in in another tab', async () => {
+    await firstPerson(true)
+    localStorage.setItem(REMEMBERED, BEN)
+    answers['auth/me'] = me(2)
+    await load('/teams')
+    expect(lists()).toEqual([null, '2'])
+  })
+
+  it('are left alone when sign-in is not required', async () => {
+    status = { ...ON, remembered_sessions: undefined }
+    localStorage.setItem(OWNER, '1') // From a time when sign-in was required.
+    await firstPerson(false)
+    answers['auth/me'] = me(2)
+    await act(async () => { await requestAuthRefresh(); await turn() })
+    await load('/sign-in')
+    await act(async () => { await finishSignin(BEN, '/work', vi.fn(), false, 3) })
+    expect(lists()).toEqual(['["/teams"]', '1'])
+  })
+
+  it('are dropped at a sign-in whose first status read fails, and then stay', async () => {
+    await firstPerson(false)
+    answers['auth/status'] = () => json(500)
+    await load('/sign-in')
+    await act(async () => { await finishSignin(BEN, '/work', vi.fn(), false, 2) })
+    expect(lists()).toEqual([null, '2'])
+    localStorage.setItem(RECENT, '["/work"]') // The newcomer's own.
+    delete answers['auth/status']
+    answers['auth/me'] = me(2)
+    await act(async () => { await requestAuthRefresh(); await turn() })
+    expect(lists()).toEqual(['["/work"]', '2'])
+  })
+
+  it.each<[string, boolean, () => unknown]>([
+    ['another tab', true, () => localStorage.setItem(REMEMBERED, BEN)],
+    ['this tab', false, () => finishSignin(BEN, '/work', vi.fn(), false, 2)],
+  ])('keep their owner when a late answer is about the person before a sign-in in %s', async (_where, remembered, signIn) => {
+    await firstPerson(remembered)
+    const answer = later('auth/me', person(1))
+    await act(async () => { void requestAuthRefresh(); await turn() })
+    await act(async () => { await signIn(); await turn() })
+    localStorage.setItem(OWNER, '2'); localStorage.setItem(RECENT, '["/work"]')
+    await answer()
+    expect(lists()).toEqual(['["/work"]', '2'])
+  })
+})
+
 describe('the question "Continue as …"', () => {
   const asked = async (session: string | null = ANA) => {
     sessionStorage.setItem(OWN.ask, '1')
