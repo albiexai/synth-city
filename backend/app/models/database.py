@@ -563,6 +563,25 @@ class CampaignBacklogReading(Base):
     missing: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class GithubIssueLinks(Base):
+    """#2692: the "blocked by" links of one issue, as the reading job last read them. Display only: no start reads them.
+
+    ``status`` and ``attempted_at`` belong to the last attempt. The other columns belong to ``read_at``, so a failed
+    reading keeps the blockers that were known.
+    """
+
+    __tablename__ = "github_issue_links"
+
+    repository: Mapped[str] = mapped_column(String, primary_key=True)  # "owner/name" in lower case
+    issue_number: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)  # read, unread
+    complete: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    total: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    blockers: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    attempted_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
 class GithubRepositoryName(Base):
     """GitHub's number for a repository name (#2688). The number stays when the repository gets another name.
 
