@@ -166,18 +166,19 @@ class CampaignReadingJob:
         await self._read_links(client, sessions)  # after them, so that a failure here never costs a campaign reading
         await self._display.refresh(client, sessions, await self._open_issues(sessions))
 
-    async def _open_issues(self, sessions) -> dict[int, set[int]]:
-        """For each scope that the job reads, the open issues of the last complete reading."""
+    async def _open_issues(self, sessions) -> dict[int, dict[int, bool]]:
+        """For each scope that the job reads, the open issues of the last reading and whether each was reopened."""
         async with sessions() as db:
             targets, scope_ids = await self._targets(db)
             if self.every_scope:
                 scope_ids = set(await db.scalars(select(TeamGithubScope.id)))
-            found = {scope_id: set() for scope_id in scope_ids | {target.scope_id for target in targets}}
+            found = {scope_id: {} for scope_id in scope_ids | {target.scope_id for target in targets}}
             stored = await load_readings(db, targets)
         for target in targets:
             reading = stored.get((target.scope_id, target.campaign_key))
             if reading is not None and reading.issues is not None:
-                found[target.scope_id] = {issue.number for issue in reading.issues if issue.state == "open"}
+                found[target.scope_id] = {
+                    issue.number: issue.state_reason == "reopened" for issue in reading.issues if issue.state == "open"}
         return found
 
     async def _linked_issues(self, db) -> dict[tuple[str, str], dict[int, _LinkedIssue]]:
