@@ -432,9 +432,10 @@ async def test_cancelled_while_reserving(desk, monkeypatch, committed):
 
 
 @pytest.mark.parametrize("fails", [False, True])
-@pytest.mark.parametrize("statement", [
-    "SELECT conversation_messages", "SELECT conversation_links", "UPDATE conversation_messages"])
-async def test_cancelled_during_a_statement_of_reserve(desk, monkeypatch, caplog, statement, fails):
+@pytest.mark.parametrize(("statement", "number"), [
+    ("SELECT conversation_messages", 2),  # The first one looks for expired messages and finds no row.
+    ("SELECT conversation_links", 1), ("UPDATE conversation_messages", 1)])
+async def test_cancelled_during_a_statement_of_reserve(desk, monkeypatch, statement, number, fails):
     """An unfinished statement kept SQLite's write lock, and the end waited for it twice, 15 seconds each time."""
     if desk.sessions.kw["bind"].dialect.name != "sqlite":
         pytest.skip("The driver of SQLite")
@@ -446,9 +447,11 @@ async def test_cancelled_during_a_statement_of_reserve(desk, monkeypatch, caplog
         seen.append("locked")
 
     async def cancelled_meanwhile(connection, work, *args, **kwargs):
-        if seen == ["locked"] and args and str(args[0]).startswith(statement):
+        if seen and args and str(args[0]).startswith(statement):
             seen.append(statement)
-            task.cancel()
+        if seen == ["locked"] + [statement] * number and args:
+            seen.append("cancelled")
+            ticks[0].cancel()
             if fails:
                 await asyncio.sleep(0)
                 raise RuntimeError(WORDS)
@@ -456,13 +459,30 @@ async def test_cancelled_during_a_statement_of_reserve(desk, monkeypatch, caplog
 
     monkeypatch.setattr(worker, "lock_transaction", locked)
     monkeypatch.setattr(aiosqlite.Connection, "_execute", cancelled_meanwhile)
-    task = asyncio.create_task(desk.worker.tick(ACTOR))
-    done, _ = await asyncio.wait({task}, timeout=8)
-    assert done and task.cancelled() and seen[1] == statement
+    ticks = [asyncio.create_task(desk.worker.tick(ACTOR))]
+    await asyncio.wait(ticks, timeout=8)
+    assert ticks[0].cancelled() and "cancelled" in seen
     assert await desk.end() == WAITS and desk.terminal.pasted == []
-    del task, done
-    gc.collect()  # asyncio logs an error that nobody looked at when its task goes away
-    assert WORDS not in caplog.text
+
+
+async def test_error_during_a_cancellation_is_not_logged(caplog):
+    """asyncio logs an error that nobody looked at, and the error of a database can quote the text."""
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def fails():
+        started.set()
+        await stopped.wait()
+        raise RuntimeError(WORDS)
+
+    task = asyncio.create_task(worker._to_the_end(fails()))
+    await asyncio.wait_for(started.wait(), 10)
+    task.cancel()
+    stopped.set()
+    await asyncio.wait({task}, timeout=10)
+    assert task.cancelled()
+    del task
+    gc.collect()  # it logs when the task goes away
+    assert caplog.text == ""
 
 
 @pytest.mark.parametrize(("event", "reason", "notices"), [
