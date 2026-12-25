@@ -32,7 +32,7 @@ from app.models.schemas import (
     SupervisorCheckinRequest,
     SupervisorReportObservation,
 )
-from app.services.agent_mail_service import ActorSendScopeError
+from app.services.agent_mail_service import ActorCredential, ActorSendScopeError
 from app.services.external_agent_mail_service import (
     ExternalAgentMailAuthError,
     ExternalAgentMailCredentialError,
@@ -361,7 +361,7 @@ async def submit_supervisor_campaign_pace(
     actor: MailExternalActor = Depends(external_actor), db: AsyncSession = Depends(get_db),
 ):
     try:
-        return await pace.submit(db, request_id, request, actor_id=actor.id)
+        return await pace.submit(db, request_id, request, actor_id=actor.id, credential=ActorCredential.of(actor))
     except pace.PaceError as error:
         await db.rollback()
         raise HTTPException(error.status, error.detail()) from None

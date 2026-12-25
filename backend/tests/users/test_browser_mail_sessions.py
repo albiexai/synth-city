@@ -9,6 +9,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, func, select, text, update
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import _run_sqlite_compat_migrations
@@ -78,11 +79,11 @@ class Tab:
             else:
                 await db.execute(update(UserSession).where(UserSession.id == session_id).values(**values))
 
-    async def sign_in_again(self):
+    async def sign_in_again(self, method="local"):
         """The same person and the same tab, with a new session."""
         user_id = (await self.actor()).browser_user_id
         async with self.sessions.begin() as db:
-            token = await create_session(db, user_id, "browser", None, method="local")
+            token = await create_session(db, user_id, "browser", None, method=method)
         self.person.headers[USER_SESSION_HEADER] = token
         assert (await self.provision()).status_code == 200
 
@@ -294,10 +295,54 @@ async def test_sign_out_before_a_send_stores_nothing(change, session_maker, monk
             before = await stored()
 
 
+SEND_REFUSED = (403, {"detail": "external_actor_send_forbidden"})
+CHANGED = {"detail": "external_actor_credential_changed"}
+REFUSALS = {"message": SEND_REFUSED, "reply": SEND_REFUSED, "broadcast": SEND_REFUSED, "ack": (400, CHANGED),
+            "actor-ack": (403, CHANGED), "check-in": (403, {"detail": "supervisor_actor_not_bound"})}
+
+
+async def write(tab, name):
+    """One write of an actor that supervises the team. The request ``tab.root`` is its own."""
+    body = {"body_markdown": "Hello"}
+    path, body = {
+        "message": ("messages", {"recipient_member_id": tab.recipient, **body}),
+        "reply": (f"threads/{tab.root}/replies", body),
+        "broadcast": ("broadcasts", {"audience_type": "team_preset", "audience_id": str(TEAM_ID), **body}),
+        "ack": (f"requests/{tab.root}/ack", None),
+        "actor-ack": (f"requests/{tab.root}/actor-ack", None),
+        "check-in": ("supervisor-checkin", {
+            "preset_id": TEAM_ID, "next_check_at": f"{datetime.utcnow() + timedelta(minutes=5)}Z"}),
+    }[name]
+    return await tab.mail("POST", f"{MAIL}/{path}", json=body)
+
+
+async def supervise(tab, *, tool=False):
+    """Bind this tab, or an outside tool in its place, and let it ask one question."""
+    if tool:
+        async with tab.sessions() as db:
+            created = await service.create_actor(db, external_mail.MailExternalActorCreate(
+                actor_key="fixture-supervisor", display_name="Fixture Supervisor"))
+        tab.token, tab.id = created.token, created.actor.id
+    async with tab.sessions.begin() as db:
+        (await db.get_one(AgentTeamPreset, TEAM_ID)).supervisor_actor_id = tab.id
+    tab.root = (await tab.ask()).json()["message"]["id"]
+
+
+async def written(tab, *, answered=False):
+    """What a write of this actor could change. ``answered`` first makes the question ready for an acknowledgement."""
+    async with tab.sessions.begin() as db:
+        if answered:
+            (await db.get_one(MailMessage, tab.root)).request_status = "answered"
+        return [(await db.get_one(MailMessage, tab.root)).request_status,
+                (await db.get_one(AgentTeamPreset, TEAM_ID)).supervisor_checked_at,
+                *[await db.scalar(select(func.count()).select_from(table)) for table in (MailMessage, MailReceipt)]]
+
+
 @pytest.mark.parametrize("required", [True, False], ids=["sign-in required", "sign-in not required"])
-@pytest.mark.parametrize("sender", ["tab", "tool"])
-async def test_a_send_after_a_revoke_is_refused_only_with_required_sign_in(
-    sender, required, session_maker, monkeypatch,  # noqa: F811
+@pytest.mark.parametrize("sender, change", [
+    ("tab", "revoke"), ("tab", "rotate"), ("tab", "session"), ("tool", "revoke"), ("tool", "rotate")])
+async def test_a_credential_that_ends_in_flight_writes_only_without_required_sign_in(
+    sender, change, required, session_maker, monkeypatch,  # noqa: F811
 ):
     for name, value in {  # with the switch off, v4.6 signs in with these
         "github_oauth_client_id": "synthetic-client", "github_oauth_client_secret": "synthetic-secret",
@@ -306,35 +351,94 @@ async def test_a_send_after_a_revoke_is_refused_only_with_required_sign_in(
     }.items():
         monkeypatch.setattr(settings, name, value)
     async with open_tab(session_maker, "github") as tab:
-        assert (await tab.ask()).status_code == 200
-        if sender == "tool":
-            async with session_maker() as db:
-                created = await service.create_actor(db, external_mail.MailExternalActorCreate(
-                    actor_key="fixture-supervisor", display_name="Fixture Supervisor"))
-            tab.token, tab.id = created.token, created.actor.id
-            async with session_maker.begin() as db:
-                (await db.get_one(AgentTeamPreset, TEAM_ID)).supervisor_actor_id = tab.id
-        lock = agent_mail_service.lock_actor_send_scope
+        await supervise(tab, tool=sender == "tool")
 
-        async def send():
-            sent = await tab.mail("POST", f"{MAIL}/messages", json={
-                "recipient_member_id": tab.recipient, "body_markdown": "Hello"})
-            async with session_maker() as db:
-                return sent, await db.scalar(select(func.count()).where(MailMessage.kind == "message"))
+        async def admin(action):
+            response = await tab.person.post(f"{MAIL}/actors/{tab.id}/{action}")
+            assert response.status_code == 200
+            tab.token = response.json().get("token", tab.token)
 
-        async def revoked_after_the_entry_check(*args):
-            await tab.actor(revoked_at=datetime.utcnow())
-            return await lock(*args)
+        for name, refusal in REFUSALS.items():
+            before, old, let_in = await written(tab, answered=True), tab.token, service.authenticate_actor
 
-        sent, messages = await send()
-        assert (sent.status_code, messages) == (200, 1)
-        monkeypatch.setattr(agent_mail_service, "lock_actor_send_scope", revoked_after_the_entry_check)
-        sent, messages = await send()
-        if required:
-            assert (sent.status_code, sent.json(), messages) == (403, {"detail": "external_actor_send_forbidden"}, 1)
+            async def ended_after_the_entry_check(*args, **options):
+                actor = await let_in(*args, **options)
+                await (tab.session() if change == "session" else admin(change))
+                return actor
+
+            with monkeypatch.context() as patch:
+                patch.setattr(service, "authenticate_actor", ended_after_the_entry_check)
+                response = await write(tab, name)
+            if required:
+                if change == "session" and refusal == SEND_REFUSED:  # the check before the first write
+                    refusal = REFUSALS["check-in"]
+                assert (response.status_code, response.json()) == refusal, name
+                assert await written(tab) == before, name
+            else:
+                assert response.status_code == 200, name  # as in v4.6
+                assert await written(tab) != before, name
+            assert await tab.works(token=old) is (change == "session" and not required), name
+            if change == "revoke":
+                await admin("restore")
+            elif change == "session":
+                await tab.sign_in_again("github")
+            before = await written(tab, answered=True)
+            assert (await write(tab, name)).status_code == 200, name
+            assert await written(tab) != before, name
+
+
+@pytest.mark.parametrize("name, wait", [
+    ("ack", "actor"), ("ack", "request"), ("actor-ack", "actor"), ("actor-ack", "request"), ("check-in", "actor")])
+async def test_a_session_that_expires_in_a_lock_wait_writes_nothing(
+    name, wait, session_maker, monkeypatch,  # noqa: F811
+):
+    lock_actor, get = agent_mail_service._lock_actor, AsyncSession.get
+
+    def expire():
+        monkeypatch.setattr(user_sessions, "_utc_now", lambda: datetime.utcnow() + timedelta(days=8))
+
+    async def waited_for_the_actor(*args):
+        actor = await lock_actor(*args)
+        expire()
+        return actor
+
+    async def waited_for_the_request(db, table, key, **options):
+        row = await get(db, table, key, **options)
+        if table is MailMessage and options.get("with_for_update"):
+            expire()
+        return row
+
+    async with open_tab(session_maker) as tab:
+        await supervise(tab)
+        before = await written(tab, answered=True)
+        if wait == "actor":
+            monkeypatch.setattr(agent_mail_service, "_lock_actor", waited_for_the_actor)
         else:
-            assert (sent.status_code, messages) == (200, 2)  # as in v4.6
-        assert not await tab.works()
+            monkeypatch.setattr(AsyncSession, "get", waited_for_the_request)
+        response = await write(tab, name)
+        assert (response.status_code, response.json()) == REFUSALS[name]
+        assert await written(tab) == before
+
+
+async def test_a_rotation_refuses_one_running_request_of_a_pane(
+    user_store, signin_config, pane_client, monkeypatch,  # noqa: F811
+):
+    """A pane does not use the token, so its next request works."""
+    signin_config.signin_required = True
+    monkeypatch.setattr(settings, "signin_required", True)
+    lock = agent_mail_service._lock_actor
+
+    async def rotated_before_the_lock(*args):
+        monkeypatch.setattr(agent_mail_service, "_lock_actor", lock)
+        async with user_store() as db:
+            await service.change_actor_credential(
+                db, 41, "rotate", {"actor_kind": "operator", "actor_reference": "fixture"})
+        return await lock(*args)
+
+    monkeypatch.setattr(agent_mail_service, "_lock_actor", rotated_before_the_lock)
+    answers = [await pane_client.post(f"{MAIL}/supervisor-checkin", headers=PANE_HEADERS, json={
+        "preset_id": 11, "next_check_at": f"{datetime.utcnow() + timedelta(minutes=5)}Z"}) for _ in range(2)]
+    assert [answer.status_code for answer in answers] == [403, 200]
 
 
 @pytest.mark.parametrize("other_call", ["new tab", "own rotate"])
@@ -361,15 +465,25 @@ async def test_a_send_cannot_deadlock_with(other_call, session_maker):  # noqa: 
             else:
                 assert (await tab.person.post(f"{MAIL}/actors/{tab.id}/rotate")).status_code == 200
                 assert first("UPDATE mail_external_actors") < first("INSERT INTO factory_audit_events")
-            statements.clear()
-            async with session_maker() as db:
-                await agent_mail_service.lock_actor_send_scope(db, tab.id, ActorCredential.of(await tab.actor()))
+            credential = ActorCredential.of(await tab.actor())
+            for lock, user_reads in ((agent_mail_service.lock_actor_send_scope, 2),
+                                     (agent_mail_service.lock_actor_credential, 1)):
+                statements.clear()
+                async with session_maker() as db:
+                    await lock(db, tab.id, credential)
+                # A send, or another write, locks the user row first, for the policy lock, and lets that check pass.
+                assert (first("SELECT factory_users") < first("UPDATE user_sessions")
+                        < first("UPDATE mail_external_actors"))
+                of_the_user = [sql for sql in statements if sql.startswith("SELECT factory_users")]
+                assert len(of_the_user) == user_reads
+                assert all(sql.endswith("FOR NO KEY UPDATE") for sql in of_the_user)
         finally:
             event.remove(engine, "before_execute", record)
-    # The send locks the user row first, for the policy lock, and lets that check pass.
-    assert first("SELECT factory_users") < first("UPDATE user_sessions") < first("UPDATE mail_external_actors")
-    of_the_user = [sql for sql in statements if sql.startswith("SELECT factory_users")]
-    assert len(of_the_user) == 2 and all(sql.endswith("FOR NO KEY UPDATE") for sql in of_the_user)
+        for ended in (None, credential):  # A refused write holds no lock: another connection can write.
+            async with session_maker() as db:
+                with pytest.raises(PermissionError, match="external_actor_credential_changed"):
+                    await agent_mail_service.lock_actor_credential(db, tab.id, ended)
+                await tab.session(expires_at=datetime.utcnow() - timedelta(seconds=1))
 
 
 async def test_a_session_of_another_user_opens_nothing(session_maker):  # noqa: F811
