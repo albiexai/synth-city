@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ApiHttpError, apiErrorMessage, discardSession } from '@/lib/api'
-import { cancelRemember, isStopped } from '@/lib/pageCredential'
+import { cancelRemember } from '@/lib/pageCredential'
 import { completeLocalSignin } from './api'
 import { KeepSignedIn } from './KeepSignedIn'
 import { finishSignin, useAuthState } from './useSession'
@@ -75,7 +75,6 @@ export function LocalSignIn({ returnTo, signingOut, ref }: { returnTo: string; s
       const { session_token, user } = await completeLocalSignin(code, remember)
       if (running.current !== attempt) return discardSession(session_token, remember)
       await finishSignin(session_token, returnTo, navigate, remember, user?.user_id)
-      if (running.current === attempt && !isStopped()) setBusy(false)
     } catch (failure) {
       if (running.current !== attempt) return
       running.current = null
