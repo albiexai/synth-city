@@ -1,7 +1,6 @@
 import asyncio
 import importlib.util
 import threading
-import time
 from pathlib import Path
 
 import httpx
@@ -149,17 +148,17 @@ def test_http_total_budget_cancels_sequential_phases_and_preserves_uncertainty(s
     cancelled = threading.Event()
     async def request(_self, *_args, **_kwargs):
         try:
-            await asyncio.sleep(0.08)
-            await asyncio.sleep(0.08)
-        finally:
+            # Each phase is far below the budget. All of them together last 30 seconds.
+            for _phase in range(3000):
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
             cancelled.set()
+            raise
         return httpx.Response(200, json={"member": {"id": 1}}, request=httpx.Request("POST", "http://fixture"))
     monkeypatch.setattr(shim.httpx.AsyncClient, "request", request)
-    started = time.monotonic()
     result = shim._request("POST", "/agent/register", total_timeout=0.12, json={})
-    assert time.monotonic() - started < 0.3
     assert result["outcome"] == "unknown"
-    assert cancelled.wait(1.0)
+    assert cancelled.wait(10)  # Ends a hang only.
 
 
 @pytest.mark.invariant

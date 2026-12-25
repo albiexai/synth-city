@@ -563,12 +563,13 @@ async def test_private_evidence_must_match_selected_native_lifetime(db, monkeypa
 async def test_native_read_has_a_response_deadline(db, monkeypatch, tmp_path):
     scope, item, workspace, revision, *_rest = await native_fixture(db, monkeypatch, tmp_path)
     async def observe(*_args, **_kwargs):
-        await asyncio.sleep(5)
+        await asyncio.Event().wait()  # Never ends.
     monkeypatch.setattr(native, "_NATIVE_RESPONSE_SECONDS", .02, raising=False)
     monkeypatch.setattr(native.activity, "observe_private_team", observe)
     before = workspace.lease_last_owner_contact_at
     try:
-        result = await asyncio.wait_for(native.renew_native_owner_contact(db, scope, item, workspace, revision), .3)
+        # The long limit ends a hang only.
+        result = await asyncio.wait_for(native.renew_native_owner_contact(db, scope, item, workspace, revision), 10)
     except TimeoutError:
         result = "native_read_has_no_response_deadline"
     assert result is False
@@ -689,14 +690,15 @@ async def test_poll_observation_saves_identity_without_waiting_on_its_writer(mon
             await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id)
                              .values(status_note="pending poll write"))
 
-            clock = asyncio.get_running_loop()
-            started = clock.time()
-            observed = await native.activity.observe_poll_team(db, scope.preset_id, timeout=0.5,
+            # The long limit ends a hang only. A write on a second session fails after the busy timeout.
+            observed = await native.activity.observe_poll_team(db, scope.preset_id, timeout=10,
                                                                source="owner_contact")
-            assert clock.time() - started < 0.5
             assert observed[slot_id].reason == "no_native_event"
             await db.refresh(slot)
             assert slot.launch_options == {"session_id": discovered_id, "use_last": False}
+            async with sessions() as reader:  # The writer is still held: nothing is committed yet.
+                assert (await reader.get(GithubWorkItem, item_id)).status_note != "pending poll write"
+                assert (await reader.get(AgentTeamSlot, slot_id)).launch_mode == "plain"
             await db.commit()
         async with sessions() as reader:
             saved_item = await reader.get(GithubWorkItem, item_id)
