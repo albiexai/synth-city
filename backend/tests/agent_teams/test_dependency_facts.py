@@ -34,8 +34,8 @@ def blocker(state=COMPLETED, repository="acme/app", repository_id=APP):
 
 async def judge(store, *blockers, **read):  # noqa: F811
     """Judge the blockers as links of acme/app#1. ``read``: what this round read, for example ``pull_7=CLOSED``."""
-    repository = blockers[0].repository
-    proofs = ProofRound({(repository, int(name.removeprefix("pull_"))): outcome for name, outcome in read.items()})
+    names = {"pull": blockers[0].repository, "elsewhere": "acme/elsewhere"}
+    proofs = ProofRound({(names[name[:-2]], int(name[-1])): outcome for name, outcome in read.items()})
     async with store() as db:
         facts = await load_facts(db, blockers, TARGET, proofs)
         assert not db.new and not db.dirty
@@ -134,7 +134,7 @@ async def test_a_stored_close_needs_a_new_reading(store, stored):  # noqa: F811
     assert await decide(store) == UNPROVEN
     for outcome in (STILL_OPEN, UNREADABLE):
         assert await decide(store, pull_7=outcome) == UNPROVEN
-    assert await decide(store, pull_8=CLOSED) == UNPROVEN
+    assert await decide(store, pull_8=CLOSED) == await decide(store, elsewhere_7=CLOSED) == UNPROVEN
     assert await decide(store, pull_7=CLOSED) == DONE_BY_RULE_4
     assert await decide(store, pull_7=MERGED) == MERGE_TO_COMPARE
     # Another session stores the merge after this round read the close.
@@ -142,11 +142,17 @@ async def test_a_stored_close_needs_a_new_reading(store, stored):  # noqa: F811
     assert await decide(store, pull_7=CLOSED) == await decide(store) == MERGE_TO_COMPARE
 
 
-async def test_two_different_merges_are_unresolved(store):  # noqa: F811
-    await _item(store, pull=7)
-    await _save(store, 7, MERGED)
-    assert await decide(store) == await decide(store, pull_7=MERGED) == MERGE_TO_COMPARE
-    assert await decide(store, pull_7=PullOutcome("merged", OTHER_SHA, JANUARY)) == UNPROVEN
+@pytest.mark.parametrize("older", [False, True], ids=["alone", "with an older delivery"])
+async def test_two_different_merges_are_unresolved(store, older):  # noqa: F811
+    """In another repository a delivery is enough, so an older one would release the item."""
+    item_id = await _item(store, pull=7, repository="Acme/Lib")
+    await _names(store, **{"acme/lib": OTHER})
+    if older:
+        await _merge(store, item_id, 6, at=JANUARY - timedelta(days=30), commit="c" * 40)
+    await _save(store, 7, MERGED, "acme/lib")
+    another = PullOutcome("merged", OTHER_SHA, JANUARY)
+    for read, reason in (({}, None), ({"pull_7": MERGED}, None), ({"pull_7": another}, "merge_unproven")):
+        assert (await decide(store, COMPLETED, "acme/lib", OTHER, **read))[1] == reason
 
 
 @pytest.mark.parametrize("stored_as", ["acme/app", "acme/old"], ids=["read after the rename", "read before it"])
@@ -199,6 +205,24 @@ async def test_merge_without_a_verified_link_holds_and_says_so(store, renamed): 
     assert await result() == ("merge_unproven", False)
     await _item(store, pull=7, repository=REDACTED)
     assert await decide(store, repository=current) == MERGE_TO_COMPARE
+
+
+@pytest.mark.parametrize("old_name", [REDACTED, "acme/old"], ids=["redacted", "exact"])
+@pytest.mark.parametrize("change", ["conflict", "no number"])
+async def test_stored_outcome_is_no_link_without_its_record(store, old_name, change):  # noqa: F811
+    """Only a record under the old name named the pull request, and that name stops counting for the repository."""
+    await _names(store, **{"acme/lib": OTHER, old_name: OTHER})
+    await _merge(store, await _item(store, pull=7, repository=old_name), 7, at=JANUARY)
+    await _delete_teams(store)
+    await _save(store, 7, MERGED, "acme/lib")
+    async with store.begin() as db:
+        if change == "conflict":
+            (await db.get(GithubRepositoryName, old_name)).conflict = True
+        else:
+            await db.delete(await db.get(GithubRepositoryName, "acme/lib"))
+    number = OTHER if change == "conflict" else None
+    result, = await judge(store, blocker(repository="acme/lib", repository_id=number))
+    assert (result.reason, result.link_unverified) == ("merge_unproven", True)
 
 
 async def test_loads_on_a_v461_schema(store):  # noqa: F811
