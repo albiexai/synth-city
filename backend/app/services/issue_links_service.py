@@ -1,19 +1,24 @@
-"""Read the "blocked by" links of issues from GitHub.
+"""Read the "blocked by" links of issues from GitHub, and store them for the pages (#2692).
 
-It writes nothing and decides nothing. What could not be read is ``unread`` and what may be missing is not ``complete``:
-neither is ever the same as "no links".
+It decides nothing. What could not be read is ``unread`` and what may be missing is not ``complete``: neither is ever
+the same as "no links". The stored links are for display only: a start reads GitHub.
 """
 from __future__ import annotations
 
 import re
 from collections import deque
-from collections.abc import Mapping
-from dataclasses import dataclass
-from datetime import datetime
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from typing import Literal
 
 import httpx
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.database import GithubIssueLinks
 from app.services.campaign_progress_service import IssueKey
 from app.services.github_client import (
     MAX_BLOCKED_BY_ISSUES, GithubClient, GithubClientResponseError, is_positive_int,
@@ -135,3 +140,52 @@ async def read_links(
         for number in batch:
             links[number] = _links_from((repository, number), answers.get(number), read_at) or links[number]
     return links
+
+
+@dataclass(frozen=True)
+class StoredLinks:
+    links: IssueLinks  # unread and never complete after a failed attempt, with the blockers of the last reading
+    attempted_at: datetime  # naive UTC, the start of the last attempt
+
+
+async def store_links(
+    db: AsyncSession, repository: str, links: Iterable[IssueLinks], *, started_at: datetime,
+) -> None:
+    """Store one attempt for each issue, only where it started after the stored one. Commits.
+
+    A failed attempt changes the status and the time of the attempt, and nothing else of an issue that was read before.
+    """
+    started = started_at.astimezone(timezone.utc).replace(tzinfo=None)
+    insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    statement = insert(GithubIssueLinks.__table__)
+    rows = {"read": [], "unread": []}
+    for value in sorted(links, key=lambda value: value.issue):  # one order, so two writers cannot lock each other
+        rows[value.status].append({
+            "repository": repository.lower(), "issue_number": value.issue[1], "status": value.status,
+            "complete": value.complete, "total": value.total, "attempted_at": started,
+            "blockers": [asdict(blocker) for blocker in value.blockers],
+            "read_at": started if value.status == "read" else None,
+        })
+    for changed, values in (
+        (("status", "complete", "total", "blockers", "read_at", "attempted_at"), rows["read"]),
+        (("status", "attempted_at"), rows["unread"]),
+    ):
+        if values:
+            await db.execute(statement.on_conflict_do_update(
+                index_elements=["repository", "issue_number"],
+                set_={name: statement.excluded[name] for name in changed},
+                where=GithubIssueLinks.attempted_at < statement.excluded.attempted_at,
+            ), values)
+    await db.commit()
+
+
+async def load_links(db: AsyncSession, repository: str, numbers: Iterable[int]) -> dict[int, StoredLinks]:
+    """The stored links of these issues, for display only. An issue that was never tried is not in the answer."""
+    name = repository.lower()
+    rows = await db.scalars(select(GithubIssueLinks).where(
+        GithubIssueLinks.repository == name, GithubIssueLinks.issue_number.in_(set(numbers)),
+    ).execution_options(populate_existing=True))
+    return {row.issue_number: StoredLinks(IssueLinks(
+        (name, row.issue_number), row.status, row.complete and row.status == "read", row.total,
+        tuple(Blocker(**blocker) for blocker in row.blockers), row.read_at,
+    ), row.attempted_at) for row in rows}
