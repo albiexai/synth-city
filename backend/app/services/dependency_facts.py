@@ -283,14 +283,15 @@ async def _prove_one(  # noqa: PLR0913
 
 async def prove(  # noqa: PLR0913
     db: AsyncSession, client: GithubClient, scope: TeamGithubScope, blockers: Collection[Blocker], target: BaseTarget,
-    *, room: RequestRoom, store: bool = True,
+    *, room: RequestRoom, store: bool = True, turns: dict[int, IssueKey] | None = None,
 ) -> ProofRound:
     """Ask GitHub for what the rules do not know about these blockers. Give the result to ``load_facts``.
 
     ``db`` must have no pending writes: this commits. The blockers take turns. A blocker that the limit cuts off starts
     the next round, but not when it was the only one asked: then it needs more than a round, and others must come first.
-    ``store=False`` writes nothing to the database.
+    ``store=False`` writes nothing to the database. ``turns``: whose turn is next, for a caller that is not the poll.
     """
+    turns = _NEXT if turns is None else turns
     proofs = ProofRound({}, {}, {})
     github, scope_id = _CountedClient(client, room), scope.id
     links: dict[IssueKey, list[Blocker]] = defaultdict(list)
@@ -307,7 +308,7 @@ async def prove(  # noqa: PLR0913
         return proofs
     if room.ended:
         return proofs
-    start = bisect_left(turn, _NEXT[scope_id]) if scope_id in _NEXT else 0
+    start = bisect_left(turn, turns[scope_id]) if scope_id in turns else 0
     turn = turn[start:] + turn[:start]
     for issue, following in zip(turn, turn[1:] + turn[:1], strict=True):
         left = room.left
@@ -320,7 +321,7 @@ async def prove(  # noqa: PLR0913
             proofs.unproven[issue] = "too_many_requests"
         if room.ended:
             # A blocker without an answer from the network had its turn. One that was refused or cut off did not.
-            _NEXT[scope_id] = following if too_large or room.ended == "network" else issue
+            turns[scope_id] = following if too_large or room.ended == "network" else issue
             break
         room.asked |= room.left < left
     return proofs
