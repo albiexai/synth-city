@@ -52,7 +52,8 @@ def _leases(path):
 def test_stopped_before_the_brief_or_never_prepared_is_not_started(starts, name):
     assert _item(starts, starts.v461, name)["dispatch_attempt"] == 0
     before, after = _item(starts, starts.v461, name), _item(starts, starts.upgraded, name)
-    assert after == {**before, "first_brief_at": None, "unstarted_attempt": None}
+    added = ("first_brief_at", "unstarted_attempt", "dependency_hold", "dependency_checked_at")
+    assert after == {**before, **dict.fromkeys(added)}
 
 
 def test_failed_mail_with_a_started_session_then_retry_is_started(starts):

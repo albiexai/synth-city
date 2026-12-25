@@ -113,6 +113,6 @@ async def release_held(db: AsyncSession, scope: TeamGithubScope, item: WaitingIt
         return False
     return await release_unstarted(
         db, scope, item.reservation,
-        then={"dispatch_status": "pending", "pending_reason": None, "status_note": text},
+        then=dict(dispatch_status="pending", pending_reason=None, status_note=text),
         only_if=(*_as_read(item), GithubWorkItem.dependency_hold.is_not(None),
                  GithubWorkItem.dependency_checked_at == evaluation.observed_at))
