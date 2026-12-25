@@ -879,6 +879,7 @@ describe('the recent pages of the person before', () => {
   const own = () => sessionStorage.setItem(OWN.session, OLGA)
   const remembered = () => { localStorage.setItem(REMEMBERED, ANA); sessionStorage.setItem(OWN.ask, '1') }
   const asked = () => sessionStorage.setItem(OWN.ask, '1')
+  const everywhere = () => { sessionStorage.removeItem(OWN.ask); localStorage.setItem(REMEMBERED, ANA) }
   it.each<[string, number, keyof typeof OFFERS, string, () => unknown, boolean]>([
     ['comes late', 200, 'OFFERED', 'a remembered person', remembered, true],
     ['comes late', 200, 'OFFERED', 'an own session', own, true],
@@ -892,6 +893,8 @@ describe('the recent pages of the person before', () => {
     ['never comes', 0, 'OFF', 'nobody', nobody, false],
     ['never comes', 0, 'OFFERED', 'a remembered person', remembered, true],
     ['never comes', 0, 'OFFERED', 'only the mark', asked, true],
+    ['never comes', 0, 'OFFERED', 'a person signed in for all tabs', everywhere, true],
+    ['comes late', 200, 'OFFERED', 'a person signed in for all tabs', everywhere, true],
   ])('do not hold up a person who comes back from GitHub, when the status %s (%i, %s) after %s', async (_when, code, offers, _who, before, cleared) => {
     const body = status = OFFERS[offers]
     await load('/sign-in?returnTo=%2Fteams')
