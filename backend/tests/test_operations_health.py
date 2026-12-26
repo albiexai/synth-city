@@ -986,6 +986,7 @@ SUPERVISOR_SEES = {
     "admission_missing": True,
     "assigned_member_cannot_wake": False,
     "campaign_finish_poll_failed": False,
+    "dependency_base_mismatch": True,
     "dependency_links_unreadable": True,
     "installation_check_failed": False,
     "item_skipped": True,

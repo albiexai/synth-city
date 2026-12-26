@@ -10,6 +10,7 @@ v4.7  Milestone   active                               release-team · 9 h 30 mi
 │ ███████████▓▓!▒▒▒▒▒░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ │
 │ █ 27 delivered   ▓ 5 under way   ! 2 need attention   ▒ 11 queued            │
 │ ░ 130 not started                                                            │
+│ Delivered per hour  ▃▃▅▅▁▇██▇▅▇▅   about 2 an hour                           │
 │ 17 closed without delivery, not counted                                      │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ╭ Under way · 5 ───────────────────────────────────────────────────────────────╮
@@ -19,6 +20,5 @@ v4.7  Milestone   active                               release-team · 9 h 30 mi
 │ B2  checks    [DP-D7b] Decide what existing items had started                │
 │ B5  review    CI: use the test selection in the backend workflow, with a ful…│
 ╰──────────────────────────────────────────────────────────────────────────────╯
-
 
 ↑/↓ select  Tab pane  Enter open  i issue  L agent  r reload  ? help  Esc back

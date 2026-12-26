@@ -13,7 +13,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter, deque
-from collections.abc import Mapping, Set
+from collections.abc import Collection, Mapping, Set
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -40,6 +41,7 @@ from app.services.agent_status_service import agent_status_service
 from app.services.github_rate_limit_service import github_rate_limit_service
 
 if TYPE_CHECKING:
+    from app.services.dependency_rules import BaseTarget
     from app.services.installation.engine import CheckResult
 
 logger = logging.getLogger(__name__)
@@ -51,6 +53,7 @@ POLL_ROLLED_BACK = "poll_rolled_back"
 TEAM_SUMMARY_OVERLOAD = "team_summary_overload"
 CAMPAIGN_FINISH_POLL_FAILED = "campaign_finish_poll_failed"
 ASSIGNED_MEMBER_CANNOT_WAKE = "assigned_member_cannot_wake"
+DEPENDENCY_BASE_MISMATCH = "dependency_base_mismatch"
 DEPENDENCY_LINKS_UNREADABLE = "dependency_links_unreadable"
 INSTALLATION_CHECK_FAILED = "installation_check_failed"
 INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
@@ -59,10 +62,10 @@ REPOSITORY_RENAMED = "repository_renamed"
 SUPERVISOR_NOTICE_UNCOVERED = "supervisor_notice_uncovered"
 TWO_SUPERVISORS = "two_supervisors"
 WORKSPACE_PROVISION_FAILED = "workspace_provision_failed"
-KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, DEPENDENCY_LINKS_UNREADABLE,
-         INSTALLATION_CHECK_FAILED, ITEM_SKIPPED, POLL_ROLLED_BACK, RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED,
-         SUPERVISOR_NOTICE_UNCOVERED, TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE,
-         WORKSPACE_PROVISION_FAILED)
+KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, DEPENDENCY_BASE_MISMATCH,
+         DEPENDENCY_LINKS_UNREADABLE, INSTALLATION_CHECK_FAILED, ITEM_SKIPPED, POLL_ROLLED_BACK,
+         RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED, SUPERVISOR_NOTICE_UNCOVERED, TEAM_SUMMARY_OVERLOAD,
+         TWO_SUPERVISORS, VERIFYING_AFTER_MERGE, WORKSPACE_PROVISION_FAILED)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
 # tune it is another silent failure.
@@ -70,6 +73,8 @@ VERIFYING_AFTER_MERGE_MINUTES = 15  # an item still 'verifying' this long after 
 SKIPPED_POLLS = 5                   # verification skipped the same item this many polls in a row
 MISSING_ADMISSION_POLLS = 3         # a labeled ready issue had no work item for this many polls in a row
 UNREAD_LINK_POLLS = 5               # a scope had unreadable issue links this many polls in a row
+BASE_MISSES = 3                     # the workspaces of an item lacked the same merges this many times in a row
+BASE_RETRY_SECONDS = 600            # from then on, the time between two tries
 SWEEP_LIMIT = 8                     # PR reads per poll for the merged check
 NOTICE_SUBJECT = "Operations finding"
 _NAME_TAKEN = "another repository has also had that name"
@@ -119,6 +124,20 @@ def _visible_finding():
     from app.services.installation.runner import installation_runner
 
     return True if installation_runner.contributes_health() else OperationsFinding.kind != INSTALLATION_CHECK_FAILED
+
+
+@dataclass(frozen=True)
+class _BaseMiss:
+    """The merges that the last workspace of an item lacked."""
+
+    scope_id: int
+    target: BaseTarget
+    missing: frozenset[str]
+    times: int  # in a row, for the same target and merges
+    at: float
+
+    def still_needed(self, target: BaseTarget, required: Collection[str]) -> bool:
+        return self.target == target and self.missing.issubset(required)
 
 
 class _SummaryFailureWindow:
@@ -173,6 +192,8 @@ class OperationsHealthService:
         self._skips: dict[tuple[int, int], int] = {}      # (scope id, work item id) -> polls in a row
         self._missing: dict[tuple[int, int], int] = {}    # (scope id, issue number) -> polls in a row
         self._unread_links: dict[int, int] = {}           # scope id -> polls in a row
+        self._base_misses: dict[int, _BaseMiss] = {}      # work item id -> its last try
+        self._base_clock = monotonic
         self._assigned_unwakeable_since: dict[int, dict[int, float]] = {}
         self._wake_clock = monotonic
         self._summary_windows: dict[int, _SummaryFailureWindow] = {}
@@ -491,6 +512,63 @@ class OperationsHealthService:
                                 f"at least {UNREAD_LINK_POLLS} polls in a row: {named}{more}.{pause}"))
         except Exception:
             self._failed("unread links record")
+
+    async def record_base_check(
+        self, scope_id: int, item: GithubWorkItem, target: BaseTarget, missing: Collection[str], prepared: str,
+    ) -> None:
+        """Called after each check of a workspace. The third equal failure in a row opens the finding."""
+        item_id, last, times = item.id, self._base_misses.pop(item.id, None), 1
+        if missing:
+            if last and (last.target, last.missing) == (target, frozenset(missing)):
+                times += last.times
+            self._base_misses[item_id] = _BaseMiss(scope_id, target, frozenset(missing), times, self._base_clock())
+        subject = f"work_item:{item_id}"
+        try:
+            async with self._session() as db:
+                if not missing:
+                    await self._resolve(db, await self._open_findings(db, DEPENDENCY_BASE_MISMATCH, subject=subject))
+                elif times >= BASE_MISSES:
+                    await self._open(
+                        db, kind=DEPENDENCY_BASE_MISMATCH, subject=subject, scope_id=scope_id, work_item_id=item_id,
+                        detail=(f"Issue #{item.issue_number} could not start {times} times in a row. The base branch is "
+                                f"{target.branch}. Its workspace was made from {prepared} and does not prove these "
+                                f"merges: {', '.join(sorted(missing))}."))
+        except Exception:
+            self._failed("base check record")
+
+    def missing_from_base(self, item_id: int, target: BaseTarget, required: Collection[str]) -> frozenset[str]:
+        """The merges that keep the item from another try now. Another target or requirement is tried at once."""
+        last = self._base_misses.get(item_id)
+        if (last is None or last.times < BASE_MISSES or not last.still_needed(target, required)
+                or self._base_clock() - last.at >= BASE_RETRY_SECONDS):
+            return frozenset()
+        return last.missing
+
+    async def settle_base_checks(
+        self, scope_id: int, needs: Mapping[int, tuple[BaseTarget, Collection[str]] | None],
+    ) -> None:
+        """Called in each poll with what each waiting item needs now. ``None``: the poll does not know it.
+
+        It forgets the failures of an item that needs something else or waits no more, and closes their findings.
+        After a restart the failures are not known: the finding then stays while the item needs any merge.
+        """
+        known = dict(self._base_misses)
+
+        def is_over(item_id: int) -> bool:
+            if item_id not in needs or needs[item_id] is None:
+                return item_id not in needs
+            target, required = needs[item_id]
+            return not (known[item_id].still_needed(target, required) if item_id in known else required)
+
+        for item_id in [item_id for item_id, last in known.items() if last.scope_id == scope_id and is_over(item_id)]:
+            del self._base_misses[item_id]
+        try:
+            async with self._session() as db:
+                await self._resolve(db, [
+                    finding for finding in await self._open_findings(db, DEPENDENCY_BASE_MISMATCH, scope_id=scope_id)
+                    if is_over(finding.work_item_id)])
+        except Exception:
+            self._failed("base check settlement")
 
     async def record_assigned_mail_wakes(self, scope_id: int, interval_seconds: int) -> None:
         """Observe assigned owners and current reviewers without sending a wake."""
