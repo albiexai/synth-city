@@ -1522,6 +1522,7 @@ class MailMessage(Base):
             "delivery_key",
             unique=True,
             sqlite_where=text("delivery_key IS NOT NULL"),
+            postgresql_where=text("delivery_key IS NOT NULL"),
         ),
     )
 
@@ -1629,6 +1630,7 @@ class GithubApprovalRequest(Base):
             "work_item_id",
             unique=True,
             sqlite_where=text("status = 'pending'"),
+            postgresql_where=text("status = 'pending'"),
         ),
     )
 
