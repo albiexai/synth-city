@@ -85,7 +85,7 @@ describe("selecting a station of the chain graph", () => { // invariant
   it("has one Tab stop, at the first unfinished issue; arrows move, Enter selects and Escape clears", async () => {
     const user = userEvent.setup();
     render(<><button type="button">before</button><ChainGraph data={data} /></>);
-    screen.getByRole("button", { name: "before" }).focus();
+    screen.getByRole("button", { name: "Hide delivered" }).focus();
     await user.tab();
     expect(button(102)).toHaveFocus(); // 101 is delivered
     await user.tab();
@@ -132,5 +132,20 @@ describe("selecting a station of the chain graph", () => { // invariant
     view.rerender(<ChainGraph data={{ ...data, stations: data.stations.slice(0, 2), links: data.links.slice(0, 1), outside: [data.outside[0]] }} />);
     expect(details()).not.toBeInTheDocument();
     expect(dimmed()).toEqual([]);
+  });
+
+  it("clears the selection on a fold, and then counts and marks only what shows", () => {
+    const view = render(<ChainGraph data={data} />);
+    fireEvent.click(button(102));
+    fireEvent.click(screen.getByRole("button", { name: "Hide delivered" }));
+    expect(details()).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Selection cleared.");
+
+    fireEvent.click(button(103));
+    expect(screen.getByRole("status")).toHaveTextContent("#103 selected. Marked: 2 before it, 0 after it.");
+    // A refresh can deliver the selected issue. Its details leave with it.
+    view.rerender(<ChainGraph data={{ ...data, stations: data.stations.map((each) =>
+      each.issue_number === 103 ? { ...each, state: "delivered", states: ["delivered"] } : each) }} />);
+    expect(details()).not.toBeInTheDocument();
   });
 });
