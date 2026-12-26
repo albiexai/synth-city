@@ -213,7 +213,7 @@ async def _check_scope(db, client, scope, settings, back: bool, on: bool) -> dic
     from app.services.github_client import GithubClientResponseError
     from app.services.github_dispatch_service import github_dispatch_service
     from app.services.github_watcher_service import (
-        _RECOVERABLE_STATUSES, _blocked_admission_numbers, _load_milestone_deferrals, _parse_gh_ts,
+        _RECOVERABLE_STATUSES, _blocked_admission_numbers, _load_milestone_deferrals, _parse_gh_ts, _repository_scope,
         matches_milestone_route, milestone_routes)
     from app.services.github_work_item_disposition_service import disposition_kind
     from app.services.issue_links_service import blocker_from, read_links, total_blocked_by
@@ -263,7 +263,12 @@ async def _check_scope(db, client, scope, settings, back: bool, on: bool) -> dic
               and await github_dispatch_service.can_auto_retry_from_issue_update(db, row)):
             retried.add(number)
     admitted = new | retried
-    admitted -= await _blocked_admission_numbers(db, scope, admitted)
+    if back:
+        # Only a merge lasts. v4.6.1 can end the item of another team or free its workspace, and then admits the issue.
+        admitted -= set(await db.scalars(select(item.issue_number).join(TeamGithubScope).where(
+            *_repository_scope(scope), item.dispatch_status == "merged")))
+    else:
+        admitted -= await _blocked_admission_numbers(db, scope, admitted)
     admitted = {number for number in admitted
                 if matches_milestone_route(routes, scope.preset_id, milestone_title(ready.listed[number]))}
     # The poll also makes a requested retry waiting when its workspace is free, whatever its issue says. On the way
