@@ -8,7 +8,9 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"os"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -284,5 +286,77 @@ func TestCampaignCancellationIsNotATeamFailure(t *testing.T) {
 	})
 	if rows, err := c.Campaigns(ctx, 0); !errors.Is(err, context.Canceled) || len(rows) != 0 {
 		t.Fatalf("canceled summary requests: %+v, %v", rows, err)
+	}
+}
+
+// v47Wire is one answer of a v4.7 wire fixture (DP-K1a), and the team that it is about.
+func v47Wire(t *testing.T, name, view string) (body string, team int64) {
+	t.Helper()
+	b, err := os.ReadFile("../../../../backend/tests/fixtures/v47_wire/" + name + ".json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file map[string]json.RawMessage
+	var summary struct {
+		Team int64 `json:"preset_id"`
+	}
+	if err := errors.Join(json.Unmarshal(b, &file), json.Unmarshal(file["summary"], &summary)); err != nil || file[view] == nil {
+		t.Fatalf("%s has no %s: %v", name, view, err)
+	}
+	return string(file[view]), summary.Team
+}
+
+// DP-K1: the campaign counts of a v4.7 answer. An unknown backlog stays unknown.
+func TestCampaignReadsTheV47Wire(t *testing.T) {
+	type counts struct {
+		done, underWay, toDo int
+		known, stale         bool
+	}
+	for name, want := range map[string]*counts{
+		"unread_repository":        {},
+		"before_first_reading":     {underWay: 1},
+		"finished_with_uncertain":  {done: 2, known: true},
+		"held_item":                {toDo: 2, known: true},
+		"not_started_with_reason":  {toDo: 2, known: true},
+		"dependency_problems":      {toDo: 2, known: true},
+		"deliveries":               {done: 3, toDo: 1, known: true},
+		"deliveries_without_start": nil, // no campaign record and nothing open: no row
+	} {
+		body, team := v47Wire(t, name, "summary")
+		c := teamClient(t, map[string]string{teamsPath + "/" + strconv.FormatInt(team, 10) + "/summary": body})
+		rows, err := c.Campaigns(t.Context(), team)
+		if err != nil || len(rows) > 1 || len(rows) == 1 && (rows[0].Err != nil || rows[0].Status != "active") {
+			t.Fatalf("%s: %+v, %v", name, rows, err)
+		}
+		var got *counts
+		if len(rows) == 1 {
+			r := rows[0]
+			got = &counts{r.Done, r.UnderWay, r.ToDo, r.BacklogKnown, r.BacklogStale}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %+v, want %+v", name, got, want)
+		}
+	}
+}
+
+// DP-K1: the work list of a v4.7 answer, with a held item.
+func TestWorkListReadsTheV47Wire(t *testing.T) {
+	for name, want := range map[string][]string{
+		"unread_repository":       nil,
+		"before_first_reading":    {"#1 dispatched active"},
+		"finished_with_uncertain": {"#2 merged finished", "#1 merged finished"},
+		"held_item":               {"#1 pending queued"},
+		"not_started_with_reason": nil,
+	} {
+		body, _ := v47Wire(t, name, "work")
+		page, err := serve(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) }).
+			List(t.Context(), Query{Campaign: 1, Category: "all"})
+		var got []string
+		for _, item := range page.Items {
+			got = append(got, "#"+strconv.FormatInt(item.IssueNumber, 10)+" "+item.Status+" "+item.Category)
+		}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %q, %v, want %q", name, got, err, want)
+		}
 	}
 }
