@@ -160,6 +160,16 @@ async def test_cycle_through_the_repository_of_another_team(store):  # noqa: F81
         {("acme/renamed", 1)}, {(LIB, 2)}]
 
 
+async def test_a_large_cycle_is_built_once(store):  # noqa: F811
+    """Its members share one ``Cycle``, so what is stored grows with the number of issues, not with its square."""
+    scope, _ = await _team(store)
+    size = 200
+    await _show(store, scope, *(judged(number, number % size + 1) for number in range(1, size + 1)))
+    async with store() as db:
+        cycles = await load_cycles(db, await load_display(db, [scope]))
+    assert len(cycles) == size and len({id(cycle) for cycle in cycles.values()}) == 1
+
+
 @pytest.fixture
 def unread(monkeypatch):
     monkeypatch.setattr(operations_health_service, "_unread_links", {})
