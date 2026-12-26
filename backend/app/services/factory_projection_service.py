@@ -34,7 +34,7 @@ from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
 from app.services.agent_team_campaign_service import (
     AgentTeamCampaignService, BacklogIssue, _backlog, _parent, _repository, agent_team_campaign_service,
 )
-from app.services.dependency_projection import Reader
+from app.services.dependency_projection import Reader, needs_attention
 from app.services.github_coordination_service import hold_code
 from app.services.github_dispatch_difficulty import difficulty_from_labels, tier_allows_difficulty
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
@@ -786,6 +786,8 @@ async def work_list(db, filters, limit, cursor, team_ids: frozenset[int] | None 
         query = query.where(AgentTeamPreset.id == team_id,
                             tuple_(repository, GithubWorkItem.issue_number).in_(sorted(selected)))
         query = _current_rows(query, ended)  # one row for each issue: history is in "All time"
+    if filters.dependency:
+        query = query.where(GithubWorkItem.id.in_(await _attention_items(db, query, dependencies)))
     kind, owner_positions = "work", None
     cursor_rank = None
     if filters.owner_slot_id is not None and filters.category == "queued" and filters.sort == "updated":
@@ -830,6 +832,19 @@ async def work_list(db, filters, limit, cursor, team_ids: frozenset[int] | None 
         has_more=has_more, next_cursor=encode_cursor(kind, filters, rows[-1][0], cursor_rank) if has_more else None,
         counts=selected_counts, items=await work_projections(db, rows, now, owner_positions, dependencies),
         campaign=campaign)
+
+
+async def _attention_items(db, query, dependencies: WorkDependencies | None) -> list[int]:
+    """The items of ``query`` that need attention, by the answer for its reader. Nothing without ``dependencies``."""
+    if dependencies is None:
+        return []
+    item = GithubWorkItem
+    rows = await db.execute(query.where(
+        item.dispatch_status.not_in(FINISHED_STATUSES),
+        or_(item.dependency_hold.is_not(None), item.first_brief_at.is_not(None)),
+    ).with_only_columns(item.id, item.scope_id, item.issue_number, item.dispatch_status, item.milestone_replaced_at,
+                        item.first_brief_at, item.dependency_hold))
+    return [row.id for row in rows if needs_attention(dependencies.of_item(row))]
 
 
 async def _campaign_work_scope(db, filters: wire.WorkFilters, team_ids: frozenset[int] | None,
@@ -1074,7 +1089,7 @@ async def _not_started_issues(
                 repository=wire.GithubIdentity(owner=scope.repo_owner, name=scope.repo_name),
                 dependencies=dependencies.of_issue(scope.id, number) if dependencies else None,
             ))
-    return rows
+    return [row for row in rows if needs_attention(row.dependencies)] if filters.dependency else rows
 
 
 def _not_started_reason(issue, scope, routes, blocked, builders, busy):
