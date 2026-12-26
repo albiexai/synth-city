@@ -16,6 +16,7 @@ from app.services.dependency_facts import ProofRound
 from app.services.dependency_gate import GateRound, check_start
 from app.services.dependency_rules import BaseTarget
 from app.services.github_rate_limit_service import GithubRateLimited
+from app.services.ready_list_service import ReadyList
 from tests.agent_teams.test_delivery_records import JANUARY
 from tests.agent_teams.test_dependency_poll import AREA, HEAD_OF_BASE, ISSUES, MARK, READY, team  # noqa: F401
 from tests.agent_teams.test_github_dispatch_service import (  # noqa: F401 - the fixtures
@@ -43,7 +44,7 @@ def check(team):  # noqa: F811
             slots = (await db.scalars(select(AgentTeamSlot).order_by(AgentTeamSlot.position))).all()
             row = await db.scalar(select(GithubWorkItem).where(GithubWorkItem.issue_number == 1))
             found = await check_start(
-                db, scope, GateRound(TARGET, team.github.client), row, owner_slot_id=team.ids.builder,
+                db, scope, GateRound(ReadyList({}, {}, frozenset(), JANUARY), TARGET, team.github.client), row, owner_slot_id=team.ids.builder,
                 routing_method=method, slots=slots, leader_slot_id=team.ids.leader)
         assert await team.seen() == before  # it decides, and the dispatcher writes
         return found
@@ -115,11 +116,11 @@ async def test_issue_closed_after_the_poll_withdraws(check):
     assert (await check(state="closed")).outcome == "withdraw"
 
 
-@pytest.mark.parametrize("own, others", [("v1", 1), (None, 1), (None, 2)],
-                         ids=["milestone", "fallback", "fallback-two-destinations"])
+@pytest.mark.parametrize("own, others", [("v1", 1), (None, 1), (None, 2), ("v2", 1)],
+                         ids=["milestone", "fallback", "fallback-two-destinations", "one-milestone-for-two-teams"])
 async def test_issue_moved_to_another_team_does_not_start(team, check, own, others):  # noqa: F811
     await team.change(AgentTeamPreset, team.ids.preset, backlog_milestone=own)
-    teams = {await other_team(team, "v2") for _ in range(others)}
+    teams = {await other_team(team, "v2") for _ in range(others)} | ({team.ids.preset} if own == "v2" else set())
 
     found = await check(milestone={"number": 2, "title": "v2"})
 
@@ -140,9 +141,13 @@ async def test_harder_issue_than_the_builder_allows_is_rerouted(team, check, met
 @pytest.mark.parametrize("labels, method, outcome", [
     ((READY, "area:web"), "label", "rerouted"), ((READY, "area:web"), "classified", "rerouted"),
     ((READY,), "label", "rerouted"), ((READY,), "classified", "start"),
+    ((READY, "area:web"), "operator_resume", "start"), ((READY,), "reassigned", "start"),
 ])
 async def test_changed_area_label(team, check, labels, method, outcome):  # noqa: F811
-    """A builder that no area label chose needs none, but one that a label names now comes first."""
+    """A builder that no area label chose needs none, but one that a label names now comes first.
+
+    Neither takes the item away from a builder that a person chose.
+    """
     async with team.store.begin() as db:
         db.add(AgentTeamSlot(preset_id=team.ids.preset, position=2, display_name="Other", provider="codex-cli",
                              repo_id="app", repo_path="/fixture", repo_name="app", area_labels=["area:web"]))
