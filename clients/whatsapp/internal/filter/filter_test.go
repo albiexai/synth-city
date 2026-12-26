@@ -277,7 +277,7 @@ func FuzzOwnNumberForwardsOnlyTheOwnChat(f *testing.F) {
 		m.Alt = alt
 		filter := filter(true)
 		filter.Linked = func(string) bool { return true }
-		if filter.Decide(m).Forward && (!fromMe || !slices.Contains(filter.Own, chat)) {
+		if filter.Decide(m).Forward && (!fromMe || !slices.Contains(filter.Own, chat) || alt == other) {
 			t.Errorf("forwarded: chat %q, alternative %q, from me %v", chat, alt, fromMe)
 		}
 	})

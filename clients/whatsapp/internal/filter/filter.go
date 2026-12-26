@@ -74,7 +74,7 @@ func (f *Filter) Decide(m Incoming) Decision {
 	if d := f.ours(m.ID); d.Reason != "" {
 		return d
 	}
-	if f.OwnNumber && (!m.FromMe || !slices.Contains(f.Own, m.Chat)) {
+	if f.OwnNumber && (!m.FromMe || !slices.Contains(f.Own, m.Chat) || m.Alt != "" && !slices.Contains(f.Own, m.Alt)) {
 		return drop("other_chat")
 	}
 	if !f.OwnNumber && m.FromMe {
