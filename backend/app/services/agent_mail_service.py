@@ -14,7 +14,7 @@ import time
 from uuid import uuid4
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Awaitable, Callable, List, Optional
+from typing import Any, Awaitable, Callable, Collection, List, Optional
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -66,7 +66,7 @@ MCP_HEARTBEAT_TTL_SECONDS = 3600
 OBSERVED_TTL_SECONDS = 300
 STALE_REQUEST_MINUTES = 15
 AUTO_NUDGE_COOLDOWN_SECONDS = 30
-HELD_BACK_REASON = "cooldown"  # the reason of a wake that the cooldown held back
+HELD_BACK_REASON = "cooldown"  # of a wake that the cooldown held back, with the receipts that asked: "cooldown:7"
 # #2777: a Mail server's own proposal for its token, at least 256 bits (43 URL-safe characters).
 _PROPOSED_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _MAX_REGISTRATION_PROOFS = 4096
@@ -1558,6 +1558,7 @@ class AgentMailService:
                 await self.auto_nudge_members(
                     db,
                     recipients,
+                    message_ids=[message.id],
                     bypass_cooldown=bypass_nudge_cooldown,
                     nudge_prompt=nudge_prompt,
                 )
@@ -3083,10 +3084,15 @@ class AgentMailService:
         db: AsyncSession,
         member_ids: set[int],
         *,
+        message_ids: Collection[int] = (),
         bypass_cooldown: bool = False,
         nudge_prompt: str = INBOX_CHECK_PROMPT,
     ) -> list[dict[str, str | int]]:
-        """Best-effort delivery wakeup for exactly bound team recipients."""
+        """Best-effort delivery wakeup for exactly bound team recipients.
+
+        ``message_ids`` names the Mail this wake is for. A wake that the cooldown holds back is sent later only while
+        one of them is unread; without them it is recorded and not sent later.
+        """
         if not member_ids:
             return []
         await self.sync_observed_sessions(db)
@@ -3102,8 +3108,11 @@ class AgentMailService:
             ):
                 # #3192: keep it in the ledger. The wake follow-up sends it after the cooldown.
                 unread, pending = await self.counts_for_member(db, member_id)
+                asked = (await db.scalars(select(MailReceipt.id).where(
+                    MailReceipt.member_id == member_id, MailReceipt.message_id.in_(message_ids)))).all()
                 db.add(MailWakeAttempt(
-                    member_id=member_id, actor_type="server", source="auto_nudge", reason_code=HELD_BACK_REASON,
+                    member_id=member_id, actor_type="server", source="auto_nudge",
+                    reason_code=":".join([HELD_BACK_REASON, *map(str, asked)]),
                     correlation_id=uuid4().hex, unread_count=unread, pending_count=pending, result="refused"))
                 await db.commit()
                 continue

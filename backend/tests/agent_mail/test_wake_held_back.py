@@ -5,11 +5,14 @@ The two-session test also runs on PostgreSQL when SYNTH_CITY_TEST_POSTGRES_URL n
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import os
 import subprocess
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -20,9 +23,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.config import settings
 from app.database import Base
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, GithubOwnerObservationPause, GithubWorkItem, MailAgentSession, MailMessage,
-    MailReceipt, MailTeamMember, MailWakeAttempt, TeamGithubScope,
+    AgentTeamPreset, AgentTeamSlot, GithubOwnerObservationPause, GithubWorkItem, MailAgentSession, MailReceipt,
+    MailTeamMember, MailWakeAttempt, TeamGithubScope,
 )
+from app.models.schemas import MailMessageCreate
 from app.services import wake_followup_service as followup_module
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_status_service import agent_status_service
@@ -75,9 +79,11 @@ def outside(monkeypatch):
     monkeypatch.setattr(agent_status_service, "for_members", for_members)
     monkeypatch.setattr(agent_mail_service, "sync_observed_sessions", no_discovery)
     monkeypatch.setattr(agent_mail_service, "_last_auto_nudge_at", {})
-    event.listen(MailWakeAttempt, "before_insert", stamp)
+    for model in (MailReceipt, MailWakeAttempt):
+        event.listen(model, "before_insert", stamp)
     yield state
-    event.remove(MailWakeAttempt, "before_insert", stamp)
+    for model in (MailReceipt, MailWakeAttempt):
+        event.remove(model, "before_insert", stamp)
 
 
 async def seed(db):
@@ -111,13 +117,8 @@ async def seed(db):
 async def mail(world, at: str, *, nudge=True):
     """A message for the builder at this time of the day, with its ordinary wake."""
     Clock.current = datetime.fromisoformat(f"2026-12-26T{at}")
-    message = MailMessage(body_markdown="Approval decision.", created_at=Clock.current)
-    world.db.add(message)
-    await world.db.flush()
-    world.db.add(MailReceipt(message_id=message.id, member_id=world.member.id, created_at=Clock.current))
-    await world.db.commit()
-    if nudge:
-        await agent_mail_service.auto_nudge_members(world.db, {world.member.id})
+    await agent_mail_service.send_message(world.db, MailMessageCreate(
+        kind="message", recipient_member_id=world.member.id, body_markdown="Approval decision."), auto_nudge=nudge)
 
 
 async def read_new(world):
@@ -154,7 +155,7 @@ async def test_an_approval_inside_the_cooldown_wakes_the_builder_after_it(held, 
     assert outside.wakes == 2
     rows = (await held.db.scalars(select(MailWakeAttempt).order_by(MailWakeAttempt.id))).all()
     assert [(row.source, row.reason_code, row.result) for row in rows] == [
-        ("auto_nudge", "auto_nudge", "delivered"), ("auto_nudge", "cooldown", "refused"),
+        ("auto_nudge", "auto_nudge", "delivered"), ("auto_nudge", "cooldown:3", "refused"),
         ("auto_nudge", "held_back:2", "claimed"), ("auto_nudge", "held_back:2", "delivered")]
 
 
@@ -201,13 +202,68 @@ async def test_what_happens_between_the_claim_and_the_delivery_stops_the_late_wa
     assert (len(reads), outside.wakes) == (2, wakes)
 
 
-async def test_a_message_that_wakes_nobody_on_purpose_gives_no_late_wake(db, outside):
+@pytest.mark.parametrize("read_at", ["before the sweep", "during the sweep"])
+async def test_a_message_that_wakes_nobody_on_purpose_gives_no_late_wake(held, outside, read_at):
+    reads = []
+
+    async def read_then_silent_mail():
+        reads.append(1)
+        if len(reads) == 2:  # directly before the delivery
+            await read_new(held)
+            await mail(held, "12:20:00", nudge=False)
+
+    if read_at == "before the sweep":
+        reads.append(1)
+        await read_then_silent_mail()
+    outside.on_native_read = read_then_silent_mail
+    assert await sweep(held, "12:21:00") == []
+    assert await sweep(held, "12:30:00") == []  # after a restart
+    assert len(reads) == 2  # a settled wake is not chosen: its member's native state is not read again
+    assert outside.wakes == 1
+
+
+async def test_a_second_held_back_message_still_wakes_after_the_first_was_read(held, outside):
+    await read_new(held)
+    await mail(held, "12:03:10")
+    assert await sweep(held, "12:04:00") == [held.member.id]
+    await sweep(held, "12:05:00")
+    assert outside.wakes == 2
+
+
+async def test_a_held_back_wake_that_names_no_message_is_only_recorded(db, outside):
     world = await seed(db)
     await mail(world, "12:02:51")
-    await read_new(world)
     await mail(world, "12:03:08", nudge=False)
+    await agent_mail_service.auto_nudge_members(db, {world.member.id})
+    outside.native.idle_since = datetime(2026, 12, 26, 12, 3, 2, tzinfo=timezone.utc)
     assert await sweep(world, "12:04:00") == []
+    assert (await db.get(MailWakeAttempt, 2)).reason_code == "cooldown"
     assert outside.wakes == 1
+
+
+WAKES = {  # each call and the message that it names; a wake with "bypass" has no cooldown and is never held back
+    "api/v1/agent_mail.py": ["[response.request_message_id]", "[message.id]", "[linked.id]"],
+    "services/agent_mail_service.py": ["[message.id]"],
+    "services/campaign_ask_service.py": ["[sent_id]"],
+    "services/campaign_finish_service.py": ["list(recipients.values())"],
+    "services/campaign_pace_service.py": ["[message_id]"],
+    "services/github_approval_service.py": ["bypass", "bypass", "bypass"],
+    "services/github_coordination_service.py": ["[message.id]"],
+    "services/github_dispatch_service.py": ["bypass", "bypass", "[message.id]", "[message.id]"],
+    "services/github_verification_service.py": ["[wake[1]]"],
+}
+
+
+async def test_every_wake_names_its_message():
+    app, found = Path(followup_module.__file__).parents[1], {}
+    for path in sorted(app.rglob("*.py")):
+        calls = [node for node in ast.walk(ast.parse(path.read_text())) if isinstance(node, ast.Call)
+                 and getattr(node.func, "attr", "") == "auto_nudge_members"]
+        for call in sorted(calls, key=lambda node: node.lineno):
+            named = {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords}
+            origin = named.get("message_ids") or ("bypass" if named.get("bypass_cooldown") == "True" else None)
+            found.setdefault(str(path.relative_to(app)), []).append(origin)
+    assert found == WAKES
 
 
 DEFERRALS = {  # what changes, its value that stops a wake, its value that allows one
@@ -273,7 +329,9 @@ async def test_a_wake_that_the_transport_refused_is_not_repeated(held, outside):
     outside.refuse = True
     assert await sweep(held, "12:04:00") == []
     outside.refuse = False
+    outside.on_native_read = AsyncMock()
     assert await sweep(held, "12:05:00") == []
+    outside.on_native_read.assert_not_awaited()
     assert outside.wakes == 1
     assert (await held.db.get(MailWakeAttempt, 2)).failure_code == "wake_transport_failed"
 
