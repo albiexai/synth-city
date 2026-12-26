@@ -8,8 +8,8 @@ import logging
 import re
 import secrets
 import subprocess
-from collections.abc import Collection, Iterable
-from dataclasses import dataclass, replace
+from collections.abc import Awaitable, Collection, Iterable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
@@ -360,6 +360,25 @@ class BriefNotStored(RuntimeError):
     """The assignment Mail of this start is not in the database, so nothing may be launched."""
 
 
+class StartRefused(Exception):
+    """Something that the start check relied on changed before the brief was stored. Nothing was sent or launched."""
+
+    def __init__(self, evaluation: Evaluation | None = None):
+        super().__init__("The start is not current")
+        self.evaluation = evaluation  # the new decision, when it is another one
+
+
+@dataclass(frozen=True)
+class CheckedStart:
+    """What the start check let go. The transaction that stores the brief compares it with the current rows."""
+
+    check: StartCheck
+    polled: tuple[str, str, str, str]
+    preset_id: int
+    acquisition: tuple = field(repr=False)  # with the lease token
+    require_autonomy: bool
+
+
 class GithubAuthModeUnresolved(RuntimeError):
     pass
 
@@ -437,10 +456,11 @@ def prepared_attempt_from_row(item: GithubWorkItem) -> PreparedAttempt:
 
 class GithubDispatchService:
     async def _update_current_item(
-        self, db: AsyncSession, item: GithubWorkItem, identity: tuple, **values,
+        self, db: AsyncSession, item: GithubWorkItem, identity: tuple, *, locked: bool = False, **values,
     ) -> bool:
-        """A delayed writer cannot revive a cancelled or replaced start."""
-        await db.commit()  # Close a WAL read snapshot before the conditional write.
+        """A delayed writer cannot revive a cancelled or replaced start. ``locked``: stay in the caller's transaction."""
+        if not locked:
+            await db.commit()  # Close a WAL read snapshot before the conditional write.
         result = await db.execute(update(GithubWorkItem).where(
             _item_identity_clause(identity),
         ).values(**values, updated_at=datetime.utcnow())
@@ -1203,6 +1223,86 @@ class GithubDispatchService:
                 return False
         return True
 
+    @staticmethod
+    def _start_conditions(
+        scope: TeamGithubScope, identity: tuple, acquisition: tuple, require_autonomy: bool,
+    ) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+        """The authority with the exact lease, and the refusal of the difficulty, for a conditional write."""
+        difficulty_refusal = exists(select(AgentTeamSlot.id).where(
+            AgentTeamSlot.id == identity[3], AgentTeamSlot.preset_id == scope.preset_id,
+            ~tier_allows_difficulty_sql(AgentTeamSlot.capability_tier, GithubWorkItem.issue_difficulty),
+        ).correlate(GithubWorkItem))
+        authority = exists(select(TeamGithubScope.id).join(
+            AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id,
+        ).join(AgentTeamSlot, AgentTeamSlot.id == AgentTeamPreset.leader_slot_id).where(
+            TeamGithubScope.id == scope.id, TeamGithubScope.preset_id == scope.preset_id,
+            TeamGithubScope.enabled.is_(True), AgentTeamSlot.enabled.is_(True),
+            AgentTeamSlot.preset_id == scope.preset_id,
+            AgentTeamPreset.autonomy_enabled.is_(True) if require_autonomy else True,
+        )) & exists(select(AgentTeamSlot.id).where(
+            AgentTeamSlot.id == identity[3], AgentTeamSlot.preset_id == scope.preset_id,
+            AgentTeamSlot.enabled.is_(True), _eligible_owner_condition(scope.preset_id),
+        )) & exists(select(GithubWorkspace.id).where(
+            GithubWorkspace.id == acquisition[0], GithubWorkspace.scope_id == scope.id,
+            GithubWorkspace.leased_item_id == acquisition[1],
+            _identity_value_clause(GithubWorkspace.leased_at, acquisition[2]),
+            GithubWorkspace.lease_token == acquisition[3],
+        ))
+        return authority, difficulty_refusal
+
+    async def _confirm_start(
+        self, db: AsyncSession, item: GithubWorkItem, identity: tuple, start: CheckedStart,
+    ) -> bool:
+        """Take the writer lock and decide again, without a request. Raises StartRefused.
+
+        True: the caller stores the brief in the same transaction. False: this start has its brief already.
+        """
+        from app.services.dependency_gate import decide_again
+        from app.services.github_coordination_service import hold_code
+        from app.services.github_watcher_service import matches_milestone_route, milestone_routes
+
+        await _lock_dispatch_team(db, start.preset_id)
+        stored = await self._assignment_stored(db, item, identity)
+        if stored and not start.check.evaluation.started:
+            return False  # another controller has decided and stored it meanwhile
+        scope = await db.get(TeamGithubScope, item.scope_id, populate_existing=True)
+        if scope is None or scope.preset_id != start.preset_id or hold_code() or _what_is_polled(scope) != start.polled:
+            raise StartRefused
+        authority, difficulty_refusal = self._start_conditions(
+            scope, identity, start.acquisition, start.require_autonomy)
+        current = await db.execute(update(GithubWorkItem).where(
+            _item_identity_clause(identity), authority, ~difficulty_refusal,
+            GithubWorkItem.attention_disposition.is_(None),  # the claim took the mark that was checked
+            ~exists().where(AgentTeamPreset.id == start.preset_id, AgentTeamPreset.dispatch_paused.is_(True)),
+        ).values(updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
+        if current.rowcount != 1 or not matches_milestone_route(
+                await milestone_routes(db, scope), start.preset_id, start.check.route.milestone):
+            raise StartRefused
+        evaluation = await decide_again(db, start.check, started=item.first_brief_at is not None)
+        if not evaluation.same_decision(start.check.evaluation):
+            raise StartRefused(evaluation)
+        return not stored
+
+    async def _refuse_brief(
+        self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, identity: tuple,
+        evaluation: Evaluation | None,
+    ) -> None:
+        """The next poll decides again. An item that has started, or an operator hold, keeps the reservation. Commits."""
+        from app.services.dependency_gate import refuse_assignment
+        from app.services.dependency_hold_service import store_decision, waiting_item
+        from app.services.github_coordination_service import hold_code
+
+        await db.refresh(item)
+        await db.refresh(scope)
+        held = hold_code()
+        if not held and item.first_brief_at is None:
+            waiting = waiting_item(scope, item, await github_workspace_service.get_leased_workspace(db, item.id))
+            await refuse_assignment(db, scope, waiting, identity, evaluation)
+        elif await self._update_current_item(
+                db, item, identity, dispatch_status="pending", pending_reason=None) and evaluation and not held:
+            await store_decision(db, waiting_item(scope, item, None), evaluation, source="assignment")
+        await db.commit()
+
     async def _start_remains_current(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem,
         identity: tuple, workspace: GithubWorkspace, acquisition: tuple,
@@ -1224,26 +1324,7 @@ class GithubDispatchService:
         await db.execute(update(AgentTeamPreset).where(
             AgentTeamPreset.id == scope.preset_id,
         ).values(updated_at=AgentTeamPreset.updated_at))
-        difficulty_refusal = exists(select(AgentTeamSlot.id).where(
-            AgentTeamSlot.id == identity[3], AgentTeamSlot.preset_id == scope.preset_id,
-            ~tier_allows_difficulty_sql(AgentTeamSlot.capability_tier, GithubWorkItem.issue_difficulty),
-        ).correlate(GithubWorkItem))
-        authority = exists(select(TeamGithubScope.id).join(
-            AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id,
-        ).join(AgentTeamSlot, AgentTeamSlot.id == AgentTeamPreset.leader_slot_id).where(
-            TeamGithubScope.id == scope.id, TeamGithubScope.preset_id == scope.preset_id,
-            TeamGithubScope.enabled.is_(True), AgentTeamSlot.enabled.is_(True),
-            AgentTeamSlot.preset_id == scope.preset_id,
-            AgentTeamPreset.autonomy_enabled.is_(True) if require_autonomy else True,
-        )) & exists(select(AgentTeamSlot.id).where(
-            AgentTeamSlot.id == identity[3], AgentTeamSlot.preset_id == scope.preset_id,
-            AgentTeamSlot.enabled.is_(True), _eligible_owner_condition(scope.preset_id),
-        )) & exists(select(GithubWorkspace.id).where(
-            GithubWorkspace.id == acquisition[0], GithubWorkspace.scope_id == scope.id,
-            GithubWorkspace.leased_item_id == acquisition[1],
-            _identity_value_clause(GithubWorkspace.leased_at, acquisition[2]),
-            GithubWorkspace.lease_token == acquisition[3],
-        ))
+        authority, difficulty_refusal = self._start_conditions(scope, identity, acquisition, require_autonomy)
         result = await db.execute(update(GithubWorkItem).where(
             _item_identity_clause(identity), authority, ~difficulty_refusal,
         ).values(updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
@@ -1272,7 +1353,7 @@ class GithubDispatchService:
         held only through local checks and the durable start commit.
         """
         item_id, scope_id, preset_id = item.id, scope.id, scope.preset_id
-        expected_identity = _item_identity(item)
+        expected_identity, checked_mark = _item_identity(item), item.attention_disposition
         await _lock_dispatch_team(db, preset_id)
         await db.refresh(item, with_for_update=True)
         await db.refresh(scope)
@@ -1287,8 +1368,9 @@ class GithubDispatchService:
         ):
             await db.commit()
             return False
-        if gated and item.dependency_hold is not None and item.first_brief_at is None:
-            await db.commit()  # another controller held it during the start check
+        if gated and (item.attention_disposition != checked_mark
+                      or item.dependency_hold is not None and item.first_brief_at is None):
+            await db.commit()  # it was marked or held during the start check
             return False
         preset = await db.get(AgentTeamPreset, preset_id, populate_existing=True)
         if scope.preset_id == preset_id and preset is not None and preset.dispatch_paused:
@@ -1435,6 +1517,17 @@ class GithubDispatchService:
             )
         await self._escalate_current_item(db, item, identity, "dispatch_label_removed", note)
 
+    async def _store_refusal(self, db: AsyncSession, waiting: WaitingItem, refusal: Awaitable[None]) -> None:
+        """When it cannot be stored, the item stays as it is, and the others can start."""
+        try:
+            await refusal
+        except GithubRateLimited:
+            raise
+        except Exception as error:  # noqa: BLE001 - only its type is logged
+            await recover_session(db, error, discard=True)
+            logger.warning("The refusal for issue %s of scope %s could not be stored: %s",
+                           waiting.issue_number, waiting.scope[0], type(error).__name__)
+
     async def _refuse_start(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, waiting: WaitingItem, check: StartCheck,
     ) -> None:
@@ -1474,25 +1567,20 @@ class GithubDispatchService:
 
         An item that has started keeps its attempt and lease. Commits.
         """
-        from app.services.dependency_hold_service import hold_text, hold_unstarted, waiting_item
+        from app.services.dependency_gate import refuse_assignment
+        from app.services.dependency_hold_service import hold_text, waiting_item
         from app.services.dependency_rules import to_json
-        from app.services.unstarted_release import release_unstarted
 
-        if item.first_brief_at is not None:
+        if item.first_brief_at is None:
+            await refuse_assignment(db, scope, waiting_item(scope, item, workspace), _item_identity(item), evaluation,
+                                    source="workspace", mark=mark)
+        else:
             text = await hold_text(db, evaluation)
             await self._update_current_item(
                 db, item, _item_identity(item), dispatch_status="pending", pending_reason=None, status_note=text,
                 attention_disposition=mark, dependency_checked_at=evaluation.observed_at,
                 dependency_hold={**to_json(evaluation), "source": "workspace", "status_note": text},
             )
-            await db.commit()
-            return
-        claimed = waiting_item(scope, item, workspace)
-        claimed = replace(claimed, reservation=replace(claimed.reservation, own_claim=True))
-        if not await hold_unstarted(db, scope, claimed, evaluation, source="workspace", mark=mark):
-            # When the scope has changed there is no hold to store. The claim ends all the same.
-            await release_unstarted(db, scope, claimed.reservation, then=dict(
-                dispatch_status="pending", pending_reason=None, status_note=None, attention_disposition=mark))
         await db.commit()
 
     async def dispatch_pending(
@@ -1719,17 +1807,10 @@ class GithubDispatchService:
                 if _what_is_polled(scope) != polled:
                     return  # the answer can be about an issue of another repository
                 if check.outcome != "start":
-                    try:
-                        await self._refuse_start(db, scope, item, waiting, check)
-                    except GithubRateLimited:
-                        raise
-                    except Exception as error:  # noqa: BLE001 - the item stays as it is, and the others can start
-                        await recover_session(db, error, discard=True)
-                        logger.warning("The refusal for issue %s of scope %s could not be stored: %s",
-                                       waiting.issue_number, waiting.scope[0], type(error).__name__)
+                    await self._store_refusal(db, waiting, self._refuse_start(db, scope, item, waiting, check))
                     continue
                 issue_details_by_number[item.issue_number] = check.issue  # for the brief
-            mark = item.attention_disposition
+            mark = item.attention_disposition  # exactly this one is taken by a claim after a start check
             # Claim before acquire/reset/configure. A second invocation cannot
             # reset a workspace already used by a committed start intent.
             if not await self._claim_dispatch_start(
@@ -1810,7 +1891,8 @@ class GithubDispatchService:
                 refused = await check_workspace(
                     scope.id, item, check.evaluation, workspace, item.dispatch_base_ref or attempt_base_ref)
                 if refused is not None:
-                    await self._refuse_workspace(db, scope, item, workspace, mark, refused)
+                    await self._store_refusal(
+                        db, waiting, self._refuse_workspace(db, scope, item, workspace, mark, refused))
                     continue
             attempt = await self.prepare_attempt(
                 db,
@@ -1824,7 +1906,8 @@ class GithubDispatchService:
                 continue
             prepared_identity = _item_identity(item)
             acquisition = (workspace.id, workspace.leased_item_id, workspace.leased_at, workspace.lease_token)
-            if not await self._start_remains_current(
+            # With a gate, the transaction of the brief checks all of this, and more.
+            if check is None and not await self._start_remains_current(
                 db, scope, item, prepared_identity, workspace, acquisition,
                 require_autonomy=require_autonomy,
             ):
@@ -1869,6 +1952,7 @@ class GithubDispatchService:
                     preset_slots=preset_slots,
                     owner_slot_id=attempt.owner_slot_id,
                     brief=brief,
+                    start=check and CheckedStart(check, polled, scope.preset_id, acquisition, require_autonomy),
                 )
                 if not await self._start_remains_current(
                     db, scope, item, prepared_identity, workspace, acquisition,
@@ -1888,6 +1972,10 @@ class GithubDispatchService:
                         slot_prompt_overrides={attempt.owner_slot_id: brief},
                     ),
                 )
+            except StartRefused as refusal:
+                await self._store_refusal(
+                    db, waiting, self._refuse_brief(db, scope, item, prepared_identity, refusal.evaluation))
+                continue
             except (BriefNotStored, ValueError) as error:
                 if isinstance(error, BriefNotStored) and item.first_brief_at is None:
                     from app.services.unstarted_release import Reservation, release_unstarted
@@ -2533,26 +2621,33 @@ class GithubDispatchService:
         preset_slots: list[AgentTeamSlot],
         owner_slot_id: int,
         brief: str,
+        start: CheckedStart | None = None,
     ) -> None:
         """Commit the assignment Mail and the moment the item started together, then wake the owner.
 
-        Raises BriefNotStored when they are not in the database for exactly this start.
+        Raises BriefNotStored when they are not in the database for exactly this start. With ``start`` the same
+        transaction decides again, and raises StartRefused when something changed.
         """
         from app.models.schemas import MailMessageCreate
         from app.services.agent_mail_service import agent_mail_service
 
         sent = False
         try:
-            if await self._assignment_stored(db, item, identity):
+            if start is None and await self._assignment_stored(db, item, identity):
                 return
             owner_slot = next((slot for slot in preset_slots if slot.id == owner_slot_id), None)
             if owner_slot is None:
                 raise BriefNotStored(f"Owner slot {owner_slot_id} is unavailable")
             member_id = (await agent_mail_service.get_or_create_slot_member(db, owner_slot)).id
-            # This commits the member row and then takes the item's writer lock. It must come before the Mail:
-            # SQLite commits a savepoint that opened its transaction, so the Mail alone would become visible.
+            if start is not None and not await self._confirm_start(db, item, identity, start):
+                await db.commit()
+                return
+            # This commits the member row, or keeps the lock of the decision, and then takes the item's writer lock. It
+            # must come before the Mail: SQLite commits a savepoint that opened its transaction, so the Mail alone
+            # would become visible.
             if not await self._update_current_item(
-                db, item, identity, first_brief_at=func.coalesce(GithubWorkItem.first_brief_at, datetime.utcnow()),
+                db, item, identity, locked=start is not None,
+                first_brief_at=func.coalesce(GithubWorkItem.first_brief_at, datetime.utcnow()),
                 brief_delivery_nudge_at=None, brief_delivery_nudge_count=None,
             ):
                 raise BriefNotStored("The start was replaced")
@@ -2576,9 +2671,14 @@ class GithubDispatchService:
             item.brief_message_id = message.id
             sent = True
             await db.commit()
+        except StartRefused as refusal:
+            await recover_session(db, refusal, discard=True)
+            raise
         except Exception as error:
             await recover_session(db, error, discard=True)
             await self._require_stored_assignment(db, item, identity, error)
+            if not sent and start is not None:
+                raise StartRefused from None  # The Mail is older than this start, which nobody has confirmed.
             if not sent:
                 return  # An earlier call stored the Mail and woke the owner.
         try:
