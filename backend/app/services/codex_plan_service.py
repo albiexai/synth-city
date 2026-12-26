@@ -194,7 +194,7 @@ class CodexPlanService:
                     thread_id=self._clean_optional_text(row["id"], max_len=128)
                     or rollout_path.stem,
                     rollout_path=rollout_path,
-                    cwd=cwd,
+                    cwd=self._shown_cwd(cwd),
                     created_at=self._sqlite_time_to_iso(row["created_at"]),
                     updated_at=self._sqlite_time_to_iso(row["updated_at"]),
                     git_branch=self._clean_optional_text(row["git_branch"], max_len=120),
@@ -225,7 +225,7 @@ class CodexPlanService:
                 CodexThreadRef(
                     thread_id=meta.get("id") or path.stem,
                     rollout_path=path,
-                    cwd=cwd,
+                    cwd=self._shown_cwd(cwd),
                     created_at=meta.get("timestamp"),
                     updated_at=datetime.fromtimestamp(path.stat().st_mtime).isoformat(),
                     git_branch=meta.get("git_branch"),
@@ -434,7 +434,15 @@ class CodexPlanService:
             return True
         if not cwd:
             return False
-        return self._normalized_path(cwd) == self._normalized_path(project_path)
+        project = self._normalized_path(project_path)
+        try:
+            return self._normalized_path(cwd) == project
+        except ValueError:  # a damaged record names no folder of the project
+            return False
+
+    def _shown_cwd(self, cwd: str | None) -> str | None:
+        """``cwd`` as an answer can carry it: half a character cannot be encoded."""
+        return cwd and cwd.encode("utf-8", "replace").decode("utf-8")
 
     def _normalized_path(self, path: str) -> str:
         return os.path.realpath(os.path.expanduser(path))  # Path.resolve() raises on a link that loops
