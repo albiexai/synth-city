@@ -228,3 +228,21 @@ func TestRemoveDeletesOnlyItsFiles(t *testing.T) {
 		t.Errorf("the target of a link: %v", err)
 	}
 }
+
+// One file that stays does not keep the others, for example the token.
+func TestRemoveGoesOnAfterAnError(t *testing.T) {
+	dir := stateFolder(t)
+	// A folder with a file in it cannot be removed. It takes the first name.
+	first := filepath.Join(dir, made[0])
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(first, "kept"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := Remove(dir)
+	left, readErr := os.ReadDir(dir)
+	if err == nil || readErr != nil || len(left) != 2 || left[0].Name() != made[0] || left[1].Name() != lockName {
+		t.Errorf("error %v, left %v, %v", err, left, readErr)
+	}
+}
