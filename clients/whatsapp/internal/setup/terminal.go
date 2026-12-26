@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -18,7 +19,7 @@ type Terminal struct{ In, Out *os.File }
 // echoed, or the QR code, which links a device, would go into a file.
 func (t Terminal) check() error {
 	if !term.IsTerminal(int(t.In.Fd())) || !term.IsTerminal(int(t.Out.Fd())) {
-		return errors.New("setup needs a terminal for its input and output")
+		return errors.New("this command needs a terminal for its input and output")
 	}
 	return nil
 }
@@ -43,6 +44,24 @@ func (t Terminal) secret(ctx context.Context, question string) (string, error) {
 	})
 	t.say("") // the hidden Enter
 	return text, err
+}
+
+// discard drops the typed text that follows the line that was read, and says
+// that there was some: the shell would read it, and show it.
+func (t Terminal) discard() (bool, error) {
+	fd := int(t.In.Fd())
+	before, err := term.MakeRaw(fd) // so that a line without its end counts too
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = term.Restore(fd, before) }()
+	// A moment, for the rest of a paste.
+	ready := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	count, err := unix.Poll(ready, 100)
+	for errors.Is(err, unix.EINTR) { // a signal, such as a new window size
+		count, err = unix.Poll(ready, 100)
+	}
+	return count > 0, errors.Join(err, unix.IoctlSetInt(fd, unix.TCFLSH, unix.TCIFLUSH))
 }
 
 // ask writes the question and runs read. When ctx ends first, for a signal, it

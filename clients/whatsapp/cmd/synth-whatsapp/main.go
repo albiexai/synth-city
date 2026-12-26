@@ -22,7 +22,7 @@ import (
 // version is set at build time.
 var version = "dev"
 
-const usage = "usage: synth-whatsapp setup|run|status|unlink|version"
+const usage = "usage: synth-whatsapp setup|run|token|status|unlink|version"
 
 func main() {
 	// Without a home folder, config.Dir still takes the two variables.
@@ -44,6 +44,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, home st
 			return exit(stderr, keep(ctx, getenv, home, stderr))
 		case "setup":
 			return exit(stderr, link(ctx, getenv, home, terminal, stderr))
+		case "token":
+			return exit(stderr, newToken(ctx, getenv, home, terminal))
 		case "status", "unlink":
 			return unavailable(stderr, command)
 		}
@@ -87,6 +89,23 @@ func link(ctx context.Context, getenv func(string) string, home string, terminal
 		Open: func(context.Context) (wa.Session, error) { return openSession(dir, events) }})
 	if errors.Is(err, context.Canceled) {
 		return errors.New("setup was stopped")
+	}
+	return err
+}
+
+// newToken is the token command. It takes the lock, so it cannot change the
+// token under a running service.
+func newToken(ctx context.Context, getenv func(string) string, home string, terminal setup.Terminal) error {
+	dir, release, err := locked(getenv, home)
+	if err != nil {
+		return err
+	}
+	defer release()
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	err = setup.ReplaceToken(ctx, dir, terminal)
+	if errors.Is(err, context.Canceled) {
+		return errors.New("stopped; the old token stays")
 	}
 	return err
 }

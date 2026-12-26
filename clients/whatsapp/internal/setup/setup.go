@@ -53,7 +53,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	defer func() { _ = session.Close() }()
 	if session.Linked() {
-		return errors.New("WhatsApp is already linked; setup changes nothing")
+		return errors.New("WhatsApp is already linked; setup changes nothing. To enter a new connector token, run synth-whatsapp token")
 	}
 
 	address, err := term.line(ctx, "Address of Synth City (for example http://127.0.0.1:8000): ")

@@ -290,7 +290,7 @@ func TestSetupThatFails(t *testing.T) {
 	t.Run("already linked", func(t *testing.T) {
 		p := &phone{linked: true}
 		r, _ := start(t, p, false)
-		if err := r.end(); err == nil || !strings.Contains(err.Error(), "already linked") || !p.closed || r.text() != "" {
+		if err := r.end(); err == nil || !strings.Contains(err.Error(), "already linked") || !strings.Contains(err.Error(), "synth-whatsapp token") || !p.closed || r.text() != "" {
 			t.Fatalf("error %v, closed %v, screen %q", err, p.closed, r.text())
 		}
 	})
