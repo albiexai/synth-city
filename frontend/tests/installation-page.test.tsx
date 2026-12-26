@@ -8,10 +8,11 @@ import { resetFactoryReads } from "../src/features/factory/reads";
 import { InstallationPage } from "../src/features/installation/InstallationPage";
 import type { CheckResult, InstallationChecks, InstallationSettings } from "../src/features/installation/types";
 import { fixtureFetch, jsonResponse, renderRoute, settle } from "./helpers/factory";
+import { asAdmin, signedOut } from "./helpers/authStatus";
 
 // #2229 (IH-4b-4): who is looking. The page reads mode and role; whyNot says why a fix cannot run.
 const auth = vi.hoisted(() => ({
-  mode: "signin_off" as "signin_off" | "emergency_key" | "session" | "signed_out",
+  mode: "session" as "emergency_key" | "session" | "signed_out",
   role: null as "admin" | "member" | null,
   blocked: null as string | null,
   session: false,
@@ -121,7 +122,8 @@ function open(read: Read, path = "/installation") {
 
 beforeEach(() => {
   resetFactoryReads();
-  Object.assign(auth, { mode: "signin_off", role: null, blocked: null, session: false, known: true, credential: null, statusFailed: false, identityReadFinished: false, real: false });
+  asAdmin(); // only an admin views the page and runs its fixes
+  Object.assign(auth, { mode: "session", role: "admin", blocked: null, session: true, known: true, credential: "session:test-session", statusFailed: false, identityReadFinished: false, real: false });
 });
 afterEach(() => { vi.useRealTimers(); cleanup(); resetFactoryReads(); clearOperatorToken(); clearUserSession(); resetAuthState(); vi.unstubAllGlobals(); });
 
@@ -186,7 +188,9 @@ describe("the Installation checks", () => { // invariant
   });
 
   it("sends the Director key on the read and shows a refusal as a message", async () => {
+    signedOut(); // the key is the subject: no session is held
     setOperatorToken("fixture-key");
+    Object.assign(auth, { mode: "emergency_key", role: null, session: false, credential: null });
     const { fetch } = open({ status: 401 });
     expect(await screen.findByRole("alert")).toHaveTextContent("Enter the Director key to continue.");
     const headers = fetch.mock.calls[0][1]?.headers as Record<string, string>;
@@ -438,13 +442,11 @@ describe("Check now on a phone", () => {
 
 const ACTION = result({ id: "teams.members_registered", area: "teams", state: "warn", summary: "A member is not registered",
   fix: { kind: "action", text: "Run the checks again", action_id: "refresh_checks" } });
-const KEYLESS_TEXT = "Set an operator key in backend/.env to enable one-click fixes. Printed commands still work.";
 const teamsRegion = () => screen.getByRole("region", { name: "Teams" });
 const previewButton = () => within(teamsRegion()).getByRole("button", { name: "Preview fix" });
 
 describe("one-click fixes (#2229)", () => { // invariant
-  it("with a stored key, previews then runs the fix with the typed confirmation, and reads the checks again", async () => {
-    setOperatorToken("fixture-key");
+  it("previews then runs the fix with the typed confirmation, and reads the checks again", async () => {
     const { requests, fetch } = open({ checks: checks({ results: [ACTION] }) });
     await screen.findByRole("region", { name: "Teams" });
     expect(screen.queryByRole("note", { name: "Fixes need a key" })).not.toBeInTheDocument();
@@ -475,7 +477,6 @@ describe("one-click fixes (#2229)", () => { // invariant
   });
 
   it("encodes the action id in the preview path", async () => {
-    setOperatorToken("fixture-key");
     const scoped = result({ ...ACTION, fix: { kind: "action", text: "Re-evaluate readiness", action_id: "rerun_activation_readiness:7" } });
     const { fetch } = open({ checks: checks({ results: [scoped] }) });
     await screen.findByRole("region", { name: "Teams" });
@@ -485,7 +486,6 @@ describe("one-click fixes (#2229)", () => { // invariant
   });
 
   it("a refused preview shows why and never runs the fix", async () => {
-    setOperatorToken("fixture-key");
     const { fetch } = open({ checks: checks({ results: [ACTION] }), previewStatus: 403 });
     await screen.findByRole("region", { name: "Teams" });
     fireEvent.click(previewButton());
@@ -498,7 +498,6 @@ describe("one-click fixes (#2229)", () => { // invariant
   });
 
   it("a failed run keeps the dialog open with the error", async () => {
-    setOperatorToken("fixture-key");
     open({ checks: checks({ results: [ACTION] }), runStatus: 503 });
     await screen.findByRole("region", { name: "Teams" });
     fireEvent.click(previewButton());
@@ -510,8 +509,7 @@ describe("one-click fixes (#2229)", () => { // invariant
   });
 
   it("a viewer who may not act sees the reason on a disabled button", async () => {
-    setOperatorToken("fixture-key");
-    Object.assign(auth, { mode: "session", role: "admin", blocked: "Only an admin can do this." });
+    Object.assign(auth, { blocked: "Only an admin can do this." });
     open({ checks: checks({ results: [ACTION] }) });
     await screen.findByRole("region", { name: "Teams" });
     expect(previewButton()).toBeDisabled();
@@ -530,7 +528,7 @@ describe("the Installation page with sign-in on (H8)", () => { // invariant
   });
 
   it("with a stored session, reads nothing until who is signed in is known", async () => {
-    Object.assign(auth, { mode: "signin_off", role: null, session: true, known: false });
+    Object.assign(auth, { role: null, known: false });
     const { requests } = open({});
     expect(await screen.findByText("Loading the installation checks…")).toBeInTheDocument();
     await settle();
@@ -555,6 +553,10 @@ describe("the Director key prompt and the auth refresh (#2285)", () => {
     ["user_session_invalid", 401, null, false],
     ["admin_required", 403, null, false],
   ] as const)("a read refused with %s (%s) %s offers the key prompt: %s", async (detail, status, stored, offers) => {
+    if (offers) { // the key is the subject: no session is held
+      signedOut();
+      Object.assign(auth, { mode: stored ? "emergency_key" : "signed_out", role: null, session: false, credential: null });
+    }
     if (stored) setOperatorToken(stored);
     const { fetch } = open({ needKey: { detail, status } });
     expect(await screen.findByRole("alert")).toBeInTheDocument();
