@@ -70,6 +70,7 @@ func openPage(t *testing.T, follow int64) (*model, *openScript, func() string) {
 	m.client = o
 	c.searchMatches = []factory.Work{openWorkOf(131, 21, 0, 0, "other"), openWorkOf(121, 21, 61, 4, "app"), openWorkOf(141, 21, 0, 0, "app")}
 	c.searchMatches[2].TeamID = 2 // another team's item for the same issue
+	c.chains = []factory.Chain{chainOn(7, "acme/app", 22, 21)}
 	c.progress = []factory.CampaignProgress{{Team: factory.Team{ID: 1}, ID: 10, Status: "active", Done: 1, BacklogKnown: true, Next: []factory.QueuedIssue{
 		{Number: 21, Repository: "acme/app", Title: "Waits 21"},
 		{Number: 22, Repository: "acme/app", Title: "Waits 22"},
@@ -104,6 +105,7 @@ var openRows = map[string][]string{
 	"need": nil, "undecided": {"down"},
 	"build": {"tab"}, "bare": {"tab", "down"},
 	"queued": {"tab", "tab"}, "unworked": {"tab", "tab", "down"}, "unnamed": {"tab", "tab", "down", "down"},
+	"chain": {"tab", "tab", "tab", "down"},
 }
 
 func TestCampaignPageOpensTheSelectedRowAndComesBack(t *testing.T) {
@@ -116,6 +118,7 @@ func TestCampaignPageOpensTheSelectedRowAndComesBack(t *testing.T) {
 		{"need", 105, "web/issues/5", "web"},
 		{"build", 111, "app/issues/11", "app"},
 		{"queued", 121, "app/issues/21", "app"},
+		{"chain", 121, "app/issues/21", "app"},
 	} {
 		for _, key := range []string{"enter", "D", "L", "i", "o"} {
 			t.Run(tc.row+" "+key, func(t *testing.T) {
