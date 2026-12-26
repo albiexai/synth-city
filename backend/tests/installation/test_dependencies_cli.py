@@ -4,10 +4,12 @@ GitHub is a fake that has only reading methods.
 """
 import asyncio
 from datetime import datetime
+import errno
 import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -16,6 +18,8 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 
 from app import upgrade_bootstrap as upgrade
 from app.cli import dependencies as cli
@@ -434,20 +438,16 @@ async def test_team_that_is_resumed_meanwhile_is_refused(team, back, options):  
 @pytest.mark.parametrize("model, change", [
     (TeamGithubScope, {"dispatch_label": "new-ready"}), (TeamGithubScope, {"base_ref": "origin/next"}),
     (AgentTeamPreset, {"backlog_milestone": "Next"})], ids=["label", "branch", "milestone"])
-@pytest.mark.parametrize("wal", ["there", "new", "new and gone"])  # the write-ahead log beside the database
+@pytest.mark.parametrize("wal", ["there", "new"])  # the write-ahead log beside the database
 @pytest.mark.asyncio
 async def test_settings_that_change_meanwhile_are_never_safe(team, back, tmp_path, model, change, options, wal):  # noqa: F811
     """The answer is about the old settings. With the old label the item would be withdrawn; it has the new one."""
-    async def change_settings():
-        await team.change(model, row_id, **change)
-        if wal == "new and gone":
-            await team.store.kw["bind"].dispose()
     await back.set_state("paused")
     if options:
         await team.add(1)
         team.github.answers[f"{ISSUES}/1"] = team.github.issue(1, labels=("new-ready",))
     rows, row_id = await team.seen(), team.ids.scope if model is TeamGithubScope else team.ids.preset
-    team.github.during[ISSUES] = change_settings
+    team.github.during[ISSUES] = lambda: team.change(model, row_id, **change)
     if wal != "there":
         await team.store.kw["bind"].dispose()
     assert (tmp_path / "names.db-wal").exists() == (wal == "there")
@@ -458,52 +458,147 @@ async def test_settings_that_change_meanwhile_are_never_safe(team, back, tmp_pat
     assert await back() == (1, {1: "held"}), back.problems
 
 
-@pytest.mark.parametrize("written", [False, True])
+def _event(kind, **values):
+    return "factory_audit_events", dict(id=900, occurred_at=str(JANUARY), recorded_at=str(JANUARY), event_kind=kind,
+                                        record_kind="observed", actor_kind="system", item_id=1, **values)
+
+
+_NEW_LABEL = "UPDATE team_github_scopes SET dispatch_label = 'new-ready'"
+_CHANGES = {  # one change of each kind of fact, as a second program makes it
+    "nothing": "SELECT 1",
+    "credential": "UPDATE team_github_scopes SET github_auth_mode = 'app'",
+    "switch": "UPDATE team_github_scopes SET enabled = 0",
+    "queued again": "UPDATE github_work_items SET dispatch_status = 'pending', retry_requested_at = NULL",
+    "mark": "UPDATE github_work_items SET attention_disposition = '{}'",
+    "start": f"UPDATE github_work_items SET first_brief_at = '{JANUARY}.000000'",
+    "workspace": "UPDATE github_workspaces SET leased_item_id = 1",
+    "approval": ("github_approval_requests", dict(
+        work_item_id=1, request_kind="k", dispatch_nonce="n", approval_round=1, owner_member_id=1, leader_member_id=1,
+        request_fingerprint="f", status="pending", created_at=str(JANUARY))),
+    "move": _event("stopped_work_item_ended", source="github_end_stopped_item_service.end_stopped_item",
+                   action_outcome="applied", after_values='{"outcome": "deferred"}'),
+    "delivery": _event("delivery_evidence", source="s", delivery_outcome="delivered", context_snapshot=json.dumps(
+        {"repo_owner": "Acme", "repo_name": "App", "issue_number": 40, "pr_number": 7})),
+    "name": ("github_repository_names", dict(name="acme/old", repository_id=1, conflict=0, checked_at=str(JANUARY))),
+}
+
+
+def write(file, change):
+    with sqlite3.connect(file) as db:
+        if isinstance(change, str):
+            db.execute(change)
+        else:
+            table, values = change
+            db.execute(f"INSERT INTO {table} ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
+                       tuple(values.values()))
+    db.close()
+
+
+@pytest.mark.parametrize("kind", _CHANGES)
 @pytest.mark.asyncio
-async def test_idle_database_counts_only_while_it_stays_the_same(team, back, tmp_path, monkeypatch, written):  # noqa: F811
-    """The writer closes between the last two looks: its commit moves from the write-ahead log to the file."""
+async def test_each_kind_of_fact_is_compared(team, back, tmp_path, kind):  # noqa: F811
     await back.set_state("paused")
+    await team.add(1, dispatch_status="escalated", retry_requested_at=JANUARY, github_updated_at=datetime(2027, 1, 1))
     await team.store.kw["bind"].dispose()
     before = {file.name: file.read_bytes() for file in tmp_path.glob("names.db*")}
-    writer, real, looks = sqlite3.connect(tmp_path / "names.db", check_same_thread=False), cli._file_state, []
-
-    def file_state(database):
-        looks.append(real(database))
-        if len(looks) == 2:
-            writer.close()
-        return looks[-1]
-
-    monkeypatch.setattr(cli, "_file_state", file_state)
-    team.github.during[ISSUES] = AsyncMock(side_effect=lambda: written and writer.executescript(
-        "UPDATE team_github_scopes SET dispatch_label = 'new-ready'"))
-    assert (await back())[0] == (2 if written else 0), back.problems
-    writer.close()
-    assert ({file.name: file.read_bytes() for file in tmp_path.glob("names.db*")} == before) != written
-
-
-@pytest.mark.parametrize("change", ["made", "queued again"])
-@pytest.mark.asyncio
-async def test_item_that_the_poll_changes_meanwhile_is_never_safe(team, back, change):  # noqa: F811
-    """A paused team still polls. So an item can appear, or wait again, while the check asks GitHub."""
-    await back.set_state("paused")
-    github = team.github
-    github.listed = {1: [github.blocker(40)]}
-    if change == "made":  # while the check reads another repository
-        async with team.store() as db:
-            db.add(TeamGithubScope(id=0, preset_id=team.ids.preset, repo_owner="Acme", repo_name="First", repo_path="/fixture"))
-            await db.commit()
-        first = "/repos/Acme/First"
-        github.answers |= {f"{first}/issues": [], first: {"id": 2, "full_name": "Acme/First", "default_branch": "main"},
-                           f"{first}/git/ref/heads/main": {
-                               "ref": "refs/heads/main", "object": {"type": "commit", "sha": "e" * 40}}}
-        github.during[f"{first}/issues"] = lambda: team.add(1)
-        assert await back() == (1, {1: "held"}), back.report
+    team.github.during[ISSUES] = AsyncMock(side_effect=lambda: write(tmp_path / "names.db", _CHANGES[kind]))
+    code, _ = await back()
+    if kind == "nothing":
+        assert code == 0 and {file.name: file.read_bytes() for file in tmp_path.glob("names.db*")} == before
     else:
-        item = await team.add(1, dispatch_status="escalated", retry_requested_at=JANUARY,
-                              github_updated_at=datetime(2027, 1, 1))
-        github.during[ISSUES] = lambda: team.change(
-            GithubWorkItem, item, dispatch_status="pending", retry_requested_at=None)
-        assert (await back())[0] == 2 and "changed during the check" in back.problems[0]
+        assert code == 2 and "changed" in back.problems[0]
+
+
+@pytest.mark.asyncio
+async def test_facts_have_every_column_that_the_check_reads(team, back, monkeypatch):  # noqa: F811
+    read, now = {"_facts": set(), "_check_scope": set()}, []
+
+    def watch(name, real):
+        async def watched(*args, **options):
+            now.append(name)
+            try:
+                return await real(*args, **options)
+            finally:
+                now.pop()
+        monkeypatch.setattr(cli, name, watched)
+
+    def note(_connection, _cursor, statement, *_):
+        if now:
+            read[now[-1]].update(re.findall(r"\b([a-z_]+s\.[a-z_]+)\b", statement))
+
+    for name in read:
+        watch(name, getattr(cli, name))
+    await back.set_state("paused")
+    await team.add(2, attention_disposition=MARK)
+    await team.add(3, dispatch_status="escalated")  # a change of its issue starts it again
+    team.github.answers[f"{ISSUES}/5"] = {**team.github.issue(5), "state_reason": "reopened"}
+    team.github.listed = {1: [team.github.blocker(40)], 2: [], 3: []}
+    event.listen(Engine, "before_cursor_execute", note)
+    try:
+        assert await back() == (1, {1: "held", 2: "held"}), back.problems
+    finally:
+        event.remove(Engine, "before_cursor_execute", note)
+    assert len({column.split(".")[0] for column in read["_check_scope"]}) == 9
+    assert read["_check_scope"] - read["_facts"] == set()
+
+
+@pytest.mark.parametrize("case", ["same size and time", "replaced", "first lookup", "second lookup", "second reading"])
+@pytest.mark.asyncio
+async def test_second_reading_does_not_trust_the_file(team, back, tmp_path, monkeypatch, case):  # noqa: F811
+    file, real = tmp_path / "names.db", os.stat
+    await back.set_state("paused")
+    if case != "replaced":  # there the log of the old file is still there
+        await team.store.kw["bind"].dispose()
+    old, times = sqlite3.connect(file, check_same_thread=False), real(file)
+    if case == "replaced":  # with pages in it, every new program would still read the old state
+        old.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def stat(path, *args, **options):
+        if str(path).endswith("-wal"):
+            raise OSError(errno.EIO, "simulated")
+        return real(path, *args, **options)
+
+    def change():
+        if case == "replaced":
+            with sqlite3.connect(tmp_path / "new.db") as new:
+                old.backup(new)
+            new.close()
+            write(tmp_path / "new.db", _NEW_LABEL)
+            os.replace(tmp_path / "new.db", file)
+        elif case == "second reading":
+            monkeypatch.setattr(cli, "_facts", AsyncMock(side_effect=RuntimeError("private text")))
+        elif case == "second lookup":  # the commit is only in the log
+            old.executescript(_NEW_LABEL)
+            monkeypatch.setattr(os, "stat", stat)
+        elif case == "same size and time":
+            write(file, _NEW_LABEL)
+            os.utime(file, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+    if case == "first lookup":
+        monkeypatch.setattr(os, "stat", stat)
+    team.github.during[ISSUES] = AsyncMock(side_effect=change)
+    code, _ = await back()
+    monkeypatch.setattr(os, "stat", real)
+    old.close()
+    assert code == 2 and ("OSError" if case == "first lookup" else "changed") in back.problems[0]
+    assert "private text" not in str(back.report)
+
+
+@pytest.mark.asyncio
+async def test_item_that_the_poll_makes_meanwhile_is_never_safe(team, back):  # noqa: F811
+    """A paused team still polls. So an item can appear while the check reads another repository."""
+    await back.set_state("paused")
+    async with team.store() as db:
+        db.add(TeamGithubScope(id=0, preset_id=team.ids.preset, repo_owner="Acme", repo_name="First", repo_path="/fixture"))
+        await db.commit()
+    first = "/repos/Acme/First"
+    team.github.listed = {1: [team.github.blocker(40)]}
+    team.github.answers |= {
+        f"{first}/issues": [], first: {"id": 2, "full_name": "Acme/First", "default_branch": "main"},
+        f"{first}/git/ref/heads/main": {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "e" * 40}}}
+    team.github.during[f"{first}/issues"] = lambda: team.add(1)
+    assert (await back())[0] == 2 and "changed" in back.problems[0]
+    assert await back() == (1, {1: "held"})
 
 
 @pytest.mark.asyncio
@@ -562,10 +657,9 @@ def test_a_v461_controller_opens_the_upgraded_database(v461_schema, tmp_path):  
                        env={"HOME": str(tmp_path), "PATH": "", "PYTHONPATH": str(source)})
 
     run(BACKEND, "import asyncio, app.database as d; asyncio.run(d.init_db()); asyncio.run(d.engine.dispose())")
+    for one in (row(TEAM, dispatch_paused=1), SCOPE, ITEM):
+        write(database, one)
     with sqlite3.connect(database) as db:
-        for table, values in (row(TEAM, dispatch_paused=1), SCOPE, ITEM):
-            db.execute(f"INSERT INTO {table} ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
-                       tuple(values.values()))
         assert "first_brief_at" in {column[1] for column in db.execute("PRAGMA table_info(github_work_items)")}
     db.close()
     archive = subprocess.check_output(["git", "archive", V461_SOURCE_SHA, "backend/app", "backend/mcp_shim"],
