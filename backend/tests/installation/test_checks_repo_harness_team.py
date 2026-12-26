@@ -249,20 +249,24 @@ async def test_dedicated_reads_the_agent_home_not_the_controllers(database, tmp_
     assert (row.subject, row.state) == (f"provider:{provider}", "fail")
 
 
+DENIED = ("unknown", "permission denied")
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(__import__("os").geteuid() == 0, reason="root reads every mode")
-@pytest.mark.parametrize(("provider", "check", "relative", "content", "missing", "readable"), [
-    ("claude-code", "_login", ".claude/.credentials.json", {}, "unknown", "pass"),
-    ("codex-cli", "_login", ".codex/auth.json", {}, "unknown", "pass"),
+@pytest.mark.parametrize(("provider", "check", "relative", "content", "missing", "readable", "unreadable"), [
+    ("claude-code", "_login", ".claude/.credentials.json", {}, "unknown", "pass", ("pass", None)),
+    ("codex-cli", "_login", ".codex/auth.json", {}, "unknown", "pass", ("pass", None)),
     ("antigravity-cli", "_login", ".gemini/antigravity-cli/cache/onboarding.json", {"onboardingComplete": True},
-     "fail", "pass"),
-    ("claude-code", "_agent_mail", ".claude/settings.json", {}, "fail", "fail"),
-    ("muse-cli", "_agent_mail", ".config/muse/settings.json", {}, "fail", "fail"),
-    ("antigravity-cli", "_agent_mail", ".gemini/config/mcp_config.json", {}, "fail", "fail"),
+     "fail", "pass", DENIED),
+    ("claude-code", "_agent_mail", ".claude/settings.json", {}, "fail", "fail", DENIED),
+    ("muse-cli", "_agent_mail", ".config/muse/settings.json", {}, "fail", "fail", DENIED),
+    ("antigravity-cli", "_agent_mail", ".gemini/config/mcp_config.json", {}, "fail", "fail", DENIED),
 ])
 async def test_dedicated_unreadable_evidence_is_unknown(database, tmp_path, monkeypatch, provider, check, relative,
-                                                        content, missing, readable):
-    """V1 on #2110: denied access proves neither a login nor a missing installation; a missing file still does."""
+                                                        content, missing, readable, unreadable):
+    """V1 on #2110: denied access proves neither a login nor a missing installation; a missing file still does.
+    #2880: a Claude Code or Codex login verdict needs only that the file exists."""
     agent = tmp_path / "agent"
     agent.mkdir()
     monkeypatch.setenv("HOME", str(tmp_path / "controller"))
@@ -284,10 +288,13 @@ async def test_dedicated_unreadable_evidence_is_unknown(database, tmp_path, monk
     assert (await outcome())[0] == readable
     try:
         evidence.chmod(0)
-        assert await outcome() == ("unknown", "permission denied")
+        assert await outcome() == unreadable
+        if (provider, check) == ("codex-cli", "_login"):  # the expiry is in the content of the same file
+            [expiry] = await harnesses._codex_login_expiry(context(database, tmp_path, "dedicated"))
+            assert (expiry.state, expiry.summary) == ("unknown", "The Codex login could not be read")
         evidence.chmod(0o600)
         evidence.parent.chmod(0)  # the file is there, but its folder cannot be searched
-        assert await outcome() == ("unknown", "permission denied")
+        assert await outcome() == DENIED
     finally:
         evidence.parent.chmod(0o700)
         evidence.chmod(0o600)
