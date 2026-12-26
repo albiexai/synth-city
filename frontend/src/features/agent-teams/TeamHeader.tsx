@@ -102,7 +102,7 @@ export function TeamHeader({
         </div>
         {summary && (
           <div className="flex items-center gap-1">
-            <dt className="text-muted-foreground">{summary.supervisor_source === 'factory' ? 'Factory Supervisor' : 'Supervisor'}:</dt>
+            <dt className="text-muted-foreground">{summary.supervisor_source === 'factory' ? 'Default Supervisor' : 'Supervisor'}:</dt>
             <dd><SupervisorStatus summary={summary} /></dd>
             <Button
               ref={editSupervisor}
