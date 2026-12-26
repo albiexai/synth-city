@@ -765,8 +765,6 @@ class GithubWatcherService:
                 "dispatch_label_removed",
                 "The dispatch label was removed from the issue.",
             )
-            # A failed notice leaves this unsaved, and a failure of the next item would take it back.
-            await db.commit()
 
     async def _defer_current(self, db, scope, item_id, issue):
         item = await db.get(GithubWorkItem, item_id, populate_existing=True)
