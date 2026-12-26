@@ -1,6 +1,7 @@
 """Leader recoveries keep the operator guards, audit facts and Supervisor notices."""
 import asyncio
 import sqlite3
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
@@ -9,6 +10,7 @@ import pytest_asyncio
 from fastapi import APIRouter, Depends
 from sqlalchemy import event, select, update
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.api.v1.deps import require_operator
 from app.config import settings
@@ -20,6 +22,7 @@ from app.services.github_end_stopped_item_service import EndStoppedItemRequest
 from mcp_shim.work_remaining_protocol import public_generation
 from tests.agent_teams.test_scope_amendments import db, healthy_attempt, submitted  # noqa: F401
 from tests.agent_teams.test_scope_amendments import _amendment_database, _make_healthy_attempt
+from tests.auth_clients import anonymous, gated_app
 
 try:
     from fastapi.routing import iter_route_contexts
@@ -391,13 +394,17 @@ async def test_release_clears_exactly_the_inspected_lease_and_notifies_once(db, 
     assert len(await _notices(db)) == 1
 
 
+@asynccontextmanager
+async def _mail_callers(db):
+    """No person: a request is nobody's, or it carries the Mail token of the Leader or of the owner."""
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
+        async with anonymous(app) as http:
+            yield http
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_leader_reads_and_releases_the_lease_of_a_completed_closed_pr(db, ready):
-    from fastapi import FastAPI
-    from httpx import ASGITransport, AsyncClient
-    from app.api.v1 import agent_teams
-    from app.database import get_db
     from app.services.agent_mail_service import agent_mail_service
 
     a = ready
@@ -419,17 +426,10 @@ async def test_leader_reads_and_releases_the_lease_of_a_completed_closed_pr(db, 
     a.owner_session.capability_token_hash = agent_mail_service.hash_capability_token("fixture-owner-token")
     await db.commit()
 
-    api = FastAPI()
-    api.include_router(agent_teams.router)
-
-    async def test_db():
-        yield db
-
-    api.dependency_overrides[get_db] = test_db
-    route = f"/github-work-items/{item_id}/leader-recovery/release-workspace"
+    route = f"/api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace"
     leader = {"X-Synth-City-Session-Token": "fixture-leader-token"}
     owner = {"X-Synth-City-Session-Token": "fixture-owner-token"}
-    async with AsyncClient(transport=ASGITransport(app=api), base_url="http://fixture") as client:
+    async with _mail_callers(db) as client:
         assert (await client.get(f"{route}/context")).status_code == 401
         assert (await client.get(f"{route}/context", headers=owner)).status_code == 403
         read = await client.get(f"{route}/context", headers=leader)
