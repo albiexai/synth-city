@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, GithubWorkItem, TeamGithubScope
-from app.services import factory_audit_service as audit
+from app.services import factory_audit_service as audit, github_watcher_service as watcher_module
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_watcher_service import github_watcher_service
 from tests.agent_teams.test_dependency_poll import ISSUES, team  # noqa: F401 - the fixture
@@ -87,11 +87,13 @@ async def test_item_that_changed_during_the_request_keeps_its_state(team, values
 @pytest.mark.parametrize("model, change", [
     (TeamGithubScope, {"repo_name": "Other"}), (TeamGithubScope, {"dispatch_label": "other"}),
     (AgentTeamPreset, {"backlog_milestone": "V2"})], ids=["repository", "label", "milestone"])
-@pytest.mark.parametrize("values, request_path", [STARTED, STOPPED, PROOF], ids=["started", "stopped", "proof"])
+@pytest.mark.parametrize("values, request_path, pull", [(*STARTED, PULL), (*STOPPED, PULL), (*PROOF, PULL), (
+    *PROOF, {**PULL, "state": "open"})], ids=["started", "stopped", "proof", "no-proof"])
 async def test_scope_that_changed_during_the_request_changes_no_item(  # noqa: F811
-        team, values, request_path, model, change):
+        team, values, request_path, pull, model, change):
     """The second item is in the list, with a milestone that only the old settings refuse."""
     await _closed(team, values)
+    team.github.answers[PULLS] = [pull]
     await team.add(2, dispatch_status="escalated")
     team.github.listed = {2: []}
     team.github.changes[2]["milestone"] = {"number": 2, "title": "V2"}
@@ -102,6 +104,33 @@ async def test_scope_that_changed_during_the_request_changes_no_item(  # noqa: F
     rows = await team.poll()
 
     assert request_path in team.github.sent and not team.github.during and rows == before
+
+
+@pytest.mark.parametrize("failing", ["withdrawal", "started"])
+async def test_reloaded_scope_does_not_make_an_old_answer_current(team, monkeypatch, failing):  # noqa: F811
+    """The repository changes, and then a failure loads the scope again. The items belong to the old repository."""
+    await _closed(team, STARTED[0])
+    for number, status in ((2, "dispatched"), (3, "escalated")):
+        await team.add(number, dispatch_status=status)
+        team.github.answers[f"{ISSUES}/{number}"] = {**team.github.answers[ISSUE], "number": number}
+        team.github.answers[f"/repos/Acme/Other/issues/{number}"] = team.github.answers[f"{ISSUES}/{number}"]
+    before = await team.seen()
+
+    async def withdraw(db, scope, _ready):
+        await team.change(TeamGithubScope, team.ids.scope, repo_name="Other")
+        await db.refresh(scope)
+
+    async def complete(*_args, **_options):
+        await team.change(TeamGithubScope, team.ids.scope, repo_name="Other")
+        monkeypatch.undo()
+        raise RuntimeError
+
+    if failing == "withdrawal":
+        monkeypatch.setattr(watcher_module, "withdraw_absent", withdraw)
+    else:
+        monkeypatch.setattr(github_watcher_service, "_complete_and_notify", complete)
+
+    assert await team.poll() == before
 
 
 async def test_escalation_is_saved_before_the_next_item(team, monkeypatch):  # noqa: F811

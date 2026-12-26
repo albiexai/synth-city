@@ -7,6 +7,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
+from typing import NamedTuple
 
 import httpx
 from sqlalchemy import func, select, update
@@ -208,18 +209,26 @@ async def milestone_routes(db, scope):
                                  .where(*_repository_scope(scope)))).all())
 
 
-async def _polled_settings(db: AsyncSession, scope_id: int) -> tuple | None:
-    """What decides which issues belong to the scope, as it is now. None: the scope is gone."""
+class _PollSettings(NamedTuple):
+    """What decides which issues belong to a scope."""
+    owner: str
+    name: str
+    label: str
+    milestone: str | None
+
+
+async def _current_settings(db: AsyncSession, scope_id: int) -> _PollSettings | None:
+    """None: the scope is gone."""
     row = (await db.execute(
         select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name, TeamGithubScope.dispatch_label,
                AgentTeamPreset.backlog_milestone)
         .join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id)
         .where(TeamGithubScope.id == scope_id))).one_or_none()
-    return row and (row.repo_owner, row.repo_name, row.dispatch_label, row.backlog_milestone or None)
+    return row and _PollSettings(row.repo_owner, row.repo_name, row.dispatch_label, row.backlog_milestone or None)
 
 
-def _as_polled(scope: TeamGithubScope, milestone: str | None) -> tuple:
-    return scope.repo_owner, scope.repo_name, scope.dispatch_label, milestone or None
+def _settings_of(scope: TeamGithubScope, milestone: str | None) -> _PollSettings:
+    return _PollSettings(scope.repo_owner, scope.repo_name, scope.dispatch_label, milestone or None)
 
 
 def matches_milestone_route(routes: dict[int, str | None], team_id: int, title: str | None) -> bool:
@@ -588,15 +597,14 @@ class GithubWatcherService:
         await operations_health_service.record_admissions(scope_id, admission_candidates)
         if reading:
             await withdraw_absent(db, scope, reading[0])
-        await self._recheck_active_items(db, scope, client, milestone=milestone)
-        await self._reconcile_closed_issues(
-            db,
-            scope,
-            client,
-            open_labeled_numbers=frozenset(open_labeled),
-            milestone=milestone,
-            open_labeled=open_labeled,
-        )
+        # The two steps compare with ``scope``. A failure can load it again, with settings that this poll did not read.
+        polled = _PollSettings(polled_owner, polled_name, polled_label, milestone or None)
+        if await _current_settings(db, scope_id) == polled:
+            await self._recheck_active_items(db, scope, client, milestone=milestone)
+        if await _current_settings(db, scope_id) == polled:
+            await self._reconcile_closed_issues(
+                db, scope, client, open_labeled_numbers=frozenset(open_labeled), milestone=milestone,
+                open_labeled=open_labeled)
         await github_dispatch_service.promote_deferred_retries(db, scope)
         scope.last_polled_at = datetime.utcnow()
         await db.commit()
@@ -710,12 +718,12 @@ class GithubWatcherService:
         # Scalars are captured before any await: a failed notification in
         # _complete_and_notify rolls back and expires the loaded rows.
         pending = [(item.id, item.issue_number) for item in active]
-        owner, name, polled = scope.repo_owner, scope.repo_name, _as_polled(scope, milestone)
+        scope_id, polled = scope.id, _settings_of(scope, milestone)
         await db.commit()  # no request runs in a transaction
-        current = await client.get_issues_by_number(owner, name, [number for _, number in pending])
-        if await _polled_settings(db, scope.id) != polled:
-            return  # The answer is for other settings. The next poll asks again.
+        current = await client.get_issues_by_number(polled.owner, polled.name, [number for _, number in pending])
         for item_id, issue_number in pending:
+            if await _current_settings(db, scope_id) != polled:
+                return  # The answer is for other settings. The next poll asks again.
             await self._isolated(db, scope, item_id,
                                  lambda item_id=item_id, issue_number=issue_number:
                                  self._recheck_one(db, scope, current, item_id, issue_number, milestone))
@@ -803,15 +811,13 @@ class GithubWatcherService:
         pending = [(item.id, item.issue_number, item.pr_number) for item in stalled]
         missing = [number for _, number, _ in pending if number not in open_labeled_numbers]
         current = dict(open_labeled or {})
-        polled = _as_polled(scope, milestone)
+        scope_id, polled = scope.id, _settings_of(scope, milestone)
         if missing:
-            owner, name = scope.repo_owner, scope.repo_name
             await db.commit()  # no request runs in a transaction
-            current.update(await client.get_issues_by_number(owner, name, missing))
-        # Also without a request here: the settings can have changed during the one for the started items.
-        if await _polled_settings(db, scope.id) != polled:
-            return
+            current.update(await client.get_issues_by_number(polled.owner, polled.name, missing))
         for item_id, issue_number, pr_number in pending:
+            if await _current_settings(db, scope_id) != polled:
+                return  # The answers are for other settings. The next poll asks again.
             issue = current.get(issue_number)
             if issue is not None and issue.get("state") != "closed" and milestone and milestone_title(issue) != milestone:
                 await self._isolated(db, scope, item_id,
@@ -825,6 +831,8 @@ class GithubWatcherService:
                 # proves nothing now. Only fresh scoped proof that every pull
                 # of this attempt is closed unmerged ends it without delivery.
                 proof = await self._prove_closed_unmerged(db, scope, client, item_id)
+                if await _current_settings(db, scope_id) != polled:
+                    return
                 if proof is None:
                     logger.info(
                         "Work item %s (issue #%s) has a closed issue but PR #%s has no "
@@ -834,8 +842,6 @@ class GithubWatcherService:
                         pr_number,
                     )
                     continue
-                if await _polled_settings(db, scope.id) != polled:
-                    return
             # Re-read the real row: it is current even after an earlier
             # entry's notification failure rolled the session back.
             item = await db.get(GithubWorkItem, item_id, populate_existing=True)
