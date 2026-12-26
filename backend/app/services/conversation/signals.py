@@ -1,4 +1,4 @@
-"""Wake the delivery worker and the sender after a commit. Before they register, nothing happens."""
+"""Wake the delivery worker and the sender after a commit. While they are not registered, nothing happens."""
 from collections.abc import Callable
 
 _wake: dict[str, Callable[[int], None]] = {}
@@ -6,6 +6,10 @@ _wake: dict[str, Callable[[int], None]] = {}
 
 def register(*, worker: Callable[[int], None], sender: Callable[[int], None]) -> None:
     _wake.update(worker=worker, sender=sender)
+
+
+def unregister() -> None:
+    _wake.clear()
 
 
 def wake_worker(actor_id: int) -> None:
