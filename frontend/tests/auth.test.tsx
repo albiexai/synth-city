@@ -285,7 +285,9 @@ describe('the session gate and the header', () => {
       'auth/status': ON,
       'fixture/public': { body: {} },
       'auth/me': (call) => call.headers['x-synth-city-operator-token'] === 'good-key'
-        ? { body: { ...ME, credential: 'emergency_key', role: 'admin' } } : { status: 401, body: { detail: 'operator_token_invalid' } },
+        ? { body: { ...ME, credential: 'emergency_key', role: 'admin' } }
+        : call.headers['x-synth-city-operator-token'] === 'no-such-key' ? { status: 503, body: { detail: 'operator_token_unconfigured' } }
+          : { status: 401, body: { detail: 'operator_token_invalid' } },
     })
     const visited: string[] = []
     renderAt('/sign-in?returnTo=%2Fwork', undefined, (path) => visited.push(path))
@@ -294,6 +296,11 @@ describe('the session gate and the header', () => {
     await user.type(keyField(), 'bad-key')
     await user.click(screen.getByRole('button', { name: 'Use key' }))
     expect(await screen.findByText('That key was rejected. Check it and try again.')).toBeInTheDocument()
+    expect(getOperatorToken()).toBeNull()
+    await user.clear(keyField())
+    await user.type(keyField(), 'no-such-key')
+    await user.click(screen.getByRole('button', { name: 'Use key' }))
+    expect(await screen.findByText('This factory has no emergency key.')).toBeInTheDocument()
     expect(getOperatorToken()).toBeNull()
     await user.clear(keyField())
     await user.type(keyField(), 'good-key')
