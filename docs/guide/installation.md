@@ -44,6 +44,8 @@ Use the [isolated runtime kit](isolated-runtime-kit.md#oh-my-pi) to launch the l
 
 ### Supported platforms
 
+**Which Linux:** we test on Ubuntu. Other Linux distributions with systemd should work, but we do not test them.
+
 **Use Linux or WSL for agent teams.** Synth City reads Linux's `/proc` to prove which `tmux` pane, and so which agent, sent a request. Native macOS and Windows have no `/proc`, so this proof is not available there. We do not test Synth City on them.
 
 On native macOS and Windows:
