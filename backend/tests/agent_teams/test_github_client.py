@@ -46,7 +46,7 @@ async def test_factory_github_paths_keep_default_host(monkeypatch, operation):
     monkeypatch.setattr(OfflineGithubTransport, "handle_async_request", offline)
     client = GithubClient(token="fixture-token")
     if operation == "issues":
-        assert await client.list_issues_with_label("o", "r", "ready") == []
+        assert await client.list_ready_issues("o", "r", "ready") == []
     elif operation == "login-lookup":
         assert await client.get_user_profile(login="fixture-login") is None
     else:
@@ -121,7 +121,7 @@ async def test_rate_limit_stops_other_repositories_and_check_reads():
         client = GithubClient(http=http, token="quota-test-shared")
         second = GithubClient(http=http, token="quota-test-shared")
         with pytest.raises(httpx.HTTPStatusError):
-            await client.list_issues_with_label("o", "one", "ready")
+            await client.list_ready_issues("o", "one", "ready")
         with pytest.raises(httpx.HTTPStatusError, match="github_rate_limited"):
             await second.get_pull("o", "two", 1)
         with pytest.raises(httpx.HTTPStatusError, match="github_rate_limited"):
@@ -815,7 +815,7 @@ async def test_existing_watcher_call_keeps_ambient_authorization():
         transport=httpx.MockTransport(handler), base_url="https://api.github.com"
     ) as http:
         client = GithubClient(http=http, token="ambient-token")
-        assert await client.list_issues_with_label("owner", "repo", "ready") == []
+        assert await client.list_ready_issues("owner", "repo", "ready") == []
 
     assert seen[0].headers["Authorization"] == "Bearer ambient-token"
 

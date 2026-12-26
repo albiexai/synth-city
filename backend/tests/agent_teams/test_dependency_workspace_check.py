@@ -411,16 +411,3 @@ async def test_failed_release_keeps_the_builder_until_it_works(team, base, monke
     rows = await team.poll()
 
     assert states(rows) == {40: "merged", 1: "pending", 2: "dispatched"} and rows[1].owner_slot_id is None
-
-
-async def test_without_a_gate_a_failed_release_leaves_the_builder_free(team, base, monkeypatch):  # noqa: F811
-    """As before: the next item gets the builder, and finds no workspace."""
-    monkeypatch.setattr(github_workspace_service, "revoke_push_token", AsyncMock(
-        side_effect=GithubWorkspaceCredentialRevokeError("Unable to revoke the credential")))
-    item = await team.add(1, owner_slot_id=team.ids.builder, pending_reason="workspace_not_released")
-    await team.change(GithubWorkspace, team.ids.workspace, leased_at=JANUARY, lease_token="lease", leased_item_id=item)
-    team.github.listed = {1: [], 2: []}
-
-    rows = await team.poll(gate=None)
-
-    assert (rows[1].pending_reason, rows[2].pending_reason) == ("workspace_not_released", "queued_no_workspace")

@@ -1,12 +1,11 @@
 """Regression coverage for deliberate dispositions and genuine attention."""
 
 from datetime import datetime
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import select
+from sqlalchemy import null, select
 
 from app.api.v1.agent_teams import list_github_work_items
 from app.api.v1.router import router
@@ -93,10 +92,10 @@ async def test_partial_split_stays_visible_without_counting_as_attention(tmp_pat
         assert any(signal.work_item_id == unrelated.id for signal in view.attention)
 
 
-async def test_waiting_work_is_held_until_readmission(db, monkeypatch):
+async def test_waiting_work_is_held_until_readmission(db):
     team, scope, (pending, dependency, escalated) = await seed(db, ("pending", "pending", "escalated"))
     request = WaitWorkItemRequest(kind="waiting", dependency_issue_number=2, reason="Wait for data migration")
-    await mark(db, pending, request)
+    await old_mark(db, pending, request)
     await mark(db, escalated, request)
     view = await AgentTeamCampaignService().summary(db, team.id)
     assert view.attention_count == 0
@@ -104,20 +103,21 @@ async def test_waiting_work_is_held_until_readmission(db, monkeypatch):
     assert [row.issue_number for row in view.dispatch_order] == [2]
     assert (await factory.work_detail(db, pending.id)).work_item.display_state.dependency_issue_number == 2
 
-    monkeypatch.setattr(github_dispatch_service, "_dispatch_authorized", AsyncMock(return_value=True))
-    start = dict(owner_slot_id=pending.owner_slot_id, routing_method="test", require_autonomy=False)
-    assert not await github_dispatch_service._claim_dispatch_start(db, scope, pending, **start)
-    assert pending.attention_disposition is not None
+    async def allowed():
+        await db.commit()
+        return pending.id in await db.scalars(select(GithubWorkItem.id).where(pending_dispatch_allowed()))
+
+    assert not await allowed()  # no poll has judged the mark
     assert not await github_dispatch_service.can_auto_retry_from_issue_update(db, escalated)
     await github_dispatch_service.reset_for_retry(db, escalated)
     assert escalated.dispatch_status == "pending" and escalated.attention_disposition is None
 
-    dependency.dispatch_status = "merged"
-    await db.commit()
-    assert await db.scalar(select(GithubWorkItem.id).where(GithubWorkItem.id == pending.id, pending_dispatch_allowed())) == pending.id
-    assert pending.attention_disposition is not None
-    assert await github_dispatch_service._claim_dispatch_start(db, scope, pending, **start)
-    assert pending.dispatch_status == "dispatched" and pending.attention_disposition is None
+    dependency.dispatch_status = "merged"  # that alone frees nothing: the poll decides
+    assert not await allowed()
+    pending.dependency_checked_at, pending.dependency_hold = datetime.utcnow(), {"mark_event_id": 7}
+    assert not await allowed()
+    pending.dependency_hold = null()
+    assert await allowed() and pending.attention_disposition is not None
 
 
 async def test_unmarked_escalation_and_failed_work_still_need_attention(db, monkeypatch):
@@ -238,16 +238,12 @@ async def test_stopped_item_can_still_wait(db):
     started.first_brief_at = datetime.utcnow()
     await db.commit()
     waiting = WaitWorkItemRequest(kind="waiting", dependency_issue_number=9, reason="Wait for data migration")
-    before = await mark(db, old, waiting)
+    await old_mark(db, old, waiting)
 
-    async def gated(item, request):
-        return await record_disposition(db, scope_id=scope.id, work_item_id=item.id, request=request,
-                                        actor=derive_actor(actor_kind="operator"), links_hold=True)
-
-    assert (await gated(stopped, waiting)).display_state.dependency_issue_number == 9
-    assert await refused(gated(started, waiting)) == ("disposition_invalid_work_item_state", 409)
-    assert await gated(old, waiting) == before
-    assert await refused(gated(old, WAIT)) == ("use_blocked_by_link", 409)
+    assert (await mark(db, stopped, waiting)).display_state.dependency_issue_number == 9
+    assert await refused(mark(db, started, waiting)) == ("disposition_invalid_work_item_state", 409)
+    assert (await mark(db, old, waiting)).audit_event_id == 7
+    assert await refused(mark(db, old, WAIT)) == ("use_blocked_by_link", 409)
 
 
 @pytest.mark.parametrize("status, request_of", [("pending", WAIT), ("escalated", WAIT), ("escalated", split(2, 4))])

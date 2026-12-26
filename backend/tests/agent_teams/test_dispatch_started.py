@@ -72,16 +72,12 @@ async def factory(tmp_path, monkeypatch):
         launcher = AsyncMock(return_value=SimpleNamespace(launch_id=None, items=[
             SimpleNamespace(status="reused", tmux_target="deck:0.0", pane_pid=None)]))
 
-        async def poll(launcher=launcher, gated=True):
+        async def poll(launcher=launcher):
             async with maker() as db:
                 scope = await db.get(TeamGithubScope, ids.scope)
                 slots = list((await db.scalars(select(AgentTeamSlot).order_by(AgentTeamSlot.position))).all())
                 labels = dict.fromkeys((2694, 2697), ["area:backend"])
-                if gated:
-                    await dispatch_ready(db, scope, slots, launcher=launcher, labels=labels)
-                else:
-                    await github_dispatch_service.dispatch_pending(
-                        db, scope, slots, launcher=launcher, issue_labels_by_number=labels)
+                await dispatch_ready(db, scope, slots, launcher=launcher, labels=labels)
 
         async def monitor():
             """One round of the monitor, in which the owner's session is gone."""
@@ -213,12 +209,13 @@ async def test_failed_read_keeps_an_assignment_that_was_stored_before(factory, m
         with pytest.raises(OperationalError):
             await factory.poll()
     else:
-        await factory.poll(gated=False)  # with a gate the start does not read this first
+        await factory.poll()
     after = await factory.seen()
     _assert_started(after)
     assert after.item.first_brief_at == before.item.first_brief_at
     assert after.lease.lease_token == before.lease.lease_token
-    assert after.item.dispatch_status == ("escalated" if owner is watcher else "dispatched")
+    # Nobody has decided about the second start, so the item waits for the next poll.
+    assert after.item.dispatch_status == ("escalated" if owner is watcher else "pending")
     prompts = [call.kwargs.get("nudge_prompt", "") for call in factory.wake.await_args_list]
     assert sum("execute that assignment now" in prompt for prompt in prompts) == 1  # the other one is the escalation
 
