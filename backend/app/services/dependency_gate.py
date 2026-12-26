@@ -2,23 +2,62 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Mapping
-from datetime import datetime
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.database import TeamGithubScope
+from app.models.database import AgentTeamSlot, GithubWorkItem, TeamGithubScope
+from app.services.campaign_progress_service import IssueKey
+from app.services.campaign_record_service import milestone_title
 from app.services.dependency_facts import RequestRoom, load_facts, prove, read_target
 from app.services.dependency_hold_service import WaitingItem, load_waiting, release_held, store_decision
-from app.services.dependency_rules import BaseTarget, evaluate
-from app.services.github_client import GithubClient
+from app.services.dependency_rules import BaseTarget, Evaluation, evaluate
+from app.services.github_client import GithubClient, GithubClientResponseError
+from app.services.github_dispatch_difficulty import difficulty_from_labels, tier_allows_difficulty
 from app.services.github_rate_limit_service import GithubRateLimited, github_rate_limit_service
-from app.services.issue_links_service import IssueLinks, read_links, total_blocked_by
+from app.services.issue_links_service import Blocker, IssueLinks, blocker_from, read_links, total_blocked_by
 from app.services.operations_health_service import operations_health_service
-from app.services.ready_list_service import ReadyList, absent_rows, read_ready_list
+from app.services.ready_list_service import ReadyList, absent_rows, read_issue, read_ready_list
 from app.services.session_recovery import recover_session
+from app.services.work_item_states import disposition_kind
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class GateRound:
+    """What the starts of one round share for a scope."""
+
+    target: BaseTarget  # that the poll of this round has read
+    client: GithubClient
+    # Not the room of the poll. A poll that used up its own requests must not hold what it has just let go.
+    room: RequestRoom = field(default_factory=RequestRoom)
+    turns: dict[int, IssueKey] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RouteFacts:
+    """Where the second reading sends the issue, by the rules of admission and routing."""
+
+    labels: frozenset[str]
+    issue_type: Literal["code", "design"]
+    difficulty: str | None
+    lane: frozenset[int]  # the builders that the area labels name
+    milestone: str | None
+    teams: frozenset[int]  # whose issue it is by its milestone; more than one: nobody can say
+    owner_slot_id: int
+
+
+@dataclass(frozen=True)
+class StartCheck:
+    outcome: Literal["start", "held", "withdraw", "rerouted", "unreadable"]
+    evaluation: Evaluation | None
+    issue: Mapping | None  # the second reading
+    route: RouteFacts | None
+    read_at: datetime  # naive UTC, before the request
 
 
 class DependencyGate:
@@ -80,11 +119,8 @@ class DependencyGate:
                 except Exception as error:  # noqa: BLE001 - one bad item must not stop the others
                     await _failed(db, f"Issue {item.issue_number}", scope.id, error)
             if evaluation is None:
-                # Only a confirmed count of 0 and no mark let the item go. Everything else is unread, and that holds.
-                if links.status != "read" or not links.complete or links.total != 0:
-                    links = IssueLinks(issue, "unread", False, links.total, (), None)
-                evaluation = evaluate(issue, target, links, None, {}, **options,
-                                      mark_event_id=item.reservation.mark_event_id)
+                evaluation = _without_facts(issue, target, links, **options,
+                                            mark_event_id=item.reservation.mark_event_id)
             try:
                 if await store_decision(db, item, evaluation, source="poll"):
                     await release_held(db, scope, item, evaluation)
@@ -112,6 +148,103 @@ def _links_paused_until(client: GithubClient) -> datetime | None:
         except GithubRateLimited as limited:
             return limited.retry_at
     return None
+
+
+def _without_facts(issue: IssueKey, target: BaseTarget, links: IssueLinks, **options) -> Evaluation:
+    """Only a confirmed count of 0 and no mark let the item go. Everything else is unread, and that holds."""
+    if links.status != "read" or not links.complete or links.total != 0:
+        links = IssueLinks(issue, "unread", False, links.total, (), None)
+    return evaluate(issue, target, links, None, {}, **options)
+
+
+async def _read_mark(
+    gate_round: GateRound, scope: TeamGithubScope, item: GithubWorkItem,
+) -> tuple[Blocker | None, int | None]:
+    """The issue that a mark waits for, and the mark. The mark alone says that the issue could not be read."""
+    mark = item.attention_disposition
+    if disposition_kind(item.dispatch_status, mark) != "waiting":
+        return None, None
+    repository = f"{scope.repo_owner}/{scope.repo_name}"
+    issue = await read_issue(gate_round.client, repository, mark["dependency_issue_number"])
+    try:
+        return issue and blocker_from(repository, gate_round.target.repository_id, issue), mark["audit_event_id"]
+    except GithubClientResponseError:
+        return None, mark["audit_event_id"]
+
+
+async def _evaluate_again(
+    db: AsyncSession, scope: TeamGithubScope, gate_round: GateRound, item: GithubWorkItem, issue: Mapping,
+    read_at: datetime,
+) -> Evaluation:
+    client, target, scope_id = gate_round.client, gate_round.target, scope.id
+    key = f"{scope.repo_owner}/{scope.repo_name}".lower(), item.issue_number
+    # A confirmed count of 0 sends no request, so an item without links starts also when GraphQL is limited.
+    links = (await read_links(client, scope.repo_owner, scope.repo_name, {key[1]: total_blocked_by(issue)}))[key[1]]
+    mark, mark_event_id = await _read_mark(gate_round, scope, item)
+    options = {"started": item.first_brief_at is not None, "observed_at": read_at, "mark_event_id": mark_event_id}
+    blockers = {*links.blockers, *((mark,) if mark else ())}
+    if not blockers:
+        return evaluate(key, target, links, None, {}, **options)
+    try:
+        proofs = await prove(db, client, scope, blockers, target, room=gate_round.room, turns=gate_round.turns)
+        facts = await load_facts(db, blockers, target, proofs)
+        await db.commit()
+        return evaluate(key, target, links, mark, facts, **options)
+    except GithubRateLimited:
+        raise
+    except Exception as error:  # noqa: BLE001 - what is not known holds, and the next item is tried
+        await _failed(db, f"Issue {key[1]}", scope_id, error)
+        return _without_facts(key, target, links, **options)
+
+
+async def check_start(
+    db: AsyncSession, scope: TeamGithubScope, gate_round: GateRound, item: GithubWorkItem,
+    *, owner_slot_id: int, routing_method: str, slots: Sequence[AgentTeamSlot], leader_slot_id: int | None,
+) -> StartCheck:
+    """Read the issue again, and say whether the chosen builder may still start it. It changes no item.
+
+    ``db`` must have no pending writes: this commits, so no request runs in a transaction. A REST limit raises.
+    """
+    from app.services.github_dispatch_service import builders_for
+    from app.services.github_watcher_service import matches_milestone_route, milestone_routes
+
+    await db.commit()
+    client, started, read_at = gate_round.client, item.first_brief_at is not None, datetime.utcnow()
+    issue = await read_issue(client, f"{scope.repo_owner}/{scope.repo_name}", item.issue_number)
+    # GitHub can answer with an older state than the one that the poll has seen.
+    if issue is None or datetime.fromisoformat(issue["updated_at"]).astimezone(timezone.utc).replace(
+            tzinfo=None) < item.github_updated_at:
+        return StartCheck("unreadable", None, None, None, read_at)
+    labels, title = frozenset(label["name"] for label in issue["labels"]), milestone_title(issue)
+    routes = await milestone_routes(db, scope)
+    await db.commit()
+    difficulty = difficulty_from_labels(labels)
+    route = RouteFacts(
+        labels=labels, issue_type="design" if scope.design_label in labels else "code", difficulty=difficulty,
+        lane=frozenset(slot.id for slot in builders_for(slots, labels, difficulty, leader_slot_id)[2]),
+        milestone=title, owner_slot_id=owner_slot_id,
+        teams=frozenset({scope.preset_id}) if matches_milestone_route(routes, scope.preset_id, title) else
+        frozenset(team for team, configured in routes.items() if configured and configured == title))
+    owner = next((slot for slot in slots if slot.id == owner_slot_id), None)
+    same_choice = (
+        route.issue_type == item.issue_type and owner is not None
+        and tier_allows_difficulty(owner.capability_tier, difficulty)
+        and (owner_slot_id in route.lane if route.lane or routing_method == "label" else True))
+    outcome = None
+    if issue["state"] == "closed" and not started:
+        outcome = "withdraw"
+    elif scope.preset_id not in route.teams:
+        outcome = "rerouted"
+    elif scope.dispatch_label not in labels:
+        outcome = "withdraw"
+    elif not (same_choice or started):
+        outcome = "rerouted"
+    if outcome:
+        return StartCheck(outcome, None, issue, route, read_at)
+    evaluation = await _evaluate_again(db, scope, gate_round, item, issue, read_at)
+    if isinstance(client, GithubClient):
+        client.require_poll_available()  # a limit that a request met on the way ends the round, and holds nothing
+    return StartCheck("held" if evaluation.hold else "start", evaluation, issue, route, read_at)
 
 
 async def _failed(db: AsyncSession, what: str, scope_id: int, error: Exception) -> None:
