@@ -13,7 +13,7 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services.agent_team_supervisor_service import is_supervisor_message
-from app.services.dependency_display_service import load_cycles
+from app.services.dependency_display_service import load_cycles, load_display
 from app.services.dependency_rules import BaseTarget, BlockerFacts, evaluate, find_cycles, to_json
 from app.services.issue_links_service import Blocker, IssueLinks
 from app.services.operations_health_service import DEPENDENCY_LINKS_UNREADABLE, operations_health_service
@@ -85,8 +85,11 @@ async def _team(store, number=1, **values):  # noqa: F811
 
 
 async def _cycles(store, *scope_ids):  # noqa: F811
+    """The cycles with an issue of these scopes. They come from the decisions of every scope."""
     async with store() as db:
-        return await load_cycles(db, scope_ids)
+        cycles = await load_cycles(db, await load_display(db, (await db.scalars(select(TeamGithubScope.id))).all()))
+    assert all(number in {each for _, each in cycle.issues} for (_, number), cycle in cycles.items())
+    return sorted({cycle.issues for (scope_id, _), cycle in cycles.items() if scope_id in scope_ids})
 
 
 async def test_done_blocker_breaks_the_cycle(store):  # noqa: F811
@@ -151,6 +154,10 @@ async def test_cycle_through_the_repository_of_another_team(store):  # noqa: F81
     cycle = [((APP, 1), (LIB, 2))]
     assert [await _cycles(store, *scopes) for scopes in ([first], [second], [first, second], [third], [])] == [
         cycle, cycle, cycle, [], []]
+    async with store() as db:  # each issue keeps the name and the number that GitHub gave for it
+        found = (await load_cycles(db, await load_display(db, [first, second])))[first, 1]
+    assert [{(link.repository, link.repository_id) for link in links} for links in found.links] == [
+        {("acme/renamed", 1)}, {(LIB, 2)}]
 
 
 @pytest.fixture

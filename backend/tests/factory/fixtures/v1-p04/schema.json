@@ -3214,6 +3214,59 @@
           "title": "BridgeTarget",
           "type": "object"
         },
+        "CycleInfo": {
+          "additionalProperties": false,
+          "description": "Issues that wait for each other. ``hidden``: there are more, which the reader may not see.",
+          "properties": {
+            "hidden": {
+              "title": "Hidden",
+              "type": "boolean"
+            },
+            "issues": {
+              "items": {
+                "$ref": "#/$defs/CycleIssue"
+              },
+              "title": "Issues",
+              "type": "array"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "issues",
+            "hidden"
+          ],
+          "title": "CycleInfo",
+          "type": "object"
+        },
+        "CycleIssue": {
+          "additionalProperties": false,
+          "properties": {
+            "number": {
+              "exclusiveMinimum": 0,
+              "title": "Number",
+              "type": "integer"
+            },
+            "repository": {
+              "title": "Repository",
+              "type": "string"
+            },
+            "url": {
+              "title": "Url",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository",
+            "number",
+            "url"
+          ],
+          "title": "CycleIssue",
+          "type": "object"
+        },
         "DeferredWorkItemDisplay": {
           "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.\n\nThe repository is the one that the stored issue URL records, so it stays right after a scope moves. It is null\nwhen that URL does not prove the issue, and then no GitHub link is given.",
           "properties": {
@@ -3266,6 +3319,169 @@
             "name"
           ],
           "title": "DeferredWorkItemRepository",
+          "type": "object"
+        },
+        "DependencyBlocker": {
+          "additionalProperties": false,
+          "description": "An undone blocker. One that the reader may not see is ``hidden`` and names nothing.",
+          "properties": {
+            "hidden": {
+              "title": "Hidden",
+              "type": "boolean"
+            },
+            "number": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Number"
+            },
+            "reason": {
+              "enum": [
+                "links_unread",
+                "blocker_unknown",
+                "repository_unresolved",
+                "blocker_cancelled",
+                "blocker_reopened",
+                "merge_unproven",
+                "merge_not_in_base",
+                "blocked"
+              ],
+              "title": "Reason",
+              "type": "string"
+            },
+            "repository": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Repository"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Title"
+            },
+            "url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Url"
+            }
+          },
+          "required": [
+            "reason",
+            "text",
+            "hidden"
+          ],
+          "title": "DependencyBlocker",
+          "type": "object"
+        },
+        "DependencyInfo": {
+          "additionalProperties": false,
+          "description": "What an item waits for, for one reader. Only dependency_projection.py makes it.",
+          "properties": {
+            "blockers": {
+              "items": {
+                "$ref": "#/$defs/DependencyBlocker"
+              },
+              "title": "Blockers",
+              "type": "array"
+            },
+            "cycle": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CycleInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "read_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Read At"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "links_unread",
+                    "blocker_unknown",
+                    "repository_unresolved",
+                    "blocker_cancelled",
+                    "blocker_reopened",
+                    "merge_unproven",
+                    "merge_not_in_base",
+                    "blocked"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "const": "cycle",
+                  "type": "string"
+                }
+              ],
+              "title": "Reason"
+            },
+            "state": {
+              "enum": [
+                "held",
+                "warning"
+              ],
+              "title": "State",
+              "type": "string"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "reason",
+            "text",
+            "blockers",
+            "read_at"
+          ],
+          "title": "DependencyInfo",
           "type": "object"
         },
         "FactoryAction": {
@@ -4252,6 +4468,17 @@
               "title": "Category",
               "type": "string"
             },
+            "dependencies": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DependencyInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "display_state": {
               "anyOf": [
                 {
@@ -4733,6 +4960,59 @@
           "title": "CampaignCounts",
           "type": "object"
         },
+        "CycleInfo": {
+          "additionalProperties": false,
+          "description": "Issues that wait for each other. ``hidden``: there are more, which the reader may not see.",
+          "properties": {
+            "hidden": {
+              "title": "Hidden",
+              "type": "boolean"
+            },
+            "issues": {
+              "items": {
+                "$ref": "#/$defs/CycleIssue"
+              },
+              "title": "Issues",
+              "type": "array"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "issues",
+            "hidden"
+          ],
+          "title": "CycleInfo",
+          "type": "object"
+        },
+        "CycleIssue": {
+          "additionalProperties": false,
+          "properties": {
+            "number": {
+              "exclusiveMinimum": 0,
+              "title": "Number",
+              "type": "integer"
+            },
+            "repository": {
+              "title": "Repository",
+              "type": "string"
+            },
+            "url": {
+              "title": "Url",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository",
+            "number",
+            "url"
+          ],
+          "title": "CycleIssue",
+          "type": "object"
+        },
         "DeferredWorkItemDisplay": {
           "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.\n\nThe repository is the one that the stored issue URL records, so it stays right after a scope moves. It is null\nwhen that URL does not prove the issue, and then no GitHub link is given.",
           "properties": {
@@ -4785,6 +5065,169 @@
             "name"
           ],
           "title": "DeferredWorkItemRepository",
+          "type": "object"
+        },
+        "DependencyBlocker": {
+          "additionalProperties": false,
+          "description": "An undone blocker. One that the reader may not see is ``hidden`` and names nothing.",
+          "properties": {
+            "hidden": {
+              "title": "Hidden",
+              "type": "boolean"
+            },
+            "number": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Number"
+            },
+            "reason": {
+              "enum": [
+                "links_unread",
+                "blocker_unknown",
+                "repository_unresolved",
+                "blocker_cancelled",
+                "blocker_reopened",
+                "merge_unproven",
+                "merge_not_in_base",
+                "blocked"
+              ],
+              "title": "Reason",
+              "type": "string"
+            },
+            "repository": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Repository"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Title"
+            },
+            "url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Url"
+            }
+          },
+          "required": [
+            "reason",
+            "text",
+            "hidden"
+          ],
+          "title": "DependencyBlocker",
+          "type": "object"
+        },
+        "DependencyInfo": {
+          "additionalProperties": false,
+          "description": "What an item waits for, for one reader. Only dependency_projection.py makes it.",
+          "properties": {
+            "blockers": {
+              "items": {
+                "$ref": "#/$defs/DependencyBlocker"
+              },
+              "title": "Blockers",
+              "type": "array"
+            },
+            "cycle": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CycleInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "read_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Read At"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "links_unread",
+                    "blocker_unknown",
+                    "repository_unresolved",
+                    "blocker_cancelled",
+                    "blocker_reopened",
+                    "merge_unproven",
+                    "merge_not_in_base",
+                    "blocked"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "const": "cycle",
+                  "type": "string"
+                }
+              ],
+              "title": "Reason"
+            },
+            "state": {
+              "enum": [
+                "held",
+                "warning"
+              ],
+              "title": "State",
+              "type": "string"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "reason",
+            "text",
+            "blockers",
+            "read_at"
+          ],
+          "title": "DependencyInfo",
           "type": "object"
         },
         "FactoryAction": {
@@ -5930,6 +6373,17 @@
         "WorkNotStartedIssue": {
           "additionalProperties": false,
           "properties": {
+            "dependencies": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DependencyInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "issue_number": {
               "exclusiveMinimum": 0,
               "title": "Issue Number",
@@ -6044,6 +6498,17 @@
               ],
               "title": "Category",
               "type": "string"
+            },
+            "dependencies": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DependencyInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "display_state": {
               "anyOf": [
