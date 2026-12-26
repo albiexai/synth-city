@@ -49,6 +49,18 @@ type chainWire struct {
 		Numbers    []int64 `json:"issue_numbers"`
 		Incomplete bool
 	}
+	Note     *string // why the backlog reading is not complete
+	Problems []struct{ Reason string }
+}
+
+// longer says that the chain can be longer than the listed issues. Besides the
+// path itself, unread links and an incomplete backlog reading can hide a part.
+func (w chainWire) longer() bool {
+	more := w.Longest.Incomplete || w.Note != nil
+	for _, problem := range w.Problems {
+		more = more || problem.Reason == "links_unread" || problem.Reason == "blocker_unknown"
+	}
+	return more
 }
 
 // CampaignChains reads the longest chain of each repository of a campaign. A
@@ -107,7 +119,7 @@ func (w chainWire) chain() (Chain, error) {
 	if at < 0 {
 		return Chain{}, fmt.Errorf("%w: the chain names no repository", ErrSchema)
 	}
-	chain := Chain{Scope: *w.Scope, Repository: strings.TrimSpace(Plain(w.Repositories[at].Repository)), Incomplete: w.Longest.Incomplete}
+	chain := Chain{Scope: *w.Scope, Repository: strings.TrimSpace(Plain(w.Repositories[at].Repository)), Incomplete: w.longer()}
 	for _, number := range w.Longest.Numbers {
 		issue, delivered := ChainIssue{Number: number}, false
 		for _, station := range w.Stations {
