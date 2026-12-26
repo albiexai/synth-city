@@ -485,9 +485,12 @@ async def test_api_requires_operator_for_policy_and_exact_leader_for_receipt(db,
             assert (await client.post(path + "-assessments", json=payload)).status_code == 401
             assert (await client.post(path + "-assessments", json=payload,
                 headers={"X-Synth-City-Operator-Token": "fixture-operator-token"})).status_code == 401
+            unchanged = (row.version, row.assessment_revision)
             for refused in (await client.post(path + "-assessments", json=payload, headers=teammate),
                             await client.get(path + "-request", headers=teammate)):
                 assert (refused.status_code, refused.json()["detail"]) == (403, "current_leader_required")
+            row = await service.state(db, team.scope_id)
+            assert (row.version, row.assessment_revision) == unchanged
             result = await client.post(path + "-assessments", json=payload, headers=leader_headers)
             assert result.status_code == 200, result.text
             assert result.json()["eligible_count"] == 1
