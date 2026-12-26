@@ -384,6 +384,101 @@ class WorkListResponse(FactoryEnvelope):
     campaign: WorkCampaign | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+ChainStateName = Literal["delivered", "under_way", "ready", "blocked", "label_missing", "needs_attention"]
+
+
+class ChainCampaign(FactoryModel):
+    id: PositiveId
+    selector: str
+    status: str
+
+
+class ChainRepository(FactoryModel):
+    scope_id: PositiveId
+    repository: str
+
+
+class ChainPull(FactoryModel):
+    number: PositiveId
+    url: str
+    state: Literal["open", "merged"]
+
+
+class ChainStation(FactoryModel):
+    issue_number: PositiveId
+    title: str
+    url: str
+    column: int
+    lane: str
+    row: int
+    state: ChainStateName
+    states: list[ChainStateName]
+    delivery_note: Literal["closed_without_delivery"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    owner: str | None
+    work_item_id: PositiveId | None
+    pull: ChainPull | None = Field(default=None, exclude_if=lambda value: value is None)
+    dependencies: DependencyInfo | None = Field(default=None, exclude_if=lambda value: value is None)
+    waits_for: list[PositiveId]
+    outside: list[str]  # ids in ``outside``
+
+
+class ChainLink(FactoryModel):
+    from_issue: PositiveId = Field(serialization_alias="from")  # the blocker
+    to_issue: PositiveId = Field(serialization_alias="to")
+    longest: bool
+
+
+class ChainOutside(FactoryModel):
+    """An undone blocker from outside the campaign. One that the reader may not see is ``hidden`` and names nothing."""
+    id: str  # "outside-1", "outside-2": the order of this response, never the issue's number
+    hidden: bool
+    repository: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    issue_number: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
+    title: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    url: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    reason: DependencyReason
+    holds: list[PositiveId]
+
+
+class ChainLongest(FactoryModel):
+    issue_numbers: list[PositiveId]
+    length: int = Field(ge=0)  # the issues on the path that are not done
+    incomplete: bool
+
+
+class ChainProblem(FactoryModel):
+    reason: Literal["cycle", "links_unread", "blocker_unknown", "blocker_cancelled"]
+    text: str
+    issue_numbers: list[PositiveId]
+    blocker: DependencyBlocker | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class ChainUnplaced(FactoryModel):
+    """A campaign issue without a column: it is in a cycle, or behind one."""
+    issue_number: PositiveId
+    title: str
+    url: str
+    state: ChainStateName
+    states: list[ChainStateName]
+    problem: int = Field(ge=0)  # the cycle, as an index into ``problems``
+
+
+class CampaignChainResponse(FactoryEnvelope):
+    campaign: ChainCampaign
+    repositories: list[ChainRepository]
+    scope_id: PositiveId | None  # None: choose a repository; the lists below are then empty
+    note: Literal["reading", "no_scope", "partial", "not_found", "too_large", "failed", "not_recorded"] | None
+    observed_at: Timestamp | None
+    links_read_at: Timestamp | None  # the oldest
+    lanes: list[str]
+    stations: list[ChainStation]
+    links: list[ChainLink]
+    outside: list[ChainOutside]
+    longest: ChainLongest
+    problems: list[ChainProblem]
+    unplaced: list[ChainUnplaced]
+
+
 class WorkDetailResponse(FactoryEnvelope):
     work_item: WorkProjection
     initial_path_comparison: InitialPathComparison | None = Field(default=None, exclude_if=lambda value: value is None)

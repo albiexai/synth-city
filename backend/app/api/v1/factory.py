@@ -29,6 +29,7 @@ from app.models.schemas import (
 from app.services.github_client import github_client, GithubClientResponseError
 from app.services.github_app_auth_service import GithubAppAuthError, github_app_auth_service
 from app.services import campaign_ask_service as campaign_asks
+from app.services import campaign_chain_service
 from app.services import campaign_health_service
 from app.services import campaign_page_service
 from app.services import campaign_snapshot_service as campaign_snapshots
@@ -580,6 +581,33 @@ async def campaign_snapshot(
         return await campaign_page_service.campaign_page(db, campaign, github_client, repository)
     except campaign_snapshots.RepositoryNotInCampaign:
         raise HTTPException(status_code=404, detail="repository_not_in_campaign") from None
+
+
+@router.get("/campaigns/{campaign_id}/chain", response_model=wire.CampaignChainResponse)
+async def campaign_chain(
+    campaign_id: int, request: Request, scope_id: int | None = Query(None, ge=1, le=2**63 - 1),
+    db=Depends(get_db), visibility: tuple = Depends(factory_read_visibility),
+):
+    """#3123: what waits for what in a campaign. It reads the database only, once for all readers."""
+    if not 0 < campaign_id < 2**63:
+        raise projections.FactoryReadError("invalid_filter", 422)
+    reader = await _dependency_reader(request, db, visibility)
+    sessions = async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False)
+    # Before the cache: a cached reading must not answer for a retired team or a scope that has moved away.
+    async with sessions() as snapshot, _read_snapshot(snapshot):
+        _, scopes = await campaign_chain_service.chain_scopes(snapshot, campaign_id, scope_id)
+        query = ("campaign-chain", campaign_id, scope_id, tuple(scope.id for scope in scopes))
+
+    async def load():
+        async with sessions() as snapshot, _read_snapshot(snapshot):
+            reading = await campaign_chain_service.read_chain(snapshot, campaign_id, scope_id)
+            return reading, datetime.now(timezone.utc)
+
+    reading, generated_at = await shared_read_cache.value(
+        database=db.get_bind(), visibility=visibility, query=query, load=load,
+        remote_address=request.client.host if request.client else "")
+    # The cached reading is for nobody: only this reader's view of it leaves the route.
+    return campaign_chain_service.chain_response(reading, generated_at, reader)
 
 
 @router.get("/campaigns/{campaign_id}/snapshot/versions/{version_id}", response_model=campaign_asks.PinnedCampaignSnapshot)

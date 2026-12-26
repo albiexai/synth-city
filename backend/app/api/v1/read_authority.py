@@ -94,6 +94,7 @@ SUPERVISOR_READS: dict[tuple[str, str], tuple[tuple[TargetKind, str], ...] | Lit
         ("/factory/campaigns/{campaign_id}/snapshot", _CAMPAIGN),
         ("/factory/campaigns/{campaign_id}/health", _CAMPAIGN),
         ("/factory/campaigns/{campaign_id}/bottlenecks", _CAMPAIGN),
+        ("/factory/campaigns/{campaign_id}/chain", _CAMPAIGN),
         ("/factory/work-items", "filter"),
         ("/factory/campaigns", "filter"),
     )
@@ -124,6 +125,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/factory/audit-events",
         "/factory/campaigns",
         "/factory/campaigns/{campaign_id}/bottlenecks",
+        "/factory/campaigns/{campaign_id}/chain",
         "/factory/campaigns/{campaign_id}/health",
         "/factory/campaigns/{campaign_id}/snapshot",
         "/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}",
