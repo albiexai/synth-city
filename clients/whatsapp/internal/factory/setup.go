@@ -59,11 +59,17 @@ type Setup struct {
 	AccountBound bool
 }
 
+// ValidToken says that a token has text, and only characters that a request
+// header takes as they are: no space and no line break.
+func ValidToken(token string) bool {
+	return token != "" && !strings.ContainsFunc(token, func(r rune) bool { return r <= ' ' || r > '~' })
+}
+
 // CheckSetup asks the factory whether it takes this token, and which number
 // mode it has. It binds nothing. Its errors repeat neither the token nor the
 // answer.
 func (f *Factory) CheckSetup(ctx context.Context, token string) (Setup, error) {
-	if token == "" || strings.ContainsFunc(token, func(r rune) bool { return r <= ' ' || r > '~' }) {
+	if !ValidToken(token) {
 		return Setup{}, errors.New("the token is empty or has a character that a token cannot have")
 	}
 	body, err := json.Marshal(map[string]any{"protocol": Protocol, "version": f.version})
