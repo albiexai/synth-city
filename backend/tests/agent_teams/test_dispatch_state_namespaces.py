@@ -40,6 +40,7 @@ PENDING_REASONS = frozenset(
         "queued_auth_mode_unresolved",
         "no_eligible_owner",
         "difficulty_above_tier",
+        "issue_unreadable",
         "workspace_not_released",
     }
 )
