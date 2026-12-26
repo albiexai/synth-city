@@ -53,13 +53,13 @@ def reservation_of(item: GithubWorkItem, workspace: GithubWorkspace | None) -> R
 async def release_unstarted(
     db: AsyncSession, scope: TeamGithubScope, reservation: Reservation, *,
     then: Mapping[str, Any], audit: Callable[[], Awaitable[Any]] | None = None,
-    only_if: Sequence[ColumnElement[bool]] = (),
+    only_if: Sequence[ColumnElement[bool]] = (), if_kept: Mapping[str, Any] | None = None,
 ) -> bool:
     """Write ``then``, free the builder and release the exact lease in one transaction. False: nothing was given back.
 
     When the credential cannot be revoked or the configuration cannot be restored, the item keeps its owner, attempt
     and lease and waits as `workspace_not_released`. dispatch_pending then retries the release before any launch.
-    ``only_if``: more conditions on the item, for each of these writes.
+    ``only_if``: more conditions on the item, for each of these writes. ``if_kept``: the hold and the mark to write in that case.
     """
     status = dict(zip(_START_IDENTITY_FIELDS, reservation.identity))["dispatch_status"]
     if status != "pending" and not (status == "dispatched" and reservation.own_claim):
@@ -103,9 +103,13 @@ async def release_unstarted(
         return True
     except (GithubWorkspaceConfigError, GithubWorkspaceCredentialRevokeError) as error:
         await recover_session(db, error, discard=True)
+        kept = if_kept or {}
         await db.execute(update(GithubWorkItem).where(*unchanged).values(
             dispatch_status="pending", pending_reason="workspace_not_released",
             status_note=_redact_git_diagnostic(str(error)), updated_at=datetime.utcnow(),
+            dependency_hold=kept.get("dependency_hold", GithubWorkItem.dependency_hold),
+            dependency_checked_at=kept.get("dependency_checked_at", GithubWorkItem.dependency_checked_at),
+            attention_disposition=kept.get("attention_disposition", GithubWorkItem.attention_disposition),
         ).execution_options(synchronize_session="fetch"))
         await db.commit()
         return False

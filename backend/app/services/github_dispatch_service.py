@@ -9,7 +9,7 @@ import re
 import secrets
 import subprocess
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
@@ -78,6 +78,7 @@ from app.services.github_workspace_service import (
 if TYPE_CHECKING:
     from app.services.dependency_gate import GateRound, StartCheck
     from app.services.dependency_hold_service import WaitingItem
+    from app.services.dependency_rules import Evaluation
 
 LEASE_RELEASE_REMINDER_CAP = 4
 HANDOFF_QUEUE_TTL = timedelta(minutes=30)
@@ -138,12 +139,22 @@ def _item_identity_clause(identity: tuple):
                   for field, value in zip(_START_IDENTITY_FIELDS, identity)))
 
 
+def refused_workspace_is_kept():
+    """The workspace lacked a merge, and its release has not worked yet. The item can have no attempt (#2701)."""
+    return and_(
+        GithubWorkItem.dispatch_status == "pending",
+        GithubWorkItem.pending_reason.is_not_distinct_from(WORKSPACE_NOT_RELEASED),
+        GithubWorkItem.dependency_hold["source"].as_string().is_not_distinct_from("workspace"),
+    )
+
+
 def occupied_work_condition():
     """Work that reserves its owner, even before a launch result is known."""
     return or_(
         GithubWorkItem.dispatch_status.in_(_BUSY_STATUSES),
         (GithubWorkItem.dispatch_status == "pending")
         & GithubWorkItem.dispatch_nonce.is_not(None),
+        refused_workspace_is_kept(),
         GithubWorkItem.dispatch_status.in_(("escalated", "failed"))
         & GithubWorkItem.dispatch_nonce.is_not(None)
         & exists(select(GithubWorkspace.id).where(
@@ -1455,6 +1466,35 @@ class GithubDispatchService:
                 await recover_session(db, error, discard=True)
         await db.commit()
 
+    async def _refuse_workspace(
+        self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, workspace: GithubWorkspace,
+        mark: dict | None, evaluation: Evaluation,
+    ) -> None:
+        """End the claim of this item, because its workspace lacks a merge, and give back the ``mark`` that it took.
+
+        An item that has started keeps its attempt and lease. Commits.
+        """
+        from app.services.dependency_hold_service import hold_text, hold_unstarted, waiting_item
+        from app.services.dependency_rules import to_json
+        from app.services.unstarted_release import release_unstarted
+
+        if item.first_brief_at is not None:
+            text = await hold_text(db, evaluation)
+            await self._update_current_item(
+                db, item, _item_identity(item), dispatch_status="pending", pending_reason=None, status_note=text,
+                attention_disposition=mark, dependency_checked_at=evaluation.observed_at,
+                dependency_hold={**to_json(evaluation), "source": "workspace", "status_note": text},
+            )
+            await db.commit()
+            return
+        claimed = waiting_item(scope, item, workspace)
+        claimed = replace(claimed, reservation=replace(claimed.reservation, own_claim=True))
+        if not await hold_unstarted(db, scope, claimed, evaluation, source="workspace", mark=mark):
+            # When the scope has changed there is no hold to store. The claim ends all the same.
+            await release_unstarted(db, scope, claimed.reservation, then=dict(
+                dispatch_status="pending", pending_reason=None, status_note=None, attention_disposition=mark))
+        await db.commit()
+
     async def dispatch_pending(
         self,
         db: AsyncSession,
@@ -1689,6 +1729,7 @@ class GithubDispatchService:
                                        waiting.issue_number, waiting.scope[0], type(error).__name__)
                     continue
                 issue_details_by_number[item.issue_number] = check.issue  # for the brief
+            mark = item.attention_disposition
             # Claim before acquire/reset/configure. A second invocation cannot
             # reset a workspace already used by a committed start intent.
             if not await self._claim_dispatch_start(
@@ -1763,6 +1804,14 @@ class GithubDispatchService:
             if _item_identity(item) != start_identity:
                 await db.commit()
                 continue
+            if check is not None:
+                from app.services.dependency_gate import check_workspace
+
+                refused = await check_workspace(
+                    scope.id, item, check.evaluation, workspace, item.dispatch_base_ref or attempt_base_ref)
+                if refused is not None:
+                    await self._refuse_workspace(db, scope, item, workspace, mark, refused)
+                    continue
             attempt = await self.prepare_attempt(
                 db,
                 item,
