@@ -12,7 +12,8 @@ import { Button } from '@/components/ui/button'
 import { RowMenu } from '@/features/agent-mail/RowMenu'
 import { clearOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { endSession, revokeEverywhere, revokeSession } from '@/lib/api'
-import { noteEndedEverywhere } from './api'
+import { isBlocked } from '@/lib/pageCredential'
+import { noteEnded } from './api'
 import { goAsNewPerson, refreshCredentials, signInPath, useAuthState } from './useSession'
 
 // #2088 (S2-d1): who the header says is using the page (mockup header-states.html). With sign-in off it shows nothing,
@@ -43,14 +44,12 @@ export function SessionHeader() {
       clearNavStorage()
       recentsCleared()
       // Only a 2xx says that the factory did it. The next page tells the person.
-      let ended = false
-      await endSession(async (ending, signal) => {
-        const response = await (everywhere ? revokeEverywhere : revokeSession)(ending, signal)
-        ended = response.ok
-        return response
-      }, everywhere)
-      if (everywhere && ended) noteEndedEverywhere()
-      const reason = ended ? null : everywhere ? 'everywhere_unconfirmed' : 'unconfirmed'
+      const outcome = await endSession(everywhere ? revokeEverywhere : revokeSession, everywhere)
+      const ended = outcome === 'ended'
+      if (ended && everywhere) noteEnded('everywhere')
+      // Without the offer nothing changes, and a blocked page says it itself.
+      else if (ended && status?.remembered_sessions && !isBlocked()) noteEnded('session')
+      const reason = ended ? null : everywhere ? 'everywhere_unconfirmed' : outcome ?? 'unconfirmed'
       if (status?.remembered_sessions) goAsNewPerson(reason ? `/sign-in?reason=${reason}` : '/sign-in', navigate)
       refreshCredentials()
     }
