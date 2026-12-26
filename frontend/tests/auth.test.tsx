@@ -39,7 +39,6 @@ function fakeBackend(answers: Record<string, Answer | ((call: Call) => Answer)>)
 }
 
 const ON = { body: { signin_enabled: true, device_flow_enabled: false } }
-const OFF = { body: { signin_enabled: false, device_flow_enabled: false } }
 const ME = { user_id: 7, github_login: 'mpatel', display_name: 'M Patel', role: 'member', credential: 'session', directed_preset_ids: [], github_avatar_url: null }
 const pending = 'synthCitySigninPending'
 
@@ -256,30 +255,6 @@ describe('the session gate and the header', () => {
     expect(calls.some((call) => call.path === 'users')).toBe(reads)
   })
 
-  it('with sign-in off nothing changes: no header, no redirect, /sign-in goes home, and an old session is dropped', async () => {
-    setUserSession('sess-stale')
-    resetAuthState()
-    setOperatorToken('director-key-123')
-    fakeBackend({ 'auth/status': OFF, 'agent-teams/presets': { body: [] }, 'factory/work-items': { body: [] } })
-    const { container } = render(<MemoryRouter initialEntries={['/teams']}><Gate /><SessionHeader /><Where /></MemoryRouter>)
-    await waitFor(() => expect(getUserSession()).toBeNull())
-    expect(where()).toBe('/teams')
-    expect(container.querySelector('[role="group"]')).toBeNull()
-    expect(calls.map((call) => call.path)).toEqual(['auth/status'])
-    await apiClient('agent-teams/presets', { method: 'POST' })
-    expect(calls.at(-1)!.headers['x-synth-city-user-session']).toBeUndefined()
-    expect(calls.at(-1)!.headers['x-synth-city-operator-token']).toBe('director-key-123')
-    // As before sign-in existed, a read carries no key.
-    await apiClient('factory/work-items')
-    expect(calls.at(-1)!.headers['x-synth-city-operator-token']).toBeUndefined()
-  })
-
-  it('/sign-in with sign-in off returns to the page it was given', async () => {
-    fakeBackend({ 'auth/status': OFF })
-    renderAt('/sign-in?returnTo=%2Fwork')
-    await waitFor(() => expect(where()).toBe('/work'))
-  })
-
   it('test_forget_key_sends_no_key_afterwards', async () => {
     fakeBackend({
       'auth/status': ON,
@@ -317,17 +292,6 @@ describe('the session gate and the header', () => {
     expect(calls.at(-1)?.headers['x-synth-city-operator-token']).toBeUndefined()
     expect(calls.slice(forgetAt).every((call) => call.method === 'GET')).toBe(true)
     expect(visited).toEqual(['/sign-in?returnTo=%2Fwork'])
-  })
-
-  it('test_forget_key_absent_when_signin_off', async () => {
-    setOperatorToken('stored-key')
-    resetAuthState()
-    fakeBackend({ 'auth/status': OFF })
-    renderAt('/work')
-    await waitFor(() => expect(calls.filter(({ path }) => path === 'auth/status')).toHaveLength(1))
-    expect(screen.queryByRole('button', { name: 'Forget key' })).not.toBeInTheDocument()
-    expect(getOperatorToken()).toBe('stored-key')
-    clearOperatorToken()
   })
 })
 

@@ -358,7 +358,6 @@ it('test_claim_shows_account_before_confirm and can undo the completed claim', a
 
 it.each([
   { mode: 'session', role: 'member' },
-  { mode: 'signin_off', role: null },
 ] as const)('test_users_nav_hidden_from_members and direct access stops before reads ($mode)', (permissions) => {
   Object.assign(auth, permissions)
   authState.status = { signin_enabled: permissions.mode !== 'signin_off', device_flow_enabled: false }

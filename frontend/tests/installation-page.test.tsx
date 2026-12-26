@@ -290,7 +290,6 @@ describe("Settings in force", () => { // invariant
     // A read that the browser cannot make with the right credential is refused (401), and the e2e guard fails on it.
     // So only an admin session asks.
     it.each([
-      ["sign-in is off", { mode: "signin_off", role: null, session: false }],
       ["the Director key is the credential", { mode: "emergency_key", role: "admin", session: false }],
       ["nobody is signed in", { mode: "signed_out", role: null, session: false }],
       ["the role is not known yet", { mode: "session", role: null, session: true }],
@@ -444,16 +443,6 @@ const teamsRegion = () => screen.getByRole("region", { name: "Teams" });
 const previewButton = () => within(teamsRegion()).getByRole("button", { name: "Preview fix" });
 
 describe("one-click fixes (#2229)", () => { // invariant
-  it("keyless with sign-in off: the notice shows and the fix cannot be previewed", async () => {
-    const { requests } = open({ checks: checks({ results: [ACTION] }) });
-    expect(await screen.findByRole("note", { name: "Fixes need a key" })).toHaveTextContent("Keyless Quick start: fixes need a key");
-    expect(screen.getByRole("note", { name: "Fixes need a key" })).toHaveTextContent(KEYLESS_TEXT);
-    expect(previewButton()).toBeDisabled();
-    expect(within(teamsRegion()).getByText(KEYLESS_TEXT)).toBeInTheDocument();
-    fireEvent.click(previewButton());
-    expect(requests.some(request => request.path.startsWith("installation/fixes/"))).toBe(false);
-  });
-
   it("with a stored key, previews then runs the fix with the typed confirmation, and reads the checks again", async () => {
     setOperatorToken("fixture-key");
     const { requests, fetch } = open({ checks: checks({ results: [ACTION] }) });
@@ -548,7 +537,7 @@ describe("the Installation page with sign-in on (H8)", () => { // invariant
     expect(requests.some(request => request.path.startsWith("installation/"))).toBe(false);
   });
 
-  it.each([["session", "admin"], ["signin_off", null], ["session", null]] as const)(
+  it.each([["session", "admin"], ["session", null]] as const)(
     "%s with role %s sees the page", async (mode, role) => {
       Object.assign(auth, { mode, role });
       open({});

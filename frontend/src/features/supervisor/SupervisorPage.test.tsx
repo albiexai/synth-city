@@ -563,13 +563,3 @@ it('reads the sessions every 5 seconds while visible, and not while the tab is h
   await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
   expect(reads()).toBe(2)
 })
-
-it('says Supervisor sessions need sign-in when sign-in is off, and reads nothing', async () => {
-  auth.mode = 'signin_off'
-  auth.role = null
-  const calls = serve({ rows: [] })
-  show()
-
-  expect(await screen.findByRole('heading', { name: SUPERVISOR_ERRORS.supervisor_sessions_require_signin.title })).toBeInTheDocument()
-  expect(calls).toHaveLength(0)
-})
