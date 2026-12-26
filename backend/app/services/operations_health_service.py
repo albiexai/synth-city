@@ -28,6 +28,7 @@ from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
     FactoryAuditEvent,
+    GithubApprovalRequest,
     GithubRequiredCheckWatch,
     GithubWorkItem,
     GithubWorkspace,
@@ -48,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 VERIFYING_AFTER_MERGE = "verifying_after_merge"
 ITEM_SKIPPED = "item_skipped"
+PLAN_UNACKNOWLEDGED = "plan_unacknowledged"
 ADMISSION_MISSING = "admission_missing"
 POLL_ROLLED_BACK = "poll_rolled_back"
 TEAM_SUMMARY_OVERLOAD = "team_summary_overload"
@@ -66,7 +68,7 @@ TWO_SUPERVISORS = "two_supervisors"
 WORKSPACE_PROVISION_FAILED = "workspace_provision_failed"
 KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, DEPENDENCY_BASE_MISMATCH,
          DEPENDENCY_LINKS_UNREADABLE, DISPATCH_ROUND_OVERDUE, INSTALLATION_CHECK_FAILED, ITEM_SKIPPED,
-         POLL_ROLLED_BACK, READY_LIST_UNREADABLE, RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED, SUPERVISOR_NOTICE_UNCOVERED,
+         PLAN_UNACKNOWLEDGED, POLL_ROLLED_BACK, READY_LIST_UNREADABLE, RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED, SUPERVISOR_NOTICE_UNCOVERED,
          TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE, WORKSPACE_PROVISION_FAILED)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
@@ -78,6 +80,7 @@ UNREAD_LINK_POLLS = 5               # a scope had unreadable issue links this ma
 READY_LIST_POLLS = 3                # a scope's list of ready issues could not be read this many polls in a row
 BASE_MISSES = 3                     # the workspaces of an item lacked the same merges this many times in a row
 BASE_RETRY_SECONDS = 600            # from then on, the time between two tries
+PLAN_ACK_MINUTES = 10               # an approved plan with no acknowledgement after this long is a stall (#2776)
 SWEEP_LIMIT = 8                     # PR reads per poll for the merged check
 NOTICE_SUBJECT = "Operations finding"
 _NAME_TAKEN = "another repository has also had that name"
@@ -121,6 +124,38 @@ async def resolve_uncovered_notices(db: AsyncSession, preset_id: int, *, now: da
         OperationsFinding.status == "open",
         OperationsFinding.subject.startswith(f"team:{preset_id}:"),
     ).values(status="resolved", resolved_at=now or datetime.utcnow()).execution_options(synchronize_session=False))
+
+
+async def unacknowledged_plans(db: AsyncSession, *conditions):
+    """Items whose approved initial plan the builder has not acknowledged in time (#2599). Read only.
+
+    The approval must be for the current attempt, round and owner. Rows: id, scope_id, issue_number,
+    member_id and builder.
+    """
+    return (await db.execute(
+        select(GithubWorkItem.id, GithubWorkItem.scope_id, GithubWorkItem.issue_number,
+               MailTeamMember.id.label("member_id"), MailTeamMember.display_name.label("builder"))
+        .join(GithubApprovalRequest, and_(
+            GithubApprovalRequest.work_item_id == GithubWorkItem.id,
+            GithubApprovalRequest.dispatch_nonce == GithubWorkItem.dispatch_nonce,
+            GithubApprovalRequest.approval_round == GithubWorkItem.approval_round_count,
+        ))
+        .join(MailTeamMember, and_(
+            MailTeamMember.id == GithubApprovalRequest.owner_member_id,
+            MailTeamMember.team_slot_id == GithubWorkItem.owner_slot_id,
+        ))
+        .where(
+            GithubApprovalRequest.request_kind == "initial_plan",
+            GithubApprovalRequest.status == "approved",
+            GithubApprovalRequest.decided_at <= datetime.utcnow() - timedelta(minutes=PLAN_ACK_MINUTES),
+            GithubWorkItem.dispatch_status == "dispatched",
+            GithubWorkItem.ack_received_at.is_(None),
+            GithubWorkItem.pr_number.is_(None),
+            GithubWorkItem.milestone_replaced_at.is_(None),
+            *conditions,
+        )
+        .order_by(GithubWorkItem.id)
+    )).all()
 
 
 def _visible_finding():
@@ -591,6 +626,25 @@ class OperationsHealthService:
                     if is_over(finding.work_item_id)])
         except Exception:
             self._failed("base check settlement")
+
+    async def record_unacknowledged_plans(self, scope_id: int) -> None:
+        """Report the approved plans that no builder acknowledged. It sends no wake and changes no item."""
+        try:
+            async with self._session() as db:
+                current = set()
+                for row in await unacknowledged_plans(db, GithubWorkItem.scope_id == scope_id):
+                    subject = f"work_item:{row.id}"
+                    current.add(subject)
+                    await self._open(
+                        db, kind=PLAN_UNACKNOWLEDGED, scope_id=scope_id, work_item_id=row.id, subject=subject,
+                        detail=(f"The plan for issue #{row.issue_number} (work item {row.id}) was approved more than "
+                                f"{PLAN_ACK_MINUTES} minutes ago. The builder {row.builder} (member {row.member_id}) "
+                                "has not acknowledged it."),
+                    )
+                findings = await self._open_findings(db, PLAN_UNACKNOWLEDGED, scope_id=scope_id)
+                await self._resolve(db, [finding for finding in findings if finding.subject not in current])
+        except Exception:
+            self._failed("unacknowledged plan observation")
 
     async def record_assigned_mail_wakes(self, scope_id: int, interval_seconds: int) -> None:
         """Observe assigned owners and current reviewers without sending a wake."""
