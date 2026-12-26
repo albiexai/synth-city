@@ -114,31 +114,19 @@ def _url(repository: str, number: int) -> str:
     return f"https://github.com/{repository}/issues/{number}"
 
 
-def _project_blocker(
-    result: BlockerResult, evaluation: Evaluation, reader: Reader, *, held: bool,
+def project_blocker(
+    blocker: Blocker, reason: HoldReason, target: BaseTarget, reader: Reader, *, held: bool = True,
+    link_unverified: bool = False, unproven: Unproven | None = None,
 ) -> DependencyBlocker:
-    blocker, target = result.blocker, evaluation.target
-    if not reader.sees(blocker, target):
-        return DependencyBlocker(reason=result.reason, text=HIDDEN_TEXT, hidden=True)
-    # The other reasons can also come after the start, so they keep their text in a warning.
-    text = "Started before {issue} was linked" if result.reason == "blocked" and not held else _TEXTS[result.reason]
-    if result.link_unverified:
-        text = _UNLINKED_TEXT
-    elif result.unproven:
-        text += _DETAILS[result.unproven]
-    name = f"#{blocker.number}" if reader.is_own(blocker, target) else f"{blocker.repository}#{blocker.number}"
-    return DependencyBlocker(
-        repository=blocker.repository, number=blocker.number, title=blocker.title,
-        url=_url(blocker.repository, blocker.number), reason=result.reason,
-        text=text.format(issue=name, branch=target.branch), hidden=False,
-    )
-
-
-def project_blocker(blocker: Blocker, reason: HoldReason, target: BaseTarget, reader: Reader) -> DependencyBlocker:
-    """One blocker outside an item's own answer, such as a station of the chain view, by the same rules."""
-    text = _TEXTS[reason]
+    """One blocker for one reader, on the Work page and in the chain view."""
     if not reader.sees(blocker, target):
         return DependencyBlocker(reason=reason, text=HIDDEN_TEXT, hidden=True)
+    # The other reasons can also come after the start, so they keep their text in a warning.
+    text = "Started before {issue} was linked" if reason == "blocked" and not held else _TEXTS[reason]
+    if link_unverified:
+        text = _UNLINKED_TEXT
+    elif unproven:
+        text += _DETAILS[unproven]
     name = f"#{blocker.number}" if reader.is_own(blocker, target) else f"{blocker.repository}#{blocker.number}"
     return DependencyBlocker(
         repository=blocker.repository, number=blocker.number, title=blocker.title,
@@ -159,7 +147,9 @@ def project(evaluation: Evaluation, reader: Reader, *, held: bool) -> Dependency
         key = (result.blocker.repository, result.blocker.number)
         if key not in results or order(result.reason) < order(results[key].reason):
             results[key] = result
-    blockers = [_project_blocker(result, evaluation, reader, held=held) for result in results.values()]
+    blockers = [project_blocker(
+        result.blocker, result.reason, evaluation.target, reader, held=held,
+        link_unverified=result.link_unverified, unproven=result.unproven) for result in results.values()]
     # The issue that the text names: one with the reason of the item, and a visible one if there is any.
     named = min((blocker for blocker in blockers if blocker.reason == hold.reason),
                 key=lambda blocker: blocker.hidden, default=None)
