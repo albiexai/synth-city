@@ -81,7 +81,7 @@ Read more about [GitHub Actions artifacts](https://docs.github.com/en/rest/actio
 
 Each repository page (`/repositories/<scope_id>`) displays two areas:
 
-- **Workspaces:** lists registered dispatch workspaces for the scope, their readiness and lease state, and controls to add, re-probe, or force-release a stale workspace.
+- **Workspaces:** lists registered dispatch workspaces for the scope, their readiness and lease state, and controls to add, re-probe, or force-release a stale workspace. Before you go back to v4.6.1, [a check](/guide/dependencies#check-before-going-back) names each prepared workspace that is left, also of a repository that is off.
 - **Settings sections:** six editable sections plus collapsible **Technical details** (primary checkout, authentication mode, team autonomy status, out-of-tree build hints, link back to the team's Autonomy tab, and **Remove repository**):
   - **Labels and routing:** dispatch label, design label, base branch, design review settings (reference heading, reference label, preview command, seed-data command, viewports), and test suites.
   - **Merging and limits:** merge policy (`human` or `auto`), max concurrent dispatched items, approval rounds, verification retries, automatic merges a day (`max_auto_merges_per_day`), and out-of-tree build settings.

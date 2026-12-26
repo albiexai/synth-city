@@ -325,6 +325,7 @@ class GithubDispatchScheduler:
             await self.dispatch.remind_held_leases(db, scope)
             await db.commit()
             await operations_health_service.record_assigned_mail_wakes(scope_id, self.interval_seconds)
+            await operations_health_service.record_unacknowledged_plans(scope_id)
             # Backlog assessment is advisory and cannot wedge verification/recovery.
             if await self._scope_remains_autonomous(db, scope_id):
                 coordination_scope_id = scope_id
