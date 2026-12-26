@@ -97,6 +97,9 @@ export function ChainView({ params, teams, teamId, campaignId, noCampaign }: {
           </div>
         </section>
       )}
+      {data && !choosing && !data.observed_at && !data.note && (
+        <p className="text-sm">No reading of this repository is available.</p>
+      )}
       {data && !choosing && data.observed_at && (
         data.stations.length || data.unplaced.length ? (
           <>

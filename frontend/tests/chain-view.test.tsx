@@ -180,6 +180,14 @@ describe("the chain view of the Work page", () => { // invariant
     expect(screen.getByText("Reading the backlog")).toBeInTheDocument();
     expect(screen.queryByText(/Longest remaining chain|No issue remains/)).not.toBeInTheDocument();
 
+    // No time and no note: the empty lists still say nothing about the repository.
+    cleanup();
+    resetFactoryReads();
+    serve(chain({ observed_at: null, stations: [], longest: { issue_numbers: [], length: 0, incomplete: false } }));
+    await open("/work?team_id=1&view=chain");
+    expect(screen.getByText("No reading of this repository is available.")).toBeInTheDocument();
+    expect(screen.queryByText(/has no issues|Longest remaining chain|No issue remains/)).not.toBeInTheDocument();
+
     for (const [note, text] of [["not_found", "The longest remaining chain is not known."], [null, "No issue remains."]]) {
       cleanup();
       resetFactoryReads();
