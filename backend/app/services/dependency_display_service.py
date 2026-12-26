@@ -36,7 +36,7 @@ DISPLAY_INTERVAL = timedelta(minutes=10)  # a merge, or a new head of the branch
 class Cycle:
     """Issues that wait for each other. It can name issues that a reader may not see: use ``project_cycle``."""
     issues: tuple[IssueKey, ...]
-    # For each issue what GitHub said about it as a blocker, with the number of its repository. A name can be taken over.
+    # For each issue what GitHub said about it as a blocker, with its repository's number: a name can be taken over.
     links: tuple[frozenset[Blocker], ...]
 
 
