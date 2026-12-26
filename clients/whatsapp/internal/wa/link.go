@@ -1,17 +1,25 @@
 package wa
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 
 	"synth.local/whatsapp/internal/logx"
 )
 
-// ErrNotScanned says that no phone scanned a QR code in time.
-var ErrNotScanned = errors.New("no phone scanned the QR code in time")
+// ErrNotScanned says that the QR codes of the library ended without a link.
+var ErrNotScanned = errors.New("the link was not made before the QR codes ended")
+
+// The limits of Scan. Tests shorten them.
+var (
+	firstCodeLimit = signInLimit      // from the dial to the first code
+	restartLimit   = 10 * time.Second // after the scan, or after a lost connection
+)
 
 // Scan links an unlinked session: show gets each QR code of the library until a
 // phone has scanned one and the library has saved the link. Call Confirm next.
@@ -21,26 +29,49 @@ func (s *session) Scan(ctx context.Context, show func(code string)) error {
 	if err != nil {
 		return ErrNotReached
 	}
+	// Also after an error: the library would still accept a scan.
+	defer s.Disconnect()
+	s.set(Connecting) // so that the event handler reports the end of it
 	if err := s.dial(ctx); err != nil {
 		return ErrNotReached
 	}
-	for item := range codes {
-		switch item.Event {
-		case whatsmeow.QRChannelEventCode:
-			show(item.Code)
-		case whatsmeow.QRChannelSuccess.Event:
-			return nil
-		case whatsmeow.QRChannelTimeout.Event:
-			return ErrNotScanned
-		default:
-			// The library has fixed names for these. Its error is left out.
-			return fmt.Errorf("WhatsApp did not make the link (%s)", item.Event)
+	first := time.After(firstCodeLimit)
+	var lost <-chan time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-first:
+			return ErrNotReached
+		case <-lost:
+			return ErrNotReached
+		case <-s.changed:
+			// The library can end a connection and leave codes open. A result
+			// that is on its way still has a moment.
+			if s.State() != Connecting {
+				lost = time.After(restartLimit)
+			}
+		case item, open := <-codes:
+			if !open {
+				return cmp.Or(ctx.Err(), ErrNotScanned)
+			}
+			switch item.Event {
+			case whatsmeow.QRChannelEventCode:
+				first = nil
+				show(item.Code)
+			case whatsmeow.QRChannelSuccess.Event:
+				// The library now asks for a new connection (ManualLoginReconnect).
+				// Wait for that, or for the end of this one. Not confirmed by the trial.
+				(&keeper{session: s}).await(ctx, Connecting, time.After(restartLimit))
+				return nil
+			case whatsmeow.QRChannelTimeout.Event:
+				return ErrNotScanned
+			default:
+				// The library has fixed names for these. Its error is left out.
+				return fmt.Errorf("WhatsApp did not make the link (%s)", item.Event)
+			}
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return ErrNotScanned
 }
 
 // Confirm connects a linked session, with the waits of Keep, until it is
