@@ -93,6 +93,11 @@ export function ChainGraph({ data }: { data: CampaignChainResponse }) {
 
   const [selected, setSelected] = useState<number | null>(null);
   const [message, setMessage] = useState("");
+  // A refresh can take the selected issue out of the chain. The choice goes too, so that it does not come back by itself.
+  if (selected !== null && !byNumber.has(selected)) {
+    setSelected(null);
+    setMessage("Selection cleared.");
+  }
   const visible = new Set(layout.stations.map(({ station }) => station.issue_number));
   const chosen = selected !== null && visible.has(selected) ? byNumber.get(selected) : undefined;
   const marked = chosen && reach(data.links, chosen.issue_number);
