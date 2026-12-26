@@ -21,11 +21,13 @@ from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
 from app.services import github_watcher_service as watcher
 from app.services.github_app_auth_service import github_app_auth_service
+from app.services.github_approval_service import github_approval_service
 from app.services.github_dispatch_service import BriefNotStored, _item_identity, github_dispatch_service
 from app.services.github_terminal_revision_service import TerminalRevisionContextChanged
 from app.services.github_verification_service import github_verification_service
 from app.services.github_watcher_service import defer_milestone_exit, github_watcher_service
 from app.services.github_workspace_service import github_workspace_service
+from tests import auth_clients
 from tests.agent_teams.test_agent_team_service import _provider, _ready_install_status
 from tests.agent_teams.test_github_dispatch_service import (  # noqa: F401  (two autouse fixtures)
     _active_continuation, _pending_item, _team, _wal_dispatch_sessions, host_has_enough_memory, no_discovered_panes,
@@ -503,6 +505,11 @@ class Attempts:
             status = item.dispatch_status
             if decision == "cancelled":
                 item.dispatch_status, item.status_note = "cancelled", "Ended by the operator."
+                item.escalation_reason = None
+            elif decision in ("merged", "verifying"):
+                item.dispatch_status, item.escalation_reason, item.status_note = decision, None, None
+            elif decision == "closed pull request":  # An owner's report. The item stays escalated in the same attempt.
+                item.escalation_reason, item.status_note = "pr_closed_unmerged", "PR #1 was closed without being merged."
             elif decision == "stopped":
                 await github_dispatch_service.abandon_by_operator(
                     db, item, "Stopped by the operator.", actor=factory_audit_service.derive_actor(actor_kind="operator"))
@@ -517,7 +524,8 @@ class Attempts:
                 else:
                     pr_number = item.pr_number
                     await github_dispatch_service.reset_for_retry(db, item)
-                    item.dispatch_status, item.dispatch_nonce, item.pr_number = status, "next-attempt", pr_number
+                    item.dispatch_status = "dispatched" if status == "escalated" else status
+                    item.dispatch_nonce, item.pr_number = "next-attempt", pr_number
                     item.dispatched_at = datetime.utcnow()
             await db.commit()
         self.after_decision = await self.rows()
@@ -721,6 +729,73 @@ async def test_decision_after_the_design_review_notice_wins(attempts, github_app
     await attempts.report("pr_opened", "open")
     assert seen == [("awaiting_human_review", 7)]
     assert await attempts.rows() == attempts.after_decision
+
+
+@pytest.mark.parametrize("decision", ["merged", "cancelled", "deferred", "new attempt", "verifying"])
+async def test_abandon_keeps_a_decision_made_after_the_route_read_the_item(attempts, monkeypatch, decision):
+    """#3166: the Director gets the present state. No escalation, audit fact or broadcast is saved."""
+    await attempts.start(active_scope_revision=0)
+    abandon = github_dispatch_service.abandon_by_operator
+
+    async def late(*args, **kwargs):
+        await attempts.decide(decision)
+        return await abandon(*args, **kwargs)
+
+    monkeypatch.setattr(github_dispatch_service, "abandon_by_operator", late)
+    with auth_clients.gated_app(attempts.store) as app:
+        async with attempts.store() as db:
+            preset_id = (await db.get(TeamGithubScope, attempts.scope)).preset_id
+            async with auth_clients.director(app, db, preset_id) as director:
+                response = await director.post(
+                    f"/api/v1/agent-teams/github-work-items/{attempts.ids[0]}/abandon", json={"reason": "Stop."})
+    present = attempts.after_decision[0][0].dispatch_status
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert (detail["block_code"], detail["dispatch_status"]) == ("work_item_context_changed", present)
+    assert f"`{present}`" in detail["message"]
+    assert await attempts.rows() == attempts.after_decision
+    attempts.wake.assert_not_awaited()
+
+
+@pytest.mark.parametrize("decision", ["merged", "cancelled", "deferred", "new attempt", "verifying", "closed pull request"])
+@pytest.mark.parametrize("moment", ["own reads", "notice of another item", "failed notice of another item"])
+async def test_budget_stop_keeps_a_decision_made_after_the_monitor_read_the_item(
+    attempts, monkeypatch, caplog, moment, decision,
+):
+    own = moment == "own reads"
+    await attempts.start(1 if own else 2, dispatch_status="escalated", escalation_reason="plan_blocked",
+                         ack_received_at=datetime.utcnow())
+    async with attempts.store() as db:
+        scope = await db.get(TeamGithubScope, attempts.scope)
+        scope.continuation_enabled, scope.max_continuation_failed_heads = True, 0
+        (await db.get(AgentTeamPreset, scope.preset_id)).autonomy_enabled = True
+        await db.commit()
+    usage = github_approval_service.continuation_budget_usage
+
+    async def late_usage(*args):
+        result = await usage(*args)
+        await attempts.decide(decision)
+        return result
+
+    async def nudge(*_args, **_kwargs):
+        await attempts.decide(decision)
+        if moment.startswith("failed"):
+            raise RuntimeError("The pane is gone.")
+
+    if own:
+        monkeypatch.setattr(github_approval_service, "continuation_budget_usage", late_usage)
+    else:
+        attempts.wake.side_effect = nudge
+    caplog.set_level("INFO", logger="app.services.github_dispatch_service")
+    await attempts.monitor("monitor_recovery")
+    after = await attempts.rows()
+    assert after == attempts.after_decision
+    if not own:  # The unchanged item before it is stopped, with its notice, as before.
+        assert after[0][0].escalation_reason == "continuation_budget_exhausted"
+        assert [mail.subject for mail in after[3]] == ["Autonomy escalation: continuation_budget_exhausted"]
+    refusals = [record.levelname for record in caplog.records if "changed after it was read" in record.message]
+    # An item without its workspace is skipped before the budget is read.
+    assert refusals == ([] if not own and decision in ("deferred", "new attempt") else ["INFO"])
 
 
 @pytest.mark.parametrize("outcome, trust_changed", [("refused", True), ("missing", False)])
