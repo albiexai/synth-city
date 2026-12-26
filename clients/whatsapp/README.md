@@ -1,7 +1,7 @@
 # synth-whatsapp
 
-The WhatsApp connector of Albiex Synth City. It is not ready for use: it does not
-connect to WhatsApp or to a factory yet.
+The WhatsApp connector of Albiex Synth City. It is not ready for use: it passes
+no message yet, and no trial has confirmed it with WhatsApp.
 
 ## Licence
 
@@ -16,7 +16,19 @@ Synth City imports, links or bundles it.
 |---|---|
 | `version` | Prints the version. |
 | `run` | Holds the WhatsApp session connected until SIGINT or SIGTERM. It passes no message yet. |
-| `setup`, `status`, `unlink` | Say that they are not available yet. |
+| `setup` | Links the connector to Synth City and to WhatsApp by QR code. |
+| `status`, `unlink` | Say that they are not available yet. |
+
+## Setup
+
+Stop the service first: `setup` and `run` cannot use the state folder together.
+Run `setup` in a terminal. It asks for the address of Synth City and for the
+connector token, which it does not show. When Synth City is set to your own
+number, read the warning and type `yes`. Then scan the QR code in WhatsApp under
+Linked devices.
+
+`setup` saves the address and the number mode in `config.json`, the token in
+`token` and the link in `session.db`. It does nothing when a link exists.
 
 ## WhatsApp session
 
@@ -35,8 +47,7 @@ ends after 30 seconds.
 
 In a final state, and without a link, `run` stays up without a connection. So
 the service manager does not start it again and again. Stop the service, correct
-the cause, then start it again. Without a link the cause is that `setup` has not
-run; `setup` is not available yet.
+the cause, then start it again. Without a link, run `setup`.
 
 ## State folder
 
