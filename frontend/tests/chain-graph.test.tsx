@@ -130,6 +130,45 @@ describe("the chain graph", () => { // invariant
   const lines = () => [...document.querySelectorAll("path[data-link]")].map((line) => [line.getAttribute("data-link"),
     line.classList.contains("chain-longest"), document.querySelector(`[data-passed="${line.getAttribute("data-link")}"]`)?.textContent]);
 
+  const counts = () => new Map([...document.querySelectorAll("[data-passed] circle")].map((circle) =>
+    [circle.parentElement!.getAttribute("data-passed")!,
+      { x: Number(circle.getAttribute("cx")), y: Number(circle.getAttribute("cy")), r: Number(circle.getAttribute("r")) }]));
+  const place = (number: number) => {
+    const { style } = document.querySelector<HTMLElement>(`button[data-item="${number}"]`)!;
+    return { left: parseFloat(style.left), top: parseFloat(style.top) };
+  };
+  /** The counts that cover another count or a station. */
+  const covered = () => [...counts()].filter(([name, count]) =>
+    [...counts()].some(([other, each]) => other !== name && Math.hypot(count.x - each.x, count.y - each.y) < count.r + each.r)
+    || shown().map((number) => place(Number(number))).some(({ left, top }) => Math.hypot(
+      Math.max(left - count.x, 0, count.x - left - 188), Math.max(top - count.y, 0, count.y - top - 86)) < count.r))
+    .map(([name]) => name);
+  /** Points along a drawn line. Each part of its path is a curve or a straight run. */
+  const along = (d: string) => {
+    let at = [0, 0];
+    return [...d.matchAll(/([MCL])([^MCL]+)/g)].flatMap(([, command, text]) => {
+      const n = text!.trim().split(/\s+/).map(Number), from = at;
+      at = n.slice(-2);
+      if (command === "M") return [];
+      const [a, b, c, e] = [from, ...(command === "C" ? [n.slice(0, 2), n.slice(2, 4)] : [from, at]), at];
+      return Array.from({ length: 201 }, (_, step) => step / 200).map((u) => [0, 1].map((axis) => (1 - u) ** 3 * a![axis]!
+        + 3 * (1 - u) ** 2 * u * b![axis]! + 3 * (1 - u) * u ** 2 * c![axis]! + u ** 3 * e![axis]!));
+    });
+  };
+  const gap = (line: Element, count: { x: number; y: number }) =>
+    Math.min(...along(line.getAttribute("d")!).map(([x, y]) => Math.hypot(x! - count.x, y! - count.y)));
+  /** The counts that are not on their own line, in its half toward the destination. */
+  const astray = () => [...counts()].filter(([name, count]) => {
+    const line = document.querySelector(`path[data-link="${name}"]`)!, all = along(line.getAttribute("d")!);
+    const from = ([x, y]: number[]) => Math.hypot(x! - count.x, y! - count.y);
+    return gap(line, count) > 1 || from(all.at(-1)!) > from(all[0]!);
+  }).map(([name]) => name);
+  /** For each count, the issues into which the lines under it go. It reads best when it has its own one only. */
+  const into = () => Object.fromEntries([...counts()].map(([name, count]) => [name,
+    [...new Set([...document.querySelectorAll("path[data-link]")].filter((line) => gap(line, count) < count.r)
+      .map((line) => Number(line.getAttribute("data-link")!.split("-").at(-1))))]]));
+  const own = () => Object.fromEntries([...counts().keys()].map((name) => [name, [Number(name.split("-").at(-1))]]));
+
   it("folds delivered issues, draws their links through with their number, and keeps the thick chain", () => {
     render(<ChainGraph data={chain([
       station(201, 0), station(202, 1, done),
@@ -148,9 +187,33 @@ describe("the chain graph", () => { // invariant
     // The empty columns close up, and so does the row that a folded issue left.
     expect([...document.querySelectorAll<HTMLElement>("button[data-item]")].map((each) => [each.style.left, each.style.top]))
       .toEqual([["8px", "26px"], ["8px", "130px"], ["236px", "26px"], ["464px", "26px"], ["464px", "130px"]]);
+    expect([covered(), astray()]).toEqual([[], []]);
     hide();
     expect(shown()).toHaveLength(7);
     expect(lines().map((line) => line[2])).toEqual(Array(6).fill(undefined));
+
+    // Two branches from one issue to one column (#3171), and a second link into #209 from the same row.
+    const through = (...numbers: number[]) => numbers.slice(1).map((to, index) => ({ from: numbers[index]!, to, longest: false }));
+    cleanup();
+    render(<ChainGraph data={chain([
+      station(201, 0), station(202, 1, { ...done, row: 1 }), station(203, 2, { ...done, row: 1 }), station(204, 3),
+      station(205, 1), station(206, 2), station(209, 3, { row: 1 }), station(210, 2, { ...done, row: 2 }),
+    ], { lanes: ["area:api"], links: [...through(201, 202, 203, 204), ...through(201, 205, 206, 209),
+      ...through(202, 209), ...through(205, 210, 209)] })} />);
+    hide();
+    expect([...counts().keys()].sort()).toEqual(["201-204", "201-209", "205-209"]);
+    expect([covered(), astray()]).toEqual([[], []]);
+    expect(into()).toEqual(own());
+
+    // Two short lines that cross between the same columns.
+    cleanup();
+    render(<ChainGraph data={chain([
+      station(301, 0), station(302, 0, { row: 1 }), station(303, 1, done), station(304, 1, { ...done, row: 1 }),
+      station(305, 2), station(306, 2, { row: 1 }),
+    ], { lanes: ["area:api"], links: [...through(301, 303, 306), ...through(302, 304, 305)] })} />);
+    hide();
+    expect(counts().size).toBe(2);
+    expect([covered(), astray()]).toEqual([[], []]);
   });
 
   it("opens again at the opening position when delivered issues are folded and shown", () => {
