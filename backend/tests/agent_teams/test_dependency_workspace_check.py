@@ -13,6 +13,7 @@ import pytest_asyncio
 from sqlalchemy import func, select
 
 from app.models.database import GithubWorkItem, GithubWorkspace, MailMessage, OperationsFinding, TeamGithubScope
+from app.services import dependency_gate, github_coordination_service
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_workspace_service import (
     GithubWorkspaceCredentialRevokeError, GithubWorkspaceService, github_workspace_service,
@@ -306,19 +307,71 @@ async def test_mark_that_changed_during_the_check_stays(team, base):  # noqa: F8
     assert (row.dispatch_status, row.attention_disposition, await base.lease()) == ("pending", newer, None)
 
 
-async def test_changed_scope_stores_no_hold_and_ends_the_claim(team, base, monkeypatch):  # noqa: F811
+async def test_mark_that_came_with_a_failed_read_stays(team, base, monkeypatch):  # noqa: F811
+    """A started item starts also when its links cannot be judged. The rollback loads the new mark, which nobody judged."""
+    await base.deliver(base.commit("merge"))
+    item, load_facts = await team.add(1, first_brief_at=JANUARY), dependency_gate.load_facts
+
+    async def fails_in_the_start_check(*args):
+        if ISSUE not in team.github.sent:
+            return await load_facts(*args)
+        await team.change(GithubWorkItem, item, attention_disposition=MARK)
+        raise RuntimeError("fixture")
+
+    monkeypatch.setattr(dependency_gate, "load_facts", fails_in_the_start_check)
+
+    row = (await team.poll())[1]
+
+    assert ISSUE in team.github.sent
+    assert (row.dispatch_status, row.attention_disposition, await base.lease()) == ("pending", MARK, None)
+
+
+@pytest.mark.parametrize("started", [True, False])
+async def test_operator_hold_releases_nothing(team, base, monkeypatch, started):  # noqa: F811
+    """It begins during the check. The claim ends, and an unstarted item shows that its builder is still taken."""
+    async def missing_merges(_workspace, shas):
+        monkeypatch.setattr(github_coordination_service, "hold_code", lambda: "operator_hold")
+        return list(shas)
+
+    look, revoke = github_workspace_service.missing_merges, AsyncMock()
+    monkeypatch.setattr(github_workspace_service, "missing_merges", missing_merges)
+    monkeypatch.setattr(github_workspace_service, "revoke_push_token", revoke)
+    item = await team.add(1, attention_disposition=MARK, first_brief_at=JANUARY if started else None)
+    await needs_the_mark(team, base)
+
+    row = (await team.poll())[1]
+
+    assert held(row) == REFUSED and row.attention_disposition == MARK
+    assert row.pending_reason == (None if started else "workspace_not_released")
+    assert (row.owner_slot_id, await base.lease()) == (team.ids.builder, item)
+    async with team.store() as db:
+        assert started or await github_dispatch_service.slot_is_busy(db, team.ids.builder)
+    revoke.assert_not_awaited()
+
+    monkeypatch.setattr(github_coordination_service, "hold_code", lambda: None)
+    monkeypatch.setattr(github_workspace_service, "missing_merges", look)
+    if not started:
+        assert ((await team.poll())[1].owner_slot_id, await base.lease()) == (None, None)
+        revoke.assert_awaited_once()
+    row = (await team.poll())[1]
+
+    assert (row.dispatch_status, row.dependency_hold, row.attention_disposition) == ("dispatched", None, None)
+
+
+@pytest.mark.parametrize("started", [True, False])
+async def test_changed_scope_stores_no_hold_and_ends_the_claim(team, base, monkeypatch, started):  # noqa: F811
     async def missing_merges(_workspace, shas):
         await team.change(TeamGithubScope, team.ids.scope, base_ref="origin/other")
         return list(shas)
 
     monkeypatch.setattr(github_workspace_service, "missing_merges", missing_merges)
-    await team.add(1, attention_disposition=MARK)
+    item = await team.add(1, attention_disposition=MARK, first_brief_at=JANUARY if started else None)
     await needs_the_mark(team, base)
 
     row = (await team.poll())[1]
 
     assert held(row) == ("pending", None, None) and row.attention_disposition == MARK
-    assert (row.owner_slot_id, await base.lease()) == (None, None)
+    assert (row.owner_slot_id, await base.lease()) == ((team.ids.builder, item) if started else (None, None))
 
 
 async def test_failed_release_keeps_the_builder_until_it_works(team, base, monkeypatch):  # noqa: F811
