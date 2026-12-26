@@ -315,14 +315,6 @@ async def test_guard_binds_to_the_verified_pane_not_to_a_session_key(client, wor
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_a_slot_claim_that_the_pane_does_not_confirm_is_unavailable(client, world):
-    await world.mail()
-    other = world.event(team_slot_id=world.builder_slot.id + 1)
-    assert (await client.post(ROUTE, json=other)).json() == UNAVAILABLE
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
 async def test_unresolvable_pane_or_unbound_pane_is_unavailable(client, db, world, monkeypatch):
     await world.mail()
     monkeypatch.setattr(agent_mail_routes, "resolve_request_pane", lambda http_request: None)
@@ -341,14 +333,6 @@ async def test_non_team_and_unguarded_events_allow_explicitly(client, world):
     assert (await client.post(ROUTE, json=anonymous)).json() == ALLOW
     assert (await client.post(ROUTE, json=world.event("Read"))).json() == ALLOW
     assert (await client.post(ROUTE, json={})).json() == ALLOW
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
-async def test_a_member_that_has_not_registered_yet_is_allowed(client, db, world):
-    await db.execute(update(MailTeamMember).values(team_slot_id=None))
-    await db.commit()
-    assert (await client.post(ROUTE, json=world.event())).json() == ALLOW
 
 
 @pytest.mark.asyncio

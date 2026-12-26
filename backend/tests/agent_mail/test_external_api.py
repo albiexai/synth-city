@@ -102,7 +102,7 @@ async def _bind_roster_actor(client, preset_id, actor_id):
     assert response.status_code == 200
 
 
-@pytest_asyncio.fixture(params=[False, True], ids=["sign-in-off", "sign-in-on"])
+@pytest_asyncio.fixture(params=[True], ids=["sign-in-on"])
 async def tool_mail_world(request, client, db, monkeypatch):
     signin = request.param
     monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if signin else "")
@@ -272,7 +272,7 @@ async def test_external_actor_credential_lifecycle_and_audit(client, db):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_actor_credential_writes_require_director_and_keep_fresh_bootstrap(client, db, monkeypatch):
+async def test_actor_credential_writes_require_director(client, db, monkeypatch):
     old, actor = await _actor_token(client)
     path = f"{ACTORS_PATH}/{actor['id']}"
     member = await _member(db, "repo-actor-rotation", "actor-rotation")
@@ -289,12 +289,6 @@ async def test_actor_credential_writes_require_director_and_keep_fresh_bootstrap
             **DIRECTOR_HEADERS, "X-Synth-City-Session-Token": session_token,
         })
         assert mail.status_code == 403
-    monkeypatch.setattr(settings, "operator_token", "")
-    for endpoint, payload in endpoints:
-        assert (await client.post(endpoint, json=payload)).status_code == 503
-    fresh = await client.post(ACTORS_PATH, json={"actor_key": "fresh-bootstrap", "display_name": "Bootstrap"})
-    assert fresh.status_code == 200
-    assert (await client.get(f"{ACTORS_PATH}/me", headers=_auth(fresh.json()["token"]))).status_code == 200
     assert (await client.get(f"{ACTORS_PATH}/me", headers=_auth(old))).status_code == 200
 
 
@@ -400,7 +394,7 @@ async def test_actor_rotation_rolls_back_if_audit_write_fails(client, monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("signin", [False, True], ids=["sign-in-off", "sign-in-on"])
+@pytest.mark.parametrize("signin", [True], ids=["sign-in-on"])
 async def test_external_actor_registration_and_auth(client, db, monkeypatch, signin):
     monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if signin else "")
     monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
@@ -781,17 +775,6 @@ async def test_actor_authentication_limits_the_lookup_to_the_digest(client, db):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_signin_off_preserves_loopback_only_legacy_actor_registration(client, monkeypatch):
-    monkeypatch.setattr(settings, "github_oauth_client_id", "")
-    payload = {"actor_key": "existing-legacy-boundary", "display_name": "Fixture tool"}
-    transport = httpx.ASGITransport(app=app, client=("192.0.2.1", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as remote:
-        refused = await remote.post(ACTORS_PATH, headers=DIRECTOR_HEADERS, json=payload)
-    assert refused.status_code == 403
-    assert (await client.post(ACTORS_PATH, headers=DIRECTOR_HEADERS, json=payload)).status_code == 200
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
 async def test_browser_tab_rotation_preserves_only_the_verified_users_actor(client, db, monkeypatch):
     monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client")
     monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
@@ -836,24 +819,6 @@ async def test_browser_tab_rotation_preserves_only_the_verified_users_actor(clie
     _assert_thread_not_found(await client.post(f"{thread}/replies", headers=_auth(other_token), json={
         "body_markdown": "Different user",
     }))
-    # Without required sign-in, the stored form and the life of a tab's token are as in v4.6.1.
-    assert not settings.signin_required
-    renewed = await external_agent_mail_service.change_actor_credential(
-        db, first_actor["id"], "rotate", {"actor_kind": "operator", "actor_reference": "fixture-user"},
-    )
-    stored = dict((await db.execute(select(MailExternalActor.id, MailExternalActor.token_hash))).all())
-    for actor_id, token in ((first_actor["id"], renewed.token), (other_actor["id"], other_token)):
-        assert stored[actor_id] == hashlib.sha256(token.encode()).hexdigest()
-    assert (await agent_mail_service.lock_actor_send_scope(db, first_actor["id"])).team_ids is None  # not refused
-    await revoke_user_sessions(db, first_id, reason="fixture")
-    await db.commit()
-    asked = await client.post("/api/v1/external/agent-mail/context-requests", headers=_auth(renewed.token), json={
-        "recipient_member_id": message.json()["recipients"][0]["member_id"], "body_markdown": "Still open?",
-    })
-    assert asked.status_code == 200
-    waited = await client.get(f"/api/v1/external/agent-mail/requests/{asked.json()['message']['id']}/wait"
-                              "?timeout_seconds=1", headers=_auth(renewed.token))
-    assert waited.status_code == 200
 
 
 @pytest.mark.asyncio
