@@ -1447,6 +1447,33 @@ async def _check_real_existing_attention_rules_are_collected(db, monkeypatch, st
 
 
 @pytest.mark.asyncio
+async def test_an_approved_plan_without_an_acknowledgement_names_its_builder_as_stalled(db, monkeypatch):
+    team, scope, items = await seed(db)
+    member = MailTeamMember(identity_key="builder", repo_id="private", repo_path="/private/repo", repo_name="repo",
+                            display_name="Builder B4", participant_kind="team_slot", team_preset_id=team.id,
+                            team_slot_id=items[0].owner_slot_id)
+    db.add(member)
+    await db.flush()
+    items[0].approval_round_count = 1
+    db.add(GithubApprovalRequest(
+        work_item_id=items[0].id, request_kind="initial_plan", dispatch_nonce=items[0].dispatch_nonce,
+        approval_round=1, owner_member_id=member.id, leader_member_id=member.id, request_fingerprint="f",
+        status="approved", decided_at=datetime.utcnow() - timedelta(hours=1)))
+    await db.commit()
+    summary, _ = service(monkeypatch)
+
+    result = await summary.summary(db, team.id)
+    assert [(s.code, s.reason, s.recipient, s.work_item_id, s.issue_number) for s in result.attention] == [
+        ("owner_stalled", "plan_unacknowledged", "Builder B4", items[0].id, 1)]
+
+    await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == items[0].id)
+                     .values(ack_received_at=datetime.utcnow()))
+    await db.commit()
+    later, _ = service(monkeypatch)
+    assert (await later.summary(db, team.id)).attention == []
+
+
+@pytest.mark.asyncio
 async def test_repository_milestone_conflict_appears_on_both_teams(db, monkeypatch):
     team, scope, _ = await seed(db, ())
     team.backlog_milestone = "V1"

@@ -1,4 +1,6 @@
-"""List what v4.7 will hold, before a factory is upgraded to it. It only reads, here and on GitHub.
+"""List what v4.7 will hold before an upgrade, or what is left to do before going back to v4.6.1.
+
+It only reads, here and on GitHub. Only ``before-downgrade --withdraw`` writes: it withdraws unstarted items.
 
 Importing ``app.database`` can move or lock files, and the services import it. So the settings,
 the credential and the files are checked first. Then ``app.database`` is imported without its file preparation.
@@ -9,17 +11,22 @@ import asyncio
 import importlib
 import io
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from sqlalchemy import event
 from sqlalchemy.engine import URL
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.cli.doctor import _Parser, _read_only_engine
 
 RESULTS = {0: "COMPLETE: nothing would be held.", 1: "COMPLETE: some issues would be held.",
            2: "INCOMPLETE: this is not the whole answer."}
+_LEFT = {0: "COMPLETE: nothing is left to do. Keep dispatch paused, and stop the controller now.",
+         1: "COMPLETE: these are left to do before going back.",
+         2: "NOT SAFE: this is not the whole answer, or dispatch is not paused."}
 # One run is not one round of the poll: it may ask GitHub more than a round does.
 _REQUESTS = 1000
 _SAME_FILES = "Run this command as the user of the factory, with its settings and home folder."
@@ -42,7 +49,16 @@ def _settings():
     return settings
 
 
-def _database(settings) -> str | URL:
+def _found(file: Path) -> bool:
+    """Only "not found" means that a file is not there. Any other failure ends the check."""
+    try:
+        os.stat(file)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _database(settings, *, write: bool = False) -> str | URL:
     """The address to open. Nothing here changes a file, and nothing may follow that would."""
     from app import upgrade_bootstrap as upgrade
     from app.cli.sign_in import _sqlite_file
@@ -64,21 +80,132 @@ def _database(settings) -> str | URL:
     if url.get_backend_name() != "sqlite":
         return settings.database_url
     file = configured and _sqlite_file(configured, explicit=explicit)
-    if file is None or not file.is_file():
+    if file is None or not _found(file):
         raise _Refused(f"The factory's database was not found. {_SAME_FILES}")
-    wal, shm = (Path(f"{file}{suffix}").exists() for suffix in ("-wal", "-shm"))
+    if write and file.stat().st_uid != os.geteuid():  # the files that a write makes would be closed to the controller
+        raise _Refused(f"The factory's database belongs to another user. {_SAME_FILES}")
+    wal, shm = (_found(Path(f"{file}{suffix}")) for suffix in ("-wal", "-shm"))
     if wal and not shm:
         raise _Refused("The factory's database was not closed cleanly. Start the factory, then run this again.")
     # Even a read-only open of an idle WAL database creates both files and leaves them.
     return URL.create("sqlite+aiosqlite", database=str(file), query={} if wal else {"immutable": "1"})
 
 
-async def _check_scope(db, client, scope, settings, started: dict[int, str], uncertain: set[int]) -> dict:
-    """One configured repository, read and judged as the first poll of v4.7 will do it."""
-    import httpx
-    from sqlalchemy import exists, select
+def _team_state(scope_id: int | None = None):
+    """Of each repository, or of one: is it on, is its dispatch paused, and what decides which issues belong to it."""
+    from sqlalchemy import and_, select
 
-    from app.models.database import GithubApprovalRequest, GithubWorkItem, GithubWorkspace
+    from app.models.database import AgentTeamPreset, TeamGithubScope
+
+    rows = select(TeamGithubScope.id, and_(TeamGithubScope.enabled, AgentTeamPreset.autonomy_enabled).label("on"),
+                  AgentTeamPreset.dispatch_paused, TeamGithubScope.preset_id, TeamGithubScope.repo_owner,
+                  TeamGithubScope.repo_name, TeamGithubScope.dispatch_label, TeamGithubScope.base_ref,
+                  TeamGithubScope.github_auth_mode, TeamGithubScope.github_app_installation_id,
+                  AgentTeamPreset.backlog_milestone).join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id)
+    return rows if scope_id is None else rows.where(TeamGithubScope.id == scope_id)
+
+
+async def _facts(settings) -> dict[str, object]:
+    """Every database fact that the way back rests on, as plain values, read through a new open of the database.
+
+    Equal readings: nothing changed in between. A test compares this list with the columns that the check reads.
+    """
+    from sqlalchemy import select
+
+    from app.models.database import FactoryAuditEvent, GithubApprovalRequest, GithubWorkItem, GithubWorkspace
+    from app.services.delivery_records import _current_index
+    from app.services.github_work_item_disposition_service import deferral_facts
+    from app.services.repository_identity import known_names
+    from app.services.start_evidence import classify_start, read_start_evidence
+
+    item, workspace, approval, moved = GithubWorkItem, GithubWorkspace, GithubApprovalRequest, FactoryAuditEvent
+    engine = _read_only_engine(_database(settings))
+    try:
+        async with AsyncSession(engine.execution_options(postgresql_readonly=True)) as db:
+            async def rows(query) -> dict[int, tuple]:
+                return {row.id: tuple(row) for row in await db.execute(query)}
+
+            return {
+                "repositories": {row.id: row for row in await db.execute(_team_state())},
+                "items": await rows(select(
+                    item.id, item.scope_id, item.issue_number, item.dispatch_status, item.attention_disposition,
+                    item.github_updated_at, item.pr_number, item.active_scope_revision, item.retry_requested_at,
+                    item.milestone_replaced_at, item.dispatch_nonce, item.dispatch_head_ref, item.dispatch_base_ref)),
+                # With the Mail, the launches, the contacts and the pull requests that speak for a start.
+                "starts": {row.id: classify_start(row, found) for row, found in await read_start_evidence(db)},
+                "workspaces": await rows(select(workspace.id, workspace.leased_item_id)),
+                "approvals": await rows(select(approval.id, approval.work_item_id).where(approval.status == "pending")),
+                "moves": await rows(select(moved.id, moved.item_id).where(*deferral_facts())),
+                "deliveries": {name: value for name, value in vars(await _current_index(db)).items()
+                               if name not in ("last", "seen")},  # these two only say how far it was read
+                # Without the time of the last look at a name: the factory renews it every hour.
+                "names": {name: (row.repository_id, row.conflict) for name, row in (await known_names(db)).items()},
+            }
+    finally:
+        await engine.dispose()
+
+
+async def _withdraw(db, client, scope_id: int) -> None:
+    """Withdraw as the poll does it, but never for a team that dispatches, or by settings that changed."""
+    from app.models.database import TeamGithubScope
+    from app.services.github_coordination_service import hold_code
+    from app.services.github_withdrawal_service import withdraw_absent
+    from app.services.ready_list_service import absent_rows, read_ready_list
+
+    start = (await db.execute(_team_state(scope_id))).one()  # before the settings that the reading uses
+
+    @event.listens_for(db.sync_session, "before_commit")
+    def still_allowed(session):
+        # Inside the transaction of each write. PostgreSQL keeps the rows until its end; SQLite has only one writer.
+        state = session.execute(_team_state(scope_id).with_for_update(read=True)).one_or_none()
+        if state != start or (state.on and not state.dispatch_paused):
+            raise _Refused("nothing more was withdrawn: its settings or the state of its team changed meanwhile")
+
+    if hold_code():
+        raise _Refused("nothing was withdrawn: an operator hold is on")
+    scope = await db.get(TeamGithubScope, scope_id)
+    await db.commit()
+    await withdraw_absent(db, scope, await read_ready_list(client, scope, absent=absent_rows(db, scope)))
+
+
+async def _withdraw_all(database: str | URL, client) -> dict[int, str]:
+    """For each repository that is off or paused. It returns the problems; the check then reads everything again."""
+    from app.models.base import configure_sqlite_connection
+    from app.services.github_client import GithubClient
+
+    if sqlite := isinstance(database, URL):  # only a file that exists
+        database = database.set(database=Path(database.database).as_uri(), query={"mode": "rw", "uri": "true"})
+    engine, problems = create_async_engine(database, hide_parameters=True), {}
+    if sqlite:
+        event.listen(engine.sync_engine, "connect", lambda connection, _: configure_sqlite_connection(connection))
+    sessions = async_sessionmaker(engine, autoflush=False, expire_on_commit=False)
+    client = client or GithubClient()
+    try:
+        async with sessions() as db:
+            states = (await db.execute(_team_state())).all()
+        for state in states:
+            if state.on and not state.dispatch_paused:
+                continue  # the check refuses it
+            try:
+                async with sessions() as db:
+                    await _withdraw(db, client, state.id)
+            except Exception as exc:
+                problems[state.id] = (str(exc) if isinstance(exc, _Refused)
+                                      else f"its items could not be withdrawn ({type(exc).__name__})")
+        return problems
+    finally:
+        await engine.dispose()
+
+
+async def _check_scope(db, client, scope, settings, back: bool, on: bool) -> dict:
+    """One configured repository, read and judged as the first poll of v4.7 will do it.
+
+    ``back``: list what v4.6.1 would do otherwise. Its poll admits the same issues, but it ignores the links.
+    """
+    import httpx
+    from sqlalchemy import exists, func, or_, select, true
+
+    from app.models.database import GithubApprovalRequest, GithubWorkItem, GithubWorkspace, TeamGithubScope
     from app.services.campaign_record_service import milestone_title
     from app.services.dependency_facts import RequestRoom, load_facts, prove, read_target
     from app.services.dependency_projection import Reader, project
@@ -91,6 +218,8 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
     from app.services.github_work_item_disposition_service import disposition_kind
     from app.services.issue_links_service import blocker_from, read_links, total_blocked_by
     from app.services.ready_list_service import read_ready_list
+    from app.services.start_evidence import classify_start, read_start_evidence
+    from app.services.work_item_states import ATTENTION_STATUSES, DONE_STATUSES, FINISHED_STATUSES
 
     if scope.github_auth_mode == "app" and not (settings.github_app_id and settings.github_app_private_key_path):
         raise _Refused("The GitHub App credential is missing: set GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_PATH.")
@@ -101,7 +230,15 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
     current = {row.issue_number: row for row in await db.execute(select(
         item.id, item.issue_number, item.dispatch_status, item.attention_disposition, item.github_updated_at,
         item.pr_number, item.active_scope_revision, item.retry_requested_at,
+        or_(item.dispatch_nonce.is_not(None), item.dispatch_head_ref.is_not(None), item.dispatch_base_ref.is_not(None),
+            exists().where(GithubWorkspace.leased_item_id == item.id)).label("reserved"),
     ).where(item.scope_id == scope.id, item.milestone_replaced_at.is_(None)))}
+    # Read after the items, for each repository. So an item without an entry has a recorded start; it is not a new one.
+    evidence = await read_start_evidence(db)
+    started = {row.id: classify_start(row, found) for row, found in evidence}
+    # The first start of v4.7 escalates these, so no poll evaluates them.
+    uncertain = {row.id for row, _ in evidence if started[row.id] == "uncertain"
+                 and row.dispatch_status == "pending" and row.dispatch_nonce is not None}
     marks = {number: row.attention_disposition for number, row in sorted(current.items())
              if disposition_kind(row.dispatch_status, row.attention_disposition) == "waiting"}
     escalating = sorted(number for number, row in current.items() if row.id in uncertain)
@@ -129,10 +266,12 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
     admitted -= await _blocked_admission_numbers(db, scope, admitted)
     admitted = {number for number in admitted
                 if matches_milestone_route(routes, scope.preset_id, milestone_title(ready.listed[number]))}
-    # The poll also makes a requested retry waiting when its workspace is free, whatever its issue says.
+    # The poll also makes a requested retry waiting when its workspace is free, whatever its issue says. On the way
+    # back it counts before that: v4.6.1 can free the workspace.
     requested = set(ready.listed) & set(await db.scalars(select(item.issue_number)
         .outerjoin(GithubWorkspace, GithubWorkspace.leased_item_id == item.id)
-        .where(item.scope_id == scope.id, item.milestone_replaced_at.is_(None), GithubWorkspace.id.is_(None),
+        .where(item.scope_id == scope.id, item.milestone_replaced_at.is_(None),
+               true() if back else GithubWorkspace.id.is_(None),
                item.dispatch_status.in_(_RECOVERABLE_STATUSES), item.retry_requested_at.is_not(None),
                item.attention_disposition.is_(None), item.pr_number.is_(None), item.active_scope_revision == 0,
                ~exists(select(GithubApprovalRequest.id).where(GithubApprovalRequest.work_item_id == item.id,
@@ -147,6 +286,9 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
                 and milestone_title(issue) != own
                 and _parse_gh_ts(issue["updated_at"]) >= current[number].github_updated_at}
         waiting, requested = waiting - left, requested - left
+    # An unstarted item that the poll has not withdrawn yet. It defers an item of another milestone, as v4.6.1 does.
+    absent_now = {number for number in pending - begun if (issue := ready.confirmed.get(number)) and (
+        issue["state"] == "closed" or not own or milestone_title(issue) == own)}
     judged = sorted(number for number in admitted | requested | waiting
                     if (issue := ready.issue(number)) and issue["state"] == "open")
     links = await read_links(client, owner, repo, {n: total_blocked_by(ready.issue(n)) for n in judged})
@@ -190,58 +332,103 @@ async def _check_scope(db, client, scope, settings, started: dict[int, str], unc
             held.append({"issue": number, "reason": info.reason, "text": info.text, "waiting_now": number in waiting,
                          "blockers": [{"repository": blocker.repository, "number": blocker.number,
                                        "reason": blocker.reason, "text": blocker.text} for blocker in info.blockers]})
+    if back:
+        done = set(await db.scalars(select(item.issue_number).join(TeamGithubScope).where(
+            func.lower(TeamGithubScope.repo_owner) == owner.lower(), func.lower(TeamGithubScope.repo_name) == repo.lower(),
+            item.milestone_replaced_at.is_(None), item.dispatch_status.in_(DONE_STATUSES))))  # the rule of v4.6.1
+        left = {}
+        withdrawal = "the next poll withdraws its item" if on else "run this command with --withdraw"
+        for entry in held:
+            number = entry["issue"]
+            if not (entry["waiting_now"] and number in begun):
+                then = f" Then {withdrawal}." if number in pending else ""
+                left[number] = ("held", entry["text"], f"Take its ready label off.{then}")
+            elif marks[number]["dependency_issue_number"] in done:
+                left[number] = ("mark", f"{entry['text']}, by an old mark that v4.6.1 takes for done",
+                                "Clear the mark only if the work can start safely, or bring the merge into the branch. "
+                                "Otherwise keep dispatch paused after going back.")
+        for number in absent_now:
+            left[number] = ("withdraw", "Its item still waits, but the issue is closed or not ready any more",
+                            f"{withdrawal[0].upper()}{withdrawal[1:]}.")
+        for number in pending - begun:
+            if current[number].reserved:
+                left[number] = ("prepared", "Its start is prepared, but no builder received the work",
+                                f"Take its ready label off. Then {withdrawal}.")
+        for number, row in current.items():
+            if row.dispatch_status not in ("pending", *ATTENTION_STATUSES, *FINISHED_STATUSES) or row.id in uncertain:
+                left[number] = ("under_way", "Work is under way, or a start has no result yet",
+                                "Let it finish, or stop it.")
+        return {"problems": problems, "left": [
+            {"issue": number, "kind": kind, "text": text, "step": step}
+            for number, (kind, text, step) in sorted(left.items())]}
     return {"problems": problems, "held": held, "uncertain": escalating, "waiting_marks": [
         {"issue": number, "waits_for": mark["dependency_issue_number"],
          "stopped": number not in pending} for number, mark in marks.items()]}
 
 
-async def _run(database: str | URL, client, settings) -> list[dict]:
+async def _run(client, settings, back: bool, failed: dict[int, str]) -> list[dict]:
     from sqlalchemy import select
 
     from app.models.database import TeamGithubScope
     from app.services.github_client import GithubClient
-    from app.services.start_evidence import classify_start, read_start_evidence
 
     client = client or GithubClient()
-    engine = _read_only_engine(database)
+    # Before the check chooses how it opens the database: what it reads then lies between the two readings.
+    facts = await _facts(settings) if back else {}
+    engine = _read_only_engine(_database(settings))
     sessions = async_sessionmaker(engine.execution_options(postgresql_readonly=True),
                                   autoflush=False, expire_on_commit=False)
     try:
         async with sessions() as db:
             # Every one, also switched off: it may be switched on later.
             scopes = (await db.scalars(select(TeamGithubScope).order_by(TeamGithubScope.id))).all()
-            evidence = await read_start_evidence(db)
-        started = {row.id: classify_start(row, found) for row, found in evidence}
-        # The first start of v4.7 escalates these, so no poll evaluates them.
-        uncertain = {row.id for row, _ in evidence if started[row.id] == "uncertain"
-                     and row.dispatch_status == "pending" and row.dispatch_nonce is not None}
         entries = []
         for scope in scopes:
             entry = {"repository": f"{scope.repo_owner}/{scope.repo_name}", "scope_id": scope.id,
                      "team_id": scope.preset_id, "enabled": scope.enabled}
+            state = facts["repositories"].get(scope.id) if back else None
+            if state:
+                entry["on"] = state.on
             try:
                 async with sessions() as db:
-                    entry |= await _check_scope(db, client, scope, settings, started, uncertain)
+                    entry |= await _check_scope(db, client, scope, settings, back, bool(state and state.on))
             except Exception as exc:
                 # One repository that fails does not hide the others.
                 reason = str(exc) if isinstance(exc, _Refused) else f"it could not be read ({type(exc).__name__})"
-                entry |= {"problems": [reason], "held": [], "uncertain": [], "waiting_marks": []}
+                entry |= {"problems": [reason]} | (
+                    {"left": []} if back else {"held": [], "uncertain": [], "waiting_marks": []})
+            entry["problems"] += [failed[scope.id]] if scope.id in failed else []
+            if state and state.on and not state.dispatch_paused:
+                entry["problems"].append("its team is on, and dispatch is not paused. Pause it first")
             entries.append(entry)
+        if back:
+            try:
+                same = await _facts(settings) == facts
+            except Exception:
+                same = False
+            if not same:
+                raise _Refused("Something changed while the check ran, or the second reading failed. Run it again.")
         return entries
     finally:
         await engine.dispose()
 
 
-def _print_report(report: dict, code: int) -> None:
-    print(RESULTS[code])
+def _print_report(report: dict, code: int, back: bool) -> None:
+    print((_LEFT if back else RESULTS)[code])
     if "error" in report:
         print(report["error"])
         return
     for entry in report["repositories"]:
-        off = "" if entry["enabled"] else ", switched off"
+        off = "" if entry.get("on", entry["enabled"]) else ", switched off"
         print(f"\n{entry['repository']} (team {entry['team_id']}{off})")
         for problem in entry["problems"]:
-            print(f"  NOT READ: {problem}")
+            print(f"  {'NOT SAFE' if back else 'NOT READ'}: {problem}")
+        if back:
+            for item in entry["left"]:
+                print(f"  LEFT #{item['issue']} ({item['kind']}): {item['text']}. {item['step']}")
+            if off and entry["left"]:
+                print("  Keep it switched off until its list is empty.")
+            continue
         for item in entry["held"]:
             now = "waiting now" if item["waiting_now"] else "not queued yet"
             print(f"  HELD #{item['issue']} ({item['reason']}, {now}): {item['text']}")
@@ -259,16 +446,24 @@ def _print_report(report: dict, code: int) -> None:
 
 def main(argv: Sequence[str] | None = None, *, client=None) -> int:
     parser = _Parser(prog="synth-city dependencies", description=__doc__)
-    parser.add_argument("command", choices=["before-upgrade"])
+    parser.add_argument("command", choices=["before-upgrade", "before-downgrade"])
     parser.add_argument("--json", action="store_true", help="Print the result as JSON.")
+    parser.add_argument("--withdraw", action="store_true", help=(
+        "Only with before-downgrade: first withdraw the unstarted items whose issue is closed or not ready any more, "
+        "in each repository that is off or paused."))
     try:
         args = parser.parse_args(argv)
+        back = args.command == "before-downgrade"
+        if args.withdraw and not back:
+            parser.error("--withdraw needs before-downgrade")
     except SystemExit as exc:
         return int(exc.code)
     try:
         settings = _settings()
-        entries = asyncio.run(_run(_database(settings), client, settings))
-        code = 2 if any(e["problems"] for e in entries) else 1 if any(e["held"] for e in entries) else 0
+        failed = asyncio.run(_withdraw_all(_database(settings, write=True), client)) if args.withdraw else {}
+        entries = asyncio.run(_run(client, settings, back, failed))
+        found = "left" if back else "held"
+        code = 2 if any(e["problems"] for e in entries) else 1 if any(e[found] for e in entries) else 0
         report = {"repositories": entries}
     except _Refused as exc:
         report, code = {"error": str(exc)}, 2
@@ -280,7 +475,7 @@ def main(argv: Sequence[str] | None = None, *, client=None) -> int:
         if args.json:
             print(json.dumps(report | {"exit_code": code}))
         else:
-            _print_report(report, code)
+            _print_report(report, code, back)
         sys.stdout.flush()
     except OSError:
         return 2  # nobody got the whole answer

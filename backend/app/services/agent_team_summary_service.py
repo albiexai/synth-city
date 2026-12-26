@@ -38,7 +38,9 @@ from app.services.dependency_problems_service import ProblemReading, problems_fo
 from app.services.agent_team_supervisor_service import (
     active_team_key_subquery, clean_note, supervisor_observation, team_needs_no_supervision,
 )
-from app.services.operations_health_service import operations_health_service
+from app.services.operations_health_service import (
+    PLAN_UNACKNOWLEDGED, operations_health_service, unacknowledged_plans,
+)
 from app.services.team_observation_flight import TeamObservationFlights
 from app.services.work_item_states import ATTENTION_STATUSES, FINISHED_STATUSES
 
@@ -616,6 +618,11 @@ class AgentTeamSummaryService:
                     "owner_idle_timeout", "owner_unavailable", "prepared_owner_unavailable"}:
                     attention.append(TeamSummaryAttention(code="owner_stalled", work_item_id=item.id,
                         scope_id=item.scope_id, issue_number=item.issue_number))
+            listed = GithubWorkItem.id.in_([item.id for item in items[:self.item_limit]])
+            for row in await bounded(lambda: unacknowledged_plans(db, listed)):
+                attention.append(TeamSummaryAttention(code="owner_stalled", reason=PLAN_UNACKNOWLEDGED,
+                    recipient=row.builder[:80], work_item_id=row.id, scope_id=row.scope_id,
+                    issue_number=row.issue_number))
             source = "human_actions"
             human = await bounded(lambda: self.attention.summary(db, preset_id))
             if not human["coverage_complete"]:

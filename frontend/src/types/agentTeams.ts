@@ -102,6 +102,7 @@ export type UnansweredRequestReason =
 
 export interface TeamSummaryAttention {
   code: TeamSummaryAttentionCode
+  reason?: 'plan_unacknowledged' | null
   work_item_id?: number | null
   scope_id?: number | null
   issue_number?: number | null
