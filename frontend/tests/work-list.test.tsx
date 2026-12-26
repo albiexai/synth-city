@@ -280,6 +280,12 @@ describe("why work waits", () => { // invariant
       "Waiting for o/api#9", [["o/api#9", url(9, "o/api")]]],
     ["a cancelled blocker", info([blocker(9, "blocker_cancelled", "#9 was cancelled. Remove or replace the link")]),
       "#9 was cancelled. Remove or replace the link", [["#9", url(9)]]],
+    ["a reopened blocker", info([blocker(9, "blocker_reopened", "#9 was reopened")]), "#9 was reopened", [["#9", url(9)]]],
+    ["a merge that is not in the base", info([blocker(9, "merge_not_in_base", "#9 is merged, but not in main")]),
+      "#9 is merged, but not in main", [["#9", url(9)]]],
+    ["a renamed repository", info([blocker(9, "repository_unresolved",
+      "The repository of #9 was renamed or moved, and its records cannot be matched yet")]),
+      "The repository of #9 was renamed or moved, and its records cannot be matched yet", [["#9", url(9)]]],
     ["a blocker that its text does not name", info([blocker(9, "blocker_unknown", "Blocked by an issue that cannot be read")]),
       "Blocked by an issue that cannot be read: fixture/paused#9", [["fixture/paused#9", url(9)]]],
     ["a cycle", info([blocker(9)], { reason: "cycle", text: cycle.text, cycle }),
@@ -329,6 +335,53 @@ describe("why work waits", () => { // invariant
     expect(within(list).getAllByRole("listitem")).toHaveLength(4);
     expect(screen.getAllByText(hidden.text, { exact: false })).toHaveLength(1); // no second waiting sentence
     expect(screen.queryByRole("button", { name: "2 more" })).not.toBeInTheDocument();
+  });
+
+  // Unread is not none: the filter reads the live campaign first, then its issues.
+  const repo = repositories.normal.response.repositories[0];
+  const live = { campaigns: [{ id: 51, team: repo.team, selector: "milestone:v4.7" }], has_more: false };
+  const withIssue = { ...work.empty.response, campaign: { id: 51, selector: "milestone:v4.7", in_scope: 1, done: 0, not_started: [issue()] } };
+  async function filtered(answer: (path: string) => Response | Promise<Response> | null, items: unknown[] = []) {
+    fixtureFetch((path, query) => {
+      if (path === "factory/repositories") return jsonResponse(repositories.normal.response);
+      const special = path === "factory/campaigns" || query.has("campaign_id") ? answer(path) : null;
+      return special ?? jsonResponse(path === "factory/campaigns" ? live : query.has("campaign_id")
+        ? withIssue : { ...work.empty.response, items, total: items.length });
+    });
+    renderRoute(<WorkPage />, `/work?team_id=${repo.team.id}&campaign_id=all&category=all&dependency=true`);
+    await settle();
+  }
+
+  it.each([
+    ["factory/campaigns", "is slow", 0], ["factory/campaigns", "failed", 0], ["factory/campaigns", "failed", 1],
+    ["factory/work-items", "is slow", 0], ["factory/work-items", "failed", 0], ["factory/work-items", "failed", 1],
+  ])("says that issues are missing while %s %s beside %i items, and recovers", async (path, state, known) => {
+    vi.useFakeTimers();
+    let release = () => {};
+    const slow = new Promise<void>((resolve) => { release = resolve; });
+    let recovered = false;
+    await filtered((read) => read !== path || recovered ? null : state === "failed"
+      ? jsonResponse({ detail: "No answer" }, 503)
+      : slow.then(() => jsonResponse(path === "factory/campaigns" ? live : withIssue)), first.items.slice(0, known));
+    expect(screen.queryAllByRole("table")).toHaveLength(known);
+    const items = known ? "1 item" : "0 items";
+    expect(screen.getByText(new RegExp(`^${items}, all time · not-started issues not read yet`))).toBeInTheDocument();
+    expect(screen.queryByText(/No work matches/)).not.toBeInTheDocument();
+    expect(screen.queryAllByRole("alert")).toHaveLength(state === "failed" ? 1 : 0);
+    recovered = true;
+    release();
+    if (state === "failed") await act(() => vi.advanceTimersByTimeAsync(60_000)); // the automatic retry
+    await settle();
+    expect(screen.getByText(new RegExp(`^${items}, all time · 1 not started`))).toBeInTheDocument();
+  });
+
+  it.each([
+    ["no campaign is live", { campaigns: [], has_more: false }],
+    ["its campaign has no such issue", { ...work.empty.response, campaign: { id: 51, selector: "milestone:v4.7", in_scope: 1, done: 1, not_started: [] } }],
+  ])("calls the filtered list empty when %s", async (_case, body) => {
+    await filtered((path) => (path === "factory/campaigns") === ("campaigns" in body) ? jsonResponse(body) : null);
+    expect(screen.getByText(/^0 items, all time$/)).toBeInTheDocument();
+    expect(screen.getByText(/No work matches/)).toBeInTheDocument();
   });
 
   it("shows today's page when the controller sends no dependencies", async () => {

@@ -157,8 +157,8 @@ test('@active scoped Work shows untracked issues and counts in All and Active', 
   await expect(group).toHaveCount(0)
 })
 
-// #2710 on the seed's "Chain crew" (seed_chain), without prepared answers: #139 waits for two issues. There are two
-// problems: #159 and #160 wait for each other, and the merge of #116, for which #121 waits, cannot be read.
+// #2710 on the seed's "Chain crew" (seed_chain): #139 waits for two issues. There are two problems: #159 and #160
+// wait for each other, and the merge of #116, for which #121 waits, cannot be read.
 test('@active the reasons of the real controller lead from the Overview to the filtered Work page', async ({ page }) => {
   const github = 'https://github.com/example-org/chain-shop/issues/'
   const issue = (number: number) =>
@@ -174,7 +174,13 @@ test('@active the reasons of the real controller lead from the Overview to the f
   await expect(issue(139).getByRole('link', { name: '#91', exact: true })).toHaveAttribute('href', github + 91)
   await expect(issue(139)).not.toContainText('Ready for intake')
 
-  await page.goto('/work?team_id=6&campaign_id=all&category=all&dependency=true') // the link of "And N more"
+  // The only prepared answer: a list that is shorter than its count. The link leads to the real page with all of them.
+  const summary = await (await page.request.get('/api/v1/agent-teams/presets/6/summary')).json()
+  await page.route(url => url.pathname.endsWith('/agent-teams/presets/6/summary'),
+    route => route.fulfill({ json: { ...summary, dependency_problems: summary.dependency_problems.slice(0, 1) } }))
+  await page.goto('/?team_id=6')
+  await expect(needs).toContainText(['#159 and #160 wait for each other', 'And 1 more'])
+  await needs.last().getByRole('link').click()
   await expect(issue(159)).toContainText('#159 and #160 wait for each other')
   await expect(issue(160)).toHaveCount(1)
   await expect(issue(121)).toContainText('The merge of #116 cannot be proven')

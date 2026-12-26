@@ -29,8 +29,9 @@ export function WorkResults({
   query = "", campaignQuery, showOwnerQueue = false, showCampaignTotal = false,
 }: {
   query?: string;
-  /** The API lists issues without a work item only for a campaign. This read adds them to a list of all time. */
-  campaignQuery?: string;
+  /** The API lists issues without a work item only for a campaign. This read adds them to a list of all time.
+   *  Null: they belong to the list, but the campaign is not known. */
+  campaignQuery?: string | null;
   showOwnerQueue?: boolean;
   showCampaignTotal?: boolean;
 }) {
@@ -44,7 +45,7 @@ export function WorkResults({
   const campaign = state.data?.campaign;
   const issues = useObservation<WorkListResponse>(campaignQuery ? `factory/work-items?${campaignQuery}` : null);
   const notStarted = (campaign ?? issues.data?.campaign)?.not_started ?? [];
-  const pending = Boolean(campaignQuery) && issues.data === null;
+  const unread = campaignQuery !== undefined && issues.data === null;
   const tracked = state.data?.total ?? 0;
   const total = (showCampaignTotal ? campaign?.in_scope : undefined) ?? tracked;
   const exact = showCampaignTotal && campaign ? campaignCount(campaign) : null;
@@ -52,7 +53,7 @@ export function WorkResults({
   const listed = `${tracked} matching work ${tracked === 1 ? "item" : "items"}${notStarted.length > 0 ? ` · ${notStarted.length} not started` : ""}`;
   const count = exact ? listed : campaign && notStarted.length > 0
     ? `${tracked + notStarted.length} in ${campaign.selector} · ${tracked} work ${tracked === 1 ? "item" : "items"} · ${notStarted.length} not started`
-    : `${total} ${total === 1 ? "item" : "items"}${campaign ? ` in ${campaign.selector}` : `, all time${notStarted.length > 0 ? ` · ${notStarted.length} not started` : ""}`}`;
+    : `${total} ${total === 1 ? "item" : "items"}${campaign ? ` in ${campaign.selector}` : `, all time${unread ? " · not-started issues not read yet" : notStarted.length > 0 ? ` · ${notStarted.length} not started` : ""}`}`;
   useLayoutEffect(() => {
     const element = root.current;
     if (!element) return;
@@ -102,7 +103,7 @@ export function WorkResults({
           )}
           {state.data.rows.length ? (
             <WorkTable rows={state.data.rows} showOwnerQueue={showOwnerQueue} />
-          ) : notStarted.length === 0 && !pending && (
+          ) : notStarted.length === 0 && !unread && (
             <p>
               No work matches these filters. Clear filters to inspect the whole
               factory.
