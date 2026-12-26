@@ -1,7 +1,13 @@
 package tui
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -63,5 +69,57 @@ func TestCampaignUnreadTeamStaysPlainInAnyTerminal(t *testing.T) {
 	}
 	if v := renderCampaigns(s, false); !strings.Contains(v, "Unavailable · ") || !strings.Contains(v, "timed out") {
 		t.Fatalf("the failure is not shown:\n%s", v)
+	}
+}
+
+// DP-K1: an unknown backlog of a v4.7 answer is drawn as unknown, never as no work
+// remaining. A finished campaign shows that the text would be seen.
+func TestCampaignDrawsAnUnknownBacklogOfTheV47Wire(t *testing.T) {
+	row := func(name string) factory.CampaignProgress {
+		b, err := os.ReadFile("../../../../backend/tests/fixtures/v47_wire/" + name + ".json")
+		var file map[string]json.RawMessage
+		var summary struct {
+			Team int64 `json:"preset_id"`
+		}
+		if err := errors.Join(err, json.Unmarshal(b, &file), json.Unmarshal(file["summary"], &summary)); err != nil {
+			t.Fatal(err)
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/agent-teams/presets/"+strconv.FormatInt(summary.Team, 10)+"/summary" {
+				http.NotFound(w, r)
+				return
+			}
+			io.WriteString(w, string(file["summary"]))
+		}))
+		t.Cleanup(server.Close)
+		client, err := factory.New(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := client.Campaigns(t.Context(), summary.Team)
+		if err != nil || len(rows) != 1 || rows[0].Err != nil {
+			t.Fatalf("%s: %+v, %v", name, rows, err)
+		}
+		return rows[0]
+	}
+	drawn := func(r factory.CampaignProgress, width int) string {
+		return strings.ToLower(renderCampaigns(screen{Width: width, Height: 40,
+			campaigns: &campaignPanel{rows: []factory.CampaignProgress{r}}}, false))
+	}
+	for _, name := range []string{"unread_repository", "before_first_reading"} {
+		for _, done := range []int{0, 3} { // with a finished count, no other issue is known to remain
+			r := row(name)
+			if done > 0 {
+				r.Done, r.UnderWay = done, 0
+			}
+			for _, width := range []int{48, 100} {
+				if v := drawn(r, width); !strings.Contains(v, "backlog unknown") || strings.Contains(v, "no work remaining") {
+					t.Errorf("%s, %d done, width %d:\n%s", name, done, width, v)
+				}
+			}
+		}
+	}
+	if v := drawn(row("finished_with_uncertain"), 100); !strings.Contains(v, "no work remaining") {
+		t.Errorf("the finished campaign:\n%s", v)
 	}
 }
