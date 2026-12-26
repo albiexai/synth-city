@@ -33,6 +33,8 @@ from app.services.github_operator_context_service import bind_attempt
 from app.services.github_work_progress_service import github_work_progress_service
 from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services import required_ci_attention
+from app.services.dependency_projection import Reader
+from app.services.dependency_problems_service import ProblemReading, problems_for, read_problems
 from app.services.agent_team_supervisor_service import (
     active_team_key_subquery, clean_note, supervisor_observation, team_needs_no_supervision,
 )
@@ -155,6 +157,7 @@ class _CachedSummary:
     result: AgentTeamSummaryResponse
     fence: _PublicationFence
     expires_at: float
+    problems: ProblemReading | None = None  # as it was read, for every reader: only ``_for_reader`` shows it
 
 
 class TeamSummaryBusy(Exception):
@@ -164,6 +167,14 @@ class TeamSummaryBusy(Exception):
 def _summary_engine(db):
     bind = db.bind
     return bind.engine if isinstance(bind, AsyncConnection) else bind
+
+
+def _for_reader(result, problems: ProblemReading | None, reader: Reader | None):
+    """The answer of one reader, never kept in the cache. Without a reading or a reader it says nothing of problems."""
+    if problems is None or reader is None:
+        return result
+    shown, count = problems_for(problems, reader)
+    return result.model_copy(update={"dependency_problems": shown, "dependency_problem_count": count})
 
 
 def _incomplete_summary(result, reason, current_hold, *, work_item_id=None, scoped=False):
@@ -376,6 +387,7 @@ class AgentTeamSummaryService:
         _, preset_id = team
         scope_id, provider = key[:2]
         fence = _PublicationFence()
+        deadline = self._clock() + self.observation_seconds
         try:
             args = {"scope_id": scope_id, "provider": provider} if (scope_id, provider) != (None, None) else {}
             if len(key) == 3:
@@ -391,7 +403,8 @@ class AgentTeamSummaryService:
             operations_health_service.note_team_summary_failure(preset_id, source, "busy", "native")
         elif timeout is not None:
             operations_health_service.note_team_summary_failure(preset_id, source, "timeout", timeout.source)
-        entry = _CachedSummary(result, fence, self._clock() + _SUMMARY_CACHE_SECONDS)
+        problems = await self._problems(db, preset_id, scope_id, provider, deadline) if len(key) == 2 else None
+        entry = _CachedSummary(result, fence, self._clock() + _SUMMARY_CACHE_SECONDS, problems)
         if _utc(result.valid_until) > datetime.now(timezone.utc):
             cache_key = (team, key)
             self._cache[cache_key] = entry
@@ -400,8 +413,17 @@ class AgentTeamSummaryService:
                 self._cache.popitem(last=False)
         return entry
 
+    async def _problems(self, db, preset_id, scope_id, provider, deadline) -> ProblemReading | None:
+        """In what is left of the time for one observation. None: not read. It never changes the rest of the summary."""
+        try:
+            async with asyncio.timeout_at(deadline), async_sessionmaker(_summary_engine(db))() as session:
+                return await read_problems(session, preset_id, scope_id, provider)
+        except Exception as error:  # noqa: BLE001 - for display only; its text is never logged
+            logger.warning("Dependency problems unavailable for team %s: %s", preset_id, type(error).__name__)
+            return None
+
     async def _shared_summary(self, db, preset_id, *, scope_id=None, provider=None,
-                              force=False, source="team", work_item_id=None):
+                              force=False, source="team", work_item_id=None, reader: Reader | None = None):
         team = (_summary_engine(db), preset_id)
         key = (scope_id, provider) if work_item_id is None else (scope_id, provider, work_item_id)
         cache_key = (team, key)
@@ -420,7 +442,7 @@ class AgentTeamSummaryService:
                 self._cache.move_to_end(cache_key)
                 if work_item_id is not None and entry.result.coverage_complete:
                     return await self._verify_cached_summary(db, preset_id, entry, work_item_id)
-                return entry.result
+                return _for_reader(entry.result, entry.problems, reader)
 
             pending = self._flights.get(team)
             task = self._flights.try_start(team, key, lambda: self._collect_cached_summary(db, team, key, source))
@@ -441,8 +463,8 @@ class AgentTeamSummaryService:
         result = observed.result
         current_hold = hold_code()
         if current_hold != result.hold_code:
-            return _incomplete_summary(result, "source_changed", current_hold, scoped=work_item_id is not None)
-        return result
+            result = _incomplete_summary(result, "source_changed", current_hold, scoped=work_item_id is not None)
+        return _for_reader(result, observed.problems, reader)
 
     async def _verify_cached_summary(self, db, preset_id, entry, work_item_id):
         from app.services.agent_activity_service import _team_inputs
@@ -884,24 +906,26 @@ class AgentTeamSummaryService:
                            next_actor_coverage_complete=False, waiting_input=None)
         return result.model_copy(update=updates)
 
-    async def needs_you(self, db, preset_id, *, scope_id=None, provider=None, force=None):
+    async def needs_you(self, db, preset_id, *, scope_id=None, provider=None, force=None,
+                        reader: Reader | None = None):
         """The summary narrowed to a repository and an assigned harness (#1141, #1142).
 
         The work-based parts (unfinished items, remaining work, next actors, the campaign, the human actions)
         are narrowed where they are built. The lists that come from team-wide services (reminders, waiting
-        members, the supervisor row, the stored attention rows) are trimmed here by the same rule.
+        members, the supervisor row, the stored attention rows) are trimmed here by the same rule. The dependency
+        problems need a ``reader`` and the shared reading, so ``force`` must be set.
         """
         unfiltered = scope_id is None and provider is None
         if unfiltered:
             if force is None:
                 return await self.summary(db, preset_id)
-            return await self._shared_summary(db, preset_id, force=force)
+            return await self._shared_summary(db, preset_id, force=force, reader=reader)
         match = await self._matcher(db, preset_id, scope_id, provider)
         if force is None:
             result = await self.summary(db, preset_id, scope_id=scope_id, provider=provider)
         else:
             result = await self._shared_summary(db, preset_id, scope_id=scope_id, provider=provider,
-                                                force=force, source="filtered")
+                                                force=force, source="filtered", reader=reader)
         if result is None:
             return None
         visible = match.visible
