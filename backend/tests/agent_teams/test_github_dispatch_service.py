@@ -1094,6 +1094,33 @@ async def test_promote_deferred_retry_waits_for_the_lease(db):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_a_dispatch_round_leaves_stopped_items_as_they_are(db):
+    """#3193: the upgrade check lets these stay, so no round may start or change one, and each keeps its way back."""
+    _, slots, scope = await _team(db)
+    escalated, failed, waiting = [
+        GithubWorkItem(scope_id=scope.id, issue_number=number, issue_title="t", issue_url="u",
+                       github_updated_at=datetime.utcnow(), dispatch_status=status)
+        for number, status in ((3191, "escalated"), (3192, "failed"), (3193, "pending"))
+    ]
+    db.add_all([escalated, failed, waiting])
+    await db.commit()
+
+    launcher = AsyncMock(return_value=SimpleNamespace(launch_id=1, items=[]))
+
+    await dispatch_ready(db, scope, slots, launcher=launcher,
+                         labels={number: ["area:backend"] for number in (3191, 3192, 3193)})
+
+    for item in (escalated, failed, waiting):
+        await db.refresh(item)
+    assert (waiting.dispatch_status, launcher.await_count) == ("dispatched", 1)  # the round did start work
+    assert [(item.dispatch_status, item.dispatch_nonce, item.retry_count) for item in (escalated, failed)] == [
+        ("escalated", None, 0), ("failed", None, 0)]
+    assert github_dispatch_service.retry_eligibility(escalated, pending_approval=False).allowed
+    assert await github_dispatch_service.can_auto_retry_from_issue_update(db, failed)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_promote_deferred_retry_never_resets_released_pr_attempt(db):
     _, _, scope = await _team(db)
     item = GithubWorkItem(

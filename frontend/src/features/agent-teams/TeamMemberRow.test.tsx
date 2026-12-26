@@ -38,7 +38,7 @@ afterEach(() => {
 const noop = () => undefined
 const actions = { onLaunch: noop, onEdit: noop, onSetLeader: null, onMove: noop, onDelete: noop }
 
-test('shows folder trust pending or failed until a launch prepares it, and clears it when ready', () => { // invariant
+test('shows folder trust pending or failed, and why the last start ended, until a launch clears it', () => { // invariant
   noWork()
   const props = { teamId: 1, isLeader: true, first: true, last: true, status: null, actions }
   const { rerender } = render(
@@ -51,6 +51,12 @@ test('shows folder trust pending or failed until a launch prepares it, and clear
   rerender(inRouter(<TeamMemberRow {...props} slot={{ ...slot, workspace_trust_status: 'ready' }} />))
   expect(screen.queryByText('Folder trust pending')).not.toBeInTheDocument()
   expect(screen.queryByText('Folder trust failed')).not.toBeInTheDocument()
+  // #3187: the server's fixed reason, visible without opening the row.
+  const ended = 'The session ended right after it started. Check the harness on this host, then launch again.'
+  rerender(inRouter(<TeamMemberRow {...props} slot={{ ...slot, last_start_notice: ended }} />))
+  expect(screen.getByRole('status')).toHaveTextContent(ended)
+  rerender(inRouter(<TeamMemberRow {...props} slot={slot} />))
+  expect(screen.queryByText(ended)).not.toBeInTheDocument()
 })
 
 test('shows the member queue inside the card of an enabled member only', async () => {

@@ -627,7 +627,7 @@ class GithubCoordinationService:
                 return
             current, _ = await self.current_leader(db, await self.scope(db, scope_id))
             if current.id == leader.id and not hold_code():
-                await agent_mail_service.auto_nudge_members(db, {leader.member_id})
+                await agent_mail_service.auto_nudge_members(db, {leader.member_id}, message_ids=[message.id])
 
     async def _record_error(self, db, scope_id, version, code):
         await db.rollback()
