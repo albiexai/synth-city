@@ -513,8 +513,6 @@ class OperationsHealthService:
         except Exception:
             self._failed("unread links record")
 
-    # ---- detector: a merge that is on GitHub and not in the workspace -------------------------------------
-
     async def record_base_check(
         self, scope_id: int, item: GithubWorkItem, target: BaseTarget, missing: Collection[str], prepared: str,
     ) -> None:

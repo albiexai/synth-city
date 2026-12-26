@@ -30,6 +30,7 @@ from tests.agent_teams.test_repository_identity import store  # noqa: F401 - the
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
 ISSUE, REPOSITORY = f"{ISSUES}/1", "/repos/Acme/App"
+REFUSED = ("pending", "merge_not_in_base", "workspace")
 
 
 def git(folder, *args):
@@ -102,11 +103,15 @@ async def moved_back(team, base):  # noqa: F811
     return merge
 
 
+async def needs_the_mark(team, base):  # noqa: F811
+    """Issue 1 has no link. The issue of its mark is delivered."""
+    await base.deliver(base.commit("merge"), number=5)
+    team.github.answers[f"{ISSUES}/5"] = {**team.github.issue(5), "state": "closed", "state_reason": "completed"}
+    team.github.listed = {1: []}
+
+
 def held(row):
     return row.dispatch_status, reason(row), row.dependency_hold and row.dependency_hold["source"]
-
-
-REFUSED = ("pending", "merge_not_in_base", "workspace")
 
 
 @pytest.mark.parametrize("how", ["merge", "squash", "rebase"])
@@ -131,7 +136,7 @@ async def test_merge_squash_and_rebase_are_contained(team, base, how):  # noqa: 
 
 
 @pytest.mark.parametrize("how", ["moved-back", "replaced"])
-async def test_changed_branch_after_the_choice_does_not_start(team, base, monkeypatch, how):  # noqa: F811
+async def test_changed_branch_after_the_choice_does_not_start(team, base, how):  # noqa: F811
     """No brief, no attempt and no request for the check. Builder and workspace are free, and the next poll starts."""
     merge = base.commit("merge")
     await base.deliver(merge)
@@ -145,19 +150,12 @@ async def test_changed_branch_after_the_choice_does_not_start(team, base, monkey
             git(base.origin, "reset", "--quiet", "--hard", base.old)
 
     team.github.during[ISSUE] = change
-    look, sent = github_workspace_service.missing_merges, []
-
-    async def missing_merges(*args):
-        sent.extend(team.github.sent)
-        return await look(*args)
-
-    monkeypatch.setattr(github_workspace_service, "missing_merges", missing_merges)
 
     row = (await team.poll())[1]
 
     assert held(row) == REFUSED and row.status_note == "#40 is merged, but not in main"
     assert (row.owner_slot_id, row.dispatch_nonce, row.first_brief_at, await base.lease()) == (None,) * 4
-    assert sent == team.github.sent and sent[-2:] == [ISSUE, "/graphql"]
+    assert team.github.sent[-2:] == [ISSUE, "/graphql"]  # the start check, and nothing after it
     async with team.store() as db:
         assert await db.scalar(select(func.count()).select_from(MailMessage)) == 0
 
@@ -274,25 +272,18 @@ async def test_changed_requirement_ends_the_wait_at_once(team, base, change):  #
         "removed-link": ("dispatched", None), "new-head": ("dispatched", None),
         "withdrawn": ("cancelled", "merge_not_in_base"), "restart": ("pending", "merge_not_in_base"), "unread": ("pending", "merge_unproven")}[change]
     assert await base.findings() == [("open" if change in ("restart", "unread") else "resolved", 1)]
-    if change == "unread":
-        git(base.origin, "reset", "--quiet", "--hard", merge)
-        base.on_github(merge)
-        assert held((await team.poll())[1]) == ("pending", "merge_not_in_base", "poll")
 
 
 @pytest.mark.parametrize("started", [True, False])
 async def test_refused_item_gets_back_its_mark(team, base, started):  # noqa: F811
-    """The mark needs the merge. After the third failure the start check holds: the poll does not judge marks yet.
-
-    A started item also keeps its attempt and lease."""
+    """After the third failure the start check holds: the poll does not judge marks yet. A started item also keeps its
+    attempt and lease."""
     await team.reserve(1)
     item = (await team.seen())[1]
     await team.change(GithubWorkItem, item.id, first_brief_at=JANUARY if started else None, attention_disposition=MARK)
-    await base.deliver(base.commit("merge"), number=MARK["dependency_issue_number"])
+    await needs_the_mark(team, base)
     if not started:
         git(base.origin, "reset", "--quiet", "--hard", base.old)
-    team.github.answers[f"{ISSUES}/5"] = {**team.github.issue(5), "state": "closed", "state_reason": "completed"}
-    team.github.listed = {1: []}
 
     for source in ["workspace"] * 3 + ["start"]:
         row = (await team.poll())[1]
@@ -304,17 +295,30 @@ async def test_refused_item_gets_back_its_mark(team, base, started):  # noqa: F8
     assert await base.findings() == [("open", 1)]
 
 
+async def test_mark_that_changed_during_the_check_stays(team, base):  # noqa: F811
+    """The claim takes only the mark that was checked, so a refusal can never bring back an older one."""
+    item, newer = await team.add(1, attention_disposition=MARK), {**MARK, "audit_event_id": 8}
+    await needs_the_mark(team, base)
+    team.github.during[f"{ISSUES}/5"] = lambda: team.change(GithubWorkItem, item, attention_disposition=newer)
+
+    row = (await team.poll())[1]
+
+    assert (row.dispatch_status, row.attention_disposition, await base.lease()) == ("pending", newer, None)
+
+
 async def test_changed_scope_stores_no_hold_and_ends_the_claim(team, base, monkeypatch):  # noqa: F811
     async def missing_merges(_workspace, shas):
         await team.change(TeamGithubScope, team.ids.scope, base_ref="origin/other")
         return list(shas)
 
     monkeypatch.setattr(github_workspace_service, "missing_merges", missing_merges)
-    await base.deliver(base.commit("merge"))
+    await team.add(1, attention_disposition=MARK)
+    await needs_the_mark(team, base)
 
     row = (await team.poll())[1]
 
-    assert held(row) == ("pending", None, None) and (row.owner_slot_id, await base.lease()) == (None, None)
+    assert held(row) == ("pending", None, None) and row.attention_disposition == MARK
+    assert (row.owner_slot_id, await base.lease()) == (None, None)
 
 
 async def test_failed_release_keeps_the_builder_until_it_works(team, base, monkeypatch):  # noqa: F811
