@@ -352,8 +352,8 @@ def _run_seed(tmp_path) -> tuple[Path, Path]:
 @pytest.mark.asyncio
 async def test_seed_creates_an_admin_and_a_member_and_stores_only_session_digests(tmp_path):
     _, database = await asyncio.to_thread(_run_seed, tmp_path)
-    person = Path(__file__).resolve().parents[3] / "frontend/e2e/support/person.ts"
-    sessions = dict(re.findall(r"^  (admin|member): '([^']+)',$", person.read_text(), re.MULTILINE))
+    seed = (Path(__file__).resolve().parents[3] / "scripts/e2e/seed.py").read_text()
+    sessions = {name.lower(): value for name, value in re.findall(r'^(ADMIN|MEMBER)_SESSION = "([^"]+)"$', seed, re.MULTILINE)}
     assert set(sessions) == {"admin", "member"}
     stored = b"".join(file.read_bytes() for file in database.parent.glob("seed.db*"))
     assert not [name for name, session in sessions.items() if session.encode() in stored]
