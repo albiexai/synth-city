@@ -1,8 +1,9 @@
 """#2692 (DP-D6a): the reading job stores the "blocked by" links of the campaign's issues, for display only.
 
-The real GitHub client reads a fake transport. The order of two readings is also tested on PostgreSQL: set
-SYNTH_CITY_TEST_POSTGRES_URL to an isolated database.
+The real GitHub client reads a fake transport. The order of two readings and two writers at once are also tested on
+PostgreSQL: set SYNTH_CITY_TEST_POSTGRES_URL to an isolated database.
 """
+import asyncio
 import json
 from datetime import datetime, timedelta
 
@@ -308,6 +309,39 @@ async def test_older_reading_does_not_replace_a_newer_one(two_sessions):  # noqa
                      (found.links.read_at - start) / MINUTE, (found.attempted_at - start) / MINUTE))
 
     assert seen == [("read", [90], 5, 5)] * 3 + [("unread", [90], 5, 6)] * 2 + [("read", [93], 7, 7)]
+
+
+@pytest.mark.parametrize("two_sessions", ["postgresql"], indirect=True)  # SQLite lets only one writer in
+async def test_two_writers_with_mixed_batches_do_not_deadlock(two_sessions):  # noqa: F811
+    def batch(read, unread):
+        return [IssueLinks(("o/r", read), "read", True, 0, (), None),
+                IssueLinks(("o/r", unread), "unread", False, None, (), None)]
+
+    arrived, both = [], asyncio.Event()
+
+    async def write(value, minutes):
+        async with two_sessions[0]() as db:
+            execute = db.execute
+
+            async def meet_after_the_first_statement(*args, **kwargs):
+                result = await execute(*args, **kwargs)
+                if not both.is_set():
+                    arrived.append(db)
+                    if len(arrived) == 2:
+                        both.set()
+                    await asyncio.wait_for(both.wait(), 10)
+                return result
+
+            db.execute = meet_after_the_first_statement
+            await store_links(db, "O/R", value, started_at=T1 + minutes * MINUTE)
+
+    # Each writer holds the row that it read, and then wants the row that the other one read.
+    await asyncio.wait_for(asyncio.gather(write(batch(1, 2), 5), write(batch(2, 1), 6)), 20)
+
+    found = await links_of(two_sessions[1], 1, 2)
+    start = T1.replace(tzinfo=None)
+    assert {number: (each.links.status, (each.attempted_at - start) / MINUTE) for number, each in found.items()} == {
+        1: ("unread", 6), 2: ("read", 6)}
 
 
 async def test_test_instance_reads_seeded_links(sessions, now, tmp_path):  # noqa: F811
