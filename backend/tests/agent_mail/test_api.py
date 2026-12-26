@@ -1246,17 +1246,17 @@ async def test_recovery_checkpoint_release_refuses_stale_authority(
         monkeypatch.setattr(settings, "github_recovery_only_attempt", "")
     await db.commit()
 
-    async with signed_in_director(app, db, scope.preset_id) as person:
-        refused = await person.post(
-            f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions/1/"
-            "checkpoint-release",
-            json={
-                "release": True,
-                "dispatch_nonce": item.dispatch_nonce,
-                "approval_request_id": approval_id,
-                "stage": "decision",
-            },
-        )
+    refused = await _post_as_director(
+        db, scope.preset_id,
+        f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions/1/"
+        "checkpoint-release",
+        json={
+            "release": True,
+            "dispatch_nonce": item.dispatch_nonce,
+            "approval_request_id": approval_id,
+            "stage": "decision",
+        },
+    )
     revision = await db.get(GithubAttemptScopeRevision, revision_id)
     await db.refresh(revision)
     assert refused.status_code == 409
@@ -1306,17 +1306,17 @@ async def test_recovery_checkpoint_release_rechecks_lease_at_conditional_write(
         return await original_execute(statement, *args, **kwargs)
 
     monkeypatch.setattr(db, "execute", execute_after_lease_replacement)
-    async with signed_in_director(app, db, scope.preset_id) as person:
-        refused = await person.post(
-            f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions/1/"
-            "checkpoint-release",
-            json={
-                "release": True,
-                "dispatch_nonce": item.dispatch_nonce,
-                "approval_request_id": approval_id,
-                "stage": "decision",
-            },
-        )
+    refused = await _post_as_director(
+        db, scope.preset_id,
+        f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions/1/"
+        "checkpoint-release",
+        json={
+            "release": True,
+            "dispatch_nonce": item.dispatch_nonce,
+            "approval_request_id": approval_id,
+            "stage": "decision",
+        },
+    )
     monkeypatch.setattr(db, "execute", original_execute)
     revision = await db.get(GithubAttemptScopeRevision, revision_id)
     await db.refresh(revision)
@@ -3526,6 +3526,11 @@ async def _run_variants(monkeypatch, case, variants):
                 except (AssertionError, pytest.fail.Exception) as failure:   # an assert or an unmet pytest.raises
                     failure.add_note(f"variant: {variant}")
                     raise
+
+
+async def _post_as_director(db, preset_id, path, **kwargs):
+    async with signed_in_director(app, db, preset_id) as person:
+        return await person.post(path, **kwargs)
 
 
 async def _outside_actor(db, key, name):

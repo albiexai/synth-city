@@ -834,18 +834,21 @@ async def test_explicitly_offline_session_token_is_stale(client, db, monkeypatch
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     member = await _member(db, "offline", "offline")
     token = "offline-session-token"
-    session = MailAgentSession(
-        member_id=member.id,
-        provider="codex-cli",
-        source="mcp",
-        session_key="mcp:offline",
-        cwd=member.repo_path,
-        mailbox_status="offline",
-        last_seen_at=datetime.utcnow(),
-        capability_token_hash=agent_mail_service.hash_capability_token(token),
+    db.add(
+        MailAgentSession(
+            member_id=member.id,
+            provider="codex-cli",
+            source="mcp",
+            session_key="mcp:offline",
+            cwd=member.repo_path,
+            mailbox_status="offline",
+            last_seen_at=datetime.utcnow(),
+            capability_token_hash=agent_mail_service.hash_capability_token(token),
+        )
     )
-    db.add(session)
-    await seat(db, session)  # a slot and its bound pane: only "offline" refuses
+    await db.commit()
+    # A slot and its bound pane, so that only "offline" refuses.
+    await seat(db, await db.scalar(select(MailAgentSession).where(MailAgentSession.session_key == "mcp:offline")))
     monkeypatch.setattr(
         peer_process,
         "pane_is_alive",
