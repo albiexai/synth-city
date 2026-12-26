@@ -68,6 +68,17 @@ The numbers are for the whole account: the factory, the agents and the checks of
 - The first limit of 5 automatic merges a day held B's pull request for 11 minutes. This is the setting's purpose, not a defect.
 - One notice about the wake-up of a builder ("wake target stale") came at 16:30. The later starts of that builder worked.
 
-## Not done yet
+## The repository is renamed
 
-- Rename the test repository once, with an issue that waits.
+Done by the owner on GitHub, with one issue that waited for another. The controller ran `5f4c89dd`, and the team was paused.
+
+| Time | What happened |
+|---|---|
+| 23:11 | The name changes. From the next poll on, the ready list cannot be read: GitHub answers with a redirect |
+| 23:14:16 | The finding `ready_list_unreadable` opens after three polls. The issue is still held, "Waiting for #…" |
+| 23:14:27 | The new name is entered in the repository's settings: refused (409 `scope_identity_in_use`), because an issue waits |
+| 23:24 | The finding `repository_renamed` is still not there, although the hourly check of the name was due at 23:21:56 |
+| 23:27:18 | The owner has changed the name back. The polls work again and the finding is resolved, with no help |
+
+The work was safe during the whole time. But the factory did not say that the repository has another name, and it did not
+take the new name while work waited. Both are in #3267.
