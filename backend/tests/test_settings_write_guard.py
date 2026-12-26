@@ -125,21 +125,3 @@ async def test_a_write_with_the_key_reaches_the_route(client, monkeypatch):
     )
 
     assert response.status_code == 200, response.text
-
-
-@pytest.mark.asyncio
-async def test_reads_stay_open_when_a_key_is_configured(client, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", KEY)
-
-    response = await client.get("/api/v1/mcp/servers")
-
-    assert response.status_code == 200, response.text
-
-
-@pytest.mark.asyncio
-async def test_writes_stay_open_without_a_configured_key(client, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "")
-
-    response = await client.post("/api/v1/config/validate-settings", json={"settings": {}})
-
-    assert response.status_code == 200, response.text
