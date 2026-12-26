@@ -29,6 +29,9 @@ type Session interface {
 	Connect(ctx context.Context) error
 	// Scan links a session that has no link, by QR code. show gets each code.
 	Scan(ctx context.Context, show func(code string)) error
+	// Logout removes the link at WhatsApp, then from the session file. Call it
+	// on a connected session. Its error quotes the library: do not show it.
+	Logout(ctx context.Context) error
 	// Disconnect closes the connection and keeps the link.
 	Disconnect()
 	// State is the state now.
@@ -59,6 +62,7 @@ type session struct {
 	dial   func(context.Context) error
 	hangUp func()
 	codes  func(context.Context) (<-chan whatsmeow.QRChannelItem, error)
+	logout func(context.Context) error
 	now    func() time.Time
 }
 
@@ -118,6 +122,7 @@ func open(ctx context.Context, db *sql.DB, log waLog.Logger) (*session, error) {
 	s.linked = func() bool { return client.Store.ID != nil }
 	s.dial, s.hangUp = client.ConnectContext, client.Disconnect
 	s.online, s.codes = client.IsConnected, client.GetQRChannel
+	s.logout = client.Logout
 	client.AddEventHandlerWithSuccessStatus(s.handle)
 	return s, nil
 }
@@ -153,6 +158,8 @@ func (s *session) Connect(ctx context.Context) error {
 	}
 	return nil
 }
+
+func (s *session) Logout(ctx context.Context) error { return s.logout(ctx) }
 
 func (s *session) Disconnect() {
 	s.hangUp()

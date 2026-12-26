@@ -46,10 +46,10 @@ func TestCommands(t *testing.T) {
 	check([]string{"version"}, 0, version, "")
 	check([]string{"run"}, 0, "", "run synth-whatsapp setup")
 	check([]string{"setup"}, 1, "", "needs a terminal")
-	for _, command := range []string{"status", "unlink"} {
-		check([]string{command}, 1, "", command+" is not available yet")
-	}
-	for _, args := range [][]string{nil, {"other"}, {"run", "extra"}} {
+	check([]string{"status"}, 1, "", "status is not available yet")
+	check([]string{"unlink"}, 1, "", "no link is saved")
+	check([]string{"unlink", "--local-only"}, 0, "phone still shows the linked device", "")
+	for _, args := range [][]string{nil, {"other"}, {"run", "extra"}, {"unlink", "--other"}, {"status", "--local-only"}} {
 		check(args, 2, "", "usage: synth-whatsapp")
 	}
 
@@ -68,9 +68,9 @@ func TestSecondRunIsRefused(t *testing.T) {
 	if err := config.Prepare(state, os.Geteuid()); err != nil {
 		t.Fatal(err)
 	}
-	start := func(command string) (int, string) {
+	start := func(args ...string) (int, string) {
 		var stderr strings.Builder
-		code := run(stopped(), []string{command}, stateIn(state), "", setup.Terminal{}, io.Discard, &stderr)
+		code := run(stopped(), args, stateIn(state), "", setup.Terminal{}, io.Discard, &stderr)
 		return code, stderr.String()
 	}
 
@@ -78,10 +78,10 @@ func TestSecondRunIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, command := range []string{"run", "setup"} {
-		code, text := start(command)
+	for _, args := range [][]string{{"run"}, {"setup"}, {"unlink"}, {"unlink", "--local-only"}} {
+		code, text := start(args...)
 		if code != 1 || !strings.Contains(text, "another synth-whatsapp") || !strings.Contains(text, "stop the service") {
-			t.Fatalf("%s under a held lock = %d, %q", command, code, text)
+			t.Fatalf("%q under a held lock = %d, %q", args, code, text)
 		}
 	}
 	release()
