@@ -10,6 +10,8 @@ export interface NeedsYouRow {
   team: string;
   href: string;
   cta: string;
+  /** For how many things the row stands. */
+  count?: number;
 }
 
 // Each row is one thing that a team summary reports as waiting for the Director.
@@ -18,6 +20,7 @@ export function needsYouRows(
   presets: AgentTeamPreset[],
   summaries: (AgentTeamSummary | null)[],
   liveCampaigns?: ReadonlyMap<number, number>,
+  filter = "", // the repository and harness that the summaries were read with
 ): NeedsYouRow[] {
   const rows: NeedsYouRow[] = [];
   presets.forEach((preset, index) => {
@@ -100,6 +103,33 @@ export function needsYouRows(
         team: preset.name,
         href: work(item.work_item_id),
         cta: `Open #${item.issue_number}`,
+      });
+    }
+    const problems = summary.dependency_problems ?? [];
+    problems.forEach((problem, index) => {
+      const [first] = problem.issue_numbers;
+      const onGithub = !problem.work_item_id;
+      rows.push({
+        // Two hidden blockers of one issue look the same, so the place in the list is part of the key.
+        key: `${preset.id}-dependency-${problem.scope_id}-${problem.reason}-${first}-${index}`,
+        title: problem.text,
+        detail: `on ${problem.issue_numbers.map((number) => `#${number}`).join(", ")}`,
+        team: preset.name,
+        href: onGithub ? `https://github.com/${problem.repository}/issues/${first}` : work(problem.work_item_id),
+        cta: `Open #${first}${onGithub ? " on GitHub" : ""}`,
+      });
+    });
+    const more = (summary.dependency_problem_count ?? 0) - problems.length;
+    if (more > 0) {
+      rows.push({
+        key: `${preset.id}-dependency-more`,
+        title: `And ${more} more`,
+        detail: "dependency problems",
+        team: preset.name,
+        // All time: the summary counts work outside the campaign too.
+        href: `/work?${team}${filter && `&${filter}`}&campaign_id=all&category=all&dependency=true`,
+        cta: "Open Work",
+        count: more,
       });
     }
   });

@@ -6,7 +6,9 @@ import { OverviewPage } from '../src/features/factory/pages/OverviewPage'
 import { WorkPage } from '../src/features/factory/pages/WorkPage'
 import { resetFactoryReads } from '../src/features/factory/reads'
 import type { AgentTeamPreset, AgentTeamSummary, TeamCampaignSummary } from '../src/types/agentTeams'
+import type { DependencyProblem } from '../src/types/factory'
 import overview from './fixtures/factory/v1-p04/overview.json'
+import repositories from './fixtures/factory/v1-p04/repositories.json'
 import work from './fixtures/factory/v1-p04/work-items.json'
 import { fixtureFetch, jsonResponse, renderRoute, settle } from './helpers/factory'
 
@@ -167,6 +169,92 @@ describe('Needs you', () => { // invariant
     const list = screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
     expect(within(list).getByText('Required CI cannot be read')).toBeInTheDocument()
     expect(within(list).getByRole('link', { name: /Open #52/ })).toHaveAttribute('href', '/work/9')
+  })
+})
+
+// #2710: what someone must do about a dependency.
+describe('dependency problems in Needs you', () => { // invariant
+  const problem = (over: Partial<DependencyProblem> = {}): DependencyProblem => ({
+    scope_id: 2, repository: 'o/r', reason: 'dependency_done', issue_numbers: [5], work_item_id: 9,
+    text: '#4 is done. This item can be retried', ...over,
+  })
+  const rows = () => within(screen.getByRole('heading', { name: /Needs you/ }).closest('section')!).getAllByRole('listitem')
+  const link = (row: HTMLElement) => within(row).getByRole('link')
+
+  it('shows a cycle as one row, and leads to the item or to the issue on GitHub', async () => {
+    serve({
+      presets: [preset(1, 'Release crew', true)], overview: overviewWith({}),
+      summaries: { 1: summary({ dependency_problem_count: 3, dependency_problems: [
+        problem(),
+        problem({ reason: 'cycle', issue_numbers: [5, 6], work_item_id: undefined, text: '#5 and #6 wait for each other' }),
+        problem({ reason: 'label_missing', issue_numbers: [7], work_item_id: undefined, text: '#7 has no ready label and #5 waits for it' }),
+      ] }) },
+    })
+    await open()
+    expect(rows().map((row) => row.querySelector('p')!.textContent)).toEqual([
+      '#4 is done. This item can be retried', '#5 and #6 wait for each other', '#7 has no ready label and #5 waits for it',
+    ])
+    expect(rows().map((row) => link(row).getAttribute('href'))).toEqual([
+      '/work/9', 'https://github.com/o/r/issues/5', 'https://github.com/o/r/issues/7',
+    ])
+    expect(rows()[1]).toHaveTextContent('on #5, #6')
+  })
+
+  it('keeps apart two teams with the same issue, and two hidden blockers of one issue', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const hidden = problem({ reason: 'blocker_cancelled', text: 'Waiting for an issue in another repository',
+      blocker: { reason: 'blocker_cancelled', text: 'Waiting for an issue in another repository', hidden: true } })
+    const both = summary({ dependency_problem_count: 2, dependency_problems: [hidden, hidden] })
+    serve({ presets: [preset(1, 'Release crew', true), preset(2, 'Docs crew', true)], overview: overviewWith({}),
+      summaries: { 1: both, 2: both } })
+    await open()
+    expect(rows()).toHaveLength(4)
+    expect(error.mock.calls.flat().join(' ')).not.toMatch(/same key/)
+    error.mockRestore()
+  })
+
+  // The API has no issues without a work item for a harness, so its count has none either.
+  it.each([
+    ['without a harness', {}, 3],
+    ['with a harness', { provider: 'codex-cli' }, 0],
+  ])('leads from "And N more" to every counted entry %s', async (_case, harness, issues) => {
+    const listed = Array.from({ length: 2 }, (_, index) => problem({ issue_numbers: [index + 1] }))
+    const team = repositories.normal.response.repositories.find((row) => row.scope_id === 2)!.team
+    const { requests } = fixtureFetch((path, query) => {
+      if (path === 'factory/overview') return jsonResponse(overviewWith({}))
+      if (path === 'agent-teams/presets') return jsonResponse({ presets: [{ ...preset(team.id, team.name, true),
+        slots: [{ id: 3, display_name: 'B1', provider: 'codex-cli' }] }] })
+      if (path === `agent-teams/presets/${team.id}/summary`)
+        return jsonResponse(summary({ preset_id: team.id, dependency_problems: listed, dependency_problem_count: 11 + issues }))
+      if (path === 'factory/repositories') return jsonResponse(repositories.normal.response)
+      if (path === 'factory/campaigns') return jsonResponse({ campaigns: [{ id: 51, team, selector: 'milestone:v4.7' }], has_more: false })
+      if (path === 'factory/work-items' && query.get('dependency') === 'true') return jsonResponse(query.has('campaign_id')
+        ? { ...work.empty.response, campaign: { id: 51, selector: 'milestone:v4.7', in_scope: 40, done: 0,
+          not_started: Array.from({ length: issues }, (_, index) => ({ issue_number: 70 + index, title: 'No item yet', labels: [],
+            lanes: [], reason: 'dispatch_label_missing', repository: { owner: 'o', name: 'r' } })) } }
+        : { ...work.first_page.response, total: 11 })
+      return jsonResponse({ ...work.empty.response, rows: [], repositories: [] })
+    })
+    await open(`/?${new URLSearchParams({ team_id: String(team.id), scope_id: '2', ...harness })}`)
+    expect(screen.getByRole('heading', { name: new RegExp(`^Needs you ?${11 + issues}$`) })).toBeInTheDocument()
+    expect(rows().at(-1)).toHaveTextContent(`And ${9 + issues} more`)
+    const target = link(rows().at(-1)!).getAttribute('href')!
+    cleanup()
+    resetFactoryReads()
+    requests.length = 0
+
+    renderRoute(<WorkPage />, target)
+    await settle()
+    await settle()
+    const filters = { team_id: String(team.id), scope_id: '2', ...harness, category: 'all', dependency: 'true' }
+    const reads = requests.filter((read) => read.path === 'factory/work-items').map((read) => Object.fromEntries(read.query))
+    expect(reads).toEqual([filters, ...(issues ? [{ ...filters, campaign_id: '51', limit: '1' }] : [])])
+    expect(screen.getByText(issues ? /^11 items, all time · 3 not started/ : /^11 items, all time(?! · not)/)).toBeInTheDocument()
+    expect(screen.getByRole('table')).toBeInTheDocument()
+    expect(within(document.querySelector('main') ?? document.body).queryAllByText('No item yet', { exact: false })).toHaveLength(issues)
+    fireEvent.click(screen.getByRole('button', { name: 'Remove filter Dependency problems' }))
+    await settle()
+    expect(requests.at(-1)!.query.has('dependency')).toBe(false)
   })
 })
 
