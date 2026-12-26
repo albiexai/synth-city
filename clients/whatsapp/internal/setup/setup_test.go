@@ -27,21 +27,43 @@ const fakeToken = "fake-token-zebra"
 type phone struct {
 	linked  bool
 	scanErr error
-	links   bool     // Scan saves the link, also when it then fails
-	becomes wa.State // after Connect
+	links   bool          // Scan saves the link, also when it then fails
+	becomes wa.State      // after Connect
+	deleted chan struct{} // set: closed when a refused link is deleted
 
-	state   wa.State
-	scanned bool
-	closed  bool
+	state        wa.State
+	scanned      bool
+	closed       bool
+	closedLinked bool // closed while the link was still there
 }
 
-func (p *phone) Linked() bool             { return p.linked }
+func (p *phone) Linked() bool {
+	select {
+	case <-p.deleted:
+		return false
+	default:
+		return p.linked
+	}
+}
+
 func (p *phone) State() wa.State          { return p.state }
 func (p *phone) Changes() <-chan struct{} { return nil }
 func (p *phone) Disconnect()              {}
-func (p *phone) Close() error             { p.closed = true; return nil }
+func (p *phone) Close() error             { p.closed, p.closedLinked = true, p.Linked(); return nil }
 
-func (p *phone) Connect(context.Context) error { p.state = p.becomes; return nil }
+func (p *phone) Connect(ctx context.Context) error {
+	p.state = p.becomes
+	if p.deleted != nil {
+		// As the library: it deletes the link after its answer, with this context.
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			if ctx.Err() == nil {
+				close(p.deleted)
+			}
+		}()
+	}
+	return nil
+}
 
 func (p *phone) Scan(_ context.Context, show func(string)) error {
 	p.scanned, p.linked = true, p.links
@@ -222,18 +244,26 @@ func TestOwnNumberNeedsATypedYes(t *testing.T) {
 			if (err == nil) != want || r.phone.scanned != want || (r.saved("token") != "") != want {
 				t.Fatalf("error %v, scanned %v, token saved %v", err, r.phone.scanned, r.saved("token") != "")
 			}
+			if got := r.saved("config.json"); strings.Contains(got, `"own_number":true`) != want {
+				t.Errorf("config.json %q", got)
+			}
 		})
 	}
 }
 
 func TestSetupThatFails(t *testing.T) {
+	before := deleteLimit
+	t.Cleanup(func() { deleteLimit = before })
+	deleteLimit = time.Second
 	for name, c := range map[string]struct {
 		phone phone
 		want  string
 	}{
 		"the code is not scanned": {phone{scanErr: wa.ErrNotScanned}, wa.ErrNotScanned.Error()},
 		"stopped with the scan":   {phone{scanErr: context.Canceled, links: true}, "may be linked"},
-		"WhatsApp refuses":        {phone{becomes: wa.Banned}, "did not confirm it (banned)"},
+		"WhatsApp bans":           {phone{becomes: wa.Banned}, "did not confirm it (banned)"},
+		"the link is refused":     {phone{links: true, becomes: wa.LoggedOut, deleted: make(chan struct{})}, "refused the link; run setup again"},
+		"the refused link stays":  {phone{links: true, becomes: wa.LoggedOut}, "delete session.db"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := c.phone
@@ -243,8 +273,20 @@ func TestSetupThatFails(t *testing.T) {
 			if err := r.end(); err == nil || !strings.Contains(err.Error(), c.want) || !p.closed {
 				t.Fatalf("error %v, closed %v", err, p.closed)
 			}
+			if p.deleted != nil && p.closedLinked {
+				t.Error("closed before the refused link was deleted")
+			}
 		})
 	}
+	t.Run("refused token", func(t *testing.T) {
+		r, address := start(t, &phone{}, false)
+		r.reply("Address of Synth City", address)
+		r.until("hidden prompt", func() bool { return !r.echoes() })
+		r.reply("token", "wrong-token")
+		if err := r.end(); err == nil || r.phone.scanned || r.saved("token")+r.saved("config.json") != "" {
+			t.Fatalf("error %v, scanned %v", err, r.phone.scanned)
+		}
+	})
 	t.Run("already linked", func(t *testing.T) {
 		p := &phone{linked: true}
 		r, _ := start(t, p, false)
