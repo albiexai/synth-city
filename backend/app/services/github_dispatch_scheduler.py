@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from datetime import datetime
+from time import monotonic
+from typing import NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -33,7 +35,6 @@ from app.services.github_recovery_gate import (
     configured_recovery_only_attempt,
 )
 from app.services.github_verification_service import github_verification_service
-from app.services.github_work_item_disposition_service import pending_dispatch_allowed
 from app.services.github_watcher_service import github_watcher_service
 from app.services.operations_health_service import operations_health_service
 from app.services.ready_list_service import ReadyList
@@ -43,10 +44,27 @@ from app.services.wake_followup_service import wake_followup_service
 logger = logging.getLogger(__name__)
 
 _JOB_PREFIX = "github-dispatch:"
+_WATCH_JOB = "github-dispatch-watch"  # not with the prefix: it is not the job of a repository
+
+# #3185: a round that hangs must end, and it stops as in a crash. The limit is the longer one of these two. The longest
+# healthy rounds took up to 4 minutes, with an interval of 2.
+ROUND_LIMIT_SECONDS = 1800
+ROUND_LIMIT_INTERVALS = 15
+CANCEL_AGAIN_SECONDS = 30
+RECORD_LIMIT_SECONDS = 60  # to store what happened, after a round or for the watch
+OVERDUE_INTERVALS = 3      # without the end of a round
 
 
 # #1148: the stage a repo run is in, per task, so a poll failure finding says where it failed.
 _poll_stage: ContextVar[str | None] = ContextVar("poll_stage", default=None)
+
+
+class _LastEnd(NamedTuple):
+    """When the last round of a repository ended, or when its polling started if none has."""
+
+    clock: float
+    at: datetime
+    ended: bool
 
 
 class GithubDispatchScheduler:
@@ -58,15 +76,16 @@ class GithubDispatchScheduler:
         watcher=github_watcher_service,
         dispatch=github_dispatch_service,
         verification=github_verification_service,
-        dependencies: DependencyGate | None = None,
     ) -> None:
         self.scheduler = scheduler
         self.interval_seconds = interval_seconds or settings.github_dispatch_interval_seconds
         self.watcher = watcher
         self.dispatch = dispatch
         self.verification = verification
-        self.dependencies = dependencies  # None until DP-D17: links hold nothing
+        self.dependencies = DependencyGate()
         self.recovery_only_attempt = configured_recovery_only_attempt()
+        self._rounds: dict[str, _LastEnd] = {}  # by the job of a repository that is polled now
+        self._clock = monotonic
 
     def _ensure_scheduler(self):
         if self.scheduler is None:
@@ -79,6 +98,8 @@ class GithubDispatchScheduler:
         scheduler = self._ensure_scheduler()
         async with AsyncSessionLocal() as db:
             await self.sync_jobs(db)
+        scheduler.add_job(self.check_rounds, "interval", seconds=self.interval_seconds, id=_WATCH_JOB,
+                          replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=None)
         if not getattr(scheduler, "running", False):
             scheduler.start()
 
@@ -108,6 +129,7 @@ class GithubDispatchScheduler:
         }
         for stale_id in existing - set(desired):
             scheduler.remove_job(stale_id)
+            self._rounds.pop(stale_id, None)
         for job_id, (owner, repo) in desired.items():
             if job_id in existing:
                 continue
@@ -123,21 +145,77 @@ class GithubDispatchScheduler:
                 # A late run starts late and is not skipped (the default limit is 1 s, #3046).
                 misfire_grace_time=None,
             )
+            self._rounds[job_id] = _LastEnd(self._clock(), datetime.utcnow(), ended=False)
 
     async def run_repo_job(self, owner: str, repo: str) -> None:
         _poll_stage.set("start")
         try:
-            async with AsyncSessionLocal() as db:
-                await self.run_repo_once(db, owner, repo)
-                await self.sync_jobs(db)
-            await operations_health_service.record_poll_success(owner, repo)
+            await self._run_within_limit(owner, repo)
         except GithubRateLimited:
             # The shared window is already visible in health. This was not a completed or rolled-back poll.
             return
         except Exception as error:
             logger.exception("Autonomous GitHub dispatch job failed for %s/%s", owner, repo)
             # #941: the session was discarded with everything it had not committed; say so once.
-            await operations_health_service.record_poll_failure(owner, repo, error, _poll_stage.get())
+            async with asyncio.timeout(RECORD_LIMIT_SECONDS):
+                await operations_health_service.record_poll_failure(owner, repo, error, _poll_stage.get())
+        finally:
+            job_id = self._job_id(owner, repo)
+            if job_id in self._rounds:  # the round itself can have ended the polling of its repository
+                self._rounds[job_id] = _LastEnd(self._clock(), datetime.utcnow(), ended=True)
+
+    def _round_limit(self) -> float:
+        return max(ROUND_LIMIT_SECONDS, ROUND_LIMIT_INTERVALS * self.interval_seconds)
+
+    async def _run_within_limit(self, owner: str, repo: str) -> None:
+        """Run one round, and return only when it has ended: a repository never has two.
+
+        One cancellation is not enough, so this is no ``asyncio.timeout``. Python drops an exception inside a clean-up
+        of its garbage collector, also a cancellation, and the round goes on. A late round is never a success.
+        """
+        late_in = None  # the stage at the limit
+
+        async def run() -> None:
+            async with AsyncSessionLocal() as db:
+                await self.run_repo_once(db, owner, repo)
+                if late_in is None:
+                    _poll_stage.set("sync_jobs")
+                    await self.sync_jobs(db)
+            if late_in is None:
+                _poll_stage.set("record_success")
+                await operations_health_service.record_poll_success(owner, repo)
+
+        limit, context = self._round_limit(), copy_context()  # the stage of the round, for its failure
+        work = asyncio.create_task(run(), context=context)
+        try:
+            ended, _ = await asyncio.wait({work}, timeout=limit)
+            if not ended:
+                late_in = context[_poll_stage]
+                logger.error("The dispatch round of %s/%s did not end within %s seconds (stage %s)",
+                             owner, repo, limit, late_in)
+            while not ended:
+                work.cancel()
+                ended, _ = await asyncio.wait({work}, timeout=CANCEL_AGAIN_SECONDS)
+            if late_in is not None:
+                raise TimeoutError from (None if work.cancelled() else work.exception())
+            work.result()
+        finally:
+            work.cancel()  # when this job itself is stopped
+            _poll_stage.set(late_in or context[_poll_stage])
+
+    async def check_rounds(self) -> None:
+        """Report each repository whose rounds do not end. A round that hangs cannot do this itself."""
+        now, limit = self._clock(), OVERDUE_INTERVALS * self.interval_seconds
+        overdue, unknown = {}, set()
+        for job_id, last in self._rounds.items():
+            repository, at = job_id.removeprefix(_JOB_PREFIX), f"{last.at:%Y-%m-%d %H:%M:%S} UTC"
+            if not last.ended:
+                unknown.add(repository)
+            if now - last.clock > limit:
+                since = f"for {limit} seconds. The last one ended" if last.ended else "since the polling started"
+                overdue[repository] = f"No dispatch round of {repository} has ended {since} at {at}."
+        async with asyncio.timeout(RECORD_LIMIT_SECONDS):
+            await operations_health_service.record_overdue_rounds(overdue, unknown)
 
     async def run_repo_once(
         self,
@@ -176,37 +254,29 @@ class GithubDispatchScheduler:
                 continue
             scope, _slots = await self._reload_scope_context(db, scope_id)
             preset_id, polled = scope.preset_id, _what_is_polled(scope)
-            gate = {} if self.dependencies is None else {"dependencies": self.dependencies}
             _poll_stage.set("poll_scope")
-            reading = await self.watcher.poll_scope(db, scope, client, **gate)
+            reading = await self.watcher.poll_scope(db, scope, client, dependencies=self.dependencies)
             await db.commit()
             if isinstance(client, GithubClient):
                 client.require_poll_available()
             if not await self._scope_remains_autonomous(db, scope_id):
                 continue
             scope, slots = await self._reload_scope_context(db, scope_id)
-            if gate:
-                # Without a reading of this very scope nothing was decided, so an empty list starts nothing.
-                gate_round = GateRound(ReadyList({}, {}, frozenset(), datetime.utcnow()),
-                                       BaseTarget("", None, scope.base_ref, None), client)
-                if reading and _what_is_polled(scope) == polled:
-                    _poll_stage.set("evaluate_dependencies")
-                    await refresh_names(db, client)  # the facts need the numbers of the repositories
-                    decided = await self.dependencies.evaluate_scope(db, scope, client, *reading)
-                    await db.commit()
-                    if isinstance(client, GithubClient):
-                        client.require_poll_available()
-                    if not await self._scope_remains_autonomous(db, scope_id):
-                        continue
-                    scope, slots = await self._reload_scope_context(db, scope_id)
-                    if _what_is_polled(scope) == polled:
-                        gate_round = decided
-                gate = {"gate_round": gate_round}
-            issues_by_number = {} if gate else await self._pending_issues_by_number(db, scope, client)
-            issue_labels_by_number = {
-                number: [label["name"] for label in issue.get("labels", []) if "name" in label]
-                for number, issue in issues_by_number.items()
-            }
+            # Without a reading of this very scope nothing was decided, so an empty list starts nothing.
+            gate_round = GateRound(ReadyList({}, {}, frozenset(), datetime.utcnow()),
+                                   BaseTarget("", None, scope.base_ref, None), client)
+            if reading and _what_is_polled(scope) == polled:
+                _poll_stage.set("evaluate_dependencies")
+                await refresh_names(db, client)  # the facts need the numbers of the repositories
+                decided = await self.dependencies.evaluate_scope(db, scope, client, *reading)
+                await db.commit()
+                if isinstance(client, GithubClient):
+                    client.require_poll_available()
+                if not await self._scope_remains_autonomous(db, scope_id):
+                    continue
+                scope, slots = await self._reload_scope_context(db, scope_id)
+                if _what_is_polled(scope) == polled:
+                    gate_round = decided
             _poll_stage.set("dispatch_pending")
             await self.dispatch.dispatch_pending(
                 db,
@@ -215,10 +285,8 @@ class GithubDispatchScheduler:
                 client=client,
                 classify=classify,
                 launcher=launcher,
-                issue_labels_by_number=issue_labels_by_number,
-                issue_details_by_number=issues_by_number,
+                gate_round=gate_round,
                 require_autonomy=True,
-                **gate,
             )
             await db.commit()
             if not await self._scope_remains_autonomous(db, scope_id):
@@ -287,6 +355,7 @@ class GithubDispatchScheduler:
         # #1059: a delivered wake with no activity is repeated once. It never fails the poll.
         _poll_stage.set("wake_followup")
         await wake_followup_service.tick(db)
+        _poll_stage.set("team_observation")
         for preset_id in sorted(teams_to_observe):
             await self._record_team_observation(db, preset_id)
 
@@ -453,30 +522,6 @@ class GithubDispatchScheduler:
             )
         ).scalars().all()
         return scope, list(slots)
-
-    async def _pending_issues_by_number(
-        self,
-        db: AsyncSession,
-        scope: TeamGithubScope,
-        client: GithubClient,
-    ) -> dict[int, dict]:
-        pending_numbers = (
-            await db.execute(
-                select(GithubWorkItem.issue_number).where(
-                    GithubWorkItem.scope_id == scope.id,
-                    GithubWorkItem.dispatch_status == "pending",
-                    pending_dispatch_allowed(),
-                )
-            )
-        ).scalars().all()
-        if not pending_numbers:
-            return {}
-        issues = await client.get_issues_by_number(
-            scope.repo_owner,
-            scope.repo_name,
-            list(pending_numbers),
-        )
-        return issues
 
     def _job_id(self, owner: str, repo: str) -> str:
         return f"{_JOB_PREFIX}{owner}/{repo}"

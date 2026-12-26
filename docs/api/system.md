@@ -107,6 +107,7 @@ Built-in detector `kind` values:
 - `item_skipped` — verification skipped the same work item for 5 consecutive polls
 - `admission_missing` — labeled ready issue had no work item for 3 consecutive polls
 - `poll_rolled_back` — repository poll rolled back
+- `dispatch_round_overdue` — no poll of a repository has ended for three poll intervals
 - `team_summary_overload` — 10+ timeouts or busy refusals on `/agent-teams` summary reads within 5 minutes
 - `campaign_finish_poll_failed` — campaign finish background poll failed
 

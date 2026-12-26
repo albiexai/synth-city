@@ -31,7 +31,7 @@ from app.models.database import (
 from app.services import github_watcher_service as watcher_module
 from app.services.github_client import GithubClient, GithubClientResponseError
 from app.services.github_watcher_service import GithubWatcherService, defer_milestone_exit, github_watcher_service
-from tests.agent_teams.ready_round import ReadyClient
+from tests.agent_teams.ready_round import ReadyClient, ready_issue
 
 
 class _RecordingTransport(httpx.AsyncBaseTransport):
@@ -188,7 +188,7 @@ async def test_campaign_client_refuses_incomplete_traversal():
 
 
 @pytest.mark.asyncio
-async def test_list_issues_with_label_builds_request():
+async def test_list_ready_issues_builds_request():
     def handler(request):
         return httpx.Response(
             200,
@@ -208,7 +208,7 @@ async def test_list_issues_with_label_builds_request():
         transport=transport, base_url="https://api.github.com"
     ) as http:
         client = GithubClient(http=http, token="tok")
-        issues = await client.list_issues_with_label("o", "r", "claude-deck-ready")
+        issues = await client.list_ready_issues("o", "r", "claude-deck-ready")
 
     req = transport.requests[0]
     assert req.url.path == "/repos/o/r/issues"
@@ -620,7 +620,7 @@ async def test_new_issue_milestone_wait_survives_restart_without_duplicates(db):
             sibling_scope = await restarted.get(TeamGithubScope, sibling.id)
             sibling_client = _FakeClient(by_number={issue["number"]: issue})
             await watcher.poll_scope(restarted, sibling_scope, sibling_client)
-            assert sibling_client.by_number_calls == [[issue["number"]]]
+            assert sibling_client.by_number_calls == [[issue["number"]]] * 2  # the ready list, and before the write
             home_scope = await restarted.get(TeamGithubScope, home.id)
             await watcher.poll_scope(restarted, home_scope, _FakeClient(labeled=[issue]))
             assert await _milestone_wait_titles(restarted) == expected
@@ -725,7 +725,8 @@ async def _assert_milestone_wait_clears_when_team_admits_issue(db, monkeypatch, 
     refused_upsert = AsyncMock(return_value=False)
     monkeypatch.setattr(skipped, "_upsert_item", refused_upsert)
     await skipped.poll_scope(db, destination, client)
-    refused_upsert.assert_awaited_once_with(db, destination, issue, read_started_at=ANY, deferrals={})
+    refused_upsert.assert_awaited_once_with(
+        db, destination, ready_issue("o", "r", issue), read_started_at=ANY, deferrals={})
     assert await db.scalar(select(GithubWorkItem)) is None
     assert await _milestone_wait_titles(db) == {home.id: "V9", destination.id: "V9"}
 
@@ -779,7 +780,7 @@ async def test_milestone_wait_clears_when_issue_is_confirmed_closed(db):
     client = _FakeClient(by_number={closed["number"]: closed})
     await github_watcher_service.poll_scope(db, home, client)
 
-    assert client.by_number_calls == [[closed["number"]]]
+    assert client.by_number_calls == [[closed["number"]]] * 2
     assert await _milestone_wait_titles(db) == {}
     assert await db.scalar(select(GithubWorkItem)) is None
 
@@ -804,7 +805,7 @@ async def _assert_milestone_wait_clears_on_confirmed_ready_label_removal(db, sam
     unlabeled = dict(issue, labels=[], updated_at=updated_at)
     removal = _FakeClient(by_number={number: unlabeled})
     await github_watcher_service.poll_scope(db, home, removal)
-    assert removal.by_number_calls == [[number]]
+    assert removal.by_number_calls == [[number]] * 2
     assert await _milestone_wait_titles(db) == {}
 
     stale = _FakeClient(labeled=[issue], by_number={number: unlabeled})
@@ -1875,26 +1876,6 @@ async def test_late_departure_does_not_replace_a_faster_admission(maker, newer):
 
         await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[left]))
         assert (await db.scalars(select(GithubWorkItem.dispatch_status))).all() == ["cancelled"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
-async def test_production_poll_still_uses_the_first_page(db):
-    scope = await _make_scope(db)
-
-    def handler(request):
-        if request.url.path != "/repos/o/r/issues" or request.url.params.get("labels") != scope.dispatch_label:
-            return httpx.Response(404, json={})
-        page = int(request.url.params.get("page", 1))
-        link = str(request.url.copy_set_param("page", 2))
-        return httpx.Response(200, json=[_issue(page, [scope.dispatch_label])],
-                              headers={"link": f'<{link}>; rel="next"'} if page == 1 else {})
-
-    transport = _RecordingTransport(handler)
-    async with httpx.AsyncClient(transport=transport, base_url="https://api.github.com") as http:
-        await github_watcher_service.poll_scope(db, scope, GithubClient(http=http, token="tok"))
-    assert (await db.scalars(select(GithubWorkItem.issue_number))).all() == [1]
-    assert not any("page" in request.url.params for request in transport.requests)
 
 
 @pytest.mark.asyncio

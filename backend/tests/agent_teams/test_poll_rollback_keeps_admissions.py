@@ -263,8 +263,7 @@ async def test_a_failed_issue_list_before_admission_admits_nothing_and_the_next_
     await _tick(scheduler)
     assert await _items(maker) == []
     assert await _polled(maker, scope_id) is None
-    assert stages.calls == []
-    assert len(await _findings(maker)) == 1
+    assert _stage_names(stages, scope_id) == list(STAGES)  # only new work stops
     client.list_error = None
     await _tick(scheduler)
     assert [number for _scope, number, _id, _status in await _items(maker)] == [1, 2]

@@ -134,7 +134,7 @@ async def test_every_absent_row_is_confirmed(db, state):  # noqa: F811
     preset, slots, scope = await _team(db)
 
     class Poll:
-        async def list_issues_with_label(self, *_args):
+        async def list_ready_issues(self, *_args):
             return [issue(7, milestone={"number": 3, "title": "Later"} if state == "milestone wait" else None)]
 
     if state == "milestone wait":
