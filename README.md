@@ -116,7 +116,7 @@ Harness pages for each supported agent; the Claude Code and Codex settings edito
 
 ## What's new
 
-Version 4.6.0 gives each Director a Supervisor of their own: a managed session in the factory that its owner watches and types into from the web app or the terminal client, acting only on the teams its owner directs. The terminal client and the Android app now sign in and work on a factory that several people share, and Work explains what each waiting item needs. See the [changelog](CHANGELOG.md).
+Version 4.6.0 gives each Director a [managed Supervisor](docs/guide/glossary.md) of their own: a session in the factory that its owner watches and types into from the web app or the terminal client, acting only on the teams its owner directs. The terminal client and the Android app now sign in and work on a factory that several people share, and Work explains what each waiting item needs. See the [changelog](CHANGELOG.md).
 
 ## Roadmap
 

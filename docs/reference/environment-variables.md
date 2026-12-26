@@ -180,11 +180,11 @@ Set these in the backend process environment to distinguish multiple or remote S
 
 | Variable | Read by | Purpose |
 |---|---|---|
-| `SYNTH_CITY_URL` | MCP shim, hooks, OpenCode plugin, Pi/`oh-my-pi` launchers, Supervisor runner | Base URL of the Synth City backend (defaults to `http://127.0.0.1:8000` or `http://127.0.0.1:{PORT}` during Mail setup; the Go TUI uses `--server URL` instead) |
+| `SYNTH_CITY_URL` | MCP shim, hooks, OpenCode plugin, Pi/`oh-my-pi` launchers, Supervisor report runner (not enabled) | Base URL of the Synth City backend (defaults to `http://127.0.0.1:8000` or `http://127.0.0.1:{PORT}` during Mail setup; the Go TUI uses `--server URL` instead) |
 | `SYNTH_CITY_PROVIDER` | MCP shim, hooks, Mail setup | Identifies the calling agent provider (for example `claude-code`, `codex-cli`, `pi-cli`) |
 | `SYNTH_CITY_OPERATOR_TOKEN` | Go TUI (`clients/synth`) | Client-side Director key sent as `X-Synth-City-Operator-Token` by the Go TUI. Not read by the backend (the backend reads `OPERATOR_TOKEN`) |
 | `SYNTH_CITY_EXTERNAL_ACTOR_TOKEN` | MCP shim | External local actor bearer token for `/api/v1/external/agent-mail/*` |
-| `SYNTH_CITY_SUPERVISOR_RUN_ID` | MCP shim, Supervisor runner | When set on an MCP shim process, refuses all `tools/call` invocations except `synth_city_supervisor_checkin` (`supervisor_reporting_only`), disables the Mail heartbeat thread, attaches `run_id`, and reads the bearer credential from `$CREDENTIALS_DIRECTORY/report` instead of `SYNTH_CITY_EXTERNAL_ACTOR_TOKEN` |
+| `SYNTH_CITY_SUPERVISOR_RUN_ID` | MCP shim, Supervisor report runner (not enabled) | When set on an MCP shim process, refuses all `tools/call` invocations except `synth_city_supervisor_checkin` (`supervisor_reporting_only`), disables the Mail heartbeat thread, attaches `run_id`, and reads the bearer credential from `$CREDENTIALS_DIRECTORY/report` instead of `SYNTH_CITY_EXTERNAL_ACTOR_TOKEN` |
 | `SYNTH_CITY_MAIL_OPT_IN` | Pi and `oh-my-pi` launchers (`"1"`) | Opts a launched Pi / `oh-my-pi` session into the repository-local Agent Mail extension |
 | `SYNTH_CITY_MAIL_PYTHON` | Pi and `oh-my-pi` launchers | Absolute path to the backend Python interpreter used by the Pi Agent Mail extension |
 | `SYNTH_CITY_MAIL_SHIM` | Pi and `oh-my-pi` launchers | Absolute path to `backend/mcp_shim/agent_mail_server.py` |

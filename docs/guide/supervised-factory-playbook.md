@@ -31,6 +31,8 @@ Reading this playbook or loading its companion skill grants no execution authori
 
 The supervisor and Leader are separate roles. The supervisor can manage several campaigns. Each team has its own Leader, selected through `leader_slot_id`. A role name or pane title does not establish that authority.
 
+In this playbook, the supervisor is an [external Supervisor](/guide/glossary). It can also be the Maintainer.
+
 Register the optional supervisor as a local external Mail actor.
 The Director binds the actor with `PUT /api/v1/agent-teams/presets/{preset_id}/supervisor`.
 Set `actor_id` to the actor ID. Set it to `null` to remove the binding.
