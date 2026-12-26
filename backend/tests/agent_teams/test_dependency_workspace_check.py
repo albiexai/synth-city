@@ -309,7 +309,8 @@ async def test_mark_that_changed_during_the_check_stays(team, base):  # noqa: F8
 
 async def test_mark_that_came_with_a_failed_read_stays(team, base, monkeypatch):  # noqa: F811
     """A started item starts also when its links cannot be judged. The rollback loads the new mark, which nobody judged."""
-    await base.deliver(base.commit("merge"))
+    await needs_the_mark(team, base)
+    team.github.listed = {1: [team.blocker(40, "CLOSED", "COMPLETED")]}
     item, load_facts = await team.add(1, first_brief_at=JANUARY), dependency_gate.load_facts
 
     async def fails_in_the_start_check(*args):
