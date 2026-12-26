@@ -75,9 +75,11 @@ func (r *rig) end() {
 	}
 }
 
-// dial waits for the next attempt and lets it end with result.
-func (r *rig) dial(result error) {
+// dial waits for the next attempt, lets it end with result and returns the
+// timer of its sign-in. That timer starts before the dial, so the dial counts.
+func (r *rig) dial(result error) timer {
 	r.t.Helper()
+	signIn := r.timer(time.Minute)
 	select {
 	case d := <-r.dials:
 		// Connect gets the context of the loop, which has no time limit.
@@ -85,8 +87,10 @@ func (r *rig) dial(result error) {
 			r.t.Error("the dial has a context of its own")
 		}
 		d.answer <- result
+		return signIn
 	case <-time.After(5 * time.Second):
 		r.t.Fatal("no attempt to connect")
+		return timer{}
 	}
 }
 
@@ -127,7 +131,6 @@ func (r *rig) wait(seconds int) {
 func (r *rig) connect() timer {
 	r.t.Helper()
 	r.dial(nil)
-	r.timer(time.Minute) // the limit for the sign-in
 	r.s.handle(&events.Connected{})
 	return r.timer(time.Minute)
 }
@@ -155,10 +158,9 @@ func TestBackoffGrowsAndResets(t *testing.T) {
 
 func TestSignInThatNeverEndsIsClosed(t *testing.T) {
 	r := startRig(t, true)
-	r.dial(nil)
-	limit := r.timer(time.Minute)
+	signIn := r.dial(nil)
 	<-r.hungUp // Connect hangs up before it dials
-	r.fire(limit)
+	r.fire(signIn)
 	r.wait(1)
 	select {
 	case <-r.hungUp:
@@ -215,6 +217,7 @@ func TestLoggedOutStops(t *testing.T) {
 
 func TestStartWithoutLinkStaysUp(t *testing.T) {
 	r := startRig(t, false)
+	r.timer(time.Minute) // Connect, which dials nothing without a link
 	r.stays()
 	if state := r.s.State(); state != LoggedOut {
 		t.Errorf("state %s, want logged_out", state)

@@ -11,8 +11,9 @@ import (
 const (
 	// A connection that lasts this long starts the waits again.
 	stableAfter = time.Minute
-	// A sign-in that is not finished after this long is closed. The rule for
-	// missed keepalives does not see it while the server answers them.
+	// A sign-in that is not finished this long after its attempt began, the dial
+	// included, is closed. The rule for missed keepalives does not see it while
+	// the server answers them.
 	signInLimit = time.Minute
 )
 
@@ -35,7 +36,8 @@ func Keep(ctx context.Context, session Session, log *logx.Log) {
 func (k *keeper) keep(ctx context.Context) {
 	var waited backoff
 	var logged State
-	first := true // the first attempt has no wait
+	var signIn <-chan time.Time // the sign-in limit of the last attempt
+	first := true               // the first attempt has no wait
 	for ctx.Err() == nil {
 		state := k.session.State()
 		if state != logged {
@@ -52,7 +54,7 @@ func (k *keeper) keep(ctx context.Context) {
 				k.await(ctx, Connected, nil)
 			}
 		case state == Connecting:
-			if k.await(ctx, Connecting, k.after(signInLimit)) {
+			if k.await(ctx, Connecting, signIn) {
 				k.session.Disconnect()
 			}
 		default: // Disconnected
@@ -60,6 +62,7 @@ func (k *keeper) keep(ctx context.Context) {
 				continue
 			}
 			first = false
+			signIn = k.after(signInLimit) // before the dial, which counts
 			// The state tells the result. The error adds nothing to it.
 			_ = k.session.Connect(ctx)
 		}
