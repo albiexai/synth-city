@@ -153,7 +153,8 @@ def _held_start_is_reserved():
     return and_(
         GithubWorkItem.dispatch_status == "pending", GithubWorkItem.first_brief_at.is_not(None),
         GithubWorkItem.dependency_hold.is_not(None),
-        exists(select(GithubWorkspace.id).where(GithubWorkspace.leased_item_id == GithubWorkItem.id)),
+        exists(select(GithubWorkspace.id).where(
+            GithubWorkspace.leased_item_id == GithubWorkItem.id).correlate(GithubWorkItem)),
     )
 
 
