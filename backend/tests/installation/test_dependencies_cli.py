@@ -306,7 +306,7 @@ def back(team, tmp_path, monkeypatch, capsys):  # noqa: F811
         team.github.db = None
         code = await asyncio.to_thread(cli.main, ["before-downgrade", "--json", *options], client=team.github.client)
         run.report = json.loads(capsys.readouterr().out)
-        [entry] = run.report["repositories"]
+        entry = run.report["repositories"][-1]
         run.problems = entry["problems"]
         return code, {item["issue"]: item["kind"] for item in entry["left"]}
 
@@ -428,6 +428,41 @@ async def test_team_that_is_resumed_meanwhile_is_refused(team, back, options):  
     team.github.during[f"{ISSUES}/1"] = lambda: back.set_state("on")
     assert (await back(*options))[0] == 2
     assert await team.seen() == rows
+
+
+@pytest.mark.parametrize("change", ["made", "queued again"])
+@pytest.mark.asyncio
+async def test_item_that_the_poll_changes_meanwhile_is_never_safe(team, back, change):  # noqa: F811
+    """A paused team still polls. So an item can appear, or wait again, while the check asks GitHub."""
+    await back.set_state("paused")
+    github = team.github
+    github.listed = {1: [github.blocker(40)]}
+    if change == "made":  # while the check reads another repository
+        async with team.store() as db:
+            db.add(TeamGithubScope(id=0, preset_id=team.ids.preset, repo_owner="Acme", repo_name="First", repo_path="/fixture"))
+            await db.commit()
+        first = "/repos/Acme/First"
+        github.answers |= {f"{first}/issues": [], first: {"id": 2, "full_name": "Acme/First", "default_branch": "main"},
+                           f"{first}/git/ref/heads/main": {
+                               "ref": "refs/heads/main", "object": {"type": "commit", "sha": "e" * 40}}}
+        github.during[f"{first}/issues"] = lambda: team.add(1)
+        assert await back() == (1, {1: "held"}), back.report
+    else:
+        item = await team.add(1, dispatch_status="escalated", retry_requested_at=JANUARY,
+                              github_updated_at=datetime(2027, 1, 1))
+        github.during[ISSUES] = lambda: team.change(
+            GithubWorkItem, item, dispatch_status="pending", retry_requested_at=None)
+        assert (await back())[0] == 2 and "changed during the check" in back.problems[0]
+
+
+@pytest.mark.asyncio
+async def test_requested_retry_that_waits_for_its_workspace_is_found(team, back):  # noqa: F811
+    await back.set_state("paused")
+    await team.reserve(1)
+    await team.change(GithubWorkItem, 1, unstarted_attempt=1, dispatch_status="escalated", retry_requested_at=JANUARY,
+                      github_updated_at=datetime(2027, 1, 1))
+    team.github.listed = {1: [team.github.blocker(40)]}
+    assert await back() == (1, {1: "held"})
 
 
 @pytest.mark.asyncio

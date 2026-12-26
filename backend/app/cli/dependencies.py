@@ -16,7 +16,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from sqlalchemy import event
+from sqlalchemy import Row, event
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -143,15 +143,29 @@ async def _withdraw_all(database: str | URL, client) -> dict[int, str]:
         await engine.dispose()
 
 
-async def _check_scope(
-    db, client, scope, settings, started: dict[int, str], uncertain: set[int], back: bool, on: bool,
-) -> dict:
+async def _items(db, scope_id: int) -> dict[int, Row]:
+    """The current items of a repository by issue number. Named columns: a v4.6 database does not have the new ones."""
+    from sqlalchemy import exists, or_, select
+
+    from app.models.database import GithubWorkItem as item
+    from app.models.database import GithubWorkspace
+
+    return {row.issue_number: row for row in await db.execute(select(
+        item.id, item.issue_number, item.dispatch_status, item.attention_disposition, item.github_updated_at,
+        item.pr_number, item.active_scope_revision, item.retry_requested_at,
+        or_(item.dispatch_nonce.is_not(None), item.dispatch_head_ref.is_not(None), item.dispatch_base_ref.is_not(None),
+            exists().where(GithubWorkspace.leased_item_id == item.id)).label("reserved"),
+    ).where(item.scope_id == scope_id, item.milestone_replaced_at.is_(None)))}
+
+
+async def _check_scope(db, client, scope, settings, back: bool, on: bool, seen: dict[int, dict[int, Row]]) -> dict:
     """One configured repository, read and judged as the first poll of v4.7 will do it.
 
     ``back``: list what v4.6.1 would do otherwise. Its poll admits the same issues, but it ignores the links.
+    ``seen`` gets the items that this answer is about.
     """
     import httpx
-    from sqlalchemy import exists, func, or_, select
+    from sqlalchemy import exists, func, select, true
 
     from app.models.database import GithubApprovalRequest, GithubWorkItem, GithubWorkspace, TeamGithubScope
     from app.services.campaign_record_service import milestone_title
@@ -166,6 +180,7 @@ async def _check_scope(
     from app.services.github_work_item_disposition_service import disposition_kind
     from app.services.issue_links_service import blocker_from, read_links, total_blocked_by
     from app.services.ready_list_service import read_ready_list
+    from app.services.start_evidence import classify_start, read_start_evidence
     from app.services.work_item_states import ATTENTION_STATUSES, DONE_STATUSES, FINISHED_STATUSES
 
     if scope.github_auth_mode == "app" and not (settings.github_app_id and settings.github_app_private_key_path):
@@ -173,13 +188,13 @@ async def _check_scope(
     owner, repo = scope.repo_owner, scope.repo_name
     repository, problems = f"{owner}/{repo}".lower(), []
     item = GithubWorkItem
-    # Named columns: a v4.6 database does not have the new ones.
-    current = {row.issue_number: row for row in await db.execute(select(
-        item.id, item.issue_number, item.dispatch_status, item.attention_disposition, item.github_updated_at,
-        item.pr_number, item.active_scope_revision, item.retry_requested_at,
-        or_(item.dispatch_nonce.is_not(None), item.dispatch_head_ref.is_not(None), item.dispatch_base_ref.is_not(None),
-            exists().where(GithubWorkspace.leased_item_id == item.id)).label("reserved"),
-    ).where(item.scope_id == scope.id, item.milestone_replaced_at.is_(None)))}
+    current = seen[scope.id] = await _items(db, scope.id)
+    # Read after the items, for each repository. So an item without an entry has a recorded start; it is not a new one.
+    evidence = await read_start_evidence(db)
+    started = {row.id: classify_start(row, found) for row, found in evidence}
+    # The first start of v4.7 escalates these, so no poll evaluates them.
+    uncertain = {row.id for row, _ in evidence if started[row.id] == "uncertain"
+                 and row.dispatch_status == "pending" and row.dispatch_nonce is not None}
     marks = {number: row.attention_disposition for number, row in sorted(current.items())
              if disposition_kind(row.dispatch_status, row.attention_disposition) == "waiting"}
     escalating = sorted(number for number, row in current.items() if row.id in uncertain)
@@ -207,10 +222,12 @@ async def _check_scope(
     admitted -= await _blocked_admission_numbers(db, scope, admitted)
     admitted = {number for number in admitted
                 if matches_milestone_route(routes, scope.preset_id, milestone_title(ready.listed[number]))}
-    # The poll also makes a requested retry waiting when its workspace is free, whatever its issue says.
+    # The poll also makes a requested retry waiting when its workspace is free, whatever its issue says. On the way
+    # back it counts before that: v4.6.1 can free the workspace.
     requested = set(ready.listed) & set(await db.scalars(select(item.issue_number)
         .outerjoin(GithubWorkspace, GithubWorkspace.leased_item_id == item.id)
-        .where(item.scope_id == scope.id, item.milestone_replaced_at.is_(None), GithubWorkspace.id.is_(None),
+        .where(item.scope_id == scope.id, item.milestone_replaced_at.is_(None),
+               true() if back else GithubWorkspace.id.is_(None),
                item.dispatch_status.in_(_RECOVERABLE_STATUSES), item.retry_requested_at.is_not(None),
                item.attention_disposition.is_(None), item.pr_number.is_(None), item.active_scope_revision == 0,
                ~exists(select(GithubApprovalRequest.id).where(GithubApprovalRequest.work_item_id == item.id,
@@ -310,7 +327,6 @@ async def _run(database: str | URL, client, settings, back: bool, failed: dict[i
 
     from app.models.database import TeamGithubScope
     from app.services.github_client import GithubClient
-    from app.services.start_evidence import classify_start, read_start_evidence
 
     client = client or GithubClient()
     engine = _read_only_engine(database)
@@ -320,13 +336,8 @@ async def _run(database: str | URL, client, settings, back: bool, failed: dict[i
         async with sessions() as db:
             # Every one, also switched off: it may be switched on later.
             scopes = (await db.scalars(select(TeamGithubScope).order_by(TeamGithubScope.id))).all()
-            evidence = await read_start_evidence(db)
             before = {row.id: row for row in await db.execute(_team_state())} if back else {}
-        started = {row.id: classify_start(row, found) for row, found in evidence}
-        # The first start of v4.7 escalates these, so no poll evaluates them.
-        uncertain = {row.id for row, _ in evidence if started[row.id] == "uncertain"
-                     and row.dispatch_status == "pending" and row.dispatch_nonce is not None}
-        entries = []
+        entries, seen = [], {}
         for scope in scopes:
             entry = {"repository": f"{scope.repo_owner}/{scope.repo_name}", "scope_id": scope.id,
                      "team_id": scope.preset_id, "enabled": scope.enabled}
@@ -335,7 +346,7 @@ async def _run(database: str | URL, client, settings, back: bool, failed: dict[i
                 entry["on"] = on
             try:
                 async with sessions() as db:
-                    entry |= await _check_scope(db, client, scope, settings, started, uncertain, back, on)
+                    entry |= await _check_scope(db, client, scope, settings, back, on, seen)
             except Exception as exc:
                 # One repository that fails does not hide the others.
                 reason = str(exc) if isinstance(exc, _Refused) else f"it could not be read ({type(exc).__name__})"
@@ -346,9 +357,13 @@ async def _run(database: str | URL, client, settings, back: bool, failed: dict[i
         if back:
             async with sessions() as db:
                 after = {row.id: row for row in await db.execute(_team_state())}
+                # A paused team still polls: an item that waits again meanwhile was judged as a stopped one.
+                changed = {scope_id for scope_id, items in seen.items() if await _items(db, scope_id) != items}
             if after.keys() - before.keys():
                 raise _Refused("A repository was added during the check. Run it again.")
             for entry in entries:
+                if entry["scope_id"] in changed:
+                    entry["problems"].append("its work items changed during the check. Run it again")
                 now = after.get(entry["scope_id"])
                 if now != before[entry["scope_id"]]:
                     entry["problems"].append("it was switched, paused or resumed during the check")
