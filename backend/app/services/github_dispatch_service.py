@@ -75,6 +75,13 @@ from app.services.github_workspace_service import (
 
 LEASE_RELEASE_REMINDER_CAP = 4
 HANDOFF_QUEUE_TTL = timedelta(minutes=30)
+
+
+def release_reminder_delay(grace: int, count: int) -> int:
+    """Seconds from the previous release reminder to the next one."""
+    return max(grace * (1, 1, 4, 15)[count], (0, 240, 900, 3600)[count])
+
+
 # The release of an unstarted reservation failed (DP-D7c). Such an item is released before anything may send it.
 WORKSPACE_NOT_RELEASED = "workspace_not_released"
 _DATETIME_TYPE = datetime
@@ -4354,8 +4361,7 @@ class GithubDispatchService:
             if preset is None:
                 continue
             _, grace = owner_contact_windows(preset)
-            delay = max(grace * (1, 1, 4, 15)[count],
-                        (0, 240, 900, 3600)[count])
+            delay = release_reminder_delay(grace, count)
             if (workspace.lease_release_reminded_at is not None
                 and now - workspace.lease_release_reminded_at < timedelta(seconds=delay)):
                 continue
@@ -4406,12 +4412,14 @@ class GithubDispatchService:
             urgency = ("\n\nA re-dispatch of this issue is queued behind this release.\n"
                        "It cannot start until you release the workspace."
                        if item.retry_requested_at is not None else "")
+            # The only pending items of lease_must_end: the factory repeats their release.
+            retrying = item.dispatch_status == "pending"
             body = (
                 f"Reminder {count + 1} of {LEASE_RELEASE_REMINDER_CAP}.\n\n"
                 f"Issue #{number} has not started, and Albiex Synth City could not release its workspace.\n"
                 "Albiex Synth City tries again by itself. You do not need to release anything.\n"
                 "Work on this issue must wait until you receive a new assignment for it."
-            ) if item.dispatch_status == "pending" else (
+            ) if retrying else (
                 f"Reminder {count + 1} of {LEASE_RELEASE_REMINDER_CAP}.\n\n"
                 f"Issue #{number} is `{item.dispatch_status}` and still holds its workspace.\n"
                 "Commit and push the work you need to keep.\n"
@@ -4436,7 +4444,7 @@ class GithubDispatchService:
                     continue
                 await agent_mail_service.send_message(db, MailMessageCreate(
                     kind="message", recipient_member_id=recipient_id,
-                    subject=f"Release needed: issue #{number}", body_markdown=body,
+                    subject=f"Release {'retrying' if retrying else 'needed'}: issue #{number}", body_markdown=body,
                     payload={"kind": "github_lease_release_reminder", "work_item_id": item_id,
                              "issue_number": number, "reminder_count": count + 1,
                              "reminder_cap": LEASE_RELEASE_REMINDER_CAP},
