@@ -86,7 +86,7 @@ class DependencyGate:
         waiting = await load_waiting(db, scope)  # this ends the transaction, so the finding has one of its own
         # Before the requests: a REST limit ends the round, and the finding must open or close in this very poll.
         await operations_health_service.record_unread_links(
-            scope.id, _unread(waiting, ready, links), _links_paused_until(client))
+            scope_id, _unread(waiting, ready, links), _links_paused_until(client))
         # Links never hold a started item. When its issue was not read, nothing follows, also not that it may start.
         waiting = [item for item in waiting
                    if not (item.started and ready.issue(item.issue_number) is None)]
