@@ -590,7 +590,7 @@ class DependencyDisplayDecision(Base):
     """#2693: what an unfinished issue waits for in one repository scope, for the pages. No start reads it.
 
     ``evaluation`` also has the ``base_ref`` of the scope for which it was made. ``observed_at`` is the start of the
-    round that made it.
+    round that made it. The row with ``issue_number`` 0 is no decision: it holds the start of the newest stored round.
     """
 
     __tablename__ = "dependency_display_decisions"

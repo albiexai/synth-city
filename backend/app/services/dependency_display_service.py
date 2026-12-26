@@ -30,6 +30,10 @@ from app.services.work_item_states import FINISHED_STATUSES, is_done
 logger = logging.getLogger(__name__)
 
 DISPLAY_INTERVAL = timedelta(minutes=10)  # a merge, or a new head of the branch, changes no link
+# No issue has this number: the row holds the start of the newest round that stored for its scope. It outlives the rows
+# that a round drops, and it is there for an issue that never had one. No scope matches its value, so reads leave it out.
+NEWEST_ROUND = 0
+_NEWEST_ROUND_VALUE = {"issue": ["", NEWEST_ROUND], "base_ref": None}
 
 
 @dataclass(frozen=True)
@@ -65,7 +69,8 @@ async def _store(
 ) -> None:
     """Replace the older decisions, and drop those of issues that are finished. Commits.
 
-    It does nothing when the scope has another repository or base branch than the round read.
+    It does nothing when the scope has another repository or base branch than the round read, or when a round that
+    started later has stored.
     """
     table = DependencyDisplayDecision
     # A write, so that the scope stays as it is until the commit, on both databases.
@@ -76,16 +81,26 @@ async def _store(
     if same_scope.rowcount:
         insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
         statement = insert(table.__table__)
-        if decisions:
-            await db.execute(statement.on_conflict_do_update(
-                index_elements=["scope_id", "issue_number"],
-                set_={name: statement.excluded[name] for name in ("evaluation", "observed_at")},
-                where=table.observed_at < statement.excluded.observed_at,
-            ), [{"scope_id": scope.id, "issue_number": decision.issue[1], "observed_at": observed_at,
-                 "evaluation": {**to_json(decision), "base_ref": scope.base_ref}} for decision in decisions])
-        await db.execute(delete(table).where(
-            table.scope_id == scope.id, table.issue_number.not_in(unfinished), table.observed_at < observed_at,
-        ).execution_options(synchronize_session=False))
+        upsert = statement.on_conflict_do_update(
+            index_elements=["scope_id", "issue_number"],
+            set_={name: statement.excluded[name] for name in ("evaluation", "observed_at")},
+            where=table.observed_at < statement.excluded.observed_at,
+        )
+        # A row comes back only when the mark moved, on every driver. The same conditions on the decisions' rows are
+        # for rows from before the mark.
+        moved = await db.scalar(upsert.returning(table.issue_number), {
+            "scope_id": scope.id, "issue_number": NEWEST_ROUND, "observed_at": observed_at,
+            "evaluation": _NEWEST_ROUND_VALUE})
+        if moved is not None:
+            if decisions:
+                await db.execute(upsert, [{
+                    "scope_id": scope.id, "issue_number": decision.issue[1], "observed_at": observed_at,
+                    "evaluation": {**to_json(decision), "base_ref": scope.base_ref},
+                } for decision in decisions])
+            await db.execute(delete(table).where(
+                table.scope_id == scope.id, table.issue_number.not_in([NEWEST_ROUND, *unfinished]),
+                table.observed_at < observed_at,
+            ).execution_options(synchronize_session=False))
     await db.commit()
 
 
