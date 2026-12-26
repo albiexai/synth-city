@@ -46,7 +46,8 @@ It deletes the files only after WhatsApp has confirmed that in the same run.
 Every other result keeps them and says what to do.
 
 `unlink --local-only` does not ask WhatsApp. It deletes the files, and the phone
-still shows the linked device: remove it there, under Linked devices.
+can still show the linked device. If it is under "Linked devices", remove it
+there.
 
 `unlink` deletes `config.json`, `token`, `token.new`, `session.db`,
 `connector.db` and their journal files. Other files and the lock file stay.

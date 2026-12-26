@@ -75,6 +75,16 @@ func TestUnlinkedSessionDoesNotConnect(t *testing.T) {
 	}
 }
 
+// Logout asks WhatsApp. Without a connection it fails, so unlink keeps the files.
+func TestLogoutNeedsAConnection(t *testing.T) {
+	s := openFile(t, filepath.Join(t.TempDir(), "session.db"))
+	// A made-up link, so that the library takes it for a linked device.
+	s.client.Store.ID = &types.JID{User: "1000", Server: types.DefaultUserServer}
+	if err := s.Logout(context.Background()); err == nil || !s.Linked() {
+		t.Fatalf("Logout = %v, linked %v", err, s.Linked())
+	}
+}
+
 // A port on this host stands in for WhatsApp. It takes the TCP connection and
 // never answers the WebSocket request.
 func TestDialThatGetsNoAnswerEnds(t *testing.T) {

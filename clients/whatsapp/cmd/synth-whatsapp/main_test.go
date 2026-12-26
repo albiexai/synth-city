@@ -49,7 +49,7 @@ func TestCommands(t *testing.T) {
 	check([]string{"token"}, 1, "", "needs a terminal")
 	check([]string{"status"}, 1, "", "status is not available yet")
 	check([]string{"unlink"}, 1, "", "no link is saved")
-	check([]string{"unlink", "--local-only"}, 0, "phone still shows the linked device", "")
+	check([]string{"unlink", "--local-only"}, 0, "phone can still show the linked device", "")
 	for _, args := range [][]string{nil, {"other"}, {"run", "extra"}, {"unlink", "--other"}, {"status", "--local-only"}} {
 		check(args, 2, "", "usage: synth-whatsapp")
 	}
