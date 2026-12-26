@@ -1,6 +1,6 @@
 # v4.7 upgrade trial (SI-B1)
 
-Issue: #2650. Date: 2026-12-26, part 2 from 22:45 to 23:36 UTC. Controller: v4.6.1, then `release/v4.7` at `bd841a5a`
+Issue: #2650. Date: 2026-12-26, part 2 from 22:45 to 23:35 UTC. Controller: v4.6.1, then `release/v4.7` at `bd841a5a`
 (part 1) and `5f4c89dd` (part 2).
 
 **State: both parts are done. The defects that were found are listed below.**
@@ -9,7 +9,10 @@ Issue: #2650. Date: 2026-12-26, part 2 from 22:45 to 23:36 UTC. Controller: v4.6
 
 - A new OS user with its own home, port and tmux server. Only the database of a v4.6.1 factory was copied. The `.env` was new.
 - The script in the appendix ran on the stopped copy. The copy then got a new factory id.
-- The GitHub credential could reach only a public sandbox repository. The new user could not open the source factory's
+- The trial team's four agents and three dispatch workspaces worked in folders of the new user.
+- The source repository is public, so everyone can read it. A read with the trial's token therefore works and proves
+  nothing. A write request to it with that token was refused (403).
+- The GitHub credential could change only a public sandbox repository. The new user could not open the source factory's
   database, home, settings or tmux socket.
 - Ten minutes after the first start: nothing was dispatched, and nothing outside the sandbox was contacted.
 
@@ -21,13 +24,13 @@ Issue: #2650. Date: 2026-12-26, part 2 from 22:45 to 23:36 UTC. Controller: v4.6
 | Check after the drain | **Pass.** Exit 0. `dependencies before-upgrade`: complete, exit 0 |
 | Start of v4.7 with required sign-in | **Pass.** `/health` answers; the teams answer 401 without a login |
 | Sign in with the link | **Pass.** The code leaves the address at once. A second use is refused with a clear text |
-| Pages after signing in | **Pass.** 16 pages opened without a refused request, among them teams, history, installation and users |
+| Pages after signing in | **Pass.** 16 pages opened without a refused request, among them teams, history, installation and users. The settings and the Directors of a team and the repository settings were opened again after part 2, also without a refused request |
 | Local or remote, 11 cases | **Pass.** See below |
 | One item per harness, nobody signed in | **Pass for Codex and Claude Code**, Claude Code with one wake by hand (#3192). See #2627 for the details |
 | No key: repository set-up in the web | **Pass.** Saved and disabled, as intended. Two texts still name the key (#3195) |
 | No key: outside Supervisor | **Pass.** Registered in the web and bound. `checkin.py` works for its team and gets 403 for another |
 | No key: relaunch a team, change autonomy and repositories | **Pass**, as the signed-in administrator |
-| Reopen the browser | **Pass.** Still signed in, also after restarts of the controller |
+| Reopen the browser | **Pass.** Still signed in, also after restarts of the controller. A terminal opened after the browser was started again (checked during part 2) |
 | Mail from the browser | **Pass.** The Leader was woken and answered in 8 seconds. The answer is there after reopening |
 | `--end-all` with an open terminal | **Pass.** The terminal closed after 0.1 seconds, and the page asked for a login |
 | Half of the GitHub settings | **Pass.** GitHub sign-in is not offered, and the link sign-in still works |
@@ -74,6 +77,7 @@ stored form, and as the digest alone.
 | --- | --- |
 | Up again after the way back without `--end-all` | **Pass.** The check gave READY. The live sessions work again, and the ended ones stay refused |
 | The second person's Mail | **Pass.** A message that the second person had sent before the way back was still there, with the Leader's answer, also after loading the page again. They were still signed in |
+| `dependencies before-downgrade` | **Not run before the two ways back of part 2.** It ran after the last way up: complete, exit 1. Nothing was left for the trial team. It named ten copied items of the source factory's team, which is switched off. The run in the right order is in the rehearsal (#2720) |
 | Data | **Pass.** The same number of teams, items, messages, users and sessions each time; the database check is clean |
 
 **How the credentials were made.** The test sessions came from the application's own `create_session`, not from a browser.
@@ -85,13 +89,13 @@ in a browser. The sign-out with an open terminal was repeated by a script, becau
 
 ## Defects
 
-| Issue | Defect | New in v4.7? |
-| --- | --- | --- |
-| #3187 | A slot whose first start stops at a question is resumed with a session that does not exist | No |
-| #3192 | A wake inside the 30-second cooldown is lost, and the agent waits without end | No |
-| #3193 | The upgrade check stays blocked by an old escalated item of a closed issue | Yes, the check is new |
-| #3195 | Two pages send the user to the operator key although it is not needed | Yes |
-| #3268 | A button that is held back looks active, and a click says nothing | No |
+| Issue | Defect | New in v4.7? | State on 27 December |
+| --- | --- | --- | --- |
+| #3187 | A slot whose first start stops at a question is resumed with a session that does not exist | No | Corrected |
+| #3192 | A wake inside the 30-second cooldown is lost, and the agent waits without end | No | Corrected |
+| #3193 | The upgrade check stays blocked by an old escalated item of a closed issue | Yes, the check is new | Corrected |
+| #3195 | Two pages send the user to the operator key although it is not needed | Yes | Corrected |
+| #3268 | A button that is held back looks active, and a click says nothing | No | Open |
 
 ## Notes for the upgrade guide (SI-D7)
 
