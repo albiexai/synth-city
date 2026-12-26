@@ -1,0 +1,120 @@
+# Dependencies Between Issues
+
+From v4.7 a "blocked by" link on GitHub holds work. The factory does not start an issue while a blocker is not done, on
+any team. No setting is needed.
+
+## Link issues
+
+On GitHub, open the issue that has to wait. In **Relationships**, choose **Mark as blocked by**.
+
+Label every prepared issue with the team's ready label from the start. In the repository settings of a team, this label is
+the **Dispatch label**. The factory starts each issue when its blockers are done. If two issues block each other, both stay held. Remove one of the two links.
+
+## Change the order
+
+- Add or remove links.
+- A link that you add after a builder received the work does not stop that work.
+- To take an issue that has not started out of the queue, remove its ready label.
+- Do not remove the label from an issue that a builder works on. The factory then stops that item.
+
+## Split an issue by hand
+
+1. Create the parts.
+2. Mark the original as blocked by each part.
+3. Remove the ready label from the original. If a builder works on it, the factory stops that item.
+4. If the work item of the original stopped, the Leader also ends that item.
+5. Close the original when its parts are done.
+
+Until then the campaign count includes the original and its parts.
+
+## When a blocker is done
+
+A blocker is **not** done while this factory has an unfinished work item for it on any team, also a stopped one. An
+issue that was closed as not planned or as a duplicate is not done either.
+
+When the factory delivered the blocker with a pull request, the merge must be in the branch that the waiting item starts
+from. For a blocker in another repository the merge itself is enough. A pull request of the factory with an unknown
+outcome also holds.
+
+In all other cases, an issue that was closed as completed is done. The factory does not close an issue again that
+someone reopened after the merge.
+
+## Why an item is held
+
+| Shown | Reason code | What to do |
+|---|---|---|
+| Waiting for #123 | `blocked` | Wait. The item starts when #123 is done. Retry or end a stopped work item of #123. |
+| #123 is merged, but not in `<branch>` | `merge_not_in_base` | Bring the merge into that branch, or change the link. |
+| The merge of #123 cannot be proven | `merge_unproven` | Look at its pull request on GitHub. If the work is there, remove the link. |
+| #123 was reopened | `blocker_reopened` | Close it as completed again, or remove the link. |
+| #123 was cancelled. Remove or replace the link | `blocker_cancelled` | Remove or replace the link. |
+| Blocked by an issue that cannot be read | `blocker_unknown` | Give the factory's GitHub credential access to it, or remove the link. |
+| The repository of #123 was renamed or moved, and its records cannot be matched yet | `repository_unresolved` | Check the factory's access to the repository, or remove or replace the link. |
+| Links not read | `links_unread` | Check the factory's GitHub credential and that GitHub answers. The factory asks again. |
+
+A text can end with more detail:
+
+- **no verified link between the issue and its pull request:** look at the pull request, as above.
+- **the factory could not read it on GitHub:** check the factory's GitHub credential and its access.
+- **the check needs more requests than one round allows:** wait. A later round asks again. If the text stays, look at
+  the pull request.
+
+The text names a blocker of another repository as `owner/name#123`. A reader who may not see that repository gets
+"Waiting for an issue in another repository".
+
+The older **waiting** mark on a work item follows the same rules as a link. Unlike a link, it also holds an item whose
+work has started.
+
+### Limits of renamed repositories
+
+- The factory cannot recognise a repository name that another repository took over before the upgrade.
+- A single issue that was transferred to another repository is a new issue there.
+- For a blocker that GitHub gives without a repository number, the factory can learn of a takeover up to one hour late.
+
+## What the factory asks GitHub for
+
+For each repository it reads:
+
+- the open issues with the ready label, and their "blocked by" links;
+- an issue by itself, when it waits and is not in that list, and again before the start;
+- the issue that a waiting mark names;
+- the head of the branch that work starts from;
+- the repository's number, to know it after a rename;
+- for a blocker with a pull request of the factory: that pull request, and whether its merge commit is in the branch.
+
+## Check before upgrading
+
+Before you upgrade from v4.6, see what v4.7 will hold. Run the command from the **new** version's source, before the new
+version starts, while the database is still the old one. That source needs its dependencies (`./scripts/install.sh`).
+
+```bash
+bash scripts/synth-city dependencies before-upgrade          # add --json for a program
+```
+
+The command only reads. It writes nothing to the database or to GitHub. It checks every configured repository, also one
+that is switched off.
+
+- Run it as the user of the factory, with the factory's settings.
+- It reads `backend/.env` of the source that it runs from, and the environment.
+- It does not see a value that only the factory's service holds. Set that value for the command.
+- It needs `GITHUB_TOKEN`. A repository that uses the GitHub App also needs `GITHUB_APP_ID` and
+  `GITHUB_APP_PRIVATE_KEY_PATH`.
+- If that source is not in the factory's folder, set `DATABASE_URL` to the factory's database, with its full path:
+  `sqlite+aiosqlite:////path/to/backend/synth_city.db`.
+
+For each repository it lists:
+
+- the issues that would be held, why, and whether they are waiting now;
+- the waiting marks, and what they will mean;
+- the items for which nobody can tell whether a builder received the work. v4.7 escalates them at its first start.
+
+The list follows the queue of the first poll. It includes a stopped item that the poll tries again. It leaves out a
+waiting item that the poll removes from the queue: its issue is closed, or lost its ready label before any builder
+received it. The answer is true for the moment of the check.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Complete. Nothing would be held. |
+| 1 | Complete. Some issues would be held. |
+| 2 | Not the whole answer: a reading failed, a credential is missing, or the database could not be read. |
+| 3 | Wrong arguments. |
