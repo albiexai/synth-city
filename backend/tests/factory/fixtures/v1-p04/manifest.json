@@ -16,6 +16,7 @@
   "changed_from_p01": [
     "mapping.json",
     "overview.json",
+    "protected-errors.json",
     "schema.json",
     "work-item.json",
     "work-items.json"

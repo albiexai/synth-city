@@ -317,7 +317,8 @@ async def test_contract_versions_manifest_hashes():
         assert manifest["reviewed_head"] == "7a032daf3147c03f0c030137973b292d05224bf6"
         assert manifest["p01_source_sha"] == "eb31749bcae8f456d6df6709273afd5921d094ad"
         assert manifest["changed_from_p01"] == [
-            "mapping.json", "overview.json", "schema.json", "work-item.json", "work-items.json",
+            "mapping.json", "overview.json", "protected-errors.json", "schema.json", "work-item.json",
+            "work-items.json",
         ]
         for name, digest in manifest["artifact_sha256"].items():
             actual = hashlib.sha256((directory / name).read_bytes()).hexdigest()
