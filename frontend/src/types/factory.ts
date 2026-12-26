@@ -927,6 +927,31 @@ export type ChainState = "delivered" | "under_way" | "ready" | "blocked" | "labe
 
 export type ChainIssue = { issue_number: number; title: string; url: string; state: ChainState };
 
+/** An issue with a place in the graph. */
+export type ChainStation = ChainIssue & {
+  states: ChainState[];
+  column: number;
+  lane: string;
+  row: number;
+  owner: string | null;
+  /** Ids of the outside blockers that hold this issue. */
+  outside: string[];
+  /** What it waits for, as this reader may see it. */
+  dependencies?: { blockers: { hidden: boolean; reason: string; text: string; url?: string }[] };
+};
+
+/** An undone blocker from outside the campaign. A hidden one names nothing. */
+export type ChainOutside = {
+  id: string;
+  hidden: boolean;
+  repository?: string;
+  issue_number?: number;
+  title?: string;
+  url?: string;
+  reason: string;
+  holds: number[];
+};
+
 export type ChainProblem = {
   reason: "cycle" | "links_unread" | "blocker_unknown" | "blocker_cancelled";
   text: string;
@@ -942,7 +967,11 @@ export type CampaignChainResponse = {
   note: CampaignNote | "not_recorded" | null;
   /** Null: nothing has been read, so the lists say nothing. */
   observed_at: string | null;
-  stations: ChainIssue[];
+  lanes: string[];
+  stations: ChainStation[];
+  /** From the blocker to the issue that waits. */
+  links: { from: number; to: number; longest: boolean }[];
+  outside: ChainOutside[];
   longest: { issue_numbers: number[]; length: number; incomplete: boolean };
   problems: ChainProblem[];
   unplaced: ChainIssue[];
