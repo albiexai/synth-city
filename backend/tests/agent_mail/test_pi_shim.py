@@ -1,11 +1,11 @@
 import asyncio
 import importlib.util
 import threading
-from contextlib import nullcontext
 from pathlib import Path
 
 import httpx
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests.auth_clients import anonymous, gated_app
 
@@ -184,7 +184,7 @@ def test_whoami_requests_share_the_registration_deadline(shim, monkeypatch):
 
 @pytest.fixture
 def gated(db):
-    with gated_app(lambda: nullcontext(db)) as app:
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
         yield app
 
 
