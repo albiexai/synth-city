@@ -94,7 +94,7 @@ Reads are not affected.
 
 ## Managed Supervisors and phone sessions
 
-- **Supervisor ownership.** A Supervisor actor can belong to a user. An owned actor acts only on the teams it is bound to and its owner directs, and it loses its binding when its owner loses the Director role. An admin-owned factory Supervisor covers the unbound teams that admin directs.
+- **Supervisor ownership.** A Supervisor actor can belong to a user. An owned actor acts only on the teams it is bound to and its owner directs, and it loses its binding when its owner loses the Director role. An admin's [default Supervisor](/guide/glossary) covers the unbound teams that the admin directs.
 - **Pane identity.** A managed Supervisor runs in the dedicated Supervisor tmux server, separate from the ordinary agent panes; in a Dedicated installation it runs under the agent account. It is identified per request by its recorded pane, so it has no separate Supervisor credential. Its Mail, writes, attachments and paste stay within its owner's teams, and each action also needs that action's own authorization.
 - **The Supervisor terminal.** `GET /api/v1/supervisor-sessions/{session_id}/terminal-ticket` issues a short-lived ticket for `WS /api/v1/supervisor-sessions/{session_id}/terminal`. The owner and the audited emergency key may type, one writer at a time, and each change of writer is audited. Admins and the Directors of every team the Supervisor serves may watch. When the authority behind a connection ends, the connection closes.
 - **Fenced legacy paths.** With sign-in on, the Agent Bridge routes below refuse a managed Supervisor's pane, also for the emergency key, with `403 supervisor_pane_fenced` or WebSocket close 4403.
