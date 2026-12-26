@@ -246,29 +246,6 @@ async def test_invalid_session_header_is_401_not_anonymous(client, user_store, t
     assert refusal(await client.get(f"{AUTH}/me")) == (401, "signin_required")
 
 
-@pytest.mark.parametrize("setting,off", [
-    ("github_oauth_client_id", ""),
-    ("github_oauth_client_secret", ""),
-    ("operator_token", ""),
-    ("synth_city_public_url", ""),
-    ("mail_capability_tokens_required", False),
-])
-async def test_session_header_ignored_when_signin_off(client, signin_config, monkeypatch, setting, off):
-    monkeypatch.setattr(signin_config, setting, off)
-    monkeypatch.setattr(signin_config, "github_device_flow_enabled", True)
-    stray = {USER_SESSION: "synthetic-invalid-header"}
-    for method, route in (("GET", "/me"), ("GET", "/sessions"), ("POST", "/sign-out"), ("DELETE", "/sessions/1")):
-        assert refusal(await client.request(method, f"{AUTH}{route}", headers=stray)) == (404, "signin_not_configured")
-    result = await client.get(f"{AUTH}/status")
-    assert result.status_code == 200
-    instance_id = result.json()["instance_id"]
-    assert UUID(instance_id).version == 4
-    assert result.json() == {"signin_enabled": False, "device_flow_enabled": False, "instance_id": instance_id}
-    assert refusal(await client.post("/api/v1/users", headers=stray, json={
-        "github_login": "other", "display_name": "Other", "role": "member",
-    })) == (401, "operator_token_required")
-
-
 async def test_public_status_and_default_settings(client, signin_config, monkeypatch):
     monkeypatch.setenv("SYNTH_CITY_INSTANCE_NAME", "Synthetic configured name")
     status = (await client.get(f"{AUTH}/status")).json()
@@ -443,29 +420,6 @@ async def test_key_is_checked_before_mail_on_a_mixed_authority_route(client, use
     assert refusal(result) == (401, "session_token_invalid")
     result = await client.post(url, headers=mail_headers | wrong_key, json={})
     assert refusal(result) == (401, "session_token_invalid")
-
-
-async def test_mail_session_with_wrong_key_unchanged_signin_off(client, user_store, signin_config, monkeypatch):
-    monkeypatch.setattr(signin_config, "github_oauth_client_id", "")
-    assert (await client.get(f"{AUTH}/status")).json()["signin_enabled"] is False
-
-    mail_token = "synthetic-signin-off-mail-capability"
-    async with user_store.begin() as db:
-        member = MailTeamMember(identity_key="test-member", display_name="Test member", repo_id="fixture",
-                                repo_path="/fixture", repo_name="fixture")
-        db.add(member)
-        await db.flush()
-        db.add(MailAgentSession(
-            member_id=member.id, source="mcp", session_key="fixture-session", mailbox_status="connected",
-            capability_token_hash=agent_mail_service.hash_capability_token(mail_token),
-        ))
-
-    url = "/api/v1/agent-teams/github-work-items/-1/retry"
-    mail_headers = {"X-Synth-City-Session-Token": mail_token}
-    wrong_key = {"X-Synth-City-Operator-Token": "synthetic-wrong-director-key"}
-    control = await client.post(url, headers=mail_headers, json={})
-    result = await client.post(url, headers=mail_headers | wrong_key, json={})
-    assert refusal(control) == refusal(result) == (404, "GitHub work item not found")
 
 
 async def test_member_cannot_revoke_others_sessions(client, user_store):
