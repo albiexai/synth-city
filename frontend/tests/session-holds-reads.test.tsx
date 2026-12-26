@@ -137,9 +137,9 @@ describe('the app-wide reads and the first /auth/status', () => {
     expect(reads()).not.toContain('projects')
   })
 
-  it('no read starts before the first status ends, and with sign-in off they start when it does', async () => {
+  it('no read starts before the first status ends, and after a failed one they start', async () => {
     let answer!: () => void
-    const pending = new Promise<{ body: unknown }>((resolve) => { answer = () => resolve({ body: { signin_enabled: false, device_flow_enabled: false } }) })
+    const pending = new Promise<{ status: number }>((resolve) => { answer = () => resolve({ status: 503 }) })
     fakeFetch(() => pending)
     renderProviders()
     await settle()
