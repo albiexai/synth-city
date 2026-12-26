@@ -14,6 +14,9 @@ from app.services.installation import upgrade_check as check
 
 OTHER_CHECK = "synth-city dependencies before-upgrade"
 RESULTS = {0: "READY for the upgrade.", 1: "NOT YET: something is in the way.", 2: "COULD NOT TELL."}
+GROUPS = ("In the way: what must end before the upgrade; the exit code is then 1. Need not stop: what goes on, or stays "
+          "stopped, after the upgrade, such as a stopped work item that holds no workspace and no unended scope "
+          "revision. Good to know: changes that block nothing.")
 
 
 async def _run(database: Path | None, env_file: Path | None) -> dict:
@@ -45,7 +48,7 @@ def _print_report(report: dict, code: int) -> None:
     print(f"Settings from the environment of this command: {names}. The others come from the settings file or are "
           "defaults. A setting that only the service has is not seen; run this command with the service's settings.")
     if report["unknown"]:
-        print("\nThese processes cannot be checked. Run this command as the user of the controller.")
+        print("\nThese cannot be checked. For a process, run this command as the user of the controller.")
         print("\n".join(f"  - {item}" for item in report["unknown"]))
     for title, part in (("In the way", "in_the_way"), ("Need not stop", "need_not_stop"),
                         ("Good to know", "told")):
@@ -56,7 +59,7 @@ def _print_report(report: dict, code: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = _Parser(prog="synth-city upgrade-check", description=__doc__)
+    parser = _Parser(prog="synth-city upgrade-check", description=__doc__, epilog=GROUPS)
     parser.add_argument("--json", action="store_true", help="Print the result as JSON.")
     parser.add_argument("--database", type=Path, metavar="PATH", help="The SQLite database of the v4.6 factory.")
     parser.add_argument("--env-file", type=Path, metavar="PATH", help="The .env file of the v4.6 factory.")

@@ -4897,9 +4897,9 @@ class GithubVerificationService:
             reason_code="failed_verification_attempt",
             source="github_verification_service._record_failed_verification_attempt")
         self._set_failure_note(item, note)
-        owner_to_wake = None
+        wake = None
         if not owner_notice_sent:
-            owner_to_wake = await github_dispatch_service.notify_owner(
+            wake = await github_dispatch_service.notify_owner(
                 db,
                 item,
                 subject=subject,
@@ -4922,8 +4922,8 @@ class GithubVerificationService:
             item.dispatch_status = retry_status
             item.updated_at = datetime.utcnow()
         await db.commit()
-        if owner_to_wake is not None:
-            await agent_mail_service.auto_nudge_members(db, {owner_to_wake})
+        if wake is not None:
+            await agent_mail_service.auto_nudge_members(db, {wake[0]}, message_ids=[wake[1]])
 
     def _head_sha(self, pull: dict) -> str | None:
         sha = (pull.get("head") or {}).get("sha")

@@ -41,6 +41,18 @@ SUPERVISOR = ("supervisor_sessions", dict(id=3, actor_id=9, owner_user_id=5, pre
                                           state="running", launch_mode="plain", created_at=T))
 MEMBER = ("mail_team_members", dict(id=6, identity_key="k", repo_id="r", repo_path="/r", repo_name="r",
                                     display_name="Loner", participant_kind="repo", created_at=T, updated_at=T))
+FLYING = (ITEM[0], ITEM[1] | {"dispatch_status": "dispatched"})
+WORKSPACE = ("github_workspaces", dict(id=1, scope_id=1, path="/w", kind="worktree", dispatchable=1, enabled=1,
+                                       leased_item_id=1, created_at=T, updated_at=T))
+REVISION = ("github_attempt_scope_revisions", dict(
+    id=1, work_item_id=1, dispatch_nonce="n", revision=1, owner_slot_id=1, owner_member_id=6, phase="implementation",
+    execution_target="workspace", summary="s", allowed_paths="[]", allowed_actions="[]", allowed_commands="[]",
+    prohibited_actions="[]", tool_fallbacks="{}", baseline_head_sha="a", baseline_tree_sha="b",
+    originating_escalation_reason="r", expected_workspace_id=1, expected_lease_token_hash="h", max_failed_heads=2,
+    failed_head_count=0, status="escalated", delivery_attempt_count=0, created_at=T))
+APPROVAL = ("github_approval_requests", dict(
+    id=1, work_item_id=1, request_kind="initial_plan", dispatch_nonce="n", approval_round=1, owner_member_id=6,
+    leader_member_id=6, request_fingerprint="f", status="pending", created_at=T))
 SESSION = ("mail_agent_sessions", dict(id=1, member_id=6, provider="p", source="s", session_key="k", wake_enabled=0,
                                        mailbox_status="connected", last_seen_at=T, created_at=T))
 
@@ -104,8 +116,8 @@ def test_a_clean_factory_is_ready_and_the_other_check_is_named(factory):
 
 
 BLOCKERS = [
-    ("work_items", [TEAM, SCOPE, ITEM], "o/r#77 (escalated)"),
-    ("work_items", [ITEM], "None/None#77 (escalated)"),  # its repository is gone
+    ("work_items", [TEAM, SCOPE, FLYING], "o/r#77 (dispatched)"),
+    ("work_items", [FLYING], "None/None#77 (dispatched)"),  # its repository is gone
     ("new_work", [row(TEAM, autonomy_enabled=1), row(SCOPE, enabled=1)], "team 1 (Alpha): o/r"),
     # No Mail session exists for this agent.
     ("team_agents", [TEAM, PANE], "team 1 (Alpha), process 4242"),
@@ -136,6 +148,84 @@ def test_each_row_is_in_the_way_only_without_sign_in(factory, name, rows, item):
 def test_finished_or_switched_off_is_not_in_the_way(factory, rows):
     code, report, _ = factory(*rows)
     assert (code, report["in_the_way"]) == (0, [])
+
+
+def stopped(**changes):
+    return row(ITEM, **changes)
+
+
+@pytest.mark.parametrize("rows, says", [
+    ([stopped()], 'You can still use "Retry" on its page.'),
+    ([stopped(attention_disposition='{"kind": "waiting"}')], 'You can still use "Retry" on its page.'),
+    ([stopped(attention_disposition='{"kind": "split"}')], "Its page offers no retry."),
+    ([stopped(pr_number=5)], "Its page offers no retry."),
+    ([stopped(), APPROVAL], "Its page offers no retry."),
+    ([stopped(active_scope_revision=1, dispatch_nonce="n"), row(REVISION, status="completed")],
+     "Its page offers no retry."),
+    ([stopped(dispatch_status="failed")], "It retries after a later update of its issue."),
+    ([stopped(dispatch_status="failed", pr_number=5)], "It does not retry by itself."),
+    ([stopped(retry_requested_at=T)], "A requested retry may run when the team resumes, if the item is still eligible."),
+])
+def test_a_stopped_item_that_holds_nothing_need_not_stop(factory, rows, says):
+    """#3193: it blocks nothing, and the line promises no retry that v4.6 refuses."""
+    code, report, text = factory(TEAM, SCOPE, *rows)
+    assert (code, report["in_the_way"], codes(report, "need_not_stop")) == (0, [], ["stopped_items"])
+    [line] = report["need_not_stop"][0]["items"]
+    assert line.startswith("o/r#77 (") and line.endswith(says) and line in text
+
+
+@pytest.mark.parametrize("rows, holds, action", [
+    ([stopped(), WORKSPACE], "holds a workspace.", 'Use "Force-release workspace" on its page.'),
+    ([stopped(active_scope_revision=1, dispatch_nonce="n"), REVISION], "holds an unended scope revision.",
+     "Ask the Leader to end it."),
+    ([stopped(dispatch_status="failed", active_scope_revision=1, dispatch_nonce="n"), WORKSPACE, REVISION],
+     "holds a workspace and an unended scope revision.",
+     'Ask the Leader to end the revision, and use "Force-release workspace" on its page.'),
+])
+def test_a_stopped_item_that_holds_something_is_in_the_way(factory, rows, holds, action):
+    code, report, _ = factory(TEAM, SCOPE, *rows)
+    assert (code, codes(report, "in_the_way"), report["need_not_stop"]) == (1, ["held_stopped_items"], [])
+    [line] = report["in_the_way"][0]["items"]
+    assert holds in line and line.endswith(action)
+    code, report, _ = factory(env=SIGN_IN)
+    assert (code, report["in_the_way"], codes(report, "need_not_stop")) == (0, [], ["held_stopped_items"])
+
+
+@pytest.mark.parametrize("rows, held", [
+    ([], []),
+    ([row(REVISION, status="completed")], []),  # the revision of an earlier attempt
+    ([WORKSPACE], ["held_stopped_items"]),
+])
+def test_a_stopped_item_whose_current_revision_cannot_be_found_is_2(factory, rows, held):
+    """#3193: what the check cannot read beats what it can, and the advice for what is held stays."""
+    item = stopped(active_scope_revision=1, dispatch_nonce="now")
+    code, report, _ = factory(TEAM, SCOPE, item, *rows)
+    assert (code, codes(report, "in_the_way"), codes(report, "need_not_stop")) == (2, held, [])
+    assert report["unknown"] == ["o/r#77 (escalated): scope revision 1 is not found"]
+    code, report, _ = factory(env=SIGN_IN)
+    assert (code, codes(report, "in_the_way"), codes(report, "need_not_stop")) == (2, [], held)
+
+
+def test_the_advice_for_work_in_flight_names_the_action_of_the_page(factory):
+    _, report, _ = factory(TEAM, SCOPE, FLYING)
+    assert '"Abandon work item"' in report["in_the_way"][0]["summary"]
+    assert "counts as stopped" in report["in_the_way"][0]["summary"]
+
+
+def test_the_start_of_the_new_version_leaves_stopped_items_as_they_were(factory):
+    factory(TEAM, SCOPE, stopped(), stopped(id=2, issue_number=78, dispatch_status="failed"))
+    read = "SELECT id, dispatch_status, retry_count, retry_requested_at, dispatch_nonce FROM github_work_items"
+    with sqlite3.connect(factory.database) as db:
+        before = db.execute(read).fetchall()
+    db.close()
+    home = factory.database.parent
+    start = "import asyncio, app.database as d; asyncio.run(d.init_db()); asyncio.run(d.engine.dispose())"
+    subprocess.run([sys.executable, "-B", "-c", start], cwd=home, check=True, capture_output=True, timeout=120,
+                   env={"HOME": str(home), "PATH": "", "PYTHONPATH": str(BACKEND),
+                        "DATABASE_URL": f"sqlite+aiosqlite:///{factory.database}"})
+    with sqlite3.connect(factory.database) as db:
+        assert db.execute(read).fetchall() == before and len(before) == 2
+    db.close()
 
 
 @pytest.mark.parametrize("value", ["false", "0", "no"])
@@ -265,7 +355,7 @@ def test_a_running_controllers_newest_rows_are_read(factory):
     writer = sqlite3.connect(factory.database)
     writer.execute("PRAGMA wal_autocheckpoint=0")
     try:
-        for table, values in (TEAM, SCOPE, ITEM):
+        for table, values in (TEAM, SCOPE, FLYING):
             writer.execute(f"INSERT INTO {table} ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
                            tuple(values.values()))
         writer.commit()
@@ -305,7 +395,7 @@ def test_a_running_controllers_newest_rows_are_read(factory):
 def test_a_database_that_v46_moved_is_not_judged_by_a_file_beside_it(
         factory, v461_schema, monkeypatch, capsys, address):
     run = factory.database.parent
-    factory(TEAM, SCOPE, ITEM)
+    factory(TEAM, SCOPE, FLYING)
     factory.database.rename(run / "claude_registry.db")
     (run / "factory.db").write_bytes(v461_schema)
     (run / "far/in").mkdir(parents=True)
