@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
+from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import TeamGithubScope
 from app.services.dependency_facts import RequestRoom, load_facts, prove, read_target
-from app.services.dependency_hold_service import load_waiting, release_held, store_decision
+from app.services.dependency_hold_service import WaitingItem, load_waiting, release_held, store_decision
 from app.services.dependency_rules import BaseTarget, evaluate
 from app.services.github_client import GithubClient
-from app.services.github_rate_limit_service import GithubRateLimited
+from app.services.github_rate_limit_service import GithubRateLimited, github_rate_limit_service
 from app.services.issue_links_service import IssueLinks, read_links, total_blocked_by
+from app.services.operations_health_service import operations_health_service
 from app.services.ready_list_service import ReadyList, absent_rows, read_ready_list
 from app.services.session_recovery import recover_session
 
@@ -41,8 +43,12 @@ class DependencyGate:
         a REST limit of GitHub raises.
         """
         repository = f"{scope.repo_owner}/{scope.repo_name}".lower()
+        waiting = await load_waiting(db, scope)  # this ends the transaction, so the finding has one of its own
+        # Before the requests: a REST limit ends the round, and the finding must open or close in this very poll.
+        await operations_health_service.record_unread_links(
+            scope.id, _unread(waiting, ready, links), _links_paused_until(client))
         # Links never hold a started item. When its issue was not read, nothing follows, also not that it may start.
-        waiting = [item for item in await load_waiting(db, scope)
+        waiting = [item for item in waiting
                    if not (item.started and ready.issue(item.issue_number) is None)]
         if not waiting:
             return
@@ -86,6 +92,26 @@ class DependencyGate:
                 raise
             except Exception as error:  # noqa: BLE001 - without a stored decision the item does not start
                 await _failed(db, f"The decision for issue {item.issue_number}", scope.id, error)
+
+
+def _unread(waiting: Collection[WaitingItem], ready: ReadyList, links: Mapping[int, IssueLinks]) -> set[int]:
+    """The waiting issues whose links this round tried to read and could not.
+
+    It does not ask for the links of an issue that lost its label, so such an issue is not one of them.
+    """
+    return {number for number in (item.issue_number for item in waiting)
+            if number in ready.unreadable
+            or number in ready.listed and (number not in links or links[number].status != "read")}
+
+
+def _links_paused_until(client: GithubClient) -> datetime | None:
+    """The end of a known GraphQL cooldown of the credential that reads the links."""
+    if isinstance(client, GithubClient):  # the client of the test instance sends nothing
+        try:
+            github_rate_limit_service.require_available(client._headers().get("Authorization"), resource="graphql")
+        except GithubRateLimited as limited:
+            return limited.retry_at
+    return None
 
 
 async def _failed(db: AsyncSession, what: str, scope_id: int, error: Exception) -> None:

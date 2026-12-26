@@ -6,7 +6,7 @@ has read both. What is not known holds with its own reason. It is never "no link
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Literal, get_args
@@ -175,6 +175,46 @@ def evaluate(
                                      reason == "merge_unproven" and known.link_unverified,
                                      known.unproven if reason in ("merge_unproven", "repository_unresolved") else None))
     return Evaluation(issue, target, started, links, mark_event_id, tuple(results), observed_at)
+
+
+def find_cycles(edges: Mapping[IssueKey, Collection[IssueKey]]) -> list[tuple[IssueKey, ...]]:
+    """The groups of issues that wait for each other, and each issue that blocks itself. ``edges``: issue to blockers.
+
+    Tarjan's strongly connected components with a path of its own: a long line of issues must not end the recursion.
+    """
+    order: dict[IssueKey, int] = {}
+    lowest: dict[IssueKey, int] = {}  # the first issue that this one can reach, by its place in the order
+    ungrouped: list[IssueKey] = []
+    path, cycles = [], []
+    for start in edges:
+        following = None if start in order else start
+        while following or path:
+            if following:
+                order[following] = lowest[following] = len(order)
+                ungrouped.append(following)
+                path.append((following, iter(edges.get(following, ()))))
+            issue, blockers = path[-1]
+            following = None
+            for blocker in blockers:
+                if blocker not in order:
+                    following = blocker
+                    break
+                if blocker in lowest:
+                    lowest[issue] = min(lowest[issue], order[blocker])
+            if following:
+                continue
+            path.pop()
+            reached = lowest[issue]
+            if path:
+                lowest[path[-1][0]] = min(lowest[path[-1][0]], reached)
+            if reached == order[issue]:
+                place = ungrouped.index(issue)
+                group, ungrouped[place:] = ungrouped[place:], []
+                for each in group:
+                    del lowest[each]  # a later issue that reaches this group is no part of it
+                if len(group) > 1 or issue in edges.get(issue, ()):
+                    cycles.append(tuple(sorted(group)))
+    return sorted(cycles)
 
 
 def to_json(evaluation: Evaluation) -> dict:
