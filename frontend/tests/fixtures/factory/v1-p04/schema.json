@@ -1606,6 +1606,19 @@
               "default": null,
               "title": "Pause Id"
             },
+            "reason": {
+              "anyOf": [
+                {
+                  "const": "plan_unacknowledged",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Reason"
+            },
             "recipient": {
               "anyOf": [
                 {

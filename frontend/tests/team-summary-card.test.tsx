@@ -109,6 +109,12 @@ const cases = [
     expects: ['Team idle on', 'Last recorded actor: Reviewer Ada', '#839'],
   },
   {
+    name: 'a team whose approved plan is not acknowledged',
+    data: summary({ attention: [{ code: 'owner_stalled', reason: 'plan_unacknowledged', recipient: 'Builder Ada',
+      work_item_id: 9, scope_id: 1, issue_number: 47 }] }),
+    expects: ['Owner stalled on', '#47', 'Builder Ada has not acknowledged the approved plan'],
+  },
+  {
     name: 'a team with an unanswered request',
     data: summary({ attention: [{ code: 'unanswered_request', request_id: 5, requester: 'L1', recipient: 'C1',
       unanswered_seconds: 1500 }] }),
