@@ -772,7 +772,7 @@ async def test_health_reports_remaining_github_quota_and_the_reset_on_exhaustion
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
         client = GithubClient(http=http)
         await client.list_ready_issues("o", "r", "ready")
-        assert set(await root_health()) == {"name", "version", "status", "read_admission"}
+        assert await root_health() == {"status": "running"}  # with sign-in, the public body says no more
         healthy = await health_check()
         assert healthy["github_rate_limit"]["remaining"] == 7
         assert healthy["status"] == "ok"
@@ -780,13 +780,14 @@ async def test_health_reports_remaining_github_quota_and_the_reset_on_exhaustion
         with pytest.raises(httpx.HTTPStatusError):
             await client.list_ready_issues("o", "r", "ready")
 
-    for body in (await root_health(), await health_check()):
-        assert body["health"] == "degraded"
-        assert body["reasons"] == ["github_rate_limited"]
-        assert body["open_findings"] == 0
-        assert body["github_rate_limit"]["remaining"] == 0
-        assert datetime.fromisoformat(body["github_rate_limit"]["retry_at"]).timestamp() == reset
-        assert "quota-test-health" not in str(body)
+    assert await root_health() == {"status": "running"}
+    body = await health_check()
+    assert body["health"] == "degraded"
+    assert body["reasons"] == ["github_rate_limited"]
+    assert body["open_findings"] == 0
+    assert body["github_rate_limit"]["remaining"] == 0
+    assert datetime.fromisoformat(body["github_rate_limit"]["retry_at"]).timestamp() == reset
+    assert "quota-test-health" not in str(body)
 
     seeded = await _seed(ops)
     async with ops.maker() as db:
@@ -810,8 +811,8 @@ async def test_health_is_degraded_with_reason_codes_while_a_finding_is_open_and_
     seeded = await _seed(ops)
     healthy = await health_check()
     assert healthy["status"] == "ok" and healthy["health"] == "ok" and healthy["reasons"] == []
-    # The root liveness body also reports the effective factory read limits.
-    assert set(await root_health()) == {"name", "version", "status", "read_admission"}
+    # The health body also reports the effective factory read limits.
+    assert {"name", "version", "read_admission"} <= set(healthy)
 
     await ops.service.record_poll_failure("o", "r", RuntimeError("x"))
     await ops.service.record_admissions(seeded.scope_id, {9})
@@ -821,9 +822,7 @@ async def test_health_is_degraded_with_reason_codes_while_a_finding_is_open_and_
     assert degraded["status"] == "ok"  # the deploy gate reads status; it must not change
     assert degraded["health"] == "degraded" and degraded["reasons"] == [ADMISSION_MISSING, POLL_ROLLED_BACK]
     assert degraded["open_findings"] == 2
-    root = await root_health()
-    assert root["status"] == "running" and root["health"] == "degraded" and root["reasons"] == degraded["reasons"]
-    assert root["open_findings"] == 2
+    assert await root_health() == {"status": "running"}  # the findings need a signed-in caller
 
     await ops.service.record_poll_success("o", "r")
     assert (await health_check())["reasons"] == [ADMISSION_MISSING]
@@ -835,10 +834,11 @@ async def test_health_still_answers_when_the_findings_cannot_be_read(ops, monkey
         raise RuntimeError("database is gone")
 
     monkeypatch.setattr(ops_module.operations_health_service, "_session", broken)
-    for body in (await health_check(), await root_health()):
-        assert body["status"] in {"ok", "running"}  # the status values never change
-        assert body["health"] == "degraded"
-        assert body["reasons"] == ["findings_unreadable"] and body["open_findings"] is None
+    body = await health_check()
+    assert body["status"] == "ok"  # the status values never change
+    assert body["health"] == "degraded"
+    assert body["reasons"] == ["findings_unreadable"] and body["open_findings"] is None
+    assert await root_health() == {"status": "running"}
 
 
 @pytest.mark.invariant
@@ -851,9 +851,10 @@ async def test_an_initialized_database_that_lost_the_findings_table_is_unreadabl
     assert (await ops.service.health())["health"] == "degraded"
     async with ops.engine.begin() as connection:
         await connection.execute(text("DROP TABLE operations_findings"))
-    for body in (await ops.service.health(), await health_check(), await root_health()):
+    for body in (await ops.service.health(), await health_check()):
         assert body["health"] == "degraded" and body["reasons"] == ["findings_unreadable"]
         assert body["open_findings"] is None
+    assert await root_health() == {"status": "running"}
 
 
 @pytest.mark.invariant
@@ -869,8 +870,9 @@ async def test_any_application_table_without_the_findings_table_is_unreadable_no
     async with engine.begin() as connection:
         await connection.run_sync(lambda sync: [Base.metadata.tables[name].create(sync) for name in present])
     monkeypatch.setattr(ops_module.operations_health_service, "_session", async_sessionmaker(engine, expire_on_commit=False))
-    for body in (await health_check(), await root_health()):
-        assert body["health"] == "degraded" and body["reasons"] == ["findings_unreadable"]
+    body = await health_check()
+    assert body["health"] == "degraded" and body["reasons"] == ["findings_unreadable"]
+    assert await root_health() == {"status": "running"}
     await engine.dispose()
 
 
@@ -894,7 +896,8 @@ async def test_a_store_that_does_not_exist_yet_is_not_a_finding_and_keeps_the_ex
     monkeypatch.setattr(ops_module.operations_health_service, "_session", async_sessionmaker(engine, expire_on_commit=False))
     body = await health_check()
     assert body["health"] == "ok" and body["reasons"] == [] and body["open_findings"] == 0
-    assert set(await root_health()) == {"name", "version", "status", "read_admission"}
+    assert set(body) == {"status", "health", "reasons", "open_findings", "name", "version", "read_admission"}
+    assert await root_health() == {"status": "running"}
     await engine.dispose()
 
 

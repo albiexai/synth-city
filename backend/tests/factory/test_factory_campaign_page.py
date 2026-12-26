@@ -4,13 +4,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import OperationalError
 
 from tests.agent_teams.first_snapshot import freeze_snapshot
+from tests.auth_clients import anonymous, director
 from app.api.v1 import campaigns as campaigns_api
 from app.api.v1 import factory as factory_api
 from app.config import settings
+from app.main import app
 from app.models.database import (
     AgentTeamLaunch, Campaign, CampaignSnapshot, FactoryContextKey, GithubHeadReview, GithubWorkItem, TeamGithubScope,
 )
@@ -51,6 +54,12 @@ def _recorded(campaign):
         decision_waits=_s("decision_waits", 23), decision_wait_seconds=_s("decision_wait_seconds", 24480),
         rate_limited_time=_s("rate_limited_seconds", 0), agent_errors=_s("agent_errors", 1))
     return _snapshot(campaign, ci=ci, friction=friction)
+
+
+@pytest_asyncio.fixture
+async def team_director(db, world, client):
+    async with director(app, db, world.team) as caller:
+        yield caller
 
 
 async def _rows(db):
@@ -159,31 +168,28 @@ async def test_recompute_requires_the_director_key(db, world, client, monkeypatc
     campaign = await _campaign(db, world)
     await _finish(db, campaign, _snapshot(campaign).model_dump(mode="json"))
     headers = {"X-Synth-City-Operator-Token": key} if key is not None else {}
-    refused = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute", headers=headers)
+    async with anonymous(app) as nobody:
+        refused = await nobody.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute", headers=headers)
     assert refused.status_code == 401
     assert (await _rows(db))[0] == 1
 
 
-async def test_recompute_rejects_an_active_campaign(db, world, client, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+async def test_recompute_rejects_an_active_campaign(db, world, client, team_director, monkeypatch):
     campaign = await _campaign(db, world)
-    refused = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute",
-                                headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    refused = await team_director.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute")
     assert refused.status_code == 409
     assert refused.json()["detail"] == "campaign_snapshot_not_frozen"
     assert (await _rows(db))[0] == 0
 
 
-async def test_recompute_appends_a_version_and_keeps_the_frozen_lessons(db, world, client, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+async def test_recompute_appends_a_version_and_keeps_the_frozen_lessons(db, world, client, team_director, monkeypatch):
     campaign = await _campaign(db, world)
     lessons = snapshots.CampaignLessons(changes=[], change_coverage="full", timing_coverage="unavailable",
                                         timing_unknown_reasons=[], unacted_suggestions=[], views=[])
     original = _snapshot(campaign, lessons=lessons).model_dump(mode="json")
     await _finish(db, campaign, original)
     monkeypatch.setattr(snapshots, "_build", AsyncMock(return_value=_recorded(campaign)))
-    result = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute",
-                               headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    result = await team_director.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute")
     assert result.status_code == 204
     versions = (await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign.id)
                                 .order_by(CampaignSnapshot.version))).all()
@@ -195,8 +201,7 @@ async def test_recompute_appends_a_version_and_keeps_the_frozen_lessons(db, worl
 
 
 @pytest.mark.parametrize("prior_recompute", [False, True])
-async def test_recompute_uses_version_ones_cutoff_after_finish(db, world, client, monkeypatch, prior_recompute):
-    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+async def test_recompute_uses_version_ones_cutoff_after_finish(db, world, client, team_director, monkeypatch, prior_recompute):
     campaign = await _campaign(db, world)
     github = FakeGithub(labelled={"a1": [_issue("a1", 1, "closed"), _issue("a1", 2)]})
     monkeypatch.setattr(campaigns_api, "github_client", github)
@@ -215,8 +220,7 @@ async def test_recompute_uses_version_ones_cutoff_after_finish(db, world, client
         wider = await snapshots.recompute(db, campaign, github, actor=actor, as_of=campaign.finished_at)
         assert wider.as_of == campaign.finished_at and wider.item_time.items == 2
 
-    result = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute",
-                               headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    result = await team_director.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute")
     assert result.status_code == 204, result.text
     body = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
     assert body["snapshot_version"] == (3 if prior_recompute else 2)
@@ -228,8 +232,7 @@ async def test_recompute_uses_version_ones_cutoff_after_finish(db, world, client
 
 
 @pytest.mark.parametrize("historical_read", ["matching", "unfiltered", "different_merge_time"])
-async def test_recompute_uses_excluded_lines_in_size_and_item_time_for_v44(db, world, client, monkeypatch, historical_read):
-    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+async def test_recompute_uses_excluded_lines_in_size_and_item_time_for_v44(db, world, client, team_director, monkeypatch, historical_read):
     campaign = await campaigns.start(db, world.team, "milestone:v4.4", started_at=START,
                                      actor={"actor_kind": "operator"})
     original = _snapshot(campaign).model_dump(mode="json")
@@ -292,8 +295,7 @@ async def test_recompute_uses_excluded_lines_in_size_and_item_time_for_v44(db, w
     github.get_attribute_blob = AsyncMock(side_effect=lambda owner, repo, sha: blobs[sha])
     monkeypatch.setattr(campaigns_api, "github_client", github)
 
-    result = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute",
-                               headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    result = await team_director.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute")
     assert result.status_code == 204, result.text
     data = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
     assert data["snapshot_version"] == 2 and data["snapshot"]["as_of"] == original["as_of"]
@@ -311,8 +313,7 @@ async def test_recompute_uses_excluded_lines_in_size_and_item_time_for_v44(db, w
 
 
 @pytest.mark.parametrize("recorded_cause", [None, "Missing boundary case"])
-async def test_recompute_adds_review_rounds_by_size_without_moving_the_cutoff(db, world, client, monkeypatch, recorded_cause):
-    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+async def test_recompute_adds_review_rounds_by_size_without_moving_the_cutoff(db, world, client, team_director, monkeypatch, recorded_cause):
     campaign = await _campaign(db, world)
     original = _snapshot(campaign).model_dump(mode="json")
     assert "reviews" not in original
@@ -352,8 +353,7 @@ async def test_recompute_adds_review_rounds_by_size_without_moving_the_cutoff(db
             )
 
     await _finish(db, campaign, original)
-    result = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute",
-                               headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    result = await team_director.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute")
     assert result.status_code == 204, result.text
     data = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
     assert data["snapshot_version"] == 2 and data["snapshot"]["as_of"] == original["as_of"]
@@ -451,8 +451,7 @@ async def test_review_rounds_are_unavailable_when_all_members_are_unknown(unstab
 
 
 @pytest.mark.parametrize("cutoff", [None, "unreadable"])
-async def test_recompute_needs_a_readable_original_cutoff(db, world, client, monkeypatch, cutoff):
-    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+async def test_recompute_needs_a_readable_original_cutoff(db, world, client, team_director, monkeypatch, cutoff):
     campaign = await _campaign(db, world)
     original = _snapshot(campaign).model_dump(mode="json")
     original.pop("as_of")
@@ -462,8 +461,7 @@ async def test_recompute_needs_a_readable_original_cutoff(db, world, client, mon
     github = FakeGithub()
     monkeypatch.setattr(campaigns_api, "github_client", github)
 
-    result = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute",
-                               headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    result = await team_director.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute")
     assert result.status_code == 409 and result.json()["detail"] == "campaign_snapshot_cutoff_unavailable"
     assert (await _rows(db))[0] == 1 and not getattr(github, "read", [])
 
