@@ -51,6 +51,7 @@ POLL_ROLLED_BACK = "poll_rolled_back"
 TEAM_SUMMARY_OVERLOAD = "team_summary_overload"
 CAMPAIGN_FINISH_POLL_FAILED = "campaign_finish_poll_failed"
 ASSIGNED_MEMBER_CANNOT_WAKE = "assigned_member_cannot_wake"
+DEPENDENCY_LINKS_UNREADABLE = "dependency_links_unreadable"
 INSTALLATION_CHECK_FAILED = "installation_check_failed"
 INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
 RECOVERY_MERGE_PARENT_MISMATCH = "recovery_merge_parent_mismatch"
@@ -58,8 +59,8 @@ REPOSITORY_RENAMED = "repository_renamed"
 SUPERVISOR_NOTICE_UNCOVERED = "supervisor_notice_uncovered"
 TWO_SUPERVISORS = "two_supervisors"
 WORKSPACE_PROVISION_FAILED = "workspace_provision_failed"
-KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, INSTALLATION_CHECK_FAILED,
-         ITEM_SKIPPED, POLL_ROLLED_BACK, RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED,
+KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, DEPENDENCY_LINKS_UNREADABLE,
+         INSTALLATION_CHECK_FAILED, ITEM_SKIPPED, POLL_ROLLED_BACK, RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED,
          SUPERVISOR_NOTICE_UNCOVERED, TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE,
          WORKSPACE_PROVISION_FAILED)
 
@@ -68,6 +69,7 @@ KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FA
 VERIFYING_AFTER_MERGE_MINUTES = 15  # an item still 'verifying' this long after GitHub reports its PR merged
 SKIPPED_POLLS = 5                   # verification skipped the same item this many polls in a row
 MISSING_ADMISSION_POLLS = 3         # a labeled ready issue had no work item for this many polls in a row
+UNREAD_LINK_POLLS = 5               # a scope had unreadable issue links this many polls in a row
 SWEEP_LIMIT = 8                     # PR reads per poll for the merged check
 NOTICE_SUBJECT = "Operations finding"
 _NAME_TAKEN = "another repository has also had that name"
@@ -170,6 +172,7 @@ class OperationsHealthService:
         # finding, never invent one.
         self._skips: dict[tuple[int, int], int] = {}      # (scope id, work item id) -> polls in a row
         self._missing: dict[tuple[int, int], int] = {}    # (scope id, issue number) -> polls in a row
+        self._unread_links: dict[int, int] = {}           # scope id -> polls in a row
         self._assigned_unwakeable_since: dict[int, dict[int, float]] = {}
         self._wake_clock = monotonic
         self._summary_windows: dict[int, _SummaryFailureWindow] = {}
@@ -459,6 +462,35 @@ class OperationsHealthService:
                         await self._resolve(db, [finding])
         except Exception:
             self._failed("admission record")
+
+    # ---- detector: links that stay unreadable ----------------------------------------------------------
+
+    async def record_unread_links(self, scope_id: int, unread: Set[int], paused_until: datetime | None) -> None:
+        """Called once in each poll that evaluates the scope, with the waiting issues whose links it could not read.
+
+        It opens the finding in the fifth poll in a row, and closes it in the first poll that reads all.
+        """
+        if unread:
+            self._unread_links[scope_id] = self._unread_links.get(scope_id, 0) + 1
+        else:
+            self._unread_links.pop(scope_id, None)
+        subject = f"scope:{scope_id}"
+        try:
+            async with self._session() as db:
+                findings = await self._open_findings(db, DEPENDENCY_LINKS_UNREADABLE, subject=subject)
+                if not unread:
+                    await self._resolve(db, findings)
+                elif findings or self._unread_links[scope_id] >= UNREAD_LINK_POLLS:
+                    named = ", ".join(f"#{number}" for number in sorted(unread)[:10])
+                    more = f" and {len(unread) - 10} more" if len(unread) > 10 else ""
+                    pause = (f" GitHub's GraphQL limit stops the reading until {paused_until:%Y-%m-%d %H:%M} UTC."
+                             if paused_until else "")
+                    await self._open(
+                        db, kind=DEPENDENCY_LINKS_UNREADABLE, subject=subject, scope_id=scope_id,
+                        detail=(f"The \"blocked by\" links of waiting issues in scope {scope_id} could not be read for "
+                                f"at least {UNREAD_LINK_POLLS} polls in a row: {named}{more}.{pause}"))
+        except Exception:
+            self._failed("unread links record")
 
     async def record_assigned_mail_wakes(self, scope_id: int, interval_seconds: int) -> None:
         """Observe assigned owners and current reviewers without sending a wake."""

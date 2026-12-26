@@ -88,7 +88,7 @@ LEGACY_SYSTEM_SUBJECTS = {
 }
 LEGACY_SYSTEM_SUBJECT_PATTERN = re.compile(
     r"(?:Autonomous dispatch|Continuation progress check|Recovery proposal requested|"
-    r"Release needed|Ack needed|Unread dispatch brief|Progress check|Blocker merged|Observation pause): issue #[0-9]+"
+    r"Release needed|Release retrying|Ack needed|Unread dispatch brief|Progress check|Blocker merged|Observation pause): issue #[0-9]+"
     r"|GitHub dispatch handoff: work item [0-9]+"
     r"|Owner turn completed: inspect remaining issue #[0-9]+"
     r"|Approved continuation revision [0-9]+ for work item [0-9]+"

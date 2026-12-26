@@ -742,7 +742,8 @@ async def overview(db, filters):
         db, [scope for scope, team in scopes], provider=filters.provider, now=now)
     return wire.OverviewResponse(generated_at=now, filters=filters, counts=selected_counts,
         automation=wire.AutomationSummary(runtime=runtime.public, **automation),
-        reminder_attention=reminders["rows"], reminder_attention_complete=reminders["complete"])
+        reminder_attention=reminders["rows"], reminder_attention_complete=reminders["complete"],
+        release_retries=reminders["retries"])
 
 
 def _board_rank(sort: str):

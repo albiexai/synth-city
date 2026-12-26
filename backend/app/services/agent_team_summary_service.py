@@ -831,7 +831,7 @@ class AgentTeamSummaryService:
             coverage_complete=complete, coverage_reason=coverage, hold_code=published_hold, attention=attention,
             human_actions=human_actions,
             required_ci_unreadable=unreadable, reminder_attention=reminders["rows"],
-            reminder_attention_complete=reminders["complete"],
+            reminder_attention_complete=reminders["complete"], release_retries=reminders["retries"],
             supervisor_source=supervisor_source, supervisor_observation=supervisor,
             waiting_input=waiting_input if not changed else None,
             remaining_work=remaining, next_actors=[actor for actor in _ACTORS if actor in actors],
@@ -919,6 +919,8 @@ class AgentTeamSummaryService:
                                        if visible(row.scope_id, row.work_item_id)],
             "reminder_attention": [row for row in result.reminder_attention
                                    if visible(row.scope_id, row.work_item_id, row.owner_slot_id)],
+            "release_retries": [row for row in result.release_retries
+                                if visible(row.scope_id, row.work_item_id, row.owner_slot_id)],
             "coverage_reason": coverage,
         }
         if result.waiting_input is not None:
