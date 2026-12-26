@@ -135,3 +135,44 @@ received it. The answer is true for the moment of the check.
 | 1 | Complete. Some issues would be held. |
 | 2 | Not the whole answer: a reading failed, a credential is missing, or the database could not be read. |
 | 3 | Wrong arguments. |
+
+## Check before going back
+
+v4.6.1 ignores links. It starts every issue that has the ready label, also one that v4.7 holds. Before you go back from
+v4.7 to v4.6.1, clear what is left. Run the command from the source of **v4.7**, on the database of v4.7:
+
+```bash
+bash scripts/synth-city dependencies before-downgrade        # add --json for a program
+```
+
+It needs the same settings and credentials as the check before upgrading. It reads the complete list of ready issues and
+their links again, for every configured repository. It does not rely on what the factory stored.
+
+1. **Pause new dispatch** for every team that is on. Leave a team or a repository that is off as it is.
+2. Run the check. Do the step that it names for each issue.
+3. Right before you stop the controller, run the check again, with dispatch still paused. Go on only at exit code 0.
+4. Stop the controller and go back. See [Rolling back](/guide/upgrades-and-backups#rolling-back-a-v4-x-upgrade).
+5. The pause stays in the database. When you are ready, resume dispatch in v4.6.1.
+
+| What is left | Kind | What to do |
+|---|---|---|
+| A ready issue that v4.7 holds, with or without a work item | `held` | Remove its ready label. |
+| An item that has not started, and its issue is closed or not ready any more | `withdraw` | Team on and paused: wait for the next poll. Off: run the command with `--withdraw`. |
+| An item with a prepared start or workspace that no builder received | `prepared` | Remove its ready label. Then as for `withdraw`. This also releases the workspace. |
+| An item whose work has started, that waits again with an old **waiting** mark. v4.6.1 takes the marked issue for done. | `mark` | Clear the mark, but only if the work can start safely. Or bring the merge into the branch. Otherwise keep dispatch paused after going back. |
+| Work under way, or a start without a result | `under_way` | Let it finish, or stop it. |
+
+A stopped item needs nothing.
+
+`--withdraw` is the only option that writes. It first withdraws the items of kind `withdraw`, and those of kind
+`prepared` whose ready label is gone. It does so only in a repository that is off or whose team is paused. Then the check
+runs.
+
+A repository that is off must stay off until its list is empty. The check says so.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Complete. Nothing is left to do. |
+| 1 | Complete. The list shows what is left. |
+| 2 | **Not safe.** A reading failed or was incomplete, or a team that is on is not paused. |
+| 3 | Wrong arguments. |

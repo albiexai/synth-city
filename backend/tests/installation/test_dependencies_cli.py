@@ -5,24 +5,28 @@ GitHub is a fake that has only reading methods.
 import asyncio
 from datetime import datetime
 import hashlib
+import io
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+import tarfile
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from app import upgrade_bootstrap as upgrade
 from app.cli import dependencies as cli
 from app.config import settings
-from app.models.database import AgentTeamPreset
+from app.models.database import AgentTeamPreset, GithubWorkItem, TeamGithubScope
 from app.services.github_client import GithubClientResponseError
 from tests.agent_teams.test_dependency_poll import (  # noqa: F401 - the fixtures of the gated poll
-    ISSUES, JANUARY, READY, host_has_enough_memory, no_discovered_panes, reason, store, team,
+    ISSUES, JANUARY, MARK, READY, host_has_enough_memory, no_discovered_panes, reason, store, team,
 )
 from tests.upgrade.test_upgrade_check import ITEM, SCOPE, TEAM, row, v461_schema  # noqa: F401 - a fixture
-from tests.upgrade.v461_fixture import BACKEND
+from tests.upgrade.v461_fixture import BACKEND, V461_SOURCE_SHA
 
 OTHER_TEAM = row(TEAM, id=2, name="Beta", autonomy_enabled=1)
 OTHER_SCOPE = row(SCOPE, id=2, preset_id=2, repo_name="s", repo_path="/s", enabled=1)
@@ -290,3 +294,203 @@ def test_a_fresh_process_changes_no_file(v461_schema, tmp_path, old_file, code, 
     assert result.returncode == code, result.stderr[-2000:]
     assert words in result.stdout
     assert files() == before
+
+
+@pytest.fixture
+def back(team, tmp_path, monkeypatch, capsys):  # noqa: F811
+    """run(*options) of before-downgrade: the exit code, and what is left as {issue: kind}. The team is paused or off."""
+    monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{tmp_path}/names.db")
+    monkeypatch.setattr(settings, "github_token", "fake-token")
+
+    async def run(*options):
+        team.github.db = None
+        code = await asyncio.to_thread(cli.main, ["before-downgrade", "--json", *options], client=team.github.client)
+        run.report = json.loads(capsys.readouterr().out)
+        [entry] = run.report["repositories"]
+        run.problems = entry["problems"]
+        return code, {item["issue"]: item["kind"] for item in entry["left"]}
+
+    async def set_state(state):
+        await team.change(AgentTeamPreset, team.ids.preset, dispatch_paused=state == "paused",
+                          autonomy_enabled=state != "team off", leader_slot_id=None if state == "team off" else team.ids.leader)
+        await team.change(TeamGithubScope, team.ids.scope, enabled=state != "repository off")
+
+    async def seen_state():
+        async with team.store() as db:
+            preset, scope = await db.get(AgentTeamPreset, team.ids.preset), await db.get(TeamGithubScope, team.ids.scope)
+            return preset.autonomy_enabled, preset.dispatch_paused, scope.enabled
+
+    run.set_state, run.seen_state = set_state, seen_state
+    return run
+
+
+def label_off(github, number):
+    github.listed.pop(number, None)
+    github.answers[f"{ISSUES}/{number}"] = github.issue(number, labels=())
+
+
+@pytest.mark.parametrize("state", ["paused", "repository off"])
+@pytest.mark.parametrize("kind", ["held", "prepared", "mark", "under_way", "stopped"])
+@pytest.mark.asyncio
+async def test_each_leftover_has_its_way_out(team, back, kind, state):  # noqa: F811
+    github = team.github
+    await back.set_state(state)
+    github.listed = {1: [github.blocker(40)] if kind == "held" else []}
+    if kind == "prepared":
+        await team.reserve(1)
+        await team.change(GithubWorkItem, 1, unstarted_attempt=1)
+    else:
+        item = await team.add(1, **{
+            "held": {}, "under_way": {"dispatch_status": "dispatched", "dispatch_nonce": "n"},  # a claim without a brief
+            "mark": {"first_brief_at": JANUARY, "attention_disposition": MARK},
+            "stopped": {"dispatch_status": "escalated", "github_updated_at": datetime(2027, 1, 1)}}[kind])
+    if kind == "mark":  # delivered and reopened: done for v4.6.1, which looks only at the status of the item
+        await team.add(5, dispatch_status="completed")
+        github.answers[f"{ISSUES}/5"] = {**github.issue(5), "state_reason": "reopened"}
+
+    assert await back() == ((0, {}) if kind == "stopped" else (1, {1: kind})), back.problems
+
+    if kind in ("held", "prepared"):
+        label_off(github, 1)
+        assert await back() == (1, {1: "withdraw" if kind == "held" else "prepared"})
+        if state == "paused":
+            await team.poll()
+        else:
+            assert await back("--withdraw") == (0, {})
+        assert (await team.seen())[1].dispatch_status == "cancelled"
+    elif kind == "mark":
+        await team.change(GithubWorkItem, item, attention_disposition=None)
+    elif kind == "under_way":
+        await team.change(GithubWorkItem, item, dispatch_status="merged")
+    assert await back() == (0, {})
+
+
+@pytest.mark.asyncio
+async def test_ready_issue_without_an_item_and_without_a_stored_hold_is_found(team, back):  # noqa: F811
+    await back.set_state("paused")
+    team.github.listed = {1: [team.github.blocker(40)], 2: []}
+    assert await back() == (1, {1: "held"}) and await team.seen() == {}
+
+
+@pytest.mark.parametrize("state", ["repository off", "team off"])
+@pytest.mark.asyncio
+async def test_disabled_repository_and_team_without_a_leader_can_finish(team, back, state, capsys):  # noqa: F811
+    await back.set_state(state)
+    before = await back.seen_state()
+    team.github.listed = {1: [team.github.blocker(40)]}
+    await team.add(1)
+    rows = await team.seen()
+    assert await back() == (1, {1: "held"})
+    assert await asyncio.to_thread(cli.main, ["before-downgrade"], client=team.github.client) == 1
+    text = capsys.readouterr().out
+    assert "LEFT #1 (held): " in text and "Take its ready label off. Then run this command with --withdraw." in text
+    assert "Keep it switched off until its list is empty." in text
+    label_off(team.github, 1)
+    assert await back() == (1, {1: "withdraw"}) and await team.seen() == rows  # without the option nothing is written
+    assert await back("--withdraw") == (0, {})
+    assert await back.seen_state() == before
+
+
+@pytest.mark.parametrize("fault, words", [("list", "ConnectError"), ("links", "links of #1"), ("absent", "issue #2")])
+@pytest.mark.asyncio
+async def test_incomplete_reading_is_never_safe(team, back, fault, words):  # noqa: F811
+    await back.set_state("paused")
+    failure = httpx.Response(502, json={})
+    team.github.listed = {1: [team.github.blocker(40)]}
+    if fault == "list":
+        team.github.during[ISSUES] = AsyncMock(side_effect=httpx.ConnectError("no answer"))
+    elif fault == "links":
+        team.github.links_failure = failure
+    else:
+        await team.add(2)
+        team.github.answers[f"{ISSUES}/2"] = failure
+    assert (await back())[0] == 2
+    assert len(back.problems) == 1 and words in back.problems[0]
+
+
+@pytest.mark.asyncio
+async def test_unpaused_team_is_refused(team, back):  # noqa: F811
+    await back.set_state("on")
+    await team.add(1)
+    label_off(team.github, 1)
+    rows = await team.seen()
+    assert (await back())[0] == (await back("--withdraw"))[0] == 2
+    assert "not paused" in back.problems[0] and await team.seen() == rows
+
+
+@pytest.mark.parametrize("options", [(), ("--withdraw",)], ids=["check", "withdraw"])
+@pytest.mark.asyncio
+async def test_team_that_is_resumed_meanwhile_is_refused(team, back, options):  # noqa: F811
+    await back.set_state("paused")
+    await team.add(1)
+    label_off(team.github, 1)
+    rows = await team.seen()
+    team.github.during[f"{ISSUES}/1"] = lambda: back.set_state("on")
+    assert (await back(*options))[0] == 2
+    assert await team.seen() == rows
+
+
+@pytest.mark.asyncio
+async def test_label_that_came_back_is_found_by_the_second_run(team, back):  # noqa: F811
+    await back.set_state("repository off")
+    await team.add(1)
+    label_off(team.github, 1)
+    assert await back("--withdraw") == (0, {})
+    team.github.listed = {1: [team.github.blocker(40)]}
+    assert await back() == (1, {1: "held"})
+
+
+def test_withdraw_belongs_to_the_way_back():
+    assert cli.main(["before-upgrade", "--withdraw"]) == 3
+
+
+_V461 = """
+import asyncio
+from sqlalchemy import select
+from app.database import AsyncSessionLocal, engine, init_db
+from app.models.database import AgentTeamPreset, GithubWorkItem
+
+
+async def main():
+    await init_db()
+    async with AsyncSessionLocal() as db:
+        item = await db.scalar(select(GithubWorkItem))
+        item.status_note = "written by v4.6.1"
+        db.add(GithubWorkItem(scope_id=item.scope_id, issue_number=78, issue_title="t", issue_url="u",
+                              github_updated_at=item.github_updated_at))
+        await db.commit()
+        assert (await db.scalar(select(AgentTeamPreset))).dispatch_paused is True
+    await engine.dispose()
+
+
+asyncio.run(main())
+"""
+
+
+def test_a_v461_controller_opens_the_upgraded_database(v461_schema, tmp_path):  # noqa: F811
+    database, old = tmp_path / "synth_city.db", tmp_path / "old"
+    database.write_bytes(v461_schema)
+
+    def run(source, script):
+        subprocess.run([sys.executable, "-B", "-c", script], cwd=tmp_path, check=True, capture_output=True, timeout=120,
+                       env={"HOME": str(tmp_path), "PATH": "", "PYTHONPATH": str(source)})
+
+    run(BACKEND, "import asyncio, app.database as d; asyncio.run(d.init_db()); asyncio.run(d.engine.dispose())")
+    with sqlite3.connect(database) as db:
+        for table, values in (row(TEAM, dispatch_paused=1), SCOPE, ITEM):
+            db.execute(f"INSERT INTO {table} ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
+                       tuple(values.values()))
+        assert "first_brief_at" in {column[1] for column in db.execute("PRAGMA table_info(github_work_items)")}
+    db.close()
+    archive = subprocess.check_output(["git", "archive", V461_SOURCE_SHA, "backend/app", "backend/mcp_shim"],
+                                      cwd=BACKEND.parent)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+        bundle.extractall(old, filter="data")
+
+    run(old / "backend", _V461)
+
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT issue_number, status_note FROM github_work_items ORDER BY id").fetchall() == [
+            (77, "written by v4.6.1"), (78, None)]
+        assert db.execute("SELECT dispatch_paused FROM agent_team_presets").fetchall() == [(1,)]
+    db.close()

@@ -12,7 +12,7 @@ Teams retains saved rosters (**Members** tab) and autonomy controls (**Autonomy*
 
 The **Autonomy** tab links to each watched repository's settings page (`/repositories/<scope_id>` via **Manage ›**) and provides team-level operational controls:
 
-- **Autonomy toggle & dispatch pause:** turning team autonomy on or off controls polling across all enabled scopes. **Pause new dispatch** / **Resume new dispatch** pauses new work-item assignments (requiring a recorded reason) while active reviews, checks, and automatic merges continue.
+- **Autonomy toggle & dispatch pause:** turning team autonomy on or off controls polling across all enabled scopes. **Pause new dispatch** / **Resume new dispatch** pauses new work-item assignments (requiring a recorded reason) while active reviews, checks, and automatic merges continue. Pause it before you go back to v4.6.1. See [Check before going back](/guide/dependencies#check-before-going-back).
 - **Backlog coordination & queued handoffs:** per watched repository, displays Leader coordination policy/assessments when enabled and any queued Agent Mail handoffs waiting on team members.
 - **Repository setup & limits:** GitHub polling uses host access separately from operator authorization; GitHub App dispatch settings alone do not authenticate polling. Repository setup checks access and labels without creating records or labels. New teams start with automation off; new repository scopes start disabled. Explicit Leader changes require operator authority, a disabled team, and a quiescent team.
 
