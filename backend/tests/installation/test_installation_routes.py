@@ -1,25 +1,40 @@
-"""The IH-3 routes preserve the current operator boundary."""
+"""The IH-3 routes: an admin reads the checks and the settings, and starts a refresh. Nobody else does."""
 import json
 from datetime import UTC, datetime
 
-import httpx
 import pytest
+import pytest_asyncio
 
 from app.config import Settings, settings
-from app.database import get_db
-from app.main import app
 from app.services.installation import engine, runner as runner_module
-from tests.agent_teams.test_github_verification_service import db  # noqa: F401
+from tests.auth_clients import EMERGENCY_KEY, admin, anonymous, gated_app, member
+from tests.users.test_users_api import refusal, user_store  # noqa: F401
 
 
 PATH = "/api/v1/installation/checks"
 SETTINGS_PATH = "/api/v1/installation/settings"
-OPERATOR_HEADER = {"X-Synth-City-Operator-Token": "operator-fixture"}
+
+
+@pytest_asyncio.fixture
+async def gated(user_store):  # noqa: F811
+    with gated_app(user_store) as app:
+        yield app
+
+
+@pytest_asyncio.fixture
+async def factory_admin(gated, user_store):  # noqa: F811
+    async with user_store() as db, admin(gated, db) as caller:
+        yield caller
+
+
+async def assert_only_an_admin(app, store, method, path):
+    async with store() as db, member(app, db) as person, anonymous(app) as nobody:
+        assert refusal(await person.request(method, path)) == (403, "admin_required")
+        assert refusal(await nobody.request(method, path)) == (401, "signin_required")
 
 
 @pytest.mark.asyncio
-async def test_installation_checks_read_needs_key_when_configured(monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "operator-fixture")
+async def test_installation_checks_read_needs_an_admin(gated, factory_admin, user_store, monkeypatch):  # noqa: F811
     now = datetime.now(UTC)
     cache = engine.CheckCache(60, now)
     cache.store([engine.CheckResult(
@@ -27,42 +42,25 @@ async def test_installation_checks_read_needs_key_when_configured(monkeypatch):
         summary="fixture evidence", evidence={}, fix=None, checked_at=now,
     )], now)
     monkeypatch.setattr(engine, "check_cache", cache)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        denied = await client.get(PATH)
-        assert denied.status_code == 401
-        assert denied.json() == {"detail": "operator_token_required"}
-        allowed = await client.get(PATH, headers=OPERATOR_HEADER)
-        assert allowed.status_code == 200
-        assert [row["id"] for row in allowed.json()["results"]] == ["fixture"]
+    await assert_only_an_admin(gated, user_store, "GET", PATH)
+    allowed = await factory_admin.get(PATH)
+    assert allowed.status_code == 200
+    assert [row["id"] for row in allowed.json()["results"]] == ["fixture"]
 
 
 @pytest.mark.asyncio
-async def test_refresh_open_without_key(monkeypatch, db):
+async def test_refresh_needs_an_admin(gated, factory_admin, user_store, monkeypatch):  # noqa: F811
     called = []
-
-    async def fixture_db():
-        yield db
 
     async def refresh():
         called.append(True)
         return []
 
-    monkeypatch.setitem(app.dependency_overrides, get_db, fixture_db)
     monkeypatch.setattr(runner_module.installation_runner, "refresh", refresh)
-    monkeypatch.setattr(settings, "operator_token", "")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        keyless = await client.post(f"{PATH}/refresh")
-        assert keyless.status_code == 200
-        assert called == [True]
-
-        monkeypatch.setattr(settings, "operator_token", "operator-fixture")
-        denied = await client.post(f"{PATH}/refresh")
-        assert denied.status_code == 401
-        assert denied.json() == {"detail": "operator_token_required"}
-        assert called == [True]
-        allowed = await client.post(f"{PATH}/refresh", headers=OPERATOR_HEADER)
-        assert allowed.status_code == 200
-        assert called == [True, True]
+    await assert_only_an_admin(gated, user_store, "POST", f"{PATH}/refresh")
+    assert called == []
+    assert (await factory_admin.post(f"{PATH}/refresh")).status_code == 200
+    assert called == [True]
 
 
 def _result(check_id, state, severity="required", subject=None):
@@ -73,8 +71,7 @@ def _result(check_id, state, severity="required", subject=None):
 
 
 @pytest.mark.asyncio
-async def test_checks_response_has_the_h2_shape_and_counts(monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "")
+async def test_checks_response_has_the_h2_shape_and_counts(factory_admin, monkeypatch):
     now = datetime.now(UTC)
     cache = engine.CheckCache(60, now)
     cache.store([
@@ -83,8 +80,7 @@ async def test_checks_response_has_the_h2_shape_and_counts(monkeypatch):
     ], now)
     monkeypatch.setattr(engine, "check_cache", cache)
     monkeypatch.setattr(runner_module.installation_runner, "layout", None)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        body = (await client.get(PATH)).json()
+    body = (await factory_admin.get(PATH)).json()
     assert {"mode", "layout", "cache_state", "checked_at", "interval_seconds", "counts", "results"} <= body.keys()
     assert body["cache_state"] == "fresh" and body["interval_seconds"] == settings.installation_check_interval_seconds
     assert set(body["layout"]) == {"source", "path", "errors"}
@@ -94,26 +90,21 @@ async def test_checks_response_has_the_h2_shape_and_counts(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_installation_settings_read_needs_key_when_configured(monkeypatch, tmp_path):
+async def test_installation_settings_read_needs_an_admin(
+    gated, factory_admin, user_store, monkeypatch, tmp_path,  # noqa: F811
+):
     monkeypatch.setitem(Settings.model_config, "env_file", str(tmp_path / ".env"))
-    monkeypatch.setattr(settings, "operator_token", "operator-fixture")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        denied = await client.get(SETTINGS_PATH)
-        assert denied.status_code == 401
-        assert denied.json() == {"detail": "operator_token_required"}
-        allowed = await client.get(SETTINGS_PATH, headers=OPERATOR_HEADER)
-        assert allowed.status_code == 200
-        assert "operator-fixture" not in allowed.text
-        rows = {row["name"]: row for row in allowed.json()["rows"]}
-        assert rows["operator_token"]["is_set"] and rows["operator_token"]["value"] is None
-        assert allowed.json()["dotenv"] == "missing"
+    monkeypatch.setattr(settings, "operator_token", EMERGENCY_KEY)
+    await assert_only_an_admin(gated, user_store, "GET", SETTINGS_PATH)
+    allowed = await factory_admin.get(SETTINGS_PATH)
+    assert allowed.status_code == 200
+    assert EMERGENCY_KEY not in allowed.text
+    rows = {row["name"]: row for row in allowed.json()["rows"]}
+    assert rows["operator_token"]["is_set"] and rows["operator_token"]["value"] is None
+    assert allowed.json()["dotenv"] == "missing"
 
-        # A value the controller would refuse is reported by field name only, with no restart advice.
-        (tmp_path / ".env").write_text("port=oops-value-1234\n")
-        refused = (await client.get(SETTINGS_PATH, headers=OPERATOR_HEADER)).json()
-        assert refused["dotenv"] == "invalid" and refused["invalid_fields"] == ["port"] and refused["restart_needed"] == 0
-        assert "oops-value-1234" not in json.dumps(refused)
-
-        monkeypatch.setattr(settings, "operator_token", "")
-        keyless = await client.get(SETTINGS_PATH)
-        assert keyless.status_code == 200
+    # A value the controller would refuse is reported by field name only, with no restart advice.
+    (tmp_path / ".env").write_text("port=oops-value-1234\n")
+    refused = (await factory_admin.get(SETTINGS_PATH)).json()
+    assert refused["dotenv"] == "invalid" and refused["invalid_fields"] == ["port"] and refused["restart_needed"] == 0
+    assert "oops-value-1234" not in json.dumps(refused)
