@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base, get_db
@@ -60,6 +60,25 @@ async def app_client(db):
         with patch.dict(app.dependency_overrides, {get_db: the_test_session}):
             async with anonymous(app) as caller:
                 yield caller
+
+
+@asynccontextmanager
+async def session_on_file(folder):
+    """A database file, so that each session has its own connection, as in production (#3244, #3252).
+
+    For tests with an ordinary wake. It starts a task that opens a session of its own two seconds later. On one shared
+    in-memory connection, the end of that session rolls back what a slow test is just writing.
+    """
+    engine = create_async_engine(f"sqlite+aiosqlite:///{folder / 'mail.db'}")
+    # The file is thrown away, so nothing waits for the disk.
+    event.listen(engine.sync_engine, "connect", lambda connection, _: connection.execute("PRAGMA synchronous=OFF"))
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            yield session
+    finally:
+        await engine.dispose()
 
 
 @pytest_asyncio.fixture

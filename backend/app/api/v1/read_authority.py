@@ -5,13 +5,15 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Literal, cast
 
-from fastapi import Header, HTTPException, Request, Response
+from fastapi import Depends, Header, HTTPException, Request, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import HTTPConnection
 from starlette.routing import Route
 
-from app.api.v1.deps import mail_session, operator_write_context, require_operator
+from app.api.v1.deps import (
+    mail_session, operator_write_context, require_mail_session_or_operator, require_operator,
+)
 from app.api.v1.route_authority import ROUTE_AUTHORITY, TargetKind
 from app.config import settings
 from app.database import get_db
@@ -34,7 +36,8 @@ class ActorReadIdentity:
 ReadIdentity = Principal | MailAgentSession | ActorReadIdentity | Literal["emergency_key"]
 
 # Each shim read either has an existing subject check, filters its collection
-# in the handler, or names a resource whose team can be checked here.
+# in the handler, or names a resource whose team can be checked here. The
+# approval history is no shim read. It is here for the same team check.
 _SHIM_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
     "/agent-bridge/token": (("pane", "target"),),
     "/agent-mail/agent/inbox": (),
@@ -43,6 +46,7 @@ _SHIM_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
     "/agent-teams/campaign-design-reviews": (),
     "/agent-teams/github-pull-summaries/{scope_id}/{pull_number}": (("scope", "scope_id"),),
     "/agent-teams/github-scopes/{scope_id}/coordination-request": (("scope", "scope_id"),),
+    "/agent-teams/github-work-items/{item_id}/approval-requests": (("work_item", "item_id"),),
     "/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace/context": (("work_item", "item_id"),),
     "/agent-teams/github-work-items/{item_id}/remaining-work-context": (("work_item", "item_id"),),
     "/agent-teams/github-work-items/{item_id}/review-binding": (("work_item", "item_id"),),
@@ -260,7 +264,6 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         *_SHIM_READ_TARGETS,
         "/agent-mail/authentication-status",
         "/agent-mail/messages",
-        "/agent-teams/github-work-items/{item_id}/approval-requests",
         "/external/agent-mail/actors/me",
         "/external/agent-mail/members",
         "/external/agent-mail/requests/{message_id}/status",
@@ -346,6 +349,26 @@ async def require_user_or_legacy_operator(
     if isinstance(identity, ActorReadIdentity) and is_supervisor_read(request):
         return identity
     raise HTTPException(401, detail="signin_required")
+
+
+async def require_agent_or_user(
+    request: Request,
+    x_synth_city_session_token: str | None = Header(default=None),
+    x_synth_city_operator_token: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> ReadIdentity | None:
+    """The person, agent or operator key that the read gate checked, or the old check with sign-in off. (#3250)
+
+    A Supervisor passes only with a read that the gate admitted from SUPERVISOR_READS.
+    """
+    if not signin_enabled():
+        return await require_mail_session_or_operator(
+            x_synth_city_session_token, x_synth_city_operator_token, db, request,
+        )
+    identity = read_identity(request)
+    if identity is None or (isinstance(identity, ActorReadIdentity) and not is_supervisor_read(request)):
+        raise HTTPException(401, detail="signin_required")
+    return identity
 
 
 async def _authenticate_read(

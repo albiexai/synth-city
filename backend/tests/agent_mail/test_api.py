@@ -2,6 +2,8 @@
 import inspect
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -9,10 +11,9 @@ import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 from sqlalchemy import func, select, update
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.sql.dml import Update
 
-from app.database import Base
 from app.main import app, spa_not_found_exception_handler
 from app.config import Settings, settings
 from app.models.database import (
@@ -51,10 +52,16 @@ from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_plan_refusal_service import MAX_REFUSALS_PER_ATTEMPT, current_plan_refusal_id
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from app.utils import peer_process
-from tests.agent_mail.conftest import app_client, seat
+from tests.agent_mail.conftest import app_client, seat, session_on_file
 from tests.auth_clients import admin as signed_in_admin
 from tests.auth_clients import director as signed_in_director
 from tests.auth_clients import member as signed_in_member
+
+
+@pytest_asyncio.fixture
+async def db(tmp_path):
+    async with session_on_file(tmp_path) as session:
+        yield session
 
 
 @pytest_asyncio.fixture
@@ -3480,15 +3487,10 @@ async def auth_client(db, monkeypatch):
 
 @asynccontextmanager
 async def _fresh_db():
-    """A database of its own, as the conftest ``db`` fixture makes one, for one variant of a folded test."""
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    try:
-        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+    """A database of its own, as the ``db`` fixture makes one, for one variant of a folded test."""
+    with TemporaryDirectory() as folder:
+        async with session_on_file(Path(folder)) as session:
             yield session
-    finally:
-        await engine.dispose()
 
 
 @asynccontextmanager

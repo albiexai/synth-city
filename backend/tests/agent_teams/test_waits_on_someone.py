@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from tests.agent_teams.open_waits import unended_decision_waits
-from app.models.database import FactoryAuditEvent, MailExternalActor, MailMessage
+from app.models.database import AgentTeamPreset, FactoryAuditEvent, MailExternalActor, MailMessage
 from app.models.schemas import ExternalAgentMailContextRequest, MailMessageCreate
 from app.services import decision_wait_service as waits
 from app.services.agent_mail_service import agent_mail_service
@@ -89,6 +89,8 @@ async def test_an_external_actors_request_is_asked_by_that_actor_and_its_acknowl
     actor = MailExternalActor(actor_key="retro-supervisor", display_name="Supervisor", kind="external_tool",
                               token_hash="synthetic-hash")
     db.add(actor)
+    await db.flush()
+    (await db.get(AgentTeamPreset, members[0].team_preset_id)).supervisor_actor_id = actor.id
     await db.commit()
     sent = await external_agent_mail_service.send_context_request(db, actor, ExternalAgentMailContextRequest(
         recipient_member_id=members[0].id, body_markdown="Status?"))

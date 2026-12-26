@@ -35,7 +35,14 @@ from app.services.user_bootstrap import bootstrap_user_id
 from app.services.user_sessions import USER_SESSION_HEADER, create_session, revoke_session
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
+from tests.agent_mail.conftest import session_on_file
 from tests.auth_clients import admin as as_admin, agent, anonymous, director, gated_app, member as as_member
+
+
+@pytest_asyncio.fixture
+async def db(tmp_path):
+    async with session_on_file(tmp_path) as session:
+        yield session
 
 
 @pytest_asyncio.fixture

@@ -8,15 +8,14 @@ import pytest_asyncio
 from sqlalchemy import func, select
 
 from app import main
-from app.api.v1.installation import read_installation_checks
-from app.api.v1.operations import list_operations_findings
-from app.api.v1.router import health_check
+from app.api.v1.operations import OperationsFindingsResponse
 from app.config import settings
 from app.models.database import MailMessage
 from app.services.installation import engine, layout as layout_module, readiness
 from app.services.installation import runner as runner_module
 from app.services.installation.layout import InstallationLayout, LayoutResult
 from app.services.operations_health_service import operations_health_service
+from tests.auth_clients import admin, anonymous, gated_app, member
 from tests.test_operations_health import ops  # noqa: F401
 from tests.test_test_instance import startup_calls  # noqa: F401
 
@@ -66,14 +65,30 @@ async def installation_health(ops, monkeypatch, tmp_path):
     return scenario, installation
 
 
-async def _public_health(ops):
-    root, api = await main.health(), await health_check()
-    async with ops.maker() as db:
-        findings = await list_operations_findings(limit=20, db=db)
-    assert root["status"] == "running"
-    assert api["status"] == "ok"
-    assert root.get("reasons", []) == api["reasons"] == findings.reasons
-    return findings
+async def _health(ops):
+    """What a member reads. Without signing in, ``/health`` tells only that the factory runs."""
+    with gated_app(ops.maker) as app:
+        async with ops.maker() as db, member(app, db) as person, anonymous(app) as nobody:
+            root = await nobody.get("/health")
+            api = await person.get("/api/v1/health")
+            findings = await person.get("/api/v1/health/findings", params={"limit": 20})
+    assert (root.status_code, api.status_code, findings.status_code) == (200, 200, 200)
+    assert root.json()["status"] == "running"
+    assert root.json().keys() == {"status"} | ({"test_instance"} if settings.test_instance else set())
+    result = OperationsFindingsResponse.model_validate(findings.json())
+    assert api.json()["status"] == "ok"
+    assert (api.json()["health"], api.json()["reasons"]) == (result.health, result.reasons)
+    return result
+
+
+async def _installation_check(ops):
+    """The one check result that an admin reads."""
+    with gated_app(ops.maker) as app:
+        async with ops.maker() as db, admin(app, db) as caller:
+            response = await caller.get("/api/v1/installation/checks")
+    assert response.status_code == 200
+    [result] = response.json()["results"]
+    return result
 
 
 @pytest.mark.asyncio
@@ -82,7 +97,7 @@ async def test_failed_required_check_degrades_health_and_opens_unscoped_finding(
     await runner.refresh()
     await runner.refresh()
 
-    result = await _public_health(ops)
+    result = await _health(ops)
     assert result.health == "degraded"
     assert result.reasons == ["installation_check_failed"]
     [finding] = result.findings
@@ -99,7 +114,7 @@ async def test_health_keeps_failed_check_when_finding_cannot_be_written(ops, ins
     scenario, runner = installation_health
     scenario.state = "pass"
     await runner.refresh()
-    assert (await _public_health(ops)).health == "ok"
+    assert (await _health(ops)).health == "ok"
 
     async def unavailable(*_args, **_kwargs):
         raise OSError("fixture finding store is read-only")
@@ -108,14 +123,14 @@ async def test_health_keeps_failed_check_when_finding_cannot_be_written(ops, ins
         patch.setattr(operations_health_service, "_open", unavailable)
         scenario.state = "fail"
         await runner.refresh()
-        result = await _public_health(ops)
+        result = await _health(ops)
         assert result.health == "degraded"
         assert result.reasons == ["installation_check_failed"]
         assert result.open_findings == 0
         assert result.findings == []
 
     await runner.refresh()
-    result = await _public_health(ops)
+    result = await _health(ops)
     assert result.reasons == ["installation_check_failed"]
     assert result.open_findings == 1
     assert [row.status for row in result.findings] == ["open"]
@@ -128,7 +143,7 @@ async def test_passing_again_resolves_finding(ops, installation_health, state):
     await runner.refresh()
     scenario.state = state
     await runner.refresh()
-    result = await _public_health(ops)
+    result = await _health(ops)
     assert result.health == "ok"
     assert result.reasons == []
     [finding] = result.findings
@@ -146,7 +161,7 @@ async def test_outcome_outside_required_failure_resolves_finding(ops, installati
 
     scenario.state, scenario.severity, scenario.observation = state, severity, observation
     await runner.refresh()
-    result = await _public_health(ops)
+    result = await _health(ops)
     assert result.health == "ok"
     assert result.reasons == []
     assert [row.status for row in result.findings] == ["resolved"]
@@ -159,9 +174,9 @@ async def test_not_measurable_result_degrades_only_after_cache_expires(ops, inst
     scenario.observation = {"observation": "not_measurable"}
     await runner.refresh()
 
-    assert (await _public_health(ops)).health == "ok"
+    assert (await _health(ops)).health == "ok"
     scenario.now += timedelta(seconds=121)
-    assert (await _public_health(ops)).reasons == ["installation_checks_unknown"]
+    assert (await _health(ops)).reasons == ["installation_checks_unknown"]
 
 
 @pytest.mark.asyncio
@@ -173,7 +188,7 @@ async def test_unknown_evidence_keeps_the_last_confirmed_finding(ops, installati
     scenario.subject = subject
     await runner.refresh()
 
-    result = await _public_health(ops)
+    result = await _health(ops)
     assert result.health == "degraded"
     assert result.reasons == ["installation_check_failed", "installation_checks_unknown"]
     [finding] = result.findings
@@ -188,7 +203,7 @@ async def test_stale_cache_degrades_health_as_unknown(ops, installation_health, 
     await runner.refresh()
     if state == "pass":
         scenario.now += timedelta(seconds=121)
-    result = await _public_health(ops)
+    result = await _health(ops)
     assert result.health == "degraded"
     assert result.reasons == ["installation_checks_unknown"]
     assert result.findings == []
@@ -206,25 +221,25 @@ async def test_failed_refresh_only_invalidates_evidence_for_a_changed_layout(ops
     scenario.error = RuntimeError("fixture check failure")
     assert await runner.refresh() is None
 
-    [result] = (await read_installation_checks())["results"]
+    result = await _installation_check(ops)
     advisory = readiness.cached_readiness(7, now=scenario.now)
     ready_label = [row["state"] for row in advisory["would_block"] if row["code"] == "scope.ready_label"]
     if changed:
-        assert result.state == "unknown"
-        assert result.evidence == {} and result.fix is None
+        assert result["state"] == "unknown"
+        assert result["evidence"] == {} and result["fix"] is None
         assert advisory["cache_state"] == "stale"
         assert ready_label == ["unknown"]
-        assert (await _public_health(ops)).reasons == ["installation_checks_unknown"]
+        assert (await _health(ops)).reasons == ["installation_checks_unknown"]
     else:
-        assert result.state == "pass"
+        assert result["state"] == "pass"
         assert advisory["cache_state"] == "fresh"
         assert ready_label == []
-        assert (await _public_health(ops)).reasons == []
+        assert (await _health(ops)).reasons == []
 
     scenario.error = None
     await runner.refresh()
-    [result] = (await read_installation_checks())["results"]
-    assert result.state == "pass"
+    result = await _installation_check(ops)
+    assert result["state"] == "pass"
     assert readiness.cached_readiness(7, now=scenario.now)["cache_state"] == "fresh"
 
 
@@ -241,10 +256,10 @@ async def test_never_populated_cache_is_unknown(ops, installation_health, caplog
         elif failure == "default-layout":
             scenario.default_layout.touch()
     assert await runner.refresh() is None
-    assert (await _public_health(ops)).reasons == []
+    assert (await _health(ops)).reasons == []
     scenario.now += timedelta(seconds=120)
     expected = [] if failure == "derived-layout" else ["installation_checks_unknown"]
-    assert (await _public_health(ops)).reasons == expected
+    assert (await _health(ops)).reasons == expected
     assert "private-bootstrap-fixture" not in caplog.text
 
 
@@ -253,13 +268,13 @@ async def test_never_populated_cache_is_unknown(ops, installation_health, caplog
 async def test_derived_layout_never_affects_health(ops, installation_health, monkeypatch, test_instance):
     scenario, runner = installation_health
     await runner.refresh()
-    assert (await _public_health(ops)).reasons == ["installation_check_failed"]
+    assert (await _health(ops)).reasons == ["installation_check_failed"]
     if test_instance:
         monkeypatch.setattr(settings, "test_instance", True)
     else:
         scenario.source = "derived"
         await runner.refresh()
-    result = await _public_health(ops)
+    result = await _health(ops)
     assert result.health == "ok"
     assert result.reasons == []
     assert not result.findings
