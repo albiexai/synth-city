@@ -64,7 +64,7 @@ func replacing(t *testing.T, dir string) *run {
 // typed waits for the hidden prompt and types the text, in one piece.
 func (r *run) typed(text string) {
 	r.t.Helper()
-	r.until("hidden prompt", func() bool { return strings.Contains(r.text(), "New connector token") && !r.echoes() })
+	r.until("hidden prompt", func() bool { return strings.Contains(r.text(), "token (hidden)") && !r.echoes() })
 	if _, err := r.master.WriteString(text); err != nil {
 		r.t.Fatal(err)
 	}
