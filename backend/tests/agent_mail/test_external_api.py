@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import sqlite3
 from datetime import datetime, timedelta
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import httpx
@@ -14,7 +15,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
-from app.database import Base, configure_sqlite_connection, get_db
+from app.database import Base, configure_sqlite_connection
 from app.main import app
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, GithubWorkItem, MailAgentSession,
@@ -29,23 +30,21 @@ from app.services.external_agent_mail_service import (
 )
 from app.services.github_client import GithubUserProfile
 from app.services.principal import Principal
+from app.services.supervisor_caller import SESSION_HEADER
 from app.services.user_bootstrap import bootstrap_user_id
-from app.services.user_sessions import USER_SESSION_HEADER, create_session, revoke_session, revoke_user_sessions
+from app.services.user_sessions import USER_SESSION_HEADER, create_session, revoke_session
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
+from tests.auth_clients import agent, anonymous, director, gated_app
 
 
 @pytest_asyncio.fixture
 async def client(db, monkeypatch):
+    # The app and the test share one session, as the tests read rows back. Each request names its own caller.
     monkeypatch.setattr(settings, "operator_token", "test-director-key")
-    async def _override():
-        yield db
-
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c
-    app.dependency_overrides.clear()
+    with gated_app(lambda: nullcontext(db)) as gated:
+        async with anonymous(gated) as caller:
+            yield caller
 
 
 @pytest.fixture(autouse=True)
@@ -84,6 +83,18 @@ async def _actor_token(client, key="openclaw", name="OpenClaw", *, kind="externa
     return body["token"], body["actor"]
 
 
+async def _sender_token(db, *recipients, key="openclaw", name="OpenClaw"):
+    """An actor of the least person who may send to these members: the Director of their team."""
+    team = AgentTeamPreset(name=f"{name} senders")
+    db.add(team)
+    await db.flush()
+    for recipient in recipients:
+        recipient.team_preset_id = team.id
+    await db.commit()
+    async with director(app, db, team.id) as caller:
+        return await _actor_token(caller, key, name, headers={})
+
+
 def _auth(token):
     return {"Authorization": f"Bearer {token}"}
 
@@ -94,6 +105,7 @@ DIRECTOR_HEADERS = {"X-Synth-City-Operator-Token": "test-director-key"}
 
 
 async def _bind_roster_actor(client, preset_id, actor_id):
+    # The actor is unowned, and only the emergency key binds an unowned actor.
     response = await client.put(
         f"/api/v1/agent-teams/presets/{preset_id}/supervisor",
         headers=DIRECTOR_HEADERS,
@@ -102,10 +114,9 @@ async def _bind_roster_actor(client, preset_id, actor_id):
     assert response.status_code == 200
 
 
-@pytest_asyncio.fixture(params=[True], ids=["sign-in-on"])
-async def tool_mail_world(request, client, db, monkeypatch):
-    signin = request.param
-    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if signin else "")
+@pytest_asyncio.fixture
+async def tool_mail_world(client, db, monkeypatch):
+    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client")
     monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
     monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -137,7 +148,6 @@ async def tool_mail_world(request, client, db, monkeypatch):
     return SimpleNamespace(
         team_ids=(first.id, second.id), member_ids=[member.id for member in members],
         empty_item_ids=[item.id for item in items], headers=_auth(token), actor_id=actor["id"],
-        signin=signin,
     )
 
 
@@ -272,23 +282,22 @@ async def test_external_actor_credential_lifecycle_and_audit(client, db):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_actor_credential_writes_require_director(client, db, monkeypatch):
+async def test_actor_credential_writes_require_director(client, db):
     old, actor = await _actor_token(client)
     path = f"{ACTORS_PATH}/{actor['id']}"
-    member = await _member(db, "repo-actor-rotation", "actor-rotation")
-    session_token = "synthetic-mail-session"
-    db.add(MailAgentSession(member_id=member.id, provider="codex-cli", source="mcp",
-        session_key="mcp:actor-rotation", cwd=member.repo_path, mailbox_status="connected",
-        capability_token_hash=agent_mail_service.hash_capability_token(session_token)))
+    team = AgentTeamPreset(name="Actor rotation team")
+    db.add(team)
+    await db.flush()
+    slot = AgentTeamSlot(preset_id=team.id, position=0, display_name="Rotator", provider="codex-cli",
+                         repo_id="repo-actor-rotation", repo_path="/tmp/r", repo_name="actor-rotation")
+    db.add(slot)
     await db.commit()
     endpoints = [(f"{path}/{action}", None) for action in ("revoke", "rotate", "restore")]
     endpoints.append((ACTORS_PATH, {"actor_key": actor["actor_key"], "display_name": "Changed"}))
-    for endpoint, payload in endpoints:
-        assert (await client.post(endpoint, json=payload)).status_code == 401
-        mail = await client.post(endpoint, json=payload, headers={
-            **DIRECTOR_HEADERS, "X-Synth-City-Session-Token": session_token,
-        })
-        assert mail.status_code == 403
+    async with agent(app, db, slot_id=slot.id) as mate:
+        for endpoint, payload in endpoints:
+            assert (await client.post(endpoint, json=payload)).status_code == 401
+            assert (await mate.post(endpoint, json=payload, headers=DIRECTOR_HEADERS)).status_code == 403
     assert (await client.get(f"{ACTORS_PATH}/me", headers=_auth(old))).status_code == 200
 
 
@@ -302,15 +311,10 @@ async def concurrent_actor_client(tmp_path, monkeypatch):
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
 
-        async def override():
-            async with sessions() as session:
-                yield session
-
-        app.dependency_overrides[get_db] = override
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            yield client, sessions
+        with gated_app(sessions) as gated:
+            async with anonymous(gated) as client:
+                yield client, sessions
     finally:
-        app.dependency_overrides.pop(get_db, None)
         await engine.dispose()
 
 
@@ -318,7 +322,9 @@ async def concurrent_actor_client(tmp_path, monkeypatch):
 @pytest.mark.invariant
 async def test_concurrent_fresh_bootstrap_cannot_rotate_the_winning_actor(concurrent_actor_client, monkeypatch):
     client, _ = concurrent_actor_client
-    monkeypatch.setattr(settings, "operator_token", "")
+    # The first keyed write makes the bootstrap user. Make it before the race, which would wait on that write.
+    warm = await client.post(ACTORS_PATH, headers=DIRECTOR_HEADERS, json={"actor_key": "warm", "display_name": "W"})
+    assert warm.status_code == 200
     lookup = external_agent_mail_service.actor_id_for_key
     both_saw_absence = asyncio.Event()
     arrivals = 0
@@ -334,7 +340,7 @@ async def test_concurrent_fresh_bootstrap_cannot_rotate_the_winning_actor(concur
         return actor_id
 
     monkeypatch.setattr(external_agent_mail_service, "actor_id_for_key", wait_after_absent_lookup)
-    responses = await asyncio.gather(*(client.post(ACTORS_PATH, json={
+    responses = await asyncio.gather(*(client.post(ACTORS_PATH, headers=DIRECTOR_HEADERS, json={
         "actor_key": "raced-bootstrap", "display_name": name,
     }) for name in ("First caller", "Second caller")))
     assert sorted(response.status_code for response in responses) == [200, 409]
@@ -394,13 +400,12 @@ async def test_actor_rotation_rolls_back_if_audit_write_fails(client, monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("signin", [True], ids=["sign-in-on"])
-async def test_external_actor_registration_and_auth(client, db, monkeypatch, signin):
-    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if signin else "")
+async def test_external_actor_registration_and_auth(client, db, monkeypatch):
+    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client")
     monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
     monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    member = await _member(db, "repo-alpha", "alpha")
+    await _member(db, "repo-alpha", "alpha")
     token, actor = await _actor_token(client)
 
     assert actor["display_name"] == "OpenClaw"
@@ -410,7 +415,7 @@ async def test_external_actor_registration_and_auth(client, db, monkeypatch, sig
 
     resp = await client.get(MEMBERS_PATH, headers=_auth(token))
     assert resp.status_code == 200
-    assert [entry["id"] for entry in resp.json()["members"]] == ([] if signin else [member.id])
+    assert [entry["id"] for entry in resp.json()["members"]] == []
 
     me = await client.get("/api/v1/external/agent-mail/actors/me", headers=_auth(token))
     assert me.status_code == 200
@@ -534,10 +539,7 @@ async def test_supervisor_tool_direct_and_thread_sends_follow_bindings(client, d
     })
     legacy = await client.post(unresolved_reply_path, headers=_auth(tab), json=unresolved_reply)
     _assert_thread_not_found(legacy)
-    if world.signin:
-        _assert_browser_send_refused(tab_send)
-    else:
-        assert tab_send.status_code == 200
+    _assert_browser_send_refused(tab_send)
 
 
 @pytest.mark.asyncio
@@ -558,23 +560,22 @@ async def test_browser_actor_sends_follow_the_current_user_scope(client, db, too
     for role, session, user_id, allowed in (("admin", admin, admin_id, {first, second}),
                                              ("member", member, member_id, {first}),
                                              ("unrecorded", None, None, set())):
-        headers = session if world.signin else None
-        token, actor = await _actor_token(client, f"browser-{role}", role, kind="supervisor", headers=headers)
+        token, actor = await _actor_token(client, f"browser-{role}", role, kind="supervisor", headers=session)
         owner = await db.scalar(select(MailExternalActor.browser_user_id).where(MailExternalActor.id == actor["id"]))
-        assert owner == (user_id if world.signin else None)
+        assert owner == user_id
         for recipient in (first, second):
             before, wake_count = await _mail_write_counts(db), len(wakes)
             response = await client.post(f"{external}/messages", headers=_auth(token), json={
                 "recipient_member_id": recipient, "body_markdown": "Tab message",
             })
-            if not world.signin or recipient in allowed:
+            if recipient in allowed:
                 assert response.status_code == 200
                 assert [row["member_id"] for row in response.json()["recipients"]] == [recipient]
             else:
                 _assert_browser_send_refused(response)
                 assert await _mail_write_counts(db) == before
                 assert len(wakes) == wake_count
-        if world.signin and role == "member":
+        if role == "member":
             before, wake_count = await _mail_write_counts(db), len(wakes)
             for kind, target in (("repository", "shared-send-repo"), ("work_item", world.empty_item_ids[1])):
                 response = await client.post(f"{external}/broadcasts", headers=_auth(token), json={
@@ -619,7 +620,6 @@ async def _live_browser_actor_ids(db, user_id):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
 @pytest.mark.parametrize("operation", ["new_tab", "operator_restore"])
 async def test_browser_actor_capacity_retires_oldest_within_one_admission(client, db, tool_mail_world, operation):
     user_id, headers = await _browser_user(db, "Capacity fixture", "member")
@@ -641,12 +641,13 @@ async def test_browser_actor_capacity_retires_oldest_within_one_admission(client
     assert await _live_browser_actor_ids(db, user_id) == {*initial[1:], actor_id}
     assert await _live_browser_actor_ids(db, other_id) == set(other)
     assert await db.get(MailExternalActor, initial[0], populate_existing=True) is not None
-    assert (await client.get(f"{ACTORS_PATH}/me", headers=_auth(token))).status_code == 200
+    # A tab's token needs the user's session, which an operator's restore does not have (test_browser_mail_sessions).
+    me = await client.get(f"{ACTORS_PATH}/me", headers=_auth(token))
+    assert me.status_code == (200 if operation == "new_tab" else 401)
 
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
 async def test_reopening_capacity_retired_tab_preserves_identity_and_explicit_revocation(client, db, tool_mail_world):
     user_id, headers = await _browser_user(db, "Reopen fixture", "member")
     key = "legitimate-tab-reopen"
@@ -698,7 +699,6 @@ async def test_parallel_browser_registrations_share_the_admission_cap(concurrent
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
 @pytest.mark.parametrize("mismatch", ["user", "admission"])
 async def test_browser_registration_preserves_existing_actor_ownership(client, db, tool_mail_world, mismatch):
     user_id, headers = await _browser_user(db, "Requested tab owner", "member")
@@ -823,7 +823,6 @@ async def test_browser_tab_rotation_preserves_only_the_verified_users_actor(clie
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
 async def test_browser_actor_rechecks_role_directorship_and_removed_user(client, db, tool_mail_world):
     world = tool_mail_world
     home_team = world.team_ids[0]
@@ -856,7 +855,6 @@ async def test_browser_actor_rechecks_role_directorship_and_removed_user(client,
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
 async def test_removed_browser_actor_stays_retired_after_readmission(client, db, tool_mail_world):
     admin = Principal(await bootstrap_user_id(db), "admin", "emergency_key", "api")
     profile = GithubUserProfile(601, "fixture-admission", "Admission test user", None, None)
@@ -918,7 +916,6 @@ async def test_removed_browser_actor_stays_retired_after_readmission(client, db,
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
 async def test_bootstrap_unclaim_retires_the_earlier_tab_actor(client, db, tool_mail_world):
     user_id = await bootstrap_user_id(db)
     principal = Principal(user_id, "admin", "emergency_key", "api")
@@ -955,7 +952,6 @@ async def test_bootstrap_unclaim_retires_the_earlier_tab_actor(client, db, tool_
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("tool_mail_world", [True], indirect=True)
 @pytest.mark.parametrize("session_change", ["revoked", "expired", "idle"])
 async def test_browser_provisioning_refuses_a_session_invalidated_after_route_auth(
     client, db, tool_mail_world, monkeypatch, session_change,
@@ -1103,7 +1099,7 @@ async def test_supervisor_tool_reply_rechecks_an_empty_thread_target_at_send(cli
 async def test_external_broadcast_requires_scoped_audience(client, db):
     scoped_member = await _member(db, "broadcast-repo", "broadcast-repo")
     other_member = await _member(db, "other-repo", "other-repo")
-    token, _ = await _actor_token(client)
+    token, _ = await _sender_token(db, scoped_member, other_member)
     endpoint = "/api/v1/external/agent-mail/broadcasts"
     base = {"subject": "Scoped notice", "body_markdown": "For one repository."}
 
@@ -1117,11 +1113,18 @@ async def test_external_broadcast_requires_scoped_audience(client, db):
         headers=_auth(token),
         json=base,
     )
+    before = await _mail_write_counts(db)
     operator_global = await client.post(
         endpoint,
         headers=_auth(token),
         json={**base, "audience_type": "operator_global"},
     )
+    as_supervisor_pane = await client.post(
+        endpoint,
+        headers={**_auth(token), SESSION_HEADER: "synthetic"},
+        json={**base, "audience_type": "repository", "audience_id": "broadcast-repo"},
+    )
+    assert await _mail_write_counts(db) == before
     sent = await client.post(
         endpoint,
         headers=_auth(token),
@@ -1141,6 +1144,10 @@ async def test_external_broadcast_requires_scoped_audience(client, db):
         403,
         "operator_global_forbidden",
     )
+    assert (as_supervisor_pane.status_code, as_supervisor_pane.json()["detail"]) == (
+        403,
+        "supervisor_route_not_allowed",
+    )
     assert sent.status_code == 200
     assert sent.json()["message"]["audience_type"] == "repository"
     assert sent.json()["message"]["audience_id"] == "broadcast-repo"
@@ -1156,7 +1163,7 @@ async def test_external_broadcast_requires_scoped_audience(client, db):
 @pytest.mark.invariant
 async def test_external_context_request_preserves_sender_attribution(client, db):
     recipient = await _member(db, "repo-beta", "beta")
-    token, _ = await _actor_token(client)
+    token, _ = await _sender_token(db, recipient)
 
     resp = await client.post(
         "/api/v1/external/agent-mail/context-requests",
@@ -1216,7 +1223,7 @@ async def test_legacy_message_create_cannot_spoof_external_actor(client, db):
 ])
 async def test_external_actor_cannot_read_other_actor_threads(client, db, monkeypatch, route, remove_mask):
     recipient = await _member(db, "repo-beta", "beta")
-    token, _ = await _actor_token(client, key="openclaw", name="OpenClaw")
+    token, _ = await _sender_token(db, recipient, key="openclaw", name="OpenClaw")
     other_token, _ = await _actor_token(client, key="runner", name="Runner")
     created = await client.post(
         "/api/v1/external/agent-mail/context-requests",
@@ -1280,7 +1287,7 @@ async def test_external_delivery_reports_non_tmux_agent_as_delivered_waiting(cli
         )
     )
     await db.commit()
-    token, _ = await _actor_token(client)
+    token, _ = await _sender_token(db, recipient)
 
     resp = await client.post(
         "/api/v1/external/agent-mail/context-requests",
@@ -1402,23 +1409,16 @@ async def test_external_delivery_reports_tmux_wake_success(
 
 @pytest.mark.asyncio
 async def test_external_request_status_wait_and_ack_lifecycle(client, db):
-    recipient = await _member(db, "repo-beta", "beta")
-    recipient_token = "recipient-session-token"
-    db.add(
-        MailAgentSession(
-            member_id=recipient.id,
-            provider="codex-cli",
-            source="mcp",
-            session_key="mcp:external-answer",
-            cwd=recipient.repo_path,
-            mailbox_status="connected",
-            capability_token_hash=agent_mail_service.hash_capability_token(
-                recipient_token
-            ),
-        )
-    )
+    team = AgentTeamPreset(name="Answering team")
+    db.add(team)
+    await db.flush()
+    slot = AgentTeamSlot(preset_id=team.id, position=0, display_name="Beta", provider="codex-cli",
+                         repo_id="repo-beta", repo_path="/tmp/beta", repo_name="beta")
+    db.add(slot)
     await db.commit()
-    token, _ = await _actor_token(client)
+    recipient = await agent_mail_service.get_or_create_slot_member(db, slot)
+    async with director(app, db, team.id) as person:
+        token, _ = await _actor_token(person, headers={})
     created = await client.post(
         "/api/v1/external/agent-mail/context-requests",
         headers=_auth(token),
@@ -1437,16 +1437,13 @@ async def test_external_request_status_wait_and_ack_lifecycle(client, db):
     assert pending.status_code == 200
     assert pending.json()["request_status"] == "pending"
 
-    answer = await client.post(
-        "/api/v1/agent-mail/messages",
-        headers={"X-Synth-City-Session-Token": recipient_token},
-        json={
+    async with agent(app, db, slot_id=slot.id) as mate:
+        answer = await mate.post("/api/v1/agent-mail/messages", json={
             "kind": "answer",
             "sender_member_id": recipient.id,
             "thread_root_id": message_id,
             "body_markdown": "Here is the answer.",
-        },
-    )
+        })
     assert answer.status_code == 200
 
     waited = await client.get(
@@ -1471,7 +1468,7 @@ async def test_external_request_status_wait_and_ack_lifecycle(client, db):
 async def test_external_actor_reply_in_own_thread_is_stored_under_the_canonical_root(client, db):
     # Scenario: reply by the root id (was test_external_actor_can_reply_in_own_thread)
     recipient = await _member(db, "repo-beta", "beta")
-    token, _ = await _actor_token(client)
+    token, _ = await _sender_token(db, recipient)
     created = await client.post(
         "/api/v1/external/agent-mail/context-requests",
         headers=_auth(token),
@@ -1504,7 +1501,7 @@ async def test_external_actor_reply_in_own_thread_is_stored_under_the_canonical_
 
     # Scenario: reply by a nested id (was test_external_actor_reply_with_a_nested_id_is_stored_under_the_canonical_root)
     recipient = await _member(db, "repo-nested-ext", "nested-ext")
-    token, _ = await _actor_token(client, key="openclaw-nested", name="OpenClaw Nested")
+    token, _ = await _sender_token(db, recipient, key="openclaw-nested", name="OpenClaw Nested")
     created = await client.post(
         "/api/v1/external/agent-mail/context-requests", headers=_auth(token),
         json={"recipient_member_id": recipient.id, "subject": "Thread", "body_markdown": "Initial request."})
@@ -1526,7 +1523,7 @@ async def test_external_actor_reply_in_own_thread_is_stored_under_the_canonical_
 @pytest.mark.asyncio
 async def test_external_message_rate_limit_returns_429(client, db, monkeypatch):
     recipient = await _member(db, "repo-beta", "beta")
-    token, _ = await _actor_token(client)
+    token, _ = await _sender_token(db, recipient)
     monkeypatch.setattr(
         "app.services.external_agent_mail_service.EXTERNAL_RATE_LIMIT_MAX_MESSAGES",
         1,
@@ -1583,7 +1580,7 @@ async def test_external_actor_cannot_reach_a_foreign_thread_through_a_nested_id(
 
     member = await _member(db, "repo-foreign-ext", "foreign-ext")
     other = await _member(db, "repo-foreign-ext-2", "foreign-ext-2")
-    owner_token, _ = await _actor_token(client)
+    owner_token, _ = await _sender_token(db, member, other)
     other_token, other_actor = await _actor_token(client, key="runner", name="Runner")
     created = await client.post(
         "/api/v1/external/agent-mail/context-requests", headers=_auth(owner_token),
@@ -1604,6 +1601,8 @@ async def test_external_actor_cannot_reach_a_foreign_thread_through_a_nested_id(
     after = (await client.get(f"/api/v1/external/agent-mail/threads/{root_id}",
                               headers=_auth(owner_token))).json()["replies"]
     assert [item["id"] for item in after] == [item["id"] for item in before]
+    await db.refresh(member)
+    await db.refresh(other)
     assert other.id != member.id
 
 
@@ -1614,7 +1613,7 @@ async def test_external_service_refuses_a_request_with_a_thread_id_and_accepts_a
     from app.models.schemas import ExternalAgentMailMessageRequest
 
     member = await _member(db, "repo-ext-req", "ext-req")
-    token, actor_data = await _actor_token(client, key="ext-req", name="ExtReq")
+    token, actor_data = await _sender_token(db, member, key="ext-req", name="ExtReq")
     created = await client.post(
         "/api/v1/external/agent-mail/context-requests", headers=_auth(token),
         json={"recipient_member_id": member.id, "subject": "Thread", "body_markdown": "Owner request."})

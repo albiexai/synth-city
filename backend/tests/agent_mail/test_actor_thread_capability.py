@@ -1,40 +1,45 @@
 """External actor credentials keep member identity and thread access separate.
 
 Eligible actor acknowledgements change request state without member receipt evidence.
-Generic UI reads use the Director key. Member reads use their own session.
+Generic UI reads use a signed-in Director. Member reads use their own session.
 """
-import httpx
+from contextlib import nullcontext
+
 import pytest
 import pytest_asyncio
 from fastapi.routing import APIRoute
-from sqlalchemy import text
+from sqlalchemy import select, text
 
-from app.config import settings
-from app.database import get_db
 from app.main import app
-from app.models.database import MailTeamMember
+from app.models.database import AgentTeamPreset, MailTeamMember
 from app.models.schemas import MailMessageCreate, MailMessageResponse
 from app.services.agent_mail_service import agent_mail_service
 from app.services.external_agent_mail_service import external_agent_mail_service
+from tests.auth_clients import anonymous, director, gated_app
 
 
 @pytest_asyncio.fixture
-async def client(db, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "test-director-key")
-    async def _override():
-        yield db
-
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c
-    app.dependency_overrides.clear()
+async def client(db):
+    with gated_app(lambda: nullcontext(db)) as gated:
+        async with anonymous(gated) as caller, director(gated, db, await _team(db)) as person:
+            caller.tab_owner = person  # One Director for the whole test: a tab's key is per user.
+            yield caller
 
 
 @pytest.fixture(autouse=True)
 def clean_external_rate_limits(monkeypatch):
     external_agent_mail_service._send_windows.clear()
     monkeypatch.setattr("app.services.agent_mail_service.discover_agent_sessions", lambda: [])
+
+
+async def _team(db):
+    """The members' team. Its Director owns the tabs, so a tab may send to them."""
+    team = await db.scalar(select(AgentTeamPreset).where(AgentTeamPreset.name == "Directed team"))
+    if team is None:
+        team = AgentTeamPreset(name="Directed team")
+        db.add(team)
+        await db.commit()
+    return team.id
 
 
 async def _member(db, repo_id, name):
@@ -44,6 +49,7 @@ async def _member(db, repo_id, name):
         repo_path=f"/tmp/{name}",
         repo_name=name,
         display_name=name,
+        team_preset_id=await _team(db),
     )
     db.add(member)
     await db.commit()
@@ -52,9 +58,8 @@ async def _member(db, repo_id, name):
 
 
 async def _actor(client, key="deck-ui-aaaa1111"):
-    resp = await client.post(
+    resp = await client.tab_owner.post(
         "/api/v1/external/agent-mail/actors",
-        headers={"X-Synth-City-Operator-Token": "test-director-key"},
         json={"actor_key": key, "display_name": "Deck UI", "kind": "supervisor"},
     )
     assert resp.status_code == 200
@@ -390,9 +395,8 @@ async def test_6f_a_self_minted_actor_token_grants_nothing_more(client, db):
     )
     from app.api.v1.external_agent_mail import external_actor
 
-    resp = await client.post(
+    resp = await client.tab_owner.post(
         "/api/v1/external/agent-mail/actors",
-        headers={"X-Synth-City-Operator-Token": "test-director-key"},
         json={"actor_key": "deck-ui-selfmint", "display_name": "Deck UI", "kind": "supervisor"},
     )
     assert resp.status_code == 200, resp.text
@@ -465,17 +469,15 @@ async def test_6h_only_a_pruned_token_is_401(client, db):
     assert intruder.status_code == 404
 
     # Only a pruned actor row is 401 -- the one case that may re-provision.
-    await db.execute(
-        text("DELETE FROM mail_external_actors WHERE actor_key = 'deck-ui-aaaa1111'")
-    )
+    await db.execute(text("DELETE FROM mail_external_actors WHERE id = :i"), {"i": await _actor_id(client, auth)})
     await db.commit()
     pruned = await client.get("/api/v1/external/agent-mail/actors/me", headers=auth)
     assert pruned.status_code == 401
 
 
-async def _actor_row(db, key):
-    return (await db.execute(text(
-        "SELECT id FROM mail_external_actors WHERE actor_key = :k"), {"k": key})).scalar_one_or_none()
+async def _actor_id(client, auth):
+    """A signed-in tab's key is stored with its user, so the token says which row it is."""
+    return (await client.get("/api/v1/external/agent-mail/actors/me", headers=auth)).json()["id"]
 
 
 @pytest.mark.asyncio
@@ -502,7 +504,7 @@ async def test_6h_recovery_reuses_the_tab_key_and_keeps_its_own_threads(client, 
     await _actor(client, key="deck-ui-othertab")  # see docstring, detail 1
     key = "deck-ui-aaaa1111"
     auth = await _actor(client, key=key)
-    actor_id = await _actor_row(db, key)
+    actor_id = await _actor_id(client, auth)
 
     created = await client.post(
         "/api/v1/external/agent-mail/context-requests",
@@ -530,7 +532,7 @@ async def test_6h_recovery_reuses_the_tab_key_and_keeps_its_own_threads(client, 
         json={"body_markdown": "reply"}, headers=same)
     assert retry.status_code == 200, retry.text
     assert retry.json()["message"]["sender_actor_id"] == actor_id
-    assert await _actor_row(db, key) == actor_id, "re-provision replaced the identity"
+    assert await _actor_id(client, same) == actor_id, "re-provision replaced the identity"
     assert (await db.execute(
         text("SELECT COUNT(*) FROM mail_external_actors"))).scalar_one() == rows_before
 
@@ -539,7 +541,7 @@ async def test_6h_recovery_reuses_the_tab_key_and_keeps_its_own_threads(client, 
     # decorative; it is the mutant, run inline, because the mutation lives in
     # frontend code no pytest run can reach.
     fresh = await _actor(client, key="deck-ui-newkey01")
-    assert await _actor_row(db, "deck-ui-newkey01") != actor_id
+    assert await _actor_id(client, fresh) != actor_id
     refused = await client.post(
         f"/api/v1/external/agent-mail/threads/{root_id}/replies",
         json={"body_markdown": "reply"}, headers=fresh)
@@ -558,7 +560,6 @@ async def test_actor_read_scope_is_unchanged(client, db):
     # The actor read stays owner-scoped...
     resp = await client.get(f"/api/v1/external/agent-mail/threads/{root.id}", headers=auth)
     assert resp.status_code == 404
-    # The UI uses its Director credential for a generic read.
-    resp = await client.get(f"/api/v1/agent-mail/messages/{root.id}/thread",
-                            headers={"X-Synth-City-Operator-Token": "test-director-key"})
+    # The UI reads generically as its signed-in Director.
+    resp = await client.tab_owner.get(f"/api/v1/agent-mail/messages/{root.id}/thread")
     assert resp.status_code == 200

@@ -4,19 +4,17 @@ import os
 import subprocess
 import sys
 import threading
+from contextlib import nullcontext
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import update
 
-from app.database import get_db
 from app.utils import peer_process
 from app.utils.peer_process import PeerPane
-from app.main import app
 import app.api.v1.agent_mail as agent_mail_routes
 from app.config import settings
 from app.models.database import (
@@ -24,12 +22,14 @@ from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
     GithubWorkItem,
+    MailAgentSession,
     MailExternalActor,
     MailMessage,
     MailReceipt,
     MailTeamMember,
     TeamGithubScope,
 )
+from tests.auth_clients import anonymous, gated_app
 
 ROUTE = "/api/v1/agent-mail/hooks/pre-tool-use"
 MAIL = "mcp__albiex-synth-city-mail__"
@@ -41,20 +41,25 @@ SHIM = Path(__file__).resolve().parents[2] / "mcp_shim" / "team_question_hook.py
 
 @pytest_asyncio.fixture
 async def client(db):
-    async def _override():
-        yield db
-
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c
-    app.dependency_overrides.clear()
+    # The app and the test share one session, as the tests read rows back. A hook carries no user credential.
+    with gated_app(lambda: nullcontext(db)) as app:
+        async with anonymous(app) as caller:
+            yield caller
 
 
 def _slot(preset_id, position, name):
     return AgentTeamSlot(
         preset_id=preset_id, position=position, display_name=name, provider="claude-code",
         repo_id="r", repo_path="/tmp/r", repo_name="r",
+    )
+
+
+def _session(member, pane):
+    """The open MCP session in a pane. With sign-in required, a hook answers only for one of these."""
+    return MailAgentSession(
+        member_id=member.id, source="mcp", session_key=f"mcp:{member.team_slot_id}", provider="claude-code",
+        team_preset_id=member.team_preset_id, team_slot_id=member.team_slot_id,
+        bound_pane_pid=pane.pane_pid, bound_pane_proc_start=pane.pane_proc_start,
     )
 
 
@@ -106,6 +111,7 @@ class World:
             pane_pid=PANE.pane_pid, pane_proc_start=PANE.pane_proc_start,
             slot_id=self.builder_slot.id, preset_id=preset.id,
         ))
+        db.add(_session(self.builder, PANE))
         await db.commit()
         return self
 
@@ -285,6 +291,7 @@ async def test_a_members_own_stop_never_blocks_itself(client, db, world, monkeyp
         pane_pid=4000, pane_proc_start="222", slot_id=world.leader.team_slot_id,
         preset_id=world.leader.team_preset_id,
     ))
+    db.add(_session(world.leader, leader_pane))
     message = MailMessage(
         kind="message", subject="STOP all work", body_markdown="b", sender_member_id=world.leader.id,
         sender_type="member", audience_type="team", audience_id="1",
@@ -311,6 +318,8 @@ async def test_guard_binds_to_the_verified_pane_not_to_a_session_key(client, wor
     for session_id in ("s1", "native-123", "mcp:random", ""):
         denial = _denied(await client.post(ROUTE, json=world.event(session_id=session_id)))
         assert denial is not None, session_id
+    # Nor does a claimed slot: the pane selects the member.
+    assert _denied(await client.post(ROUTE, json=world.event(team_slot_id=world.peer.team_slot_id))) is not None
 
 
 @pytest.mark.asyncio
@@ -326,12 +335,15 @@ async def test_unresolvable_pane_or_unbound_pane_is_unavailable(client, db, worl
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_non_team_and_unguarded_events_allow_explicitly(client, world):
+async def test_non_team_and_unguarded_events_allow_explicitly(client, world, monkeypatch):
     await world.mail()
-    anonymous = world.event()
-    del anonymous["team_slot_id"]
-    assert (await client.post(ROUTE, json=anonymous)).json() == ALLOW
     assert (await client.post(ROUTE, json=world.event("Read"))).json() == ALLOW
+    # Outside a team: a pane with no binding, and no claimed slot.
+    stranger = PeerPane(pane_pid=9999, pane_proc_start="9", tmux_target=None, peer_pid=1)
+    monkeypatch.setattr(agent_mail_routes, "resolve_request_pane", lambda http_request: stranger)
+    no_team = world.event()
+    del no_team["team_slot_id"]
+    assert (await client.post(ROUTE, json=no_team)).json() == ALLOW
     assert (await client.post(ROUTE, json={})).json() == ALLOW
 
 
@@ -375,6 +387,7 @@ async def test_installed_path_register_stop_deny_read_allow_with_capability_toke
     # MCP registration, as the bundled shim does it; the token is the member's own credential.
     registered = await client.post("/api/v1/agent-mail/agent/register", json={
         "source": "mcp", "provider": "claude-code", "session_key": "mcp:random-abc", "cwd": str(repo),
+        "team_preset_id": preset.id, "team_slot_id": slot_row.id,
     })
     assert registered.status_code == 200, registered.text
     headers = {"X-Synth-City-Session-Token": registered.json()["capability_token"]}
