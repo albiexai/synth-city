@@ -36,7 +36,7 @@ from app.services.github_work_item_disposition_service import deferral_facts
 from app.services.campaign_upgrade_service import resolve_upgrade_campaign
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
-from app.services.github_withdrawal_service import withdraw_absent
+from app.services.github_withdrawal_service import withdraw_absent, written_since
 from app.services.issue_links_service import IssueLinks
 from app.services.operations_health_service import operations_health_service, record_uncovered_notice
 from app.services.ready_list_service import ReadyList
@@ -510,7 +510,10 @@ class GithubWatcherService:
         self, db: AsyncSession, scope: TeamGithubScope, client: GithubClient | None = None,
         *, dependencies: DependencyGate | None = None,
     ) -> tuple[ReadyList, dict[int, IssueLinks]] | None:
-        """Give the reading of the gate for the rest of the round. None: no gate, or the scope changed meanwhile."""
+        """Give the reading of the gate for the rest of the round.
+
+        None: no gate, the ready list could not be read, or the scope changed meanwhile.
+        """
         client = client or github_client
         # #1337: the repository this poll reads. A scope PATCH can change it while the remote read waits.
         scope_id, polled_owner, polled_name = scope.id, scope.repo_owner, scope.repo_name
@@ -520,7 +523,16 @@ class GithubWatcherService:
             labeled = await client.list_issues_with_label(polled_owner, polled_name, polled_label)
             open_labeled = {issue["number"]: issue for issue in labeled}
         else:
-            reading = await dependencies.read_scope(db, scope, client)
+            try:
+                reading = await dependencies.read_scope(db, scope, client)
+            except GithubRateLimited:
+                raise
+            except (httpx.HTTPError, GithubClientResponseError) as error:
+                # Only new work stops. The other stages of this scope and the other scopes go on.
+                logger.warning("The ready list of scope %s could not be read: %s", scope_id, type(error).__name__)
+                await operations_health_service.record_ready_list(scope_id, error)
+                return None
+            await operations_health_service.record_ready_list(scope_id, None)
             label_read_started, open_labeled = reading[0].read_started_at, dict(reading[0].listed)
         design_references = {}
         if open_labeled:
@@ -604,7 +616,7 @@ class GithubWatcherService:
         if await _current_settings(db, scope_id) == polled:
             await self._reconcile_closed_issues(
                 db, scope, client, open_labeled_numbers=frozenset(open_labeled), milestone=milestone,
-                open_labeled=open_labeled)
+                open_labeled=open_labeled, read_started_at=label_read_started)
         await github_dispatch_service.promote_deferred_retries(db, scope)
         scope.last_polled_at = datetime.utcnow()
         await db.commit()
@@ -766,11 +778,14 @@ class GithubWatcherService:
                 "The dispatch label was removed from the issue.",
             )
 
-    async def _defer_current(self, db, scope, item_id, issue):
+    async def _defer_current(self, db, scope, item_id, issue, read_started_at):
         item = await db.get(GithubWorkItem, item_id, populate_existing=True)
         observed = issue.get("updated_at")
         if item is not None and item.dispatch_status in ("pending", *_RECOVERABLE_STATUSES) and (
                 observed is None or _parse_gh_ts(observed) >= item.github_updated_at):
+            if observed and _parse_gh_ts(observed) == item.github_updated_at and await db.scalar(
+                    select(GithubWorkItem.id).where(GithubWorkItem.id == item_id, written_since(read_started_at))):
+                return  # the next poll reads the issue again
             await defer_milestone_exit(db, scope, item, milestone_title(issue), observed)
 
     async def _reconcile_closed_issues(
@@ -782,6 +797,7 @@ class GithubWatcherService:
         open_labeled_numbers: frozenset[int] = frozenset(),
         milestone=None,
         open_labeled=None,
+        read_started_at: datetime | None = None,
     ) -> None:
         stalled = (
             await db.execute(
@@ -809,6 +825,7 @@ class GithubWatcherService:
         pending = [(item.id, item.issue_number, item.pr_number) for item in stalled]
         missing = [number for _, number, _ in pending if number not in open_labeled_numbers]
         current = dict(open_labeled or {})
+        read_started_at = read_started_at or datetime.utcnow()
         scope_id, polled = scope.id, _settings_of(scope, milestone)
         if missing:
             await db.commit()  # no request runs in a transaction
@@ -819,7 +836,7 @@ class GithubWatcherService:
             issue = current.get(issue_number)
             if issue is not None and issue.get("state") != "closed" and milestone and milestone_title(issue) != milestone:
                 await self._isolated(db, scope, item_id,
-                    lambda: self._defer_current(db, scope, item_id, issue))
+                    lambda: self._defer_current(db, scope, item_id, issue, read_started_at))
                 continue
             if issue is None or issue.get("state") != "closed":
                 continue

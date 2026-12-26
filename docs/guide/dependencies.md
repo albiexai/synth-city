@@ -71,6 +71,23 @@ work has started.
 - A single issue that was transferred to another repository is a new issue there.
 - For a blocker that GitHub gives without a repository number, the factory can learn of a takeover up to one hour late.
 
+## Findings on the Factory page
+
+The section **Needs a look: operations** shows two problems that stop new work. The Supervisor of the team gets a notice
+of each.
+
+| Finding | Kind | When it opens | What to do |
+|---|---|---|---|
+| The list of ready issues cannot be read | `ready_list_unreadable` | The list of one team's repository failed in three polls in a row. A rate limit of GitHub does not count. | Check that GitHub answers, and the factory's GitHub credential. |
+| A new workspace does not contain a merge that its issue needs | `dependency_base_mismatch` | An issue could not start three times in a row. Its new workspace did not contain the merge of a blocker. | Compare the base branch that the finding names with the branch on GitHub. Check that the factory's local copy fetches from that repository. |
+
+While the list cannot be read, nothing new starts there. Work under way goes on, and so do the other repositories. The
+first complete list closes the finding. The second finding closes when a new workspace contains the merge, or when the
+issue does not need it any more.
+
+The factory counts the three failures in memory. A restart begins both counts again, so after a restart a finding can
+open later. A finding that is already open stays open.
+
 ## What the factory asks GitHub for
 
 For each repository it reads:

@@ -41,6 +41,7 @@ from app.services.github_app_auth_service import (
     GithubAppNotInstalled,
     github_app_auth_service,
 )
+from tests.agent_teams.ready_round import dispatch_ready
 
 
 @asynccontextmanager
@@ -3376,7 +3377,7 @@ async def _assert_auto_merge_success_sets_merged_and_budget_timestamp(db, dispat
             dispatch_head_ref=None, dispatch_base_ref=None, ack_approver_member_id=None)
         slots = (await db.scalars(select(AgentTeamSlot).where(AgentTeamSlot.preset_id == preset.id))).all()
         for _ in range(2):
-            await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=AsyncMock())
+            await dispatch_ready(db, scope, slots, launcher=AsyncMock())
             await db.refresh(pending)
             assert (pending.dispatch_status, pending.pending_reason) == ("pending", "dispatch_paused")
     client = _Client(
@@ -3405,7 +3406,7 @@ async def _assert_auto_merge_success_sets_merged_and_budget_timestamp(db, dispat
     client.create_issue_comment.assert_not_awaited()
     client.close_issue.assert_not_awaited()
     if dispatch_paused:
-        await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=AsyncMock())
+        await dispatch_ready(db, scope, slots, launcher=AsyncMock())
         await db.refresh(pending)
         assert (pending.dispatch_status, pending.pending_reason) == ("pending", "dispatch_paused")
 

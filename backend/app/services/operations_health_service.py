@@ -57,6 +57,7 @@ DEPENDENCY_BASE_MISMATCH = "dependency_base_mismatch"
 DEPENDENCY_LINKS_UNREADABLE = "dependency_links_unreadable"
 INSTALLATION_CHECK_FAILED = "installation_check_failed"
 INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
+READY_LIST_UNREADABLE = "ready_list_unreadable"
 RECOVERY_MERGE_PARENT_MISMATCH = "recovery_merge_parent_mismatch"
 REPOSITORY_RENAMED = "repository_renamed"
 SUPERVISOR_NOTICE_UNCOVERED = "supervisor_notice_uncovered"
@@ -64,8 +65,8 @@ TWO_SUPERVISORS = "two_supervisors"
 WORKSPACE_PROVISION_FAILED = "workspace_provision_failed"
 KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, DEPENDENCY_BASE_MISMATCH,
          DEPENDENCY_LINKS_UNREADABLE, INSTALLATION_CHECK_FAILED, ITEM_SKIPPED, POLL_ROLLED_BACK,
-         RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED, SUPERVISOR_NOTICE_UNCOVERED, TEAM_SUMMARY_OVERLOAD,
-         TWO_SUPERVISORS, VERIFYING_AFTER_MERGE, WORKSPACE_PROVISION_FAILED)
+         READY_LIST_UNREADABLE, RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED, SUPERVISOR_NOTICE_UNCOVERED,
+         TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE, WORKSPACE_PROVISION_FAILED)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
 # tune it is another silent failure.
@@ -73,6 +74,7 @@ VERIFYING_AFTER_MERGE_MINUTES = 15  # an item still 'verifying' this long after 
 SKIPPED_POLLS = 5                   # verification skipped the same item this many polls in a row
 MISSING_ADMISSION_POLLS = 3         # a labeled ready issue had no work item for this many polls in a row
 UNREAD_LINK_POLLS = 5               # a scope had unreadable issue links this many polls in a row
+READY_LIST_POLLS = 3                # a scope's list of ready issues could not be read this many polls in a row
 BASE_MISSES = 3                     # the workspaces of an item lacked the same merges this many times in a row
 BASE_RETRY_SECONDS = 600            # from then on, the time between two tries
 SWEEP_LIMIT = 8                     # PR reads per poll for the merged check
@@ -192,6 +194,7 @@ class OperationsHealthService:
         self._skips: dict[tuple[int, int], int] = {}      # (scope id, work item id) -> polls in a row
         self._missing: dict[tuple[int, int], int] = {}    # (scope id, issue number) -> polls in a row
         self._unread_links: dict[int, int] = {}           # scope id -> polls in a row
+        self._ready_list: dict[int, int] = {}             # scope id -> failed readings in a row
         self._base_misses: dict[int, _BaseMiss] = {}      # work item id -> its last try
         self._base_clock = monotonic
         self._assigned_unwakeable_since: dict[int, dict[int, float]] = {}
@@ -483,6 +486,24 @@ class OperationsHealthService:
                         await self._resolve(db, [finding])
         except Exception:
             self._failed("admission record")
+
+    # ---- detector: a ready list that stays unreadable ---------------------------------------------------
+
+    async def record_ready_list(self, scope_id: int, error: Exception | None) -> None:
+        """Called once in each poll with a gate. The third failure in a row opens the finding, a full list closes it."""
+        failures = self._ready_list[scope_id] = self._ready_list.get(scope_id, 0) + 1 if error else 0
+        subject = f"scope:{scope_id}"
+        try:
+            async with self._session() as db:
+                if not error:
+                    await self._resolve(db, await self._open_findings(db, READY_LIST_UNREADABLE, subject=subject))
+                elif failures >= READY_LIST_POLLS:
+                    await self._open(
+                        db, kind=READY_LIST_UNREADABLE, subject=subject, scope_id=scope_id,
+                        detail=(f"The list of ready issues of scope {scope_id} could not be read for {failures} polls "
+                                f"in a row ({type(error).__name__}). No new work starts there. Work under way goes on."))
+        except Exception:
+            self._failed("ready list record")
 
     # ---- detector: links that stay unreadable ----------------------------------------------------------
 
