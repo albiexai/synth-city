@@ -9,6 +9,9 @@ Team, repository scope, harness and category filters are carried in the URL and 
 - **Campaign scope selector:** when a team has a live campaign, Work lets you toggle between **This campaign** (scoped to the active campaign selector) and **All time**.
 - **States and counts:** counts cover the complete filtered set across **Needs attention**, **In progress**, **Needs review**, **Queued**, **Finished**, **Split**, **Waiting**, **Deferred**, and **Unknown**. Rows keep distinct work-item and scope identities even when two teams watch the same GitHub issue. When ready issues sit in milestones with no watching team, Work displays a milestone waiting notice.
 
+- **Why work waits:** the state column and the not-started list name what the work waits for, with a link to each issue. A blocker in a repository that you may not see has no name and no link. Several blockers read "Waiting for #12, #14 and 3 more"; **3 more** opens the rest in place, and the detail view lists all.
+- **Dependency problems:** a filter for work that needs a person because of a dependency. **And N more** on [Overview](/features/dashboard) opens it for all time, together with the not-started issues of the live campaign. Remove its chip to see all work again.
+
 ## Work detail
 
 Select a row to open its detail view (`/work/<work_item_id>`), which shows:

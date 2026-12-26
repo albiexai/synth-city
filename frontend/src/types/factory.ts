@@ -247,12 +247,47 @@ export type WorkItemDisplayState =
   // The repository is the one that the stored issue URL records. It is null when that URL does not prove the issue.
   | { kind: "deferred"; target_milestone: string | null; repository: GithubIdentity | null };
 
+/** An undone blocker. One that the reader may not see is `hidden` and names nothing. */
+export type DependencyBlocker = {
+  repository?: string;
+  number?: number;
+  title?: string;
+  url?: string;
+  reason: string;
+  text: string;
+  hidden: boolean;
+};
+
+/** #2710: what work waits for, for this reader. `action`: it waits for nothing, but someone must act. */
+export type DependencyInfo = {
+  state: "held" | "warning" | "action";
+  reason: string;
+  text: string;
+  blockers: DependencyBlocker[];
+  cycle?: { text: string; issues: { repository: string; number: number; url: string }[]; hidden: boolean };
+  read_at: string | null;
+};
+
+/** What someone must do about a dependency. A cycle is one entry. */
+export type DependencyProblem = {
+  scope_id: number;
+  repository: string;
+  reason: string;
+  issue_numbers: number[];
+  work_item_id?: number;
+  blocker?: DependencyBlocker;
+  text: string;
+  action?: "retry" | "add_label" | "change_link";
+};
+
 export type WorkProjection = {
   actions: FactoryAction[];
   approver: ApproverReference | null;
   approver_session: SessionAssociation;
   category:
     "queued" | "active" | "review" | "attention" | "split" | "waiting" | "deferred" | "finished" | "unknown";
+  // Missing on an older server, and when there is nothing to say.
+  dependencies?: DependencyInfo;
   display_state?: WorkItemDisplayState;
   item: SafeWorkItem;
   links: LinkHints;
@@ -347,6 +382,7 @@ export type WorkNotStartedIssue = {
   labels: string[];
   reason: "scope_filtered" | "design_label" | "dispatch_label_missing" | "waiting_for_builder" | "ready";
   lanes: string[];
+  dependencies?: DependencyInfo;
 };
 
 export type WorkCampaign = {

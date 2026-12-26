@@ -127,7 +127,7 @@ export function FactoryFilters({
   };
   const active = ["team_id", "scope_id", "provider"].some((key) =>
     raw.has(key),
-  ) || (work && (raw.has("owner_slot_id") || raw.has("campaign_id"))) ||
+  ) || (work && (raw.has("owner_slot_id") || raw.has("campaign_id") || raw.has("dependency"))) ||
     (raw.has("category") && raw.get("category") !== defaultWorkCategory);
   const names = unknown.map((key) => ({ team_id: "team", scope_id: "repository", owner_slot_id: "owner" })[key]);
   // The chips read the same name lists as the selects. A value that passed the check but is not in the list (the
@@ -142,6 +142,7 @@ export function FactoryFilters({
     { key: "provider", prefix: "Harness", text: provider ? harnesses[provider as keyof typeof harnesses] ?? provider : undefined },
     { key: "owner_slot_id", prefix: "Owner", text: work ? named(owners, owner || null, "slot") : undefined },
   ].flatMap(({ key, prefix, text }) => (text ? [{ key, text: `${prefix}: ${text}` }] : []));
+  if (work && params.get("dependency") === "true") chips.push({ key: "dependency", text: "Dependency problems" });
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2">

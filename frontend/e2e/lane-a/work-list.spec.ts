@@ -1,4 +1,4 @@
-import type { WorkListResponse, WorkNotStartedIssue } from '../../src/types/factory'
+import type { DependencyBlocker, WorkListResponse, WorkNotStartedIssue } from '../../src/types/factory'
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
@@ -156,6 +156,50 @@ test('@active scoped Work shows untracked issues and counts in All and Active', 
   await expect(page.getByText('2 items, all time')).toBeVisible()
   await expect(group).toHaveCount(0)
 })
+
+// #2710: a not-started issue has no details page, so its other blockers open in place.
+for (const theme of ['light', 'dark'] as Theme[]) {
+  test(`@active the blockers of waiting work open by keyboard and fit at 1440 and 390 px in ${theme}`, async ({ page }) => {
+    await useTheme(page, theme)
+    const response = await page.request.get('/api/v1/factory/work-items?category=all')
+    expect(response.ok()).toBe(true)
+    const baseline: WorkListResponse = await response.json()
+    const { team, repository } = baseline.items[0]
+    const name = `${repository.github.owner}/${repository.github.name}`
+    const blockers: DependencyBlocker[] = [
+      ...[12, 14, 15].map(number => ({ repository: name, number, title: `Blocker ${number}`, hidden: false,
+        url: `https://github.com/${name}/issues/${number}`, reason: 'blocked', text: `Waiting for #${number}` })),
+      { reason: 'blocked', text: 'Waiting for an issue in another repository', hidden: true },
+    ]
+    const dependencies = { state: 'held' as const, reason: 'blocked', text: blockers[0].text, blockers, read_at: null }
+    const issue: WorkNotStartedIssue = { issue_number: 310, title: 'Waits for others', reason: 'ready', labels: [], lanes: [],
+      repository: repository.github, dependencies }
+    await page.route(url => url.pathname.endsWith('/factory/campaigns') && url.searchParams.get('team_id') === String(team.id),
+      route => route.fulfill({ json: { campaigns: [{ id: 51, team, status: 'active', selector: 'label:release-demo' }] } }))
+    await page.route(url => url.pathname.endsWith('/factory/work-items') && url.searchParams.get('team_id') === String(team.id),
+      route => route.fulfill({ json: { ...baseline, total: 1, has_more: false, next_cursor: null,
+        items: [{ ...baseline.items[0], category: 'queued', waiting: null, dependencies }],
+        campaign: { id: 51, selector: 'label:release-demo', in_scope: 2, done: 0, not_started: [issue] } } }))
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 844 })
+      await page.goto('/work?team_id=' + team.id)
+      await expect(page.locator(ROW)).toContainText('Waiting for #12, #14 and 2 more')
+      const row = page.getByRole('region', { name: 'Not started' }).getByRole('listitem').first()
+      const more = row.getByRole('button', { name: '2 more' })
+      await row.getByRole('link', { name: '#14' }).focus()
+      await page.keyboard.press('Tab')
+      await expect(more).toBeFocused()
+      await page.keyboard.press('Enter')
+      const rest = row.getByRole('list', { name: 'Other blockers' }).getByRole('listitem')
+      await expect(rest).toHaveText(['Waiting for #15 Blocker 15', 'Waiting for an issue in another repository'])
+      await expect(rest.getByRole('link')).toHaveCount(1)
+      await page.keyboard.press('Tab')
+      await expect(rest.getByRole('link')).toBeFocused()
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+      expect(await contrastFailures(page.locator('main'))).toEqual([])
+    }
+  })
+}
 
 for (const theme of ['light', 'dark'] as Theme[]) {
   test(`@active the Work list meets AA contrast and is keyboard reachable in the ${theme} theme`, async ({ page }) => {
