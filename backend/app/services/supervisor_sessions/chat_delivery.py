@@ -14,10 +14,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
-from sqlalchemy import select
+from sqlalchemy import Row, select
 
 from app.models.database import SupervisorWriterReservation as Reservation
 from app.services import factory_audit_service as audit
+from app.services.conversation.tasks import to_the_end
 
 from . import writer
 from .chat_screen import MIN_WIDTH, box_holds, read_chat_screen, sent_after_enter
@@ -149,12 +150,7 @@ class ChatDelivery:
 
     async def _with_writer(self) -> DeliveryResult:
         """Wait without a write to the database. Then borrow the owner's reservation or take one."""
-        session_id = self.pane.bound.session_id
-        async with self.sessions() as db:
-            alive = datetime.utcnow() - timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS)
-            held = (await db.execute(select(Reservation.id, Reservation.holder_kind, Reservation.holder_ref).where(
-                Reservation.supervisor_session_id == session_id, Reservation.released_at.is_(None),
-                Reservation.heartbeat_at >= alive))).one_or_none()
+        held = await to_the_end(self._held())
         if held and (held.holder_kind != "terminal" or self.clock() - self.last_input_at < KEYSTROKE_PAUSE_SECONDS):
             return self._busy(held.holder_kind)
         if blocked := self._blocked(await self._look()):
@@ -168,6 +164,14 @@ class ChatDelivery:
             return self._busy(busy.kind)
         return await self._deliver(taken.reservation.id, self.holder_ref)
 
+    async def _held(self) -> Row | None:
+        """The live reservation of the session, whoever holds it."""
+        async with self.sessions() as db:
+            alive = datetime.utcnow() - timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS)
+            return (await db.execute(select(Reservation.id, Reservation.holder_kind, Reservation.holder_ref).where(
+                Reservation.supervisor_session_id == self.pane.bound.session_id, Reservation.released_at.is_(None),
+                Reservation.heartbeat_at >= alive))).one_or_none()
+
     async def _take(self) -> writer.Acquired:
         async with self.sessions() as db:
             return await writer.acquire(
@@ -178,12 +182,12 @@ class ChatDelivery:
         return self._stop("typing" if kind == "terminal" else kind or "writer_busy")
 
     async def _deliver(self, reservation_id: int, holder_ref: str) -> DeliveryResult:
-        async def refused() -> str | None:
-            if reason := await self.recheck():
-                return reason
+        async def is_live() -> bool:
             async with self.sessions() as db:
-                live = await writer.is_live(db, reservation_id, holder_ref=holder_ref, now=datetime.utcnow())
-            return None if live else "writer_lost"
+                return await writer.is_live(db, reservation_id, holder_ref=holder_ref, now=datetime.utcnow())
+
+        async def refused() -> str | None:
+            return await self.recheck() or (None if await to_the_end(is_live()) else "writer_lost")
 
         progress = self.progress
         progress.reserved = True
