@@ -199,3 +199,32 @@ func TestFailedSaveLeavesNoOldToken(t *testing.T) {
 		t.Errorf("error %v, address %q", err, address)
 	}
 }
+
+func TestRemoveDeletesOnlyItsFiles(t *testing.T) {
+	dir := stateFolder(t)
+	outside := filepath.Join(t.TempDir(), "outside")
+	for _, path := range []string{outside, filepath.Join(dir, "session.db-journal"),
+		filepath.Join(dir, "connector.db-journal"), filepath.Join(dir, "notes.txt")} {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A link in the place of a state file: the link goes and its target stays.
+	token := filepath.Join(dir, "token")
+	if err := os.Remove(token); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, token); err != nil {
+		t.Fatal(err)
+	}
+	if err := Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	left, err := os.ReadDir(dir)
+	if err != nil || len(left) != 2 || left[0].Name() != lockName || left[1].Name() != "notes.txt" {
+		t.Errorf("left %v, %v", left, err)
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Errorf("the target of a link: %v", err)
+	}
+}
