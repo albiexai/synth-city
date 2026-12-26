@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 
 from app.models.database import (
@@ -18,6 +18,7 @@ from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
 from app.services import github_watcher_service as watcher
 from app.services.github_dispatch_service import BriefNotStored, _item_identity, github_dispatch_service
+from app.services.github_verification_service import github_verification_service
 from app.services.github_watcher_service import defer_milestone_exit, github_watcher_service
 from app.services.github_workspace_service import github_workspace_service
 from tests.agent_teams.test_agent_team_service import _provider, _ready_install_status
@@ -69,6 +70,16 @@ async def factory(tmp_path, monkeypatch):
                 await github_dispatch_service.dispatch_pending(
                     db, scope, slots, launcher=launcher, issue_labels_by_number=dict.fromkeys((2694, 2697), ["area:backend"]))
 
+        async def monitor():
+            """One round of the monitor, in which the owner's session is gone."""
+            async with maker() as db:
+                scope = await db.get(TeamGithubScope, ids.scope)
+                slots = list((await db.scalars(select(AgentTeamSlot).order_by(AgentTeamSlot.position))).all())
+                await db.execute(update(GithubWorkItem).values(dispatched_at=datetime.utcnow() - timedelta(days=1)))
+                await db.commit()
+                await github_dispatch_service.monitor_dispatched(
+                    db, scope, slots, dict.fromkeys((slot.id for slot in slots[1:]), "offline"))
+
         async def seen():
             async with maker() as db:
                 item = await db.get(GithubWorkItem, ids.item)
@@ -77,7 +88,7 @@ async def factory(tmp_path, monkeypatch):
                     MailMessage.subject == "Autonomous dispatch: issue #2694").order_by(MailMessage.id))).all())
                 return SimpleNamespace(item=item, lease=lease, mails=mails)
 
-        yield SimpleNamespace(maker=maker, ids=ids, poll=poll, seen=seen, launcher=launcher, wake=wake)
+        yield SimpleNamespace(maker=maker, ids=ids, poll=poll, monitor=monitor, seen=seen, launcher=launcher, wake=wake)
 
 
 def _fail_first(monkeypatch, owner, name, error):
@@ -385,6 +396,59 @@ async def test_decision_after_the_escalation_wins_also_when_its_nudge_fails(
     assert len(decided) == 1 and decided[0]["dispatch_status"] == "cancelled"
     assert {name: getattr(state.item, name) for name in columns} == decided[0]
     assert state.lease is None
+
+
+@pytest.mark.parametrize("nudge_error", [None, _locked(), RuntimeError("no pane")], ids=["sent", "database", "ordinary"])
+@pytest.mark.parametrize("decision", ["cancelled", "deferred", "new attempt", "another reason"])
+async def test_decision_after_a_monitor_escalation_wins_also_when_its_nudge_fails(factory, decision, nudge_error):
+    """The monitors use the general ``escalate``. The item is free for others as soon as the notice is stored."""
+    await factory.poll()
+    columns = [column.key for column in GithubWorkItem.__table__.columns]
+    decided = []
+
+    async def nudge(*_args, **_kwargs):
+        async with factory.maker() as db:
+            item = await db.get(GithubWorkItem, factory.ids.item)
+            assert (item.dispatch_status, item.escalation_reason) == ("escalated", "owner_offline")
+            if decision == "cancelled":
+                item.dispatch_status, item.status_note = "cancelled", "Ended by the operator."
+            elif decision == "deferred":
+                await github_workspace_service.release(db, item.id)
+                await defer_milestone_exit(db, await db.get(TeamGithubScope, factory.ids.scope), item, "V2")
+            elif decision == "new attempt":
+                item.dispatch_status, item.escalation_reason, item.dispatch_nonce = "dispatched", None, "next-attempt"
+            else:
+                item.escalation_reason, item.status_note = "abandoned_by_operator", "Ended by the operator."
+            await db.commit()
+            await db.refresh(item)
+            decided.append({name: getattr(item, name) for name in columns})
+        if nudge_error is not None:
+            raise nudge_error
+
+    factory.wake.side_effect = nudge
+    await factory.monitor()
+    state = await factory.seen()
+    assert len(decided) == 1
+    assert {name: getattr(state.item, name) for name in columns} == decided[0]
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["before-it-is-stored", "in-its-nudge"])
+async def test_failed_notice_keeps_what_the_caller_saved_with_the_escalation(factory, monkeypatch, stored):
+    await factory.poll()
+    failing = AsyncMock(side_effect=RuntimeError("no pane"))
+    monkeypatch.setattr(*((agent_mail_service, "auto_nudge_members") if stored else
+                          (github_dispatch_service, "_send_escalation_broadcast")), failing)
+    async with factory.maker() as db:
+        item, scope = await db.get(GithubWorkItem, factory.ids.item), await db.get(TeamGithubScope, factory.ids.scope)
+        scope.max_verification_retries = 0
+        await db.commit()
+        await github_verification_service._record_failed_verification_attempt(
+            db, scope, item, "a" * 40, "Checks failed.", subject="Checks", body_markdown="Checks failed.", payload={},
+            retry_status="dispatched", owner_notice_sent=True)
+    item = (await factory.seen()).item
+    assert failing.await_count == 1
+    assert (item.dispatch_status, item.escalation_reason) == ("escalated", "retry_count_exhausted")
+    assert (item.retry_count, item.last_verified_sha) == (1, "a" * 40)
 
 
 @pytest.mark.parametrize("outcome, trust_changed", [("refused", True), ("missing", False)])
