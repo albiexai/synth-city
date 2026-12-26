@@ -47,6 +47,7 @@ is offered on the same computer, and refused from another address, also with a f
   The trial went on in spite of it.
 - One item stopped because the trial set-up had removed the agents' temporary folder. This is not a fault of the product.
 - Copilot CLI, OpenCode 2, Pi and Muse Code did no full item. Each needs its own account. Their registration is in #2627.
+  The Director accepted this for v4.7 on 2026-12-26.
 
 ## Part 2: a factory with GitHub sign-in on
 
