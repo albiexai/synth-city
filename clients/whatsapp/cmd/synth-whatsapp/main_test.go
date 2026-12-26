@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"log"
 	"log/slog"
@@ -8,20 +9,33 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"synth.local/whatsapp/internal/config"
 )
 
-func TestCommands(t *testing.T) {
-	state := filepath.Join(t.TempDir(), "state")
-	env := func(key string) string {
+// stopped is a context that has ended, so that run stops at once.
+func stopped() context.Context {
+	ctx, stop := context.WithCancel(context.Background())
+	stop()
+	return ctx
+}
+
+func stateIn(dir string) func(string) string {
+	return func(key string) string {
 		if key == "STATE_DIRECTORY" {
-			return state
+			return dir
 		}
 		return ""
 	}
+}
+
+func TestCommands(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state")
+	env := stateIn(state)
 	check := func(args []string, code int, stdoutHas, stderrHas string) {
 		t.Helper()
 		var stdout, stderr strings.Builder
-		got := run(args, env, "", &stdout, &stderr)
+		got := run(stopped(), args, env, "", &stdout, &stderr)
 		if got != code || !strings.Contains(stdout.String(), stdoutHas) || !strings.Contains(stderr.String(), stderrHas) {
 			t.Errorf("run %q = %d, stdout %q, stderr %q; want %d, %q, %q",
 				args, got, stdout.String(), stderr.String(), code, stdoutHas, stderrHas)
@@ -29,7 +43,8 @@ func TestCommands(t *testing.T) {
 	}
 
 	check([]string{"version"}, 0, version, "")
-	for _, command := range []string{"setup", "run", "status", "unlink"} {
+	check([]string{"run"}, 0, "", "run synth-whatsapp setup")
+	for _, command := range []string{"setup", "status", "unlink"} {
 		check([]string{command}, 1, "", command+" is not available yet")
 	}
 	for _, args := range [][]string{nil, {"other"}, {"run", "extra"}} {
@@ -46,6 +61,45 @@ func TestCommands(t *testing.T) {
 	check([]string{"run"}, 1, "", "mode 0755")
 }
 
+func TestSecondRunIsRefused(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state")
+	if err := config.Prepare(state, os.Geteuid()); err != nil {
+		t.Fatal(err)
+	}
+	start := func() (int, string) {
+		var stderr strings.Builder
+		code := run(stopped(), []string{"run"}, stateIn(state), "", io.Discard, &stderr)
+		return code, stderr.String()
+	}
+
+	release, err := config.Lock(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, text := start(); code != 1 || !strings.Contains(text, "another synth-whatsapp") {
+		t.Fatalf("run under a held lock = %d, %q", code, text)
+	}
+	release()
+	// A run that ends gives the lock back.
+	for range 2 {
+		if code, text := start(); code != 0 {
+			t.Fatalf("run = %d, %q", code, text)
+		}
+	}
+
+	// A link in place of the lock file is refused.
+	lock := filepath.Join(state, "lock")
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "elsewhere"), lock); err != nil {
+		t.Fatal(err)
+	}
+	if code, text := start(); code != 1 || !strings.Contains(text, "symbolic link") {
+		t.Fatalf("run with a linked lock file = %d, %q", code, text)
+	}
+}
+
 // net/http quotes received bytes in the standard log, which slog uses too.
 func TestStandardLogIsDiscarded(t *testing.T) {
 	var written strings.Builder
@@ -53,7 +107,7 @@ func TestStandardLogIsDiscarded(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(before) })
 	log.SetOutput(&written)
 
-	run([]string{"version"}, func(string) string { return "" }, "", io.Discard, io.Discard)
+	run(stopped(), []string{"version"}, func(string) string { return "" }, "", io.Discard, io.Discard)
 	log.Printf("zebra-marker")
 	slog.Error("zebra-marker")
 	if written.Len() != 0 {

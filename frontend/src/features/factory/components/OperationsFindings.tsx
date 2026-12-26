@@ -26,6 +26,10 @@ const REASON_WORDS: Record<string, string> = {
   admission_missing: "A ready issue has no work item",
   poll_rolled_back: "A poll failed and its writes were discarded",
   team_summary_overload: "Team summary observations are overloaded",
+  repository_renamed: "A watched repository has another name on GitHub",
+  dependency_links_unreadable: "The links of waiting issues cannot be read",
+  dependency_base_mismatch: "A new workspace does not contain a merge that its issue needs",
+  ready_list_unreadable: "The list of ready issues cannot be read",
   findings_unreadable: "The findings could not be read",
 };
 
