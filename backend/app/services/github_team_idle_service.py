@@ -167,38 +167,37 @@ class GithubTeamIdleService:
         fingerprint = _digest({'items': {k:v['state'] for k,v in values.items()}, 'mail': mail.id if mail else None,
             'audit': [a.id for a in audits], 'blocked': blocked})
         saved = await db.get(GithubTeamProgress, preset_id, populate_existing=True)
-        try:
-            if not record and (saved is None or saved.fingerprint != fingerprint):
-                return []
-            if saved is None:
-                db.add(GithubTeamProgress(preset_id=preset_id, fingerprint=fingerprint,
-                    last_progress_at=now.replace(tzinfo=None), items=values))
+        if not record and (saved is None or saved.fingerprint != fingerprint):
+            return []
+        if saved is None or saved.fingerprint != fingerprint:
+            # Only the save has this handler. A failed read, above or below, is an unknown observation.
+            try:
+                if saved is None:  # No pre-upgrade activity time is invented.
+                    db.add(GithubTeamProgress(preset_id=preset_id, fingerprint=fingerprint,
+                        last_progress_at=now.replace(tzinfo=None), items=values))
+                else:
+                    await db.execute(update(GithubTeamProgress).where(GithubTeamProgress.preset_id == preset_id,
+                        GithubTeamProgress.fingerprint == saved.fingerprint).values(fingerprint=fingerprint,
+                        last_progress_at=now.replace(tzinfo=None), items=values).execution_options(synchronize_session=False))
                 await db.commit()
-                return []  # No pre-upgrade activity time is invented.
-            if saved.fingerprint != fingerprint:
-                await db.execute(update(GithubTeamProgress).where(GithubTeamProgress.preset_id == preset_id,
-                    GithubTeamProgress.fingerprint == saved.fingerprint).values(fingerprint=fingerprint,
-                    last_progress_at=now.replace(tzinfo=None), items=values).execution_options(synchronize_session=False))
-                await db.commit()
+            except DBAPIError as error:
+                if is_query_defect(error) and not isinstance(error, IntegrityError):
+                    raise
+                await db.rollback()  # A concurrent observation wins; never guess through an incomplete snapshot.
+            return []
+        since = _utc(saved.last_progress_at)
+        if blocked or not public:
+            return []
+        # Re-read the critical automation bits after all awaits. This grants no execution authority.
+        await db.refresh(team)
+        timeout = team.github_team_idle_timeout_seconds or settings.github_team_idle_timeout_seconds
+        if hold_code() or not team.autonomy_enabled or now - since < timedelta(seconds=timeout):
+            return []
+        for _, scope in rows:
+            await db.refresh(scope)
+            if not scope.enabled:
                 return []
-            since = _utc(saved.last_progress_at)
-            if blocked or not public:
-                return []
-            # Re-read the critical automation bits after all awaits. This grants no execution authority.
-            await db.refresh(team)
-            timeout = team.github_team_idle_timeout_seconds or settings.github_team_idle_timeout_seconds
-            if hold_code() or not team.autonomy_enabled or now - since < timedelta(seconds=timeout):
-                return []
-            for _, scope in rows:
-                await db.refresh(scope)
-                if not scope.enabled:
-                    return []
-            return [{**entry, 'last_progress_at': since} for entry in public]
-        except DBAPIError as error:
-            if is_query_defect(error) and not isinstance(error, IntegrityError):
-                raise
-            await db.rollback()
-            return []  # A concurrent observation wins; never guess through an incomplete snapshot.
+        return [{**entry, 'last_progress_at': since} for entry in public]
 
 
 github_team_idle_service = GithubTeamIdleService()

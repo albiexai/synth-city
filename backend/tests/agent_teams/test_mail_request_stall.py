@@ -30,11 +30,13 @@ from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
     GithubTeamProgress,
+    GithubWorkItem,
     MailAgentSession,
     MailExternalActor,
     MailMessage,
     MailReceipt,
     MailTeamMember,
+    TeamGithubScope,
 )
 from app.models.schemas import AgentActivityObservation, MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
@@ -2215,7 +2217,10 @@ async def checkin(db, supervisor_client, monkeypatch):
         return await observe(session, *args, **kwargs)
 
     def before_statement(_connection, _cursor, statement, parameters, _context, _many):
-        for part in {part for part, _number in failures if part in statement}:
+        named = f"last {statement}" if "progress" in seen else statement
+        if "FROM github_team_progress" in statement:    # the reads after this one decide about an idle team
+            seen["progress"] = 1
+        for part in {part for part, _number in failures if part in named}:
             seen[part] = seen.get(part, 0) + 1
             if (part, seen[part]) in failures:
                 return failures.pop((part, seen[part]))()
@@ -2226,6 +2231,7 @@ async def checkin(db, supervisor_client, monkeypatch):
 
     async def run(failing):
         failures.update(failing)
+        seen.clear()
         promise = checkin_payload()
         try:
             response = await supervisor_client.post("/api/v1/external/agent-mail/supervisor-checkin",
@@ -2276,3 +2282,32 @@ async def test_a_wrong_query_after_the_checkin_is_still_raised(checkin, handler)
 async def test_the_checkin_answers_when_the_progress_is_not_saved(checkin, failures):
     body, progress, _ = await checkin(failures)
     assert body["team_idle"] == [] and progress == "before" and body["unanswered_requests"]["complete"] is True
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [lose, busy])
+@pytest.mark.parametrize("last_read", ["last SELECT agent_team_presets", "last SELECT team_github_scopes"])
+async def test_a_failed_last_read_ends_the_idle_interval(db, checkin, monkeypatch, last_read, failure):
+    """Nothing changed for a long time, so a good check-in reports the item. The failed one leaves no old time."""
+    monkeypatch.setattr("app.services.github_team_idle_service.hold_code", lambda: None)
+    team = await db.scalar(select(AgentTeamPreset))
+    team.autonomy_enabled = True
+    scope = TeamGithubScope(preset_id=team.id, repo_owner="example", repo_name="repo", repo_path="/fixture", enabled=True)
+    db.add(scope)
+    await db.flush()
+    db.add(GithubWorkItem(scope_id=scope.id, issue_number=1, issue_title="Idle", issue_url="https://example.test/1",
+                          github_updated_at=datetime.utcnow(), dispatch_status="dispatched", dispatch_nonce="attempt"))
+    await db.commit()
+    _, fingerprint, _ = await checkin({})
+    old = datetime(2026, 1, 1)
+    await db.execute(update(GithubTeamProgress).values(last_progress_at=old))
+    await db.commit()
+    assert [entry["issue_number"] for entry in (await checkin({}))[0]["team_idle"]] == [1]
+
+    body, progress, _ = await checkin({(last_read, 1): failure})
+    assert (body["team_idle"], progress) == ([], "unknown") and body["unanswered_requests"]["complete"] is True
+
+    body, progress, _ = await checkin({})
+    since = await db.scalar(select(GithubTeamProgress.last_progress_at).execution_options(populate_existing=True))
+    assert (body["team_idle"], progress) == ([], fingerprint) and since > old
