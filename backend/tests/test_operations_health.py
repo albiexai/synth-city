@@ -981,6 +981,36 @@ def test_the_supervisor_recognizer_accepts_only_the_exact_notice_shape():
         assert is_supervisor_message(bad) is False, bad.payload
 
 
+# Whether the Supervisor sees the notice of each finding kind. A new kind needs a decision here (#3104).
+SUPERVISOR_SEES = {
+    "admission_missing": True,
+    "assigned_member_cannot_wake": False,
+    "campaign_finish_poll_failed": False,
+    "dependency_links_unreadable": True,
+    "installation_check_failed": False,
+    "item_skipped": True,
+    "poll_rolled_back": True,
+    "recovery_merge_parent_mismatch": False,
+    "repository_renamed": True,
+    "supervisor_notice_uncovered": False,
+    "team_summary_overload": False,
+    "two_supervisors": False,
+    "verifying_after_merge": True,
+    "workspace_provision_failed": True,
+}
+
+
+@pytest.mark.invariant
+def test_each_finding_kind_has_a_decision_about_its_supervisor_notice():
+    kinds = {value for name, value in vars(ops_module).items()
+             if name.isupper() and not name.startswith("_") and isinstance(value, str)}
+    kinds -= {ops_module.NOTICE_SUBJECT, ops_module.INSTALLATION_CHECKS_UNKNOWN}  # neither opens a finding
+    assert set(SUPERVISOR_SEES) == kinds
+    payload = _row().payload
+    assert {kind: is_supervisor_message(_row(payload={**payload, "kind": kind}))
+            for kind in SUPERVISOR_SEES} == SUPERVISOR_SEES
+
+
 # ---- atomicity and isolation ----
 
 class _Boom(RuntimeError):
