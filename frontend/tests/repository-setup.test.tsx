@@ -21,7 +21,7 @@ const mocks = vi.hoisted(() => ({
   setOperatorToken: vi.fn(),
   clearOperatorToken: vi.fn(),
   permissions: {
-    mode: "signin_off", role: null, canAct: vi.fn(() => true), whyNot: () => null, refresh: async () => {},
+    mode: "session", role: "admin", canAct: vi.fn(() => true), whyNot: () => null, refresh: async () => {},
   } as Permissions,
   ApiHttpError: class ApiHttpError extends Error {
     status: number;
@@ -71,9 +71,11 @@ describe("guided repository setup", () => {
     cleanup();
     sessionStorage.clear();
     vi.clearAllMocks();
+    // A signed-in admin: the page creates teams, which only an admin may do.
+    setUserSession("fixture-session");
     mocks.projects = [];
-    mocks.permissions.mode = "signin_off";
-    mocks.permissions.role = null;
+    mocks.permissions.mode = "session";
+    mocks.permissions.role = "admin";
     vi.mocked(mocks.permissions.canAct).mockReturnValue(true);
     mocks.getOperatorToken.mockReturnValue("synthetic-operator");
     mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [] });
@@ -95,9 +97,15 @@ describe("guided repository setup", () => {
     });
   }
   beforeEach(resetSetupScenario);
+  // For the cases about the Director key: no session is held, so the key is what the page sends.
+  function keyIsTheSubject() {
+    clearUserSession();
+    mocks.permissions.mode = "emergency_key";
+  }
 
   // invariant
   it("opens with no dialog and no protected read, and asks for the Director key at Check access", async () => {
+    keyIsTheSubject();
     let stored: string | null = null;
     mocks.getOperatorToken.mockImplementation(() => stored);
     mocks.setOperatorToken.mockImplementation((value: string) => { stored = value; });
@@ -154,6 +162,7 @@ describe("guided repository setup", () => {
 
   // invariant
   it("keeps the form when the key prompt is cancelled and offers Enter key", async () => {
+    keyIsTheSubject();
     let stored: string | null = null;
     mocks.getOperatorToken.mockImplementation(() => stored);
     mocks.setOperatorToken.mockImplementation((value: string) => { stored = value; });
@@ -284,7 +293,7 @@ describe("guided repository setup", () => {
     expect(slots).toHaveLength(3);
     expect(mocks.createTeamGithubScope).toHaveBeenCalledWith(12, expect.objectContaining({
       merge_policy: "human", max_auto_merges_per_day: 0,
-    }), expect.objectContaining({ kind: "key" }));
+    }), expect.objectContaining({ kind: "session" }));
   });
 
   // invariant
@@ -480,10 +489,10 @@ describe("guided repository setup", () => {
     expect(input.slots[2]).toMatchObject({ display_name: "Verifier", role: "verifier", enabled: true, area_labels: [], expertise: null });
     expect(mocks.updateAgentTeamLeader).toHaveBeenCalledWith(12, expect.objectContaining({
       leader_slot_id: 101, expected_leader_slot_id: null,
-    }), expect.objectContaining({ kind: "key" }));
+    }), expect.objectContaining({ kind: "session" }));
     expect(mocks.createTeamGithubScope).toHaveBeenCalledWith(12, expect.objectContaining({
       merge_policy: "auto", max_auto_merges_per_day: 5, enabled: false,
-    }), expect.objectContaining({ kind: "key" }));
+    }), expect.objectContaining({ kind: "session" }));
     expect(mocks.launchAgentTeam).not.toHaveBeenCalled();
     expect(mocks.updateTeamGithubScope).not.toHaveBeenCalled();
   });
@@ -531,6 +540,7 @@ describe("guided repository setup", () => {
 
   // invariant
   it("rechecks the verifier before retrying an automatic scope save with a new key", async () => {
+    keyIsTheSubject();
     mockReadyPreflightAndRoster();
     let storedKey: string | null = "synthetic-operator";
     mocks.getOperatorToken.mockImplementation(() => storedKey);
@@ -586,7 +596,7 @@ describe("guided repository setup", () => {
     await screen.findByRole("heading", { name: "Saved configuration" });
     expect(mocks.createTeamGithubScope).toHaveBeenCalledWith(12, expect.objectContaining({
       test_suites: [{ ...suite, name: "Python unit", report_glob: null, artifact_glob: null, source_regex: null }],
-    }), expect.objectContaining({ kind: "key" }));
+    }), expect.objectContaining({ kind: "session" }));
   });
 
   async function runDraftToSavedSetup() {
@@ -1563,6 +1573,7 @@ describe("guided repository setup", () => {
 
   // invariant
   it("blocks page input while the operator-token prompt is open (V21 unreachability)", async () => {
+    keyIsTheSubject();
     let stored: string | null = null;
     mocks.getOperatorToken.mockImplementation(() => stored);
     mocks.clearOperatorToken.mockImplementation(() => { stored = null; });
@@ -1642,6 +1653,7 @@ describe("guided repository setup", () => {
   it("cancels a stale team or scope retry before sending after a delayed 401 (V21)", async () => {
     for (const target of ["team", "scope"] as const) {
       resetSetupScenario();
+      keyIsTheSubject();
       try {
         let stored: string | null = "synthetic-operator";
         mocks.getOperatorToken.mockImplementation(() => stored);
@@ -1696,6 +1708,7 @@ describe("guided repository setup", () => {
 
   // invariant
   it("re-prompts through the shared credential helper after a 401 create (V20)", async () => {
+    keyIsTheSubject();
     let stored: string | null = "synthetic-operator";
     mocks.getOperatorToken.mockImplementation(() => stored);
     mocks.clearOperatorToken.mockImplementation(() => { stored = null; });
@@ -1976,6 +1989,7 @@ describe("guided repository setup", () => {
 
   // invariant
   it("B4 cancel credential retry after known401 remains a non-write", async () => {
+    keyIsTheSubject();
     let stored: string | null = "synthetic-operator";
     mocks.getOperatorToken.mockImplementation(() => stored);
     mocks.clearOperatorToken.mockImplementation(() => { stored = null; });
@@ -2064,6 +2078,7 @@ describe("guided repository setup", () => {
 
   // invariant
   it("recovers at resolveCandidate with unchanged intent after a credential retry (C4/A1)", async () => {
+    keyIsTheSubject();
     let stored: string | null = "synthetic-operator";
     mocks.getOperatorToken.mockImplementation(() => stored);
     mocks.clearOperatorToken.mockImplementation(() => { stored = null; });
@@ -2189,6 +2204,7 @@ describe("guided repository setup", () => {
     it.each(["session", "key"])("uses plain access hints for a %s and marks the setup steps", (mode) => {
       mocks.getOperatorToken.mockReturnValue(null);
       if (mode === "session") setUserSession("session-fixture");
+      else keyIsTheSubject();
       try {
         render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
         const paragraph = screen.getByText(/Synth City reads the checkout and checks that it can see the repository and its labels\. Nothing changes\./);
@@ -2231,6 +2247,7 @@ describe("guided repository setup", () => {
 
     // invariant
     it("asks for the Director key at Save with its reason, and a cancel keeps the draft", async () => {
+      keyIsTheSubject();
       let stored: string | null = "synthetic-operator";
       mocks.getOperatorToken.mockImplementation(() => stored);
       mockReadyPreflightAndRoster();
@@ -2514,6 +2531,7 @@ describe("guided repository setup", () => {
     });
 
     it("waits for a credential and reads charter inputs only from the selected team and scope", async () => {
+      keyIsTheSubject();
       mockChecks();
       mocks.getOperatorToken.mockReturnValue(null);
       const firstTeam = teamFixture(false);

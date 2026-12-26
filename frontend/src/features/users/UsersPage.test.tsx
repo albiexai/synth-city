@@ -356,17 +356,13 @@ it('test_claim_shows_account_before_confirm and can undo the completed claim', a
   expect(calls.some(({ method, path }) => method === 'DELETE' && path === 'users/bootstrap/claim')).toBe(true)
 })
 
-it.each([
-  { mode: 'session', role: 'member' },
-  { mode: 'signin_off', role: null },
-] as const)('test_users_nav_hidden_from_members and direct access stops before reads ($mode)', (permissions) => {
-  Object.assign(auth, permissions)
-  authState.status = { signin_enabled: permissions.mode !== 'signin_off', device_flow_enabled: false }
+it('test_users_nav_hidden_from_members and direct access stops before reads', () => {
+  Object.assign(auth, { mode: 'session', role: 'member' })
   const calls = serve()
   show()
   expect(screen.getByText('Only admins can view Users.')).toBeVisible()
   expect(screen.queryByRole('link', { name: 'Users' })).not.toBeInTheDocument()
-  expect(flattenNav({ role: permissions.role }).some(({ href }) => href === '/users')).toBe(false)
+  expect(flattenNav({ role: 'member' }).some(({ href }) => href === '/users')).toBe(false)
   expect(screen.queryByRole('button', { name: 'Add user' })).not.toBeInTheDocument()
   expect(calls.some(({ path }) => path === 'users')).toBe(false)
   expect(calls.some(({ path }) => path === 'users/history')).toBe(false)

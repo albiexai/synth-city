@@ -8,7 +8,7 @@ import { resetProviderOperations } from '../src/hooks/useProviders'
 import type { AgentProviderId, ProviderOperations } from '../src/types/providers'
 import fixture from './fixtures/provider-operations/v1/catalog.json'
 import { jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
-import { fixtureFetch } from './helpers/authStatus'
+import { fixtureFetch, asMember } from './helpers/authStatus'
 
 vi.mock('../src/contexts/DashboardContext', () => ({
   DashboardProvider: ({ children }: { children: React.ReactNode }) => children,
@@ -39,7 +39,7 @@ function plainText(root: HTMLElement) {
   return (clone.textContent ?? '').replace(/\s+/g, ' ')
 }
 
-beforeEach(() => { resetProviderOperations(); updateNativeMetadata([]); localStorage.clear() })
+beforeEach(() => { asMember(); resetProviderOperations(); updateNativeMetadata([]); localStorage.clear() })
 afterEach(() => { cleanup(); resetProviderOperations(); vi.restoreAllMocks() })
 
 describe('surface catalog', () => {

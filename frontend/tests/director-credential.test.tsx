@@ -97,7 +97,8 @@ describe('a Director action through the key flow', () => {
     }
   })
 
-  it('test_signin_off_prompts_for_key_as_today: with neither, the key prompt opens and only the key is sent', async () => {
+  it('signed out with sign-in on: the key prompt opens and only the key is sent', async () => {
+    setSigninEnabled(true)
     fakeFetch([204])
     const outcomes: { credential?: DirectorCredential; error?: unknown }[] = []
     render(<DeleteTeam onResult={(outcome) => outcomes.push(outcome)} />)

@@ -8,6 +8,7 @@ import { ScopeSelector, ScopedPage, SurfaceScopeSelector } from '../src/features
 import { DashboardProvider, useDashboard } from '../src/contexts/DashboardContext'
 import { useProjectContext } from '../src/contexts/ProjectContext'
 import { globalUserSurface, projectScopedSurface } from '../src/features/native-settings/projectScope'
+import { asAdmin } from './helpers/authStatus'
 import { apiClient, scopeUserHeaders } from '../src/lib/api'
 import { fetchAgentTeamPresets } from '../src/features/agent-teams/api'
 import type { HarnessScopeResponse } from '../src/types/harnessScope'
@@ -16,7 +17,11 @@ vi.mock('../src/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/lib/api')>()),
   apiClient: vi.fn(),
 }))
-vi.mock('../src/features/auth/api', async (importOriginal) => (await import('./helpers/authStatus')).withSigninOffStatus(await importOriginal<typeof import('../src/features/auth/api')>()))
+vi.mock('../src/features/auth/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/features/auth/api')>()),
+  fetchAuthStatus: async () => (await import('./helpers/authStatus')).SIGNIN_ON,
+  fetchMe: async () => (await import('./helpers/authStatus')).namedPerson(),
+}))
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/features/agent-teams/api')>()),
   fetchAgentTeamPresets: vi.fn(),
@@ -60,6 +65,8 @@ function renderAt(path: string) {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  // The project list is an admin read (useAdminReadAccess), so no smaller person makes these reads.
+  asAdmin()
   vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [] } as never)
   window.history.replaceState({}, '', '/')
 })
