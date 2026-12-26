@@ -150,6 +150,7 @@ describe("the chain view of the Work page", () => { // invariant
     const reopened = { ...station(103, "needs_attention"), states: ["delivered", "needs_attention"] };
     serve(chain({
       stations: [station(101, "delivered"), station(102, "ready"), reopened, station(104)],
+      links: [{ from: 102, to: 104, longest: true }],
       longest: { issue_numbers: [101, 102, 103, 104], length: 2, incomplete: true },
       unplaced: [{ issue_number: 201, title: "In a circle", url: issueUrl(201), state: "blocked", states: ["blocked"], problem: 0 }],
       problems: [{ reason: "cycle", text: "#201 waits for itself", issue_numbers: [201] }],
@@ -162,6 +163,16 @@ describe("the chain view of the Work page", () => { // invariant
     expect(strip).toHaveTextContent("This counts issues, not time.");
     expect(strip).toHaveTextContent("#101 is delivered and is not counted. #103 is delivered and is not counted.");
     expect(strip).toHaveTextContent("1 issue is not placed, so the chain can be longer.");
+    expect(strip).toHaveTextContent("The thick line in the graph is this chain.");
+
+    // One issue has no line, so the words do not point at one.
+    cleanup();
+    resetFactoryReads();
+    serve(chain({ stations: [station(104)], longest: { issue_numbers: [104], length: 1, incomplete: false } }));
+    await open("/work?team_id=1&view=chain");
+    const alone = screen.getByRole("region", { name: "Longest remaining chain" });
+    expect(within(alone).getByText("Longest remaining chain: 1 issue")).toBeInTheDocument();
+    expect(alone).not.toHaveTextContent("thick line");
   });
 
   it("lists problems and unplaced issues with links, and never links a hidden blocker", async () => {
