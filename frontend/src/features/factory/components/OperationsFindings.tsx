@@ -25,6 +25,7 @@ const REASON_WORDS: Record<string, string> = {
   item_skipped: "Skipped by verification, poll after poll",
   admission_missing: "A ready issue has no work item",
   poll_rolled_back: "A poll failed and its writes were discarded",
+  dispatch_round_overdue: "The polls of a repository do not end",
   team_summary_overload: "Team summary observations are overloaded",
   repository_renamed: "A watched repository has another name on GitHub",
   dependency_links_unreadable: "The links of waiting issues cannot be read",

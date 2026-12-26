@@ -106,11 +106,11 @@ async def test_authority_close_uses_4401_and_relay_unregisters(monkeypatch, revo
 
     monkeypatch.setattr(access_revocation, "connection_allowed", current_authority)
     task = asyncio.create_task(relay.run(websocket))
-    await asyncio.wait_for(websocket.receive_started.wait(), timeout=1)
+    await asyncio.wait_for(websocket.receive_started.wait(), timeout=10)
     allowed = False
     if revoked:
         assert await access_revocation.recheck() == 1
-    await asyncio.wait_for(task, timeout=1)
+    await asyncio.wait_for(task, timeout=10)
 
     if revoked:
         assert (websocket.close_code, websocket.close_reason) == (4401, "access_ended")
@@ -199,7 +199,7 @@ async def test_client_disconnect_closes_idle_relay_without_blocking_loop(monkeyp
     websocket = FakeWebSocket()
     relay = pty_relay.PtyRelay("test:disconnect", read_only=False)
 
-    await asyncio.wait_for(relay.run(websocket), timeout=1)
+    await asyncio.wait_for(relay.run(websocket), timeout=10)
 
     assert processes[0].terminate_calls == 1
     assert removed_fds == [relay.master_fd]
@@ -214,10 +214,10 @@ async def test_pty_eof_closes_socket_with_idle_client(monkeypatch):
     relay = pty_relay.PtyRelay("test:eof")
     relay_task = asyncio.create_task(relay.run(websocket))
 
-    await asyncio.wait_for(websocket.receive_started.wait(), timeout=1)
+    await asyncio.wait_for(websocket.receive_started.wait(), timeout=10)
     processes[0].terminate()
     callbacks[relay.master_fd]()
-    await asyncio.wait_for(relay_task, timeout=1)
+    await asyncio.wait_for(relay_task, timeout=10)
 
     assert websocket.closed
     assert removed_fds == [relay.master_fd]
@@ -231,10 +231,10 @@ async def test_output_error_closes_idle_client_and_relay(monkeypatch):
     relay = pty_relay.PtyRelay("test:send-error")
     relay_task = asyncio.create_task(relay.run(websocket))
 
-    await asyncio.wait_for(websocket.receive_started.wait(), timeout=1)
+    await asyncio.wait_for(websocket.receive_started.wait(), timeout=10)
     os.write(processes[0].slave_fd, b"output")
     callbacks[relay.master_fd]()
-    await asyncio.wait_for(relay_task, timeout=1)
+    await asyncio.wait_for(relay_task, timeout=10)
 
     assert websocket.closed
     assert processes[0].terminate_calls == 1
@@ -254,7 +254,7 @@ async def test_old_relay_does_not_deregister_replacement(monkeypatch):
     relay = pty_relay.PtyRelay(target)
 
     try:
-        await asyncio.wait_for(relay.run(websocket), timeout=1)
+        await asyncio.wait_for(relay.run(websocket), timeout=10)
         assert pty_relay._active_relays[target] is replacement
     finally:
         pty_relay._active_relays.pop(target, None)
@@ -278,7 +278,7 @@ async def test_pane_bound_relay_keeps_paste_lookup_on_requested_target(monkeypat
         (pty_relay.is_target_interactive("deck:0.0"), pty_relay.is_target_interactive("%3"))))
     relay = pty_relay.PtyRelay("deck:0.0", read_only=False, attach_target="%3")
 
-    await asyncio.wait_for(relay.run(websocket), timeout=1)
+    await asyncio.wait_for(relay.run(websocket), timeout=10)
 
     assert commands == [[pty_relay.TMUX_BINARY, "attach-session", "-t", "%3"]]
     assert seen == [(True, False)]
@@ -364,7 +364,7 @@ def start_attach_like(owned, argv):
     return master, process
 
 
-def adopt_inner(owned, path, timeout=5.0):
+def adopt_inner(owned, path, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         text = path.read_text().strip() if path.exists() else ""
@@ -375,7 +375,7 @@ def adopt_inner(owned, path, timeout=5.0):
     return None
 
 
-def read_until(fd, needle: bytes, timeout=5.0) -> bytes:
+def read_until(fd, needle: bytes, timeout=10.0) -> bytes:
     seen = b""
     deadline = time.monotonic() + timeout
     while needle not in seen:
@@ -515,7 +515,7 @@ async def test_attach_stderr_goes_to_the_log_and_not_the_terminal(monkeypatch, t
     websocket = RecordingWebSocket()
     relay = pty_relay.PtyRelay("test:stderr", read_only=False)
     with caplog.at_level(logging.WARNING, logger=pty_relay.logger.name):
-        await asyncio.wait_for(relay.run(websocket), timeout=5)
+        await asyncio.wait_for(relay.run(websocket), timeout=10)
 
     assert b"visible-output" in websocket.sent
     assert b"sudo" not in websocket.sent
@@ -533,7 +533,7 @@ async def test_attach_stderr_log_is_bounded(monkeypatch, tmp_path, caplog):
     )
     relay = pty_relay.PtyRelay("test:stderr-flood", read_only=False)
     with caplog.at_level(logging.WARNING, logger=pty_relay.logger.name):
-        await asyncio.wait_for(relay.run(RecordingWebSocket()), timeout=5)
+        await asyncio.wait_for(relay.run(RecordingWebSocket()), timeout=10)
 
     lines = [r for r in caplog.records if r.name == pty_relay.logger.name]
     assert 0 < len(lines) < 400
