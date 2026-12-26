@@ -491,7 +491,7 @@ class OperationsHealthService:
     # ---- detector: a ready list that stays unreadable ---------------------------------------------------
 
     async def record_ready_list(self, scope_id: int, error: Exception | None) -> None:
-        """Called once in each poll with a gate. The third failure in a row opens the finding, a full list closes it."""
+        """Called once in each poll. The third failure in a row opens the finding, a full list closes it."""
         failures = self._ready_list[scope_id] = self._ready_list.get(scope_id, 0) + 1 if error else 0
         subject = f"scope:{scope_id}"
         try:

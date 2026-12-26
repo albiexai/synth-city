@@ -35,7 +35,6 @@ from app.services.github_recovery_gate import (
     configured_recovery_only_attempt,
 )
 from app.services.github_verification_service import github_verification_service
-from app.services.github_work_item_disposition_service import pending_dispatch_allowed
 from app.services.github_watcher_service import github_watcher_service
 from app.services.operations_health_service import operations_health_service
 from app.services.ready_list_service import ReadyList
@@ -77,14 +76,13 @@ class GithubDispatchScheduler:
         watcher=github_watcher_service,
         dispatch=github_dispatch_service,
         verification=github_verification_service,
-        dependencies: DependencyGate | None = None,
     ) -> None:
         self.scheduler = scheduler
         self.interval_seconds = interval_seconds or settings.github_dispatch_interval_seconds
         self.watcher = watcher
         self.dispatch = dispatch
         self.verification = verification
-        self.dependencies = dependencies  # None until DP-D17: links hold nothing
+        self.dependencies = DependencyGate()
         self.recovery_only_attempt = configured_recovery_only_attempt()
         self._rounds: dict[str, _LastEnd] = {}  # by the job of a repository that is polled now
         self._clock = monotonic
@@ -256,37 +254,29 @@ class GithubDispatchScheduler:
                 continue
             scope, _slots = await self._reload_scope_context(db, scope_id)
             preset_id, polled = scope.preset_id, _what_is_polled(scope)
-            gate = {} if self.dependencies is None else {"dependencies": self.dependencies}
             _poll_stage.set("poll_scope")
-            reading = await self.watcher.poll_scope(db, scope, client, **gate)
+            reading = await self.watcher.poll_scope(db, scope, client, dependencies=self.dependencies)
             await db.commit()
             if isinstance(client, GithubClient):
                 client.require_poll_available()
             if not await self._scope_remains_autonomous(db, scope_id):
                 continue
             scope, slots = await self._reload_scope_context(db, scope_id)
-            if gate:
-                # Without a reading of this very scope nothing was decided, so an empty list starts nothing.
-                gate_round = GateRound(ReadyList({}, {}, frozenset(), datetime.utcnow()),
-                                       BaseTarget("", None, scope.base_ref, None), client)
-                if reading and _what_is_polled(scope) == polled:
-                    _poll_stage.set("evaluate_dependencies")
-                    await refresh_names(db, client)  # the facts need the numbers of the repositories
-                    decided = await self.dependencies.evaluate_scope(db, scope, client, *reading)
-                    await db.commit()
-                    if isinstance(client, GithubClient):
-                        client.require_poll_available()
-                    if not await self._scope_remains_autonomous(db, scope_id):
-                        continue
-                    scope, slots = await self._reload_scope_context(db, scope_id)
-                    if _what_is_polled(scope) == polled:
-                        gate_round = decided
-                gate = {"gate_round": gate_round}
-            issues_by_number = {} if gate else await self._pending_issues_by_number(db, scope, client)
-            issue_labels_by_number = {
-                number: [label["name"] for label in issue.get("labels", []) if "name" in label]
-                for number, issue in issues_by_number.items()
-            }
+            # Without a reading of this very scope nothing was decided, so an empty list starts nothing.
+            gate_round = GateRound(ReadyList({}, {}, frozenset(), datetime.utcnow()),
+                                   BaseTarget("", None, scope.base_ref, None), client)
+            if reading and _what_is_polled(scope) == polled:
+                _poll_stage.set("evaluate_dependencies")
+                await refresh_names(db, client)  # the facts need the numbers of the repositories
+                decided = await self.dependencies.evaluate_scope(db, scope, client, *reading)
+                await db.commit()
+                if isinstance(client, GithubClient):
+                    client.require_poll_available()
+                if not await self._scope_remains_autonomous(db, scope_id):
+                    continue
+                scope, slots = await self._reload_scope_context(db, scope_id)
+                if _what_is_polled(scope) == polled:
+                    gate_round = decided
             _poll_stage.set("dispatch_pending")
             await self.dispatch.dispatch_pending(
                 db,
@@ -295,10 +285,8 @@ class GithubDispatchScheduler:
                 client=client,
                 classify=classify,
                 launcher=launcher,
-                issue_labels_by_number=issue_labels_by_number,
-                issue_details_by_number=issues_by_number,
+                gate_round=gate_round,
                 require_autonomy=True,
-                **gate,
             )
             await db.commit()
             if not await self._scope_remains_autonomous(db, scope_id):
@@ -534,30 +522,6 @@ class GithubDispatchScheduler:
             )
         ).scalars().all()
         return scope, list(slots)
-
-    async def _pending_issues_by_number(
-        self,
-        db: AsyncSession,
-        scope: TeamGithubScope,
-        client: GithubClient,
-    ) -> dict[int, dict]:
-        pending_numbers = (
-            await db.execute(
-                select(GithubWorkItem.issue_number).where(
-                    GithubWorkItem.scope_id == scope.id,
-                    GithubWorkItem.dispatch_status == "pending",
-                    pending_dispatch_allowed(),
-                )
-            )
-        ).scalars().all()
-        if not pending_numbers:
-            return {}
-        issues = await client.get_issues_by_number(
-            scope.repo_owner,
-            scope.repo_name,
-            list(pending_numbers),
-        )
-        return issues
 
     def _job_id(self, owner: str, repo: str) -> str:
         return f"{_JOB_PREFIX}{owner}/{repo}"

@@ -23,7 +23,7 @@ from app.services import campaign_record_service as campaigns
 from app.services.campaign_reading_service import load_readings, targets_of
 from app.services import factory_audit_service as audit
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
-from app.services.github_work_item_disposition_service import load_display_states
+from app.services.github_work_item_disposition_service import load_display_states, pending_dispatch_allowed
 from app.services.work_item_states import disposition_kind, is_done
 
 _STALE_AFTER_INTERVALS = 3
@@ -216,7 +216,10 @@ class AgentTeamCampaignService:
         # milestone. Keep the complete pending queue independent of those counts.
         displays = await load_display_states(db, rows)
         positions, dispatch_order = Counter(), []
-        pending = sorted((row for row in rows if row.dispatch_status == "pending" and row.id not in displays),
+        free = set(await db.scalars(select(GithubWorkItem.id).where(
+            GithubWorkItem.id.in_([row.id for row in rows if row.dispatch_status == "pending"]),
+            pending_dispatch_allowed())))
+        pending = sorted((row for row in rows if row.id in free),
                          key=lambda row: (row.scope_id, *dispatch_order_key(row)))
         for row in pending:
             scope = by_scope[row.scope_id]

@@ -223,8 +223,7 @@ async def test_prepared_issue_that_left_the_milestone_is_deferred(team, labels, 
 
     async with team.store() as db:
         await github_watcher_service._reconcile_closed_issues(
-            db, await team.scope_of(db, item), team.github.client, milestone="V1",
-            open_labeled_numbers=frozenset({1}), open_labeled={1: ready.issue(1)})
+            db, await team.scope_of(db, item), team.github.client, milestone="V1", ready=ready)
     row = await team.seen(item)
     assert (row.dispatch_status, row.status_note.split(".")[0]) == ("cancelled", "Deferred to V2")
     assert await team.withdrawn() == [] and await team.rows(MailMessage) == []

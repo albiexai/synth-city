@@ -22,7 +22,7 @@ from app.services.github_client import GithubClient
 from app.services.github_watcher_service import github_watcher_service
 from app.services.github_workspace_service import github_workspace_service
 from tests.agent_teams.test_github_verification_service import _database
-from tests.agent_teams.ready_round import ReadyClient
+from tests.agent_teams.ready_round import ReadyClient, dispatch_ready
 
 
 @pytest_asyncio.fixture
@@ -79,7 +79,7 @@ async def test_rate_limited_scheduler_skips_remaining_poll_stages(db):
     class Watcher(_FakeWatcher):
         async def poll_scope(self, db, scope, client, **_options):
             await super().poll_scope(db, scope, client)
-            await client.list_issues_with_label(scope.repo_owner, scope.repo_name, scope.dispatch_label)
+            await client.list_ready_issues(scope.repo_owner, scope.repo_name, scope.dispatch_label)
 
     def handler(request):
         requests.append(request.url.path)
@@ -578,76 +578,6 @@ async def test_scheduler_reloads_then_recovers_new_verification_escalation(db):
     assert items[4].continuation_nudged_at is not None
 
 
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_scheduler_escalates_pending_item_after_dispatch_label_is_removed(db):
-    scope = await _scope(db, autonomy=True, enabled=True)
-    item = GithubWorkItem(
-        scope_id=scope.id,
-        issue_number=2,
-        issue_title="stale pending item",
-        issue_url="https://github.com/o/r/issues/2",
-        github_updated_at=datetime.utcnow(),
-        dispatch_status="pending",
-    )
-    db.add(item)
-    await db.commit()
-    client = _RetryFlowClient(
-        {
-            "number": 2,
-            "state": "open",
-            "labels": [{"name": "area:backend"}],
-        }
-    )
-    service = GithubDispatchScheduler(
-        scheduler=_FakeScheduler(),
-        watcher=_FakeWatcher(),
-        dispatch=_RoutingDispatch(),
-        verification=_FakeVerification(),
-    )
-
-    await service.run_repo_once(db, "o", "r", client=client)
-
-    await db.refresh(item)
-    assert item.dispatch_status == "escalated"
-    assert item.escalation_reason == "dispatch_label_removed"
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_scheduler_blocks_launch_after_fresh_milestone_move():
-    prepared_rows = (False, True)
-    for prepared in prepared_rows:
-        try:
-            async with _database() as db:
-                await _check_scheduler_blocks_launch_after_fresh_milestone_move(db, prepared)
-        except (Exception, pytest.fail.Exception) as error:
-            error.add_note(f"Case parameters {prepared=}")
-            raise
-
-
-async def _check_scheduler_blocks_launch_after_fresh_milestone_move(db, prepared):
-    scope = await _scope(db, autonomy=True, enabled=True)
-    preset = await db.get(AgentTeamPreset, scope.preset_id)
-    preset.backlog_milestone = "V1"
-    item = GithubWorkItem(scope_id=scope.id, issue_number=2, issue_title="Moved issue", issue_url="u",
-                          github_updated_at=datetime.utcnow(), dispatch_status="pending",
-                          dispatch_nonce="0123456789abcdef" if prepared else None)
-    db.add(item)
-    await db.commit()
-    service = GithubDispatchScheduler(scheduler=_FakeScheduler(), watcher=_FakeWatcher(),
-                                      dispatch=_RoutingDispatch(), verification=_FakeVerification())
-
-    await service.run_repo_once(db, "o", "r", client=_RetryFlowClient({
-        "number": 2, "state": "open", "milestone": {"title": "V2"},
-        "labels": [{"name": scope.dispatch_label}],
-    }))
-
-    await db.refresh(item)
-    assert item.dispatch_status == "cancelled"
-    assert item.launch_id is None
-
-
 @pytest.mark.asyncio
 async def test_scheduler_checks_held_leases_with_no_enabled_slots(db):
     scope = await _scope(db, autonomy=True, enabled=True)
@@ -700,7 +630,7 @@ async def test_torn_attempt_does_not_skip_scope_monitoring(db, monkeypatch):
     class _TornAttemptDispatch(_FakeDispatch):
         async def dispatch_pending(self, db, scope, slots, **kwargs):
             self.dispatch_calls.append((scope.id, [slot.id for slot in slots]))
-            await github_dispatch_service.dispatch_pending(db, scope, slots, **kwargs)
+            await dispatch_ready(db, scope, slots)
 
     dispatch = _TornAttemptDispatch()
     verification = _FakeVerification()
