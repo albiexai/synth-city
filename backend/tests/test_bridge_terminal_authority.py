@@ -409,8 +409,8 @@ BRIDGE_STORES = [("agent-bridge", agent_bridge._terminal_tokens), ("cc-bridge", 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace,store", BRIDGE_STORES)
-async def test_readonly_ticket_refuses_undiscovered_target(namespace, store, signin_config, discovered):
-    response = await _issue(namespace, target="private:1.0", headers=OPERATOR)
+async def test_readonly_ticket_refuses_undiscovered_target(namespace, store, admin_client, discovered):
+    response = await _issue(namespace, target="private:1.0", caller=admin_client)
     assert refusal(response) == (404, "session_not_found")
     assert store._tokens == {}
 
@@ -418,8 +418,8 @@ async def test_readonly_ticket_refuses_undiscovered_target(namespace, store, sig
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace,store", BRIDGE_STORES)
-async def test_interactive_ticket_refuses_undiscovered_target(namespace, store, signin_config, discovered):
-    response = await _issue(namespace, target="private:1.0", purpose="interactive", headers=OPERATOR)
+async def test_interactive_ticket_refuses_undiscovered_target(namespace, store, admin_client, discovered):
+    response = await _issue(namespace, target="private:1.0", purpose="interactive", caller=admin_client)
     assert refusal(response) == (404, "session_not_found")
     assert store._tokens == {}
 
@@ -427,9 +427,9 @@ async def test_interactive_ticket_refuses_undiscovered_target(namespace, store, 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_readonly_ticket_for_discovered_session_works(namespace, signin_config, discovered, monkeypatch):
+async def test_readonly_ticket_for_discovered_session_works(namespace, admin_client, discovered, monkeypatch):
     relays = _record_relays(monkeypatch)
-    token = (await _issue(namespace, headers=OPERATOR)).json()["token"]
+    token = await _token(namespace, admin_client)
     with _connect(namespace, "deck:0.0", token, "readonly") as websocket:
         assert websocket.accepted_subprotocol == f"deck-terminal.{token}"
     # Registered under the requested target, attached by the discovered pane id.
@@ -440,14 +440,11 @@ async def test_readonly_ticket_for_discovered_session_works(namespace, signin_co
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
 @pytest.mark.parametrize("mode", ["readonly", "interactive"])
-async def test_relay_refuses_target_no_longer_discovered(namespace, mode, signin_config, discovered, monkeypatch):
+async def test_relay_refuses_target_no_longer_discovered(namespace, mode, admin_client, discovered, monkeypatch):
     relays = _record_relays(monkeypatch)
-    token = (await _issue(namespace, purpose=mode, headers=OPERATOR)).json()["token"]
+    token = await _token(namespace, admin_client, purpose=mode)
     discovered.clear()  # the session ended between the ticket and the attach
-    with pytest.raises(WebSocketDisconnect) as refused:
-        with _connect(namespace, "deck:0.0", token, mode):
-            pass
-    assert refused.value.code == 4404
+    assert _refused(namespace, "deck:0.0", token, mode) == 4404
     assert relays == []
 
 
