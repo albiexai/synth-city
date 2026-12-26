@@ -45,6 +45,7 @@ is offered on the same computer, and refused from another address, also with a f
   factory must finish or end them with their normal action.
 - On the second way up the check gave "not yet", because an escalated item of a closed issue has no normal end (#3193).
   The trial went on in spite of it.
+  The correction (#3199) was run on a copy of the same database: the item is listed, and it no longer blocks.
 - One item stopped because the trial set-up had removed the agents' temporary folder. This is not a fault of the product.
 - Copilot CLI, OpenCode 2, Pi and Muse Code did no full item. Each needs its own account. Their registration is in #2627.
   The Director accepted this for v4.7 on 2026-12-26.
