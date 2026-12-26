@@ -62,10 +62,13 @@ an item whose own prepared attempt holds the slot can still start.
 Each poll observes priority labels and clears removed values. Pending issues
 are refreshed again before the dispatch batch is ranked. Existing databases
 start with no explicit priority until labels are observed. Priority only orders
-attempts within one repository scope. It does not admit dependencies,
-preempt active work or order different repository scopes. The Leader still
-handles dependencies written in prose. Keep dependent issues unready until
-their prerequisites are satisfied.
+attempts within one repository scope. It does not change dependencies,
+preempt active work or order different repository scopes.
+
+Label every prepared issue as ready from the start. If an issue has to wait for
+another one, add a "blocked by" link on GitHub: the link holds it, and the
+factory starts it when its blockers are done. The Leader keeps no dependency
+list. See [Dependencies Between Issues](/guide/dependencies).
 
 All label, autonomy, pause/HOLD, routing/area, Leader, memory, reservation,
 workspace and concurrency gates still apply. A high-priority item waiting for
