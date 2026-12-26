@@ -7,7 +7,7 @@ const issues = (count: number) => `${count} ${count === 1 ? "issue" : "issues"}`
 export function ChainStrip({ data }: { data: CampaignChainResponse }) {
   const { longest, stations, unplaced, note } = data;
   const byNumber = new Map(stations.map((station) => [station.issue_number, station]));
-  const delivered = longest.issue_numbers.filter((number) => byNumber.get(number)?.state === "delivered");
+  const delivered = longest.issue_numbers.filter((number) => byNumber.get(number)?.states.includes("delivered"));
   // Only a complete reading can say that nothing remains. An unknown is never shown as zero.
   const complete = note === null && !longest.incomplete;
   let headline = `Longest remaining chain: ${issues(longest.length)}`;

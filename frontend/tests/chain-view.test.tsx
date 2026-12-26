@@ -146,8 +146,11 @@ describe("the chain view of the Work page", () => { // invariant
   });
 
   it("names the longest remaining chain, what it does not count, and that it can be longer", async () => {
+    // #103 is a delivered blocker that was reopened: delivered, and shown as needing attention.
+    const reopened = { ...station(103, "needs_attention"), states: ["delivered", "needs_attention"] };
     serve(chain({
-      longest: { issue_numbers: [101, 102, 103], length: 2, incomplete: true },
+      stations: [station(101, "delivered"), station(102, "ready"), reopened, station(104)],
+      longest: { issue_numbers: [101, 102, 103, 104], length: 2, incomplete: true },
       unplaced: [{ issue_number: 201, title: "In a circle", url: issueUrl(201), state: "blocked", states: ["blocked"], problem: 0 }],
       problems: [{ reason: "cycle", text: "#201 waits for itself", issue_numbers: [201] }],
     }));
@@ -155,9 +158,9 @@ describe("the chain view of the Work page", () => { // invariant
     const strip = screen.getByRole("region", { name: "Longest remaining chain" });
     expect(within(strip).getByText("Longest remaining chain: 2 issues")).toBeInTheDocument();
     expect(within(strip).getAllByRole("link").map((link) => [link.textContent, link.getAttribute("href")]))
-      .toEqual([101, 102, 103].map((number) => [`#${number}`, issueUrl(number)]));
+      .toEqual([101, 102, 103, 104].map((number) => [`#${number}`, issueUrl(number)]));
     expect(strip).toHaveTextContent("This counts issues, not time.");
-    expect(strip).toHaveTextContent("#101 is delivered and is not counted.");
+    expect(strip).toHaveTextContent("#101 is delivered and is not counted. #103 is delivered and is not counted.");
     expect(strip).toHaveTextContent("1 issue is not placed, so the chain can be longer.");
   });
 
