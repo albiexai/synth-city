@@ -30,7 +30,10 @@ from app.services.agent_config_settings import AgentConfigSettings
 from app.services.principal import Principal
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import create_session
+from tests.signin_required import required_signin as required_signin
 from tests.users.test_user_sessions import signin_config as signin_config
+
+pytestmark = pytest.mark.usefixtures("required_signin")
 
 
 class FakeSpawner:

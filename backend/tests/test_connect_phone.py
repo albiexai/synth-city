@@ -13,8 +13,11 @@ from app.api.v1.read_authority import READ_AUTHORITY
 from app.config import settings
 from app.main import app
 from app.services import connect_phone
+from tests.signin_required import required_signin as required_signin
 from tests.users.test_user_sessions import issue_session, signin_config as signin_config  # noqa: F401
 from tests.users.test_users_api import OPERATOR, refusal, user_store as user_store  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("required_signin")
 
 PATH = f"{settings.api_v1_prefix}/installation/connect-phone"
 STATUS = f"{settings.api_v1_prefix}/auth/status"
@@ -26,6 +29,7 @@ BORDER = 4  # the quiet zone of the specification, written out here so a change 
 async def client(user_store, signin_config, monkeypatch):  # noqa: F811
     monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
     signin_config.github_device_flow_enabled = True
+    signin_config.test_instance = False  # required sign-in reads it to judge the public URL
     signin_config.mobile_session_idle_minutes = 60
     signin_config.mobile_session_max_hours = 24
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
@@ -104,11 +108,12 @@ async def test_payload_matches_the_settings(url, client, user_store, signin_conf
     ],
     ids=lambda change: "-".join(f"{key}={value or 'empty'}" for key, value in change.items()),
 )
-async def test_nothing_is_shown_when_a_condition_fails(change, client, signin_config):  # noqa: F811
+async def test_nothing_is_shown_when_a_condition_fails(change, client, user_store, signin_config):  # noqa: F811
+    _, _, admin = await issue_session(user_store, "condition-admin", role="admin")
     for name, value in change.items():
         setattr(signin_config, name, value)
 
-    response = await client.get(PATH, headers=OPERATOR)
+    response = await client.get(PATH, headers=admin)
 
     assert response.status_code == 200
     assert response.json() == {"available": False}

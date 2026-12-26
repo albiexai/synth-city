@@ -12,12 +12,13 @@ from app.api.v1.supervisor_sessions import SupervisorSessionDetail
 from app.models.database import MailExternalActor, OperationsFinding, SupervisorSession
 from app.services import agent_team_supervisor_service as checkins
 from app.services.supervisor_sessions import reconcile, service, tmux
+from tests.signin_required import required_signin as required_signin
 from tests.supervisor_sessions.test_launch import _launch, env as env
 from tests.supervisor_sessions.test_stop_restart import FakePaneProbe
 from tests.users.test_user_sessions import signin_config as signin_config
 
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("required_signin")]
 
 QUESTION = "❯ 1. Confirm the next step\n☐ Continue\nEnter to select · ↑/↓ to navigate · Esc to cancel"
 
