@@ -160,8 +160,11 @@ async def test_subfolder_and_symlink_of_the_checkout_are_hidden(factory):
     factory.thread("link-below", factory.work / "link-below")
     factory.thread("neighbour", factory.work / "supervisors" / "1x")
     factory.thread("parent", factory.work)
+    (factory.ended / "moved").symlink_to(factory.repo)  # a subfolder that became a link to outside
+    factory.thread("moved", factory.ended / "moved")
+    factory.thread("left", factory.ended / ".." / ".." / "repo")  # only its text starts with the checkout
 
-    assert await factory.listed(CODEX) == {"codex-neighbour", "codex-parent"}
+    assert await factory.listed(CODEX) == {"codex-neighbour", "codex-parent", "codex-left"}
 
 
 async def test_thread_without_cwd_is_hidden(factory):
@@ -171,11 +174,18 @@ async def test_thread_without_cwd_is_hidden(factory):
     assert await factory.listed(CODEX) == set()
     (factory.codex / "state_5.sqlite").unlink()  # the session files are read instead
     assert await factory.listed(CODEX) == set()
+    plain = factory.work.parent / "project"  # the project filter compares the tidied path: no double space here
+    for name, cwd in (("nul", "/tmp/a\0b"), ("half-emoji", "/tmp/\ud83d"), ("good", plain)):
+        factory.rollout(name, cwd, "common words")  # a damaged cwd leaves out its own thread, not the list
+    in_project = f"{CODEX}&project_path={plain}"
+    assert await factory.listed(CODEX) == await factory.listed(in_project) == {"codex-good"}
 
     async with factory.maker() as db:  # a factory that never had a Supervisor hides nothing
         await db.execute(delete(SupervisorSession))
         await db.commit()
-    assert await factory.listed(CODEX) == {"codex-none", "codex-empty", "codex-relative"}
+    assert await factory.listed(CODEX) == {
+        "codex-none", "codex-empty", "codex-relative", "codex-nul", "codex-half-emoji", "codex-good"}
+    assert await factory.listed(in_project) == {"codex-good"}
 
 
 async def test_claude_plan_of_a_supervisor_is_hidden(factory):

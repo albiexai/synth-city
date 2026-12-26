@@ -44,19 +44,24 @@ async def supervisor_project_folders(db: AsyncSession) -> frozenset[str]:
 def in_supervisor_checkout(directory: str | None, checkouts: Collection[Path]) -> bool:
     """Whether a working directory is a Supervisor checkout or inside one. ``checkouts`` is supervisor_checkouts().
 
-    A directory that is unknown, relative or a link that loops could be any of them: it counts when there are any.
+    The path as recorded counts, and the path it resolves to now: a subfolder can have become a link since.
+    A directory that is unknown, relative, not a possible path or a link that loops could be any of them: it counts
+    when there are any.
     """
     if not checkouts:
         return False
     if not directory or not os.path.isabs(directory):
         return True
-    resolved = Path(os.path.realpath(directory))
     try:
+        resolved = Path(os.path.realpath(directory))
         resolved.stat()
+    except ValueError:  # a NUL or half a character, from a damaged record
+        return True
     except OSError as error:
         if error.errno == errno.ELOOP:
             return True
-    return any(resolved.is_relative_to(checkout) for checkout in checkouts)
+    recorded = Path(os.path.normpath(directory))  # normalised, so that ".." cannot hide a foreign folder
+    return any(path.is_relative_to(checkout) for path in (recorded, resolved) for checkout in checkouts)
 
 
 def is_private_folder(folder: str, private: Collection[str]) -> bool:
