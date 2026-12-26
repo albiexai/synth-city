@@ -132,7 +132,7 @@ async def test_t_l1_only_new_scopes_receive_new_orm_defaults(db):
     from app.services.github_watcher_service import github_watcher_service
     from tests.agent_teams.test_github_watcher_service import _FakeClient, _issue
     class StoredLabelClient(_FakeClient):
-        async def list_issues_with_label(self, owner, repo, label):
+        async def labeled(self, label):
             assert label == 'claude-deck-ready'
             return [_issue(818, ['claude-deck-ready', 'claude-deck-design'])]
     await github_watcher_service.poll_scope(db, existing, StoredLabelClient())

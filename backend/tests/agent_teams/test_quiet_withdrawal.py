@@ -15,9 +15,9 @@ from app.models.database import (
 )
 from app.services import campaign_record_service, github_coordination_service, github_dispatch_service as dispatch
 from app.services import github_withdrawal_service as withdrawal
-from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_watcher_service import github_watcher_service
 from app.services.retro_attempt_collector import collect_team_attempts
+from tests.agent_teams.ready_round import claim_start, dispatch_ready
 from tests.agent_teams.test_delivery_records import JANUARY
 from tests.agent_teams.test_dependency_hold import factory, is_released  # noqa: F401 - the fixture
 from tests.agent_teams.test_repository_identity import store  # noqa: F401 - the fixture
@@ -189,8 +189,7 @@ async def test_started_item_still_escalates(team, monkeypatch):
     async with team.store() as db:
         scope = await team.scope_of(db, item)
         slots = list((await db.scalars(select(AgentTeamSlot))).all())
-        await github_dispatch_service.dispatch_pending(
-            db, scope, slots, issue_labels_by_number={}, issue_details_by_number={})
+        await dispatch_ready(db, scope, slots, details={1: {"labels": []}})
     row = await team.seen(item)
     assert (row.dispatch_status, row.escalation_reason, row.lease) == ("escalated", "dispatch_label_removed", "lease")
 
@@ -242,7 +241,7 @@ async def test_withdrawal_and_claim_race(team, monkeypatch, winner):
     async def claim():
         async with team.store() as db:
             scope, row = await team.scope_of(db, item), await db.get(GithubWorkItem, item)
-            return await github_dispatch_service._claim_dispatch_start(
+            return await claim_start(
                 db, scope, row, owner_slot_id=row.owner_slot_id, routing_method="label", require_autonomy=False)
 
     owner, name, first = ((withdrawal, "release_unstarted", claim) if winner == "claim"

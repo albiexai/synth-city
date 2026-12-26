@@ -22,6 +22,7 @@ from app.services.github_client import GithubClient
 from app.services.github_watcher_service import github_watcher_service
 from app.services.github_workspace_service import github_workspace_service
 from tests.agent_teams.test_github_verification_service import _database
+from tests.agent_teams.ready_round import ReadyClient
 
 
 @pytest_asyncio.fixture
@@ -65,7 +66,7 @@ class _FakeWatcher:
     def __init__(self):
         self.calls = []
 
-    async def poll_scope(self, db, scope, client):
+    async def poll_scope(self, db, scope, client, **_options):
         self.calls.append(scope.id)
 
 
@@ -76,7 +77,7 @@ async def test_rate_limited_scheduler_skips_remaining_poll_stages(db):
     requests = []
 
     class Watcher(_FakeWatcher):
-        async def poll_scope(self, db, scope, client):
+        async def poll_scope(self, db, scope, client, **_options):
             await super().poll_scope(db, scope, client)
             await client.list_issues_with_label(scope.repo_owner, scope.repo_name, scope.dispatch_label)
 
@@ -158,11 +159,11 @@ class _FakeClient:
         }
 
 
-class _RetryFlowClient:
+class _RetryFlowClient(ReadyClient):
     def __init__(self, issue):
         self.issue = issue
 
-    async def list_issues_with_label(self, owner, repo, label):
+    async def labeled(self, label):
         return [self.issue]
 
     async def get_open_issues_by_number(self, owner, repo, numbers):
@@ -170,6 +171,9 @@ class _RetryFlowClient:
 
     async def get_issues_by_number(self, owner, repo, numbers):
         return {number: self.issue for number in numbers if number == self.issue["number"]}
+
+    async def resolve_repository(self, owner, repo, **_options):
+        return 1, f"{owner}/{repo}"
 
 
 class _FakeJob:
@@ -294,7 +298,7 @@ async def test_scheduler_orders_disjoint_monitors_around_verification(db):
     order = []
 
     class OrderedWatcher(_FakeWatcher):
-        async def poll_scope(self, db, scope, client):
+        async def poll_scope(self, db, scope, client, **_options):
             order.append("watcher")
 
     class OrderedDispatch(_FakeDispatch):
@@ -369,7 +373,7 @@ async def _check_scheduler_stops_after_autonomy_is_disabled_between_stages(db, s
             preset.autonomy_enabled = False
 
     class ToggleWatcher(_FakeWatcher):
-        async def poll_scope(self, db, scope, client):
+        async def poll_scope(self, db, scope, client, **_options):
             await record(db, scope, "watcher")
 
     class ToggleDispatch(_FakeDispatch):
