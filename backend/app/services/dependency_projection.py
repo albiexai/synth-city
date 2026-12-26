@@ -162,7 +162,8 @@ def project_cycle(cycle: Cycle, reader: Reader, target: BaseTarget) -> CycleInfo
         if len(numbers) > 1 or not all(reader.sees(link, target) for link in links):
             continue
         link = min(links, key=lambda link: link.repository)
-        issues.append(CycleIssue(repository=link.repository, number=link.number, url=_url(link.repository, link.number)))
+        issues.append(CycleIssue(
+            repository=link.repository, number=link.number, url=_url(link.repository, link.number)))
         names.append(f"#{link.number}" if reader.is_own(link, target) else f"{link.repository}#{link.number}")
     hidden = len(issues) < len(cycle.links)
     if hidden:

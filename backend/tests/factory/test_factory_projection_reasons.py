@@ -98,7 +98,8 @@ async def world(factory_store, monkeypatch):
         db.add_all([team, *(GithubRepositoryName(name=name, repository_id=number, checked_at=START)
                             for name, number in (("o/r", 7), ("o/other", 8)))])
         await db.flush()
-        other = TeamGithubScope(preset_id=team.id, repo_owner="o", repo_name="other", repo_path="/fake", base_ref="main")
+        other = TeamGithubScope(preset_id=team.id, repo_owner="o", repo_name="other", repo_path="/fake",
+                                base_ref="main")
         slot = AgentTeamSlot(preset_id=ids.team, position=0, display_name="Builder", provider="codex-cli",
                              repo_id="fixture", repo_name="r", repo_path="/fake")
         db.add_all([other, slot])
@@ -173,7 +174,8 @@ async def test_warning_for_started_item(world, person):
     await world.shown(*(decision(number, *waits) for number in (1, 3, 4, 5)))
     for number, code in ((1, "owner_ack_required"), (2, "work_queued")):
         row = await item_of(person, world, number)
-        assert (row["dependencies"]["state"], row["dependencies"]["text"]) == ("warning", "Started before #5 was linked")
+        info = row["dependencies"]
+        assert (info["state"], info["text"]) == ("warning", "Started before #5 was linked")
         assert row["waiting"]["reason_code"] == code
     for quiet in (3, 4, 5):
         assert "dependencies" not in await item_of(person, world, quiet)
