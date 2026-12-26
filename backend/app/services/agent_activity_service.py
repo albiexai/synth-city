@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import JSON, and_, exists, or_, select, update
+from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
@@ -44,6 +44,7 @@ from app.services.team_observation_flight import TeamObservationFlights
 from app.services.claude_activity_service import observe_claude
 from app.services.muse_activity_service import discover_muse_session, observe_muse
 from app.services.antigravity_activity_worker import discover_antigravity_conversation, observe_antigravity
+from app.utils.json_columns import same_json
 
 logger = logging.getLogger(__name__)
 
@@ -1018,12 +1019,9 @@ async def _save_codex_identities(db, inputs, metadata, current) -> bool:
             AgentTeamSlot.id != slot.id,
             AgentTeamSlot.provider.in_(SESSION_ID_PROVIDERS),
             AgentTeamSlot.launch_options["session_id"].as_string() == identity))
-        options_match = (or_(AgentTeamSlot.launch_options.is_(None),
-                             AgentTeamSlot.launch_options == JSON.NULL)
-                         if previous is None else AgentTeamSlot.launch_options == previous)
         result = await db.execute(update(AgentTeamSlot).where(
             AgentTeamSlot.id == slot.id, AgentTeamSlot.provider == entry[1],
-            AgentTeamSlot.launch_mode == "plain", options_match,
+            AgentTeamSlot.launch_mode == "plain", same_json(AgentTeamSlot.launch_options, previous),
             ~duplicate,
         ).values(launch_options={**(previous or {}), "session_id": identity, "use_last": False},
                  launch_mode="resume").execution_options(synchronize_session=False))

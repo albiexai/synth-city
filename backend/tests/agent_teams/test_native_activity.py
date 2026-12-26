@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import update
 
 from tests.agent_teams.test_github_verification_service import _database
 
@@ -863,7 +864,7 @@ def test_codex_capture_refuses_replaced_descriptor_file(codex_first_launch, monk
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid", ["binding", "duplicate", "mode"])
+@pytest.mark.parametrize("invalid", ["binding", "duplicate", "mode", "options"])
 async def test_codex_capture_does_not_replace_changed_or_duplicate_slot(db, codex_first_launch, monkeypatch, invalid):
     from unittest.mock import AsyncMock
     f = codex_first_launch
@@ -884,6 +885,10 @@ async def test_codex_capture_does_not_replace_changed_or_duplicate_slot(db, code
     elif invalid == "mode":
         slot.launch_mode = "resume"
         await db.commit()
+    elif invalid == "options":  # #3202: another writer saves options after this slot was read
+        await db.refresh(slot)
+        await db.execute(update(AgentTeamSlot).where(AgentTeamSlot.id == slot.id).values(
+            launch_options={"model": "other"}).execution_options(synchronize_session=False))
     values = AsyncMock(side_effect=[[entry], []]) if invalid == "binding" else AsyncMock(return_value=[entry])
     monkeypatch.setattr(activity, "_team_inputs", values)
     result = await activity.observe_team(db, preset.id)
