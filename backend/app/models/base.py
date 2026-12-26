@@ -28,7 +28,6 @@ def stop_broken_connections_at_once(engine: Engine) -> None:
     A cancelled statement breaks its connection. SQLAlchemy then waits until the statement ends, and a second
     cancellation interrupts that. The garbage collector closes the connection later, inside any other database call,
     and that call can wait for ever for a thread that has ended.
-
     ``stop()`` only tells the thread. It finishes the statement and closes the connection, which rolls back.
     """
     engine.dialect.do_terminate = lambda connection: connection.driver_connection.stop()
