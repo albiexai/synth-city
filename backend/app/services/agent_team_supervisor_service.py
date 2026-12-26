@@ -431,7 +431,7 @@ def _is_operations_finding_notice(root) -> bool:
         and all(type(payload[key]) is int and payload[key] > 0 for key in ("finding_id", "supervisor_actor_id"))
         and payload["kind"] in {
             "verifying_after_merge", "item_skipped", "admission_missing", "poll_rolled_back",
-            "workspace_provision_failed", "dependency_links_unreadable"}
+            "workspace_provision_failed", "dependency_links_unreadable", "repository_renamed"}
         and all(isinstance(payload[key], str) and bool(payload[key]) for key in ("subject", "detail")))
 
 
