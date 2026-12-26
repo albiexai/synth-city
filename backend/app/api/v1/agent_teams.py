@@ -3870,8 +3870,15 @@ async def abandon_github_work_item(
     # delivery_outcome stays null: an escalation is never a terminal delivery
     # outcome and later retries never inflate non-delivery counts.
     abandoned_item_id = item.id
-    await github_dispatch_service.abandon_by_operator(
-        db, item, note, actor=_write_actor(write_context))
+    if not await github_dispatch_service.abandon_by_operator(
+            db, item, note, actor=_write_actor(write_context)):
+        present = await db.scalar(select(GithubWorkItem.dispatch_status).where(GithubWorkItem.id == abandoned_item_id))
+        if present is None:
+            raise HTTPException(status_code=404, detail="GitHub work item not found")
+        raise HTTPException(status_code=409, detail={
+            "message": f"The work item changed before it could be abandoned. It is now `{present}`. "
+                       "Read it again, then decide.",
+            "block_code": "work_item_context_changed", "dispatch_status": present})
     return await _reload_work_item_response(db, abandoned_item_id)
 
 
