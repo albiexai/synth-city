@@ -10,16 +10,19 @@ import pytest_asyncio
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 
+from app.config import settings
 from app.models.database import (
     AgentTeamLaunchItem, AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubAttemptScopeRevision, GithubWorkItem,
     GithubWorkspace, MailMessage, TeamGithubScope,
 )
-from app.services import owner_observation_pause
+from app.services import factory_audit_service, owner_observation_pause
 from app.services.agent_bridge import spawn
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
 from app.services import github_watcher_service as watcher
+from app.services.github_app_auth_service import github_app_auth_service
 from app.services.github_dispatch_service import BriefNotStored, _item_identity, github_dispatch_service
+from app.services.github_terminal_revision_service import TerminalRevisionContextChanged
 from app.services.github_verification_service import github_verification_service
 from app.services.github_watcher_service import defer_milestone_exit, github_watcher_service
 from app.services.github_workspace_service import github_workspace_service
@@ -505,6 +508,11 @@ class Attempts:
             status = item.dispatch_status
             if decision == "cancelled":
                 item.dispatch_status, item.status_note = "cancelled", "Ended by the operator."
+            elif decision == "stopped":
+                await github_dispatch_service.abandon_by_operator(
+                    db, item, "Stopped by the operator.", actor=factory_audit_service.derive_actor(actor_kind="operator"))
+            elif decision == "retry asked":  # The owner still holds the workspace, so the item stays escalated.
+                await github_dispatch_service.reset_for_retry(db, item)
             else:
                 item.dispatch_status = "escalated"
                 await github_workspace_service.release(db, item.id)
@@ -537,6 +545,34 @@ class Attempts:
         async with self.store() as db:
             await github_verification_service.process_scope(
                 db, await db.get(TeamGithubScope, self.scope), SimpleNamespace(get_pull=get_pull))
+
+    async def report(self, report, answer, decision=None):
+        """The owner reports a pull request. The decision is made while GitHub answers about it."""
+        def pull(number):
+            merged = {"merged": True, "merged_at": "2026-12-26T00:00:00Z", "merge_commit_sha": "b" * 40}
+            return {"number": number, "state": "open" if "open" in answer else "closed", "merged": False, "merged_at": None,
+                    "draft": True, "user": {"login": "deck[bot]"}, "base": {"ref": "master", "repo": self.repo},
+                    "head": {"ref": self.head_ref, "sha": "a" * 40, "repo": self.repo}, **(merged if answer == "merged" else {})}
+
+        async def pulls(*_args, **_kwargs):
+            if decision is not None:
+                await self.decide(decision)
+            return [pull(7), pull(8)] if answer == "two open" else [pull(7)]
+
+        async def get_pull(*_args, **_kwargs):
+            return (await pulls())[0]
+
+        client = SimpleNamespace(
+            get_pull=get_pull, list_pulls_for_head=pulls, get_repository=AsyncMock(return_value={"default_branch": "master"}),
+            get_ref=AsyncMock(return_value={"ref": f"refs/heads/{self.head_ref}"}))
+        async with self.store() as db:
+            item, scope = await db.get(GithubWorkItem, self.ids[0]), await db.get(TeamGithubScope, self.scope)
+            if report == "pr_opened":
+                return await github_verification_service.report_pr_opened(db, item, scope, 7, client)
+            scope.github_auth_mode, scope.github_app_installation_id = "app", 5
+            workspace = (await db.scalars(select(GithubWorkspace).where(GithubWorkspace.leased_item_id == item.id))).one()
+            await db.commit()
+            await github_verification_service.report_pr_ready(db, item, scope, self.head_ref, workspace.lease_token, client)
 
 
 @pytest_asyncio.fixture
@@ -634,6 +670,62 @@ async def test_decision_after_a_failed_verification_wins(attempts, retries, deci
     assert after == attempts.after_decision
     notices = ["Checks"] if retries else ["Checks", "Autonomy escalation: retry_count_exhausted"]
     assert [mail.subject for mail in after[3]][:len(notices)] == notices
+
+
+@pytest.fixture
+def github_app(monkeypatch):
+    monkeypatch.setattr(settings, "github_app_bot_login", "deck[bot]")
+    monkeypatch.setattr(github_app_auth_service, "require_configuration", lambda **_kwargs: None)
+    monkeypatch.setattr(github_app_auth_service, "mint_repository_token", AsyncMock(return_value="fake"))
+
+
+REPORTED = {"active_scope_revision": 0, "pr_number": None, "dispatch_base_ref": "origin/master"}
+
+
+@DECISIONS
+@pytest.mark.parametrize("report, answer, issue_type", [
+    ("pr_opened", "open", "code"), ("pr_opened", "open", "design"), ("pr_opened", "merged", "code"),
+    ("pr_opened", "closed", "code"), ("pr_ready", "open", "code"), ("pr_ready", "open", "design"),
+    ("pr_ready", "two open", "code"), ("pr_ready", "merged", "code"), ("pr_ready", "closed", "code"),
+])
+async def test_report_keeps_a_decision_made_while_github_answers(
+    attempts, github_app, report, answer, issue_type, decision,
+):
+    """#3147: the report of an attempt that is no longer current is refused, and nothing of it is saved."""
+    await attempts.start(**REPORTED, issue_type=issue_type)
+    with pytest.raises(TerminalRevisionContextChanged):
+        await attempts.report(report, answer, decision)
+    assert await attempts.rows() == attempts.after_decision
+
+
+@pytest.mark.parametrize("asked_before", [False, True], ids=["first", "again"])
+@pytest.mark.parametrize("decision", ["stopped", "retry asked"])
+@pytest.mark.parametrize("answer", ["open", "merged", "closed"])
+async def test_report_keeps_a_decision_about_an_escalated_item(attempts, github_app, answer, decision, asked_before):
+    """The item stays escalated in the same attempt. Only the reason or the time of the retry request differs."""
+    asked = datetime.utcnow() - timedelta(hours=1) if asked_before else None
+    await attempts.start(**REPORTED, dispatch_status="escalated", escalation_reason="plan_blocked", retry_requested_at=asked)
+    with pytest.raises(TerminalRevisionContextChanged):
+        await attempts.report("pr_opened", answer, decision)
+    assert await attempts.rows() == attempts.after_decision
+
+
+@DECISIONS
+async def test_decision_after_the_design_review_notice_wins(attempts, github_app, decision):
+    """The new state and its Mail are one commit. Nothing is written after the members are woken."""
+    await attempts.start(**REPORTED, issue_type="design")
+    seen = []
+
+    async def nudge(*_args, **_kwargs):
+        if not seen:
+            item, = (await attempts.rows())[0]
+            seen.append((item.dispatch_status, item.pr_number))
+            await attempts.decide(decision)
+
+    attempts.wake.side_effect = nudge
+    await attempts.report("pr_opened", "open")
+    assert seen == [("awaiting_human_review", 7)]
+    assert await attempts.rows() == attempts.after_decision
 
 
 @pytest.mark.parametrize("outcome, trust_changed", [("refused", True), ("missing", False)])
