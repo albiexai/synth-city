@@ -7,6 +7,7 @@ import { NameSelect } from "../../filters";
 import { useObservation } from "../../reads";
 import { WORK_FILTER_CHANGE } from "../../rememberedWorkFilters";
 import { ReadStatus } from "../ReadStatus";
+import { ChainGraph } from "./ChainGraph";
 import { ChainProblems } from "./ChainProblems";
 import { ChainStrip } from "./ChainStrip";
 
@@ -97,6 +98,8 @@ export function ChainView({ params, teams, teamId, campaignId, noCampaign }: {
           <>
             <ChainProblems data={data} />
             <ChainStrip data={data} />
+            {/* A new key opens the graph again; a refresh keeps it, and the reader's place. */}
+            {data.stations.length > 0 && <ChainGraph key={`${campaignId}:${data.scope_id}`} data={data} />}
           </>
         ) : data.note === null && <p className="text-sm">This campaign has no issues in this repository.</p>
       )}
