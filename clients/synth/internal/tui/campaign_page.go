@@ -100,6 +100,61 @@ func flow(items []string, width int) []string {
 	return lines
 }
 
+// hourChart has one cell for each hour. An hour without a delivery has the
+// lowest cell, and every other hour a taller one.
+func hourChart(counts []int) (chart string, sum int) {
+	cells, most := []rune("▁▂▃▄▅▆▇█"), 1
+	for _, n := range counts {
+		most, sum = max(most, n), sum+n
+	}
+	for _, n := range counts {
+		chart += string(cells[(n*7+most-1)/most])
+	}
+	return chart, sum
+}
+
+// hourAverage words the deliveries an hour. It never says more than is known.
+func hourAverage(sum, hours int, atLeast bool) string {
+	switch {
+	case atLeast && sum >= hours:
+		return "at least " + strconv.Itoa(sum/hours) + " an hour"
+	case atLeast:
+		return "some delivery times are unknown"
+	case sum == 0 && hours == 1:
+		return "none in the last hour"
+	case sum == 0:
+		return "none in the last " + strconv.Itoa(hours) + " hours"
+	case sum < hours:
+		return "less than 1 an hour"
+	}
+	return "about " + strconv.Itoa((2*sum+hours)/(2*hours)) + " an hour"
+}
+
+// deliveredLines is the chart of the hours and the closed count, on one line
+// when both fit. Without counts only the closed count is there.
+func deliveredLines(row factory.CampaignProgress, p ink, width int) []string {
+	var lines []string
+	if len(row.PerHour) > 0 {
+		chart, sum := hourChart(row.PerHour)
+		average := hourAverage(sum, len(row.PerHour), row.PerHourAtLeast)
+		name := "Delivered per hour  "
+		if ansi.StringWidth(name+chart+"   "+average) > width {
+			name = "Per hour  "
+		}
+		lines = flow([]string{name + p.apply(ready, chart), average}, width)
+	}
+	if row.Closed <= 0 {
+		return lines
+	}
+	closed := strconv.Itoa(row.Closed) + " closed without delivery, not counted"
+	if len(lines) == 1 {
+		if gap := width - ansi.StringWidth(lines[0]) - ansi.StringWidth(closed); gap >= 3 {
+			return []string{lines[0] + strings.Repeat(" ", gap) + p.apply(quiet, closed)}
+		}
+	}
+	return append(lines, p.apply(quiet, closed))
+}
+
 // campaignProgressBody is the content of the Progress pane, width cells wide.
 func campaignProgressBody(row factory.CampaignProgress, p ink, width int) []string {
 	groups, total := campaignGroups(row)
@@ -140,10 +195,7 @@ func campaignProgressBody(row factory.CampaignProgress, p ink, width int) []stri
 		legend = append(legend, p.apply(alert, "backlog unknown: known issues only"))
 	}
 	body = append(body, flow(legend, width)...)
-	if row.Closed > 0 {
-		body = append(body, p.apply(quiet, strconv.Itoa(row.Closed)+" closed without delivery, not counted"))
-	}
-	return body
+	return append(body, deliveredLines(row, p, width)...)
 }
 
 // sides puts right at the end of the line. It takes the first of the choices
@@ -379,7 +431,11 @@ func deliveredPane(s screen, p ink, width, room int) []string {
 		if !d.At.IsZero() {
 			old = span(age(d.At, s.Now))
 		}
-		items = append(items, []string{p.apply(quiet, fmt.Sprintf(" %6s", old)) + "  " + p.apply(ready, "✓") + " " + plain(d.Title)})
+		line := p.apply(quiet, fmt.Sprintf(" %6s", old)) + "  " + p.apply(ready, "✓") + " "
+		if d.Number > 0 {
+			line += p.apply(link, workID(d.Number)) + "  "
+		}
+		items = append(items, []string{line + plain(d.Title)})
 	}
 	return listPane(p, "Just delivered", notes, items, len(done), width, room, -1)
 }
@@ -499,7 +555,7 @@ func campaignLists(s screen, p ink, width, room int) []string {
 		if i < len(right) {
 			r = right[i]
 		}
-		lines = append(lines, pad(l, leftWidth)+" "+r)
+		lines = append(lines, strings.TrimRight(pad(l, leftWidth)+" "+r, " "))
 	}
 	return lines
 }
