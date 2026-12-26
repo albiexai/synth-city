@@ -1,6 +1,6 @@
 # Deck E2E journeys
 
-The E2E journeys drive the built Deck UI in Chromium against one isolated Deck instance. They use synthetic seed data. They use no real agents, no credentials and no network except the local instance.
+The E2E journeys drive the built Deck UI in Chromium against an isolated Deck instance. They use synthetic seed data. They use no real agents, no real credentials and no network except the local instance.
 
 ## Terms
 
@@ -20,6 +20,29 @@ Use `gap` to describe missing coverage tracked under #1579. An entry may include
 
 The required `e2e` job checks the map against the candidate source and the active journey manifest. It rejects missing or stale entries and specs absent from the active collection.
 
+## The two projects
+
+A spec runs in one of two Playwright projects. Each project has its own instance.
+
+| Project | Instance | Specs |
+|---|---|---|
+| `signed-in` | Sign-in is required (`E2E_SIGNIN_REQUIRED=1`). | The list in [`signed-in-specs.ts`](signed-in-specs.ts). |
+| `chromium` | Sign-in is off. | All others. |
+
+Add a new spec to the list, unless it is about a factory with sign-in off.
+
+The fixture option `person` says whose credential the page has. It is stored once, before the first page load of each tab. In `signed-in` it is `admin`. To use another person: `test.use({ person: 'member' })`.
+
+| Person | Credential |
+|---|---|
+| `admin` | The session of `e2e-admin`, who directs every seeded team. |
+| `member` | The session of `e2e-member`, who directs no team. |
+| `key` | The Director key. A page with only the key sends its first reads without it, gets a 401 and repeats them. The guard reports that. |
+| `nobody` | None. |
+
+- `page.request` and `request` send no credential of the person. A page of `browser.newContext()` has none either.
+- Do not end a seeded session: no "Sign out", and no "Sign out everywhere" for these two people. Later journeys use the same session. `lane-f/local-signin.spec.ts` signs in with a session of its own.
+
 ## The isolated instance
 
 `scripts/e2e-instance.sh` does these steps:
@@ -29,9 +52,10 @@ The required `e2e` job checks the map against the candidate source and the activ
 3. It runs the seed, the backend and tmux with an allowlisted environment (`env -i`). `PATH` is the fake binaries and the system directories only. `SYNTH_CITY_URL` is the instance itself.
 4. It proves that tmux is private: a probe session must show the private socket, no other session and the instance `HOME`.
 5. It builds `frontend/dist`, unless `E2E_SKIP_BUILD=1`.
-6. It writes the seed database with `scripts/e2e/seed.py`. The seed starts four fake panes for the "Release crew" team in the private tmux server.
+6. It writes the seed database with `scripts/e2e/seed.py`. The seed starts four fake panes for the "Release crew" team in the private tmux server. It always creates the admin and the member, with one session each, and stores only the digests of the sessions.
 7. It starts the backend on `127.0.0.1:$E2E_PORT` from the temporary root, so no `.env` file loads. The backend serves the UI on the same origin. The backend reports the instance root and the run token on `/health` (only on a test instance).
-8. On exit, it stops the backend, kills only the private tmux server and removes only a marked root.
+8. With `E2E_SIGNIN_REQUIRED=1`, it also writes `run/sign-in` into the root. That script runs the sign-in command with the instance's own environment. The command prints a one-time code, and only in a terminal. Never let a code reach a step title, a message or a trace. Playwright also logs each address that a page opens while it waits for a locator.
+9. On exit, it stops the backend, kills only the private tmux server and removes only a marked root.
 
 The instance sets `TEST_INSTANCE=1`. The backend does not start the dispatch scheduler or run the start-up relay cleanup.
 
@@ -58,9 +82,9 @@ The instance refuses to start (exit status 2) when:
 
 ### Ports and run identity
 
-`playwright.config.ts` chooses two free ports for each run: `E2E_PORT` for the instance and `E2E_ISOLATION_PORT` for a second instance, started by `g0/isolation.spec.ts` and by `lane-f/signin.spec.ts` (a sign-in instance with `E2E_SIGNIN=1`). The run has one worker, so the two never use the port at the same time; each stops only the process it started. It also makes a random run token, `E2E_RUN_TOKEN`. So several runs on one host do not collide. Set `E2E_PORT` or `E2E_ISOLATION_PORT` to choose a port yourself.
+`playwright.config.ts` chooses three free ports for each run: `E2E_PORT` and `E2E_SIGNED_IN_PORT` for the instances of the two projects, and `E2E_ISOLATION_PORT` for one more instance, started by `g0/isolation.spec.ts` and by `lane-f/signin.spec.ts` (a sign-in instance with `E2E_SIGNIN=1`). The run has one worker, so the two specs never use the port at the same time; each stops only the process it started. It also makes a random run token, `E2E_RUN_TOKEN`. So several runs on one host do not collide. Set one of these variables to choose a port yourself.
 
-Before the first journey, the guard fixture reads `/health` and refuses to run when the server is not a Deck test instance, or when it reports another run token. A run therefore never tests another agent's instance. The refusal message shows neither the token nor the root. Teardown stops the instance, so both ports are free again.
+Before the first journey, the guard fixture reads `/health` and refuses to run when the server is not a Deck test instance, or when it reports another run token. A run therefore never tests another agent's instance. The refusal message shows neither the token nor the root. Teardown stops the instances, so the ports are free again.
 
 ### The seed clock
 
@@ -95,6 +119,7 @@ npm run e2e            # all @active journeys; starts and stops the instance
 npm run e2e:pending    # all @pending journeys
 npx playwright test e2e/g0/routes.spec.ts             # one file
 npx playwright test --grep "Overview"                 # journeys whose title matches
+npx playwright test --project=signed-in               # one project; both instances start
 ```
 
 The first run needs the backend venv (`backend/venv`), tmux and Chromium (`npx playwright install chromium`).
@@ -112,7 +137,7 @@ E2E_KEEP_ROOT=1 bash scripts/e2e-instance.sh
 E2E_REUSE_INSTANCE=1 npx playwright test e2e/g0/routes.spec.ts --headed
 ```
 
-Without the same `E2E_RUN_TOKEN`, the journeys refuse the running instance.
+Without the same `E2E_RUN_TOKEN`, the journeys refuse the running instance. For the `signed-in` project, export `E2E_SIGNED_IN_PORT` too, and start the instance with `E2E_PORT=$E2E_SIGNED_IN_PORT E2E_SIGNIN_REQUIRED=1`. Playwright starts an instance that does not run yet.
 
 After a failure, open the trace: `npx playwright show-trace test-results/<journey>/trace.zip`.
 
