@@ -16,11 +16,12 @@ from app.services.github_client import GithubClient
 from app.services.installation import engine, runner
 from app.services.installation.checks import git_github
 from app.services.installation.layout import InstallationLayout, LayoutResult
+from tests.signin_required import required_signin as required_signin
 from tests.users.test_read_authority import read_client  # noqa: F401
 from tests.users.test_user_sessions import issue_session, signin_config  # noqa: F401
 from tests.users.test_users_api import OPERATOR, refusal, user_store  # noqa: F401
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
 CHECKS = "/api/v1/installation/checks"
 FIXES = "/api/v1/installation/fixes"
 REFRESH = f"{FIXES}/refresh_checks"
@@ -323,27 +324,29 @@ async def test_rerun_checks_only_the_selected_scope(read_client, user_store, mon
     monkeypatch.setattr(agent_teams, "evaluate_activation_readiness", readiness)
     url = f"{FIXES}/rerun_activation_readiness:{scope_id}"
 
-    preview = await read_client.get(url, params={"preview": "1"}, headers=OPERATOR)
+    _, _, admin = await issue_session(user_store, "rerun-admin", role="admin")
+    preview = await read_client.get(url, params={"preview": "1"}, headers=admin)
     assert preview.status_code == 200
     assert preview.json()["scope_id"] == scope_id
     readiness.assert_not_awaited()
 
-    applied = await read_client.post(url, headers=OPERATOR, json=CONFIRM)
+    applied = await read_client.post(url, headers=admin, json=CONFIRM)
     assert applied.status_code == 200
     assert applied.json()["result"] == readiness.return_value
     readiness.assert_awaited_once()
     assert readiness.await_args.args[0] == scope_id
     [event] = await fix_events(user_store)
     assert (event.source, event.scope_id) == ("installation.rerun_activation_readiness", scope_id)
-    assert event.actor_credential == "emergency_key"
+    assert event.actor_credential == "session"
 
 
 @pytest.mark.parametrize("name", ["unknown", "refresh_checks:1", "rerun_activation_readiness",
                                   "rerun_activation_readiness:999", "rerun_activation_readiness:9223372036854775808"])
 async def test_fix_unknown_action_404(name, read_client, user_store):
     url = f"{FIXES}/{name}"
-    assert (await read_client.get(url, headers=OPERATOR)).status_code == 404
-    assert (await read_client.post(url, headers=OPERATOR, json=CONFIRM)).status_code == 404
+    _, _, admin = await issue_session(user_store, "unknown-fix-admin", role="admin")
+    assert (await read_client.get(url, headers=admin)).status_code == 404
+    assert (await read_client.post(url, headers=admin, json=CONFIRM)).status_code == 404
     assert not await fix_events(user_store)
 
 
@@ -352,7 +355,8 @@ async def test_apply_requires_admin_and_confirmation(read_client, user_store, mo
     monkeypatch.setattr(runner.installation_runner, "refresh", refresh)
     _, _, member = await issue_session(user_store, "fix-member")
     assert refusal(await read_client.post(REFRESH, headers=member, json=CONFIRM)) == (403, "admin_required")
-    assert refusal(await read_client.post(REFRESH, headers=OPERATOR, json={})) == (
+    _, _, admin = await issue_session(user_store, "confirming-admin", role="admin")
+    assert refusal(await read_client.post(REFRESH, headers=admin, json={})) == (
         400, "director_confirmation_required",
     )
     refresh.assert_not_awaited()
