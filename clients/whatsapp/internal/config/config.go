@@ -154,7 +154,7 @@ func writeNew(path, text string, mode fs.FileMode) error {
 
 // made are the files that the connector and its database make. The lock file
 // stays: see Lock.
-var made = []string{"config.json", "token", "session.db", "session.db-journal", "connector.db", "connector.db-journal"}
+var made = []string{"config.json", "token", newTokenName, "session.db", "session.db-journal", "connector.db", "connector.db-journal"}
 
 // Remove deletes the connector's files from a state folder, by name. It follows
 // no link and leaves every other file.

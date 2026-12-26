@@ -76,6 +76,12 @@ func (t Terminal) discard() (bool, error) {
 		return false, err
 	}
 	defer func() { _ = term.Restore(fd, before) }()
+	// The read of a stopped prompt still runs, and can take the text first. So
+	// the read here must not wait for more.
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return false, err
+	}
+	defer func() { _ = unix.SetNonblock(fd, false) }()
 	ready, part := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, make([]byte, 4096)
 	for more := false; ; {
 		// A moment, for the next part of a paste.
@@ -83,7 +89,7 @@ func (t Terminal) discard() (bool, error) {
 		if err == nil && count > 0 {
 			count, err = unix.Read(fd, part)
 		}
-		if errors.Is(err, unix.EINTR) { // a signal, such as a new window size
+		if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) { // a new window size, or no text
 			continue
 		}
 		if err != nil || count == 0 {
@@ -114,6 +120,8 @@ func (t Terminal) ask(ctx context.Context, question string, read func() (string,
 	case r := <-done:
 		return r.text, r.err
 	case <-ctx.Done():
+		// Typed text without its Enter is unread, and the shell would show it.
+		_, _ = t.discard()
 		_ = term.Restore(int(t.In.Fd()), before)
 		return "", ctx.Err()
 	}

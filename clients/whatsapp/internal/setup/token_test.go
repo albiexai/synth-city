@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
@@ -156,15 +157,22 @@ func TestTokenNeedsASavedConfiguration(t *testing.T) {
 }
 
 func TestStoppedTokenCommandKeepsTheOldOne(t *testing.T) {
-	dir := linked(t)
-	want := files(t, dir)
-	r := replacing(t, dir)
-	r.until("hidden prompt", func() bool { return !r.echoes() })
-	r.stop()
-	if err := r.end(); !errors.Is(err, context.Canceled) || !r.echoes() {
-		t.Errorf("error %v, echo %v", err, r.echoes())
-	}
-	if got := files(t, dir); !maps.Equal(got, want) {
-		t.Errorf("files %q", got)
+	// Many times: the stopped read and the clean-up run beside each other.
+	for range 30 {
+		dir := linked(t)
+		want := files(t, dir)
+		r := replacing(t, dir)
+		r.typed("fake-new")               // without its Enter
+		time.Sleep(50 * time.Millisecond) // for the text to arrive
+		r.stop()
+		if err := r.end(); !errors.Is(err, context.Canceled) || !r.echoes() {
+			t.Errorf("error %v, echo %v", err, r.echoes())
+		}
+		if count := r.unread(); count != 0 {
+			t.Errorf("%d bytes are left for the shell", count)
+		}
+		if got := files(t, dir); !maps.Equal(got, want) {
+			t.Errorf("files %q", got)
+		}
 	}
 }

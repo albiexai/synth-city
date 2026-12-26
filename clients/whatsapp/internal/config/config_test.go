@@ -257,7 +257,7 @@ func TestRemoveDeletesOnlyItsFiles(t *testing.T) {
 	dir := stateFolder(t)
 	outside := filepath.Join(t.TempDir(), "outside")
 	for _, path := range []string{outside, filepath.Join(dir, "session.db-journal"),
-		filepath.Join(dir, "connector.db-journal"), filepath.Join(dir, "notes.txt")} {
+		filepath.Join(dir, "connector.db-journal"), filepath.Join(dir, "notes.txt"), filepath.Join(dir, "token.new")} {
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
