@@ -1,10 +1,10 @@
 # Supervisor guide
 
-This guide tells a Supervisor how to run a Synth City campaign. The Supervisor can be a person or an agent. Use it with the [Supervised Factory Playbook](/guide/supervised-factory-playbook), which describes the whole process. This guide covers the daily work: the check-in, the merge audit, splitting an issue, upgrades and recovery. You can run a check-in and a merge audit from this guide alone.
+This guide tells a [Supervisor](/guide/glossary) how to run a Synth City campaign. The Supervisor can be a person or an agent. In this guide, "Supervisor" means an external or a managed Supervisor. Use it with the [Supervised Factory Playbook](/guide/supervised-factory-playbook), which describes the whole process. This guide covers the daily work: the check-in, the merge audit, splitting an issue, upgrades and recovery. You can run a check-in and a merge audit from this guide alone.
 
 The supported scripts are in `scripts/supervisor/` in the Synth City source checkout. They use existing product routes and the GitHub CLI. They add no product route.
 
-The [managed Supervisor runner](https://github.com/albiexai/synth-city/blob/master/docs/deploy/managed-supervisor-runner.md) is separate infrastructure. It is not enabled for live launches and provides no recovery authority.
+The [Supervisor report runner (not enabled)](https://github.com/albiexai/synth-city/blob/master/docs/deploy/managed-supervisor-runner.md) is separate infrastructure. It is not a managed Supervisor, and it provides no recovery authority.
 
 ## What a Supervisor decides
 
