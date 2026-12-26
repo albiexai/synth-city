@@ -76,13 +76,21 @@ func (t Terminal) discard() (bool, error) {
 		return false, err
 	}
 	defer func() { _ = term.Restore(fd, before) }()
-	// A moment, for the rest of a paste.
-	ready := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	count, err := unix.Poll(ready, 100)
-	for errors.Is(err, unix.EINTR) { // a signal, such as a new window size
-		count, err = unix.Poll(ready, 100)
+	ready, part := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, make([]byte, 4096)
+	for more := false; ; {
+		// A moment, for the next part of a paste.
+		count, err := unix.Poll(ready, 100)
+		if err == nil && count > 0 {
+			count, err = unix.Read(fd, part)
+		}
+		if errors.Is(err, unix.EINTR) { // a signal, such as a new window size
+			continue
+		}
+		if err != nil || count == 0 {
+			return more, err
+		}
+		more = true
 	}
-	return count > 0, errors.Join(err, unix.IoctlSetInt(fd, unix.TCFLSH, unix.TCIFLUSH))
 }
 
 // ask writes the question and runs read. When ctx ends first, for a signal, it
