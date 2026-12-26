@@ -86,6 +86,17 @@ func TestEmptyKeyOrIDIsRefused(t *testing.T) {
 	}
 }
 
+func TestLookupErrorIsReported(t *testing.T) {
+	s, db := open(t, filepath.Join(t.TempDir(), "connector.db"), counter())
+	reserve(t, s, "7", "ID1")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if ours, err := s.IsOurs(ctx, "ID1"); err == nil {
+		t.Errorf("IsOurs on a closed database = %v without an error", ours)
+	}
+}
+
 func TestIdsAreKeptFor40Days(t *testing.T) {
 	s, _ := open(t, filepath.Join(t.TempDir(), "connector.db"), counter())
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
