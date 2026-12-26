@@ -197,14 +197,17 @@ describe("the chain view of the Work page", () => { // invariant
     }
   });
 
-  it("gives the age of an old reading only", async () => {
-    serve();
+  it("gives the time of the reading, and no time without a reading", async () => {
+    serve(); // a reading of 30 seconds ago
     await open("/work?team_id=1&view=chain");
-    expect(screen.queryByText(/as of/)).not.toBeInTheDocument();
+    expect(screen.getByText(/^Backlog as of .*\d/)).toBeInTheDocument();
     cleanup();
     resetFactoryReads();
-    serve(chain({ generated_at: "2026-12-24T10:20:00Z" }));
+    serve(chain({
+      note: "reading", observed_at: null, stations: [], longest: { issue_numbers: [], length: 0, incomplete: false },
+    }));
     await open("/work?team_id=1&view=chain");
-    expect(screen.getByText(/as of/)).toBeInTheDocument();
+    expect(screen.getByText("Reading the backlog")).toBeInTheDocument();
+    expect(screen.queryByText(/Backlog as of/)).not.toBeInTheDocument();
   });
 });

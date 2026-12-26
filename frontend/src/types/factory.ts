@@ -936,7 +936,6 @@ export type ChainProblem = {
 };
 
 export type CampaignChainResponse = {
-  generated_at: string;
   repositories: { scope_id: number; repository: string }[];
   /** Null: the team has several repositories and none is chosen. */
   scope_id: number | null;

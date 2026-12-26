@@ -10,9 +10,6 @@ import { ReadStatus } from "../ReadStatus";
 import { ChainProblems } from "./ChainProblems";
 import { ChainStrip } from "./ChainStrip";
 
-// The response does not say that a reading is stale. From this age, the view gives its time.
-const OLD_AFTER_MS = 5 * 60_000;
-
 const notes: Record<NonNullable<CampaignChainResponse["note"]>, string> = {
   reading: "Reading the backlog",
   no_scope: "No campaign scope set",
@@ -20,17 +17,13 @@ const notes: Record<NonNullable<CampaignChainResponse["note"]>, string> = {
   too_large: "This campaign has more than 1,000 issues. The chain is not complete",
   failed: "The backlog could not be read",
   partial: "Not all repositories of this campaign are read",
-  not_found: "A repository of this campaign no longer exists",
+  not_found: "The label or milestone of this campaign was not found",
 };
 
-function oldReading({ observed_at, generated_at, note }: CampaignChainResponse) {
-  if (!observed_at) return null;
-  const age = parseServerTime(generated_at).getTime() - parseServerTime(observed_at).getTime();
-  if (note !== "not_found" && note !== "failed" && age < OLD_AFTER_MS) return null;
-  const today = parseServerTime(observed_at).toDateString() === new Date().toDateString();
-  return formatServerTime(observed_at, {
-    ...(today ? {} : { month: "short", day: "numeric" }), hour: "2-digit", minute: "2-digit",
-  });
+/** The time of the reading, in the form of #2683. The response does not say whether a reading is stale. */
+function readAt(value: string) {
+  const today = parseServerTime(value).toDateString() === new Date().toDateString();
+  return formatServerTime(value, { ...(today ? {} : { month: "short", day: "numeric" }), hour: "2-digit", minute: "2-digit" });
 }
 
 export function ChainView({ params, teams, teamId, campaignId, noCampaign }: {
@@ -59,7 +52,6 @@ export function ChainView({ params, teams, teamId, campaignId, noCampaign }: {
   };
   const data = chain.data;
   const choosing = data && data.scope_id === null && data.repositories.length > 1;
-  const age = data && oldReading(data);
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-end gap-3">
@@ -82,7 +74,7 @@ export function ChainView({ params, teams, teamId, campaignId, noCampaign }: {
       )}
       {campaignId && <ReadStatus state={chain} />}
       {data?.note && <p role="status" className="text-sm text-muted-foreground">{notes[data.note]}</p>}
-      {age && <p className="text-sm text-muted-foreground">Backlog as of {age}</p>}
+      {data?.observed_at && <p className="text-xs text-muted-foreground">Backlog as of {readAt(data.observed_at)}</p>}
       {choosing && (
         <section className="space-y-2 rounded-lg border bg-card p-6 text-center text-sm">
           <p className="font-semibold">This team works in {data.repositories.length} repositories.</p>
