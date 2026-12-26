@@ -4649,7 +4649,7 @@ class GithubDispatchService:
                 if reserved.rowcount != 1:
                     await db.rollback()
                     continue
-                await agent_mail_service.send_message(db, MailMessageCreate(
+                message = await agent_mail_service.send_message(db, MailMessageCreate(
                     kind="message", recipient_member_id=recipient_id,
                     subject=f"Release {'retrying' if retrying else 'needed'}: issue #{number}", body_markdown=body,
                     payload={"kind": "github_lease_release_reminder", "work_item_id": item_id,
@@ -4672,7 +4672,7 @@ class GithubDispatchService:
                 raise
             await db.refresh(workspace)
             reminded += 1
-            await agent_mail_service.auto_nudge_members(db, [recipient_id])
+            await agent_mail_service.auto_nudge_members(db, [recipient_id], message_ids=[message.id])
         return reminded
 
     def _within_registration_grace(self, item: GithubWorkItem) -> bool:
@@ -4890,7 +4890,7 @@ class GithubDispatchService:
         if claim.rowcount != 1 or reminded is not None:
             return
         item.last_nudge_at = now
-        await agent_mail_service.send_message(db, MailMessageCreate(
+        message = await agent_mail_service.send_message(db, MailMessageCreate(
             recipient_member_id=request.leader_member_id, audience_type="member",
             audience_id=str(request.leader_member_id), subject=f"Ack needed: issue #{item.issue_number}",
             body_markdown=(f"The owner is waiting for your explicit plan decision on issue #{item.issue_number}. "
@@ -4916,7 +4916,7 @@ class GithubDispatchService:
         else:
             await record_uncovered_notice(db, preset.id, "leader_ack_wait")
         await db.commit()
-        await agent_mail_service.auto_nudge_members(db, [request.leader_member_id])
+        await agent_mail_service.auto_nudge_members(db, [request.leader_member_id], message_ids=[message.id])
 
     async def _nudge_owner_for_brief(
         self, db: AsyncSession, item: GithubWorkItem
@@ -5118,18 +5118,19 @@ class GithubDispatchService:
         payload: dict | None = None,
         delivery_key: str | None = None,
         commit: bool = True,
-    ) -> int | None:
-        """Send Mail to the owner. With ``commit=False`` the caller commits, and then wakes the returned member."""
+    ) -> tuple[int, int] | None:
+        """Send Mail to the owner. With ``commit=False`` the caller commits, and then wakes the returned member for
+        the returned message."""
         member = await self._owner_member(db, item)
         if member is None:
             return None
         from app.services.agent_mail_service import agent_mail_service
 
         if not commit:
-            await agent_mail_service.send_message(db, MailMessageCreate(
+            message = await agent_mail_service.send_message(db, MailMessageCreate(
                 kind="message", recipient_member_id=member.id, subject=subject, body_markdown=body_markdown,
                 payload=payload), commit=False, auto_nudge=False, delivery_key=delivery_key)
-            return member.id
+            return member.id, message.id
         await agent_mail_service.send_direct_message(
             db,
             recipient_member_id=member.id,
