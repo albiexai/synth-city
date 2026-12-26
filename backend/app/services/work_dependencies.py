@@ -79,17 +79,27 @@ def _is_marked(item: Row) -> bool:
     return disposition_kind(item.dispatch_status, item.attention_disposition) == "waiting"
 
 
+def _stored(scopes: Mapping[int, Row], item: Row) -> Evaluation | None:
+    """What a poll decided about the item, without what it found out about a mark that the item no longer has."""
+    evaluation = item.dependency_hold and from_json(item.dependency_hold)
+    if evaluation is None or evaluation.issue[0] != _repository(scopes[item.scope_id]):
+        return None
+    evaluation = replace(evaluation, started=item.first_brief_at is not None)
+    if _is_marked(item) and evaluation.mark_event_id == item.attention_disposition["audit_event_id"]:
+        return evaluation
+    return replace(evaluation, mark_event_id=None, results=tuple(
+        result for result in evaluation.results if not result.from_mark))
+
+
 def _done_marks(scopes: Mapping[int, Row], items: Collection[Row]) -> dict[int, DoneMark]:
     """Only what the poll found out about the mark that the item has now, and for the branch that its scope has now."""
     found = {}
     for item in items:
-        if item.dispatch_status != "escalated" or item.dependency_hold is None or not _is_marked(item):
+        evaluation = _stored(scopes, item) if item.dispatch_status == "escalated" else None
+        if evaluation is None:
             continue
-        evaluation = replace(from_json(item.dependency_hold), started=item.first_brief_at is not None)
         blocker = next((result.blocker for result in evaluation.results if result.from_mark and result.done), None)
         if (blocker is None or evaluation.hold is not None
-                or evaluation.mark_event_id != item.attention_disposition["audit_event_id"]
-                or evaluation.issue[0] != _repository(scopes[item.scope_id])
                 or evaluation.target.branch != scopes[item.scope_id].base_ref):
             continue
         eligible = github_dispatch_service.retry_eligibility(item, pending_approval=item.pending_approval)
@@ -102,14 +112,21 @@ def _unlabelled(
     decisions: Mapping[tuple[int, int], Evaluation],
 ) -> dict[tuple[int, int], Collection[Blocker]]:
     """From the stored readings of the campaigns. An issue that nobody has decided about yet is left out."""
-    labels = {(scope_id, issue.number): set(issue.labels) for (scope_id, _), reading in readings.items()
-              for issue in reading.issues or () if issue.state == "open"}
+    labels = {(scope_id, issue.number): set(issue.labels) if issue.state == "open" else None
+              for (scope_id, _), reading in readings.items() for issue in reading.issues or ()}
     worked = {(_repository(scopes[item.scope_id]), item.issue_number) for item in items}  # by any team
 
-    waiting = [replace(from_json(item.dependency_hold), started=item.first_brief_at is not None) for item in items
-               if item.dependency_hold is not None and (item.dispatch_status == "pending" or _is_marked(item))]
-    waiting += [replace(decision, started=False) for key, decision in decisions.items()
-                if decision.issue not in worked and scopes[key[0]].dispatch_label in labels.get(key, ())]
+    def is_ready(key: tuple[int, int]) -> bool:
+        return scopes[key[0]].dispatch_label in (labels.get(key) or ())
+
+    waiting = [replace(decision, started=False) for key, decision in decisions.items()
+               if decision.issue not in worked and is_ready(key)]
+    for item in items:
+        key = item.scope_id, item.issue_number
+        # Not every item is in a reading. A poll withdraws one without the label, but only before its first brief.
+        if (item.dispatch_status == "pending" or _is_marked(item)) and (
+                is_ready(key) or key not in labels and item.first_brief_at is None):
+            waiting += filter(None, [_stored(scopes, item)])
     waits = defaultdict(set)
     for each in waiting:
         name, number = each.issue
@@ -120,7 +137,8 @@ def _unlabelled(
     found = {}
     for key, names in labels.items():
         decision = decisions.get(key)
-        if (decision is None or decision.issue in worked or replace(decision, started=False).hold is not None
+        if (names is None or decision is None or decision.issue in worked
+                or replace(decision, started=False).hold is not None
                 or names & {scopes[key[0]].dispatch_label, scopes[key[0]].design_label}):
             continue
         if issues := {issue for blocker, issue in waits[key[1]] if _same_repository(blocker, decision.target) is True}:
