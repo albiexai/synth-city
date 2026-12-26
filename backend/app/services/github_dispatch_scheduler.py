@@ -21,11 +21,12 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services.agent_mail_service import agent_mail_service
-from app.services.dependency_gate import DependencyGate
+from app.services.dependency_gate import DependencyGate, GateRound
+from app.services.dependency_rules import BaseTarget
 from app.services.github_approval_service import github_approval_service
 from app.services.github_client import GithubClient, github_client
 from app.services.github_coordination_service import github_coordination_service
-from app.services.github_dispatch_service import github_dispatch_service
+from app.services.github_dispatch_service import github_dispatch_service, _what_is_polled
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_recovery_gate import (
     GithubRecoveryOnlyAttempt,
@@ -46,10 +47,6 @@ _JOB_PREFIX = "github-dispatch:"
 
 # #1148: the stage a repo run is in, per task, so a poll failure finding says where it failed.
 _poll_stage: ContextVar[str | None] = ContextVar("poll_stage", default=None)
-
-
-def _what_is_polled(scope: TeamGithubScope) -> tuple[str, str, str, str]:
-    return scope.repo_owner.lower(), scope.repo_name.lower(), scope.dispatch_label, scope.base_ref
 
 
 class GithubDispatchScheduler:
@@ -190,11 +187,12 @@ class GithubDispatchScheduler:
             scope, slots = await self._reload_scope_context(db, scope_id)
             if gate:
                 # Without a reading of this very scope nothing was decided, so an empty list starts nothing.
-                ready = ReadyList({}, {}, frozenset(), datetime.utcnow())
+                gate_round = GateRound(ReadyList({}, {}, frozenset(), datetime.utcnow()),
+                                       BaseTarget("", None, scope.base_ref, None), client)
                 if reading and _what_is_polled(scope) == polled:
                     _poll_stage.set("evaluate_dependencies")
                     await refresh_names(db, client)  # the facts need the numbers of the repositories
-                    await self.dependencies.evaluate_scope(db, scope, client, *reading)
+                    decided = await self.dependencies.evaluate_scope(db, scope, client, *reading)
                     await db.commit()
                     if isinstance(client, GithubClient):
                         client.require_poll_available()
@@ -202,8 +200,8 @@ class GithubDispatchScheduler:
                         continue
                     scope, slots = await self._reload_scope_context(db, scope_id)
                     if _what_is_polled(scope) == polled:
-                        ready = reading[0]
-                gate = {"ready": ready}
+                        gate_round = decided
+                gate = {"gate_round": gate_round}
             issues_by_number = {} if gate else await self._pending_issues_by_number(db, scope, client)
             issue_labels_by_number = {
                 number: [label["name"] for label in issue.get("labels", []) if "name" in label]

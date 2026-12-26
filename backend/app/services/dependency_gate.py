@@ -13,15 +13,19 @@ from app.models.database import AgentTeamSlot, GithubWorkItem, TeamGithubScope
 from app.services.campaign_progress_service import IssueKey
 from app.services.campaign_record_service import milestone_title
 from app.services.dependency_facts import RequestRoom, load_facts, prove, read_target
-from app.services.dependency_hold_service import WaitingItem, load_waiting, release_held, store_decision
+from app.services.dependency_hold_service import (
+    WaitingItem, _as_read, hold_unstarted, load_waiting, release_held, store_decision,
+)
 from app.services.dependency_rules import BaseTarget, Evaluation, evaluate
 from app.services.github_client import GithubClient, GithubClientResponseError
 from app.services.github_dispatch_difficulty import difficulty_from_labels, tier_allows_difficulty
 from app.services.github_rate_limit_service import GithubRateLimited, github_rate_limit_service
+from app.services.github_withdrawal_service import _still_as_read, withdraw_unstarted
 from app.services.issue_links_service import Blocker, IssueLinks, blocker_from, read_links, total_blocked_by
 from app.services.operations_health_service import operations_health_service
 from app.services.ready_list_service import ReadyList, absent_rows, read_issue, read_ready_list
 from app.services.session_recovery import recover_session
+from app.services.unstarted_release import release_unstarted
 from app.services.work_item_states import disposition_kind
 
 logger = logging.getLogger(__name__)
@@ -31,6 +35,7 @@ logger = logging.getLogger(__name__)
 class GateRound:
     """What the starts of one round share for a scope."""
 
+    ready: ReadyList  # only what the gate has let go in this round starts
     target: BaseTarget  # that the poll of this round has read
     client: GithubClient
     # Not the room of the poll. A poll that used up its own requests must not hold what it has just let go.
@@ -74,8 +79,10 @@ class DependencyGate:
     async def evaluate_scope(
         self, db: AsyncSession, scope: TeamGithubScope, client: GithubClient, ready: ReadyList,
         links: Mapping[int, IssueLinks],
-    ) -> None:
+    ) -> GateRound:
         """Decide for every pending item of the scope, and release what a held one had reserved.
+
+        The result is for the starts of the same round.
 
         ``links``: of the listed issues. The links of another issue are unread, and that holds an item that has not
         started. ``db`` must have no pending writes: this commits. A failure is logged and holds or skips an item; only
@@ -89,15 +96,15 @@ class DependencyGate:
         # Links never hold a started item. When its issue was not read, nothing follows, also not that it may start.
         waiting = [item for item in waiting
                    if not (item.started and ready.issue(item.issue_number) is None)]
+        target, facts = BaseTarget(repository, None, scope.base_ref, None), None
         if not waiting:
-            return
+            return GateRound(ready, target, client)
         found = {}
         for item in waiting:
             issue, read = (repository, item.issue_number), links.get(item.issue_number)
             found[issue] = read if read and read.issue == issue else IssueLinks(issue, "unread", False, None, (), None)
         blockers = {blocker for each in found.values() for blocker in each.blockers}
         room = RequestRoom()  # one for the whole round
-        target, facts = BaseTarget(repository, None, scope.base_ref, None), None
         try:
             target = await read_target(db, client, scope, room=room)
             proofs = await prove(db, client, scope, blockers, target, room=room)
@@ -128,6 +135,7 @@ class DependencyGate:
                 raise
             except Exception as error:  # noqa: BLE001 - without a stored decision the item does not start
                 await _failed(db, f"The decision for issue {item.issue_number}", scope.id, error)
+        return GateRound(ready, target, client)
 
 
 def _unread(waiting: Collection[WaitingItem], ready: ReadyList, links: Mapping[int, IssueLinks]) -> set[int]:
@@ -226,14 +234,16 @@ async def check_start(
         teams=frozenset({scope.preset_id}) if matches_milestone_route(routes, scope.preset_id, title) else
         frozenset(team for team, configured in routes.items() if configured and configured == title))
     owner = next((slot for slot in slots if slot.id == owner_slot_id), None)
+    # A person can choose a builder that no area label names. Only a choice of the dispatcher follows the labels.
+    follows_labels = routing_method == "label" or routing_method == "classified" and bool(route.lane)
     same_choice = (
         route.issue_type == item.issue_type and owner is not None
         and tier_allows_difficulty(owner.capability_tier, difficulty)
-        and (owner_slot_id in route.lane if route.lane or routing_method == "label" else True))
+        and (owner_slot_id in route.lane or not follows_labels))
     outcome = None
     if issue["state"] == "closed" and not started:
         outcome = "withdraw"
-    elif scope.preset_id not in route.teams:
+    elif route.teams != {scope.preset_id}:  # with two teams for one milestone, admission gives it to neither
         outcome = "rerouted"
     elif scope.dispatch_label not in labels:
         outcome = "withdraw"
@@ -245,6 +255,27 @@ async def check_start(
     if isinstance(client, GithubClient):
         client.require_poll_available()  # a limit that a request met on the way ends the round, and holds nothing
     return StartCheck("held" if evaluation.hold else "start", evaluation, issue, route, read_at)
+
+
+async def refuse_unstarted(db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, check: StartCheck) -> bool:
+    """Write why the item does not start and give back what it had reserved, in one transaction.
+
+    ``item``: as it was before the check. False: it changed meanwhile, or its workspace could not be released.
+    ``db`` must have no pending writes: this commits.
+    """
+    if check.outcome == "withdraw":
+        return await withdraw_unstarted(
+            db, scope, item.reservation, issue=check.issue, observed_at=check.read_at,
+            reason="issue_closed" if check.issue["state"] == "closed" else "label_removed")
+    if check.outcome == "held":
+        return await hold_unstarted(db, scope, item, check.evaluation, source="start")
+    if check.outcome == "unreadable":
+        return await release_unstarted(
+            db, scope, item.reservation, only_if=_as_read(item),
+            then=dict(dispatch_status="pending", pending_reason="issue_unreadable", status_note=None))
+    return await release_unstarted(  # the next poll routes it again
+        db, scope, item.reservation, only_if=(*_as_read(item), *_still_as_read(scope, check.issue)),
+        then=dict(dispatch_status="pending", pending_reason=None, status_note=None))
 
 
 async def _failed(db: AsyncSession, what: str, scope_id: int, error: Exception) -> None:
