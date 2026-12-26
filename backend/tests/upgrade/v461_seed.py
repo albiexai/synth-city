@@ -5,6 +5,7 @@ the providers and the Mail that fails. No network, no process, a temporary HOME.
 """
 import asyncio
 from datetime import datetime
+import inspect
 import json
 import socket
 import subprocess
@@ -28,6 +29,7 @@ from app.models.database import (  # noqa: E402
 )
 from app.models.schemas import AgentTeamLaunchPlan, AgentTeamLaunchPlanItem  # noqa: E402
 from app.services import agent_mail_service as mail_module, agent_team_service as team_module  # noqa: E402
+from app.services import github_coordination_service as coordination  # noqa: E402
 from app.services.github_dispatch_service import github_dispatch_service as dispatch  # noqa: E402
 from app.services.github_workspace_service import github_workspace_service as workspaces  # noqa: E402
 
@@ -93,7 +95,8 @@ async def issue(db, scope, number):
 async def poll(item_id, *, brief="fails", launch="spawn", details=None, refused=False):
     """One dispatch of one item. ``brief``: stored, fails, or stored and then stopped. ``launch``: its result.
 
-    ``refused``: the repository is switched off while the worktree is prepared. The item keeps the attempt and waits.
+    ``refused``: while the worktree is prepared, a person switches the repository off, or in v4.7 sets an operator hold.
+    The item keeps the attempt and waits. In v4.7 any other refusal gives the attempt back.
     """
     send = mail.send_direct_message
     plan, spawn = teams.plan_launch, team_module.spawn_session
@@ -132,8 +135,14 @@ async def poll(item_id, *, brief="fails", launch="spawn", details=None, refused=
             await other.execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id).values(enabled=enabled))
             await other.commit()
 
+    gated = "gate_round" in inspect.signature(dispatch.dispatch_pending).parameters
+    hold_code = coordination.hold_code
+
     async def configured(*_args, **_kwargs):
-        await switch(not refused)
+        if refused and gated:
+            coordination.hold_code = lambda: "operator_hold"
+        else:
+            await switch(not refused)
 
     workspaces.configure_dispatch_worktree = configured
     mail.send_direct_message = sending
@@ -148,15 +157,19 @@ async def poll(item_id, *, brief="fails", launch="spawn", details=None, refused=
                 await db.merge(AgentPaneBinding(id=1, pane_pid=4242, pane_proc_start="77", slot_id=slots[1].id,
                                                 preset_id=scope.preset_id, tmux_target="fixture:0.0"))
                 await db.commit()
-            await dispatch.dispatch_pending(
-                db, scope, slots, issue_labels_by_number={item.issue_number: ["area:backend"]},
-                issue_details_by_number=details)
+            labels = {item.issue_number: ["area:backend"]}
+            if gated:
+                from tests.agent_teams.ready_round import dispatch_ready
+                await dispatch_ready(db, scope, slots, labels=labels)
+            else:  # v4.6.1
+                await dispatch.dispatch_pending(
+                    db, scope, slots, issue_labels_by_number=labels, issue_details_by_number=details)
     except (Stopped, RuntimeError):
         pass
     finally:
         mail.send_direct_message = send
         teams.plan_launch, team_module.spawn_session = plan, spawn
-        workspaces.configure_dispatch_worktree = configure
+        workspaces.configure_dispatch_worktree, coordination.hold_code = configure, hold_code
         await switch(True)
 
 

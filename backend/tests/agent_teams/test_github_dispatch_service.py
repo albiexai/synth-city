@@ -1343,13 +1343,13 @@ async def _check_dispatch_pending_escalates_when_dispatch_label_is_not_verified(
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_dispatch_label_removal_preserves_and_warns_about_prepared_attempt(db):
+async def test_dispatch_label_removal_preserves_and_warns_about_started_attempt(db):
     _, slots, scope = await _team(db)
     owner = slots[1]
     item = GithubWorkItem(
         scope_id=scope.id,
         issue_number=912,
-        issue_title="prepared stale item",
+        issue_title="started stale item",
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="pending",
@@ -1366,16 +1366,11 @@ async def test_dispatch_label_removal_preserves_and_warns_about_prepared_attempt
     )
 
     async def unexpected_launcher(*_args, **_kwargs):
-        raise AssertionError("a prepared item without the dispatch label must not launch")
+        raise AssertionError("a started item without the dispatch label must not launch")
 
-    await github_dispatch_service.dispatch_pending(
-        db,
-        scope,
-        slots,
-        launcher=unexpected_launcher,
-        issue_labels_by_number={912: ["area:backend"]},
-        issue_details_by_number={912: {"body": "label removed after preparation"}},
-    )
+    item.first_brief_at = datetime.utcnow()
+    await dispatch_ready(
+        db, scope, slots, launcher=unexpected_launcher, details={912: {"labels": [{"name": "area:backend"}]}})
 
     await db.refresh(item)
     await db.refresh(workspace)
@@ -8890,7 +8885,7 @@ async def _check_operator_abandon_survives_delayed_dispatch(wal_dispatch_session
         async def authority_refusal(*args, **kwargs):
             nonlocal calls
             calls += 1
-            if calls == (3 if stage == "post_brief_authority" else 2):
+            if calls == 2:  # after the brief
                 await pause()
                 return stage == "post_brief_authority"
             return await original(*args, **kwargs)
@@ -8913,8 +8908,7 @@ async def _check_operator_abandon_survives_delayed_dispatch(wal_dispatch_session
         async with maker() as db:
             scope = await db.get(TeamGithubScope, scope_id)
             slots = list((await db.scalars(select(AgentTeamSlot).where(AgentTeamSlot.preset_id == preset_id))).all())
-            await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-                issue_labels_by_number={9040: ["area:backend"]})
+            await dispatch_ready(db, scope, slots, launcher=launcher, labels={9040: ["area:backend"]})
 
     task = asyncio.create_task(dispatch())
     await asyncio.wait_for(reached.wait(), timeout=10)
@@ -8935,8 +8929,7 @@ async def _check_operator_abandon_survives_delayed_dispatch(wal_dispatch_session
         assert current.escalation_reason == "abandoned_by_operator"
         scope = await db.get(TeamGithubScope, scope_id)
         slots = list((await db.scalars(select(AgentTeamSlot).where(AgentTeamSlot.preset_id == preset_id))).all())
-        await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-            issue_labels_by_number={9040: ["area:backend"]})
+        await dispatch_ready(db, scope, slots, launcher=launcher, labels={9040: ["area:backend"]})
         if stage != "no_workspace":
             assert await db.scalar(select(func.count()).select_from(GithubWorkspace).where(
                 GithubWorkspace.leased_item_id == item_id)) == 1
