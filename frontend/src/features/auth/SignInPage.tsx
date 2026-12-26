@@ -192,9 +192,11 @@ export function SignInPage() {
       goAsNewPerson(returnTo, navigate)
     } catch (error) {
       clearOperatorToken()
-      setKeyError(error instanceof ApiHttpError && error.status === 401
-        ? 'That key was rejected. Check it and try again.'
-        : error instanceof Error ? error.message : 'The key could not be checked. Try again.')
+      const refusal = error instanceof ApiHttpError ? error : null
+      setKeyError(refusal?.status === 401 ? 'That key was rejected. Check it and try again.'
+        // #3195: the status call does not say whether there is a key, so the refusal is where the person learns it.
+        : refusal?.detailCode === 'operator_token_unconfigured' ? 'This factory has no emergency key.'
+          : error instanceof Error ? error.message : 'The key could not be checked. Try again.')
     }
   }
 
