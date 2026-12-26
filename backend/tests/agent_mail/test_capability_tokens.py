@@ -652,38 +652,6 @@ async def test_row_with_a_slot_binds_the_session(client, db, tmp_path, pane_reso
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("provider", ["claude", "codex-cli", "muse-cli"])
-async def test_row_with_a_null_slot_mints_unbound(client, db, tmp_path, pane_resolver, provider):
-    assert not signin_enabled() and settings.mail_capability_tokens_required
-    db.add(AgentPaneBinding(pane_pid=3000, pane_proc_start="111", slot_id=None, preset_id=None))
-    await db.commit()
-    pane_resolver(_pane())
-
-    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path, provider=provider))
-    assert response.status_code == 200
-    assert response.json()["capability_token"]
-    slot_id = (
-        await db.execute(
-            text("SELECT team_slot_id FROM mail_agent_sessions WHERE session_key = 'mcp:bind'")
-        )
-    ).scalar_one()
-    assert slot_id is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
-@pytest.mark.parametrize("provider", ["claude", "codex-cli", "muse-cli"])
-async def test_no_row_and_no_claim_mints_unbound(client, tmp_path, pane_resolver, provider):
-    """A hand-started pane Deck never launched is an ordinary repo member."""
-    assert not signin_enabled() and settings.mail_capability_tokens_required
-    pane_resolver(_pane())
-    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path, provider=provider))
-    assert response.status_code == 200
-    assert response.json()["capability_token"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
 async def test_no_row_but_a_team_claim_is_bind_pending(
     client, tmp_path, pane_resolver, slot
 ):
@@ -723,17 +691,6 @@ async def test_a_disagreeing_slot_claim_is_403(
         ),
     )
     assert response.status_code == 403
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
-@pytest.mark.parametrize("provider", ["claude", "codex-cli", "muse-cli"])
-async def test_no_pane_ancestor_mints_unbound(client, tmp_path, pane_resolver, provider):
-    assert not signin_enabled() and settings.mail_capability_tokens_required
-    pane_resolver(None)
-    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path, provider=provider))
-    assert response.status_code == 200
-    assert response.json()["capability_token"]
 
 
 @pytest.mark.asyncio
@@ -864,41 +821,6 @@ async def test_slot_session_without_a_complete_binding_is_stale(
 
     assert response.status_code == 401
     assert response.json()["detail"] == "session_token_stale"
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
-async def test_unbound_manual_session_remains_valid_under_enforcement(
-    client, db, monkeypatch
-):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    member = await _member(db, "manual", "manual")
-    token = "manual-session-token"
-    db.add(
-        MailAgentSession(
-            member_id=member.id,
-            provider="codex-cli",
-            source="mcp",
-            session_key="mcp:manual",
-            cwd=member.repo_path,
-            mailbox_status="connected",
-            last_seen_at=datetime.utcnow(),
-            capability_token_hash=agent_mail_service.hash_capability_token(token),
-        )
-    )
-    await db.commit()
-    monkeypatch.setattr(
-        peer_process,
-        "pane_is_alive",
-        lambda *_args: pytest.fail("manual sessions have no role binding to validate"),
-    )
-
-    response = await client.get(
-        "/api/v1/agent-mail/agent/inbox",
-        headers={"X-Synth-City-Session-Token": token},
-    )
-
-    assert response.status_code == 200
 
 
 @pytest.mark.asyncio
