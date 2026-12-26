@@ -24,6 +24,7 @@ FENCED = {"detail": {"code": "supervisor_pane_fenced", "message": "Use the Super
 
 @pytest.fixture
 def bridge(monkeypatch):
+    """Not the gated app: this is about the fence below the gate, which stops even a caller that every rule lets in."""
     app = FastAPI()
     app.include_router(agent.router, prefix="/agent")
     app.include_router(cc.router, prefix="/cc")
@@ -46,11 +47,9 @@ def bridge(monkeypatch):
 
     monkeypatch.setattr(read_authority, "read_identity", identity)
     monkeypatch.setattr(read_authority, "_authenticate_read", authenticate)
-    monkeypatch.setattr(terminal_access, "signin_enabled", lambda: True)
     monkeypatch.setattr(terminal_access, "discovered_pane", unused_discovery)
     monkeypatch.setattr(terminal_access.discovery, "discovered_pane_id", unused_discovery)
     for module in (cc, agent):
-        monkeypatch.setattr(module, "signin_enabled", lambda: True)
         monkeypatch.setattr(module, "_terminal_tokens", TerminalTokenStore())
         monkeypatch.setattr(module, "authorize_admin", authenticate)
         monkeypatch.setattr(module, "capture_pane_preview", unused)
@@ -124,7 +123,7 @@ def test_removing_the_fence_fails_the_delete_contract(bridge, monkeypatch):
         assert bridge.delete(url).status_code == 403
 
     assert_fenced()
-    monkeypatch.setattr(terminal_access, "signin_enabled", lambda: False)
+    monkeypatch.setitem(bridge.app.dependency_overrides, terminal_access.refuse_supervisor_pane, lambda: None)
     with pytest.raises(AssertionError):
         assert_fenced()
 

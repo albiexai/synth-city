@@ -127,7 +127,7 @@ async def test_authority_close_uses_4401_and_relay_unregisters(monkeypatch, revo
 async def test_relay_rechecks_authority_lost_after_route_check(monkeypatch, remove_recheck):
     from app.api.v1.agent_bridge import router
     from app.services import access_revocation
-    from app.services.agent_bridge.terminal_access import DiscoveredPane
+    from app.services.agent_bridge import terminal_access
     from app.services.bridge_terminal_tokens import TerminalTokenStore, TicketPrincipal
 
     target = "fixture:0.0"
@@ -149,8 +149,8 @@ async def test_relay_rechecks_authority_lost_after_route_check(monkeypatch, remo
 
     attach = AsyncMock()
     monkeypatch.setattr(router, "_terminal_tokens", store)
-    monkeypatch.setattr(router, "signin_enabled", lambda: True)
-    monkeypatch.setattr(router, "discovered_pane", lambda _target: DiscoveredPane("%7", 12))
+    monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda _target: "fixture")
+    monkeypatch.setattr(router, "discovered_pane", lambda _target: terminal_access.DiscoveredPane("%7", 12))
     monkeypatch.setattr(pty_relay, "pane_start", AsyncMock(return_value="34"))
     monkeypatch.setattr(access_revocation, "terminal_grant_allowed", route_read)
     monkeypatch.setattr(access_revocation, "connection_allowed", registered_read)

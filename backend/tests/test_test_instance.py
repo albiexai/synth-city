@@ -225,13 +225,13 @@ async def test_health_is_unchanged_on_a_normal_installation(monkeypatch):
     transport = httpx.ASGITransport(app=main.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         body = (await client.get("/health")).json()
-    assert set(body) == {"name", "version", "status", "read_admission"}
+    assert body == {"status": "running"}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("test_instance", [False, True])
 async def test_health_up_down_only_with_signin_on(monkeypatch, test_instance):
-    monkeypatch.setattr(main, "signin_enabled", lambda: True)
+    assert settings.signin_required
     monkeypatch.setattr(settings, "test_instance", test_instance)
     monkeypatch.setattr(settings, "test_instance_root", "/tmp/deck-e2e.synthetic")
     monkeypatch.setattr(settings, "test_instance_token", "synthetic-run-token-0001")
