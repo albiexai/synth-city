@@ -8,6 +8,11 @@ case "${1:-}" in
     cd "$ROOT/backend"
     exec "$ROOT/backend/venv/bin/python" -m app.cli.doctor "$@"
     ;;
+  dependencies)
+    shift
+    cd "$ROOT/backend"
+    exec "$ROOT/backend/venv/bin/python" -m app.cli.dependencies "$@"
+    ;;
   sign-in)
     shift
     cd "$ROOT/backend"
@@ -30,13 +35,15 @@ case "${1:-}" in
     printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' \
       '       synth-city sign-in [--port N | --end-all]' \
       '       synth-city agent-mail apply <harness> --url URL' \
-      '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]'
+      '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]' \
+      '       synth-city dependencies before-upgrade [--json]'
     ;;
   *)
     printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' \
       '       synth-city sign-in [--port N | --end-all]' \
       '       synth-city agent-mail apply <harness> --url URL' \
-      '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]' >&2
+      '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]' \
+      '       synth-city dependencies before-upgrade [--json]' >&2
     exit 3
     ;;
 esac
