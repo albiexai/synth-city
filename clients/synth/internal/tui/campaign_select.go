@@ -12,6 +12,7 @@ const (
 	listNeeds = iota
 	listUnder
 	listNext
+	listChain
 	listCount
 )
 
@@ -62,6 +63,17 @@ func (p *campaignPanel) issueRows(list int) (rows []issueRow) {
 		for i, q := range p.current().Next {
 			add(i, q.Number, q.Repository, "")
 		}
+	case listChain:
+		// A chain that has the focus never gives it to another repository's chain.
+		marked := ""
+		if p.sel.pinned && p.sel.list == listChain {
+			marked = p.sel.marks[listChain].repo
+		}
+		if chain, _ := p.shownChain(); chain != nil && longChain(*chain) && (marked == "" || marked == chain.Repository) {
+			for i, c := range chain.Issues {
+				add(i, c.Number, chain.Repository, "")
+			}
+		}
 	}
 	return rows
 }
@@ -91,6 +103,15 @@ func (m mark) find(rows []issueRow) int {
 	return max(0, min(m.at, len(rows)-1))
 }
 
+// markAt is the place of the marked row. The chain of another repository starts
+// at its first row.
+func (p *campaignPanel) markAt(list int, rows []issueRow) int {
+	if list == listChain && p.sel.marks[list].repo != rows[0].repo {
+		return 0
+	}
+	return p.sel.marks[list].find(rows)
+}
+
 // focused is the list with the focus: the pinned one while it has issue rows,
 // else the first that has them. It is -1 when no list has one.
 func (p *campaignPanel) focused() int {
@@ -111,7 +132,7 @@ func (p *campaignPanel) selectedItem(list int) int {
 		return -1
 	}
 	rows := p.issueRows(list)
-	return rows[p.sel.marks[list].find(rows)].item
+	return rows[p.markAt(list, rows)].item
 }
 
 func (p *campaignPanel) setMark(list int, rows []issueRow, at int) {
@@ -138,7 +159,7 @@ func (p *campaignPanel) settle() {
 	}
 	for list := range listCount {
 		if rows := p.issueRows(list); len(rows) > 0 {
-			p.setMark(list, rows, p.sel.marks[list].find(rows))
+			p.setMark(list, rows, p.markAt(list, rows))
 		}
 	}
 }
@@ -150,6 +171,8 @@ func (p *campaignPanel) selectKey(key string) {
 	if list < 0 {
 		return
 	}
+	// The key starts from the list that shows the focus.
+	p.sel.list, p.sel.pinned = list, true
 	step := 1
 	if key == "shift+tab" || key == "up" || key == "k" {
 		step = -1
@@ -157,13 +180,15 @@ func (p *campaignPanel) selectKey(key string) {
 	if key == "tab" || key == "shift+tab" {
 		for {
 			list = (list + step + listCount) % listCount
-			if len(p.issueRows(list)) > 0 {
+			// The chain is that of the list that the focus leaves.
+			if rows := p.issueRows(list); len(rows) > 0 {
+				p.setMark(list, rows, p.markAt(list, rows))
 				break
 			}
 		}
 	} else {
 		rows := p.issueRows(list)
-		p.setMark(list, rows, max(0, min(len(rows)-1, p.sel.marks[list].find(rows)+step)))
+		p.setMark(list, rows, max(0, min(len(rows)-1, p.markAt(list, rows)+step)))
 	}
 	p.sel.list, p.sel.pinned, p.sel.used = list, true, true
 }
