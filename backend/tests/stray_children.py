@@ -15,6 +15,8 @@ TOKEN_ENV = "SYNTH_TEST_STRAY_TOKEN"
 TOKEN = secrets.token_hex(16)
 os.environ[TOKEN_ENV] = TOKEN
 PROC = Path("/proc")
+# A new child shows an empty environment until its exec has ended. Measured under load: up to 16 ms.
+EMPTY_ENVIRONMENT_SECONDS = 1.0
 _owners = []
 
 
@@ -38,12 +40,33 @@ def parent_pid(pid, proc=PROC):
     return None if fields is None else int(fields[1])
 
 
-def has_token(pid, token, proc=PROC):
+def _environment(pid, proc):
     try:
-        environ = (proc / str(pid) / "environ").read_bytes()
+        return (proc / str(pid) / "environ").read_bytes()
     except OSError:
-        return False
-    return f"{TOKEN_ENV}={token}".encode() in environ.split(b"\0")
+        return None
+
+
+def _holds(environment, token):
+    return environment is not None and f"{TOKEN_ENV}={token}".encode() in environment.split(b"\0")
+
+
+def has_token(pid, token, proc=PROC):
+    return _holds(_environment(pid, proc), token)
+
+
+def _started_with_token(pid, identity, token, proc):
+    """Wait only while the environment of this same process is empty. Anything else is an answer."""
+    deadline = time.monotonic() + EMPTY_ENVIRONMENT_SECONDS
+    while True:
+        environment = _environment(pid, proc)
+        if start_identity(pid, proc) != identity:
+            return False  # the pid is free or belongs to another process: what was read proves nothing
+        if environment != b"":
+            return _holds(environment, token)
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.005)
 
 
 def _pids(proc):
@@ -92,7 +115,7 @@ class Owned:
         popen = child if isinstance(child, subprocess.Popen) else None
         pid = child.pid if popen else child
         identity = start_identity(pid, self.proc)
-        if identity is None or not has_token(pid, self.token, self.proc):
+        if identity is None or not _started_with_token(pid, identity, self.token, self.proc):
             raise RuntimeError(f"pid {pid} is not a live child started with this run's token")
         self._entries.append((pid, identity, popen))
         return pid
