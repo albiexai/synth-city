@@ -39,7 +39,7 @@ When a rule can do a job, the job belongs in the controller, not in an agent pro
 [![Hierarchy of roles: the Director at the top; the supervisor and the refinement helper as optional staff roles; the Leader; implementers and verifiers; the Synth City controller and GitHub as non-agent systems, not ranks](/images/operating-model/hierarchy.svg)](/images/operating-model/hierarchy.svg)
 
 - The line of command is Director → Leader → implementers and verifiers.
-- The supervisor and the refinement helper are **staff roles** beside that line. Both are optional. Without a supervisor, the Leader reports directly to the Director.
+- The supervisor and the refinement helper are **staff roles** beside that line. On this page, the supervisor is an [external Supervisor](/guide/glossary) that can also be the Maintainer. Both are optional. Without a supervisor, the Leader reports directly to the Director.
 - The supervisor uses the Director's powers only within the recorded delegation. It does not take the Leader's authority over plans and backlog assessments.
 - Each team has one Leader, selected by `leader_slot_id`. The Director chooses the number of implementers and verifiers. Repository scope limits such as `max_concurrent_dispatched` limit concurrent work, not team size.
 - The Synth City controller and GitHub are not ranks. The controller enforces the hierarchy with tokens, leases, limits and Mail identity. GitHub holds the backlog and the record.

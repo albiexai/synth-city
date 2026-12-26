@@ -51,7 +51,7 @@ On native macOS and Windows:
 - the configuration pages are expected to work;
 - a team agent cannot join Agent Mail with the default settings. With `MAIL_CAPABILITY_TOKENS_REQUIRED=false` it can, but without proof of who it is ([rollout notes](https://github.com/albiexai/synth-city/blob/master/docs/deploy/pr0-capability-tokens-rollout.md));
 - automatic backlog work does not run to the end: progress reports, plan approvals and automatic merges are refused without that proof;
-- sign-in with GitHub and Supervisors launched by the factory are not available.
+- sign-in with GitHub and [managed Supervisors](/guide/glossary) are not available.
 
 **Planned for v4.7:** sign-in becomes required, and it depends on this proof. Agent teams and Agent Mail will then stop working on native macOS and Windows. Support for native macOS is tracked in [#2616](https://github.com/albiexai/synth-city/issues/2616). On Windows, use WSL.
 

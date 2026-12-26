@@ -70,7 +70,7 @@ const hold = summary({
 
 const cases = [
   {
-    name: 'a team covered by the factory Supervisor',
+    name: 'a team covered by a default Supervisor',
     data: summary({
       supervisor_source: 'factory',
       supervisor_observation: {
@@ -78,7 +78,7 @@ const cases = [
         grace_seconds: 1800, note: null, attention: null,
       },
     }),
-    expects: [/^Factory Supervisor$/, 'Healthy'],
+    expects: [/^Default Supervisor$/, 'Healthy'],
   },
   {
     name: 'a team with a native restart and a transient observation gap',
