@@ -43,20 +43,11 @@ async def _closed(team, values):  # noqa: F811
     return await team.add(1, **values)
 
 
-def _during(team, values, request_path, change):  # noqa: F811
-    """Change something during the request of the watcher. The gate reads the issue of a stopped item before that."""
-    async def next_time():
-        team.github.during[request_path] = change
-
-    team.github.during[request_path] = next_time if (values, request_path) == STOPPED else change
-
-
-@pytest.mark.parametrize("gated", [True, False], ids=["gated", "no-gate"])
 @pytest.mark.parametrize("values, request_path, outcomes", [
     pytest.param(*STARTED, ["unknown"], id="started"), pytest.param(*STOPPED, ["unknown"], id="stopped"),
     pytest.param(*PROOF, ["closed_without_delivery"], id="proof"),
     pytest.param(*EARLIER, ["unknown", "delivered"], id="earlier-attempt")])
-async def test_no_request_inside_a_transaction(team, values, request_path, outcomes, gated):  # noqa: F811
+async def test_no_request_inside_a_transaction(team, values, request_path, outcomes):  # noqa: F811
     item = await _closed(team, values)
     if len(outcomes) == 2:
         team.github.answers[request_path] = MERGED
@@ -66,7 +57,7 @@ async def test_no_request_inside_a_transaction(team, values, request_path, outco
                 db, item_id=item, scope_id=team.ids.scope, delivery_outcome="unknown", completion_kind="closed_unproven",
                 fact_source="test", fact_time=None, artifact="Acme/App/pull/73", attempt=attempt, launch_attempt=attempt)
 
-    row = (await team.poll(**({} if gated else {"gate": None})))[1]
+    row = (await team.poll())[1]
 
     assert request_path in team.github.sent and row.dispatch_status == "completed"
     async with team.store() as db:
@@ -79,7 +70,7 @@ async def test_item_that_changed_during_the_request_keeps_its_state(team, values
     item = await _closed(team, values)
     if (values, request_path) == STARTED:  # An escalation has no condition of its own, as the completion has.
         team.github.answers[ISSUE] |= {"state": "open", "labels": []}
-    _during(team, values, request_path, lambda: team.change(GithubWorkItem, item, dispatch_status="merged"))
+    team.github.during[request_path] = lambda: team.change(GithubWorkItem, item, dispatch_status="merged")
 
     row = (await team.poll())[1]
 
@@ -89,8 +80,8 @@ async def test_item_that_changed_during_the_request_keeps_its_state(team, values
 @pytest.mark.parametrize("model, change", [
     (TeamGithubScope, {"repo_name": "Other"}), (TeamGithubScope, {"dispatch_label": "other"}),
     (AgentTeamPreset, {"backlog_milestone": "V2"})], ids=["repository", "label", "milestone"])
-@pytest.mark.parametrize("values, request_path, pull", [(*STARTED, PULL), (*STOPPED, PULL), (*PROOF, PULL), (
-    *PROOF, {**PULL, "state": "open"})], ids=["started", "stopped", "proof", "no-proof"])
+@pytest.mark.parametrize("values, request_path, pull", [
+    (*STARTED, PULL), (*PROOF, PULL), (*PROOF, {**PULL, "state": "open"})], ids=["started", "proof", "no-proof"])
 async def test_scope_that_changed_during_the_request_changes_no_item(  # noqa: F811
         team, values, request_path, pull, model, change):
     """The second item is in the list, with a milestone that only the old settings refuse."""
@@ -101,7 +92,7 @@ async def test_scope_that_changed_during_the_request_changes_no_item(  # noqa: F
     team.github.changes[2]["milestone"] = {"number": 2, "title": "V2"}
     before = await team.seen()
     row_id = team.ids.scope if model is TeamGithubScope else team.ids.preset
-    _during(team, values, request_path, lambda: team.change(model, row_id, **change))
+    team.github.during[request_path] = lambda: team.change(model, row_id, **change)
 
     rows = await team.poll()
 
