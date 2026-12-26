@@ -388,8 +388,8 @@ CASES = {
     "read=agent_or_user pane": _case("GET /agent-bridge/token", "agent", FOR_SHIM,
                                      query={"target": "deck:0.0", "purpose": "attachment"}),
     "read=agent_or_user preset": _case(f"GET {TEAMS}/presets/{{preset_id}}/summary", "agent", FOR_SHIM),
-    "read=agent_or_user scope": _case(f"GET {TEAMS}/github-scopes/{{scope_id}}/coordination-request", "agent",
-        FOR_SHIM, answer=(409, "leader_unavailable")),
+    "read=agent_or_user scope": _case(f"GET {TEAMS}/github-scopes/{{scope_id}}/coordination-request", "member",
+        FOR_SHIM, agent=(409, "leader_unavailable")),
     "read=agent_or_user work_item": _case(f"GET {TEAMS}/github-work-items/{{item_id}}/scope-revisions", "agent",
                                           FOR_SHIM),
 }
