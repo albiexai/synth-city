@@ -7,7 +7,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.config import settings
 from app.models.database import (AgentTeamPreset, FactoryAuditEvent,
@@ -16,6 +16,7 @@ from app.models.database import (AgentTeamPreset, FactoryAuditEvent,
 from app.services.factory_audit_service import sanitize_text
 from app.services.github_coordination_service import hold_code
 from app.services.github_ci_watch_service import github_ci_watch_service
+from app.services.session_recovery import is_query_defect
 from app.services.work_item_states import FINISHED_STATUSES
 
 _MUTATIONS = {'owner_status_report', 'approval_decision', 'handoff_reassignment', 'handoff_acceptance',
@@ -51,7 +52,9 @@ class GithubTeamIdleService:
                                       external_wait=external_wait)
         try:
             return await asyncio.wait_for(read(), timeout=8)
-        except (TimeoutError, OSError, ValueError, OperationalError):
+        except (TimeoutError, OSError, ValueError, DBAPIError) as error:
+            if is_query_defect(error):
+                raise
             await db.rollback()
             return await self._unavailable(db, preset_id, now)
 
@@ -63,7 +66,9 @@ class GithubTeamIdleService:
                 GithubTeamProgress.fingerprint != 'unknown').values(fingerprint='unknown',
                 last_progress_at=_utc(now or datetime.utcnow()).replace(tzinfo=None), items={}))
             await db.commit()
-        except (OperationalError, IntegrityError):
+        except (OSError, DBAPIError) as error:  # OSError: no new connection
+            if is_query_defect(error) and not isinstance(error, IntegrityError):
+                raise
             await db.rollback()
         return []
 
@@ -189,7 +194,9 @@ class GithubTeamIdleService:
                 if not scope.enabled:
                     return []
             return [{**entry, 'last_progress_at': since} for entry in public]
-        except (IntegrityError, OperationalError):
+        except DBAPIError as error:
+            if is_query_defect(error) and not isinstance(error, IntegrityError):
+                raise
             await db.rollback()
             return []  # A concurrent observation wins; never guess through an incomplete snapshot.
 
