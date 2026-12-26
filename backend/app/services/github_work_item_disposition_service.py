@@ -211,6 +211,8 @@ async def record_disposition(
         )
         event_id = event.id
         item.attention_disposition = {**mark, "audit_event_id": event_id}
+        if current.get("kind") == "waiting":  # what a poll found out about the old mark says nothing about the new one
+            item.dependency_hold = item.dependency_checked_at = None
         item.updated_at = now
     display_state = (await load_display_states(db, [item]))[work_item_id]
     await db.commit()
