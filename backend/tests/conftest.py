@@ -204,6 +204,9 @@ class GatedGithub:
                 "labels": [{"name": name} for name in labels],
                 "issue_dependencies_summary": {"total_blocked_by": total}}
 
+    def _ready(self, number):
+        return {**self.issue(number, len(self.listed[number])), **self.changes.get(number, {})}
+
     async def _answer(self, request):
         assert self.db is None or not self.db.in_transaction(), "a request inside a transaction"
         path = request.url.path
@@ -213,8 +216,7 @@ class GatedGithub:
         answer = self.answers.get(path)
         if path == "/repos/Acme/App/issues":
             page = int(request.url.params.get("page", 1))
-            rows = [{**self.issue(number, len(blockers)), **self.changes.get(number, {})}
-                    for number, blockers in self.listed.items()]
+            rows = [self._ready(number) for number in self.listed]
             following = request.url.copy_set_param("page", page + 1)
             answer = httpx.Response(200, json=rows[(page - 1) * 100:page * 100], headers={
                 "link": f'<{following}>; rel="next"'} if len(rows) > page * 100 else {})
@@ -229,6 +231,9 @@ class GatedGithub:
         elif path.lower() == "/repos/acme/app" and answer is None:
             answer = self.answers.get("/repos/Acme/App") or {
                 "id": 1, "full_name": "Acme/App", "default_branch": "main"}
+        elif answer is None and path.startswith(issues := "/repos/Acme/App/issues/"):
+            number = path.removeprefix(issues)
+            answer = self._ready(int(number)) if number.isdecimal() and int(number) in self.listed else None
         if answer is None:
             pytest.fail(f"Unexpected GitHub request: {path}")
         return answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
