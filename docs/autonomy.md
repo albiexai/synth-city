@@ -22,7 +22,7 @@ Synth City watches itself for seven conditions that used to be found only by han
 | `item_skipped` | Verification skipped the same work item. | 5 polls in a row, counted per repository scope. |
 | `admission_missing` | An issue carries the dispatch label but has no work item. | 3 polls in a row, per repository scope. |
 | `poll_rolled_back` | A poll of a repository failed, so everything it had not yet committed was discarded. | At the first failed run; it clears at the next good run. |
-| `dispatch_round_overdue` | No poll of a repository has ended, so nothing there is dispatched or merged. The finding gives the time of the last end. | After three poll intervals. It clears when a poll ends, also a failed one, or when the repository is no longer polled. A poll that runs for 30 minutes is stopped as failed, and the next one starts. |
+| `dispatch_round_overdue` | No poll of a repository has ended, so nothing there is dispatched or merged. The finding gives the time of the last end. | After three poll intervals. It clears when a poll ends, also a failed one, or when the repository is no longer polled. A poll that runs for 30 minutes, or for 15 intervals if that is longer, is stopped as failed, and the next one starts. |
 | `team_summary_overload` | Team summary observations repeatedly failed or hit busy refusals. | 10 failures or busy refusals within 5 minutes (300 s) for a team; clears after a 10-minute (600 s) recovery period. |
 | `campaign_finish_poll_failed` | The background campaign-finish poller failed a tick. | At the first failed finish tick; clears at the next clean tick (no team-scoped Supervisor notice). |
 
