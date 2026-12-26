@@ -119,12 +119,14 @@ def _rows(w):
     # A reminder that names its owner slot but no work item: the owner alone decides the harness.
     reminders.append(ReminderAttention(kind="backlog_reconcile", scope_id=ids["a2"], issue_numbers=[8],
         owner_slot_id=ids["claude"], reminder_count=2, reminder_cap=4))
+    retries = [row.model_copy(update={"reminder_count": 0, "retries_by_itself": True}) for row in reminders[:3]]
     waiting = [TeamWaitingInput(slot_id=ids["codex"], reason="question"),
                TeamWaitingInput(slot_id=ids["claude"], reason="trust")]
     supervisor = SupervisorObservation(status="late", actor_id=None, address=None, checked_at=None,
         next_check_at=None, grace_seconds=1800, note=None, attention="Supervisor check-in overdue")
     return {"human_actions": actions, "attention": attention, "required_ci_unreadable": ci,
-            "reminder_attention": reminders, "waiting_input": waiting, "supervisor_observation": supervisor}
+            "reminder_attention": reminders, "release_retries": retries, "waiting_input": waiting,
+            "supervisor_observation": supervisor}
 
 
 async def _service(db, w, monkeypatch):
@@ -211,6 +213,7 @@ async def test_provider_filter_keeps_rows_whose_owner_slot_has_that_provider(db,
     assert [r.work_item_id for r in result.human_actions] == [world.items["i1"], world.items["i3"]]
     assert [r.work_item_id for r in result.required_ci_unreadable] == [world.items["i1"], world.items["i3"]]
     assert [r.owner_slot_id for r in result.reminder_attention] == [ids["codex"], ids["codex"]]
+    assert [r.work_item_id for r in result.release_retries] == [world.items["i1"], world.items["i3"]]
     assert [r.slot_id for r in result.waiting_input] == [ids["codex"]]
     # The repository rows without an owner have no harness and are dropped; the team-level row follows the roster.
     assert all(r.work_item_id is not None or r.code == "hold" for r in result.attention)
@@ -250,7 +253,7 @@ async def test_the_filter_reaches_the_summary_and_the_trim_only_touches_the_team
     method passes the filter down and trims only the lists that come from team-wide services."""
     service, full = await _service(db, world, monkeypatch)
     trimmed = {"human_actions", "attention", "required_ci_unreadable", "reminder_attention",
-               "waiting_input", "supervisor_observation"}
+               "release_retries", "waiting_input", "supervisor_observation"}
     for filters in (
         {"scope_id": world.ids["a1"]},
         {"provider": "codex-cli"},
