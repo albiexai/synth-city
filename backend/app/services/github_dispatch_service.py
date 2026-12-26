@@ -8,7 +8,7 @@ import logging
 import re
 import secrets
 import subprocess
-from collections.abc import Awaitable, Collection, Iterable
+from collections.abc import AsyncIterator, Awaitable, Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from typing import TYPE_CHECKING
@@ -65,6 +65,7 @@ from app.services.github_dispatch_priority import dispatch_order_key, priority_f
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt
 from app.services.github_work_item_disposition_service import dependency_dispatch_allowed, pending_dispatch_allowed
+from app.services.github_terminal_revision_service import TerminalRevisionContextChanged, lock_terminal_transition
 from app.services.session_recovery import recover_session
 from app.services.work_item_states import disposition_kind
 from app.services.github_workspace_service import (
@@ -3602,6 +3603,15 @@ class GithubDispatchService:
         await db.refresh(item)
         await db.refresh(workspace)
 
+    @staticmethod
+    async def _items_in_turn(db: AsyncSession, *filters: ColumnElement[bool]) -> AsyncIterator[GithubWorkItem]:
+        """The items of one round. Each is read again when its turn comes, and left out when it no longer matches."""
+        for item_id in (await db.scalars(select(GithubWorkItem.id).where(*filters))).all():
+            item = await db.scalar(select(GithubWorkItem).where(GithubWorkItem.id == item_id, *filters)
+                                   .execution_options(populate_existing=True))
+            if item is not None:
+                yield item
+
     async def monitor_dispatched(
         self,
         db: AsyncSession,
@@ -3647,19 +3657,14 @@ class GithubDispatchService:
             }
         leader_wake = wake_state_by_slot.get(leader.id)
 
-        dispatched = (
-            await db.execute(
-                select(GithubWorkItem).where(
-                    GithubWorkItem.scope_id == scope.id,
-                    GithubWorkItem.dispatch_status == "dispatched",
-                    GithubWorkItem.pr_number.is_(None),
-                    GithubWorkItem.active_scope_revision == 0,
-                    or_(GithubWorkItem.handoff_state.is_(None), GithubWorkItem.handoff_state == "accepted"),
-                )
-            )
-        ).scalars().all()
-
-        for item in dispatched:
+        async for item in self._items_in_turn(
+            db,
+            GithubWorkItem.scope_id == scope.id,
+            GithubWorkItem.dispatch_status == "dispatched",
+            GithubWorkItem.pr_number.is_(None),
+            GithubWorkItem.active_scope_revision == 0,
+            or_(GithubWorkItem.handoff_state.is_(None), GithubWorkItem.handoff_state == "accepted"),
+        ):
             if self._within_registration_grace(item):
                 continue
             if leader_wake == "offline":
@@ -3801,17 +3806,13 @@ class GithubDispatchService:
             GithubWorkItem.active_scope_revision > 0,
             *(recovery_only_attempt.item_filters() if recovery_only_attempt else ()),
         )
-        items = (
-            await db.execute(
-                select(GithubWorkItem).where(
-                    GithubWorkItem.scope_id == scope.id,
-                    GithubWorkItem.dispatch_status == "dispatched",
-                    GithubWorkItem.pr_number.is_not(None),
-                    *item_filters,
-                )
-            )
-        ).scalars().all()
-        for item in items:
+        async for item in self._items_in_turn(
+            db,
+            GithubWorkItem.scope_id == scope.id,
+            GithubWorkItem.dispatch_status == "dispatched",
+            GithubWorkItem.pr_number.is_not(None),
+            *item_filters,
+        ):
             revision = (
                 await db.execute(
                     select(GithubAttemptScopeRevision).where(
@@ -4961,7 +4962,12 @@ class GithubDispatchService:
         *,
         initial_request: GithubApprovalRequest | None = None,
     ) -> None:
-        """Escalate, and commit it in one step with the open changes of the caller. The notice follows."""
+        """Escalate, and commit it in one step with the open changes of the caller. The notice follows.
+
+        An item that has changed since this session read it keeps its state. The caller's changes are then dropped too.
+        """
+        if self._already_escalated(item) or not await self._claim_as_read(db, item):
+            return
         owner_may_be_active = (
             item.dispatch_status == "dispatched" and item.owner_slot_id is not None
         )
@@ -4970,10 +4976,24 @@ class GithubDispatchService:
                 await db.rollback()
                 await db.refresh(item)
                 return
-        if not self._apply_escalation(item, reason, note):
-            return
+        self._apply_escalation(item, reason, note)
         await db.commit()
         await self._notify_committed_escalation(db, item, reason, note, owner_may_be_active=owner_may_be_active)
+
+    @staticmethod
+    async def _claim_as_read(db: AsyncSession, item: GithubWorkItem) -> bool:
+        """Hold the item until the commit, if it is still the attempt that this session has read.
+
+        False: another writer has decided meanwhile. Then every open change of this session is dropped.
+        """
+        item_id = item.id
+        try:
+            await lock_terminal_transition(db, item)
+        except TerminalRevisionContextChanged as changed:
+            await recover_session(db, changed, discard=True)
+            logger.info("Work item %s changed after it was read; its escalation is dropped", item_id)
+            return False
+        return True
 
     async def abandon_by_operator(
         self,
@@ -5041,9 +5061,15 @@ class GithubDispatchService:
         reason: str,
         note: str | None = None,
     ) -> None:
-        """Persist an escalation whose contract explicitly forbids mail."""
+        """Persist an escalation whose contract explicitly forbids mail. A changed item stays as in ``escalate``."""
+        if not await self._claim_as_read(db, item):
+            return
         self._apply_escalation(item, reason, note, preserve_existing_reason=False)
         await db.commit()
+
+    @staticmethod
+    def _already_escalated(item: GithubWorkItem) -> bool:
+        return item.dispatch_status == "escalated" and bool(item.escalation_reason)
 
     def _apply_escalation(
         self,
@@ -5055,11 +5081,7 @@ class GithubDispatchService:
     ) -> bool:
         if reason not in ESCALATION_REASONS:
             raise ValueError(f"undeclared escalation reason: {reason}")
-        if (
-            preserve_existing_reason
-            and item.dispatch_status == "escalated"
-            and item.escalation_reason
-        ):
+        if preserve_existing_reason and self._already_escalated(item):
             return False
         item.dispatch_status = "escalated"
         item.escalation_reason = reason
@@ -5080,12 +5102,19 @@ class GithubDispatchService:
         body_markdown: str,
         payload: dict | None = None,
         delivery_key: str | None = None,
-    ) -> None:
+        commit: bool = True,
+    ) -> int | None:
+        """Send Mail to the owner. With ``commit=False`` the caller commits, and then wakes the returned member."""
         member = await self._owner_member(db, item)
         if member is None:
-            return
+            return None
         from app.services.agent_mail_service import agent_mail_service
 
+        if not commit:
+            await agent_mail_service.send_message(db, MailMessageCreate(
+                kind="message", recipient_member_id=member.id, subject=subject, body_markdown=body_markdown,
+                payload=payload), commit=False, auto_nudge=False, delivery_key=delivery_key)
+            return member.id
         await agent_mail_service.send_direct_message(
             db,
             recipient_member_id=member.id,
@@ -5094,6 +5123,7 @@ class GithubDispatchService:
             payload=payload,
             delivery_key=delivery_key,
         )
+        return None
 
     async def notify_team(
         self,
