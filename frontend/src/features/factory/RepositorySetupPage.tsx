@@ -1178,6 +1178,10 @@ export function RepositorySetupPage() {
       <Button onClick={() => setStep(4)}>Review setup</Button>
     </div>}
     {step === 4 && <div className={panelClass}><h3 className="font-semibold">Review</h3><p>Repository: {draft.owner}/{draft.repo}</p><p>Checkout: {draft.path}</p><p>Base: {draft.baseRef}</p>
+      {/* #3195: without an emergency key, name the gaps here, before saving, and not only on the saved page. */}
+      {currentPreflight?.checks.operator_credential?.code === "operator_token_not_required"
+        && Object.entries(currentPreflight.checks).filter(([, check]) => check.status !== "ready")
+          .map(([name, check]) => <p key={name} className="text-sm">{name}: {check.status} ({check.code}). Remedy: {check.remedy}</p>)}
       <TestSuiteEditor suites={draft.testSuites} suggestions={currentPreflight?.test_suite_suggestions}
         onChange={(testSuites) => update({ testSuites })} disabled={busy || Boolean(recovery)} />
       {draft.mergePolicy === "auto" ? <>
