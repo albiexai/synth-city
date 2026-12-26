@@ -60,21 +60,22 @@ def _minutes_text(value) -> str:
     return text(value)
 
 
-def _overrun_minutes(item, limit_minutes: int, extension_minutes: int) -> int:
-    """The whole used minutes past the limit and its extensions (#2623), counted as the views show them.
+def _used_minutes(item) -> int:
+    """The ledger's used minutes, counting a started one, so what is left is never overstated (#2623)."""
+    return math.ceil((getattr(item, "effort_elapsed_seconds", None) or 0) / 60)
 
-    So an extension of N minutes after the limit shows exactly N minutes left.
-    """
-    used = (getattr(item, "effort_elapsed_seconds", None) or 0) // 60
-    return max(0, used - limit_minutes - extension_minutes)
+
+def _overrun_minutes(item, limit_minutes: int, extension_minutes: int) -> int:
+    """The used minutes past the limit and its extensions (#2623)."""
+    return max(0, _used_minutes(item) - limit_minutes - extension_minutes)
 
 
 def approximate_minutes(item) -> tuple[int, int] | None:
-    """The ledger's whole minutes used and what is left of the limit and its extensions (#2623); approximate."""
+    """The ledger's minutes used and what is left of the limit and its extensions (#2623); approximate."""
     limit = getattr(item, "effort_limit_minutes", None)
     if limit is None:
         return None
-    used = (getattr(item, "effort_elapsed_seconds", None) or 0) // 60
+    used = _used_minutes(item)
     return used, max(0, limit + (item.effort_extension_minutes or 0) - used)
 
 
@@ -618,7 +619,8 @@ class GithubEffortLimitService:
             try:
                 # The refusal and the Supervisor's notice use the same writer and validated state.
                 if status in _EXTENDABLE_STATUSES and await self._add_ceiling_notice(
-                        db, item=item, scope=scope, requested=granted, room=room, leader_member_id=leader_member_id):
+                        db, item=item, scope=scope, asked=minutes, requested=granted, room=room,
+                        leader_member_id=leader_member_id):
                     await db.commit()
                 else:
                     await db.rollback()
@@ -675,7 +677,7 @@ class GithubEffortLimitService:
         return self._result(item)
 
     async def _add_ceiling_notice(self, db: AsyncSession, *, item: GithubWorkItem, scope: TeamGithubScope,
-                                  requested: int, room: int, leader_member_id: int) -> bool:
+                                  asked: int, requested: int, room: int, leader_member_id: int) -> bool:
         """Add (never commit) the Supervisor's notice for a request beyond the ceiling: one per item and attempt.
 
         The caller holds the writer that validated the refusal. The notice and its wait commit together (#1300).
@@ -698,7 +700,8 @@ class GithubEffortLimitService:
             kind="message", sender_type="system", audience_type="team_preset", audience_id=str(preset_id),
             subject="Effort ceiling reached",
             body_markdown=(
-                f"Issue #{item.issue_number}: the Leader asked to extend the effort limit by {requested} minutes, beyond "
+                f"Issue #{item.issue_number}: the Leader asked to extend the effort limit by {asked} minutes. With the "
+                f"{requested - asked} minutes already past the limit, the step needs {requested} minutes of room, beyond "
                 f"the scope ceiling of {ceiling} minutes (limit {limit}, extensions so far {used}, {room} minutes of "
                 "room left). The Leader extends within the ceiling; beyond it, the Supervisor decides: raise the "
                 "scope's max_item_effort_minutes, split the issue, or stop the work. This notice grants no extension."),

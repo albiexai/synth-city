@@ -120,7 +120,6 @@ def test_the_view_shows_an_extension_and_the_room_still_left():
     assert view["extension_minutes"] == 15 and view["effective_limit_minutes"] == 75
     # #1101: another step of up to the per-step cap fits under the ceiling.
     assert view["extension_cap_minutes"] == 15 and set(view) == VIEW_KEYS
-    # #2623: past the limit nothing is left, never a negative number.
     past = service.effort_view(_row(limit=60, elapsed=75 * 60), SimpleNamespace(max_item_effort_minutes=120))
     assert (past["approximate_used_minutes"], past["approximate_left_minutes"]) == (75, 0)
 
@@ -203,8 +202,8 @@ async def test_the_work_item_context_shows_the_estimate_the_limit_and_the_extens
     assert context.effort is not None
     shown = context.effort.model_dump()
     assert shown["limit_minutes"] == 60 and shown["extension_minutes"] == 15
-    # #2623: the ledger's whole minutes used, and what is left of the limit with its extensions.
-    assert (shown["approximate_used_minutes"], shown["approximate_left_minutes"]) == (20, 55)
+    # #2623: the minutes used, a started one counted, and what is left of the limit with its extensions.
+    assert (shown["approximate_used_minutes"], shown["approximate_left_minutes"]) == (21, 54)
     assert shown["effective_limit_minutes"] == 75 and shown["ceiling_minutes"] == 120
     assert context.active_revision is not None and context.active_revision.effort == context.effort
     _no_private_values(fx, shown)

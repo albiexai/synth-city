@@ -375,7 +375,8 @@ async def test_an_approved_plan_without_an_estimate_uses_the_ceiling_at_decision
         item = await _item(fx, db)
         _, applied = await github_approval_service.decide(db, item, **decision_args)
         assert not applied and item.effort_limit_minutes == 15
-    assert (await _extend(fx, 1))["effective_limit_minutes"] == 16
+    # The ledger is one second past the limit, so the step adds that started minute too (#2623).
+    assert (await _extend(fx, 1))["effective_limit_minutes"] == 17
 
 
 @pytest.mark.invariant
@@ -1547,7 +1548,7 @@ async def _ceiling_notices(fx):
 async def test_a_request_beyond_the_ceiling_notifies_the_bound_supervisor_once_per_attempt(fx, caplog):
     from app.services.agent_team_supervisor_service import supervisor_inbox
 
-    await _limited(fx, limit=60)
+    await _limited(fx, limit=60, effort_elapsed_seconds=64 * 60 + 1)  # a started fifth minute past the limit
     await _scope_ceiling(fx, 70)
     await _bind_supervisor(fx)
     assert await _code(_extend(fx, 15)) == "extension_exceeds_ceiling"  # the refusal itself is unchanged
@@ -1559,8 +1560,9 @@ async def test_a_request_beyond_the_ceiling_notifies_the_bound_supervisor_once_p
     notice = notices[0]
     assert notice.payload == {
         "notice": "effort_ceiling_reached", "work_item_id": fx.item_id, "issue_number": notice.payload["issue_number"],
-        "limit_minutes": 60, "extension_minutes": 0, "ceiling_minutes": 70, "requested_minutes": 15,
+        "limit_minutes": 60, "extension_minutes": 0, "ceiling_minutes": 70, "requested_minutes": 20,
         "supervisor_actor_id": 6}
+    assert "by 15 minutes" in notice.body_markdown and "needs 20 minutes" in notice.body_markdown
     assert fx.nonce not in str(notice.payload) and fx.nonce not in notice.body_markdown
     assert "beyond it, the Supervisor decides" in notice.body_markdown and "10 minutes" in notice.body_markdown
     async with fx.maker() as db:
@@ -1862,12 +1864,16 @@ async def test_an_extension_after_the_limit_passed_gives_the_asked_minutes_from_
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_overrun_that_leaves_no_room_under_the_ceiling_refuses_the_extension(fx):
-    await _limited(fx, limit=60, effort_elapsed_seconds=70 * 60)
-    await _scope_ceiling(fx, 84)
+    # 15:59 used of 15 minutes: the started minute counts, so one more full minute needs a ceiling of 17.
+    await _limited(fx, limit=15, effort_elapsed_seconds=15 * 60 + 59, effort_last_tick_at=T0)
+    await _scope_ceiling(fx, 16)
     async with fx.maker() as db:
         view = service.effort_view(await _item(fx, db), await db.get(TeamGithubScope, fx.scope_id))
-    assert view["extension_cap_minutes"] == 14
-    assert await _code(_extend(fx, 15)) == "extension_exceeds_ceiling"
+    assert (view["approximate_used_minutes"], view["extension_cap_minutes"]) == (16, 0)
+    assert await _code(_extend(fx, 1)) == "extension_exceeds_ceiling"
     async with fx.maker() as db:
         assert (await _item(fx, db)).effort_extension_minutes == 0
-    assert (await _extend(fx, 14))["effective_limit_minutes"] == 84
+    await _scope_ceiling(fx, 17)
+    assert (await _extend(fx, 1))["effective_limit_minutes"] == 17
+    await _tick(fx, T0 + timedelta(seconds=60))  # a full minute later the next notice is still not due
+    assert await _notices(fx) == []
