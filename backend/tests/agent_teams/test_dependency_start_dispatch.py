@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from app.models.database import (
     AgentTeamPreset, FactoryAuditEvent, GithubWorkItem, GithubWorkspace, MailMessage, TeamGithubScope,
@@ -205,15 +206,21 @@ async def test_change_during_the_check_wins(team, monkeypatch, change):  # noqa:
     assert rows[2].dispatch_status == "pending" and checks(team) == [ISSUE]
 
 
-async def test_failed_release_stores_no_part_of_the_refusal(team, monkeypatch):  # noqa: F811
-    """The item waits for its release, which the next poll tries before it starts anything."""
-    monkeypatch.setattr(github_workspace_service, "revoke_push_token", AsyncMock(
-        side_effect=GithubWorkspaceCredentialRevokeError("Unable to revoke the workspace push credential")))
+@pytest.mark.parametrize("error, why", [
+    (GithubWorkspaceCredentialRevokeError("Unable to revoke the workspace push credential"), "workspace_not_released"),
+    (OperationalError("UPDATE private text", {}, Exception("database is locked")), None),
+], ids=["credential", "database"])
+async def test_failed_release_stores_no_part_of_the_refusal(team, monkeypatch, caplog, error, why):  # noqa: F811
+    """The item keeps what it had reserved until a later poll. The round goes on with the next item."""
+    monkeypatch.setattr(github_workspace_service, "revoke_push_token", AsyncMock(side_effect=error))
     await team.reserve(1)
-    team.github.listed = {1: []}
+    team.github.listed = {1: [], 2: []}
     after_the_poll(team, blockers=[team.blocker(40)])
 
-    row = (await team.poll())[1]
+    rows = await team.poll()
 
-    assert (row.dispatch_status, row.pending_reason) == ("pending", "workspace_not_released")
+    row = rows[1]
+    assert rows[2].pending_reason == "queued_slot_busy" and "remind_held_leases" in team.stages
+    assert "private text" not in caplog.text
+    assert (row.dispatch_status, row.pending_reason) == ("pending", why)
     assert row.dispatch_nonce == "nonce" and row.dependency_hold is None and (await lease(team)).lease_token == "lease"
