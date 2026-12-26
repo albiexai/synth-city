@@ -19,6 +19,7 @@ from app.services.github_dispatch_service import _item_identity, github_dispatch
 from app.services.github_operator_attention_service import github_operator_attention_service
 from app.services.github_workspace_service import GithubWorkspaceCredentialRevokeError, github_workspace_service
 from app.services.unstarted_release import Reservation, release_unstarted
+from tests.agent_teams.ready_round import claim_start
 from tests.agent_teams.test_dispatch_started import ControllerStopped, _fail_first, _locked, factory  # noqa: F401
 from tests.agent_teams.test_github_app_auth_service import _key_pair, _settings
 from tests.agent_teams.test_github_dispatch_service import (  # noqa: F401  (two autouse fixtures)
@@ -53,7 +54,7 @@ async def reserved(factory, tmp_path, monkeypatch):  # noqa: F811
         await db.commit()
         item = await db.get(GithubWorkItem, factory.ids.item)
         slot = await db.scalar(select(AgentTeamSlot).where(AgentTeamSlot.position == 1))
-        assert await github_dispatch_service._claim_dispatch_start(
+        assert await claim_start(
             db, scope, item, owner_slot_id=slot.id, routing_method="label", require_autonomy=False)
         workspace = await github_workspace_service.acquire(db, scope, item)
         await github_dispatch_service.prepare_attempt(

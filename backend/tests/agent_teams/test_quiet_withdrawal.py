@@ -118,6 +118,27 @@ async def test_label_added_again_makes_a_new_item(team):
     assert (second.issue_number, second.dispatch_status, second.milestone_replaced_at) == (1, "pending", None)
 
 
+@pytest.mark.parametrize("held", [False, True])
+async def test_late_removal_does_not_replace_a_faster_reading(team, held):
+    """#2703: both polls saw the same second. A held item does not look changed, but its check has a time."""
+    item = await team.add()
+    if held:
+        team.github.listed = {1: [team.blocker(40)]}
+        await team.poll(item)
+        await team.evaluate(item)
+        team.github.listed = {}
+    team.answer()
+    late, _links = await team.reading(item)
+    team.answer(updated_at="2099-01-01T00:00:00Z")
+    newer, _links = await team.reading(item)
+    team.github.listed = {1: [team.blocker(40)] if held else []}  # the label came back in the same second
+    await team.poll(item)
+    if held:
+        await team.evaluate(item)
+    assert (await team.withdraw(item, late)).dispatch_status == "pending"
+    assert is_withdrawn(await team.withdraw(item, newer))
+
+
 @pytest.mark.parametrize("state", ["held", "marked", "paused", "prepared"])
 async def test_withdrawal_whatever_the_state(team, state):
     item = await (team.reserve() if state == "prepared" else team.add())

@@ -23,6 +23,7 @@ from app.services.github_dispatch_service import BriefNotStored, _item_identity,
 from app.services.github_verification_service import github_verification_service
 from app.services.github_watcher_service import defer_milestone_exit, github_watcher_service
 from app.services.github_workspace_service import github_workspace_service
+from tests.agent_teams.ready_round import dispatch_ready
 from tests.agent_teams.test_agent_team_service import _provider, _ready_install_status
 from tests.agent_teams.test_github_dispatch_service import (  # noqa: F401  (two autouse fixtures)
     _active_continuation, _pending_item, _team, _wal_dispatch_sessions, host_has_enough_memory, no_discovered_panes,
@@ -66,12 +67,16 @@ async def factory(tmp_path, monkeypatch):
         launcher = AsyncMock(return_value=SimpleNamespace(launch_id=None, items=[
             SimpleNamespace(status="reused", tmux_target="deck:0.0", pane_pid=None)]))
 
-        async def poll(launcher=launcher):
+        async def poll(launcher=launcher, gated=True):
             async with maker() as db:
                 scope = await db.get(TeamGithubScope, ids.scope)
                 slots = list((await db.scalars(select(AgentTeamSlot).order_by(AgentTeamSlot.position))).all())
-                await github_dispatch_service.dispatch_pending(
-                    db, scope, slots, launcher=launcher, issue_labels_by_number=dict.fromkeys((2694, 2697), ["area:backend"]))
+                labels = dict.fromkeys((2694, 2697), ["area:backend"])
+                if gated:
+                    await dispatch_ready(db, scope, slots, launcher=launcher, labels=labels)
+                else:
+                    await github_dispatch_service.dispatch_pending(
+                        db, scope, slots, launcher=launcher, issue_labels_by_number=labels)
 
         async def monitor():
             """One round of the monitor, in which the owner's session is gone."""
@@ -203,7 +208,7 @@ async def test_failed_read_keeps_an_assignment_that_was_stored_before(factory, m
         with pytest.raises(OperationalError):
             await factory.poll()
     else:
-        await factory.poll()
+        await factory.poll(gated=False)  # with a gate the start does not read this first
     after = await factory.seen()
     _assert_started(after)
     assert after.item.first_brief_at == before.item.first_brief_at
