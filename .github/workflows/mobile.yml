@@ -6,6 +6,7 @@ on:
       - '.github/workflows/mobile.yml'
       - 'clients/mobile/**'
       - 'backend/tests/factory/fixtures/**'
+      - 'backend/tests/fixtures/v47_wire/**'
       - 'frontend/src/index.css'
       - 'frontend/public/albiex-logo-compact.svg'
       - 'frontend/public/albiex-logo-compact-dark.svg'
