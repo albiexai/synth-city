@@ -1,5 +1,6 @@
 import { test as base, expect, type Page, type Request, type Response } from '@playwright/test'
 import { verifyInstance } from './instance-identity'
+import { becomePerson, type Person } from './person'
 
 /**
  * Every journey fails on:
@@ -99,7 +100,9 @@ export async function attachGuard(page: Page, guard: Guard): Promise<void> {
   page.on('pageerror', err => guard.violations.push(`page error: ${err.message}`))
 }
 
-export const test = base.extend<{ guard: Guard }, { ownInstance: void }>({
+export const test = base.extend<{ guard: Guard; person: Person }, { ownInstance: void }>({
+  // Whose credential the page has. The `signed-in` project says 'admin'; a journey can name another person.
+  person: ['nobody', { option: true }],
   // Before the first journey of each worker: refuse a server that is not this
   // run's test instance (#590).
   // eslint-disable-next-line no-empty-pattern
@@ -107,9 +110,10 @@ export const test = base.extend<{ guard: Guard }, { ownInstance: void }>({
     await verifyInstance(String(workerInfo.project.use.baseURL), process.env.E2E_RUN_TOKEN)
     await use()
   }, { scope: 'worker', auto: true }],
-  guard: [async ({ page, baseURL }, use, testInfo) => {
+  guard: [async ({ page, baseURL, person }, use, testInfo) => {
     const guard = new Guard(baseURL ?? 'http://127.0.0.1')
     await attachGuard(page, guard)
+    await becomePerson(page.context(), person, baseURL ?? 'http://127.0.0.1')
     await use(guard)
     // Let polling and late responses arrive before the final judgment.
     await page.waitForLoadState('networkidle').catch(() => undefined)
