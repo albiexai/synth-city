@@ -484,6 +484,7 @@ class Attempts:
                     setattr(item, name, value)
                 self.ids.append(item.id)
             await db.commit()
+            self.head_ref = item.dispatch_head_ref
             self.scope, self.repo = scope.id, {"full_name": f"{scope.repo_owner}/{scope.repo_name}"}
 
     async def rows(self):
@@ -524,7 +525,7 @@ class Attempts:
         """One round of the verifier. The decision is made while GitHub answers about the pull request."""
         async def get_pull(*_args, **_kwargs):
             await self.decide(decision)
-            head = "someone/else" if answer == "wrong head" else (await self.rows())[0][0].dispatch_head_ref or "gone"
+            head = "someone/else" if answer == "wrong head" else self.head_ref
             return {"number": 1, "state": "closed", "merged_at": None, "base": {"ref": "master", "repo": self.repo},
                     "head": {"ref": head, "sha": "a" * 40, "repo": self.repo}}
 
