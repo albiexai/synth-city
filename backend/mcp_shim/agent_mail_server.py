@@ -928,6 +928,8 @@ def synth_city_extend_effort_limit(
 
     The limit and its ledger are advisory elapsed working time from the system, not the owner's reported active
     effort. The extension changes no expiry, nonce, lease or status. The owner asks for it by Mail.
+    Reaching the limit stops nothing. minutes means that many more working minutes from now: time already past
+    the limit is added to the step, within the same ceiling.
 
     expected_extension_minutes is the extension total you saw in the item's effort (0 before any extension). A call
     whose total is no longer the recorded one is refused with effort_extension_total_changed and grants nothing, so a

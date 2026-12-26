@@ -7,7 +7,7 @@ import { GithubLink } from "../components/GithubLink";
 import { ProtectedRemedies } from "../components/ProtectedRemedies";
 import { RequiredCiNotice } from "../components/RequiredCiNotice";
 import { ReadStatus } from "../components/ReadStatus";
-import { PlanEstimate, PlanRefusalNotice, ScopeEffortLimit } from "../components/ScopeEffortLimit";
+import { EffortUsed, PlanEstimate, PlanRefusalNotice, ScopeEffortLimit } from "../components/ScopeEffortLimit";
 import { anchor, panel } from "../components/styles";
 import { Time } from "../components/Time";
 import { SplitParts, StateText } from "../components/WorkTable";
@@ -56,6 +56,7 @@ export function WorkDetailPage() {
             </p>
             <ScopeEffortLimit minutes={w.item.scope_default_effort_limit_minutes} />
             <PlanEstimate estimate={w.item.plan_estimate_minutes} limit={w.item.plan_limit_minutes} />
+            <EffortUsed used={w.item.approximate_effort_used_minutes} left={w.item.approximate_effort_left_minutes} />
             <PlanRefusalNotice refusal={w.item.plan_refusal} />
             <SplitParts work={w} />
             {w.waiting && !w.display_state && !saysDependency(w) && (

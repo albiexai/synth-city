@@ -978,22 +978,26 @@ describe("work item page", () => {
     expect(screen.getByText("Limit: scope ceiling (no estimate) · 75 min")).toBeInTheDocument();
   });
 
-  it("shows the accepted estimate and the plan limit on Work and on the work detail", async () => { // invariant
+  it("shows the accepted estimate, the plan limit and the approximate minutes on Work and on the work detail", async () => { // invariant
+    const effort = { approximate_effort_used_minutes: 12, approximate_effort_left_minutes: 38 };
+    const used = "Effort: about 12 min used · about 38 min left";
     const response = structuredClone(first);
-    Object.assign(response.items[0].item, { plan_estimate_minutes: 40, plan_limit_minutes: 45 });
+    Object.assign(response.items[0].item, { plan_estimate_minutes: 40, plan_limit_minutes: 45, ...effort });
     fixtureFetch((path) => path === "factory/work-items" ? jsonResponse(response) : standard(path));
     renderRoute(<WorkPage />);
     await settle();
     expect(screen.getAllByText("Plan estimate: 40 min · plan limit: 45 min")).toHaveLength(1);
+    expect(screen.getAllByText(used)).toHaveLength(1);
     cleanup();
     resetFactoryReads();
 
     const detailResponse = structuredClone(detail.completed.response);
-    Object.assign(detailResponse.work_item.item, { plan_estimate_minutes: 40, plan_limit_minutes: 45 });
+    Object.assign(detailResponse.work_item.item, { plan_estimate_minutes: 40, plan_limit_minutes: 45, ...effort });
     itemFor(detailResponse);
     renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
     await settle();
     expect(screen.getByText("Plan estimate: 40 min · plan limit: 45 min")).toBeInTheDocument();
+    expect(screen.getByText(used)).toBeInTheDocument();
   });
 
   it("shows no plan line without an accepted estimate", async () => { // invariant
