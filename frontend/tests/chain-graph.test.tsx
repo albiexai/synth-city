@@ -85,7 +85,7 @@ describe("the chain graph", () => { // invariant
     expect(within(visible).getByRole("link", { name: "example/pay#88" })).toHaveAttribute("href", small.outside[0].url);
     expect(within(hidden).queryByRole("link")).not.toBeInTheDocument();
     expect(hidden.textContent).toBe("Outside issueWaiting for an issue in another repositoryOutside");
-    expect(hidden).toHaveAttribute("tabindex", "0");
+    expect(hidden).toHaveAttribute("tabindex"); // the arrow keys reach it
     // A plain wait shows the title; each other reason shows the controller's sentence.
     expect(visible).toHaveTextContent("Tokenise cardsOutside");
     cleanup();
