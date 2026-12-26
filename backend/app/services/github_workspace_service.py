@@ -11,6 +11,7 @@ import secrets
 import shlex
 import sys
 from contextlib import suppress
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
@@ -610,6 +611,17 @@ class GithubWorkspaceService:
                 "Unable to resolve origin/HEAD to an immutable dispatch base"
             )
         return lines[0]
+
+    async def missing_merges(self, workspace: GithubWorkspace, shas: Collection[str]) -> list[str]:
+        """Which of these commits the checked out code does not contain. What git cannot answer is missing too."""
+        from app.services.factory_audit_service import commit_sha
+
+        missing = []
+        for sha in shas:
+            if commit_sha(sha) is None or (await self._runner(
+                    ["-C", workspace.path, "merge-base", "--is-ancestor", sha, "HEAD"]))[0] != 0:
+                missing.append(sha)
+        return missing
 
     async def configure_dispatch_worktree(
         self,
