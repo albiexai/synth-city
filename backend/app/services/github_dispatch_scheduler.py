@@ -209,9 +209,8 @@ class GithubDispatchScheduler:
             if not last.ended:
                 unknown.add(repository)
             if now - last.clock > limit:
-                overdue[repository] = f"No dispatch round of {repository} has ended " + (
-                    f"for {limit} seconds. The last one ended at {at}." if last.ended else
-                    f"since the polling started at {at}.")
+                since = f"for {limit} seconds. The last one ended" if last.ended else "since the polling started"
+                overdue[repository] = f"No dispatch round of {repository} has ended {since} at {at}."
         async with asyncio.timeout(RECORD_LIMIT_SECONDS):
             await operations_health_service.record_overdue_rounds(overdue, unknown)
 
