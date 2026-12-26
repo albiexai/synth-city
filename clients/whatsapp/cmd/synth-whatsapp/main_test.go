@@ -46,6 +46,7 @@ func TestCommands(t *testing.T) {
 	check([]string{"version"}, 0, version, "")
 	check([]string{"run"}, 0, "", "run synth-whatsapp setup")
 	check([]string{"setup"}, 1, "", "needs a terminal")
+	check([]string{"token"}, 1, "", "needs a terminal")
 	check([]string{"status"}, 1, "", "status is not available yet")
 	check([]string{"unlink"}, 1, "", "no link is saved")
 	check([]string{"unlink", "--local-only"}, 0, "phone still shows the linked device", "")
@@ -78,7 +79,7 @@ func TestSecondRunIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"run"}, {"setup"}, {"unlink"}, {"unlink", "--local-only"}} {
+	for _, args := range [][]string{{"run"}, {"setup"}, {"token"}, {"unlink"}, {"unlink", "--local-only"}} {
 		code, text := start(args...)
 		if code != 1 || !strings.Contains(text, "another synth-whatsapp") || !strings.Contains(text, "stop the service") {
 			t.Fatalf("%q under a held lock = %d, %q", args, code, text)

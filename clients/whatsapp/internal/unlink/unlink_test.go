@@ -39,7 +39,7 @@ func (p *phone) Logout(ctx context.Context) error {
 	return p.refuses
 }
 
-var files = []string{"config.json", "token", "session.db", "connector.db"}
+var files = []string{"config.json", "token", "token.new", "session.db", "connector.db"}
 
 func folder(t *testing.T) string {
 	t.Helper()
@@ -60,6 +60,13 @@ func kept(dir string) bool {
 		}
 	}
 	return true
+}
+
+// leftOver says whether the temporary file of the token command is there. It can
+// hold a whole token.
+func leftOver(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "token.new"))
+	return err == nil
 }
 
 func unlink(ctx context.Context, p *phone, localOnly bool, open error) (string, error) {
@@ -115,7 +122,7 @@ func TestUnlinkLogsOutThenDeletes(t *testing.T) {
 	if err != nil || !strings.Contains(out, "removed this device") {
 		t.Fatalf("output %q, error %v", out, err)
 	}
-	if !p.loggedOut || !p.closed || kept(p.dir) {
+	if !p.loggedOut || !p.closed || kept(p.dir) || leftOver(p.dir) {
 		t.Errorf("logged out first %v, closed first %v, files kept %v", p.loggedOut, p.closed, kept(p.dir))
 	}
 }
@@ -123,7 +130,7 @@ func TestUnlinkLogsOutThenDeletes(t *testing.T) {
 func TestUnlinkLocalOnlySkipsWhatsApp(t *testing.T) {
 	p := &phone{dir: folder(t)}
 	out, err := unlink(context.Background(), p, true, errors.New("the session is opened"))
-	if err != nil || !strings.Contains(out, "phone still shows the linked device") || kept(p.dir) {
+	if err != nil || !strings.Contains(out, "phone still shows the linked device") || kept(p.dir) || leftOver(p.dir) {
 		t.Fatalf("output %q, error %v, files kept %v", out, err, kept(p.dir))
 	}
 }

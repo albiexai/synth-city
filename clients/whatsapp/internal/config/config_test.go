@@ -2,8 +2,10 @@ package config
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -200,11 +202,62 @@ func TestFailedSaveLeavesNoOldToken(t *testing.T) {
 	}
 }
 
+func TestReplaceTokenInOneStep(t *testing.T) {
+	dir := t.TempDir()
+	name, next := filepath.Join(dir, "token"), filepath.Join(dir, "token.new")
+	elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+	read := func(path string) string {
+		data, _ := os.ReadFile(path)
+		return string(data)
+	}
+	if err := os.WriteFile(name, []byte("fake-old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syncFile = (*os.File).Sync })
+	var synced []string
+	fail := ""
+	syncFile = func(file *os.File) error {
+		synced = append(synced, file.Name())
+		if file.Name() == fail {
+			return errors.New("fake failure")
+		}
+		return file.Sync()
+	}
+
+	// A failure before the new file takes the place of the old one.
+	fail = next
+	if err := ReplaceToken(dir, "fake-new"); err == nil || !strings.Contains(err.Error(), "the old token stays") {
+		t.Fatalf("error %v", err)
+	}
+	if _, err := os.Lstat(next); read(name) != "fake-old" || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("token %q, the new file %v", read(name), err)
+	}
+
+	// An interrupted run can leave anything at the new name.
+	if err := os.Symlink(elsewhere, next); err != nil {
+		t.Fatal(err)
+	}
+	synced, fail = nil, ""
+	if err := ReplaceToken(dir, "fake-new"); err != nil || read(name) != "fake-new" || read(elsewhere) != "" {
+		t.Fatalf("error %v, token %q, elsewhere %q", err, read(name), read(elsewhere))
+	}
+	// The file is on the disk before the rename, and the folder after it.
+	if !slices.Equal(synced, []string{next, dir}) {
+		t.Errorf("synced %q", synced)
+	}
+
+	fail = dir
+	err := ReplaceToken(dir, "fake-last")
+	if err == nil || !strings.Contains(err.Error(), "is saved") || read(name) != "fake-last" {
+		t.Errorf("error %v, token %q", err, read(name))
+	}
+}
+
 func TestRemoveDeletesOnlyItsFiles(t *testing.T) {
 	dir := stateFolder(t)
 	outside := filepath.Join(t.TempDir(), "outside")
 	for _, path := range []string{outside, filepath.Join(dir, "session.db-journal"),
-		filepath.Join(dir, "connector.db-journal"), filepath.Join(dir, "notes.txt")} {
+		filepath.Join(dir, "connector.db-journal"), filepath.Join(dir, "notes.txt"), filepath.Join(dir, "token.new")} {
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
