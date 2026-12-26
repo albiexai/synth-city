@@ -31,6 +31,7 @@ const REASON_WORDS: Record<string, string> = {
   dependency_links_unreadable: "The links of waiting issues cannot be read",
   dependency_base_mismatch: "A new workspace does not contain a merge that its issue needs",
   ready_list_unreadable: "The list of ready issues cannot be read",
+  plan_unacknowledged: "An approved plan is not acknowledged",
   findings_unreadable: "The findings could not be read",
 };
 

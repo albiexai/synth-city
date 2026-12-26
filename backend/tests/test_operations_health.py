@@ -25,7 +25,7 @@ from app.config import settings
 from app.database import Base
 from app.main import health as root_health
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, GithubRequiredCheckWatch, GithubWorkItem, MailAgentSession, MailMessage,
+    AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubRequiredCheckWatch, GithubWorkItem, MailAgentSession, MailMessage,
     GithubWorkspace, MailReceipt, MailTeamMember, OperationsFinding, TeamGithubScope,
 )
 from app.services import github_dispatch_scheduler as scheduler_module
@@ -39,7 +39,8 @@ from app.services.github_verification_service import github_verification_service
 from app.services.github_watcher_service import GithubWatcherService
 from app.services.github_workspace_service import GithubWorkspaceResetError, github_workspace_service
 from app.services.operations_health_service import (
-    ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, ITEM_SKIPPED, MISSING_ADMISSION_POLLS, POLL_ROLLED_BACK, SKIPPED_POLLS, VERIFYING_AFTER_MERGE,
+    ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, ITEM_SKIPPED, MISSING_ADMISSION_POLLS, PLAN_ACK_MINUTES,
+    POLL_ROLLED_BACK, SKIPPED_POLLS, VERIFYING_AFTER_MERGE,
     VERIFYING_AFTER_MERGE_MINUTES, OperationsHealthService,
 )
 from tests.agent_teams.ready_round import ReadyClient
@@ -948,6 +949,80 @@ async def test_no_notice_is_sent_without_a_bound_supervisor_but_the_finding_is_k
     assert uncovered.notified_at is None and await _notices(ops) == []
 
 
+# ---- an approved plan that the builder has not acknowledged (#2776) ----
+
+async def _seed_approved_plan(ops, *, approved_minutes_ago=PLAN_ACK_MINUTES + 1):
+    seeded = await _seed(ops, status="dispatched", pr_number=None)
+    async with ops.maker() as db:
+        builder = await _seed_wake_member(db, seeded.preset_id, 1, "Builder", datetime.now(timezone.utc))
+        leader = await _seed_wake_member(db, seeded.preset_id, 0, "Leader", datetime.now(timezone.utc))
+        item = await db.get(GithubWorkItem, seeded.item_id)
+        item.owner_slot_id, item.dispatch_nonce, item.approval_round_count = builder.team_slot_id, "attempt", 1
+        request = GithubApprovalRequest(
+            work_item_id=item.id, request_kind="initial_plan", dispatch_nonce="attempt", approval_round=1,
+            owner_member_id=builder.id, leader_member_id=leader.id, request_fingerprint="f", status="approved",
+            decided_at=datetime.utcnow() - timedelta(minutes=approved_minutes_ago))
+        db.add(request)
+        await db.commit()
+        seeded.request_id, seeded.leader_slot_id = request.id, leader.team_slot_id
+    return seeded
+
+
+async def _change(ops, model, row_id, **values):
+    async with ops.maker() as db:
+        await db.execute(update(model).where(model.id == row_id).values(**values))
+        await db.commit()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", [
+    pytest.param({"ack_received_at": datetime(2026, 12, 26)}, id="acknowledged"),
+    pytest.param({"dispatch_nonce": "next-attempt"}, id="superseded-attempt"),
+    pytest.param({"approval_round_count": 2}, id="superseded-round"),
+])
+async def test_an_approved_plan_without_an_acknowledgement_is_reported_until_it_ends(ops, ending):
+    seeded = await _seed_approved_plan(ops)
+    for _ in range(2):
+        await ops.service.record_unacknowledged_plans(seeded.scope_id)
+
+    [finding] = await _findings(ops, "plan_unacknowledged", "open")
+    assert finding.work_item_id == seeded.item_id
+    assert "issue #1" in finding.detail and "Builder" in finding.detail
+    [notice] = await _notices(ops)
+    assert is_supervisor_message(notice)
+
+    await _change(ops, GithubWorkItem, seeded.item_id, **ending)
+    await ops.service.record_unacknowledged_plans(seeded.scope_id)
+    assert await _findings(ops, status="open") == []
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("table,values", [
+    pytest.param("request", {"decided_at": datetime.utcnow()}, id="just-approved"),
+    pytest.param("request", {"status": "rejected"}, id="not-approved"),
+    pytest.param("request", {"request_kind": "scope_amendment"}, id="not-an-initial-plan"),
+    pytest.param("item", {"ack_received_at": datetime(2026, 12, 26)}, id="acknowledged"),
+    pytest.param("item", {"dispatch_nonce": "next-attempt"}, id="old-attempt"),
+    pytest.param("item", {"approval_round_count": 2}, id="old-round"),
+    pytest.param("item", {"pr_number": 5}, id="pull-request-open"),
+    pytest.param("item", {"dispatch_status": "escalated"}, id="not-dispatched"),
+    pytest.param("item", {"milestone_replaced_at": datetime(2026, 12, 26)}, id="replaced"),
+    pytest.param("item", {"owner_slot_id": "leader"}, id="handed-over"),
+])
+async def test_no_stall_is_reported_when_a_condition_of_the_rule_is_not_met(ops, table, values):
+    seeded = await _seed_approved_plan(ops)
+    if values.get("owner_slot_id") == "leader":
+        values = {"owner_slot_id": seeded.leader_slot_id}
+    model, row_id = {"item": (GithubWorkItem, seeded.item_id),
+                     "request": (GithubApprovalRequest, seeded.request_id)}[table]
+    await _change(ops, model, row_id, **values)
+
+    await ops.service.record_unacknowledged_plans(seeded.scope_id)
+    assert await _findings(ops) == []
+
+
 def _row(**overrides):
     base = dict(
         kind="message", audience_type="team_preset", audience_id="1", thread_root_id=None, sender_type="system",
@@ -992,6 +1067,7 @@ SUPERVISOR_SEES = {
     "dispatch_round_overdue": True,
     "installation_check_failed": False,
     "item_skipped": True,
+    "plan_unacknowledged": True,
     "poll_rolled_back": True,
     "ready_list_unreadable": True,
     "recovery_merge_parent_mismatch": False,
