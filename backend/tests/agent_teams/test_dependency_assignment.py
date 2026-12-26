@@ -36,7 +36,7 @@ def start(team, monkeypatch):  # noqa: F811
     """Run one round in which ``change`` happens directly before the first brief is stored."""
     store_assignment = github_dispatch_service.store_assignment
 
-    async def run(change=None, *, gate=team.github.gate):
+    async def run(change=None):
         changes = [change] if change else []
 
         async def store_after_the_change(*args, **options):
@@ -47,10 +47,9 @@ def start(team, monkeypatch):  # noqa: F811
         monkeypatch.setattr(github_dispatch_service, "store_assignment", store_after_the_change)
         launcher = AsyncMock(return_value=SimpleNamespace(
             launch_id=None, items=[SimpleNamespace(status="created", error=None, tmux_target=None)]))
-        scheduler = GithubDispatchScheduler(
-            verification=SimpleNamespace(process_scope=AsyncMock()), **({"dependencies": gate} if gate else {}))
+        scheduler = GithubDispatchScheduler(verification=SimpleNamespace(process_scope=AsyncMock()))
         async with team.store() as db:
-            team.github.db = db if gate else None  # a request inside a transaction fails
+            team.github.db = db  # a request inside a transaction fails
             await scheduler.run_repo_once(db, "Acme", "App", client=team.github.client, launcher=launcher)
         assert not changes, "nothing was claimed"
         async with team.store() as db:
@@ -307,13 +306,4 @@ async def test_no_request_under_the_lock(team, start, monkeypatch):  # noqa: F81
     await asyncio.wait_for(tasks[0], 30)
 
     assert seen[0] == seen[1] and seen[0][0] is not None
-    assert (found.briefs, found.launches) == ([1], 1)
-
-
-async def test_without_a_gate_nothing_is_decided_again(team, start):  # noqa: F811
-    await team.add(1)
-    team.github.listed = {1: []}
-
-    found = await start(setting(team, AgentTeamPreset, team.ids.preset, dispatch_paused=True), gate=None)
-
     assert (found.briefs, found.launches) == ([1], 1)
