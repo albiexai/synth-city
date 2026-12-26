@@ -67,8 +67,21 @@ func TestLibraryEventsReachTheSession(t *testing.T) {
 func TestUnlinkedSessionDoesNotConnect(t *testing.T) {
 	s := openFile(t, filepath.Join(t.TempDir(), "session.db"))
 	s.dial = func(context.Context) error { t.Error("an unlinked session dialled"); return nil }
-	if err := s.Connect(context.Background()); s.Linked() || err != ErrNotLinked {
-		t.Fatalf("linked %v, Connect %v", s.Linked(), err)
+	if err := s.Connect(context.Background()); s.Linked() || err != ErrNotLinked || s.State() != LoggedOut {
+		t.Fatalf("linked %v, Connect %v, state %s", s.Linked(), err, s.State())
+	}
+}
+
+// A library client with no socket notes that a disconnect was asked for.
+func TestDisconnectReachesTheLibrary(t *testing.T) {
+	s := openFile(t, filepath.Join(t.TempDir(), "session.db"))
+	library := s.client.DangerousInternals()
+	if library.IsExpectedDisconnect() {
+		t.Fatal("a new client already expects a disconnect")
+	}
+	s.Disconnect()
+	if !library.IsExpectedDisconnect() {
+		t.Fatal("Disconnect did not reach the library")
 	}
 }
 
