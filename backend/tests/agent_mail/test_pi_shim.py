@@ -1,10 +1,13 @@
 import asyncio
 import importlib.util
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 
 import httpx
 import pytest
+
+from tests.auth_clients import anonymous, gated_app
 
 
 @pytest.fixture(params=["pi-cli", "omp-cli"])
@@ -179,37 +182,44 @@ def test_whoami_requests_share_the_registration_deadline(shim, monkeypatch):
     assert not hasattr(shim._request_budget, "deadline")
 
 
+@pytest.fixture
+def gated(db):
+    with gated_app(lambda: nullcontext(db)) as app:
+        yield app
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_omp_registration_route_requires_the_verified_mcp_pane(db, tmp_path, monkeypatch):
-    from fastapi import FastAPI
-
+async def test_omp_registration_route_requires_the_verified_mcp_pane(db, gated, tmp_path, monkeypatch):
     from app.api.v1 import agent_mail as routes
     from app.config import settings
-    from app.database import get_db
+    from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot
     from app.services import omp_activity_service
     from app.utils.peer_process import PeerPane
 
-    app = FastAPI()
-    app.include_router(routes.router)
     pane = PeerPane(32000, "123", "omp-fixture:0.0", 32002)
+    team = AgentTeamPreset(name="OMP team")
+    db.add(team)
+    await db.flush()
+    slot = AgentTeamSlot(preset_id=team.id, position=0, display_name="OMP", provider="omp-cli",
+                         repo_id="repo-omp", repo_path=str(tmp_path), repo_name="omp")
+    db.add(slot)
+    await db.flush()
+    db.add(AgentPaneBinding(pane_pid=pane.pane_pid, pane_proc_start=pane.pane_proc_start,
+                            slot_id=slot.id, preset_id=team.id))
+    await db.commit()
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(routes, "resolve_request_pane", lambda _: pane)
     monkeypatch.setattr(omp_activity_service, "omp_registration_matches", lambda *_: True)
-
-    async def override_database():
-        yield db
-
-    app.dependency_overrides[get_db] = override_database
     body = {"provider": "omp-cli", "source": "mcp", "session_key": "mcp:omp-fixture",
-            "cwd": str(tmp_path), "pid": 32001}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        url = "/agent/register"
+            "cwd": str(tmp_path), "pid": 32001, "team_preset_id": team.id, "team_slot_id": slot.id}
+    async with anonymous(gated) as client:
+        url = "/api/v1/agent-mail/agent/register"
 
-        async def refused(**overrides):
+        async def refused(detail="omp_mail_binding_unverified", **overrides):
             result = await client.post(url, json={**body, **overrides})
             assert result.status_code == 409
-            assert result.json()["detail"] == "omp_mail_binding_unverified"
+            assert result.json()["detail"] == detail
 
         await refused(source="hook")
         with monkeypatch.context() as missing_tokens:
@@ -217,13 +227,13 @@ async def test_omp_registration_route_requires_the_verified_mcp_pane(db, tmp_pat
             await refused()
         with monkeypatch.context() as missing_pane:
             missing_pane.setattr(routes, "resolve_request_pane", lambda _: None)
-            await refused()
+            await refused("bind_unverifiable")  # Sign-in refuses a claim with no pane before the OMP check.
         with monkeypatch.context() as wrong_process:
             wrong_process.setattr(omp_activity_service, "omp_registration_matches", lambda *_: False)
             await refused()
 
         def matches(peer, pid, cwd, slot_id):
-            return (peer, pid, cwd, slot_id) == (pane, body["pid"], body["cwd"], None)
+            return (peer, pid, cwd, slot_id) == (pane, body["pid"], body["cwd"], slot.id)
 
         monkeypatch.setattr(omp_activity_service, "omp_registration_matches", matches)
         response = await client.post(url, json=body)

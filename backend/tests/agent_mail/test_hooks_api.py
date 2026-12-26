@@ -1,42 +1,30 @@
 """Hook ingest endpoints: register, inject, heartbeat, fail soft."""
+from contextlib import nullcontext
 from datetime import datetime, timezone
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
 
-from app.database import get_db
-from app.main import app
 from app.api.v1 import agent_mail
 from app.models.database import (
     AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, MailAgentSession, MailPaneLifecycle, MailTeamMember,
 )
 from app.models.schemas import MailMessageCreate
+from app.services import opencode_version
 from app.services.agent_mail_service import agent_mail_service
 from app.utils import peer_process
-from app.utils.repo_utils import derive_repo_identity
 from app.utils.peer_process import PeerPane
+from tests.auth_clients import anonymous, gated_app
 from tests.users.test_user_sessions import signin_config as signin_config
 
 
 @pytest_asyncio.fixture
 async def client(db):
-    async def _override():
-        yield db
-
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c
-    app.dependency_overrides.clear()
-
-
-async def _authenticated_headers(client, cwd):
-    response = await client.post("/api/v1/agent-mail/agent/register", json={
-        "source": "mcp", "provider": "claude-code", "session_key": "mcp:s1", "cwd": str(cwd)})
-    assert response.status_code == 200
-    return {"X-Synth-City-Session-Token": response.json()["capability_token"]}
+    # The app and the test share one session, as the tests read rows back. A hook carries no user credential.
+    with gated_app(lambda: nullcontext(db)) as app:
+        async with anonymous(app) as caller:
+            yield caller
 
 
 @pytest_asyncio.fixture
@@ -341,8 +329,6 @@ async def test_native_hook_write_rechecks_slot_binding(db, bound_hook_session):
 def _opencode_gate(monkeypatch, state, pane=None):
     from types import SimpleNamespace
 
-    from app.services import opencode_version
-
     seen = []
     monkeypatch.setattr(
         "app.api.v1.agent_mail.resolve_request_pane_detailed",
@@ -359,7 +345,7 @@ def _opencode_gate(monkeypatch, state, pane=None):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("state", ["unknown", "ok"])
+@pytest.mark.parametrize("state", ["unsupported", "unknown", "ok"])
 async def test_signin_opencode_native_registration_checks_peer(
     client, db, signin_config, bound_hook_session, monkeypatch, state,
 ):
@@ -383,6 +369,25 @@ async def test_signin_opencode_native_registration_checks_peer(
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
+@pytest.mark.parametrize(("provider", "prefix"), [("codex-cli", "codex"), ("copilot-cli", "copilot")])
+async def test_signin_native_hook_session_key_names_the_provider(
+    client, db, signin_config, bound_hook_session, monkeypatch, provider, prefix,
+):
+    slot = await db.get(AgentTeamSlot, bound_hook_session.team_slot_id)
+    slot.provider = provider
+    await db.commit()
+    monkeypatch.setattr(opencode_version, "member_gate_for_peer",
+                        lambda *_: pytest.fail("the OpenCode gate ran for another provider"))
+    response = await client.post("/api/v1/agent-mail/hooks/post-tool-use", json={
+        "provider": provider, "session_id": "peer-fixture",
+    })
+    assert (response.status_code, response.json()) == (200, {})
+    hook = await db.scalar(select(MailAgentSession))
+    assert (hook.provider, hook.session_key) == (provider, f"{prefix}:peer-fixture:team-slot:{slot.id}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_signin_native_hook_registration_uses_bound_provider(client, db, signin_config, bound_hook_session):
     response = await client.post("/api/v1/agent-mail/hooks/post-tool-use", json={
         "provider": "codex-cli", "session_id": "provider-fixture",
@@ -400,45 +405,21 @@ async def test_session_start_without_session_id_fails_soft(client):
 
 
 @pytest.mark.asyncio
-async def test_user_prompt_submit_injects_only_when_inbox_nonempty(client, db, tmp_path):
-    cwd_path = tmp_path / "myrepo"
-    cwd_path.mkdir()
-    cwd = str(cwd_path)
-    headers = await _authenticated_headers(client, cwd)
-    await client.post(
-        "/api/v1/agent-mail/hooks/session-start",
-        headers=headers,
-        json={"session_id": "s1", "cwd": cwd},
+async def test_user_prompt_submit_injects_only_when_inbox_nonempty(client, db, bound_hook_session):
+    other = MailTeamMember(
+        identity_key="repo:other", repo_id="other", repo_path="/tmp/o", repo_name="o", display_name="o",
+        team_preset_id=bound_hook_session.team_preset_id,
     )
-    resp = await client.post(
-        "/api/v1/agent-mail/hooks/user-prompt-submit",
-        headers=headers,
-        json={"session_id": "s1", "cwd": cwd, "prompt": "hi"},
-    )
+    db.add_all([bound_hook_session, other])
+    await db.commit()
+    url = "/api/v1/agent-mail/hooks/user-prompt-submit"
+    resp = await client.post(url, json={"session_id": "s1", "prompt": "hi"})
     assert resp.json() == {}
 
-    team = await agent_mail_service.list_team(db)
-    me = team[0]
-    other = MailTeamMember(
-        identity_key="repo:other",
-        repo_id="other",
-        repo_path="/tmp/o",
-        repo_name="o",
-        display_name="o",
-    )
-    db.add(other)
-    await db.commit()
-    await db.refresh(other)
-    await agent_mail_service.send_message(
-        db,
-        MailMessageCreate(sender_member_id=other.id, recipient_member_id=me.id, body_markdown="ping"),
-    )
+    await agent_mail_service.send_message(db, MailMessageCreate(
+        sender_member_id=other.id, recipient_member_id=bound_hook_session.member_id, body_markdown="ping"))
 
-    resp = await client.post(
-        "/api/v1/agent-mail/hooks/user-prompt-submit",
-        headers=headers,
-        json={"session_id": "s1", "cwd": cwd, "prompt": "hi"},
-    )
+    resp = await client.post(url, json={"session_id": "s1", "prompt": "hi"})
     out = resp.json()["hookSpecificOutput"]
     assert out["hookEventName"] == "UserPromptSubmit"
     assert "1 unread" in out["additionalContext"]

@@ -13,6 +13,7 @@ import json
 import logging
 from pathlib import Path
 import re
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -250,14 +251,18 @@ def test_malformed_mcp_entry_is_not_installed_and_does_not_raise(gemini, entry):
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("slot,logged", [(7, True), (0, False)])
-def test_question_denial_is_logged_only_for_a_team_member(caplog, slot, logged):
-    import asyncio
-    from app.api.v1.agent_mail import hook_pre_tool_use
-    payload = {"provider": "antigravity-cli", "conversationId": "c-1", "team_slot_id": slot,
+@pytest.mark.parametrize("slot,logged", [(7, True), (None, False)])
+def test_question_denial_is_logged_only_for_a_team_member(caplog, monkeypatch, slot, logged):
+    from app.api.v1 import agent_mail as routes
+
+    async def pane_member(*_):  # Below the gate: the pane's member is given, and the claimed slot is ignored.
+        return None if slot is None else SimpleNamespace(provider="antigravity-cli", team_slot_id=slot)
+
+    monkeypatch.setattr(routes, "_native_hook_session", pane_member)
+    payload = {"provider": "antigravity-cli", "conversationId": "c-1", "team_slot_id": 7,
                "toolCall": {"name": "ask_question", "args": {"questions": [{"question": "secret plan?"}]}}}
     with caplog.at_level(logging.INFO):
-        assert asyncio.run(hook_pre_tool_use(None, payload, None)) == {"guard": "allow"}
+        assert asyncio.run(routes.hook_pre_tool_use(None, payload, None)) == {"guard": "allow"}
     assert ("antigravity_question_denied" in caplog.text) is logged
     assert "secret plan" not in caplog.text
 

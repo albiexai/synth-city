@@ -1,10 +1,1 @@
 # SI-C2: Mail hooks, shims and outside tools. Test files that still run with sign-in off. Paths are relative to backend/.
-tests/agent_mail/test_actor_thread_capability.py
-tests/agent_mail/test_antigravity_install.py
-tests/agent_mail/test_dispatch_status_tool.py
-tests/agent_mail/test_edit_guard.py
-tests/agent_mail/test_external_api.py
-tests/agent_mail/test_hooks_api.py
-tests/agent_mail/test_install.py
-tests/agent_mail/test_opencode_input_wait.py
-tests/agent_mail/test_pi_shim.py
