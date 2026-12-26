@@ -484,6 +484,193 @@
           "title": "DeferredWorkItemRepository",
           "type": "object"
         },
+        "DependencyBlocker": {
+          "additionalProperties": false,
+          "description": "An undone blocker. One that the reader may not see is ``hidden`` and names nothing.",
+          "properties": {
+            "hidden": {
+              "title": "Hidden",
+              "type": "boolean"
+            },
+            "number": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Number"
+            },
+            "reason": {
+              "enum": [
+                "links_unread",
+                "blocker_unknown",
+                "repository_unresolved",
+                "blocker_cancelled",
+                "blocker_reopened",
+                "merge_unproven",
+                "merge_not_in_base",
+                "blocked"
+              ],
+              "title": "Reason",
+              "type": "string"
+            },
+            "repository": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Repository"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Title"
+            },
+            "url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Url"
+            }
+          },
+          "required": [
+            "reason",
+            "text",
+            "hidden"
+          ],
+          "title": "DependencyBlocker",
+          "type": "object"
+        },
+        "DependencyProblem": {
+          "additionalProperties": false,
+          "description": "What someone must do about a dependency. A cycle is one entry with its issues of this repository.",
+          "properties": {
+            "action": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "retry",
+                    "add_label",
+                    "change_link"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Action"
+            },
+            "blocker": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DependencyBlocker"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "issue_numbers": {
+              "items": {
+                "exclusiveMinimum": 0,
+                "type": "integer"
+              },
+              "title": "Issue Numbers",
+              "type": "array"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "links_unread",
+                    "blocker_unknown",
+                    "repository_unresolved",
+                    "blocker_cancelled",
+                    "blocker_reopened",
+                    "merge_unproven",
+                    "merge_not_in_base",
+                    "blocked"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "enum": [
+                    "cycle",
+                    "label_missing",
+                    "dependency_done"
+                  ],
+                  "type": "string"
+                }
+              ],
+              "title": "Reason"
+            },
+            "repository": {
+              "title": "Repository",
+              "type": "string"
+            },
+            "scope_id": {
+              "exclusiveMinimum": 0,
+              "title": "Scope Id",
+              "type": "integer"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            },
+            "work_item_id": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Work Item Id"
+            }
+          },
+          "required": [
+            "scope_id",
+            "repository",
+            "reason",
+            "issue_numbers",
+            "text"
+          ],
+          "title": "DependencyProblem",
+          "type": "object"
+        },
         "ReminderAttention": {
           "additionalProperties": false,
           "properties": {
@@ -1929,6 +2116,34 @@
           },
           "title": "Coverage Reason",
           "type": "array"
+        },
+        "dependency_problem_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dependency Problem Count"
+        },
+        "dependency_problems": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/DependencyProblem"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dependency Problems"
         },
         "description": {
           "anyOf": [
@@ -3407,7 +3622,7 @@
         },
         "DependencyInfo": {
           "additionalProperties": false,
-          "description": "What an item waits for, for one reader. Only dependency_projection.py makes it.",
+          "description": "What an item waits for, for one reader. Only dependency_projection.py makes it.\n\n``action``: it waits for nothing, but someone must act, for ``label_missing`` and ``dependency_done``.",
           "properties": {
             "blockers": {
               "items": {
@@ -3455,7 +3670,11 @@
                   "type": "string"
                 },
                 {
-                  "const": "cycle",
+                  "enum": [
+                    "cycle",
+                    "label_missing",
+                    "dependency_done"
+                  ],
                   "type": "string"
                 }
               ],
@@ -3464,7 +3683,8 @@
             "state": {
               "enum": [
                 "held",
-                "warning"
+                "warning",
+                "action"
               ],
               "title": "State",
               "type": "string"
@@ -5153,7 +5373,7 @@
         },
         "DependencyInfo": {
           "additionalProperties": false,
-          "description": "What an item waits for, for one reader. Only dependency_projection.py makes it.",
+          "description": "What an item waits for, for one reader. Only dependency_projection.py makes it.\n\n``action``: it waits for nothing, but someone must act, for ``label_missing`` and ``dependency_done``.",
           "properties": {
             "blockers": {
               "items": {
@@ -5201,7 +5421,11 @@
                   "type": "string"
                 },
                 {
-                  "const": "cycle",
+                  "enum": [
+                    "cycle",
+                    "label_missing",
+                    "dependency_done"
+                  ],
                   "type": "string"
                 }
               ],
@@ -5210,7 +5434,8 @@
             "state": {
               "enum": [
                 "held",
-                "warning"
+                "warning",
+                "action"
               ],
               "title": "State",
               "type": "string"

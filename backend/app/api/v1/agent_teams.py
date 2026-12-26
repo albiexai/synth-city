@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.api.v1.deps import (
+    factory_read_visibility,
     mail_session,
     operator_audit_actor as _write_actor,
     require_mail_session_or_operator,
@@ -33,6 +34,7 @@ from app.api.v1.deps import (
     require_session_slot,
     resolve_request_pane_detailed,
 )
+from app.api.v1.factory import _dependency_reader
 from app.api.v1.read_authority import (
     ActorReadIdentity, ReadIdentity, read_identity, read_team_scope, require_user_or_legacy_operator,
 )
@@ -2721,6 +2723,7 @@ async def get_preset(preset_id: int, db: AsyncSession = Depends(get_db)):
 
 @router.get("/presets/{preset_id}/summary", response_model=AgentTeamSummaryResponse)
 async def get_team_summary(
+    request: Request,
     preset_id: int,
     response: Response,
     scope_id: int | None = Query(None, ge=1),
@@ -2728,6 +2731,7 @@ async def get_team_summary(
     work_item_id: int | None = Query(None, ge=1),
     force: bool = False,
     db: AsyncSession = Depends(get_db),
+    visibility: tuple = Depends(factory_read_visibility),
 ):
     response.headers["Cache-Control"] = "no-store"
     if work_item_id is not None and (scope_id is not None or provider is not None):
@@ -2742,7 +2746,8 @@ async def get_team_summary(
             result = await agent_team_summary_service.for_work_item(db, preset_id, work_item_id, force=force)
         else:
             result = await agent_team_summary_service.needs_you(
-                db, preset_id, scope_id=scope_id, provider=provider, force=force)
+                db, preset_id, scope_id=scope_id, provider=provider, force=force,
+                reader=await _dependency_reader(request, db, visibility))
     except (TeamSummaryBusy, TimeoutError) as error:
         detail = "observation_busy" if isinstance(error, TeamSummaryBusy) else "observation_timeout"
         raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": "10"}) from error
