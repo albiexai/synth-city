@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import select
 
 from app.models.database import (
@@ -28,9 +29,16 @@ from app.services.agent_mail_service import (
 )
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
+from tests.agent_mail.conftest import session_on_file
 
 
 _REAL_OPENCODE_WAKE_GATE = AgentMailService.__dict__["_require_opencode_2_pane"]
+
+
+@pytest_asyncio.fixture
+async def db(tmp_path):
+    async with session_on_file(tmp_path) as session:
+        yield session
 
 
 @pytest.fixture(autouse=True)
