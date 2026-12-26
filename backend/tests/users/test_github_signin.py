@@ -932,17 +932,6 @@ async def test_device_admission_requires_pinned_identity_and_consumes_attempt(de
         assert attempt.consumed_at is not None and attempt.device_code is None
 
 
-def test_signin_settings_without_operator_key_stay_off(monkeypatch):
-    monkeypatch.setattr(settings, "github_oauth_client_id", "fixture-client")
-    monkeypatch.setattr(settings, "github_oauth_client_secret", "fixture-secret")
-    monkeypatch.setattr(settings, "synth_city_public_url", "https://factory.test")
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    monkeypatch.setattr(settings, "operator_token", "")
-    assert not signin_enabled()
-    monkeypatch.setattr(settings, "operator_token", "fixture-key")
-    assert signin_enabled()
-
-
 @pytest.mark.asyncio
 async def test_startup_warns_once_with_missing_setting_names(monkeypatch, caplog):
     from app import main

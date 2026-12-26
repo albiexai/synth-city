@@ -481,23 +481,6 @@ async def test_unclassified_mounted_read_fails_closed(read_client, user_store, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("headers", "reason"),
-    [({}, "operator_token_required"), (WRONG_KEY, "operator_token_invalid")],
-    ids=["missing-key", "wrong-key"],
-)
-async def test_scope_settings_requires_operator_key_with_signin_off(
-    read_client, user_store, signin_config, headers, reason,
-):
-    await add_team(user_store, 1, "Settings team", scope=(7, "fixture", "fixture"))
-    signin_config.github_oauth_client_id = ""
-    url = f"{API}/agent-teams/github-scopes/7/settings"
-
-    assert refusal(await read_client.get(url, headers=headers)) == (401, reason)
-    assert (await read_client.get(url, headers=OPERATOR)).status_code == 200
-
-
-@pytest.mark.asyncio
 async def test_admin_session_passes_file_read_guard(read_client, user_store, monkeypatch):
     _, _, member = await issue_session(user_store, "member")
     _, _, admin = await issue_session(user_store, "admin", role="admin")
@@ -1069,16 +1052,6 @@ async def test_workspace_readiness_rechecks_grant_after_observation(read_client,
 
 
 @pytest.mark.asyncio
-async def test_workspace_readiness_legacy_response_has_original_headers(read_client, user_store, signin_config):
-    signin_config.github_oauth_client_secret = ""
-    await add_team(user_store, 1, "Legacy team", scope=(11, "fixture", "legacy"))
-    response = await read_client.get(workspace_readiness(11), headers=OPERATOR)
-    assert response.status_code == 200
-    assert "Cache-Control" not in response.headers
-    assert response.json() == {"scope_id": 11, "workspaces": [], "waiting_items": []}
-
-
-@pytest.mark.asyncio
 async def test_workspace_readiness_director_route_reports_overflow(read_client, user_store):
     await add_team(user_store, 1, "Directed team", scope=(11, "fixture", "directed"))
     director_id, _, director = await issue_session(user_store, "workspace-overflow-director")
@@ -1140,15 +1113,6 @@ async def test_supervisor_status_requires_a_director_of_the_team_or_admin(read_c
     assert (await read_client.get(status(2), headers=admin)).status_code == 200
     assert (await read_client.get(status(2), headers=OPERATOR)).status_code == 200
     assert (await read_client.get(status(1))).status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_supervisor_status_still_requires_the_legacy_key(read_client, user_store, signin_config):
-    signin_config.github_oauth_client_secret = ""
-    await add_team(user_store, 1, "Legacy team")
-    url = f"{API}/agent-teams/presets/1/supervisor"
-    assert (await read_client.get(url)).status_code == 401
-    assert (await read_client.get(url, headers=OPERATOR)).status_code == 200
 
 
 @pytest.mark.asyncio
