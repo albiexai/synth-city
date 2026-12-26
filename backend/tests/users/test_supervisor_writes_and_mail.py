@@ -2,29 +2,33 @@
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from fastapi import Response, routing
-from sqlalchemy import literal, select
+from sqlalchemy import literal, select, update
 
 from app.api.v1 import agent_teams, deps, factory_maintenance, mobile_session_authority
 from app.api.v1.route_authority import ROUTE_AUTHORITY
+from app.main import app
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, Campaign, CampaignPaceRequest, CampaignSnapshot, FactoryAuditEvent,
-    FactoryUser, GithubWorkItem, MailExternalActor, MailMessage, SupervisorSession, TeamDirector, TeamGithubScope,
+    FactoryUser, GithubWorkItem, MailAgentSession, MailExternalActor, MailMessage, SupervisorSession, TeamDirector, TeamGithubScope,
 )
 from app.services import factory_audit_service as audit
 from app.services import github_accepted_delivery_service as delivery
 from app.services import github_issue_difficulty_service as difficulty
+from app.services import github_work_item_disposition_service as dispositions
 from app.services import supervisor_caller as caller, supervisor_ownership
 from app.services.agent_mail_service import agent_mail_service
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.github_client import GithubMergeUnconfirmed
 from app.services.principal import current_principal
 from app.services.supervisor_caller import SUPERVISOR_WRITES
+from tests import auth_clients
 from tests.agent_teams.test_campaign_pace_summary import _payload, _submission
 from tests.agent_teams.test_end_stopped_work_item import _body
 from tests.agent_teams.test_scope_amendments import green_runs
@@ -47,6 +51,7 @@ WRITES = (
     ("POST", "/github-work-items/{work_item_id}/retry", None),
     ("PUT", "/presets/{preset_id}/dispatch-pause", PAUSE),
     ("POST", "/campaigns/{campaign_id}/snapshot/recompute", None),
+    ("DELETE", "/github-scopes/{scope_id}/work-items/{work_item_id}/disposition", {"reason": "Fixture."}),
     ("POST", "/presets/{preset_id}/work-items/{item_id}/recovery-merge",
      {"expected_head_sha": HEAD, "reason": "Recover the fixture's accepted head."}),
 )
@@ -421,3 +426,64 @@ async def test_mobile_mixed_credential_guard_removal(client, user_store, monkeyp
     if refusal(response) != (403, "read_only_session"):
         pytest.fail("The isolated mobile write restriction did not run.")
     assert response.status_code == 400
+
+
+DISPOSITION = TEAMS + "/github-scopes/21/work-items/51/disposition"
+
+
+@pytest.mark.parametrize(("sender", "expected"), [
+    ("supervisor", (200, True)), ("director", (200, True)), ("leader", (200, True)),
+    ("member", (403, "not_team_director")), ("other_director", (403, "not_team_director")),
+    ("other_supervisor", (403, "supervisor_team_not_acting")), ("builder", (403, "current_leader_required")),
+    ("other_leader", (403, "current_leader_required")),
+])
+async def test_clear_authority(teams, user_store, sender, expected):
+    mark = {"kind": "waiting", "audit_event_id": 7, "dependency_issue_number": 2, "reason": "Fixture"}
+    async with user_store() as db:
+        slots = {slot.preset_id: slot for slot in await db.scalars(select(AgentTeamSlot))}
+        builder = AgentTeamSlot(preset_id=11, position=1, display_name="Builder", provider="codex-cli",
+                                repo_id="repo", repo_name="repo", repo_path="/fixture/repo")
+        db.add(builder)
+        for preset_id in (11, 12):
+            (await db.get(AgentTeamPreset, preset_id)).leader_slot_id = slots[preset_id].id
+        (await db.get(GithubWorkItem, 51)).attention_disposition = mark
+        if sender == "other_supervisor":
+            (await db.get(AgentTeamPreset, 11)).supervisor_actor_id = None
+        await db.commit()
+        async with auth_clients.agent(app, db, slot_id=slots[11].id) as leader, {
+            "director": lambda: auth_clients.director(app, db, 11), "member": lambda: auth_clients.member(app, db),
+            "other_director": lambda: auth_clients.director(app, db, 12),
+            "other_leader": lambda: auth_clients.agent(app, db, slot_id=slots[12].id),
+            "builder": lambda: auth_clients.agent(app, db, slot_id=builder.id),
+        }.get(sender, lambda: auth_clients.anonymous(app))() as other:
+            await db.execute(update(MailAgentSession).values(
+                mailbox_status="connected", wake_enabled=True, last_seen_at=CLOCK))
+            await db.commit()
+            response = await (leader if sender == "leader" else other).request(
+                "DELETE", "http://127.0.0.1:8000" + DISPOSITION, json={"reason": "Fixture."},
+                headers=HEADERS if "supervisor" in sender else {})
+        cleared = expected == (200, True)
+        assert ((200, response.json().get("cleared")) if cleared else refusal(response)) == expected, response.text
+        assert (await db.get(GithubWorkItem, 51, populate_existing=True)).attention_disposition == (
+            None if cleared else mark)
+
+
+async def _new_mark(client):
+    return await client.put(DISPOSITION, headers=HEADERS, json={
+        "kind": "waiting", "dependency_issue_number": 2, "reason": "Fixture."})
+
+
+async def test_new_mark_on_unstarted_item_explains_the_link(client, teams, monkeypatch):
+    monkeypatch.setattr(dispositions, "record_disposition", partial(dispositions.record_disposition, links_hold=True))
+    response = await _new_mark(client)
+    assert response.status_code == 409 and response.json()["detail"] == {
+        "code": "use_blocked_by_link",
+        "message": "This item has not started. Open issue #1 on GitHub and add 'blocked by #2'. "
+                   "The factory holds it until #2 is delivered."}
+
+
+async def test_without_a_gate_a_new_mark_is_still_accepted(client, teams):
+    """Links hold nothing before DP-D17."""
+    response = await _new_mark(client)
+    assert response.status_code == 200, response.text
+    assert response.json()["display_state"] == {"kind": "waiting", "dependency_issue_number": 2}

@@ -73,10 +73,11 @@ def _read_claims(token: str) -> dict:
 
 
 class CoordinationError(ValueError):
-    def __init__(self, code: str, status: int = 409):
+    def __init__(self, code: str, status: int = 409, message: str | None = None):
         super().__init__(code)
         self.code = code
         self.status = status
+        self.message = message  # what the caller can do, when the code alone does not say it
 
 
 def hold_code() -> str | None:
