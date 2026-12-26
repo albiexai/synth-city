@@ -17,14 +17,18 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
 from app.database import Base
-from app.models.database import AgentTeamPreset, GithubApprovalRequest, GithubHeadReview, GithubWorkItem, TeamGithubScope
+from app.models.database import (
+    AgentTeamPreset, GithubApprovalRequest, GithubHeadReview, GithubWorkItem, MailAgentSession, TeamGithubScope,
+)
 from app.services import github_summary_publication_service as module
 from app.services.github_client import GithubClient
 from app.services.github_summary_publication_service import (
     SummaryFacts, github_summary_publication_service as service, render_comment, render_digest,
 )
+from app.utils import peer_process
 from tests.agent_mail.test_api import _dispatch_approval_fixture
 from tests.agent_teams.test_head_acceptance import slot_member
+from tests.auth_clients import anonymous, gated_app
 
 HEAD = "a" * 40
 OTHER = "b" * 40
@@ -237,7 +241,7 @@ async def _summary_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "github_publish_summaries_enabled", True, raising=False)
     monkeypatch.setattr(settings, "github_app_bot_login", BOT)
     async with maker() as db:
-        item, members, _tokens = await _dispatch_approval_fixture(db)
+        item, members, tokens = await _dispatch_approval_fixture(db)
         scope = await db.get(TeamGithubScope, item.scope_id)
         scope.repo_name = "r"  # the fake GitHub, the canonical links and the comments all name o/r
         scope.review_hold_label = "synth-city-v42-review-hold"
@@ -252,7 +256,8 @@ async def _summary_fixture(tmp_path, monkeypatch):
                                 head_sha=HEAD, scope_revision=0, reviewer_member_id=verifier.id,
                                 verdict="accepted", summary="Reviewed", evidence_url=EVIDENCE))
         await db.commit()
-        data = SimpleNamespace(maker=maker, item_id=item.id, scope_id=item.scope_id, nonce=item.dispatch_nonce)
+        data = SimpleNamespace(maker=maker, item_id=item.id, scope_id=item.scope_id, nonce=item.dispatch_nonce,
+                               leader_token=tokens[0])
     try:
         yield data
     finally:
@@ -628,24 +633,17 @@ async def test_the_routes_split_reading_from_publishing_and_publishing_is_leader
 ])
 async def test_summary_routes_retry_when_github_check_runs_are_unavailable(fx, monkeypatch, method, number, suffix):
     import httpx
-    from fastapi import FastAPI
 
     from app.api.v1 import github_work_progress as routes
     from app.services.github_approval_service import github_approval_service
 
-    async def get_db():
-        async with fx.maker() as db:
-            yield db
-
-    async def leader():
-        return SimpleNamespace(id=1)
-
-    async def require_leader(db, scope_id, principal):
-        assert scope_id == fx.scope_id
-        assert principal.id == 1
-
     async def mint(scope):
         return "fixture-token"
+
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    async with fx.maker() as db:  # the real check accepts only a Leader that Mail can wake
+        await db.execute(update(MailAgentSession).values(wake_enabled=True))
+        await db.commit()
 
     checks_path = f"/repos/o/r/commits/{HEAD}/check-runs"
     seen = []
@@ -657,18 +655,16 @@ async def test_summary_routes_retry_when_github_check_runs_are_unavailable(fx, m
         assert request.url.path == checks_path
         return httpx.Response(502, json={"message": "Upstream failure detail"})
 
-    app = FastAPI()
-    app.include_router(routes.router)
-    app.dependency_overrides[routes.get_db] = get_db
-    app.dependency_overrides[routes.require_mail_session] = leader
-    monkeypatch.setattr(routes.github_coordination_service, "require_leader", require_leader)
+    monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: True)
     monkeypatch.setattr(github_approval_service, "github_read_token", mint)
 
     async with httpx.AsyncClient(base_url="https://api.github.com", transport=httpx.MockTransport(upstream)) as github:
         monkeypatch.setattr(routes, "github_client", GithubClient(http=github))
-        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
-        async with httpx.AsyncClient(base_url="http://test", transport=transport) as client:
-            response = await client.request(method, f"/github-pull-summaries/{fx.scope_id}/{number}{suffix}")
+        with gated_app(fx.maker) as app:
+            async with anonymous(app) as client:  # the Leader's own Mail token, and no person
+                response = await client.request(
+                    method, f"/api/v1/agent-teams/github-pull-summaries/{fx.scope_id}/{number}{suffix}",
+                    headers={"X-Synth-City-Session-Token": fx.leader_token})
 
         assert response.status_code == 503
         assert response.json() == {"detail": "github_checks_unavailable"}
