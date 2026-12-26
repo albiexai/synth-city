@@ -9,8 +9,17 @@ the session still holds are reloaded, so a caller never reads an expired attribu
 """
 from __future__ import annotations
 
-from sqlalchemy.exc import InvalidRequestError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, InvalidRequestError, OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+
+def is_query_defect(error: BaseException) -> bool:
+    """A database error that is no failed read: neither an operational one nor a lost connection.
+
+    asyncpg reports a lost connection as a plain DBAPIError or an InterfaceError (#3086). A caller that answers
+    "not known" for a failed read raises a defect, so that a wrong query stays visible.
+    """
+    return isinstance(error, DBAPIError) and not (isinstance(error, OperationalError) or error.connection_invalidated)
 
 
 def _transaction_unusable(db: AsyncSession) -> bool:
