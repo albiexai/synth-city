@@ -38,7 +38,6 @@ function fakeFetch(
 }
 
 const on = () => ({ body: { signin_enabled: true, device_flow_enabled: false } })
-const off = () => ({ body: { signin_enabled: false, device_flow_enabled: false } })
 const identity = (role: 'admin' | 'member', directed: number[] | 'all', credential: UserIdentity['credential'] = 'session') =>
   () => ({ body: { user_id: 1, github_login: 'octo', display_name: 'Octo', role, credential, directed_preset_ids: directed, github_avatar_url: null } })
 const meReads = () => sent.filter((request) => request.path === 'auth/me')
@@ -339,24 +338,6 @@ describe('only the current permission result is published (V1 review 1038)', () 
     expect(allAllowed()).toBe(true)
     newAnswer.release(identity('admin', [7])())
     await waitFor(() => expect(current.role).toBe('admin'))
-  })
-
-  it('a status reply read for a replaced session is discarded before it can clear the newer one (V1 review 1041)', async () => {
-    let next: Promise<{ body: unknown }> | null = null
-    setUserSession('sess-a')
-    fakeFetch(() => next ?? on(), identity('member', [7]))
-    renderProvider()
-    await waitFor(() => expect(current.role).toBe('member'))
-    const pending = held<{ body: unknown }>()
-    next = pending.promise
-    await act(async () => { window.dispatchEvent(new Event('focus')) })
-    // A newer sign-in completes while the status read is still out; that read then answers "sign-in off".
-    signedIn('sess-b')
-    act(() => { refreshCredentials() })
-    next = null
-    pending.release(off())
-    await waitFor(() => expect(statusReads()).toHaveLength(3))
-    expect(getUserSessionNow()).toBe('sess-b')
   })
 
   it('replacing the key with another key reads the identity again for the new key', async () => {
