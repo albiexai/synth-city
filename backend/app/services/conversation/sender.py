@@ -17,6 +17,7 @@ from app.services.conversation.limits import SEND_ATTEMPTS_PER_PART, SEND_RETRY_
 from app.services.conversation.outbound import lock_transaction
 from app.services.conversation.states import move
 from app.services.conversation.store import OutboundPart, outbound_part
+from app.services.conversation.tasks import stop_if_cancelled, to_the_end
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -128,7 +129,7 @@ class ConversationSender:
         """One task for each link that has parts to send. They stop with this call."""
         self._woken.clear()
         async with asyncio.TaskGroup() as links:
-            for link_id in await self._until_it_works(lambda: self._links_with_parts(*UNFINISHED)):
+            for link_id in await self._until_it_works(lambda: to_the_end(self._links_with_parts(*UNFINISHED))):
                 self.wake(link_id)
             while True:
                 link_id = await self._to_serve.get()
@@ -151,6 +152,7 @@ class ConversationSender:
                 return await work()
             except Exception as error:
                 logger.warning("The chat sender tries again (%s)", type(error).__name__)
+                stop_if_cancelled()
             await _pause(asyncio.Event(), SEND_RETRY_DELAYS[0])
 
     async def _serve(self, link_id: int) -> None:
@@ -169,6 +171,22 @@ class ConversationSender:
 
     async def _send_next(self, link_id: int) -> timedelta | None:
         """Bring the link's first unfinished part one step on. The time until the next step, or None without a part."""
+        taken = await to_the_end(self._take(link_id))
+        if not isinstance(taken, tuple):
+            return taken
+        chat, to_send, was_sending, attempt, deadline = taken
+        adapter = self._adapters[chat.channel]
+        answer = Unclear() if was_sending else await _ask(adapter.send, chat, to_send)
+        if not isinstance(answer, (Sent, Retry, Refused)):
+            found = await _ask(adapter.find_sent, chat, to_send)
+            answer = found if isinstance(found, Sent) else Refused("send_unclear")
+        await to_the_end(self._store(answer, to_send, attempt, deadline))
+        return _AT_ONCE
+
+    async def _take(
+        self, link_id: int,
+    ) -> tuple[ConversationLink, OutboundPart, bool, int, datetime] | timedelta | None:
+        """The part to send now, after its state is ``sending``. Else what ``_send_next`` answers."""
         part, message, link = ConversationPart, ConversationMessage, ConversationLink
         async with self._sessions.begin() as db:
             await lock_transaction(db)
@@ -193,13 +211,12 @@ class ConversationSender:
                 attempt += 1
                 await move(db, part, first.id, from_="waiting", to="sending", now=now)
                 await db.execute(update(part).where(part.id == first.id).values(attempts=attempt))
+        return chat, to_send, was_sending, attempt, deadline
 
-        adapter = self._adapters[chat.channel]
-        answer = Unclear() if was_sending else await _ask(adapter.send, chat, to_send)
-        if not isinstance(answer, (Sent, Retry, Refused)):
-            found = await _ask(adapter.find_sent, chat, to_send)
-            answer = found if isinstance(found, Sent) else Refused("send_unclear")
-
+    async def _store(
+        self, answer: Sent | Retry | Refused, to_send: OutboundPart, attempt: int, deadline: datetime,
+    ) -> None:
+        part = ConversationPart
         async with self._sessions.begin() as db:
             await lock_transaction(db)
             now = self._clock()
@@ -215,4 +232,3 @@ class ConversationSender:
                 wait = min((deadline - now).total_seconds(), wait)
                 await db.execute(update(part).where(part.id == to_send.part_id).values(
                     next_attempt_at=now + timedelta(seconds=wait)))
-        return _AT_ONCE

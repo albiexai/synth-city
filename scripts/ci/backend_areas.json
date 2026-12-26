@@ -134,6 +134,7 @@
   "project_wide": {
     "tests/test_dev_script.py": "runs copies of scripts/dev.sh and scripts/install.sh",
     "tests/upgrade/test_upgrade_check.py": "reads scripts/synth-city and the v4.6.1 source",
+    "tests/installation/test_dependencies_cli.py": "reads the v4.6.1 source",
     "tests/upgrade/test_opaque_constants.py": "the opaque-constants check",
     "tests/upgrade/test_database_startup.py": "reads current files: scripts/dev.sh and the service file, through the startup harness",
     "tests/upgrade/test_home_startup.py": "reads current files: scripts/install.sh and the startup harness files",
@@ -173,6 +174,7 @@
     "tests/agent_teams/test_test_instance_campaign.py": "resolves a path in scripts, the repository root",
     "tests/agent_teams/test_unstarted_release.py": "imports tests.agent_teams.test_dispatch_started, which leaves backend/",
     "tests/conversation/test_worker.py": "imports tests.supervisor_sessions.test_chat_delivery, which leaves backend/",
+    "tests/conversation/test_worker_restart.py": "imports tests.supervisor_sessions.test_chat_delivery, which leaves backend/",
     "tests/factory/test_factory_fixtures.py": "resolves a path in frontend, the repository root",
     "tests/factory/test_factory_pinned_campaign_snapshot.py": "imports tests.agent_teams.test_campaign_asks, which leaves backend/",
     "tests/factory/test_fixture_generator.py": "resolves a path in scripts, the repository root",
