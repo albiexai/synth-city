@@ -265,7 +265,7 @@ async def test_stored_brief_is_not_launched_after_a_change(team, start, monkeypa
 
 async def test_two_controllers_store_one_brief(team, start):  # noqa: F811
     """The second one waits for the first, and then finds its brief."""
-    team.github.listed = {1: []}
+    team.github.listed = {1: [team.blocker(40, "CLOSED", "COMPLETED")]}
 
     async def change(_db, item, **options):
         async with team.store() as db:
@@ -278,25 +278,30 @@ async def test_two_controllers_store_one_brief(team, start):  # noqa: F811
 
 
 async def test_no_request_under_the_lock(team, start, monkeypatch):  # noqa: F811
-    """Any request inside a transaction fails the round. A pause waits until the brief is stored."""
+    """Any request inside a transaction fails the round. A pause after the decision waits until the brief is stored."""
     team.github.listed = {1: [team.blocker(40, "CLOSED", "COMPLETED")]}
-    send, seen, tasks = agent_mail_service.send_message, [], []
+    decide, send, seen, tasks = dependency_gate.decide_again, agent_mail_service.send_message, [], []
 
-    async def send_message(*args, **options):
+    async def decide_again(db, *args, **options):
+        decision = await decide(db, *args, **options)
+        tasks.append(asyncio.create_task(team.change(AgentTeamPreset, team.ids.preset, dispatch_paused=True)))
+        seen.append((db.sync_session.get_transaction(), len(team.github.sent)))
+        return decision
+
+    async def send_message(db, *args, **options):
         if options.get("delivery_key"):
-            tasks.append(asyncio.create_task(team.change(AgentTeamPreset, team.ids.preset, dispatch_paused=True)))
             await asyncio.wait(tasks, timeout=0.3)
-            seen.append((tasks[0].done(), len(team.github.sent)))
-        return await send(*args, **options)
+            assert not tasks[0].done()
+            seen.append((db.sync_session.get_transaction(), len(team.github.sent)))
+        return await send(db, *args, **options)
 
-    async def before_the_lock(*_args, **_options):
-        seen.append(len(team.github.sent))
-        monkeypatch.setattr(agent_mail_service, "send_message", send_message)
+    monkeypatch.setattr(dependency_gate, "decide_again", decide_again)
+    monkeypatch.setattr(agent_mail_service, "send_message", send_message)
 
-    found = await start(before_the_lock)
+    found = await start()
     await asyncio.wait_for(tasks[0], 30)
 
-    assert seen[1] == (False, seen[0])
+    assert seen[0] == seen[1] and seen[0][0] is not None
     assert (found.briefs, found.launches) == ([1], 1)
 
 
