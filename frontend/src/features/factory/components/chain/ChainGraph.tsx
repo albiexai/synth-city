@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { CampaignChainResponse, ChainOutside, ChainStation } from "@/types/factory";
 import { anchor } from "../styles";
@@ -70,20 +71,24 @@ function OutsideStation({ outside, x, y, repository, holds, dimmed, roving }: {
 
 /** The graph of the chain. It scrolls sideways inside its own box; the page does not. */
 export function ChainGraph({ data }: { data: CampaignChainResponse }) {
-  const layout = useMemo(() => layoutChain(data), [data]);
+  const [folded, setFolded] = useState(false);
+  const layout = useMemo(() => layoutChain(data, folded), [data, folded]);
   const box = useRef<HTMLDivElement>(null);
   const details = useRef<HTMLDivElement>(null);
-  const start = useRef(layout.start);
-  // Once, when the graph opens. A refresh keeps the place of the reader.
+  const opened = useRef<boolean>(undefined);
+  // When the graph opens, and again on a fold, which moves the columns. A refresh keeps the place of the reader.
   useLayoutEffect(() => {
-    if (box.current) box.current.scrollLeft = openingScroll(start.current, box.current.clientWidth);
-  }, []);
+    if (!box.current || opened.current === folded) return;
+    opened.current = folded;
+    box.current.scrollLeft = openingScroll(layout.start, box.current.clientWidth);
+  }, [folded, layout.start]);
   const repository = data.repositories.find((each) => each.scope_id === data.scope_id)?.repository;
   const byNumber = new Map(data.stations.map((station) => [station.issue_number, station]));
 
   const [selected, setSelected] = useState<number | null>(null);
   const [message, setMessage] = useState("");
-  const chosen = selected === null ? undefined : byNumber.get(selected);
+  const visible = new Set(layout.stations.map(({ station }) => station.issue_number));
+  const chosen = selected !== null && visible.has(selected) ? byNumber.get(selected) : undefined;
   const marked = chosen && reach(data.links, chosen.issue_number);
   // An outside blocker is before the selection when it holds the issue or one that is before it.
   const outsideBefore = new Set(marked && data.outside.filter((each) => each.holds.some((n) => marked.before.has(n)))
@@ -111,9 +116,14 @@ export function ChainGraph({ data }: { data: CampaignChainResponse }) {
   const select = (number: number) => {
     if (number === selected) return clear();
     const { before, after } = reach(data.links, number);
-    const outside = data.outside.filter((each) => each.holds.some((n) => before.has(n))).length;
+    const count = (marks: Set<number>) => [...marks].filter((n) => visible.has(n)).length - 1;
+    const outside = data.outside.filter((each) => each.holds.some((n) => before.has(n) && visible.has(n))).length;
     setSelected(number);
-    setMessage(`#${number} selected. Marked: ${before.size - 1 + outside} before it, ${after.size - 1} after it.`);
+    setMessage(`#${number} selected. Marked: ${count(before) + outside} before it, ${count(after)} after it.`);
+  };
+  const fold = () => {
+    if (selected !== null) clear();
+    setFolded(!folded);
   };
   const escape = useRef(clear);
   useEffect(() => { escape.current = clear; });
@@ -137,14 +147,20 @@ export function ChainGraph({ data }: { data: CampaignChainResponse }) {
   return (
     <div className="space-y-2">
       <p role="status" className="sr-only">{message}</p>
-      <ul aria-label="States" className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
-        {Object.entries(chainStates).map(([key, state]) => (
-          <li key={key} className={cn("flex items-center gap-1", state.text)}>
-            <state.icon aria-hidden="true" className="h-3.5 w-3.5" />{state.label}
-          </li>
-        ))}
-      </ul>
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-start">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <ul aria-label="States" className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
+          {Object.entries(chainStates).map(([key, state]) => (
+            <li key={key} className={cn("flex items-center gap-1", state.text)}>
+              <state.icon aria-hidden="true" className="h-3.5 w-3.5" />{state.label}
+            </li>
+          ))}
+        </ul>
+        <Button type="button" variant="outline" size="sm" aria-pressed={folded} onClick={fold}
+          className="aria-pressed:border-primary aria-pressed:bg-accent motion-reduce:transition-none">
+          Hide delivered
+        </Button>
+      </div>
+      <div className={cn("flex flex-col gap-3 lg:flex-row lg:items-start", chosen && "max-lg:pb-[48vh]")}>
       <div ref={box} role="group" aria-label="Chain graph" onKeyDown={move}
         className="min-w-0 flex-1 overflow-x-auto rounded-lg border bg-card">
         <div className="relative min-w-full" style={{ width: layout.width, height: layout.height }}>
@@ -173,6 +189,15 @@ export function ChainGraph({ data }: { data: CampaignChainResponse }) {
                     sel ? "chain-sel stroke-primary" : marked && dim)} />
               );
             })}
+            {/* After all lines, so that no line crosses a number. */}
+            {layout.lines.filter((line) => line.passed > 0).map(({ link, mid, passed, from, to }) => (
+              <g key={link} data-passed={link} className={cn(marked && !isPath(from, to) && "opacity-35")}>
+                <circle cx={mid.x} cy={mid.y} r={9} className="fill-card stroke-muted-foreground" />
+                <text x={mid.x} y={mid.y} textAnchor="middle" dominantBaseline="central" className="fill-foreground text-[11px]">
+                  {passed}
+                </text>
+              </g>
+            ))}
           </svg>
           {layout.stations.map(({ station, x, y }) => (
             <Station key={station.issue_number} station={station} x={x} y={y} pressed={station === chosen}
