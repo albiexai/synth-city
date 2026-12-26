@@ -3832,6 +3832,10 @@ class GithubApprovalService:
         async def refresh_notice_context():
             nonlocal retry_started
             retry_started = True
+            # SQLite refuses a write at once, without its busy timeout, when the transaction has already read and
+            # another writer holds the lock. So a retry writes first: it waits for that writer and reads what it left.
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id)
+                             .values(github_updated_at=GithubWorkItem.github_updated_at))
             await db.refresh(item)
             await db.refresh(revision)
             if (
@@ -3841,16 +3845,23 @@ class GithubApprovalService:
             ):
                 raise GithubApprovalError("active_continuation_cancel_conflict")
 
+        async def send_notice():
+            await self.ensure_active_cancellation_notice(db, item, revision)
+            if retry_started:
+                await db.commit()  # when the other writer sent the notice, nothing else would release the lock
+
         try:
             # A competing replay can write the same keyed notice while this
             # connection holds a read snapshot inside the Mail savepoint.
             await retry_when_busy(
                 db,
-                lambda: self.ensure_active_cancellation_notice(db, item, revision),
+                send_notice,
                 route="active_cancellation_notice",
                 prepare=refresh_notice_context,
             )
         except Exception as exc:
+            if retry_started:
+                await db.rollback()  # release the retry's write lock, also when nothing is recorded below
             refused = isinstance(exc, GithubApprovalError)
             # A lock can occur while reading the response after the send.
             not_attempted = refused and not retry_started
