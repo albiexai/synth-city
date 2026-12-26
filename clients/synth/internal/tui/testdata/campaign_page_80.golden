@@ -4,6 +4,7 @@ v4.7  Milestone   active                               release-team · 9 h 30 mi
 │ 15%  done   27 of 175 issues                        At this pace: Sat 26 Dec │
 │ ███████████▓▓▒▒▒▒▒░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ │
 │ █ 27 delivered   ▓ 5 under way   ▒ 11 queued   ░ 132 not started             │
+│ Delivered per hour  ▃▃▅▅▁▇██▇▅▇▅   about 2 an hour                           │
 │ 17 closed without delivery, not counted                                      │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ┏ ▶ Under way · 5 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
@@ -18,7 +19,6 @@ v4.7  Milestone   active                               release-team · 9 h 30 mi
 │  2  #2637  [SI-A13a] Vite marks a browser on another computer                │
 │  3  #2640  [CV-R3] Screen classifier for chat                                │
 │  4  #2643  fix(dispatch): keep the workspace when the tmux launch times out  │
-│  5  #2646  [DP-D4b2] Read and store pull outcomes                            │
-│     + 6 more                                                                 │
+│     + 7 more                                                                 │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ↑/↓ select  Tab pane  Enter open  i issue  L agent  r reload  ? help  Esc back

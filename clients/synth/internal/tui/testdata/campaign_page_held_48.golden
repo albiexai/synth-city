@@ -7,6 +7,7 @@ v4.7  Milestone   active              9 h 30 min
 │ █ 27 delivered   ▓ 5 under way   ▒ 11 queued │
 │ ░ 132 not started                            │
 │ · 3 on hold, split or waiting                │
+│ Per hour  ▃▃▅▅▁▇██▇▅▇▅   about 2 an hour     │
 │ 17 closed without delivery, not counted      │
 ╰──────────────────────────────────────────────╯
 ┏ ▶ Under way · 5 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
@@ -18,7 +19,6 @@ v4.7  Milestone   active              9 h 30 min
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 ╭ Next · 11 ───────────────────────────────────╮
 │  1  #2634  [SI-A5b] Browser Mail follows the…│
-│  2  #2637  [SI-A13a] Vite marks a browser on…│
-│     + 9 more                                 │
+│     + 10 more                                │
 ╰──────────────────────────────────────────────╯
 ↑/↓ select  Tab pane  Enter open  Esc back

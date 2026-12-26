@@ -5,7 +5,7 @@ v4.7  Milestone   active                                                  synth-
 │ 15%  done   27 of 175 issues                                                                At this pace: Sat 26 Dec │
 │ █████████████████▓▓▓▓▒▒▒▒▒▒▒░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ │
 │ █ 27 delivered   ▓ 5 under way   ▒ 11 queued   ░ 132 not started                                                     │
-│ 17 closed without delivery, not counted                                                                              │
+│ Delivered per hour  ▃▃▅▅▁▇██▇▅▇▅   about 2 an hour                           17 closed without delivery, not counted │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ┏ ▶ Under way · 5 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓ ╭ Next · 11 ───────────────────────────────────╮
 ┃>B1  #2633  [SI-A5a] Terminals follow the session                    ┃ │  1  #2634  [SI-A5b] Browser Mail follows the…│
@@ -20,15 +20,15 @@ v4.7  Milestone   active                                                  synth-
 ┃     Waiting for review · PR #2861                                   ┃ │ 10  #2661  [DP-D9] One reader                │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛ │ 11  #2664  [SI-B2] Upgrade notes             │
 ╭ Just delivered ─────────────────────────────────────────────────────╮ ╰──────────────────────────────────────────────╯
-│ 39 min  ✓ [DP-D7c] Release an unstarted reservation in one step     │ ╭ Not started · 132 ───────────────────────────╮
-│ 49 min  ✓ PostgreSQL: starting a campaign fails, because an old row…│ │ core     72  ███████████████████████████████ │
-│    1 h  ✓ [DP-C2a] One job reads campaigns, and today's page shows …│ │ general  37  ███████████████                 │
-╰─────────────────────────────────────────────────────────────────────╯ │ Other    23  █████████                       │
-                                                                        ╰──────────────────────────────────────────────╯
-
-
-
-
+│ 39 min  ✓ #2696  [DP-D7c] Release an unstarted reservation in one s…│ ╭ Not started · 132 ───────────────────────────╮
+│ 49 min  ✓ #2689  PostgreSQL: starting a campaign fails, because an …│ │ core     72  ███████████████████████████████ │
+│    1 h  ✓ #2682  [DP-C2a] One job reads campaigns, and today's page…│ │ general  37  ███████████████                 │
+│    1 h  ✓ #2675  [DP-D15a] One projection that knows its reader     │ │ Other    23  █████████                       │
+│    1 h  ✓ #2668  [SI-A3] The locality rule on every request         │ ╰──────────────────────────────────────────────╯
+│    2 h  ✓ #2661  [CV-R11] Hide Supervisor conversations from Sessio…│
+│    2 h  ✓ #2654  Mail: a lost reply to the first registration leave…│
+│    3 h  ✓ #2647  [SI-A2] Session method and remembered sessions     │
+╰─────────────────────────────────────────────────────────────────────╯
 
 
 
