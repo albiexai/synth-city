@@ -12,8 +12,7 @@ from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, cast, delete, exists, func, or_, select, text, update
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import and_, delete, exists, func, or_, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -73,6 +72,7 @@ from app.services.providers.launch_contract import (
     supports_bedrock,
 )
 from app.services.providers.platform_env import PLATFORM_BEDROCK
+from app.utils.json_columns import same_value
 from app.utils.peer_process import process_is_confirmed_dead, read_proc_stat
 from app.utils.repo_utils import derive_repo_identity
 from app.services.team_communication_policy import team_communication_guidance
@@ -1457,12 +1457,9 @@ class AgentTeamService:
                 # There is no conversation to resume. A newer launch, or a user's edit of the slot, stands.
                 newer = exists(select(AgentTeamLaunchItem.id).where(
                     AgentTeamLaunchItem.slot_id == start.row.slot_id, AgentTeamLaunchItem.id > start.row.id))
-                stored, expected = AgentTeamSlot.launch_options, start.after[1]
-                if db.get_bind().dialect.name == "postgresql":  # its json type has no equality
-                    stored, expected = cast(stored, JSONB), cast(expected, JSONB)
                 await db.execute(update(AgentTeamSlot).where(
                     AgentTeamSlot.id == start.row.slot_id, AgentTeamSlot.launch_mode == start.after[0],
-                    stored == expected, ~newer,
+                    same_value(AgentTeamSlot.launch_options, start.after[1]), ~newer,
                 ).values(launch_mode=start.before[0], launch_options=start.before[1])
                     .execution_options(synchronize_session="fetch"))
         await db.commit()

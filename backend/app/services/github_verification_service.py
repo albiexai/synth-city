@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
 import httpx
-from sqlalchemy import JSON, Select, and_, exists, func, inspect, or_, select, update
+from sqlalchemy import JSON, Select, and_, exists, func, inspect, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -73,6 +73,7 @@ from app.services.factory_delivery_policy import (
     check_runs_for_policy, claim_policy_context, effective_policy, policy_context, policy_context_conditions,
     required_check_blockers, scope_policy,
 )
+from app.utils.json_columns import same_json, same_value
 
 _SUCCESS_CONCLUSIONS = {"success", "neutral", "skipped"}
 _INCONCLUSIVE_CONCLUSIONS = {"cancelled", "timed_out"}
@@ -146,8 +147,8 @@ def _latest_member(slot_id):
 def _same_value(column, value):
     """A null-safe equality; a JSON column holds a missing value as SQL NULL or as a JSON null."""
     if value is None:
-        return or_(column.is_(None), column == JSON.NULL) if isinstance(column.type, JSON) else column.is_(None)
-    return column == value
+        return same_json(column, None) if isinstance(column.type, JSON) else column.is_(None)
+    return same_value(column, value)
 
 
 class GithubVerificationService:
@@ -1613,7 +1614,7 @@ class GithubVerificationService:
                 GithubOwnerObservationPause.work_item_id == expected["id"],
                 GithubOwnerObservationPause.status.in_(("waiting", "paused"))))
             exact_revision = exists(select(GithubAttemptScopeRevision.id).where(*(
-                getattr(GithubAttemptScopeRevision, key) == value for key, value in revision_snapshot.items())))
+                same_value(getattr(GithubAttemptScopeRevision, key), value) for key, value in revision_snapshot.items())))
             # The second remote read cannot turn a reopened or replaced head into
             # a terminal revision. Its await also precedes the final SQL fence.
             current = await client.get_pull(scope.repo_owner, scope.repo_name, expected["pr_number"])
@@ -1644,7 +1645,7 @@ class GithubVerificationService:
                 enabled_scope, ~pending_approval, lease_guard, no_pause,
                 *policy_context_conditions(closed_policy_guard),
                 exists(select(GithubAttemptScopeRevision.id).where(*(
-                    getattr(GithubAttemptScopeRevision, key) == value
+                    same_value(getattr(GithubAttemptScopeRevision, key), value)
                     for key, value in revision_snapshot.items()))),
             ).values(updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
             if final.rowcount != 1 or hold_code():
@@ -3900,7 +3901,7 @@ class GithubVerificationService:
         # Claim only a still-current hold before making the notice durable in the same transaction.
         claim = await db.execute(update(GithubWorkItem).where(
             *identity, *policy_context_conditions(policy_guard), GithubWorkItem.status_note == note,
-            GithubWorkItem.initial_paths_readiness == observed_readiness, scope_current,
+            same_value(GithubWorkItem.initial_paths_readiness, observed_readiness), scope_current,
         ).values(updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
         if claim.rowcount != 1 or hold_code():
             await db.rollback()
