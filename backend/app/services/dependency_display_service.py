@@ -7,6 +7,7 @@ item.** An issue without a decision is not known yet. That is never the same as 
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -19,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.database import DependencyDisplayDecision, GithubWorkItem, TeamGithubScope
 from app.services.campaign_progress_service import IssueKey
 from app.services.dependency_facts import ROUND_REQUESTS, RequestRoom, _read_token, load_facts, prove, read_target
-from app.services.dependency_rules import BaseTarget, Evaluation, evaluate, from_json, to_json
+from app.services.dependency_rules import BaseTarget, Evaluation, evaluate, find_cycles, from_json, to_json
 from app.services.github_app_auth_service import GithubAppAuthError
 from app.services.github_client import GithubClient
 from app.services.github_rate_limit_service import github_rate_limit_service
@@ -100,6 +101,48 @@ async def load_display(db: AsyncSession, scope_ids: Collection[int]) -> dict[tup
     ).join(TeamGithubScope, TeamGithubScope.id == table.scope_id).where(table.scope_id.in_(set(scope_ids))))
     return {(scope_id, number): from_json(value) for scope_id, number, value, owner, name, base_ref in rows
             if (value["issue"][0], value["base_ref"]) == (f"{owner}/{name}".lower(), base_ref)}
+
+
+async def load_cycles(db: AsyncSession, scope_ids: Collection[int]) -> list[tuple[IssueKey, ...]]:
+    """Each cycle with an issue of these scopes, once, for display only.
+
+    A cycle can go through the repository of another team, so this reads the decisions of every scope. Its answer can
+    name issues that a reader may not see: only what ``project_cycle`` makes of it may leave the services.
+    """
+    decisions = await load_display(db, (await db.scalars(select(TeamGithubScope.id))).all())
+    item = GithubWorkItem
+    for row in await db.execute(select(
+        item.scope_id, item.issue_number, item.first_brief_at, item.dependency_hold, item.dependency_checked_at,
+        TeamGithubScope.repo_owner, TeamGithubScope.repo_name,
+    ).join(TeamGithubScope, TeamGithubScope.id == item.scope_id).where(
+        item.dependency_checked_at.is_not(None), item.milestone_replaced_at.is_(None),
+        item.dispatch_status.not_in(FINISHED_STATUSES),
+    )):
+        key = row.scope_id, row.issue_number
+        shown = decisions.get(key)
+        if shown is not None and shown.observed_at >= row.dependency_checked_at:
+            continue
+        if row.dependency_hold is not None:
+            held = from_json(row.dependency_hold)
+            # A poll that could not read the links knows less than the older decision.
+            if held.issue[0] == f"{row.repo_owner}/{row.repo_name}".lower() and held.links.status == "read":
+                decisions[key] = held
+        elif row.first_brief_at is None:  # the links of a started item do not hold it, so nothing follows for them
+            decisions.pop(key, None)
+
+    # GitHub gives a blocker the present name of its repository, and a scope can still have the old one.
+    names: dict[int, str] = {}
+    for decision in decisions.values():
+        if (number := decision.target.repository_id) is not None:
+            names[number] = min(decision.issue[0], names.get(number, decision.issue[0]))
+    edges, asked = defaultdict(set), set()
+    for (scope_id, _), decision in decisions.items():
+        issue = names.get(decision.target.repository_id, decision.issue[0]), decision.issue[1]
+        edges[issue].update((names.get(result.blocker.repository_id, result.blocker.repository), result.blocker.number)
+                            for result in decision.results if not result.done)
+        if scope_id in scope_ids:
+            asked.add(issue)
+    return [cycle for cycle in find_cycles(edges) if not asked.isdisjoint(cycle)]
 
 
 class DependencyDisplay:
