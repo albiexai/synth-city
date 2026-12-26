@@ -83,29 +83,34 @@ def _database(settings, *, write: bool = False) -> str | URL:
 
 
 def _team_state(scope_id: int | None = None):
-    """Of each repository, or of one: is it on, and is its dispatch paused?"""
+    """Of each repository, or of one: is it on, is its dispatch paused, and what decides which issues belong to it."""
     from sqlalchemy import and_, select
 
     from app.models.database import AgentTeamPreset, TeamGithubScope
 
     rows = select(TeamGithubScope.id, and_(TeamGithubScope.enabled, AgentTeamPreset.autonomy_enabled).label("on"),
-                  AgentTeamPreset.dispatch_paused).join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id)
+                  AgentTeamPreset.dispatch_paused, TeamGithubScope.preset_id, TeamGithubScope.repo_owner,
+                  TeamGithubScope.repo_name, TeamGithubScope.dispatch_label, TeamGithubScope.base_ref,
+                  AgentTeamPreset.backlog_milestone,
+                  ).join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id)
     return rows if scope_id is None else rows.where(TeamGithubScope.id == scope_id)
 
 
 async def _withdraw(db, client, scope_id: int) -> None:
-    """Withdraw as the poll does it, but never for a team that dispatches."""
+    """Withdraw as the poll does it, but never for a team that dispatches, or by settings that changed."""
     from app.models.database import TeamGithubScope
     from app.services.github_coordination_service import hold_code
     from app.services.github_withdrawal_service import withdraw_absent
     from app.services.ready_list_service import absent_rows, read_ready_list
 
+    start = (await db.execute(_team_state(scope_id))).one()  # before the settings that the reading uses
+
     @event.listens_for(db.sync_session, "before_commit")
     def still_allowed(session):
         # Inside the transaction of each write. PostgreSQL keeps the rows until its end; SQLite has only one writer.
         state = session.execute(_team_state(scope_id).with_for_update(read=True)).one_or_none()
-        if state is None or (state.on and not state.dispatch_paused):
-            raise _Refused("nothing more was withdrawn: its team was switched on or resumed meanwhile")
+        if state != start or (state.on and not state.dispatch_paused):
+            raise _Refused("nothing more was withdrawn: its settings or the state of its team changed meanwhile")
 
     if hold_code():
         raise _Refused("nothing was withdrawn: an operator hold is on")
@@ -334,9 +339,10 @@ async def _run(database: str | URL, client, settings, back: bool, failed: dict[i
                                   autoflush=False, expire_on_commit=False)
     try:
         async with sessions() as db:
+            # Before the settings that the readings use, so that a change of them in between is seen too.
+            before = {row.id: row for row in await db.execute(_team_state())} if back else {}
             # Every one, also switched off: it may be switched on later.
             scopes = (await db.scalars(select(TeamGithubScope).order_by(TeamGithubScope.id))).all()
-            before = {row.id: row for row in await db.execute(_team_state())} if back else {}
         entries, seen = [], {}
         for scope in scopes:
             entry = {"repository": f"{scope.repo_owner}/{scope.repo_name}", "scope_id": scope.id,
@@ -366,7 +372,7 @@ async def _run(database: str | URL, client, settings, back: bool, failed: dict[i
                     entry["problems"].append("its work items changed during the check. Run it again")
                 now = after.get(entry["scope_id"])
                 if now != before[entry["scope_id"]]:
-                    entry["problems"].append("it was switched, paused or resumed during the check")
+                    entry["problems"].append("its settings or its team changed during the check. Run it again")
                 elif now.on and not now.dispatch_paused:
                     entry["problems"].append("its team is on, and dispatch is not paused. Pause it first")
         return entries

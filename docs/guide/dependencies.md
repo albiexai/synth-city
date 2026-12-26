@@ -174,5 +174,5 @@ A repository that is off must stay off until its list is empty. The check says s
 |---|---|
 | 0 | Complete. Nothing is left to do. |
 | 1 | Complete. The list shows what is left. |
-| 2 | **Not safe.** A reading failed or was incomplete, a team that is on is not paused, or something changed during the check. |
+| 2 | **Not safe.** A reading failed or was incomplete, a team that is on is not paused, or work items or settings changed during the check. |
 | 3 | Wrong arguments. |
