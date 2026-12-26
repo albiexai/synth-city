@@ -21,11 +21,16 @@ export function NeedsYou({ rows, loading }: { rows: NeedsYouRow[]; loading: bool
       >
         Needs you
         <span className="rounded-full bg-amber-500 px-2 text-sm font-semibold text-black">
-          {rows.length}
+          {rows.reduce((total, row) => total + (row.count ?? 1), 0)}
         </span>
       </h3>
       <ul>
-        {rows.map((row) => (
+        {rows.map((row) => {
+          const link = {
+            className: buttonVariants({ variant: "outline", size: "sm" }),
+            "aria-label": `${row.cta}: ${row.title} ${row.detail}`,
+          };
+          return (
           <li
             key={row.key}
             className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3 last:border-b-0"
@@ -36,15 +41,12 @@ export function NeedsYou({ rows, loading }: { rows: NeedsYouRow[]; loading: bool
                 {row.detail} · {row.team}
               </p>
             </div>
-            <Link
-              className={buttonVariants({ variant: "outline", size: "sm" })}
-              to={row.href}
-              aria-label={`${row.cta}: ${row.title} ${row.detail}`}
-            >
-              {row.cta}
-            </Link>
+            {row.href.startsWith("https://")
+              ? <a {...link} href={row.href} target="_blank" rel="noreferrer">{row.cta}</a>
+              : <Link {...link} to={row.href}>{row.cta}</Link>}
           </li>
-        ))}
+          );
+        })}
       </ul>
     </section>
   );

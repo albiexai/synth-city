@@ -37,6 +37,11 @@ export function WorkPage() {
   else withDefault.delete("campaign_id");
   const query = factoryQuery(withDefault, true);
   const owner = params.get("owner_slot_id");
+  // The team summary counts the work of all time and the not-started issues of the live campaign. No one read has both.
+  const dependency = params.get("dependency") === "true";
+  const issues = new URLSearchParams(query);
+  issues.set("campaign_id", activeId ?? "");
+  issues.set("limit", "1");
   // A chain is always of one campaign, so "All time" means the live one there.
   const chainId = ready && !restoring ? (isCampaignId(choice) ? choice : activeId) : null;
   const show = (view: "table" | "chain") => {
@@ -106,7 +111,8 @@ export function WorkPage() {
       )}
       {canList && (
         <WorkResults key={query} query={query}
-          showCampaignTotal={!owner && category === "all"}
+          campaignQuery={dependency && !campaignId && activeId ? issues.toString() : undefined}
+          showCampaignTotal={!owner && !dependency && category === "all"}
           showOwnerQueue={Boolean(owner) && category === "queued"} />
       )}
       </>)}

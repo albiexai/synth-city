@@ -1,8 +1,10 @@
 import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WorkDetailPage } from "../src/features/factory/pages/WorkDetailPage";
 import { WorkPage } from "../src/features/factory/pages/WorkPage";
 import { resetFactoryReads } from "../src/features/factory/reads";
 import { clearOperatorToken } from "../src/features/agent-teams/operatorAuth";
+import type { DependencyBlocker, DependencyInfo } from "../src/types/factory";
 import work from "./fixtures/factory/v1-p04/work-items.json";
 import workItem from "./fixtures/factory/v1-p04/work-item.json";
 import repositories from "./fixtures/factory/v1-p04/repositories.json";
@@ -242,5 +244,97 @@ describe("compact Work list", () => { // invariant
       expect(within(cells[0]).getByText(queued.repository.display_name)).toBeInTheDocument();
       expect(within(cells[2]).getByText(label, { exact: true })).toBeInTheDocument();
     }
+  });
+});
+
+// #2710: the texts are those of the API. The page adds links, an icon and the way to the other blockers.
+describe("why work waits", () => { // invariant
+  const url = (number: number, repository = "fixture/paused") => `https://github.com/${repository}/issues/${number}`;
+  const blocker = (number: number, reason = "blocked", text = `Waiting for #${number}`): DependencyBlocker =>
+    ({ repository: "fixture/paused", number, title: `Title ${number}`, url: url(number), reason, text, hidden: false });
+  const hidden: DependencyBlocker = { reason: "blocked", text: "Waiting for an issue in another repository", hidden: true };
+  const info = (blockers: DependencyBlocker[], over: Partial<DependencyInfo> = {}): DependencyInfo =>
+    ({ state: "held", reason: blockers[0]?.reason ?? "blocked", text: blockers[0]?.text ?? "", blockers, read_at: null, ...over });
+  const cycle = { text: "#132 and #9 wait for each other", hidden: false,
+    issues: [132, 9].map((number) => ({ repository: "fixture/paused", number, url: url(number) })) };
+  const item = (dependencies?: DependencyInfo) => ({ ...first.items[0], category: "queued", dependencies, waiting:
+    { actor: "unknown", reason_code: "dependency_hold", summary: dependencies?.text ?? "Waiting for #9", name: null } });
+  const issue = (dependencies?: DependencyInfo, reason = "ready") => ({ issue_number: 7, title: "Not started yet",
+    repository: first.items[0].repository.github, labels: [], lanes: [], reason, dependencies });
+
+  async function open(items: unknown[], notStarted: unknown[] = []) {
+    serve({ ...first, items, total: items.length, has_more: false,
+      campaign: { id: 1, selector: "milestone:v4.7", in_scope: 9, done: 0, not_started: notStarted } });
+    renderRoute(<WorkPage />, "/work");
+    await settle();
+  }
+  const state = () => within(screen.getAllByRole("row")[1]).getAllByRole("cell")[2];
+  const issues = () => within(screen.getByRole("region", { name: "Not started" })).getByRole("listitem");
+  const links = (element: HTMLElement) =>
+    within(element).queryAllByRole("link").map((link) => [link.textContent, link.getAttribute("href")]);
+
+  it.each<[string, DependencyInfo, string, [string, string][]]>([
+    ["open work", info([blocker(9)]), "Waiting for #9", [["#9", url(9)]]],
+    ["two open issues", info([blocker(9), blocker(12)]), "Waiting for #9 and #12", [["#9", url(9)], ["#12", url(12)]]],
+    ["an issue of another repository", info([{ ...blocker(9), repository: "o/api", url: url(9, "o/api"), text: "Waiting for o/api#9" }]),
+      "Waiting for o/api#9", [["o/api#9", url(9, "o/api")]]],
+    ["a cancelled blocker", info([blocker(9, "blocker_cancelled", "#9 was cancelled. Remove or replace the link")]),
+      "#9 was cancelled. Remove or replace the link", [["#9", url(9)]]],
+    ["a blocker that its text does not name", info([blocker(9, "blocker_unknown", "Blocked by an issue that cannot be read")]),
+      "Blocked by an issue that cannot be read: fixture/paused#9", [["fixture/paused#9", url(9)]]],
+    ["a cycle", info([blocker(9)], { reason: "cycle", text: cycle.text, cycle }),
+      "#132 and #9 wait for each other", [["#132", url(132)], ["#9", url(9)]]],
+    ["links that were not read", info([], { reason: "links_unread", text: "Links not read" }), "Links not read", []],
+    ["a hidden blocker", info([hidden]), "Waiting for an issue in another repository", []],
+    ["a missing label", info([], { state: "action", reason: "label_missing", text: "#7 has no ready label and #1 waits for it" }),
+      "#7 has no ready label and #1 waits for it", []],
+    ["a finished dependency", info([], { state: "action", reason: "dependency_done", text: "#9 is done. This item can be retried" }),
+      "#9 is done. This item can be retried", []],
+    ["a link after the start", info([blocker(9, "blocked", "Started before #9 was linked")], { state: "warning" }),
+      "Started before #9 was linked", [["#9", url(9)]]],
+  ])("names %s for an item and for an issue without one", async (_case, dependencies, text, expected) => {
+    await open([item(dependencies)], [issue(dependencies, "dispatch_label_missing")]);
+    for (const element of [state(), issues()]) {
+      const reason = element.querySelector<HTMLElement>("[data-dependency-reason]")!;
+      expect(reason).toHaveTextContent(new RegExp(`^${text.replace(/[.#]/g, "\\$&")}$`));
+      expect(reason.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+      expect(links(reason)).toEqual(expected);
+    }
+    const reason = state().querySelector("[data-dependency-reason]")!.textContent!;
+    expect(state().textContent!.replace(reason, "")).not.toContain(dependencies.text); // said once
+    expect(issues()).toHaveTextContent("Not ready (missing dispatch label)");
+  });
+
+  it("opens the other blockers of a not-started issue in place, and the details page lists all of them", async () => {
+    const many = info([hidden, ...[9, 12, 14].map((number) => blocker(number))]);
+    await open([item(many)], [issue(many)]);
+    expect(issues()).not.toHaveTextContent(/Ready for intake/); // it is held
+    const more = within(issues()).getByRole("button", { name: "2 more" });
+    expect(more.parentElement).toHaveTextContent("Waiting for #9, #12 and 2 more");
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    expect(issues()).not.toHaveTextContent("Title 14");
+    fireEvent.click(more);
+    expect(more).toHaveAttribute("aria-expanded", "true");
+    const rest = within(document.getElementById(more.getAttribute("aria-controls")!)!).getAllByRole("listitem");
+    expect(rest.map((row) => row.textContent)).toEqual(["Waiting for #14 Title 14", hidden.text]);
+    expect(links(rest[1])).toEqual([]);
+    cleanup();
+    resetFactoryReads();
+
+    fixtureFetch((path) => jsonResponse(path === "factory/work-items/132"
+      ? { ...workItem.dispatched.response, work_item: item(many) } : {}));
+    renderRoute(<WorkDetailPage />, "/work/132", "/work/:workItemId");
+    await settle();
+    const list = screen.getByRole("list", { name: "All blockers" });
+    expect(within(list).getAllByRole("listitem")).toHaveLength(4);
+    expect(screen.getAllByText(hidden.text, { exact: false })).toHaveLength(1); // no second waiting sentence
+    expect(screen.queryByRole("button", { name: "2 more" })).not.toBeInTheDocument();
+  });
+
+  it("shows today's page when the controller sends no dependencies", async () => {
+    await open([{ ...item(), waiting: { actor: "leader", reason_code: "x", summary: "Approve the plan." } }], [issue()]);
+    expect(document.querySelector("[data-dependency-reason]")).toBeNull();
+    expect(state()).toHaveTextContent("Waiting for Leader: Approve the plan.");
+    expect(issues()).toHaveTextContent("Ready for intake");
   });
 });
