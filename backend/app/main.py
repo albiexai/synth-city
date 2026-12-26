@@ -33,6 +33,7 @@ from app.services.operations_health_service import operations_health_service
 from app.services.campaign_finish_service import poller as campaign_finish_poller
 from app.services.campaign_reading_job import campaign_reading_job
 from app.services.campaign_snapshot_service import stop_live_snapshot_reads
+from app.services.conversation.worker import conversation_lifespan
 from app.services.test_instance_campaign_service import test_instance_campaign_poller
 from app.services.supervisor_caller import supervisor_header_gate
 from app.services.user_sessions import signin_enabled, unusable_github_settings
@@ -96,6 +97,7 @@ async def lifespan(app: FastAPI):
             await test_instance_campaign_poller.start()
         else:
             await cleanup.enter_async_context(reconcile_supervisor_sessions(AsyncSessionLocal))
+            await cleanup.enter_async_context(conversation_lifespan(AsyncSessionLocal))
             try:
                 await github_dispatch_scheduler.start()
             except Exception:
