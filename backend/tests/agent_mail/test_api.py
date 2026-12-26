@@ -4226,7 +4226,7 @@ async def test_dispatched_scope_categorical_safety_bounds_require_director_and_r
         assert set(refused.json()["detail"]["increases"]) == {field}
     confirmed = await patch(continuation_allowed_reasons=None, verifier_roles=None, confirm="safety_bounds")
     assert confirmed.status_code == 200
-    async with signed_in_director(app, db, preset_id) as person:
+    async with signed_in_member(app, db) as person:
         history = (await person.get(f"{path}/settings")).json()["history"]
     assert len(history) == 2
     for field, restricted in (("continuation_allowed_reasons", []), ("verifier_roles", ["verifier"])):
