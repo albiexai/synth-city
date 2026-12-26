@@ -134,6 +134,19 @@ def _project_blocker(
     )
 
 
+def project_blocker(blocker: Blocker, reason: HoldReason, target: BaseTarget, reader: Reader) -> DependencyBlocker:
+    """One blocker outside an item's own answer, such as a station of the chain view, by the same rules."""
+    text = _TEXTS[reason]
+    if not reader.sees(blocker, target):
+        return DependencyBlocker(reason=reason, text=HIDDEN_TEXT, hidden=True)
+    name = f"#{blocker.number}" if reader.is_own(blocker, target) else f"{blocker.repository}#{blocker.number}"
+    return DependencyBlocker(
+        repository=blocker.repository, number=blocker.number, title=blocker.title,
+        url=_url(blocker.repository, blocker.number), reason=reason,
+        text=text.format(issue=name, branch=target.branch), hidden=False,
+    )
+
+
 def project(evaluation: Evaluation, reader: Reader, *, held: bool) -> DependencyInfo | None:
     """What holds the item, or for ``held=False`` the warning of a started one. ``None``: nothing to say."""
     hold = evaluation.hold if held else evaluation.warning
