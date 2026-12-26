@@ -1,21 +1,22 @@
 """The ranked window contract exposed by the read-only campaign route."""
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import get_db
-from app.main import app
 from app.models.database import CampaignSnapshot
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services.retro_bottleneck_service import RankingAttempt, build_bottlenecks
 from app.services.retro_stage_engine import AttemptWindow, StageInterval
 from tests.agent_teams.test_campaign_record import db, isolated_snapshot_state, world  # noqa: F401  (fixtures)
+from tests.auth_clients import gated_app, member
 
 pytestmark = pytest.mark.asyncio
 PATH = "/api/v1/factory/campaigns"
@@ -39,17 +40,27 @@ async def fresh_cache(db, monkeypatch):
         yield
 
 
+@asynccontextmanager
+async def member_reading(session):
+    """A signed-in member, the least caller of a factory read. Routes and the test share ``session``; the sign-in
+    gate has its own engine."""
+    async def use_fixture_db():
+        yield session
+
+    gate = create_async_engine(session.bind.url)
+    try:
+        with gated_app(async_sessionmaker(gate, expire_on_commit=False)) as gated, \
+                patch.dict(gated.dependency_overrides, {get_db: use_fixture_db}):
+            async with member(gated, session) as caller:
+                yield caller
+    finally:
+        await gate.dispose()
+
+
 @pytest_asyncio.fixture
 async def client(db):
-    async def use_fixture_db():
-        yield db
-
-    app.dependency_overrides[get_db] = use_fixture_db
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            yield client
-    finally:
-        app.dependency_overrides.pop(get_db, None)
+    async with member_reading(db) as caller:
+        yield caller
 
 
 async def _campaign(db, world):

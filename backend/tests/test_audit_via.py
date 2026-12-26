@@ -1,19 +1,19 @@
 """Operator write attribution and the Director-action boundary.
 
-The operator key stays the authority for the write. ``via`` is attribution: ``mail_tool`` is a fact the server derives from a
-validated Mail session; ``ui`` and ``api`` are labels from the browser's Origin header and are not proof of who called. An
-unknown, closed or stale session token refuses an otherwise authorized write (#1292); the event names no session.
+The signed-in person or the emergency key is the authority for the write. ``via`` is attribution: ``mail_tool`` is a fact
+the server derives from a validated Mail session; ``ui`` and ``api`` are labels from the browser's Origin header and are not
+proof of who called. An unknown, closed or stale session token refuses an otherwise authorized write (#1292); the event
+names no session.
 """
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from itertools import product
 import json
 import os
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-import httpx
 import pytest
 import pytest_asyncio
 from fastapi import Depends, FastAPI
@@ -25,19 +25,29 @@ from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models.database import (
-    AgentTeamPreset, FactoryAuditEvent, FactoryUser, GithubApprovalRequest, GithubWorkItem, GithubWorkspace,
-    MailAgentSession,
-    TeamGithubScope,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, GithubApprovalRequest,
+    GithubWorkItem, GithubWorkspace, MailAgentSession, TeamGithubScope,
 )
 from app.models.schemas import MailAgentRegisterRequest
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
+from app.utils import peer_process
+from tests.auth_clients import EMERGENCY_KEY, admin, anonymous, director, emergency_key, gated_app, member
 
 OPERATOR_KEY = "audit-via-test-operator-key"
 SESSION_TOKEN = "audit-via-test-session-token"
 UI_ORIGIN = "http://localhost:5173"
 PATH = "/api/v1/agent-teams/presets"
 MAIL_REFUSAL = "director_action_not_via_mail"
+# A made-up pane: the pid is above Linux's limit, so no test depends on a process of this host.
+PANE_PID = 2**30
+
+
+@pytest.fixture(autouse=True)
+def live_pane(monkeypatch):
+    real = peer_process.pane_is_alive
+    monkeypatch.setattr(peer_process, "pane_is_alive",
+                        lambda pid, start: True if pid == PANE_PID else real(pid, start))
 
 
 @pytest_asyncio.fixture
@@ -60,29 +70,32 @@ async def _audit_db():
 
 
 @pytest_asyncio.fixture
-async def client(db, monkeypatch):
-    async with _audit_client(db, monkeypatch) as audit_client:
+async def client(db, preset, monkeypatch):
+    async with _audit_client(db, monkeypatch, preset.id) as audit_client:
         yield audit_client
 
 
 @asynccontextmanager
-async def _audit_client(db, monkeypatch):
+async def _audit_client(db, monkeypatch, preset_id):
+    """A Director of the team, the least caller of a team write. The key is set for the tests that send one."""
     monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
 
     async def _override():
         yield db
 
-    monkeypatch.setitem(app.dependency_overrides, get_db, _override)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
-                                 headers={"X-Synth-City-Operator-Token": OPERATOR_KEY}) as c:
-        yield c
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as gated, \
+            patch.dict(gated.dependency_overrides, {get_db: _override}):
+        async with director(gated, db, preset_id) as caller:
+            yield caller
 
 
 @asynccontextmanager
 async def _audit_case(monkeypatch):
-    with monkeypatch.context() as patch:
-        async with _audit_db() as db, _audit_client(db, patch) as client:
-            yield db, client
+    with monkeypatch.context() as scoped:
+        async with _audit_db() as db:
+            preset = await _make_preset(db)
+            async with _audit_client(db, scoped, preset.id) as client:
+                yield db, preset, client
 
 
 @pytest_asyncio.fixture
@@ -106,6 +119,23 @@ async def _session(db, tmp_path, **changes) -> MailAgentSession:
         setattr(session, name, value)
     await db.commit()
     return session
+
+
+async def _agent_session(db, tmp_path, preset, **changes) -> MailAgentSession:
+    """A Mail session that is current with sign-in required: in a slot of the team, with a bound, live pane."""
+    slot = AgentTeamSlot(preset_id=preset.id, position=0, display_name="Agent", provider="pi-cli", repo_id="r",
+                         repo_name="r", repo_path=str(tmp_path), launch_options={})
+    db.add(slot)
+    await db.flush()
+    db.add(AgentPaneBinding(preset_id=preset.id, slot_id=slot.id, pane_pid=PANE_PID, pane_proc_start="audit-via-pane"))
+    return await _session(db, tmp_path, **{"team_preset_id": preset.id, "team_slot_id": slot.id,
+                                           "bound_pane_pid": PANE_PID, "bound_pane_proc_start": "audit-via-pane", **changes})
+
+
+def _mail_headers(operator_key=None):
+    """An agent's Mail token, with an emergency key only when the case sends one."""
+    key = {} if operator_key is None else {"X-Synth-City-Operator-Token": operator_key}
+    return {"X-Synth-City-Session-Token": SESSION_TOKEN, **key}
 
 
 async def _events(db, preset, kind="policy_change"):
@@ -158,8 +188,7 @@ async def test_operator_route_audit_event_has_the_request_access_path(tmp_path_f
     ]
     for method, path, body, event_kind in cases:
         tmp_path = tmp_path_factory.mktemp("case")
-        async with _audit_case(monkeypatch) as (db, client):
-            preset = await _make_preset(db)
+        async with _audit_case(monkeypatch) as (db, preset, client):
             scope = TeamGithubScope(preset_id=preset.id, repo_owner="example", repo_name="audit", repo_path="/tmp/audit")
             db.add(scope)
             await db.flush()
@@ -180,7 +209,9 @@ async def test_operator_route_audit_event_has_the_request_access_path(tmp_path_f
                 await db.commit()
                 request_id = request.id
             url = path.format(preset=preset.id, scope=scope.id, item=item.id, workspace=workspace.id, request=request_id)
-            response = await client.request(method, f"/api/v1/{url}", json=body, headers={"Origin": UI_ORIGIN})
+            # A review acceptance is an admin's route. The others are team actions.
+            async with admin(app, db) if url.startswith("factory/") else nullcontext(client) as sender:
+                response = await sender.request(method, f"/api/v1/{url}", json=body, headers={"Origin": UI_ORIGIN})
             assert response.status_code in (200, 201, 409), response.text
             events = (await db.scalars(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == event_kind))).all()
             assert events
@@ -193,7 +224,7 @@ async def test_operator_route_audit_event_has_the_request_access_path(tmp_path_f
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_force_release_refuses_the_validated_mail_path(client, db, preset, tmp_path):
-    session = await _session(db, tmp_path)
+    session = await _agent_session(db, tmp_path, preset)
     scope = TeamGithubScope(preset_id=preset.id, repo_owner="example", repo_name="audit", repo_path=str(tmp_path))
     db.add(scope)
     await db.commit()
@@ -214,7 +245,7 @@ async def test_force_release_refuses_the_validated_mail_path(client, db, preset,
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["scope-delete", "maintenance", "settings"])
 async def test_table_guards_refuse_current_mail_before_reaching_the_handler(client, db, preset, tmp_path, monkeypatch, route):
-    session = await _session(db, tmp_path)
+    session = await _agent_session(db, tmp_path, preset)
     scope = TeamGithubScope(preset_id=preset.id, repo_owner="example", repo_name="audit", repo_path=str(tmp_path))
     db.add(scope)
     await db.commit()
@@ -227,8 +258,9 @@ async def test_table_guards_refuse_current_mail_before_reaching_the_handler(clie
         "maintenance": ("POST", f"/agent-teams/presets/{preset.id}/work-items/1/resume-observation", {"pause_id": 1}),
         "settings": ("POST", "/config/validate-settings", {"settings": {}}),
     }[route]
-    response = await client.request(method, f"/api/v1{path}", json=payload,
-                                    headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
+    async with nullcontext(client) if route == "scope-delete" else admin(app, db) as sender:
+        response = await sender.request(method, f"/api/v1{path}", json=payload,
+                                        headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
     assert (response.status_code, response.json()["detail"]["code"]) == (403, MAIL_REFUSAL)
     (event,) = (await db.scalars(select(FactoryAuditEvent))).all()
     assert (event.actor_kind, event.actor_session_id, event.via, event.action_outcome) == (
@@ -256,16 +288,25 @@ async def test_maintenance_operator_routes_forward_the_audit_actor(
     client, db, preset, monkeypatch, endpoint, service, body,
 ):
     monkeypatch.setattr(factory_maintenance, "context", AsyncMock(return_value=(None, None)))
+    scope = TeamGithubScope(preset_id=preset.id, repo_owner="example", repo_name="audit", repo_path="/tmp/audit")
+    db.add(scope)
+    await db.flush()
+    # A Director's authority comes from the team of the item, so the item must exist.
+    db.add(GithubWorkItem(id=1, scope_id=scope.id, issue_number=1, issue_title="Audit",
+                          issue_url="https://example.invalid/1", github_updated_at=datetime(2026, 1, 1),
+                          dispatch_status="pending"))
+    await db.commit()
     handler = AsyncMock(return_value={"ok": True})
     monkeypatch.setattr(factory_maintenance, service, handler)
-    response = await client.post(f"{PATH}/{preset.id}/work-items/1/{endpoint}", json=body)
+    # Ending a stopped item is a team action; the other two are an admin's.
+    async with nullcontext(client) if endpoint == "end-stopped" else admin(app, db) as sender:
+        response = await sender.post(f"{PATH}/{preset.id}/work-items/1/{endpoint}", json=body)
     assert response.status_code == 200, response.text
     handler.assert_awaited_once()
-    bootstrap_id = await db.scalar(select(FactoryUser.id).where(FactoryUser.is_bootstrap.is_(True)))
-    assert bootstrap_id is not None
+    caller_id = await db.scalar(select(FactoryUser.id).order_by(FactoryUser.id.desc()).limit(1))
     assert handler.await_args.kwargs["actor"] == {
         **audit.derive_actor(actor_kind="operator", via="api"),
-        "actor_user_id": bootstrap_id,
+        "actor_user_id": caller_id, "actor_credential": "session", "actor_reference": f"user:{caller_id}",
     }
 
 
@@ -339,13 +380,18 @@ async def test_a_campaign_change_records_the_label_from_the_origin(client, db, p
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operator_key", ["", "wrong-key", OPERATOR_KEY])
+@pytest.mark.parametrize("operator_key", [None, "wrong-key", OPERATOR_KEY])
 async def test_campaign_update_through_mail_is_refused_and_audited(client, db, preset, tmp_path, operator_key):
-    session = await _session(db, tmp_path)
+    session = await _agent_session(db, tmp_path, preset)
     await _campaign(client, preset, "v4.2", Origin=UI_ORIGIN)
-    response = await _campaign(client, preset, "v4.3", **{
-        "X-Synth-City-Session-Token": SESSION_TOKEN, "X-Synth-City-Operator-Token": operator_key,
-    })
+    async with anonymous(app) as nobody:  # the key sent here is the only other credential
+        response = await _campaign(nobody, preset, "v4.3", **_mail_headers(operator_key))
+    if operator_key == "wrong-key":  # the sign-in gate refuses a bad key before any Mail rule
+        assert (response.status_code, response.json()["detail"]) == (401, "operator_token_invalid")
+        await db.refresh(preset)
+        assert preset.backlog_milestone == "v4.2"
+        assert [(e.via, e.actor_session_id) for e in await _events(db, preset)] == [("ui", None)]
+        return
     assert response.status_code == 403 and response.json()["detail"]["code"] == MAIL_REFUSAL
     assert "UI" in response.json()["detail"]["message"]
     await db.refresh(preset)
@@ -361,7 +407,7 @@ async def test_campaign_update_through_mail_is_refused_and_audited(client, db, p
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_valid_session_wins_over_the_origin_and_caller_claims_are_never_read(client, db, preset, tmp_path):
-    session = await _session(db, tmp_path)
+    session = await _agent_session(db, tmp_path, preset)
     response = await client.patch(
         f"{PATH}/{preset.id}", json={"backlog_milestone": "v4.2", "actor_session_id": 999, "via": "ui"},
         headers={"X-Synth-City-Session-Token": SESSION_TOKEN, "Origin": UI_ORIGIN, "X-Synth-City-Session-Id": "999"})
@@ -380,7 +426,7 @@ async def test_a_bad_session_token_refuses_the_write_and_is_recorded_as_unattrib
     """The attribution rule does not depend on whether Mail enforces capability tokens (review 5930749403, P2)."""
     monkeypatch.setattr(settings, "mail_capability_tokens_required", strict)
     changes = {"closed": {"closed_at": datetime.utcnow()}, "stale": {"mailbox_status": "offline"}}.get(case, {})
-    await _session(db, tmp_path, **changes)
+    await _agent_session(db, tmp_path, preset, **changes)
     token = "not-the-token" if case == "invalid" else SESSION_TOKEN
     response = await _campaign(client, preset, Origin=UI_ORIGIN, **{"X-Synth-City-Session-Token": token})
     assert (response.status_code, response.json()["detail"]) == (401, f"session_token_{case}")
@@ -389,7 +435,7 @@ async def test_a_bad_session_token_refuses_the_write_and_is_recorded_as_unattrib
     (event,) = await _events(db, preset)
     assert (event.via, event.actor_kind, event.actor_session_id, event.actor_member_id) == ("ui", "operator", None, None)
     assert (event.action_outcome, event.sanitized_reason) == ("rejected", f"session_token_{case}")
-    assert event.actor_credential == "emergency_key" and "session_invalid" not in event.context_snapshot
+    assert event.actor_credential == "session" and "session_invalid" not in event.context_snapshot
 
 
 @pytest.mark.invariant
@@ -402,7 +448,7 @@ async def test_a_role_bearing_session_is_attributed_only_while_its_pane_is_alive
     from app.api.v1 import deps
     monkeypatch.setattr(settings, "mail_capability_tokens_required", strict)
     monkeypatch.setattr(deps.peer_process, "pane_is_alive", lambda pid, start: pane_alive)
-    session = await _session(db, tmp_path, team_slot_id=999, bound_pane_pid=424242, bound_pane_proc_start="fake-start")
+    session = await _agent_session(db, tmp_path, preset, bound_pane_pid=424242, bound_pane_proc_start="fake-start")
     response = await _campaign(client, preset, **{"X-Synth-City-Session-Token": SESSION_TOKEN})
     assert response.status_code == (403 if expected == "mail_tool" else 401)
     await db.refresh(preset)
@@ -418,7 +464,7 @@ async def test_a_role_bearing_session_is_attributed_only_while_its_pane_is_alive
 async def test_a_role_bearing_session_without_a_recorded_pane_is_refused(client, db, preset, tmp_path, monkeypatch):
     from app.api.v1 import deps
     monkeypatch.setattr(deps.peer_process, "pane_is_alive", lambda pid, start: True)  # only the missing record refuses
-    await _session(db, tmp_path, team_slot_id=999, bound_pane_pid=None, bound_pane_proc_start=None)
+    await _agent_session(db, tmp_path, preset, bound_pane_pid=None, bound_pane_proc_start=None)
     response = await _campaign(client, preset, **{"X-Synth-City-Session-Token": SESSION_TOKEN})
     assert (response.status_code, response.json()["detail"]) == (401, "session_token_stale")
     await db.refresh(preset)
@@ -432,7 +478,7 @@ async def test_a_role_bearing_session_without_a_recorded_pane_is_refused(client,
 @pytest.mark.parametrize("strict", [True, False])
 async def test_a_valid_session_is_attributed_under_either_setting(client, db, preset, tmp_path, monkeypatch, strict):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", strict)
-    session = await _session(db, tmp_path)
+    session = await _agent_session(db, tmp_path, preset)
     response = await _campaign(client, preset, **{"X-Synth-City-Session-Token": SESSION_TOKEN})
     assert response.status_code == 403
     (event,) = await _events(db, preset)
@@ -448,7 +494,9 @@ async def test_an_event_from_before_the_refusal_still_shows_its_invalid_marker(c
     assert "session_invalid" not in event.context_snapshot
     event.context_snapshot = {**event.context_snapshot, "session_invalid": True}
     await db.commit()
-    (shown,) = (await client.get("/api/v1/factory/audit-events", params={"event_kind": "policy_change"})).json()["items"]
+    async with admin(app, db) as reader:  # the audit trail is an admin's read
+        listed = await reader.get("/api/v1/factory/audit-events", params={"event_kind": "policy_change"})
+    (shown,) = listed.json()["items"]
     assert shown["context_snapshot"]["session_invalid"] is True
 
 
@@ -465,7 +513,7 @@ async def _refusals(db, preset):
                                                  (SESSION_TOKEN, 403, MAIL_REFUSAL)])
 async def test_a_mail_token_is_refused_before_business_rules(client, db, preset, tmp_path, token, status, reason):
     """Without the token, this request is refused with ``leader_assignment_required``."""
-    session = await _session(db, tmp_path)
+    session = await _agent_session(db, tmp_path, preset)
     response = await client.patch(f"{PATH}/{preset.id}", json={"autonomy_enabled": True},
                                   headers={"X-Synth-City-Session-Token": token, "Origin": UI_ORIGIN})
     assert response.status_code == status and reason in response.text
@@ -493,8 +541,9 @@ async def test_the_route_function_still_works_when_called_directly_without_a_con
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_invalid_session_does_not_remove_the_operator_requirement(client, db, preset):
-    response = await client.patch(f"{PATH}/{preset.id}", json={"backlog_milestone": "v4.2"},
-                                  headers={"X-Synth-City-Operator-Token": "wrong", "X-Synth-City-Session-Token": SESSION_TOKEN})
+    async with anonymous(app) as nobody:
+        response = await nobody.patch(f"{PATH}/{preset.id}", json={"backlog_milestone": "v4.2"}, headers={
+            "X-Synth-City-Operator-Token": "wrong", "X-Synth-City-Session-Token": SESSION_TOKEN})
     assert response.status_code == 401 and response.json()["detail"] == "operator_token_invalid"
     assert await _events(db, preset) == []
 
@@ -514,7 +563,7 @@ async def test_a_campaign_change_records_one_event_only_when_a_field_changes(cli
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_turning_off_autonomy_and_updating_parent_link_requires_a_direct_path(client, db, preset, tmp_path):
-    await _session(db, tmp_path)
+    await _agent_session(db, tmp_path, preset)
     link = "https://github.com/fixture/repo/issues/42"
     payload = {"autonomy_enabled": False, "parent_issue_url": link}
     refused = await client.patch(f"{PATH}/{preset.id}", json=payload,
@@ -535,7 +584,7 @@ async def test_turning_off_autonomy_and_updating_parent_link_requires_a_direct_p
 @pytest.mark.parametrize("payload", [{"backlog_milestone": None}, {"planned_decisions": None},
                                       {"autonomy_enabled": True, "name": "Must not be saved"}])
 async def test_mixed_preset_patch_refuses_director_fields_before_any_change(client, db, preset, tmp_path, payload):
-    await _session(db, tmp_path)
+    await _agent_session(db, tmp_path, preset)
     response = await client.patch(f"{PATH}/{preset.id}", json=payload,
                                   headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
     assert response.status_code == 403 and response.json()["detail"]["code"] == MAIL_REFUSAL
@@ -552,21 +601,20 @@ async def test_preset_patch_requires_operator_when_attribution_is_unavailable(cl
         return None
 
     monkeypatch.setitem(app.dependency_overrides, operator_write_context, unavailable_context)
-    response = await _campaign(client, preset, **{"X-Synth-City-Operator-Token": ""})
+    async with anonymous(app) as nobody:
+        response = await _campaign(nobody, preset)
     assert response.status_code == 401
-    assert response.json()["detail"] == "operator_token_required"
+    assert response.json()["detail"] == "signin_required"
     await db.refresh(preset)
     assert preset.backlog_milestone is None
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_oversized_preset_id_still_gets_an_audited_mail_refusal(client, db, tmp_path):
-    session = await _session(db, tmp_path)
-    response = await client.patch(
-        f"{PATH}/{2**63}", json={"backlog_milestone": "v4.4"},
-        headers={"X-Synth-City-Session-Token": SESSION_TOKEN, "X-Synth-City-Operator-Token": ""},
-    )
+async def test_oversized_preset_id_still_gets_an_audited_mail_refusal(client, db, preset, tmp_path):
+    session = await _agent_session(db, tmp_path, preset)
+    async with anonymous(app) as nobody:
+        response = await nobody.patch(f"{PATH}/{2**63}", json={"backlog_milestone": "v4.4"}, headers=_mail_headers())
     assert response.status_code == 403
     assert response.json()["detail"]["code"] == MAIL_REFUSAL
     event = (await db.scalars(select(FactoryAuditEvent).where(
@@ -601,21 +649,23 @@ async def test_director_routes_reject_a_current_mail_session(tmp_path_factory, m
             "expected_scope_revision": 0, "target_policy_revision": 1, "reason": "Fixture"}),
         ("PUT", "/presets/999/supervisor", {"actor_id": None}),
     ]
-    for (method, path, body), operator_key in product(cases, ("", OPERATOR_KEY)):
+    for (method, path, body), operator_key in product(cases, (None, OPERATOR_KEY)):
         tmp_path = tmp_path_factory.mktemp("case")
-        async with _audit_case(monkeypatch) as (db, client):
-            session = await _session(db, tmp_path)
+        async with _audit_case(monkeypatch) as (db, preset, client):
+            session = await _agent_session(db, tmp_path, preset)
             path = "/api/v1/agent-teams" + path
-            refused = await client.request(method, path, json=body,
-                                           headers={"X-Synth-City-Session-Token": SESSION_TOKEN,
-                                                    "X-Synth-City-Operator-Token": operator_key})
+            async with anonymous(app) as nobody:  # with the key, or with no other credential
+                refused = await nobody.request(method, path, json=body, headers=_mail_headers(operator_key))
             assert refused.status_code == 403 and refused.json()["detail"]["code"] == MAIL_REFUSAL
             audit_event = (await db.scalars(select(FactoryAuditEvent).where(
                 FactoryAuditEvent.sanitized_reason == MAIL_REFUSAL))).one()
             assert (audit_event.via, audit_event.actor_session_id, audit_event.action_outcome) == ("mail_tool", session.id, "rejected")
             assert audit_event.actor_kind == ("operator" if operator_key else "member")
             # The synthetic target can be absent. A request without Mail reaches the route's normal result.
-            direct = await client.request(method, path, json=body)
+            # Any signed-in user may create or copy a team. The other targets do not exist, so they have no Director.
+            open_to_members = path.endswith(("/presets", "/from-agent-mail", "/from-agent-bridge", "/duplicate"))
+            async with (member if open_to_members else admin)(app, db) as sender:
+                direct = await sender.request(method, path, json=body)
             assert direct.status_code in {200, 204, 400, 404}
 
 
@@ -626,7 +676,7 @@ async def test_director_routes_reject_a_current_mail_session(tmp_path_factory, m
 async def test_typed_director_confirmation_uses_the_top_level_action_name(db, monkeypatch, body, expected):
     from app.api.v1.deps import require_director_action
 
-    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+    # Below the gate: the dependency alone, on an app of its own.
     fixture = FastAPI()
 
     async def fixture_db():
@@ -638,8 +688,8 @@ async def test_typed_director_confirmation_uses_the_top_level_action_name(db, mo
     async def confirmation(payload: dict):
         return {"confirmed": payload["confirm"]}
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=fixture), base_url="http://fixture") as client:
-        response = await client.post("/confirmation", json=body, headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    async with admin(fixture, db) as caller:
+        response = await caller.post("/confirmation", json=body)
     assert response.status_code == expected
     assert response.json() == ({"confirmed": "fixture-setting"} if expected == 200 else
                                {"detail": {"code": "director_confirmation_required", "confirm": "fixture-setting"}})
@@ -648,12 +698,13 @@ async def test_typed_director_confirmation_uses_the_top_level_action_name(db, mo
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_no_key_token_or_hash_appears_in_any_audit_row(client, db, preset, tmp_path):
-    await _session(db, tmp_path)
-    await _campaign(client, preset, "v4.2", **{"X-Synth-City-Session-Token": SESSION_TOKEN})
-    await _campaign(client, preset, "v4.3", **{"X-Synth-City-Session-Token": "bad-" + SESSION_TOKEN})
+    await _agent_session(db, tmp_path, preset)
+    async with emergency_key(app) as keyed:  # the key must not reach a row either
+        await _campaign(keyed, preset, "v4.2", **{"X-Synth-City-Session-Token": SESSION_TOKEN})
+        await _campaign(keyed, preset, "v4.3", **{"X-Synth-City-Session-Token": "bad-" + SESSION_TOKEN})
     rows = (await db.execute(text("SELECT * FROM factory_audit_events"))).all()
     dump = json.dumps([[str(value) for value in row] for row in rows])
-    for secret in (OPERATOR_KEY, SESSION_TOKEN, "bad-" + SESSION_TOKEN, agent_mail_service.hash_capability_token(SESSION_TOKEN)):
+    for secret in (EMERGENCY_KEY, SESSION_TOKEN, "bad-" + SESSION_TOKEN, agent_mail_service.hash_capability_token(SESSION_TOKEN)):
         assert secret not in dump
 
 
