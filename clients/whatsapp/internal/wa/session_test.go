@@ -87,22 +87,34 @@ func TestDialThatGetsNoAnswerEnds(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = silent.Close() })
 
-	s := openFile(t, filepath.Join(t.TempDir(), "session.db"))
-	// A made-up link and a local address, which the library takes from here.
-	s.client.Store.ID = &types.JID{User: "1000", Server: types.DefaultUserServer}
-	s.client.MessengerConfig = &whatsmeow.MessengerConfig{WebsocketURL: "ws://" + silent.Addr().String()}
-	// The cleanup ends a dial that hangs, so that Close can run.
-	ctx, stop := context.WithCancel(context.Background())
-	t.Cleanup(stop)
-	ended := make(chan error, 1)
-	go func() { ended <- s.Connect(ctx) }()
-	select {
-	case err := <-ended:
-		if err != ErrNotReached || s.State() != Disconnected {
-			t.Fatalf("Connect %v, state %s", err, s.State())
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Connect did not return")
+	// The library has one HTTP client for a linked device and one for the QR link.
+	for name, attempt := range map[string]func(context.Context, *session) error{
+		"linked": func(ctx context.Context, s *session) error {
+			// A made-up link, so that the library takes it for a linked device.
+			s.client.Store.ID = &types.JID{User: "1000", Server: types.DefaultUserServer}
+			return s.Connect(ctx)
+		},
+		"QR link": func(ctx context.Context, s *session) error { return s.Scan(ctx, func(string) {}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := openFile(t, filepath.Join(t.TempDir(), "session.db"))
+			// The library takes the local address from here. Without it the dial
+			// would go to WhatsApp.
+			s.client.MessengerConfig = &whatsmeow.MessengerConfig{WebsocketURL: "ws://" + silent.Addr().String()}
+			// The cleanup ends a dial that hangs, so that Close can run.
+			ctx, stop := context.WithCancel(context.Background())
+			t.Cleanup(stop)
+			ended := make(chan error, 1)
+			go func() { ended <- attempt(ctx, s) }()
+			select {
+			case err := <-ended:
+				if err != ErrNotReached || s.State() != Disconnected {
+					t.Fatalf("error %v, state %s", err, s.State())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the dial did not end")
+			}
+		})
 	}
 }
 
