@@ -18,7 +18,8 @@ import pytest
 import pytest_asyncio
 import sqlite3
 
-from sqlalchemy import select, text, update
+from sqlalchemy import event, select, text, update
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import settings
@@ -28,6 +29,7 @@ from app.models.database import (
     AgentPaneBinding,
     AgentTeamPreset,
     AgentTeamSlot,
+    GithubTeamProgress,
     MailAgentSession,
     MailExternalActor,
     MailMessage,
@@ -2160,3 +2162,117 @@ async def test_the_checkin_promise_is_committed_and_returned_when_the_observatio
     assert body["unanswered_requests"]["items"] == []
     await db.refresh(team)
     assert team.supervisor_next_check_at is not None
+
+
+# One statement under each handler of the two observations: its text, and which of the statements with it.
+NATIVE, UPDATE_PROGRESS = "SELECT 'native'", "UPDATE github_team_progress"
+SNAPSHOT = "transaction_isolation" if POSTGRES else "data_version"
+HANDLERS = {
+    "idle-read": [(NATIVE, 1)], "idle-clean-up": [(NATIVE, 1), (UPDATE_PROGRESS, 1)], "idle-store": [(UPDATE_PROGRESS, 1)],
+    "requests-baseline": [(SNAPSHOT, 1)], "requests-native": [(NATIVE, 2)], "requests-view": [("AS recipient_name", 1)]}
+
+
+def lose():
+    """PostgreSQL ends the connection. SQLite has none to lose, so the test raises what SQLAlchemy raises then."""
+    if POSTGRES:
+        return "SELECT pg_terminate_backend(pg_backend_pid())", ()
+    raise DBAPIError("SELECT", (), Exception("connection was closed"), connection_invalidated=True)
+
+
+def ask_wrongly():
+    if POSTGRES:
+        return "SELECT missing_column", ()
+    raise ProgrammingError("SELECT", (), Exception("missing column"))  # aiosqlite has OperationalError for this
+
+
+def busy():
+    raise OperationalError("SELECT", (), Exception("database is locked"))
+
+
+def refuse_connection():
+    raise ConnectionRefusedError
+
+
+def written_by_another_poll():
+    raise IntegrityError("INSERT", (), Exception("duplicate key"))
+
+
+@pytest_asyncio.fixture
+async def checkin(db, supervisor_client, monkeypatch):
+    """A check-in in which the listed statements fail; its answer, the saved promise and the saved progress."""
+    from app.services import agent_activity_service
+
+    team, people = await make_team(db)
+    request = await add_request(db, people[0], people[1])
+    db.add(GithubTeamProgress(preset_id=team.id, fingerprint="before", last_progress_at=datetime(2026, 1, 1), items={}))
+    await db.commit()
+    auth = await bound_supervisor(db, supervisor_client, team)
+    fake_native(monkeypatch, people)
+    observe, failures, seen = agent_activity_service.observe_team, {}, {}
+
+    async def observe_team(session, *args, **kwargs):
+        await session.execute(text(NATIVE))
+        return await observe(session, *args, **kwargs)
+
+    def before_statement(_connection, _cursor, statement, parameters, _context, _many):
+        for part in {part for part, _number in failures if part in statement}:
+            seen[part] = seen.get(part, 0) + 1
+            if (part, seen[part]) in failures:
+                return failures.pop((part, seen[part]))()
+        return statement, parameters
+
+    monkeypatch.setattr(agent_activity_service, "observe_team", observe_team)
+    event.listen(db.bind.sync_engine, "before_cursor_execute", before_statement, retval=True)
+
+    async def run(failing):
+        failures.update(failing)
+        promise = checkin_payload()
+        try:
+            response = await supervisor_client.post("/api/v1/external/agent-mail/supervisor-checkin",
+                                                    json={**promise, "preset_id": team.id}, headers=auth)
+        finally:
+            assert not failures                       # each listed statement ran
+            await db.refresh(team)
+            assert team.supervisor_next_check_at.isoformat() == promise["next_check_at"].removesuffix("+00:00")
+        assert response.status_code == 200, response.status_code
+        progress = await db.scalar(select(GithubTeamProgress.fingerprint).execution_options(populate_existing=True))
+        return response.json(), progress, request.id
+
+    return run
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [lose, busy])
+@pytest.mark.parametrize("handler", HANDLERS)
+async def test_a_connection_lost_after_the_checkin_is_a_failed_read(checkin, handler, failure):
+    body, progress, request_id = await checkin({statement: failure for statement in HANDLERS[handler]})
+    view = body["unanswered_requests"]
+    assert body["status"] == "healthy" and body["team_idle"] == []
+    if handler.startswith("requests"):
+        assert (view["complete"], view["reason"], view["items"]) == (False, "native_unknown", [])
+    else:
+        assert view["complete"] is True and [item["request_id"] for item in view["items"]] == [request_id]
+    if handler.startswith("idle"):                    # unknown: no idle time is claimed from before the failure
+        assert progress == ("unknown" if handler == "idle-read" else "before")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handler", HANDLERS)
+async def test_a_wrong_query_after_the_checkin_is_still_raised(checkin, handler):
+    *earlier, last = HANDLERS[handler]
+    with pytest.raises(ProgrammingError):
+        await checkin({**{statement: lose for statement in earlier}, last: ask_wrongly})
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures", [
+    {(NATIVE, 1): lose, (UPDATE_PROGRESS, 1): refuse_connection},
+    {(NATIVE, 1): lose, (UPDATE_PROGRESS, 1): written_by_another_poll},
+    {(UPDATE_PROGRESS, 1): written_by_another_poll},
+], ids=["no-new-connection", "clean-up-overtaken", "store-overtaken"])
+async def test_the_checkin_answers_when_the_progress_is_not_saved(checkin, failures):
+    body, progress, _ = await checkin(failures)
+    assert body["team_idle"] == [] and progress == "before" and body["unanswered_requests"]["complete"] is True
