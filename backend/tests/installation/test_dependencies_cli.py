@@ -24,7 +24,7 @@ from sqlalchemy.engine import Engine
 from app import upgrade_bootstrap as upgrade
 from app.cli import dependencies as cli
 from app.config import settings
-from app.models.database import AgentTeamPreset, GithubWorkItem, TeamGithubScope
+from app.models.database import AgentTeamPreset, GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.services.github_client import GithubClientResponseError
 from tests.agent_teams.test_dependency_poll import (  # noqa: F401 - the fixtures of the gated poll
     ISSUES, JANUARY, MARK, READY, host_has_enough_memory, no_discovered_panes, reason, store, team,
@@ -610,6 +610,29 @@ async def test_requested_retry_that_waits_for_its_workspace_is_found(team, back)
                       github_updated_at=datetime(2027, 1, 1))
     team.github.listed = {1: [team.github.blocker(40)]}
     assert await back() == (1, {1: "held"})
+
+
+@pytest.mark.parametrize("before", ["cancelled", "pending", "escalated", "merged"])
+@pytest.mark.asyncio
+async def test_item_of_another_team_keeps_an_issue_out_only_when_it_is_merged(team, back, capsys, before):  # noqa: F811
+    """v4.6.1 can end the item of the first team, or free its workspace. Then the second team starts the issue."""
+    await back.set_state("paused")
+    async with team.store.begin() as db:
+        db.add(AgentTeamPreset(id=50, name="Second", autonomy_enabled=True, dispatch_paused=True, backlog_milestone="Two"))
+        await db.flush()
+        db.add(TeamGithubScope(id=60, preset_id=50, repo_owner="Acme", repo_name="App", repo_path="/fixture"))
+    await team.change(AgentTeamPreset, team.ids.preset, backlog_milestone="One")
+    team.github.changes[1]["milestone"] = {"title": "Two", "number": 2}  # the issue moved
+    team.github.listed = {1: [team.github.blocker(40)]}
+    item = await team.add(1, dispatch_status=before)
+    if before == "cancelled":
+        await team.change(GithubWorkspace, team.ids.workspace, leased_item_id=item)
+
+    assert await back() == ((0, {}) if before == "merged" else (1, {1: "held"})), back.problems
+
+    code = await asyncio.to_thread(cli.main, ["before-upgrade", "--json"], client=team.github.client)
+    report = json.loads(capsys.readouterr().out)
+    assert (code, [entry["held"] for entry in report["repositories"]]) == (0, [[], []])  # as the next poll does it
 
 
 @pytest.mark.asyncio
