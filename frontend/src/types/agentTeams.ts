@@ -67,6 +67,8 @@ export interface AgentTeamSlot {
   capability_tier?: CapabilityTier | null
   warnings?: string[]
   workspace_trust_status?: 'pending' | 'ready' | 'failed' | null
+  /** Why the last start ended at once; absent when there is nothing to say. */
+  last_start_notice?: string
   enabled: boolean
   created_at: string
   updated_at: string
