@@ -147,7 +147,7 @@ from app.services.github_dispatch_service import (
     dispatch_ref_contains_private_binding,
     github_dispatch_service,
 )
-from app.services.github_terminal_revision_service import TERMINAL_ITEMS
+from app.services.github_terminal_revision_service import TERMINAL_ITEMS, TerminalRevisionContextChanged
 
 
 _CONTINUATION_POLICY_FIELDS = (
@@ -1502,6 +1502,8 @@ async def report_dispatch_status(
                 status_code=502,
                 detail="github_upstream_error",
             ) from exc
+        except TerminalRevisionContextChanged as exc:
+            raise HTTPException(status_code=409, detail="dispatch_report_context_changed") from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
     elif report.status == "pr_ready":
@@ -1534,6 +1536,8 @@ async def report_dispatch_status(
                 status_code=502,
                 detail="github_upstream_error",
             ) from exc
+        except TerminalRevisionContextChanged as exc:
+            raise HTTPException(status_code=409, detail="dispatch_report_context_changed") from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
     elif report.status == "continuation_completed":

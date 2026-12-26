@@ -922,6 +922,9 @@ class GithubVerificationService:
         verdict = self._classify_pull(pull)
         if verdict is None:
             raise ValueError("GitHub returned a pull request state Albiex Synth City cannot classify")
+        # A decision made while GitHub answered wins. An operator's stop or a retry request can leave an escalated
+        # item in the same attempt, so both fields are compared too.
+        await lock_terminal_transition(db, item, "escalation_reason", "retry_requested_at")
         if verdict == "closed_unmerged":
             await github_dispatch_service.escalate_without_notification(
                 db,
@@ -1157,6 +1160,7 @@ class GithubVerificationService:
                 )
                 self._pull_number(pull)
 
+            await lock_terminal_transition(db, item)  # A decision made while GitHub answered wins.
             numbers = sorted(self._pull_number(pull) for pull in selected)
             if verdict == "open":
                 if len(selected) > 1:
@@ -1233,6 +1237,7 @@ class GithubVerificationService:
             await db.commit()
             await self._notify_blocker_merged(db, scope, item)
             return
+        item.updated_at = datetime.utcnow()  # The Mail about a design PR commits. Nothing may be written after it.
         if item.issue_type == "design":
             item.dispatch_status = "awaiting_human_review"
             item.status_note = f"Design PR #{pr_number} is ready for human review."
@@ -1254,7 +1259,6 @@ class GithubVerificationService:
         elif not awaiting_amendment_completion:
             item.dispatch_status = "verifying"
             item.status_note = None
-        item.updated_at = datetime.utcnow()
         await db.commit()
         if client is not None:
             await self._refresh_initial_path_readiness(db, scope, item, pull, client)

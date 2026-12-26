@@ -41,12 +41,15 @@ def _outcome(item, revision):
     return "completed" if _current(item, revision) and revision.status in {"active", "submitted"} else "superseded"
 
 
-async def lock_terminal_transition(db, item):
-    """Hold the item writer with the original attempt identity before terminal facts."""
+async def lock_terminal_transition(db, item, *also):
+    """Hold the item writer with the original attempt identity before terminal facts.
+
+    ``also`` names more fields that must still have the value that the caller read.
+    """
     conditions = [GithubWorkItem.id == item.id]
     state = inspect(item)
     for name in ("scope_id", "created_at", "dispatch_status", "dispatch_nonce", "launch_id",
-                 "owner_slot_id", "active_scope_revision", "pr_number", "dispatch_head_ref"):
+                 "owner_slot_id", "active_scope_revision", "pr_number", "dispatch_head_ref", *also):
         history = state.attrs[name].history
         # An unloaded nullable field has no previous value in ORM history.
         # Its first local assignment may claim only a persisted NULL value.

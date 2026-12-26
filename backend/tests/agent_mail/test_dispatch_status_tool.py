@@ -6,6 +6,8 @@ import os
 import subprocess
 import textwrap
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -40,6 +42,7 @@ from app.services.github_workspace_service import (
     github_workspace_service,
 )
 from app.utils import peer_process
+from tests import auth_clients
 
 DEFAULT_TOKEN = "default-owner-token"
 
@@ -2117,6 +2120,51 @@ async def test_pr_opened_maps_upstream_failures_to_stable_http_contracts(
 
     assert response.status_code == status_code
     assert response.json()["detail"] == detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("status, extra", [("pr_opened", {"pr_number": 9}), ("pr_ready", {"head_ref": "deck/test-attempt"})])
+async def test_pull_report_of_a_cancelled_attempt_is_refused_and_saves_nothing(
+    wal_client_and_db, monkeypatch, status, extra,
+):
+    _, maker = wal_client_and_db
+    monkeypatch.setattr(settings, "signin_required", True)  # The older tests in this file still run with sign-in off.
+    item_id, owner_id, *_ = await _seed_leased_item(maker, dispatch_status="dispatched")
+    monkeypatch.setattr(settings, "github_app_bot_login", "deck[bot]")
+    monkeypatch.setattr(github_app_auth_service, "require_configuration", lambda **_kwargs: None)
+    monkeypatch.setattr(github_app_auth_service, "mint_repository_token", AsyncMock(return_value="fake"))
+    async with maker() as db:
+        scope = (await db.scalars(select(TeamGithubScope))).one()
+        scope.github_auth_mode, scope.github_app_installation_id = "app", 5
+        await db.commit()
+        repo = {"full_name": f"{scope.repo_owner}/{scope.repo_name}"}
+    cancelled = []
+
+    async def pulls(*_args, **_kwargs):
+        async with maker() as db:
+            item = await db.get(GithubWorkItem, item_id)
+            item.dispatch_status, item.status_note = "cancelled", "Ended by the operator."
+            await db.commit()
+            cancelled.extend((await db.execute(select(GithubWorkItem.__table__))).all())
+        return [{"number": 9, "state": "open", "merged": False, "merged_at": None, "user": {"login": "deck[bot]"},
+                 "base": {"ref": "master", "repo": repo}, "head": {"ref": "deck/test-attempt", "sha": "a" * 40, "repo": repo}}]
+
+    async def get_pull(*_args, **_kwargs):
+        return (await pulls())[0]
+
+    monkeypatch.setattr(agent_teams_routes, "github_client", SimpleNamespace(
+        get_pull=get_pull, list_pulls_for_head=pulls, get_ref=AsyncMock(return_value={"ref": "refs/heads/deck/test-attempt"}),
+        get_repository=AsyncMock(return_value={"default_branch": "master"})))
+
+    with auth_clients.gated_app(maker) as gated:
+        async with maker() as db, auth_clients.agent(gated, db, slot_id=owner_id) as owner:
+            response = await owner.post("/api/v1/agent-teams/dispatch-status", json={
+                "work_item_id": item_id, "status": status, "lease_token": "lease-current", **extra})
+
+    assert (response.status_code, response.json()["detail"]) == (409, "dispatch_report_context_changed")
+    async with maker() as db:
+        assert (await db.execute(select(GithubWorkItem.__table__))).all() == cancelled
 
 
 @pytest.mark.asyncio
