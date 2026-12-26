@@ -6,6 +6,7 @@ import asyncio
 import gc
 import logging
 import re
+from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
@@ -22,7 +23,7 @@ from app.models.database import (
 )
 from app.services.conversation import outbound, states, store, worker
 from app.services.conversation.authority import cancel_for
-from app.services.supervisor_sessions import chat_delivery, pane_hub
+from app.services.supervisor_sessions import chat_delivery, pane_hub, writer
 from tests.conversation.conftest import ACTOR, link
 from tests.supervisor_sessions.test_chat_delivery import PERMISSION, Terminal, layout as layout, operation_limit
 from tests.supervisor_sessions.test_chat_screen import TEXTS
@@ -137,8 +138,8 @@ async def desk(sessions, layout, monkeypatch):  # noqa: F811
 
     monkeypatch.setattr(chat_delivery, "_pause", pause)
     monkeypatch.setattr(pane_hub, "_hubs", {})
-    operation_limit(monkeypatch)
     desk = Desk(sessions, terminal, hub)
+    desk.limit = operation_limit(monkeypatch)
     yield desk
     tasks = list(desk.worker._tasks)
     for task in tasks:
@@ -462,6 +463,45 @@ async def test_cancelled_during_a_statement_of_reserve(desk, monkeypatch, statem
     ticks = [asyncio.create_task(desk.worker.tick(ACTOR))]
     await asyncio.wait(ticks, timeout=8)
     assert ticks[0].cancelled() and "cancelled" in seen
+    assert await desk.end() == WAITS and desk.terminal.pasted == []
+
+
+@pytest.mark.parametrize(("owner", "read"), [
+    (chat_delivery.ChatDelivery, "_with_writer"), (worker.ConversationWorker, "_recheck"), (writer, "is_live")],
+    ids=["first-read", "recheck", "is-live"])
+async def test_limit_and_shutdown_during_a_read_lose_no_connection(desk, monkeypatch, owner, read):
+    """The limit stops the read. The shutdown came while the connection went back, and its place in the pool was lost."""
+    pool = desk.sessions.kw["bind"].pool
+    if desk.sessions.kw["bind"].dialect.name != "sqlite":
+        pytest.skip("The driver of SQLite")
+    await desk.receive()
+    begin, execute, seen = getattr(owner, read), aiosqlite.Connection._execute, []
+
+    async def begins(*args, **kwargs):
+        seen.append("read")
+        return await begin(*args, **kwargs)
+
+    async def stopped_meanwhile(connection, work, *args, **kwargs):
+        if seen == ["read"]:
+            seen.append("limit")
+            desk.limit.end()
+            while not tick.cancelling():
+                await asyncio.sleep(0)
+        elif seen == ["read", "limit"]:
+            seen.append("shutdown")
+            tick.cancel()
+        return await execute(connection, work, *args, **kwargs)
+
+    monkeypatch.setattr(owner, read, begins)
+    monkeypatch.setattr(aiosqlite.Connection, "_execute", stopped_meanwhile)
+    tick = asyncio.create_task(desk.worker.tick(ACTOR))
+    await asyncio.wait({tick}, timeout=10)
+    assert tick.done() and seen[:3] == ["read", "limit", "shutdown"]
+    assert pool.checkedout() == 0
+    assert tick.cancelled()
+    async with asyncio.timeout(10), AsyncExitStack() as every:
+        for _ in range(pool.size() + pool._max_overflow):
+            await (await every.enter_async_context(desk.sessions())).execute(select(1))
     assert await desk.end() == WAITS and desk.terminal.pasted == []
 
 
