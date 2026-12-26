@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import { MemoryRouter } from 'react-router-dom'
+import { Toaster, toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentMailPage } from '@/features/agent-mail/AgentMailPage'
 import { actorFetch, resetActorToken } from '@/features/agent-mail/actorAuth'
@@ -470,6 +471,34 @@ describe('S3-b3 Mail recipients and credentials', () => {
     ])
     expect(requests.filter(r => r.path === actorEndpoint)).toHaveLength(2)
     expect(sessionStorage.getItem(PRODUCT_STORAGE_KEYS.actorToken)).toBeNull()
+  })
+
+  it('tells a member with no team why Write a message is held back, by mouse and keyboard', async () => {
+    await authenticate('member', [], (path) => {
+      if (path === 'agent-mail/authentication-status') return jsonResponse({ director_key_configured: true })
+      if (path === 'agent-mail/team') return jsonResponse({ members: MEMBERS })
+      if (path === 'agent-mail/messages') return jsonResponse([])
+      return jsonResponse({}, 403)
+    })
+    renderPage(<><Toaster /><AgentMailPage /></>)
+    await screen.findByText('Own agent')
+    const button = screen.getByRole('button', { name: 'Write a message' })
+    const notices = () => within(screen.getByRole('region', { name: /Notifications/ }))
+    expect(button).toHaveAttribute('aria-disabled', 'true')
+    expect(button).toHaveAccessibleDescription(MAIL_NOTICE)
+    const user = userEvent.setup()
+
+    await user.click(button)
+    expect(await notices().findByText(MAIL_NOTICE)).toBeVisible()
+    await act(async () => { toast.dismiss() })
+    await waitFor(() => expect(notices().queryByText(MAIL_NOTICE)).toBeNull())
+
+    button.focus()
+    await user.keyboard('{Enter}')
+    expect(await notices().findByText(MAIL_NOTICE)).toBeVisible()
+    expect(button).toHaveFocus()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await act(async () => { toast.dismiss() })
   })
 
   it('keeps both teams readable but filters Compose targets and blocks a stale actor send after provisioning', async () => {
