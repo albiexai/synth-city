@@ -123,7 +123,19 @@ func TestUnlinkLogsOutThenDeletes(t *testing.T) {
 func TestUnlinkLocalOnlySkipsWhatsApp(t *testing.T) {
 	p := &phone{dir: folder(t)}
 	out, err := unlink(context.Background(), p, true, errors.New("the session is opened"))
-	if err != nil || !strings.Contains(out, "phone still shows the linked device") || kept(p.dir) {
+	if err != nil || !strings.Contains(out, "phone can still show the linked device") || kept(p.dir) {
 		t.Fatalf("output %q, error %v, files kept %v", out, err, kept(p.dir))
+	}
+}
+
+// A file that cannot be deleted is an error. A folder with a file in it stands
+// for such a file.
+func TestUnlinkReportsAFileThatStays(t *testing.T) {
+	p := &phone{dir: folder(t)}
+	if err := os.MkdirAll(filepath.Join(p.dir, "session.db-journal", "kept"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := unlink(context.Background(), p, true, nil); err == nil || out != "" {
+		t.Fatalf("output %q, error %v", out, err)
 	}
 }
