@@ -21,14 +21,20 @@ function Station({ station, x, y, pressed, dimmed, onSelect, roving }: {
   const state = chainStates[station.state];
   return (
     <button type="button" {...roving} aria-pressed={pressed} onClick={onSelect}
-      className={cn(card, state.station, "focus-visible:outline-2 focus-visible:outline-solid", dimmed && dim,
+      className={cn(card, state.station, "group focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-solid", dimmed && dim,
         pressed && "outline-3 outline-offset-1 outline-primary outline-solid")}
-      style={{ left: x, top: y, ...STATION }}>
+      style={{ left: x, top: y, width: STATION.width, minHeight: STATION.height }}>
       <span className="font-bold">#{station.issue_number}</span>
       <span className="line-clamp-2 leading-snug break-words">{station.title}</span>
-      <span className={cn("flex items-center gap-1 font-semibold whitespace-nowrap", state.text)}>
+      <span className={cn("flex items-center gap-1 font-semibold group-focus-visible:flex-wrap", state.text)}>
         <state.icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-        {state.label}{station.state === "under_way" && station.owner ? ` · ${station.owner}` : ""}
+        <span className="whitespace-nowrap">{state.label}</span>
+        {/* A long owner is cut short in the card. Keyboard focus shows all of it, and the card grows. */}
+        {station.state === "under_way" && station.owner && (
+          <span className="min-w-0 truncate group-focus-visible:break-all group-focus-visible:whitespace-normal">
+            {` · ${station.owner}`}
+          </span>
+        )}
       </span>
     </button>
   );

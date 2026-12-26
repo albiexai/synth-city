@@ -190,7 +190,7 @@ async def test_recovery_only_scheduler_skips_watcher_dispatch_and_other_items(db
         order.append("observe")
 
     class Watcher:
-        async def poll_scope(self, *_args):
+        async def poll_scope(self, *_args, **_options):
             raise AssertionError("watcher must not run in recovery-only mode")
 
     class Dispatch:
@@ -358,7 +358,7 @@ async def _assert_recovery_only_scheduler_refuses_stale_or_unsafe_target(db, mon
     await db.commit()
 
     class RefuseWork:
-        async def poll_scope(self, *_args):
+        async def poll_scope(self, *_args, **_options):
             raise AssertionError("watcher ran")
 
         async def monitor_continuation(self, *_args, **_kwargs):
