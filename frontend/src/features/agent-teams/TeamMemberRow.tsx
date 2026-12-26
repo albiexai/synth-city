@@ -125,6 +125,9 @@ export function TeamMemberRow({
           </Badge>
         </div>
       )}
+      {slot.last_start_notice && (
+        <p className="border-t px-3 py-1.5 text-sm [overflow-wrap:anywhere]" role="status">{slot.last_start_notice}</p>
+      )}
       {(slot.area_labels?.length || slot.expertise) && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t px-3 py-1.5 text-xs">
           <span className="uppercase text-muted-foreground">GitHub dispatch routing</span>
