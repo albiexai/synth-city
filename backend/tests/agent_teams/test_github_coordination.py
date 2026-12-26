@@ -190,7 +190,7 @@ async def test_unchanged_polls_heartbeat_and_receipt_do_not_repeat_mail(db, team
     assert row.generation == generation and row.daily_requests == 1
     assert row.last_assessed_at == first_time
     assert await db.scalar(select(func.count()).select_from(MailMessage)) == 1
-    assert team.wake.await_count == 1
+    team.wake.assert_awaited_once_with(db, {team.leader.member_id}, message_ids=[row.message_id])
 
 
 @pytest.mark.invariant
