@@ -1,7 +1,7 @@
 """External actor credentials keep member identity and thread access separate.
 
 Eligible actor acknowledgements change request state without member receipt evidence.
-Generic UI reads use a signed-in Director. Member reads use their own session.
+Generic UI reads use a signed-in member. Member reads use their own session.
 """
 
 import pytest
@@ -15,7 +15,7 @@ from app.models.database import AgentTeamPreset, MailTeamMember
 from app.models.schemas import MailMessageCreate, MailMessageResponse
 from app.services.agent_mail_service import agent_mail_service
 from app.services.external_agent_mail_service import external_agent_mail_service
-from tests.auth_clients import anonymous, director, gated_app
+from tests.auth_clients import anonymous, director, gated_app, member
 
 
 @pytest_asyncio.fixture
@@ -560,6 +560,7 @@ async def test_actor_read_scope_is_unchanged(client, db):
     # The actor read stays owner-scoped...
     resp = await client.get(f"/api/v1/external/agent-mail/threads/{root.id}", headers=auth)
     assert resp.status_code == 404
-    # The UI reads generically as its signed-in Director.
-    resp = await client.tab_owner.get(f"/api/v1/agent-mail/messages/{root.id}/thread")
+    # The UI reads generically as any signed-in member.
+    async with member(app, db) as reader:
+        resp = await reader.get(f"/api/v1/agent-mail/messages/{root.id}/thread")
     assert resp.status_code == 200
