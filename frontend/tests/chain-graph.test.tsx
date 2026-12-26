@@ -119,7 +119,7 @@ describe("the chain graph", () => { // invariant
     cleanup();
     viewport(320);
     render(<ChainGraph data={chain(Array.from({ length: 8 }, (_, column) =>
-      station(101 + column, column, { state: "delivered", states: ["delivered", "needs_attention"] })))} />);
+      station(101 + column, column, { state: "needs_attention", states: ["delivered", "needs_attention"] })))} />);
     expect(scrollBox().scrollLeft).toBe(0);
   });
 });
