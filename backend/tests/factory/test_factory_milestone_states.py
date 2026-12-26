@@ -6,13 +6,21 @@ import pytest
 
 from sqlalchemy import select, update
 
+from app.main import app
 from app.models.database import FactoryAuditEvent, GithubMilestoneWait, GithubWorkItem, TeamGithubScope
 from app.services import milestone_state_service
 from app.services.github_watcher_service import defer_milestone_exit
+from tests.auth_clients import director
 
 pytestmark = pytest.mark.asyncio
 
 MOMENT = datetime(2026, 11, 26, 9, 0)
+
+
+@pytest.fixture
+def factory_client(member_client):
+    """Every request of this file is a signed-in member's, unless it says otherwise (#2655)."""
+    return member_client
 
 
 async def get_states(client, **params):
@@ -199,11 +207,12 @@ async def test_lists_are_bounded_and_say_when_they_are_cut(factory_client, facto
 
 
 # #1337, review 6074331482: a row keeps the repository it was recorded for, also after its scope moves.
-DIRECTOR = {"x-synth-city-operator-token": "synthetic-factory-operator"}
-
-
-async def move_scope(client, scope_id, **body):
-    response = await client.patch(f"/api/v1/agent-teams/github-scopes/{scope_id}", json=body, headers=DIRECTOR)
+async def move_scope(maker, scope_id, **body):
+    """The scope's own team Director moves it."""
+    async with maker() as db:
+        team_id = (await db.get(TeamGithubScope, scope_id)).preset_id
+        async with director(app, db, team_id) as caller:
+            response = await caller.patch(f"/api/v1/agent-teams/github-scopes/{scope_id}", json=body)
     assert response.status_code == 200, response.text
 
 
@@ -227,7 +236,7 @@ async def test_a_moved_scope_keeps_its_deferral_on_the_old_repository_and_drops_
     assert [r["repository"]["github"] for r in before["deferred"]] == [{"owner": "fixture", "name": "orig"}]
     other = await idle_scope(factory_store.maker, 1, "orig", factory_store.ids)
     await add_wait(factory_store.maker, other, 9111, "v4.5")
-    await move_scope(factory_client, scope, repo_name="renamed")
+    await move_scope(factory_store.maker, scope, repo_name="renamed")
     after = await get_states(factory_client)
     # The wait belonged to the old repository. The deferral still names it, so its link still opens its issue.
     assert [(r["repository"]["scope_id"], r["issue_number"]) for r in after["waiting"]] == [(other, 9111)]
@@ -240,7 +249,7 @@ async def test_a_moved_scope_keeps_its_deferral_on_the_old_repository_and_drops_
 async def test_a_case_only_change_of_the_repository_keeps_the_waits(factory_client, factory_store):
     scope = await idle_scope(factory_store.maker, 0, "casey", factory_store.ids)
     await add_wait(factory_store.maker, scope, 9114, "v4.5")
-    await move_scope(factory_client, scope, repo_owner="Fixture")
+    await move_scope(factory_store.maker, scope, repo_owner="Fixture")
     assert [r["issue_number"] for r in (await get_states(factory_client))["waiting"]] == [9114]
 
 
@@ -249,7 +258,7 @@ async def test_an_item_of_the_new_repository_with_the_same_number_does_not_hide_
     other = await idle_scope(factory_store.maker, 1, "newer", factory_store.ids)
     item_id = await add_item(factory_store.maker, old, 9115)
     await defer(factory_store.maker, old, item_id, "v4.5")
-    await move_scope(factory_client, old, repo_name="newer")
+    await move_scope(factory_store.maker, old, repo_name="newer")
     await add_item(factory_store.maker, other, 9115)
     rows = (await get_states(factory_client))["deferred"]
     assert [(r["repository"]["github"]["name"], r["issue_number"]) for r in rows] == [("orig", 9115)]
@@ -337,7 +346,7 @@ async def test_after_an_upgrade_the_waits_of_a_scope_that_changed_repository_sho
     repository change shows no link, whatever its time. The repository stamp that would prove it is #1372.
     """
     scope = await idle_scope(factory_store.maker, 0, "up-orig", factory_store.ids)
-    await move_scope(factory_client, scope, repo_name="up-new")
+    await move_scope(factory_store.maker, scope, repo_name="up-new")
     await add_wait(factory_store.maker, scope, 9501, "v4.5", at=MOMENT, repository=None)
     # A GitHub clock ahead of the host gives a time after the change for a wait that is older than it.
     await add_wait(factory_store.maker, scope, 9502, "v4.5", at=datetime.utcnow() + timedelta(minutes=5), repository=None)
@@ -351,7 +360,7 @@ async def test_an_audited_move_with_equal_sanitized_names_is_still_a_move(factor
     prior, current = (sha256(label.encode()).hexdigest() for label in ("prior", "current"))
     scope = await idle_scope(factory_store.maker, 0, prior, factory_store.ids)
     await add_wait(factory_store.maker, scope, 9741, "v4.5", at=MOMENT)
-    await move_scope(factory_client, scope, repo_name=current)
+    await move_scope(factory_store.maker, scope, repo_name=current)
     async with factory_store.maker() as db:
         event = await db.scalar(select(FactoryAuditEvent).where(
             FactoryAuditEvent.scope_id == scope, FactoryAuditEvent.event_kind == "policy_change"))
@@ -372,7 +381,7 @@ async def test_a_partly_sanitized_case_change_is_not_proof_of_a_case_only_edit(f
     current = "build-" + sha256(b"new build").hexdigest()
     scope = await idle_scope(factory_store.maker, 0, prior, factory_store.ids)
     await add_wait(factory_store.maker, scope, 9744, "v4.5", at=MOMENT)
-    await move_scope(factory_client, scope, repo_name=current)
+    await move_scope(factory_store.maker, scope, repo_name=current)
     async with factory_store.maker() as db:
         event = await db.scalar(select(FactoryAuditEvent).where(
             FactoryAuditEvent.scope_id == scope, FactoryAuditEvent.event_kind == "policy_change"))
@@ -390,7 +399,7 @@ async def test_a_partly_sanitized_case_change_is_not_proof_of_a_case_only_edit(f
 async def test_an_unproven_wait_does_not_collapse_into_a_proven_wait_of_the_same_issue(factory_client, factory_store):
     old = await idle_scope(factory_store.maker, 0, "twin-old", factory_store.ids)
     current = await idle_scope(factory_store.maker, 1, "twin-new", factory_store.ids)
-    await move_scope(factory_client, old, repo_name="twin-new")
+    await move_scope(factory_store.maker, old, repo_name="twin-new")
     await add_wait(factory_store.maker, old, 9741, "old milestone", at=MOMENT, repository=None)
     await add_wait(factory_store.maker, current, 9741, "current milestone", at=MOMENT + timedelta(seconds=1))
     # Both scopes now name the repository fixture/twin-new. Only the second wait has a proven repository.
@@ -430,9 +439,9 @@ async def test_waits_stay_linked_when_their_scope_keeps_its_repository(factory_c
     kept = await idle_scope(factory_store.maker, 1, "kept-link", ids)
     for scope, number in ((label, 9511), (casing, 9512), (kept, 9513)):
         await add_wait(factory_store.maker, scope, number, "v4.5")
-    await move_scope(factory_client, label, dispatch_label="ready-two")
-    await move_scope(factory_client, casing, repo_name="SAME-CASE")
-    await move_scope(factory_client, other, repo_name="other-moved")
+    await move_scope(factory_store.maker, label, dispatch_label="ready-two")
+    await move_scope(factory_store.maker, casing, repo_name="SAME-CASE")
+    await move_scope(factory_store.maker, other, repo_name="other-moved")
     rows = (await get_states(factory_client))["waiting"]
     assert {r["issue_number"]: r["repository"]["display_name"].lower() for r in rows} == {
         9511: "fixture/same-label", 9512: "fixture/same-case", 9513: "fixture/kept-link"
