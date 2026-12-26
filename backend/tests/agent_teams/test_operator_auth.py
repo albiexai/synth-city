@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
-from app.database import Base, get_db
+from app.database import Base
 from app.main import app
 from app.models.database import (
     AgentTeamPreset,
@@ -21,27 +21,25 @@ from app.models.database import (
     MailTeamMember,
     TeamGithubScope,
 )
+from app.services.agent_bridge import terminal_access
 from app.services.agent_mail_service import agent_mail_service
+from tests.agent_teams.conftest import bind_pane
+from tests.auth_clients import admin, anonymous, director, gated_app
 
 OPERATOR_TOKEN = "0f3c9a71b25e4d8fa6c1e07b9d24misalign"
 
 
 @pytest_asyncio.fixture
-async def client_and_db(tmp_path):
+async def client_and_db(monkeypatch):
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
 
-    async def _override():
-        async with maker() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
-        yield http, maker
-    app.dependency_overrides.clear()
+    monkeypatch.setattr("app.utils.peer_process.pane_is_alive", lambda *_: True)
+    with gated_app(maker) as app:
+        async with anonymous(app) as http:
+            yield http, maker
     await engine.dispose()
 
 
@@ -98,10 +96,19 @@ async def _leased_scope_and_workspace(maker, tmp_path: Path):
         return scope.id, workspace.id, item.id
 
 
-async def _agent_session_token(maker) -> str:
+async def _agent_session_token(maker, preset_id=None) -> str:
     """Create a real agent capability token for the negative credential test."""
     token = "agent-session-token-for-operator-test"
     async with maker() as db:
+        if preset_id is None:
+            preset = AgentTeamPreset(name="Agent team")
+            db.add(preset)
+            await db.flush()
+            preset_id = preset.id
+        slot = AgentTeamSlot(preset_id=preset_id, display_name="Agent", provider="codex-cli", repo_id="r",
+                             repo_path="/tmp/r", repo_name="r", enabled=False)
+        db.add(slot)
+        await db.flush()
         member = MailTeamMember(
             identity_key="slot:operator-test",
             repo_id="r",
@@ -111,14 +118,15 @@ async def _agent_session_token(maker) -> str:
         )
         db.add(member)
         await db.flush()
-        db.add(
-            MailAgentSession(
-                member_id=member.id,
-                source="mcp",
-                session_key="operator-test",
-                capability_token_hash=agent_mail_service.hash_capability_token(token),
-            )
+        session = MailAgentSession(
+            member_id=member.id,
+            source="mcp",
+            session_key="operator-test",
+            capability_token_hash=agent_mail_service.hash_capability_token(token),
+            team_preset_id=preset_id, team_slot_id=slot.id, bound_pane_pid=2**30, bound_pane_proc_start="1",
         )
+        db.add(session)
+        bind_pane(db, session)
         await db.commit()
     return token
 
@@ -211,7 +219,7 @@ async def _call(client, method, url, body, headers):
 def _assert_agent_refusal(label, method, response):
     if method == "get":
         assert response.status_code == 401, label
-        assert response.json()["detail"] == "operator_token_required", label
+        assert response.json()["detail"] == "signin_required", label
     else:
         assert response.status_code == 403, label
         assert response.json()["detail"]["code"] == "director_action_not_via_mail", label
@@ -248,7 +256,7 @@ async def test_workspace_reprobe_form_post_needs_operator(
         data={"submit": "reprobe"},
     )
     assert response.status_code == 401
-    assert response.json()["detail"] == "operator_token_required"
+    assert response.json()["detail"] == "signin_required"
 
 
 @pytest.mark.invariant
@@ -286,28 +294,32 @@ async def test_retry_requires_current_bound_leader_or_operator(
             await db.flush()
             members[name] = member
             token = f"retry-{name}-{item_id}"
-            db.add(MailAgentSession(
+            session = MailAgentSession(
                 member_id=member.id, source="mcp", session_key=f"retry:{name}:{item_id}",
                 team_preset_id=scope.preset_id, team_slot_id=slot.id,
-                bound_pane_pid=1234, bound_pane_proc_start="1",
+                bound_pane_pid=2000 + slot.id, bound_pane_proc_start="1",
                 capability_token_hash=agent_mail_service.hash_capability_token(token),
-            ))
+            )
+            db.add(session)
+            bind_pane(db, session)
             tokens[name] = token
         other_preset = AgentTeamPreset(name="Other retry team")
         db.add(other_preset)
         await db.flush()
-        for name, source, preset_id in (
-            ("hook", "hook", scope.preset_id),
-            ("cross_preset", "mcp", other_preset.id),
+        for name, source, preset_id, pid in (
+            ("hook", "hook", scope.preset_id, 1234),
+            ("cross_preset", "mcp", other_preset.id, 1235),
         ):
             token = f"retry-{name}-{item_id}"
-            db.add(MailAgentSession(
+            session = MailAgentSession(
                 member_id=members["leader"].id, source=source,
                 session_key=f"retry:{name}:{item_id}",
                 team_preset_id=preset_id, team_slot_id=leader_slot.id,
-                bound_pane_pid=1234, bound_pane_proc_start="1",
+                bound_pane_pid=pid, bound_pane_proc_start="1",
                 capability_token_hash=agent_mail_service.hash_capability_token(token),
-            ))
+            )
+            db.add(session)
+            bind_pane(db, session)
             tokens[name] = token
         eligible = GithubWorkItem(
             scope_id=scope_id, issue_number=2, issue_title="Retry eligible",
@@ -326,12 +338,12 @@ async def test_retry_requires_current_bound_leader_or_operator(
     nonleader = await client.post(url, headers={"X-Synth-City-Session-Token": tokens["other"]})
     assert nonleader.status_code == 403
     assert nonleader.json()["detail"] == "current_leader_required"
-    for name in ("hook", "cross_preset"):
+    for name, status, detail in (("hook", 403, "current_leader_required"), ("cross_preset", 401, "session_token_stale")):
         refused = await client.post(url, headers={"X-Synth-City-Session-Token": tokens[name]})
-        assert refused.status_code == 403, name
-        assert refused.json()["detail"] == "current_leader_required"
-    operator = await client.post(url, headers={"X-Synth-City-Operator-Token": OPERATOR_TOKEN})
-    assert operator.status_code == 409
+        assert refused.status_code == status, name
+        assert refused.json()["detail"] == detail
+    async with maker() as db, director(app, db, scope.preset_id) as person:
+        assert (await person.post(url)).status_code == 409
     leader = await client.post(url, headers={"X-Synth-City-Session-Token": tokens["leader"]})
     assert leader.status_code == 409
     eligible_retry = await client.post(
@@ -374,12 +386,12 @@ async def test_team_launch_requires_director_and_agents_can_plan_without_overrid
 ):
     client, maker = client_and_db
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    session_token = await _agent_session_token(maker)
     async with maker() as db:
         preset = AgentTeamPreset(name="Launch authority", description="", created_by="test")
         db.add(preset)
         await db.commit()
         preset_id = preset.id
+    session_token = await _agent_session_token(maker, preset_id)
 
     base = f"/api/v1/agent-teams/presets/{preset_id}"
     session_headers = {"X-Synth-City-Session-Token": session_token}
@@ -387,7 +399,7 @@ async def test_team_launch_requires_director_and_agents_can_plan_without_overrid
     for path in ("plan-launch", "launch/plan", "launch"):
         anonymous = await client.post(f"{base}/{path}", json={})
         assert anonymous.status_code == 401, path
-        assert anonymous.json()["detail"] == "operator_token_required"
+        assert anonymous.json()["detail"] == "signin_required"
 
     plan = await client.post(f"{base}/plan-launch", json={}, headers=session_headers)
     assert plan.status_code == 200
@@ -398,11 +410,14 @@ async def test_team_launch_requires_director_and_agents_can_plan_without_overrid
     assert session_only.json()["detail"]["code"] == "director_action_not_via_mail"
     invalid_session = await client.post(f"{base}/launch", json=launch_payload,
                                         headers={"X-Synth-City-Session-Token": "invalid-session"})
-    assert invalid_session.status_code == 401 and invalid_session.json()["detail"] == "operator_token_required"
+    assert invalid_session.status_code == 401 and invalid_session.json()["detail"] == "signin_required"
     refused = await client.post(f"{base}/launch", json=launch_payload, headers=session_headers | operator_headers)
     assert refused.status_code == 403 and refused.json()["detail"]["code"] == "director_action_not_via_mail"
-    launched = await client.post(f"{base}/launch", json=launch_payload, headers=operator_headers)
+    async with maker() as db, director(app, db, preset_id) as person:
+        launched = await person.post(f"{base}/launch", json=launch_payload)
+        operator_plan = await person.post(f"{base}/plan-launch", json={"reuse_existing": False})
     assert launched.status_code == 200
+    assert operator_plan.status_code == 200
 
     for payload in (
         {"slot_prompt_overrides": {"1": "untrusted prompt"}},
@@ -416,10 +431,6 @@ async def test_team_launch_requires_director_and_agents_can_plan_without_overrid
             refused = await client.post(f"{base}/{path}", json=payload, headers=session_headers)
             assert refused.status_code == 403, (path, payload)
             assert refused.json()["detail"]["block_code"] == "operator_launch_override_required"
-    operator_plan = await client.post(
-        f"{base}/plan-launch", json={"reuse_existing": False}, headers=operator_headers
-    )
-    assert operator_plan.status_code == 200
 
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
     unenforced = await client.post(f"{base}/plan-launch", json={}, headers=session_headers)
@@ -447,8 +458,9 @@ async def test_session_kill_requires_operator_before_termination(
     agent = await client.delete(url, headers={"X-Synth-City-Session-Token": session_token})
     _assert_agent_refusal("agent-bridge-kill", "delete", agent)
     assert killed == []
-    operator = await client.delete(url, headers={"X-Synth-City-Operator-Token": OPERATOR_TOKEN})
-    assert operator.status_code == 200
+    monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: target)
+    async with maker() as db, admin(app, db) as person:
+        assert (await person.delete(url)).status_code == 200
     assert killed == [("not-the-leader", False)]
 
 
@@ -493,10 +505,8 @@ async def test_bridge_spawn_requires_authority_and_agent_cannot_supply_overrides
         assert refused.status_code == 403, override
         assert refused.json()["detail"]["block_code"] == "operator_spawn_override_required"
     assert len(spawned) == 1
-    operator = await client.post(
-        url, json={**base, "prompt": "operator prompt"},
-        headers={"X-Synth-City-Operator-Token": OPERATOR_TOKEN},
-    )
+    async with maker() as db, admin(app, db) as person:
+        operator = await person.post(url, json={**base, "prompt": "operator prompt"})
     assert operator.status_code == 200
     assert len(spawned) == 2
 
@@ -532,30 +542,29 @@ async def test_legacy_cc_bridge_cannot_spawn_or_kill_without_operator(
     _assert_agent_refusal("cc-bridge-kill", "delete", await client.delete(kill_url, headers=agent_headers))
     assert spawned == []
     assert killed == []
-    operator_headers = {"X-Synth-City-Operator-Token": OPERATOR_TOKEN}
-    assert (await client.post(
-        spawn_url, json={"directory": str(tmp_path), "mode": "plain"},
-        headers=operator_headers,
-    )).status_code == 200
-    assert (await client.delete(kill_url, headers=operator_headers)).status_code == 200
+    monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: target)
+    async with maker() as db, admin(app, db) as person:
+        assert (await person.post(spawn_url, json={"directory": str(tmp_path), "mode": "plain"})).status_code == 200
+        assert (await person.delete(kill_url)).status_code == 200
     assert len(spawned) == 1
     assert len(killed) == 1
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_unconfigured_install_refuses_with_503_whatever_the_header(
+async def test_unconfigured_install_refuses_whatever_the_header(
     client_and_db, tmp_path, operator_token_unconfigured
 ):
     """An empty configured secret refuses even absent and empty headers."""
     client, maker = client_and_db
     scope_id, workspace_id, item_id = await _leased_scope_and_workspace(maker, tmp_path)
-    header_cases = ({}, {"X-Synth-City-Operator-Token": ""}, {"X-Synth-City-Operator-Token": "anything-at-all"})
+    header_cases = (({}, 401, "signin_required"), ({"X-Synth-City-Operator-Token": ""}, 401, "operator_token_invalid"),
+                    ({"X-Synth-City-Operator-Token": "anything-at-all"}, 503, "operator_token_unconfigured"))
     for label, method, url, body in _routes(scope_id, workspace_id, item_id):
-        for headers in header_cases:
+        for headers, status, detail in header_cases:
             response = await _call(client, method, url, body, headers)
-            assert response.status_code == 503, label
-            assert response.json()["detail"] == "operator_token_unconfigured", label
+            assert response.status_code == status, label
+            assert response.json()["detail"] == detail, label
 
 
 @pytest.mark.invariant
@@ -570,7 +579,7 @@ async def test_no_header_is_required_and_a_wrong_one_is_invalid(
     for label, method, url, body in _routes(scope_id, workspace_id, item_id):
         absent = await _call(client, method, url, body, {})
         assert absent.status_code == 401, label
-        assert absent.json()["detail"] == "operator_token_required", label
+        assert absent.json()["detail"] == "signin_required", label
 
         wrong = await _call(client, method, url, body, {"X-Synth-City-Operator-Token": "wrong"})
         assert wrong.status_code == 401, label
@@ -646,7 +655,7 @@ async def test_a_self_minted_external_actor_token_does_not_admit_an_operator_rou
             client, method, url, body, {"Authorization": f"Bearer {actor_token}"}
         )
         assert as_bearer.status_code == 401, f"{label}: bearer actor token admitted"
-        assert as_bearer.json()["detail"] == "operator_token_required", label
+        assert as_bearer.json()["detail"] == "signin_required", label
 
         as_operator = await _call(
             client,

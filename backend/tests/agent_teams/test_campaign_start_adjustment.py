@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import event, select
@@ -35,11 +34,11 @@ from app.services import campaign_upgrade_service as upgrade
 from app.services import factory_audit_service as audit
 from app.services.github_client import github_client
 from app.services.user_bootstrap import ensure_bootstrap_admin
+from tests.agent_teams.conftest import app_on, direct
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue
-from tests.test_audit_via import SESSION_TOKEN, _session
+from tests.auth_clients import director, emergency_key
 
 pytestmark = pytest.mark.asyncio
-OPERATOR_KEY = "campaign-start-test-operator-key"
 T0 = datetime(2026, 11, 10, 9, 0, 0)
 OPERATOR = audit.derive_actor(actor_kind="operator")
 
@@ -70,17 +69,11 @@ async def db(maker):
 
 
 @pytest_asyncio.fixture
-async def client(db, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
-
-    async def _override():
-        yield db
-
-    app.dependency_overrides[get_db] = _override
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
-                                 headers={"X-Synth-City-Operator-Token": OPERATOR_KEY}) as c:
-        yield c
-    app.dependency_overrides.clear()
+async def client(db, team):
+    """A Director of the campaign's team."""
+    with app_on(db):
+        async with director(app, db, team) as person:
+            yield person
 
 
 @pytest_asyncio.fixture
@@ -196,7 +189,7 @@ async def test_start_preview_requires_readable_membership_for_a_legacy_dispatch(
     db.add(scope)
     await db.flush()
     await _dispatch_item(db, scope, 1, row_minute=5)
-    await db.commit()
+    await direct(db, team.id)
     _preview_github(monkeypatch, members={"r": issue_numbers}, broken={"r"} if broken else ())
 
     response = await client.get(_path(team.id))
@@ -258,17 +251,15 @@ async def test_the_director_can_start_the_next_campaign(client, db, team, select
     assert campaign.started_at.isoformat() in event_row.sanitized_reason and selector in event_row.sanitized_reason
 
 
-async def test_start_requires_the_director_key_direct_access_and_confirmation(client, db, team, tmp_path):
+async def test_start_requires_a_director_direct_access_and_confirmation(client, nobody, agent_token, db, team):
     await _finish_previous(db, team)
     create = _path(team).removesuffix("/start")
     request = {"selector": "label:next", "confirm": "START"}
-    no_key = {"X-Synth-City-Operator-Token": ""}
-    assert (await client.get(_path(team), headers=no_key)).status_code == 401
-    assert (await client.post(create, json=request, headers=no_key)).status_code == 401
+    assert (await nobody.get(_path(team))).status_code == 401
+    assert (await nobody.post(create, json=request)).status_code == 401
     refusal = await client.post(create, json={"selector": "label:next"})
     assert refusal.status_code == 400 and refusal.json()["detail"]["code"] == "director_confirmation_required"
-    await _session(db, tmp_path)
-    refusal = await client.post(create, json=request, headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
+    refusal = await client.post(create, json=request, headers=await agent_token(team))
     assert refusal.status_code == 403 and refusal.json()["detail"]["code"] == "director_action_not_via_mail"
     assert await campaigns.current(db, team) is None
 
@@ -322,7 +313,7 @@ async def test_the_director_adjusts_the_start_with_one_audit_event(client, maker
 
 
 async def test_selector_correction_requires_director_confirmation_and_preserves_a_pinned_snapshot(
-    client, db, team, tmp_path,
+    client, nobody, agent_token, db, team,
 ):
     campaign = await campaigns.current(db, team)
     original = "milestone:v4.4"
@@ -339,12 +330,11 @@ async def test_selector_correction_requires_director_confirmation_and_preserves_
     pinned = await snapshots.ask_version(db, campaign, github)
     await db.commit()
     before = pinned.payload.copy()
-    await _session(db, tmp_path)
-    for headers, status, code in [
-        ({"X-Synth-City-Operator-Token": ""}, 401, "operator_token_required"),
-        ({"X-Synth-City-Session-Token": SESSION_TOKEN}, 403, "director_action_not_via_mail"),
+    for caller, headers, status, code in [
+        (nobody, {}, 401, "signin_required"),
+        (client, await agent_token(team), 403, "director_action_not_via_mail"),
     ]:
-        refusal = await client.patch(url, json=request, headers=headers)
+        refusal = await caller.patch(url, json=request, headers=headers)
         assert refusal.status_code == status and code in refusal.text
     response = await client.patch(url, json=request | {"confirm": ""})
     assert response.status_code == 400 and "director_confirmation_required" in response.text
@@ -383,27 +373,28 @@ async def test_selector_correction_requires_director_confirmation_and_preserves_
 
 
 @pytest.mark.parametrize("token,status,code", [
-    (None, 401, "operator_token_required"), ("wrong-key", 401, "operator_token_invalid"),
+    (None, 401, "signin_required"), ("wrong-key", 401, "operator_token_invalid"),
 ], ids=["missing", "invalid"])
-async def test_an_adjustment_without_the_operator_token_is_refused(client, maker, team, token, status, code):
-    headers = {"X-Synth-City-Operator-Token": token} if token else {"X-Synth-City-Operator-Token": ""}
-    response = await client.patch(_path(team), json=_body(T0 - timedelta(days=1)), headers=headers)
+async def test_an_adjustment_without_the_operator_token_is_refused(nobody, maker, team, monkeypatch, token, status, code):
+    monkeypatch.setattr(settings, "operator_token", "campaign-start-test-operator-key")
+    headers = {"X-Synth-City-Operator-Token": token} if token else {}
+    response = await nobody.patch(_path(team), json=_body(T0 - timedelta(days=1)), headers=headers)
     assert response.status_code == status and code in response.text
     assert await _start(maker, team) == T0
     assert await _adjusted(maker) == []
 
 
-async def test_an_unconfigured_operator_token_refuses_the_adjustment(client, maker, team, monkeypatch):
+async def test_an_unconfigured_operator_token_refuses_the_adjustment(nobody, maker, team, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", "")
-    response = await client.patch(_path(team), json=_body(T0 - timedelta(days=1)))
+    response = await nobody.patch(_path(team), json=_body(T0 - timedelta(days=1)),
+                                  headers={"X-Synth-City-Operator-Token": "any-key"})
     assert response.status_code == 503 and "operator_token_unconfigured" in response.text
     assert await _start(maker, team) == T0
 
 
-async def test_an_adjustment_from_a_mail_session_is_refused_and_audited(client, db, maker, team, tmp_path):
-    await _session(db, tmp_path)
+async def test_an_adjustment_from_a_mail_session_is_refused_and_audited(client, agent_token, maker, team):
     response = await client.patch(_path(team), json=_body(T0 - timedelta(days=1)),
-                                  headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
+                                  headers=await agent_token(team))
     assert response.status_code == 403 and response.json()["detail"]["code"] == "director_action_not_via_mail"
     assert await _start(maker, team) == T0
     assert await _adjusted(maker) == []
@@ -456,9 +447,11 @@ async def test_another_lifetimes_campaign_is_not_adjusted(client, db, maker, tea
     """A team without an open campaign in its current lifetime has nothing to adjust, whatever its id held before."""
     other = AgentTeamPreset(name="No campaign")
     db.add(other)
-    await db.commit()
+    await db.flush()
+    await direct(db, other.id)
     assert (await client.patch(_path(other.id), json=_body(T0 - timedelta(days=1)))).status_code == 404
-    assert (await client.patch(_path(999999), json=_body(T0 - timedelta(days=1)))).status_code == 404
+    async with emergency_key(app) as key:  # nobody directs a missing team
+        assert (await key.patch(_path(999999), json=_body(T0 - timedelta(days=1)))).status_code == 404
     assert await _start(maker, team) == T0
 
 

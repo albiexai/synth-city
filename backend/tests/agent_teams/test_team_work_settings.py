@@ -3,40 +3,41 @@ from pydantic import ValidationError
 from sqlalchemy import event, select
 
 from app.config import settings
-from app.models.database import AgentTeamPreset, FactoryAuditEvent
+from app.models.database import AgentTeamPreset, FactoryAuditEvent, TeamDirector
 from app.models.schemas import AgentTeamPresetUpdate, TeamWorkSettings
 from app.services import factory_audit_service as audit
 from app.services.agent_team_service import agent_team_service
-from tests.agent_teams.test_github_workspace_api import OPERATOR_HEADERS, client, operator_token  # noqa: F401
-from tests.test_audit_via import SESSION_TOKEN, _session
+from tests.agent_teams.conftest import direct, make_admin
+from tests.agent_teams.test_github_workspace_api import client  # noqa: F401
 
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_work_settings_http_protection_validation_and_history(client, db, monkeypatch):
+async def test_work_settings_http_protection_validation_and_history(client, nobody, db, monkeypatch):
     teams = [AgentTeamPreset(name=name) for name in ("A", "B")]
     db.add_all(teams)
-    await db.commit()
+    await db.flush()
+    await direct(db, *[team.id for team in teams])
     path, other = [f"/api/v1/agent-teams/presets/{team.id}" for team in teams]
     patch = {"mail_request_unanswered_seconds": 90, "github_team_idle_timeout_seconds": 60,
              "github_publish_summaries_enabled": False, "github_owner_idle_timeout_seconds": 600,
              "github_nudge_grace_seconds": 120, "wake_followup_enabled": False,
              "wake_followup_delay_seconds": 60}
-    headers = OPERATOR_HEADERS
 
-    assert (await client.get(f"{path}/work-settings")).status_code == 401
-    assert (await client.patch(path, json=patch)).status_code == 401
+    assert (await nobody.get(f"{path}/work-settings")).status_code == 401
+    assert (await nobody.patch(path, json=patch)).status_code == 401
     for name, value in zip(patch, (59, "60", 0, 59, 3601, 0, 3601)):
-        assert (await client.patch(path, headers=headers, json={name: value})).status_code == 422
-    assert (await client.patch(path, headers=headers, json=patch)).status_code == 200
-    assert (await client.patch(path, headers=headers, json={"name": "Renamed", **patch})).status_code == 200
-    assert (await client.patch(other, headers=headers, json={next(iter(patch)): 600})).status_code == 200
+        assert (await client.patch(path, json={name: value})).status_code == 422
+    assert (await client.patch(path, json=patch)).status_code == 200
+    assert (await client.patch(path, json={"name": "Renamed", **patch})).status_code == 200
+    assert (await client.patch(other, json={next(iter(patch)): 600})).status_code == 200
     cleared = {name: None for name in patch}
-    assert (await client.patch(path, headers=headers, json=cleared)).status_code == 200
+    assert (await client.patch(path, json=cleared)).status_code == 200
     monkeypatch.setattr(settings, "github_publish_summaries_enabled", True)
     monkeypatch.setattr(settings, "github_nudge_grace_seconds", 4000)
 
-    response = await client.get(f"{path}/work-settings", headers=headers, params={"limit": 1})
+    await make_admin(db)
+    response = await client.get(f"{path}/work-settings", params={"limit": 1})
     current = response.json()
     assert response.status_code == 200
     assert current["overrides"] == cleared
@@ -44,7 +45,7 @@ async def test_work_settings_http_protection_validation_and_history(client, db, 
     assert current["history"][0]["changes"] == {
         name: {"before": value, "after": None} for name, value in patch.items()
     }
-    previous = await client.get(f"{path}/work-settings", headers=headers,
+    previous = await client.get(f"{path}/work-settings",
                                 params={"before_id": current["next_before_id"]})
     entries = previous.json()["history"]
     assert len(entries) == 1
@@ -122,8 +123,8 @@ async def test_work_settings_history_excludes_same_team_autonomy_audit(client, d
         db, preset.id, work_settings=TeamWorkSettings(github_team_idle_timeout_seconds=120))
     await agent_team_service.update_preset(db, preset.id, autonomy_enabled=False)
 
-    response = await client.get(f"/api/v1/agent-teams/presets/{preset.id}/work-settings",
-                                headers=OPERATOR_HEADERS)
+    await make_admin(db)
+    response = await client.get(f"/api/v1/agent-teams/presets/{preset.id}/work-settings")
     assert response.status_code == 200
     assert [entry["changes"] for entry in response.json()["history"]] == [
         {"github_team_idle_timeout_seconds": {"before": None, "after": 120}},
@@ -178,31 +179,30 @@ async def test_work_setting_is_locked_before_mutation_and_through_audit(db, monk
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_dispatch_pause_is_a_director_action_and_records_history(client, db, tmp_path):
+async def test_dispatch_pause_is_a_director_action_and_records_history(client, nobody, agent_token, db):
     team = AgentTeamPreset(name="Drain", autonomy_enabled=True)
     db.add(team)
-    await db.commit()
+    await db.flush()
+    await direct(db, team.id)
     path = f"/api/v1/agent-teams/presets/{team.id}"
     pause = {"paused": True, "reason": "Drain the queue"}
-    assert (await client.put(f"{path}/dispatch-pause", json=pause)).status_code == 401
-    await _session(db, tmp_path)
-    session = {"X-Synth-City-Session-Token": SESSION_TOKEN}
-    for headers in (session, {**OPERATOR_HEADERS, **session}):
-        refused = await client.put(f"{path}/dispatch-pause", json=pause, headers=headers)
+    assert (await nobody.put(f"{path}/dispatch-pause", json=pause)).status_code == 401
+    session = await agent_token(team.id)
+    for caller in (nobody, client):
+        refused = await caller.put(f"{path}/dispatch-pause", json=pause, headers=session)
         assert refused.status_code == 403 and refused.json()["detail"]["code"] == "director_action_not_via_mail"
     for invalid in ({"paused": True, "reason": "   "}, {"paused": "true", "reason": "Drain"}):
-        assert (await client.put(f"{path}/dispatch-pause", json=invalid, headers=OPERATOR_HEADERS)).status_code == 422
+        assert (await client.put(f"{path}/dispatch-pause", json=invalid)).status_code == 422
 
     secret = "ghp_" + "a" * 36
     pause["reason"] += f" ({secret})"
-    assert (await client.put(f"{path}/dispatch-pause", json=pause, headers=OPERATOR_HEADERS)).status_code == 200
-    assert (await client.put(f"{path}/dispatch-pause", json=pause, headers=OPERATOR_HEADERS)).status_code == 200
+    assert (await client.put(f"{path}/dispatch-pause", json=pause)).status_code == 200
+    assert (await client.put(f"{path}/dispatch-pause", json=pause)).status_code == 200
     active = (await client.get(path)).json()
     assert active["dispatch_paused"] is True and active["autonomy_enabled"] is True
     assert active["dispatch_paused_by"] == "operator"
     assert active["dispatch_pause_reason"].startswith("Drain the queue") and secret not in str(active)
-    resume = await client.put(f"{path}/dispatch-pause", json={"paused": False, "reason": "Drain complete"},
-                              headers=OPERATOR_HEADERS)
+    resume = await client.put(f"{path}/dispatch-pause", json={"paused": False, "reason": "Drain complete"})
     assert resume.status_code == 200
     assert resume.json()["dispatch_paused"] is False and resume.json()["autonomy_enabled"] is True
     assert resume.json()["dispatch_pause_reason"] is None and resume.json()["dispatch_paused_by"] is None
@@ -212,7 +212,8 @@ async def test_dispatch_pause_is_a_director_action_and_records_history(client, d
         ({"dispatch_paused": False}, {"dispatch_paused": True}),
         ({"dispatch_paused": True}, {"dispatch_paused": False}),
     ]
-    assert all(event.actor_reference == "shared-operator-credential" for event in history)
+    person = await db.scalar(select(TeamDirector.user_id).where(TeamDirector.preset_id == team.id))
+    assert all(event.actor_reference == f"user:{person}" for event in history)
     assert [event.sanitized_reason for event in history] == [active["dispatch_pause_reason"], "Drain complete"]
 
 

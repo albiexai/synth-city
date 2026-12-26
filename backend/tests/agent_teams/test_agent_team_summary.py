@@ -5,7 +5,6 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import event, select, text, update
@@ -939,10 +938,8 @@ async def test_supervisor_summary_is_additive_sanitized_and_clock_derived(db, mo
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_leased_team_summary_get_is_read_only_and_scheduler_records_observations(db, monkeypatch):
+async def test_leased_team_summary_get_is_read_only_and_scheduler_records_observations(db, reader, monkeypatch):
     from app.api.v1 import agent_teams
-    from app.database import get_db
-    from app.main import app
     from app.models.database import GithubTeamProgress, MailExternalActor
     from app.models.github_work_progress import GithubWorkProgressSnapshot
     from app.services.github_dispatch_scheduler import GithubDispatchScheduler
@@ -979,17 +976,8 @@ async def test_leased_team_summary_get_is_read_only_and_scheduler_records_observ
     for module_name in ("agent_team_summary_service", "github_team_idle_service", "github_work_progress_service"):
         monkeypatch.setattr(f"app.services.{module_name}.hold_code", lambda: None)
 
-    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
-
-    async def override():
-        async with sessions() as request_db:
-            yield request_db
-
     async def read_summary():
-        with pytest.MonkeyPatch.context() as overrides:
-            overrides.setitem(app.dependency_overrides, get_db, override)
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
-                response = await client.get(f"/api/v1/agent-teams/presets/{team_id}/summary")
+        response = await reader.get(f"/api/v1/agent-teams/presets/{team_id}/summary")
         assert response.status_code == 200
         return response.json()
 
