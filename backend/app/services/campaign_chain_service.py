@@ -23,6 +23,7 @@ from app.services.factory_audit_service import current_context_key
 from app.services.factory_projection_service import FactoryReadError, campaign_view, repository_query
 from app.services.issue_links_service import IssueLinks, load_links
 from app.services.work_dependencies import WorkDependencies, load_dependencies
+from app.services.work_item_states import disposition_kind
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ async def _items(db: AsyncSession, scope_id: int, numbers, until: datetime | Non
     query = select(
         item.id, item.scope_id, item.issue_number, item.dispatch_status, item.milestone_replaced_at,
         item.first_brief_at, item.dependency_hold, item.pr_number, item.escalation_reason, item.auto_merged_at,
+        item.attention_disposition,
         AgentTeamSlot.display_name,
     ).outerjoin(AgentTeamSlot, AgentTeamSlot.id == item.owner_slot_id).where(
         item.scope_id == scope_id, item.issue_number.in_(numbers))
@@ -76,25 +78,36 @@ def _pull(facts: PullFacts, item) -> Pull | None:
     return Pull(item.pr_number, "merged" if merged else "open")
 
 
-def _with_states(issues: dict, groups: Mapping, scope: TeamGithubScope) -> list[ChainIssue]:
+def _with_states(
+    issues: dict, groups: Mapping, scope: TeamGithubScope, items: Mapping,
+) -> list[ChainIssue]:
+    """``ready`` needs proof: the label, no start, a decision without a hold, and all links read."""
     judged = {key: _judged(issue, issues) for key, issue in issues.items()}
     reopened = {blocker for key, found in judged.items() if not issues[key].done
                 for blocker, (_, reason) in found.items() if reason == "blocker_reopened"}
     result = []
     for key, issue in issues.items():
-        undone = any(reason for _, reason in judged[key].values())
         if issue.done:
             states = {"delivered"} | ({"needs_attention"} if key in reopened else set())
-        elif groups[key] in ("under_way", "attention"):
-            states = {"under_way" if groups[key] == "under_way" else "needs_attention"}
-            states |= {"blocked"} if undone else set()
+            result.append(replace(issue, states=frozenset(states)))
+            continue
+        item = items.get(key[1])
+        held = any(reason for _, reason in judged[key].values()) or bool(
+            item and disposition_kind(item.dispatch_status, item.attention_disposition))
+        # The first brief starts an item, also one that is queued again. A withdrawn item is not started work.
+        started = item and item.dispatch_status != "cancelled" and item.first_brief_at
+        if groups[key] in ("under_way", "attention") or started:
+            states = {"needs_attention" if groups[key] == "attention" else "under_way"}
         else:
-            labelled = {scope.dispatch_label, scope.design_label} & set(issue.labels)
-            states = {"label_missing"} if groups[key] == "not_started" and not labelled else set()
-            if undone or (issue.evaluation and issue.evaluation.hold):  # an unknown also holds
-                states.add("blocked")
-            states = states or {"ready"}
-        result.append(replace(issue, states=frozenset(states)))
+            states = set() if {scope.dispatch_label, scope.design_label} & set(issue.labels) else {"label_missing"}
+            if issue.evaluation is None:  # nobody has decided: the chain says that the links are not read
+                issue = replace(issue, links=replace(issue.links, status="unread", complete=False))
+            # A pending item is judged as not started, also when the stored decision is from before.
+            held = (held or issue.links.status != "read" or not issue.links.complete
+                    or bool(replace(issue.evaluation, started=False).hold))
+        if held:
+            states.add("blocked")
+        result.append(replace(issue, states=frozenset(states or {"ready"})))
     return result
 
 
@@ -138,7 +151,7 @@ async def read_chain(db: AsyncSession, campaign_id: int, scope_id: int | None) -
             item.display_name.split()[0] if item and (item.display_name or "").split() else None,
             item and item.id, links.get(number) or IssueLinks(key, "unread", False, None, (), None),
             from_json(hold) if hold else dependencies.decisions.get((scope.id, number)))
-    issues = _with_states(found, view.groups, scope)
+    issues = _with_states(found, view.groups, scope, items)
 
     slot_labels = await db.scalars(select(AgentTeamSlot.area_labels).where(
         AgentTeamSlot.preset_id == campaign.preset_id).order_by(AgentTeamSlot.position, AgentTeamSlot.id))
