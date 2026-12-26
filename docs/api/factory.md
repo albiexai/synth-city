@@ -77,6 +77,8 @@ The IDs in examples are synthetic. Repeated GitHub names and issues in different
 
 - Each issue of a cycle, also one whose work has started.
 - A held item with a blocker that was cancelled or reopened, that cannot be read, whose repository cannot be matched, whose merge cannot be proven, or whose merge is not in the base branch. One such blocker is enough, whatever the others are.
+- An issue without the ready label, without a work item and without an undone blocker, while labelled work waits for it (`label_missing`).
+- A stopped item that waited for an issue which is done now (`dependency_done`).
 
 These are not listed: an item that only waits for open work (`blocked`), links that could not be read (`links_unread`), and an item that started before the link was made and has only a warning. An issue without a stored decision is not known yet, so it is not listed either. An empty list does not prove that nothing is blocked.
 

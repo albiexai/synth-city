@@ -2,6 +2,7 @@ import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { WorkDetailResponse } from "@/types/factory";
 import { WorkItemPanel } from "@/features/agent-teams/WorkItemPanel";
 import { ContextLinks } from "../components/ContextLinks";
+import { DependencyReason } from "../components/DependencyReason";
 import { GithubLink } from "../components/GithubLink";
 import { ProtectedRemedies } from "../components/ProtectedRemedies";
 import { RequiredCiNotice } from "../components/RequiredCiNotice";
@@ -13,7 +14,7 @@ import { SplitParts, StateText } from "../components/WorkTable";
 import { factoryQuery, isCampaignId } from "../filterHelpers";
 import { useObservation } from "../reads";
 import { ownerSessionEvidence, useNow } from "../sessionEvidence";
-import { securityReviewSentence, waitingSentence } from "../waitingActor";
+import { saysDependency, securityReviewSentence, waitingSentence } from "../waitingActor";
 
 export function WorkDetailPage() {
   const { workItemId } = useParams();
@@ -57,9 +58,10 @@ export function WorkDetailPage() {
             <PlanEstimate estimate={w.item.plan_estimate_minutes} limit={w.item.plan_limit_minutes} />
             <PlanRefusalNotice refusal={w.item.plan_refusal} />
             <SplitParts work={w} />
-            {w.waiting && !w.display_state && (
+            {w.waiting && !w.display_state && !saysDependency(w) && (
               <p>{waitingSentence(w.waiting)}</p>
             )}
+            {w.dependencies && <DependencyReason info={w.dependencies} all />}
             {securityReview && <p>{securityReview}</p>}
             {w.item.dispatch_status === "completed" && (
               <p>
