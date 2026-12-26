@@ -20,6 +20,7 @@ from app.services.github_approval_service import GithubApprovalError, github_app
 from app.services.github_coordination_service import CoordinationError, github_coordination_service
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_verification_service import github_verification_service
+from tests.agent_teams.ready_round import dispatch_ready
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
@@ -441,11 +442,11 @@ async def test_v17_dispatch_brief_names_reordered_designated_leader(monkeypatch)
                 "app.services.github_workspace_service.github_workspace_service.resolve_attempt_base_ref",
                 fake_base_ref)
 
-            await github_dispatch_service.dispatch_pending(
+            await dispatch_ready(
                 session, scope, slots,
                 launcher=fake_launcher,
-                issue_labels_by_number={1: [scope.dispatch_label, "area:v17"]},
-                issue_details_by_number={1: {"body": "migrated brief"}},
+                labels={1: [scope.dispatch_label, "area:v17"]},
+                details={1: {"body": "migrated brief"}},
             )
             request = launched.get("request")
             assert request is not None, (item.dispatch_status, item.pending_reason,
