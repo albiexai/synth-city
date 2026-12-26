@@ -122,12 +122,15 @@ async def test_unlabelled_blocker_without_work_is_named_once(world, person, wait
 
 @pytest.mark.parametrize("case", ["waits", "unknown", "labelled", "design", "has-work", "work-elsewhere",
                                   "unlabelled-issue", "unlabelled-item", "unlabelled-stopped", "stopped-not-read",
-                                  "replaced-mark"])
+                                  "stopped-unbriefed", "started-again", "replaced-mark"])
 async def test_unlabelled_blocker_that_waits_itself_is_quiet(world, person, case):  # noqa: F811
     """Also one that nobody has decided about, and one that no labelled work waits for now."""
     waiting = decision(1, issue(OPEN))
-    if case in ("unlabelled-stopped", "stopped-not-read", "replaced-mark"):
-        await add(world.store, stopped(world, mark=issue(OPEN), event=6 if case == "replaced-mark" else 7))
+    not_read = {"stopped-not-read": {}, "stopped-unbriefed": {"first_brief_at": None},
+                "started-again": {"status": "pending", "attention_disposition": None}}
+    if case in ("unlabelled-stopped", "replaced-mark", *not_read):
+        await add(world.store, stopped(world, 1, issue(OPEN), mark=issue(OPEN), **not_read.get(case, {}))
+                  if case != "replaced-mark" else stopped(world, mark=issue(OPEN), event=6))
     elif case != "unlabelled-issue":
         await add(world.store, work(world.scope, 1, **held(waiting)))
     if case == "has-work":
@@ -136,7 +139,7 @@ async def test_unlabelled_blocker_that_waits_itself_is_quiet(world, person, case
         await change(world.store, TeamGithubScope, world.other, repo_owner="O", repo_name="R")
         await add(world.store, work(world.other, 5))
     await read(world, {5: {"labelled": [READY], "design": [DESIGN]}.get(case, []),
-                       **({} if case == "stopped-not-read" else {1: [] if case.startswith("unlabelled") else [READY]})})
+                       **({} if case in not_read else {1: [] if case.startswith("unlabelled") else [READY]})})
     async with world.store.maker() as db:  # the reading job of this test could not read the links
         await db.execute(delete(DependencyDisplayDecision))
         await db.commit()
