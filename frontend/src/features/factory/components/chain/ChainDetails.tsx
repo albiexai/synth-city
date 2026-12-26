@@ -40,7 +40,10 @@ export function ChainDetails({ data, station, onClose }: {
     </span>
   ));
   return (
-    <aside aria-label="Selected issue" className="space-y-3 rounded-lg border bg-card p-3 text-sm lg:w-72 lg:shrink-0">
+    // Beside the graph on a wide screen; a sheet at the bottom on a narrow one.
+    <aside aria-label="Selected issue" className={cn("space-y-3 rounded-lg border bg-card p-3 text-sm lg:w-72 lg:shrink-0",
+      "max-lg:fixed max-lg:inset-x-0 max-lg:bottom-0 max-lg:z-20 max-lg:max-h-[46vh] max-lg:overflow-y-auto",
+      "max-lg:rounded-b-none max-lg:shadow-[0_-8px_24px_rgb(0_0_0/0.3)]")}>
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <b>#{number}</b>
