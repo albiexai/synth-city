@@ -32,7 +32,8 @@ class Running:
     """A socket that runs against the fake. Its waits return at once, and its connections are old enough to end."""
 
     def __init__(self, slack, *, age=100):
-        self.slack, self.handled, self.waits, self.fail, self.connected_to = slack, [], [], False, []
+        self.slack, self.handled, self.waits, self.fail, self.connected_to = slack, [], [], 0, []
+        self.at_failure = []  # connected_since when each failure begins
         self.seven_waits, minutes = asyncio.Event(), count()
         self.socket = slack_socket.SlackSocket(
             slack.client(), connect=self._connect, sleep=self._sleep, clock=count(step=age).__next__,
@@ -50,6 +51,8 @@ class Running:
 
     async def handle(self, payload):
         if self.fail:
+            self.fail -= 1
+            self.at_failure.append(self.socket.connected_since)
             raise OSError(SECRET)
         self.handled.append(payload["event_id"])
 
@@ -104,13 +107,16 @@ async def test_ack_after_commit(slack):
 async def test_no_ack_when_the_store_fails(slack):
     async with run(slack) as running:
         server = await running.next()
-        running.fail = True
-        await server.send(event(1, OURS))
-        await (await server.ping())
-        running.fail = False
-        assert await running.send(server, event(2, OURS)) == "e2"
+        await running.send(server, event(0, OURS))
+        since, running.fail = running.socket.connected_since, 4
+        # Slack sends the event and three repeats. The first acknowledgement is for the next event.
+        assert await running.send(server, *[event(1, OURS)] * 4, event(2, OURS)) == "e2"
+        lost_at = running.socket.connected_since
+        seen = [*running.at_failure, lost_at]
+        assert seen[0] == since and len(seen) == 5 and seen == sorted(set(seen))  # each failure is a new gap
         assert await running.send(server, event(1, OURS)) == "e1"
-        assert running.handled == [2, 1]
+        assert running.handled == [0, 2, 1] and running.shown == ("connected", None)
+        assert running.socket.connected_since == lost_at
 
 
 async def test_reconnects_on_disconnect(slack):
@@ -284,7 +290,7 @@ async def test_no_secret_in_logs(slack, caplog):
         server = await running.next()
         await running.send(server, event(1, OURS))
         await running.socket._client.post_message("D1", SECRET, part_key="7:1")
-        running.fail = True
+        running.fail = 1
         await server.send(event(2, OURS))
         await server.send(json.dumps({"type": SECRET}))
         await server.send(SECRET)  # not JSON: the connection starts again
