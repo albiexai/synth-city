@@ -6,7 +6,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
-from sqlalchemy import event, func, select, update
+from sqlalchemy import event, func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
@@ -16,6 +16,7 @@ from app.models.database import (
     GithubWorkItem, GithubWorkspace, MailTeamMember, TeamGithubScope,
 )
 from app.services.github_watcher_service import github_watcher_service
+from tests.agent_teams.test_repository_identity import store as store  # SQLite, or the opt-in PostgreSQL database
 
 
 @asynccontextmanager
@@ -167,6 +168,43 @@ async def test_reconcile_refuses_changed_context(db, change):
     await db.refresh(revision)
     assert revision.status == "active"
     assert await db.scalar(select(func.count()).select_from(FactoryAuditEvent)) == 0
+
+
+async def store_creation_time(db, item, value):
+    """Write the time as text. A bound time always has six digits on SQLite."""
+    await db.execute(text(f"UPDATE github_work_items SET created_at = '{value}' WHERE id = {item.id}"))
+    await db.commit()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fraction", [".123456", ".000000", ".123450", ".100000", ""])
+async def test_item_settles_whatever_its_creation_time(store, fraction):
+    """#2931: PostgreSQL drops zeros at the end. An old SQLite row can have no fraction."""
+    from app.services.github_terminal_revision_service import terminal_revision_report, reconcile_terminal_revision
+    async with store() as db:
+        scope, item, revision, _workspace = await seed(db)
+        await store_creation_time(db, item, f"2026-12-24 01:02:03{fraction}")
+        await db.refresh(item)
+        row = (await terminal_revision_report(db, scope.preset_id))["revisions"][0]
+        await reconcile_terminal_revision(db, item, revision.id, row["context_sha256"], "test-time", "Inspect.")
+        await db.commit()
+        await db.refresh(revision)
+        assert revision.status == "completed"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read, now", [(".123450", ".123451"), (".000000", ".000001")])
+async def test_changed_creation_time_is_refused(store, read, now):
+    from app.services.github_terminal_revision_service import TerminalRevisionContextChanged, lock_terminal_transition
+    async with store() as db:
+        _scope, item, _revision, _workspace = await seed(db)
+        await store_creation_time(db, item, f"2026-12-24 01:02:03{read}")
+        await db.refresh(item)
+        await store_creation_time(db, item, f"2026-12-24 01:02:03{now}")
+        with pytest.raises(TerminalRevisionContextChanged):
+            await lock_terminal_transition(db, item)
 
 
 @pytest.mark.invariant

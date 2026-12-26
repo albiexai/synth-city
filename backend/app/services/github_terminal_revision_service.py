@@ -56,12 +56,11 @@ async def lock_terminal_transition(db, item):
             original = None
         else:
             original = getattr(item, name)
-        if name == "created_at" and original is not None:
-            # SQLite accepts timestamps with or without explicit zero microseconds.
-            conditions.append(cast(GithubWorkItem.created_at, String).in_(
-                (original.isoformat(" "), original.isoformat(" ", timespec="microseconds"))))
-        else:
-            conditions.append(_same(getattr(GithubWorkItem, name), original))
+        same = _same(getattr(GithubWorkItem, name), original)
+        if name == "created_at" and original is not None and original.microsecond == 0:
+            # An old SQLite row can store a whole second without a fraction. There, only the text matches.
+            same |= cast(GithubWorkItem.created_at, String) == original.isoformat(" ")
+        conditions.append(same)
     with db.no_autoflush:
         claim = await db.execute(update(GithubWorkItem).where(*conditions)
             .values(updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
