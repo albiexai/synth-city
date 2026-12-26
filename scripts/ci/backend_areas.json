@@ -157,6 +157,7 @@
     "tests/agent_teams/test_companion_paths.py": "resolves a path in the repository root",
     "tests/agent_teams/test_continuation_phase_guidance.py": "resolves a path in docs, the repository root",
     "tests/agent_teams/test_continuation_path_scopes.py": "unclear: ../ in test data",
+    "tests/agent_teams/test_dependency_assignment.py": "imports tests.agent_teams.test_dependency_poll, which leaves backend/",
     "tests/agent_teams/test_dependency_poll.py": "imports tests.agent_teams.test_github_dispatch_service, which leaves backend/",
     "tests/agent_teams/test_dependency_start_check.py": "imports tests.agent_teams.test_dependency_poll, which leaves backend/",
     "tests/agent_teams/test_dependency_start_dispatch.py": "imports tests.agent_teams.test_dependency_poll, which leaves backend/",
