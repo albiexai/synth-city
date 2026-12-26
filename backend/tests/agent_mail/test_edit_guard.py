@@ -4,7 +4,6 @@ import os
 import subprocess
 import sys
 import threading
-from contextlib import nullcontext
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -12,6 +11,7 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from sqlalchemy import update
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.utils import peer_process
 from app.utils.peer_process import PeerPane
@@ -42,7 +42,7 @@ SHIM = Path(__file__).resolve().parents[2] / "mcp_shim" / "team_question_hook.py
 @pytest_asyncio.fixture
 async def client(db):
     # The app and the test share one session, as the tests read rows back. A hook carries no user credential.
-    with gated_app(lambda: nullcontext(db)) as app:
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
         async with anonymous(app) as caller:
             yield caller
 

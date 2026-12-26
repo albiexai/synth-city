@@ -3,7 +3,6 @@ import asyncio
 import hashlib
 import sqlite3
 from datetime import datetime, timedelta
-from contextlib import nullcontext
 from types import SimpleNamespace
 
 import httpx
@@ -42,7 +41,7 @@ from tests.auth_clients import agent, anonymous, director, gated_app
 async def client(db, monkeypatch):
     # The app and the test share one session, as the tests read rows back. Each request names its own caller.
     monkeypatch.setattr(settings, "operator_token", "test-director-key")
-    with gated_app(lambda: nullcontext(db)) as gated:
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as gated:
         async with anonymous(gated) as caller:
             yield caller
 

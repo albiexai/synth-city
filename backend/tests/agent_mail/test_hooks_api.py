@@ -1,10 +1,10 @@
 """Hook ingest endpoints: register, inject, heartbeat, fail soft."""
-from contextlib import nullcontext
 from datetime import datetime, timezone
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.api.v1 import agent_mail
 from app.models.database import (
@@ -22,7 +22,7 @@ from tests.users.test_user_sessions import signin_config as signin_config
 @pytest_asyncio.fixture
 async def client(db):
     # The app and the test share one session, as the tests read rows back. A hook carries no user credential.
-    with gated_app(lambda: nullcontext(db)) as app:
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
         async with anonymous(app) as caller:
             yield caller
 

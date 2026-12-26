@@ -3,12 +3,12 @@
 Eligible actor acknowledgements change request state without member receipt evidence.
 Generic UI reads use a signed-in Director. Member reads use their own session.
 """
-from contextlib import nullcontext
 
 import pytest
 import pytest_asyncio
 from fastapi.routing import APIRoute
 from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.main import app
 from app.models.database import AgentTeamPreset, MailTeamMember
@@ -20,7 +20,7 @@ from tests.auth_clients import anonymous, director, gated_app
 
 @pytest_asyncio.fixture
 async def client(db):
-    with gated_app(lambda: nullcontext(db)) as gated:
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as gated:
         async with anonymous(gated) as caller, director(gated, db, await _team(db)) as person:
             caller.tab_owner = person  # One Director for the whole test: a tab's key is per user.
             yield caller

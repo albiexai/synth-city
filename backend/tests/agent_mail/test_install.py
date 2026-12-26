@@ -1,12 +1,12 @@
 """Install service: status, confirmed endpoints, Claude Code and Codex mutation paths."""
 import json
-from contextlib import nullcontext
 from inspect import getsource, getsourcefile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.models.schemas import AgentMailInstallStatus
 from app.services import agent_mail_install_service as install
@@ -95,7 +95,7 @@ async def test_install_invariant_detects_removed_provider_refusal(monkeypatch):
 
 @pytest_asyncio.fixture
 async def client(db):
-    with gated_app(lambda: nullcontext(db)) as gated:
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as gated:
         async with admin(gated, db) as caller:  # The install routes need the settings permission.
             yield caller
 
