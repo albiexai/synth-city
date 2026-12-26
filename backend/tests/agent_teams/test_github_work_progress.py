@@ -9,12 +9,13 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.database import Base, get_db
-from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkItem, GithubWorkspace, TeamGithubScope
+from app.database import Base
+from app.models.database import (
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubWorkItem, GithubWorkspace, TeamGithubScope,
+)
 from app.models.github_work_progress import GithubWorkProgressSnapshot
 from app.services.github_work_progress_observation import (
     LocalProgressObservation, ProgressObservationError, WorkspaceProgressContext, WorkspaceProgressObserver,
@@ -22,7 +23,9 @@ from app.services.github_work_progress_observation import (
 from app.services.github_work_progress_service import GithubWorkProgressService, _next_step
 from app.api.v1 import github_work_progress as api
 from mcp_shim.work_remaining_protocol import RemainingReport
+from tests.auth_clients import agent, anonymous, gated_app, member as signed_in_member
 
+ITEMS = "/api/v1/agent-teams/github-work-items"
 SHA = "a" * 40
 REMOTE = "b" * 40
 
@@ -150,6 +153,23 @@ async def db(monkeypatch):
         yield session
 
 
+def _app_over(db):
+    return gated_app(async_sessionmaker(db.bind, expire_on_commit=False))
+
+
+@asynccontextmanager
+async def _mail_callers(db):
+    """No person: a request is nobody's, or it carries the Mail token of the agent that the test seeded."""
+    with _app_over(db) as app:
+        async with anonymous(app) as http:
+            yield http
+
+
+def _leader_pane(slot):
+    """The binding of the Leader's pane: with sign-in required, a Mail session without one is stale."""
+    return AgentPaneBinding(pane_pid=1234, pane_proc_start="1", slot_id=slot.id, preset_id=slot.preset_id)
+
+
 async def seed(db):
     preset = AgentTeamPreset(name="Progress", created_by="test", autonomy_enabled=True)
     db.add(preset); await db.flush()
@@ -262,15 +282,13 @@ async def test_changed_source_and_dispatch_do_not_publish_current_facts(db):
 @pytest.mark.asyncio
 async def test_route_is_safe_read_no_store_and_missing_item_404(db, monkeypatch):
     item, *_ = await seed(db)
-    app = FastAPI(); app.include_router(api.router, prefix="/agent-teams")
-    async def session(): yield db
-    app.dependency_overrides[get_db] = session
     monkeypatch.setattr(api, "github_work_progress_service", GithubWorkProgressService(Observer(), Client()))
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get(f"/agent-teams/github-work-items/{item.id}/progress")
-        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
-        assert response.json()["publication"]["file_counts_reason"] == "safe_metadata_read"
-        assert (await client.get("/agent-teams/github-work-items/999/progress")).status_code == 404
+    with _app_over(db) as app:
+        async with signed_in_member(app, db) as reader:
+            response = await reader.get(f"{ITEMS}/{item.id}/progress")
+            assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+            assert response.json()["publication"]["file_counts_reason"] == "safe_metadata_read"
+            assert (await reader.get(f"{ITEMS}/999/progress")).status_code == 404
 
 
 @pytest.mark.invariant
@@ -385,12 +403,10 @@ async def test_route_timeout_and_disposable_database_startup(db, monkeypatch):
         async def summary(self, *args): await asyncio.Event().wait()
     monkeypatch.setattr(api.asyncio, "wait_for", short_wait)
     monkeypatch.setattr(api, "github_work_progress_service", Hanging())
-    app = FastAPI(); app.include_router(api.router)
-    async def session(): yield db
-    app.dependency_overrides[get_db] = session
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/github-work-items/1/progress")
-        assert response.status_code == 409 and response.json()["detail"] == "progress_observation_unavailable"
+    with _app_over(db) as app:
+        async with signed_in_member(app, db) as reader:
+            response = await reader.get(f"{ITEMS}/1/progress")
+    assert response.status_code == 409 and response.json()["detail"] == "progress_observation_unavailable"
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     monkeypatch.setattr(database, "engine", engine)
     await database.init_db()
@@ -646,22 +662,20 @@ async def test_remaining_context_requires_current_scoped_leader_and_rechecks_aft
     preset.leader_slot_id = slot.id
     member = MailTeamMember(identity_key="leader", repo_id="repo", repo_path=slot.repo_path,
         repo_name="repo", display_name="Leader", participant_kind="team_slot", team_preset_id=preset.id, team_slot_id=slot.id)
-    db.add(member); await db.flush()
+    db.add_all([member, _leader_pane(slot)]); await db.flush()
     leader = MailAgentSession(member_id=member.id, provider="codex-cli", source="mcp", session_key="leader",
         team_preset_id=preset.id, team_slot_id=slot.id, capability_token_hash=agent_mail_service.hash_capability_token("leader-token"),
         bound_pane_pid=1234, bound_pane_proc_start="1", wake_enabled=True)
-    outsider = MailAgentSession(member_id=member.id, provider="codex-cli", source="mcp", session_key="outsider",
-        capability_token_hash=agent_mail_service.hash_capability_token("other-token"))
-    db.add_all([leader, outsider]); await db.commit()
-    app = FastAPI(); app.include_router(api.router)
-    async def session(): yield db
-    app.dependency_overrides[get_db] = session
+    db.add(leader); await db.commit()
     observer = Observer()
     monkeypatch.setattr(api, "github_work_progress_service", GithubWorkProgressService(observer, ReportClient(item)))
-    path = f"/github-work-items/{item.id}/remaining-work-context"
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+    path = f"{ITEMS}/{item.id}/remaining-work-context"
+    with _app_over(db) as app:
+        async with agent(app, db, slot_id=owner_slot.id) as owner:  # an agent of the same team, but not its Leader
+            refused = await owner.get(path)
+            assert (refused.status_code, refused.json()["detail"]) == (403, "current_leader_required")
+    async with _mail_callers(db) as http:
         assert (await http.get(path)).status_code == 401
-        assert (await http.get(path, headers={"X-Synth-City-Session-Token": "other-token"})).status_code == 403
         response = await http.get(path, headers={"X-Synth-City-Session-Token": "leader-token"})
         assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
         assert response.json()["remaining_work_context"]["owner_slot_id"] == item.owner_slot_id
@@ -776,24 +790,22 @@ async def test_the_leader_route_returns_the_terminal_context_after_release_and_k
     preset.leader_slot_id = slot.id
     member = MailTeamMember(identity_key="leader", repo_id="repo", repo_path=slot.repo_path,
         repo_name="repo", display_name="Leader", participant_kind="team_slot", team_preset_id=preset.id, team_slot_id=slot.id)
-    db.add(member); await db.flush()
+    db.add_all([member, _leader_pane(slot)]); await db.flush()
     leader = MailAgentSession(member_id=member.id, provider="codex-cli", source="mcp", session_key="leader",
         team_preset_id=preset.id, team_slot_id=slot.id, capability_token_hash=agent_mail_service.hash_capability_token("leader-token"),
         bound_pane_pid=1234, bound_pane_proc_start="1", wake_enabled=True)
-    outsider = MailAgentSession(member_id=member.id, provider="codex-cli", source="mcp", session_key="outsider",
-        capability_token_hash=agent_mail_service.hash_capability_token("other-token"))
-    db.add_all([leader, outsider])
+    db.add(leader)
     item.dispatch_status, item.last_verified_sha = "merged", SHA
     workspace.leased_item_id, workspace.lease_token = None, None
     await db.commit()
-    app = FastAPI(); app.include_router(api.router)
-    async def session(): yield db
-    app.dependency_overrides[get_db] = session
     monkeypatch.setattr(api, "github_work_progress_service", GithubWorkProgressService(Observer(), Client()))
-    path = f"/github-work-items/{item.id}/remaining-work-context"
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+    path = f"{ITEMS}/{item.id}/remaining-work-context"
+    with _app_over(db) as app:
+        async with agent(app, db, slot_id=owner_slot.id) as owner:  # an agent of the same team, but not its Leader
+            refused = await owner.get(path)
+            assert (refused.status_code, refused.json()["detail"]) == (403, "current_leader_required")
+    async with _mail_callers(db) as http:
         assert (await http.get(path)).status_code == 401
-        assert (await http.get(path, headers={"X-Synth-City-Session-Token": "other-token"})).status_code == 403
         response = await http.get(path, headers={"X-Synth-City-Session-Token": "leader-token"})
         assert response.status_code == 200, response.text
         context = response.json()["remaining_work_context"]
@@ -916,8 +928,7 @@ async def _assert_the_leader_route_response_never_carries_the_dispatch_nonce(db,
     else:
         item, scope, preset, workspace = await seed(db)
         service = GithubWorkProgressService(Observer(), type("C", (Client,), {"sha": SHA})())
-    http, path, headers = await _leader_http(db, monkeypatch, item, scope, preset, service)
-    async with http:
+    async with _leader_http(db, monkeypatch, item, scope, preset, service) as (http, path, headers):
         response = await http.get(path, headers=headers)
     assert response.status_code == 200, response.text
     assert NONCE not in response.text and response.json()["dispatch_nonce"] is None
@@ -961,8 +972,7 @@ async def _assert_the_route_refuses_a_terminal_context_whose_facts_changed_after
                     leased_item_id=item_id, lease_token="private-lease-value", leased_at=datetime.utcnow()))
             await session.commit()
             return result
-    http, path, headers = await _leader_http(db, monkeypatch, item, scope, preset, Racing())
-    async with http:
+    async with _leader_http(db, monkeypatch, item, scope, preset, Racing()) as (http, path, headers):
         response = await http.get(path, headers=headers)
     assert response.status_code == 409
     assert response.json() == {"detail": "progress_context_unavailable", "reason": "terminal_mismatch"}
@@ -1000,8 +1010,7 @@ async def test_a_merged_item_binds_its_terminal_context_to_the_merged_pull_head(
     service = GithubWorkProgressService(Observer(), Client())
     context = (await service.summary(db, item.id)).remaining_work_context
     assert (context.source_sha if context else None) == expected
-    http, path, headers = await _leader_http(db, monkeypatch, item, scope, preset, service)
-    async with http:
+    async with _leader_http(db, monkeypatch, item, scope, preset, service) as (http, path, headers):
         response = await http.get(path, headers=headers)
     if expected is None:
         assert response.status_code == 409
@@ -1133,8 +1142,9 @@ async def fdb(monkeypatch, tmp_path):
         yield session
 
 
+@asynccontextmanager
 async def _leader_http(db, monkeypatch, item, scope, preset, service):
-    """The authenticated Leader route over the same database: (client, path, headers)."""
+    """The Leader route over the same database, with the Leader's own Mail token: (client, path, headers)."""
     from app.config import settings
     from app.models.database import MailAgentSession, MailTeamMember
     from app.services.agent_mail_service import agent_mail_service
@@ -1148,18 +1158,15 @@ async def _leader_http(db, monkeypatch, item, scope, preset, service):
     preset.leader_slot_id = slot.id
     member = MailTeamMember(identity_key="leader", repo_id="repo", repo_path=slot.repo_path,
         repo_name="repo", display_name="Leader", participant_kind="team_slot", team_preset_id=preset.id, team_slot_id=slot.id)
-    db.add(member); await db.flush()
+    db.add_all([member, _leader_pane(slot)]); await db.flush()
     db.add(MailAgentSession(member_id=member.id, provider="codex-cli", source="mcp", session_key="leader",
         team_preset_id=preset.id, team_slot_id=slot.id,
         capability_token_hash=agent_mail_service.hash_capability_token("leader-token"),
         bound_pane_pid=1234, bound_pane_proc_start="1", wake_enabled=True))
     await db.commit()
-    app = FastAPI(); app.include_router(api.router)
-    async def session(): yield db
-    app.dependency_overrides[get_db] = session
     monkeypatch.setattr(api, "github_work_progress_service", service)
-    return (httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test"),
-            f"/github-work-items/{item.id}/remaining-work-context", {"X-Synth-City-Session-Token": "leader-token"})
+    async with _mail_callers(db) as http:
+        yield http, f"{ITEMS}/{item.id}/remaining-work-context", {"X-Synth-City-Session-Token": "leader-token"}
 
 
 @pytest.mark.invariant
@@ -1179,8 +1186,6 @@ async def test_the_route_rechecks_changes_during_its_final_leader_check(fdb, mon
     from app.services.github_coordination_service import github_coordination_service as coordination
     item, scope, preset, workspace = await _released(fdb)
     item_id, workspace_id = item.id, workspace.id
-    http, path, headers = await _leader_http(fdb, monkeypatch, item, scope, preset,
-                                             GithubWorkProgressService(Observer(), Client()))
     real, calls = coordination.require_leader, {"n": 0}
 
     async def require_leader(session, scope_id, principal):
@@ -1199,7 +1204,8 @@ async def test_the_route_rechecks_changes_during_its_final_leader_check(fdb, mon
                 await other.commit()
         return result
     monkeypatch.setattr(coordination, "require_leader", require_leader)
-    async with http:
+    async with _leader_http(fdb, monkeypatch, item, scope, preset,
+                            GithubWorkProgressService(Observer(), Client())) as (http, path, headers):
         response = await http.get(path, headers=headers)
     messages = [record.getMessage() for record in caplog.records if record.name == api.__name__]
     assert response.headers["Cache-Control"] == "no-store"
@@ -1232,8 +1238,7 @@ async def test_the_route_checks_the_context_binding(db, monkeypatch, field, valu
         return result.model_copy(update={"remaining_work_context": context})
 
     monkeypatch.setattr(service, "summary", summary)
-    http, path, headers = await _leader_http(db, monkeypatch, item, scope, preset, service)
-    async with http:
+    async with _leader_http(db, monkeypatch, item, scope, preset, service) as (http, path, headers):
         response = await http.get(path, headers=headers)
     assert response.status_code == 409
     assert response.json() == {"detail": "progress_context_unavailable", "reason": reason}
@@ -1262,8 +1267,7 @@ async def test_status_retry_stays_bound_to_the_initial_dispatch(fdb, monkeypatch
         return result
 
     monkeypatch.setattr(service, "summary", summary)
-    http, path, headers = await _leader_http(fdb, monkeypatch, item, scope, preset, service)
-    async with http:
+    async with _leader_http(fdb, monkeypatch, item, scope, preset, service) as (http, path, headers):
         response = await http.get(path, headers=headers)
     assert reads == 2
     assert response.status_code == 409
@@ -1289,8 +1293,7 @@ async def _assert_the_route_response_carries_neither_the_nonce_nor_a_stale_statu
     else:
         item, scope, preset, workspace = await seed(fdb)
         service = GithubWorkProgressService(Observer(), type("C", (Client,), {"sha": SHA})())
-    http, path, headers = await _leader_http(fdb, monkeypatch, item, scope, preset, service)
-    async with http:
+    async with _leader_http(fdb, monkeypatch, item, scope, preset, service) as (http, path, headers):
         response = await http.get(path, headers=headers)
     assert response.status_code == 200, response.text
     body = response.json()

@@ -12,14 +12,15 @@ from datetime import datetime, timedelta
 import httpx
 import pytest
 from sqlalchemy import event, select, text, update
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests.agent_teams.open_waits import unended_decision_waits
 from app.config import settings
 from app.database import get_db
 from app.main import app
 from app.models.database import (
-    FactoryAuditEvent, FactoryContextKey, GithubAttemptScopeRevision, GithubOwnerObservationPause, GithubWorkItem,
-    MailAgentSession,
+    FactoryAuditEvent, FactoryContextKey, FactoryUser, GithubAttemptScopeRevision, GithubOwnerObservationPause,
+    GithubWorkItem, MailAgentSession,
 )
 from app.services import decision_wait_service as waits
 from app.services import factory_audit_service as audit
@@ -31,6 +32,7 @@ from tests.agent_mail.test_api import (  # noqa: F401  (fixtures of the Mail API
 )
 
 from tests.agent_teams.test_github_verification_service import _database
+from tests.auth_clients import admin, gated_app
 
 pytestmark = pytest.mark.asyncio
 HOLD = (waits.HOLD_STARTED, waits.HOLD_ENDED)
@@ -333,8 +335,6 @@ async def _paused(db, monkeypatch, tmp_path):
 
 @pytest.mark.invariant
 async def test_a_pause_waits_on_the_operator_until_the_operator_route_resumes_it(db, monkeypatch, tmp_path):
-    from tests.agent_teams.test_end_stopped_work_item import OPERATOR as HEADERS, _api
-
     scope, item, record = await _paused(db, monkeypatch, tmp_path)
     (start,) = await _events(db, PAUSE)
     assert start.operation_id == f"pause_wait_started:pause:{record.id}"
@@ -344,14 +344,17 @@ async def test_a_pause_waits_on_the_operator_until_the_operator_route_resumes_it
                                   "owner_member_id": owner, "awaited_role": "operator"}
     assert owner is not None
     assert start.fact_time == record.paused_at
-    async with _api(db, monkeypatch) as api:
-        for _ in range(2):  # a replay adds nothing
-            response = await api.post(f"/presets/{scope.preset_id}/work-items/{item.id}/resume-observation",
-                                      json={"pause_id": record.id, "reason": "Inspect complete"}, headers=HEADERS)
-            assert response.status_code == 200
+    url = f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/resume-observation"
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
+        async with admin(app, db) as caller:
+            for _ in range(2):  # a replay adds nothing
+                response = await caller.post(url, json={"pause_id": record.id, "reason": "Inspect complete"})
+                assert response.status_code == 200
+    await db.refresh(record)
+    admin_id = await db.scalar(select(FactoryUser.id).where(FactoryUser.role == "admin"))
     _start, end = await _events(db, PAUSE)
     assert (end.actor_kind, end.actor_member_id, end.actor_reference) == (
-        "operator", None, "shared-operator-credential")
+        "operator", None, f"user:{admin_id}")
     assert end.after_values == {"wait_pause_id": record.id, "wait_outcome": "resumed",
                                 "answered_by_member_id": None}
     assert end.fact_time == record.resumed_at

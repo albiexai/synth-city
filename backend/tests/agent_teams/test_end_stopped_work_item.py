@@ -4,15 +4,11 @@ import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
-from fastapi import FastAPI
 from mcp_shim.work_remaining_protocol import public_generation
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.api.v1.router import router
-from app.config import settings
-from app.database import get_db
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.services.github_client import github_client
 from app.services.github_coordination_service import github_coordination_service
@@ -20,6 +16,9 @@ from app.services.github_operator_attention_service import github_operator_atten
 from app.services.github_workspace_service import github_workspace_service
 from tests.agent_teams.test_scope_amendments import db  # noqa: F401
 from tests.agent_teams.test_scope_amendments import _amendment_database
+from tests.auth_clients import anonymous, director, gated_app
+
+TEAMS = "/api/v1/agent-teams"
 
 
 async def _stopped(db, tmp_path):
@@ -43,19 +42,12 @@ async def _stopped(db, tmp_path):
     return preset, scope, item, workspace
 
 
-def _api(db, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "test-director")
-    app = FastAPI()
-    app.include_router(router, prefix=settings.api_v1_prefix)
-
-    async def database():
-        yield db
-
-    app.dependency_overrides[get_db] = database
-    return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url=f"http://test{settings.api_v1_prefix}/agent-teams/",
-    )
+@asynccontextmanager
+async def _team_director(db, preset_id):
+    """The Director of this team, on the real app over the database of ``db``."""
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
+        async with director(app, db, preset_id) as caller:
+            yield caller
 
 
 def _body(item_id, outcome):
@@ -63,9 +55,6 @@ def _body(item_id, outcome):
     return {"operation_id": "end-test", "expected_dispatch_generation": public_generation(item_id, "attempt-7"),
             "expected_scope_revision": 0, "outcome": outcome,
             "reason": "Tracking moved to the recorded destination.", **evidence}
-
-
-OPERATOR = {"X-Synth-City-Operator-Token": "test-director"}
 
 
 def _git(path, *args):
@@ -94,7 +83,7 @@ async def test_ending_stopped_work_resolves_attention_and_releases_its_lease(tmp
 
 async def _check_ending_stopped_work_resolves_attention_and_releases_its_lease(db, tmp_path, monkeypatch, outcome):
     preset, scope, item, workspace = await _stopped(db, tmp_path)
-    url = f"/presets/{preset.id}/work-items/{item.id}/end-stopped"
+    url = f"{TEAMS}/presets/{preset.id}/work-items/{item.id}/end-stopped"
     body = _body(item.id, outcome)
     clean = AsyncMock(return_value=None)
     monkeypatch.setattr(github_workspace_service, "delegated_release_blocker", clean)
@@ -104,11 +93,11 @@ async def _check_ending_stopped_work_resolves_attention_and_releases_its_lease(d
     monkeypatch.setattr(github_client, "get_pull", AsyncMock(return_value=pull))
     before = await github_operator_attention_service.dispatch_snapshot(db, [scope])
     assert [row["kind"] for row in before["actions"]] == ["inspect_attempt"]
-    async with _api(db, monkeypatch) as client:
-        response = await client.post(url, json=body, headers=OPERATOR)
+    async with _team_director(db, preset.id) as client:
+        response = await client.post(url, json=body)
         assert response.status_code == 200, response.text
         assert response.json()["outcome"] == outcome
-        assert (await client.post(url, json=body, headers=OPERATOR)).json()["status"] == "already_ended"
+        assert (await client.post(url, json=body)).json()["status"] == "already_ended"
     await db.refresh(item)
     await db.refresh(workspace)
     assert item.dispatch_status == "cancelled"
@@ -127,16 +116,18 @@ async def _check_ending_stopped_work_resolves_attention_and_releases_its_lease(d
 @pytest.mark.asyncio
 async def test_ending_refuses_unauthorized_stale_and_unpublished_work(db, tmp_path, monkeypatch):
     preset, _, item, workspace = await _stopped(db, tmp_path)
-    url = f"/presets/{preset.id}/work-items/{item.id}/end-stopped"
+    url = f"{TEAMS}/presets/{preset.id}/work-items/{item.id}/end-stopped"
     body = _body(item.id, "deferred")
     clean = AsyncMock(return_value="unpublished commits in the primary workspace")
     monkeypatch.setattr(github_workspace_service, "delegated_release_blocker", clean)
-    async with _api(db, monkeypatch) as client:
-        assert (await client.post(url, json=body)).status_code == 401
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
+        async with anonymous(app) as nobody:
+            assert (await nobody.post(url, json=body)).status_code == 401
+    async with _team_director(db, preset.id) as client:
         stale = {**body, "expected_dispatch_generation": public_generation(item.id, "previous-attempt")}
-        assert (await client.post(url, json=stale, headers=OPERATOR)).status_code == 409
+        assert (await client.post(url, json=stale)).status_code == 409
         clean.assert_not_awaited()
-        refused = await client.post(url, json=body, headers=OPERATOR)
+        refused = await client.post(url, json=body)
         assert refused.status_code == 409
         assert refused.json()["detail"] == "workspace_not_clean"
     await db.refresh(item)
@@ -152,9 +143,9 @@ async def test_ending_preserves_a_real_unpublished_commit(db, tmp_path, monkeypa
     _git(tmp_path, "commit", "--allow-empty", "-m", "Unpublished work")
     unpublished = _git(tmp_path, "rev-parse", "HEAD")
     preset, _, item, workspace = await _stopped(db, tmp_path)
-    url = f"/presets/{preset.id}/work-items/{item.id}/end-stopped"
-    async with _api(db, monkeypatch) as client:
-        response = await client.post(url, json=_body(item.id, "deferred"), headers=OPERATOR)
+    url = f"{TEAMS}/presets/{preset.id}/work-items/{item.id}/end-stopped"
+    async with _team_director(db, preset.id) as client:
+        response = await client.post(url, json=_body(item.id, "deferred"))
     assert response.status_code == 409 and response.json()["detail"] == "workspace_not_clean"
     await db.refresh(workspace)
     await db.refresh(item)
@@ -178,9 +169,9 @@ async def test_release_rechecks_unpublished_work_under_the_release_lock(db, tmp_
             yield
 
     monkeypatch.setattr(github_workspace_service, "config_lock", lock)
-    url = f"/presets/{preset.id}/work-items/{item.id}/end-stopped"
-    async with _api(db, monkeypatch) as client:
-        response = await client.post(url, json=_body(item.id, "deferred"), headers=OPERATOR)
+    url = f"{TEAMS}/presets/{preset.id}/work-items/{item.id}/end-stopped"
+    async with _team_director(db, preset.id) as client:
+        response = await client.post(url, json=_body(item.id, "deferred"))
     assert response.status_code == 409 and response.json()["detail"] == "workspace_not_clean"
     assert _git(tmp_path, "rev-list", "--count", "origin/release/test..HEAD") == "1"
     revoke.assert_not_awaited()
@@ -204,9 +195,9 @@ async def test_end_without_a_lease_retires_an_old_leader_human_action(db, tmp_pa
                               {"kind": "scope_clarification", "readiness": "requested"}]}]}
     monkeypatch.setattr(github_coordination_service, "summary", AsyncMock(return_value=old_assessment))
     monkeypatch.setattr(github_coordination_service, "state", AsyncMock(return_value=SimpleNamespace(version=8)))
-    url = f"/presets/{preset.id}/work-items/{item.id}/end-stopped"
-    async with _api(db, monkeypatch) as client:
-        response = await client.post(url, json=_body(item.id, "deferred"), headers=OPERATOR)
+    url = f"{TEAMS}/presets/{preset.id}/work-items/{item.id}/end-stopped"
+    async with _team_director(db, preset.id) as client:
+        response = await client.post(url, json=_body(item.id, "deferred"))
     assert response.status_code == 200 and response.json()["workspace_released"] is False
     summary = await github_operator_attention_service.summary(db, preset.id)
     assert summary["actions"] == [] and summary["coverage_complete"] is True
@@ -219,9 +210,9 @@ async def test_superseded_refuses_a_pr_on_another_target(db, tmp_path, monkeypat
     pull = {"number": 42, "state": "closed", "merged": True, "merged_at": "2026-11-01T00:00:00Z",
             "merge_commit_sha": "a" * 40, "base": {"ref": "other", "repo": {"full_name": "example/repo"}}}
     monkeypatch.setattr(github_client, "get_pull", AsyncMock(return_value=pull))
-    url = f"/presets/{preset.id}/work-items/{item.id}/end-stopped"
-    async with _api(db, monkeypatch) as client:
-        response = await client.post(url, json=_body(item.id, "superseded"), headers=OPERATOR)
+    url = f"{TEAMS}/presets/{preset.id}/work-items/{item.id}/end-stopped"
+    async with _team_director(db, preset.id) as client:
+        response = await client.post(url, json=_body(item.id, "superseded"))
     assert response.status_code == 409 and response.json()["detail"] == "superseding_pr_not_merged_into_target"
     await db.refresh(item)
     await db.refresh(workspace)
@@ -233,7 +224,7 @@ async def test_superseded_refuses_a_pr_on_another_target(db, tmp_path, monkeypat
 async def test_ending_preserves_the_lease_if_retry_wins_during_inspection(db, tmp_path, monkeypatch):
     preset, _, item, workspace = await _stopped(db, tmp_path)
     item_id = item.id
-    url = f"/presets/{preset.id}/work-items/{item_id}/end-stopped"
+    url = f"{TEAMS}/presets/{preset.id}/work-items/{item_id}/end-stopped"
 
     async def inspect_then_retry(*args):
         await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(
@@ -242,8 +233,8 @@ async def test_ending_preserves_the_lease_if_retry_wins_during_inspection(db, tm
         return None
 
     monkeypatch.setattr(github_workspace_service, "delegated_release_blocker", inspect_then_retry)
-    async with _api(db, monkeypatch) as client:
-        response = await client.post(url, json=_body(item_id, "deferred"), headers=OPERATOR)
+    async with _team_director(db, preset.id) as client:
+        response = await client.post(url, json=_body(item_id, "deferred"))
     assert response.status_code == 409 and response.json()["detail"] == "end_stopped_item_context_changed"
     await db.refresh(item)
     await db.refresh(workspace)

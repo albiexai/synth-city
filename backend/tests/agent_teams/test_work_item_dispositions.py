@@ -3,16 +3,14 @@
 from datetime import datetime
 from types import SimpleNamespace
 
-import httpx
 import pytest
-from fastapi import FastAPI
 from sqlalchemy import null, select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.api.v1.agent_teams import list_github_work_items
-from app.api.v1.router import router
-from app.config import settings
-from app.database import get_db
-from app.models.database import FactoryAuditEvent, GithubWorkItem, MailAgentSession, MailTeamMember, TeamGithubScope
+from app.models.database import (
+    AgentPaneBinding, FactoryAuditEvent, GithubWorkItem, MailAgentSession, MailTeamMember, TeamGithubScope,
+)
 from app.models.factory_schemas import WorkFilters
 from app.models.schemas import SplitWorkItemRequest, WaitWorkItemRequest
 from app.services import factory_projection_service as factory
@@ -28,6 +26,7 @@ from app.services.github_work_item_disposition_service import (
 from app.services.github_work_item_projection import _reload_work_item_response
 from tests.agent_teams.test_agent_team_summary import InspectionAttention, _summary_database, seed, service
 from tests.agent_teams.test_github_coordination import _make_team
+from tests.auth_clients import anonymous, director, gated_app
 
 pytestmark = pytest.mark.asyncio
 
@@ -174,14 +173,6 @@ async def test_split_is_ready_to_end_only_after_all_current_repo_parts_merge(db)
 
 async def test_disposition_endpoint_authenticates_and_audits_without_taking_a_lease(db, monkeypatch):
     team = await _make_team(db, monkeypatch)
-    monkeypatch.setattr(settings, "operator_token", "test-operator-authorization")
-    app = FastAPI()
-    app.include_router(router, prefix=settings.api_v1_prefix)
-
-    async def override_db():
-        yield db
-
-    app.dependency_overrides[get_db] = override_db
     leader_member_id = team.leader.member_id
     owner = await db.scalar(select(MailTeamMember).where(MailTeamMember.team_slot_id == team.item.owner_slot_id))
     db.add(MailAgentSession(
@@ -190,33 +181,36 @@ async def test_disposition_endpoint_authenticates_and_audits_without_taking_a_le
         capability_token_hash=agent_mail_service.hash_capability_token("test-non-leader-token"),
         bound_pane_pid=1235, bound_pane_proc_start="2",
     ))
+    for pid, start, slot_id in ((1234, "1", team.leader.team_slot_id), (1235, "2", team.item.owner_slot_id)):
+        db.add(AgentPaneBinding(pane_pid=pid, pane_proc_start=start, slot_id=slot_id, preset_id=team.preset.id))
     await db.commit()
     path = f"/api/v1/agent-teams/github-scopes/{team.scope_id}/work-items/{team.item.id}/disposition"
     request = split(8, 9).model_dump()
-    operator = {"X-Synth-City-Operator-Token": "test-operator-authorization"}
     leader = {"X-Synth-City-Session-Token": "fixture-session-token"}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        assert (await client.put(path, json=request)).status_code == 401
-        team.item.dispatch_status = "escalated"
-        await db.commit()
-        refused = await client.put(path, json=request, headers=operator)
-        assert refused.status_code == 409 and refused.json()["detail"] == "disposition_work_item_reserved"
-        await db.refresh(team.lease)
-        await db.refresh(team.item)
-        team.lease.leased_item_id = None
-        team.lease.leased_at = None
-        team.lease.lease_token = None
-        await db.commit()
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
+        # `mail` is nobody until a request carries the Mail token of an agent.
+        async with anonymous(app) as mail, director(app, db, team.preset.id) as directs:
+            assert (await mail.put(path, json=request)).status_code == 401
+            team.item.dispatch_status = "escalated"
+            await db.commit()
+            refused = await directs.put(path, json=request)
+            assert refused.status_code == 409 and refused.json()["detail"] == "disposition_work_item_reserved"
+            await db.refresh(team.lease)
+            await db.refresh(team.item)
+            team.lease.leased_item_id = None
+            team.lease.leased_at = None
+            team.lease.lease_token = None
+            await db.commit()
 
-        forbidden = await client.put(path, json=request,
-                                     headers={"X-Synth-City-Session-Token": "test-non-leader-token"})
-        assert forbidden.status_code == 403, forbidden.text
-        assert forbidden.json()["detail"] == "current_leader_required"
+            forbidden = await mail.put(path, json=request,
+                                       headers={"X-Synth-City-Session-Token": "test-non-leader-token"})
+            assert forbidden.status_code == 403, forbidden.text
+            assert forbidden.json()["detail"] == "current_leader_required"
 
-        first = await client.put(path, json=request, headers=leader)
-        assert first.status_code == 200, first.text
-        replay = await client.put(path, json={**request, "part_issue_numbers": [9, 8]}, headers=operator)
-        assert replay.status_code == 200 and replay.json() == first.json()
+            first = await mail.put(path, json=request, headers=leader)
+            assert first.status_code == 200, first.text
+            replay = await directs.put(path, json={**request, "part_issue_numbers": [9, 8]})
+            assert replay.status_code == 200 and replay.json() == first.json()
     events = (await db.scalars(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "work_item_disposition"))).all()
     assert len(events) == 1 and events[0].id == first.json()["audit_event_id"]
     assert events[0].actor_member_id == leader_member_id
