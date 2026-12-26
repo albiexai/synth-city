@@ -4245,6 +4245,9 @@ class GithubDispatchService:
                     "Automatic continuation stopped because the attempt-wide "
                     "revision or failed-head budget was exhausted."
                 )
+                # The item is already escalated, so a newer decision can differ in the reason only.
+                if not await self._claim_as_read(db, item, "escalation_reason"):
+                    continue
                 self._apply_escalation(
                     item,
                     "continuation_budget_exhausted",
@@ -5032,14 +5035,15 @@ class GithubDispatchService:
         await self._notify_committed_escalation(db, item, reason, note, owner_may_be_active=owner_may_be_active)
 
     @staticmethod
-    async def _claim_as_read(db: AsyncSession, item: GithubWorkItem) -> bool:
+    async def _claim_as_read(db: AsyncSession, item: GithubWorkItem, *also: str) -> bool:
         """Hold the item until the commit, if it is still the attempt that this session has read.
 
+        ``also`` names more fields that must be unchanged.
         False: another writer has decided meanwhile. Then every open change of this session is dropped.
         """
         item_id = item.id
         try:
-            await lock_terminal_transition(db, item)
+            await lock_terminal_transition(db, item, *also)
         except TerminalRevisionContextChanged as changed:
             await recover_session(db, changed, discard=True)
             logger.info("Work item %s changed after it was read; its escalation is dropped", item_id)
@@ -5053,8 +5057,10 @@ class GithubDispatchService:
         note: str,
         *,
         actor: dict,
-    ) -> None:
+    ) -> bool:
         """R07: the operator abandon action, its fact, then its broadcast.
+
+        False: the item changed after the caller read it. Then nothing is saved or sent.
 
         The escalation and its audit fact commit together; an audit failure
         commits neither. The broadcast follows with its own notice fact. A
@@ -5065,6 +5071,8 @@ class GithubDispatchService:
         owner_may_be_active = (
             item.dispatch_status == "dispatched" and item.owner_slot_id is not None
         )
+        if not await self._claim_as_read(db, item):
+            return False
         self._apply_escalation(item, "abandoned_by_operator", note, preserve_existing_reason=False)
         item_id, scope_id = item.id, item.scope_id
         operation = f"operator_escalation:item:{item_id}:at:{item.updated_at.isoformat()}"
@@ -5104,6 +5112,7 @@ class GithubDispatchService:
                 db, occurred_at=datetime.utcnow(), action_outcome="uncertain",
                 sanitized_reason="abandon notice unsettled after the committed escalation",
                 operation_id=f"{operation}:notice:uncertain", **notice_fields)
+        return True
 
     async def escalate_without_notification(
         self,
