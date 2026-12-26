@@ -1,4 +1,7 @@
-"""Exercise the new authority dependencies on isolated routes."""
+"""Exercise the new authority dependencies on isolated routes.
+
+The app here is hand-built on purpose: these tests are about the guards on made-up routes, below the gate.
+"""
 
 from urllib.parse import quote
 
@@ -6,7 +9,7 @@ import pytest
 import pytest_asyncio
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.api.v1.deps import (
@@ -26,18 +29,18 @@ from app.models.database import (
     FactoryUser,
     GithubWorkspace,
     MailAgentSession,
-    MailTeamMember,
     TeamDirector,
     TeamGithubScope,
 )
 from app.services import principal
-from app.services.agent_mail_service import agent_mail_service
+from tests.auth_clients import agent
+from tests.users.test_users_api import seed_slot
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
 OPERATOR = {"x-synth-city-operator-token": "fixture-key"}
 WRONG_KEY = {"x-synth-city-operator-token": "fixture-wrong-key"}
-MAIL = {"x-synth-city-session-token": "fixture-mail"}
+MAIL = {}  # The client fixture puts the token of an agent of team 1 here.
 MEMBER = {"x-fixture-user": "member"}
 ADMIN = {"x-fixture-user": "admin"}
 SCOPE = (("scope", "scope_id"),)
@@ -63,16 +66,12 @@ async def client(db, monkeypatch):
         AgentTeamPreset(id=1, name="A"), AgentTeamPreset(id=2, name="B"),
         FactoryUser(id=USER_IDS["member"], display_name="Member", role="member"),
         FactoryUser(id=USER_IDS["admin"], display_name="Admin", role="admin"),
-        MailTeamMember(id=1, identity_key="fixture", display_name="Fixture",
-                       repo_id="fixture", repo_path="/fixture", repo_name="fixture"),
     ])
     await db.flush()
     db.add_all([
         TeamDirector(preset_id=1, user_id=USER_IDS["member"]),
         TeamGithubScope(id=11, preset_id=1, repo_owner="test", repo_name="a", repo_path="/a"),
         TeamGithubScope(id=12, preset_id=2, repo_owner="test", repo_name="b", repo_path="/b"),
-        MailAgentSession(id=1, member_id=1, source="mcp", session_key="fixture", mailbox_status="connected",
-                         capability_token_hash=agent_mail_service.hash_capability_token(MAIL["x-synth-city-session-token"])),
     ])
     await db.flush()
     db.add_all([
@@ -147,7 +146,13 @@ async def client(db, monkeypatch):
                         Authority("team_director", (*SCOPE, ("workspace", "workspace_id")), confirm="APPLY"))
     monkeypatch.setitem(ROUTE_AUTHORITY, ("POST", "/mounted/open"), Authority("open"))
     monkeypatch.setitem(ROUTE_AUTHORITY, ("POST", "/mounted/inline"), Authority("admin", inline=True))
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as test_client:
+    async with (
+        agent(app, db, slot_id=await seed_slot(db, 1)) as mail_agent,
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as test_client,
+    ):
+        await db.execute(delete(FactoryAuditEvent))  # The row about the agent itself.
+        await db.commit()
+        monkeypatch.setitem(MAIL, "x-synth-city-session-token", mail_agent.headers["x-synth-city-session-token"])
         yield test_client
 
 
@@ -199,7 +204,7 @@ async def test_confirmation_follows_credentials_and_role_checks(client):
 
 async def test_any_user_guard_accepts_members_and_requires_identity(client):
     assert (await client.post("/user", headers=MEMBER)).json() == {"role": "member"}
-    assert _failure(await client.post("/user")) == (401, "operator_token_required")
+    assert _failure(await client.post("/user")) == (401, "signin_required")
 
 
 @pytest.mark.parametrize(("path", "key", "actor"), [
@@ -217,20 +222,14 @@ async def test_resolver_backed_guards_refuse_and_attribute_current_mail(client, 
     assert event.actor_member_id == (1 if actor == "member" else None)
 
 
-async def test_settings_without_an_operator_key_are_open(client, db, monkeypatch):
+async def test_settings_guard_needs_an_admin_and_audits_an_invalid_mail_token(client, db):
     assert _failure(await client.post("/settings", headers=MEMBER)) == (403, "admin_required")
-    monkeypatch.setattr(settings, "operator_token", "")
-    assert (await client.post("/settings")).json() == {"role": None}
-    assert (await client.post("/settings", headers=MAIL)).json() == {"role": None}
-    assert (await db.scalars(select(FactoryAuditEvent))).all() == []
     invalid_mail = {"x-synth-city-session-token": "fixture-invalid-mail"}
-    assert _failure(await client.post("/settings", headers=invalid_mail)) == (401, "session_token_invalid")
-    assert (await client.get("/settings", headers=invalid_mail)).json() == {"role": None}
+    assert _failure(await client.post("/settings", headers=ADMIN | invalid_mail)) == (401, "session_token_invalid")
     event = (await db.scalars(select(FactoryAuditEvent))).one()
     assert (event.source, event.actor_kind, event.actor_user_id, event.via, event.action_outcome,
             event.sanitized_reason) == (
-        "director_action.change_settings", "operator", None, "api", "rejected", "session_token_invalid")
-    assert _failure(await client.post("/admin")) == (503, "operator_token_unconfigured")
+        "director_action.change_settings", "operator", USER_IDS["admin"], "api", "rejected", "session_token_invalid")
 
 
 async def test_mixed_guard_preserves_mail_and_checks_direct_users(client):
