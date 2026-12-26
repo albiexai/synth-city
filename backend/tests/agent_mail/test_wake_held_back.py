@@ -24,7 +24,7 @@ from app.models.database import (
     MailReceipt, MailTeamMember, MailWakeAttempt, TeamGithubScope,
 )
 from app.services import wake_followup_service as followup_module
-from app.services.agent_mail_service import AgentMailService, agent_mail_service
+from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_status_service import agent_status_service
 from app.services.wake_followup_service import WakeFollowupService
 from app.utils import peer_process
@@ -61,7 +61,7 @@ def outside(monkeypatch):
             await state.on_native_read()
         return {member.id: state.native for member in members}
 
-    async def no_discovery(self, db, *, strict=False):
+    async def no_discovery(db, *, strict=False):
         return None
 
     def stamp(mapper, connection, row):
@@ -73,7 +73,7 @@ def outside(monkeypatch):
     monkeypatch.setattr("app.services.agent_mail_service.datetime", Clock)
     monkeypatch.setattr(followup_module, "datetime", Clock)
     monkeypatch.setattr(agent_status_service, "for_members", for_members)
-    monkeypatch.setattr(AgentMailService, "sync_observed_sessions", no_discovery)
+    monkeypatch.setattr(agent_mail_service, "sync_observed_sessions", no_discovery)
     monkeypatch.setattr(agent_mail_service, "_last_auto_nudge_at", {})
     event.listen(MailWakeAttempt, "before_insert", stamp)
     yield state
