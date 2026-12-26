@@ -12,6 +12,7 @@ import pytest_asyncio
 from fastapi import Response, routing
 from fastapi.routing import APIRoute
 from httpx import ASGITransport, AsyncClient, MockTransport
+from jsonschema import Draft202012Validator
 from starlette.routing import Route
 
 from app import database
@@ -402,6 +403,32 @@ async def test_member_revisions_redact_command_details(read_client, user_store, 
         assert "details_redacted" not in full_terminal
 
 
+FULL_ROW, SHORT_ROW = "GithubApprovalRequestResponse", "RedactedGithubApprovalRequestResponse"
+
+
+def documented_rows(row) -> list[str]:
+    """The approval rows of the OpenAPI document that this real row fits."""
+    components = app.openapi()["components"]
+    return [name for name in (FULL_ROW, SHORT_ROW) if Draft202012Validator(
+        {"$ref": f"#/components/schemas/{name}", "components": components}).is_valid(row)]
+
+
+def test_the_document_names_both_rows_of_the_approval_history():
+    """A field that is added to one row needs a decision about the other. (#3255)"""
+    document = app.openapi()
+    path = f"{API}/agent-teams/github-work-items/{{item_id}}/approval-requests"
+    answer, cancelled = (
+        document["paths"][route][method]["responses"]["200"]["content"]["application/json"]["schema"]
+        for route, method in ((path, "get"), (path + "/{request_id}/cancel", "post")))
+    full, short = ({"$ref": f"#/components/schemas/{name}"} for name in (FULL_ROW, SHORT_ROW))
+    assert answer["anyOf"] == [{"type": "array", "items": full}, {"type": "array", "items": short}]
+    assert cancelled == full
+    full, short = (document["components"]["schemas"][name] for name in (FULL_ROW, SHORT_ROW))
+    assert short["properties"].keys() ^ full["properties"].keys() == {"dispatch_nonce", "reason", "details_redacted"}
+    assert short["properties"]["details_redacted"]["const"] is True
+    assert set(short["required"]) == set(full["required"]) - {"dispatch_nonce"} | {"details_redacted"}
+
+
 @pytest.mark.asyncio
 async def test_approval_history_for_each_caller_of_the_read_gate(read_client, user_store, mail_headers):
     """A person gets no nonce and no free text. An agent cannot tell another team's item from none. (#3250)"""
@@ -417,6 +444,7 @@ async def test_approval_history_for_each_caller_of_the_read_gate(read_client, us
     _, _, member = await issue_session(user_store, "member")
     _, _, admin = await issue_session(user_store, "admin", role="admin")
     url, missing = (f"{API}/agent-teams/github-work-items/{number}/approval-requests" for number in (item.id, 999))
+    short_rows = []
 
     for headers in (member, admin):
         response = await read_client.get(url, headers=headers)
@@ -424,6 +452,8 @@ async def test_approval_history_for_each_caller_of_the_read_gate(read_client, us
         (row,) = response.json()
         assert {"dispatch_nonce", "reason"}.isdisjoint(row) and row["details_redacted"] is True
         assert (row["status"], row["request_delivery_status"]) == ("rejected", "not_pending")
+        assert documented_rows(row) == [SHORT_ROW]
+        short_rows.append(row)
         assert refusal(await read_client.get(missing, headers=headers)) == (404, "work_item_not_found")
 
     async with user_store() as db, agent(app, db, slot_id=slot_id) as teammate:
@@ -432,6 +462,9 @@ async def test_approval_history_for_each_caller_of_the_read_gate(read_client, us
             (row,) = response.json()
             assert (row["dispatch_nonce"], row["reason"]) == ("synthetic-nonce", "synthetic-reason")
             assert "details_redacted" not in row
+            assert documented_rows(row) == [FULL_ROW]
+            shared = {name: value for name, value in row.items() if name not in ("dispatch_nonce", "reason")}
+            assert short_rows == [shared | {"details_redacted": True}] * 2  # the times too, with their Z
 
     assert refusal(await read_client.get(url)) == (401, "signin_required")
     for path in (url, missing):
