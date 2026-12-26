@@ -208,6 +208,20 @@ async def milestone_routes(db, scope):
                                  .where(*_repository_scope(scope)))).all())
 
 
+async def _polled_settings(db: AsyncSession, scope_id: int) -> tuple | None:
+    """What decides which issues belong to the scope, as it is now. None: the scope is gone."""
+    row = (await db.execute(
+        select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name, TeamGithubScope.dispatch_label,
+               AgentTeamPreset.backlog_milestone)
+        .join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id)
+        .where(TeamGithubScope.id == scope_id))).one_or_none()
+    return row and (row.repo_owner, row.repo_name, row.dispatch_label, row.backlog_milestone or None)
+
+
+def _as_polled(scope: TeamGithubScope, milestone: str | None) -> tuple:
+    return scope.repo_owner, scope.repo_name, scope.dispatch_label, milestone or None
+
+
 def matches_milestone_route(routes: dict[int, str | None], team_id: int, title: str | None) -> bool:
     matches = {candidate for candidate, configured in routes.items() if configured and configured == title}
     return matches == {team_id} if routes.get(team_id) else not matches
@@ -696,11 +710,11 @@ class GithubWatcherService:
         # Scalars are captured before any await: a failed notification in
         # _complete_and_notify rolls back and expires the loaded rows.
         pending = [(item.id, item.issue_number) for item in active]
-        current = await client.get_issues_by_number(
-            scope.repo_owner,
-            scope.repo_name,
-            [issue_number for _item_id, issue_number in pending],
-        )
+        owner, name, polled = scope.repo_owner, scope.repo_name, _as_polled(scope, milestone)
+        await db.commit()  # no request runs in a transaction
+        current = await client.get_issues_by_number(owner, name, [number for _, number in pending])
+        if await _polled_settings(db, scope.id) != polled:
+            return  # The answer is for other settings. The next poll asks again.
         for item_id, issue_number in pending:
             await self._isolated(db, scope, item_id,
                                  lambda item_id=item_id, issue_number=issue_number:
@@ -743,6 +757,8 @@ class GithubWatcherService:
                 "dispatch_label_removed",
                 "The dispatch label was removed from the issue.",
             )
+            # A failed notice leaves this unsaved, and a failure of the next item would take it back.
+            await db.commit()
 
     async def _defer_current(self, db, scope, item_id, issue):
         item = await db.get(GithubWorkItem, item_id, populate_existing=True)
@@ -787,8 +803,14 @@ class GithubWatcherService:
         pending = [(item.id, item.issue_number, item.pr_number) for item in stalled]
         missing = [number for _, number, _ in pending if number not in open_labeled_numbers]
         current = dict(open_labeled or {})
+        polled = _as_polled(scope, milestone)
         if missing:
-            current.update(await client.get_issues_by_number(scope.repo_owner, scope.repo_name, missing))
+            owner, name = scope.repo_owner, scope.repo_name
+            await db.commit()  # no request runs in a transaction
+            current.update(await client.get_issues_by_number(owner, name, missing))
+        # Also without a request here: the settings can have changed during the one for the started items.
+        if await _polled_settings(db, scope.id) != polled:
+            return
         for item_id, issue_number, pr_number in pending:
             issue = current.get(issue_number)
             if issue is not None and issue.get("state") != "closed" and milestone and milestone_title(issue) != milestone:
@@ -812,6 +834,8 @@ class GithubWatcherService:
                         pr_number,
                     )
                     continue
+                if await _polled_settings(db, scope.id) != polled:
+                    return
             # Re-read the real row: it is current even after an earlier
             # entry's notification failure rolled the session back.
             item = await db.get(GithubWorkItem, item_id, populate_existing=True)
@@ -863,12 +887,14 @@ class GithubWatcherService:
         pr_number = item.pr_number
         if await self._attempt_continues(db, item_id):
             return None
+        head_ref, base_ref = item.dispatch_head_ref, item.dispatch_base_ref
+        await db.commit()  # no request runs in a transaction
         try:
             token = await github_approval_service.github_read_token(scope)
             base = await github_verification_service.normalize_base_ref(
-                scope, client, token=token, base_ref=item.dispatch_base_ref)
+                scope, client, token=token, base_ref=base_ref)
             pulls = await github_verification_service._list_attempt_pulls(
-                scope, client, head_ref=item.dispatch_head_ref, base=base, token=token)
+                scope, client, head_ref=head_ref, base=base, token=token)
             item = await db.get(GithubWorkItem, item_id, populate_existing=True)
             if item is None or _attempt_identity(item) != identity:
                 return None
@@ -980,6 +1006,7 @@ class GithubWatcherService:
                     # Without a proven artifact only the current attempt's own
                     # head can bind a pull to this attempt.
                     continue
+                await db.commit()  # no request runs in a transaction
                 pull = await client.get_pull(captured_scope[1], captured_scope[2], pr_number)
                 if (GithubVerificationService._classify_pull(pull) != "merged"
                         or GithubVerificationService._pull_number(pull) != pr_number
