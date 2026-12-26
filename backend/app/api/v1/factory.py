@@ -352,13 +352,20 @@ async def setup_preflight(
         "github_app_private_key_path": bool(settings.github_app_private_key_path),
         "github_app_bot_login": bool(settings.github_app_bot_login),
     }
-    host_guidance = [
-        "Configure github_token and operator_token in the backend environment file (see the Installation guide, Configuration section).",
-        "Configure the existing GitHub App settings only when App authentication is selected.",
-        "Install the required harness and Agent Mail integration for team activation.",
-        "Apply the documented backend restart when settings change, then repeat this check.",
-        "Create missing labels on GitHub, then repeat this check.",
-    ]
+    in_file = "in the backend environment file (see the Installation guide, Configuration section)."
+    app_step = "Configure the existing GitHub App settings only when App authentication is selected."
+    harness_step = "Install the required harness and Agent Mail integration for team activation."
+    restart_step = "Apply the documented backend restart when settings change, then repeat this check."
+    labels_step = "Create missing labels on GitHub, then repeat this check."
+    if checks["operator_credential"].code != "operator_token_not_required":
+        host_guidance = [f"Configure github_token and operator_token {in_file}", app_step, harness_step, restart_step,
+                         labels_step]
+    else:
+        # #3195: sign-in is required and there is no key. List only what is still to do, and never the key.
+        settings_steps = [step for name, step in (("polling_credential", f"Configure github_token {in_file}"),
+                                                  ("dispatch_auth", app_step)) if checks[name].status != "ready"]
+        host_guidance = [*settings_steps, harness_step, *([restart_step] if settings_steps else []),
+                         *([labels_step] if checks["labels"].status != "ready" else [])]
     suggestions: list[RepositoryTestSuite] = []
     if request.include_suite_suggestions and repository_info and checks["base_branch"].status == "ready":
         branch = (repository_info.get("default_branch") if request.base_ref == "origin/HEAD"
