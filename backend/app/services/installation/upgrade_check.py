@@ -35,7 +35,7 @@ QUERIES = {
         EXISTS (SELECT 1 FROM github_attempt_scope_revisions r WHERE r.work_item_id = w.id
                 AND r.status NOT IN :ended) AS unended_revision,
         EXISTS (SELECT 1 FROM github_attempt_scope_revisions r WHERE r.work_item_id = w.id
-                AND r.revision = w.active_scope_revision) AS revision_found,
+                AND r.dispatch_nonce = w.dispatch_nonce AND r.revision = w.active_scope_revision) AS revision_found,
         EXISTS (SELECT 1 FROM github_approval_requests a WHERE a.work_item_id = w.id
                 AND a.status = 'pending') AS pending_approval
         FROM github_work_items w LEFT JOIN team_github_scopes s ON s.id = w.scope_id
@@ -185,7 +185,11 @@ def _work_items(rows: list) -> tuple[list[str], list[str], list[str], list[str]]
                                             ("an unended scope revision", row.unended_revision)) if holding]
         if row.dispatch_status not in STOPPED_ITEMS:
             flying.append(name)
-        elif holds:
+            continue
+        missing = row.active_scope_revision and not row.revision_found  # unreadable, whatever else is held
+        if missing:
+            unreadable.append(f"{name}: scope revision {row.active_scope_revision} is not found")
+        if holds:
             release = 'use "Force-release workspace" on its page.'
             if not row.unended_revision:
                 action = release[0].upper() + release[1:]
@@ -194,9 +198,7 @@ def _work_items(rows: list) -> tuple[list[str], list[str], list[str], list[str]]
             else:
                 action = "Ask the Leader to end it."
             held.append(f"{name}: holds {' and '.join(holds)}. {action}")
-        elif row.active_scope_revision and not row.revision_found:
-            unreadable.append(f"{name}: scope revision {row.active_scope_revision} is not found")
-        else:
+        elif not missing:
             free.append(f"{name}: {_retry(row)}")
     return flying, held, free, unreadable
 

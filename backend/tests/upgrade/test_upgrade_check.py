@@ -160,7 +160,8 @@ def stopped(**changes):
     ([stopped(attention_disposition='{"kind": "split"}')], "Its page offers no retry."),
     ([stopped(pr_number=5)], "Its page offers no retry."),
     ([stopped(), APPROVAL], "Its page offers no retry."),
-    ([stopped(active_scope_revision=1), row(REVISION, status="completed")], "Its page offers no retry."),
+    ([stopped(active_scope_revision=1, dispatch_nonce="n"), row(REVISION, status="completed")],
+     "Its page offers no retry."),
     ([stopped(dispatch_status="failed")], "It retries after a later update of its issue."),
     ([stopped(dispatch_status="failed", pr_number=5)], "It does not retry by itself."),
     ([stopped(retry_requested_at=T)], "A requested retry may run when the team resumes, if the item is still eligible."),
@@ -175,8 +176,9 @@ def test_a_stopped_item_that_holds_nothing_need_not_stop(factory, rows, says):
 
 @pytest.mark.parametrize("rows, holds, action", [
     ([stopped(), WORKSPACE], "holds a workspace.", 'Use "Force-release workspace" on its page.'),
-    ([stopped(active_scope_revision=1), REVISION], "holds an unended scope revision.", "Ask the Leader to end it."),
-    ([stopped(dispatch_status="failed", active_scope_revision=1), WORKSPACE, REVISION],
+    ([stopped(active_scope_revision=1, dispatch_nonce="n"), REVISION], "holds an unended scope revision.",
+     "Ask the Leader to end it."),
+    ([stopped(dispatch_status="failed", active_scope_revision=1, dispatch_nonce="n"), WORKSPACE, REVISION],
      "holds a workspace and an unended scope revision.",
      'Ask the Leader to end the revision, and use "Force-release workspace" on its page.'),
 ])
@@ -189,9 +191,19 @@ def test_a_stopped_item_that_holds_something_is_in_the_way(factory, rows, holds,
     assert (code, report["in_the_way"], codes(report, "need_not_stop")) == (0, [], ["held_stopped_items"])
 
 
-def test_a_stopped_item_whose_revision_cannot_be_found_is_2(factory):
-    code, report, _ = factory(TEAM, SCOPE, stopped(active_scope_revision=1))
-    assert (code, report["unknown"]) == (2, ["o/r#77 (escalated): scope revision 1 is not found"])
+@pytest.mark.parametrize("rows, held", [
+    ([], []),
+    ([row(REVISION, status="completed")], []),  # the revision of an earlier attempt
+    ([WORKSPACE], ["held_stopped_items"]),
+])
+def test_a_stopped_item_whose_current_revision_cannot_be_found_is_2(factory, rows, held):
+    """#3193: what the check cannot read beats what it can, and the advice for what is held stays."""
+    item = stopped(active_scope_revision=1, dispatch_nonce="now")
+    code, report, _ = factory(TEAM, SCOPE, item, *rows)
+    assert (code, codes(report, "in_the_way"), codes(report, "need_not_stop")) == (2, held, [])
+    assert report["unknown"] == ["o/r#77 (escalated): scope revision 1 is not found"]
+    code, report, _ = factory(env=SIGN_IN)
+    assert (code, codes(report, "in_the_way"), codes(report, "need_not_stop")) == (2, [], held)
 
 
 def test_the_advice_for_work_in_flight_names_the_action_of_the_page(factory):
