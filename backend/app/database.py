@@ -968,19 +968,30 @@ async def _repair_open_findings_index(conn) -> None:
     startup transaction and leaves a partial index alone. The old index already kept one row per kind and subject,
     so recreating it never meets a duplicate. SQLite always had the partial index and is never touched.
     """
+    await _make_unique_index_partial(
+        conn, "uix_operations_findings_open", "operations_findings (kind, subject) WHERE status = 'open'")
+
+
+async def _repair_pending_approval_index(conn) -> None:
+    """#3211: the same for the index that allows one pending approval request for each work item.
+
+    The old index counted decided requests too, so an item could get only one plan approval in its life.
+    """
+    await _make_unique_index_partial(
+        conn, "uix_github_approval_requests_pending_work_item",
+        "github_approval_requests (work_item_id) WHERE status = 'pending'")
+
+
+async def _make_unique_index_partial(conn, name: str, definition: str) -> None:
     if conn.dialect.name != "postgresql":
         return
-    definition = await conn.scalar(text(
-        "SELECT indexdef FROM pg_indexes "
-        "WHERE schemaname = current_schema() AND indexname = 'uix_operations_findings_open'"
-    ))
-    if definition is not None and " WHERE " in definition:
+    present = await conn.scalar(text(
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = :name"
+    ), {"name": name})
+    if present is not None and " WHERE " in present:
         return
-    await conn.execute(text("DROP INDEX IF EXISTS uix_operations_findings_open"))
-    await conn.execute(text(
-        "CREATE UNIQUE INDEX uix_operations_findings_open ON operations_findings (kind, subject) "
-        "WHERE status = 'open'"
-    ))
+    await conn.execute(text(f"DROP INDEX IF EXISTS {name}"))
+    await conn.execute(text(f"CREATE UNIQUE INDEX {name} ON {definition}"))
 
 
 async def _backfill_supervisor_binding_source(conn) -> None:
@@ -1796,6 +1807,7 @@ async def init_db() -> None:
                     "ALTER TABLE github_head_reviews ADD COLUMN IF NOT EXISTS review_kind VARCHAR DEFAULT 'general' NOT NULL"
                 ))
                 await _repair_open_findings_index(conn)
+                await _repair_pending_approval_index(conn)
                 client_constraint = await conn.scalar(text(
                     "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
                     "WHERE conrelid = 'user_sessions'::regclass AND conname = 'ck_user_sessions_client'"
