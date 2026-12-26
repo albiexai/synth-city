@@ -36,6 +36,12 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture
+def factory_client(member_client):
+    """Every request of this file is a signed-in member's, unless it says otherwise (#2655)."""
+    return member_client
+
+
+@pytest.fixture
 def expire_shared_reads(monkeypatch):
     now = 0.0
     monkeypatch.setattr(cache_module, "monotonic", lambda: now)
@@ -965,7 +971,7 @@ async def test_sql_query_count_bounded_between_one_and_hundred_rows(factory_clie
     # which repository, the decisions and the holds, in as many queries for one row as for a hundred (#2709). So are the
     # two reads for #2707: the unfinished items with their marks, and what each campaign selects.
     assert measured[1] == measured[0] + 4
-    assert measured[1] <= 23
+    assert measured[1] <= 25  # sign-in adds the caller's session and the repository scopes
     record_property("query_counts_one_hundred", measured)
 
 
