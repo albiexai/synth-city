@@ -19,8 +19,8 @@ export type ChainLayout = {
   /** In reading order: by column, then from the top. */
   stations: (Point & { station: ChainStation })[];
   outside: (Point & { outside: ChainOutside })[];
-  /** ``from`` is the number of an issue, or the id of an outside blocker. */
-  lines: { link: string; from: number | string; to: number; d: string; longest: boolean }[];
+  /** ``from`` is the number of an issue, or the id of an outside blocker. ``passed`` counts folded issues on a line. */
+  lines: { link: string; from: number | string; to: number; d: string; longest: boolean; passed: number; mid: Point }[];
   /** The left side of the first column with an issue that is not delivered; 0 when there is none or it is the first. */
   start: number;
 };
@@ -28,30 +28,62 @@ export type ChainLayout = {
 /** A line between two stations. A long one runs between two rows, so that it never passes behind a station. */
 function path(from: Point, to: Point, width: number) {
   const x1 = from.x + width, y1 = from.y + STATION.height / 2, x2 = to.x - 3, y2 = to.y + STATION.height / 2;
+  const middle = (x1 + x2) / 2;
   if (x2 - x1 < COLUMN) {
-    const middle = (x1 + x2) / 2;
-    return `M${x1} ${y1}C${middle} ${y1} ${middle} ${y2} ${x2} ${y2}`;
+    return { d: `M${x1} ${y1}C${middle} ${y1} ${middle} ${y2} ${x2} ${y2}`, mid: { x: middle, y: (y1 + y2) / 2 } };
   }
   const gap = from.y + STATION.height + (ROW - STATION.height) / 2, g = COLUMN - STATION.width;
-  return `M${x1} ${y1}C${x1 + g / 2} ${y1} ${x1 + g / 3} ${gap} ${x1 + g} ${gap}`
-    + `L${x2 - g} ${gap}C${x2 - g / 3} ${gap} ${x2 - g / 2} ${y2} ${x2} ${y2}`;
+  return {
+    d: `M${x1} ${y1}C${x1 + g / 2} ${y1} ${x1 + g / 3} ${gap} ${x1 + g} ${gap}`
+      + `L${x2 - g} ${gap}C${x2 - g / 3} ${gap} ${x2 - g / 2} ${y2} ${x2} ${y2}`,
+    mid: { x: middle, y: gap },
+  };
 }
 
-export function layoutChain(data: CampaignChainResponse): ChainLayout {
+/** The links between the stations that show. A folded issue passes its links on; a line counts those that it passes. */
+function through(links: CampaignChainResponse["links"], shown: (number: number) => boolean) {
+  const found = new Map<string, CampaignChainResponse["links"][number] & { passed: number }>();
+  for (const link of links.filter((each) => shown(each.to))) {
+    const todo = [{ ...link, passed: 0 }];
+    const seen = new Set<string>();
+    for (const each of todo) {  // the list grows while it is read, the nearest issues first
+      if (shown(each.from)) {
+        const key = `${each.from}-${each.to}`;
+        if (!found.has(key) || (each.longest && !found.get(key)!.longest)) found.set(key, each);
+        continue;
+      }
+      for (const before of links.filter((other) => other.to === each.from)) {
+        const longest = each.longest && before.longest;  // thick only when each step is thick
+        if (seen.has(`${before.from}:${longest}`)) continue;
+        seen.add(`${before.from}:${longest}`);
+        todo.push({ from: before.from, to: each.to, longest, passed: each.passed + 1 });
+      }
+    }
+  }
+  return [...found.values()];
+}
+
+export function layoutChain(data: CampaignChainResponse, folded = false): ChainLayout {
+  const visible = data.stations.filter((station) => !folded || !station.states.includes("delivered"));
+  // Empty columns and rows close up.
+  const used = [...new Set(visible.map((station) => station.column))].sort((a, b) => a - b);
   const left = data.outside.length ? OUTSIDE_COLUMN : EDGE;
   const lanes: ChainLayout["lanes"] = [];
   const at = new Map<number, Point>();
   let height = 0;
   for (const name of data.lanes) {
-    const members = data.stations.filter((station) => station.lane === name);
+    const members = visible.filter((station) => station.lane === name).sort((a, b) => a.row - b.row);
+    const rows = new Map<number, number>();  // of each column, the rows that are taken
     for (const station of members) {
-      at.set(station.issue_number, { x: left + station.column * COLUMN, y: height + LANE_HEAD + station.row * ROW });
+      const column = used.indexOf(station.column), row = rows.get(column) ?? 0;
+      rows.set(column, row + 1);
+      at.set(station.issue_number, { x: left + column * COLUMN, y: height + LANE_HEAD + row * ROW });
     }
-    const size = LANE_HEAD + ROW * (1 + Math.max(0, ...members.map((station) => station.row)));
+    const size = LANE_HEAD + ROW * Math.max(1, ...rows.values());
     lanes.push({ name, top: height, height: size });
     height += size;
   }
-  const stations = data.stations
+  const stations = visible
     .flatMap((station) => {
       const point = at.get(station.issue_number);
       return point ? [{ station, ...point }] : [];
@@ -68,29 +100,26 @@ export function layoutChain(data: CampaignChainResponse): ChainLayout {
   });
 
   const lines: ChainLayout["lines"] = [];
-  for (const link of data.links) {
-    const from = at.get(link.from), to = at.get(link.to);
-    if (from && to) lines.push({
-      link: `${link.from}-${link.to}`, from: link.from, to: link.to, d: path(from, to, STATION.width), longest: link.longest });
+  for (const link of through(data.links, (number) => at.has(number))) {
+    lines.push({ link: `${link.from}-${link.to}`, ...link, ...path(at.get(link.from)!, at.get(link.to)!, STATION.width) });
   }
   for (const each of outside) {
     for (const number of each.outside.holds) {
       const to = at.get(number);
-      if (to) lines.push({
-        link: `${each.outside.id}-${number}`, from: each.outside.id, to: number, d: path(each, to, OUTSIDE_WIDTH), longest: false });
+      if (to) lines.push({ link: `${each.outside.id}-${number}`, from: each.outside.id, to: number, longest: false,
+        passed: 0, ...path(each, to, OUTSIDE_WIDTH) });
     }
   }
 
-  const columns = Math.max(0, ...stations.map(({ station }) => station.column + 1));
   const unfinished = stations.find(({ station }) => !station.states.includes("delivered"));
   return {
-    width: left + columns * COLUMN,
+    width: left + used.length * COLUMN,
     height: Math.max(height, free - LANE_HEAD),
     lanes,
     stations,
     outside,
     lines,
-    start: unfinished && unfinished.station.column > 0 ? unfinished.x : 0,
+    start: unfinished && unfinished.x > left ? unfinished.x : 0,
   };
 }
 

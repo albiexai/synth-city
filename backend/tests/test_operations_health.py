@@ -991,6 +991,7 @@ SUPERVISOR_SEES = {
     "installation_check_failed": False,
     "item_skipped": True,
     "poll_rolled_back": True,
+    "ready_list_unreadable": True,
     "recovery_merge_parent_mismatch": False,
     "repository_renamed": True,
     "supervisor_notice_uncovered": False,

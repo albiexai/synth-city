@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Literal
 
-from sqlalchemy import ColumnElement, exists, func, select
+from sqlalchemy import ColumnElement, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import AgentTeamPreset, GithubWorkItem, TeamGithubScope
@@ -26,12 +26,26 @@ _NOTES = {
 }
 
 
+def _updated_at(issue: Mapping) -> datetime:
+    return datetime.fromisoformat(issue["updated_at"]).astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def written_since(read_started_at: datetime) -> ColumnElement[bool]:
+    """A faster poll can have written the item after this reading began.
+
+    GitHub's times have one second. For an issue with the same time, such an item is the newer one.
+    """
+    item = GithubWorkItem
+    # A held item that did not change keeps its `updated_at`, but not the time of its check.
+    return or_(item.updated_at >= read_started_at,
+               func.coalesce(item.dependency_checked_at, item.updated_at) >= read_started_at)
+
+
 def _still_as_read(scope: TeamGithubScope, issue: Mapping) -> Sequence[ColumnElement[bool]]:
     """The reading is not older than the item, and the scope still names the repository of the issue."""
-    updated_at = datetime.fromisoformat(issue["updated_at"]).astimezone(timezone.utc).replace(tzinfo=None)
     owner, name = issue["repository_url"].lower().split("/")[-2:]
     return (
-        GithubWorkItem.github_updated_at <= updated_at,
+        GithubWorkItem.github_updated_at <= _updated_at(issue),
         exists().where(TeamGithubScope.id == scope.id, func.lower(TeamGithubScope.repo_owner) == owner,
                        func.lower(TeamGithubScope.repo_name) == name),
     )
@@ -60,8 +74,9 @@ async def withdraw_unstarted(
             scope_id=scope.id, item_id=reservation.item_id, action_outcome="applied", sanitized_reason=reason,
             before_values={"dispatch_status": "pending"}, after_values={"dispatch_status": "cancelled"})
 
+    newer = or_(GithubWorkItem.github_updated_at < _updated_at(issue), ~written_since(observed_at))
     withdrawn = await release_unstarted(
-        db, scope, reservation, audit=record, only_if=_still_as_read(scope, issue),
+        db, scope, reservation, audit=record, only_if=(*_still_as_read(scope, issue), newer),
         then=dict(dispatch_status="cancelled", pending_reason=None, status_note=_NOTES[reason],
                   milestone_replaced_at=now))
     await db.commit()  # a refused release reads its rows again, and the caller can ask GitHub next

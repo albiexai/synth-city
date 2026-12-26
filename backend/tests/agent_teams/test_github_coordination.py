@@ -20,6 +20,7 @@ from app.services.github_coordination_service import (
     CoordinationError, external_hold_code, github_coordination_service as service, hold_code,
 )
 from app.services.github_dispatch_service import github_dispatch_service
+from tests.agent_teams.ready_round import dispatch_ready
 from tests.agent_teams.test_github_verification_service import _database
 
 
@@ -149,9 +150,9 @@ async def test_leader_admission_dispatches_independent_work_preserving_review_it
     monkeypatch.setattr(github_workspace_service, "_runner", AsyncMock(return_value=(0, "")))
     team.client.list_repo_labels = AsyncMock(return_value=[team.scope.dispatch_label, "area:backend"])
     slots = list((await db.scalars(select(AgentTeamSlot).where(AgentTeamSlot.preset_id == team.preset.id))).all())
-    await github_dispatch_service.dispatch_pending(db, team.scope, slots, client=team.client,
+    await dispatch_ready(db, team.scope, slots, client=team.client,
         launcher=AsyncMock(return_value=SimpleNamespace(launch_id=99)),
-        issue_labels_by_number={8: [team.scope.dispatch_label, "area:backend"]})
+        labels={8: [team.scope.dispatch_label, "area:backend"]})
     await db.refresh(independent); await db.refresh(team.lease); await db.refresh(team.item); await db.refresh(team.approval)
     assert independent.dispatch_status == "dispatched", (independent.pending_reason, independent.status_note)
     assert independent.owner_slot_id == owner.id

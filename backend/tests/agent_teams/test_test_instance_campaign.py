@@ -349,10 +349,12 @@ def test_seed_keeps_live_and_deleted_duplicate_teams_and_quiet_idle(tmp_path):
         history = conn.execute("SELECT context_snapshot FROM factory_audit_events WHERE event_kind = 'team_delete'").fetchall()
         assert any(json.loads(row[0])["original_team_id"] == 3
                    and json.loads(row[0])["team_display_name"] == "Retired crew" for row in history)
-        assert conn.execute("SELECT count(*) FROM github_work_items").fetchone()[0] == 5
+        assert conn.execute("SELECT count(*) FROM github_work_items").fetchone()[0] == 6
         assert conn.execute("SELECT backlog_milestone FROM agent_team_presets WHERE id = 2").fetchone()[0] is None
         assert conn.execute("SELECT enabled FROM team_github_scopes WHERE id = 2").fetchone()[0] == 0
         assert conn.execute("SELECT backlog_milestone FROM agent_team_presets WHERE id = 4").fetchone()[0] == "Retired site 1.0"
     data = json.loads((root / "campaign-backlog.json").read_text())
     assert [(row["repo"], row["available"]) for row in data["repositories"]] == [
-        ("retired-site", True), ("sample-app", False)]
+        ("retired-site", True), ("sample-app", False), ("chain-shop", True), ("chain-docs", True)]
+    chain = data["repositories"][2]["issues"]
+    assert sum(1 for issue in chain if "milestone" in issue) == 60  # #3154: the two others hold from outside

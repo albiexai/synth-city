@@ -20,7 +20,6 @@ from app.models.database import (
 from app.services import dependency_gate
 from app.services.dependency_gate import GateRound
 from app.services.dependency_rules import BaseTarget, from_json
-from app.services.github_client import GithubClientResponseError
 from app.services.github_dispatch_scheduler import GithubDispatchScheduler
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_rate_limit_service import GithubRateLimited
@@ -373,7 +372,4 @@ async def test_issue_without_its_text_or_address_is_not_admitted(team, field, va
     team.github.listed = {1: []}
     team.github.changes[1][field] = value
 
-    with pytest.raises(GithubClientResponseError):
-        await team.poll()
-
-    assert await team.seen() == {}
+    assert await team.poll() == {} and team.stages == STAGES
