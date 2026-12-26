@@ -44,9 +44,12 @@ func campaignPageScreen(t *testing.T, w, h int) screen {
 		age   time.Duration
 		title string
 	}{{39 * time.Minute, "[DP-D7c] Release an unstarted reservation in one step"}, {49 * time.Minute, "PostgreSQL: starting a campaign fails, because an old row is locked"},
-		{time.Hour, "[DP-C2a] One job reads campaigns, and today's page shows them"}} {
-		row.Delivered = append(row.Delivered, factory.Delivery{Title: d.title, At: now.Add(-d.age)})
+		{time.Hour, "[DP-C2a] One job reads campaigns, and today's page shows them"}, {time.Hour, "[DP-D15a] One projection that knows its reader"},
+		{time.Hour, "[SI-A3] The locality rule on every request"}, {2 * time.Hour, "[CV-R11] Hide Supervisor conversations from Sessions"},
+		{2 * time.Hour, "Mail: a lost reply to the first registration leaves a member unbound"}, {3 * time.Hour, "[SI-A2] Session method and remembered sessions"}} {
+		row.Delivered = append(row.Delivered, factory.Delivery{Number: int64(2696 - 7*len(row.Delivered)), Title: d.title, At: now.Add(-d.age)})
 	}
+	row.PerHour = []int{1, 1, 2, 2, 0, 3, 4, 4, 3, 2, 3, 2}
 	row.NotStarted = []factory.AreaCount{{Area: "v47-core", Count: 72}, {Area: "v47-general", Count: 37}, {Area: "Other", Count: 23}}
 	work := []factory.Work{
 		item("B1", "changes_requested", 2633, 2858, "[SI-A5a] Terminals follow the session"),
@@ -193,7 +196,7 @@ func TestCampaignPageShowsTheLatestDeliveriesAndWhatIsNotStarted(t *testing.T) {
 	s := campaignPageScreen(t, 120, 36)
 	s.campaigns.rows[0].Delivered[1].At = time.Time{} // no merge time
 	v := render(s)
-	assertText(t, v, []string{"Just delivered", " 39 min  ✓ [DP-D7c]", "         ✓ PostgreSQL", "    1 h  ✓ [DP-C2a]",
+	assertText(t, v, []string{"Just delivered", " 39 min  ✓ #2696  [DP-D7c]", "         ✓ #2689  PostgreSQL", "    1 h  ✓ #2682  [DP-C2a]", "[SI-A2] Session",
 		"Not started · 132", "core     72  ██", "general  37  ██", "Other    23  ██"}, []string{"old backlog", "0 s"})
 	var bars []int
 	for line := range strings.SplitSeq(v, "\n") {
@@ -206,6 +209,10 @@ func TestCampaignPageShowsTheLatestDeliveriesAndWhatIsNotStarted(t *testing.T) {
 	}
 	s.campaigns.rows[0].BacklogStale = true
 	assertText(t, render(s), []string{"From an old backlog reading."}, nil)
+	// A list that does not fit says how many are left out. An older answer has no number.
+	cut := campaignPageScreen(t, 120, 30)
+	cut.campaigns.rows[0].Delivered[0] = factory.Delivery{Title: "No\x1b[2J number"}
+	assertText(t, render(cut), []string{"✓ No number", "more"}, []string{"#0 ", "\x1b[2J", "[SI-A2]"})
 	// An answer without these fields has no pane. An empty list is known to be empty.
 	s.campaigns.rows[0].Delivered, s.campaigns.rows[0].NotStarted = nil, nil
 	assertText(t, render(s), []string{"┏ ▶ Under way"}, []string{"Just delivered", "Not started"})
@@ -214,6 +221,12 @@ func TestCampaignPageShowsTheLatestDeliveriesAndWhatIsNotStarted(t *testing.T) {
 	// The controller also sends an empty list when it cannot know the deliveries.
 	s.campaigns.rows[0].BacklogKnown = false
 	assertText(t, render(s), []string{"Just delivered", "No known delivery: the backlog is unknown."}, []string{"Nothing is delivered yet."})
+}
+
+// short has three deliveries and no chart, so that each pane can have room.
+func short(s screen) screen {
+	s.campaigns.rows[0].Delivered, s.campaigns.rows[0].PerHour = s.campaigns.rows[0].Delivered[:3], nil
+	return s
 }
 
 // Needs you comes first, then Progress, Under way, Next, Just delivered and Not started.
@@ -230,10 +243,10 @@ func TestCampaignPageGivesRoomInTheOrderOfImportance(t *testing.T) {
 		{80, 44, []string{"Just delivered", "Not started ·"}, nil},
 		{120, 22, []string{"Under way", "Next · 11"}, []string{"Just delivered"}},
 	} {
-		assertText(t, render(needing(campaignPageScreen(t, tc.w, tc.h))), tc.want, tc.avoid)
+		assertText(t, render(needing(short(campaignPageScreen(t, tc.w, tc.h)))), tc.want, tc.avoid)
 	}
 	// Below Needs you, Progress and the pane titles keep their order.
-	v := render(needing(campaignPageScreen(t, 80, 50)))
+	v := render(needing(short(campaignPageScreen(t, 80, 50))))
 	at := -1
 	for _, title := range []string{"┏ ▶ Needs you", "╭ Progress", "╭ Under way", "╭ Next", "╭ Just delivered", "╭ Not started"} {
 		next := strings.Index(v, title)
@@ -298,7 +311,7 @@ func TestCampaignPageCutsListsAndKeepsTheOrderOfImportance(t *testing.T) {
 		{80, 11, 5, []string{"Progress"}, []string{"Under way", "Next"}}, // two rows are too few for a pane
 		{120, 16, 5, []string{"#2633", "Changes asked in review", "#2632", "Checks running", "+ 3 more", "+ 7 more"}, []string{"#2680"}},
 	} {
-		s := campaignPageScreen(t, tc.w, tc.h)
+		s := short(campaignPageScreen(t, tc.w, tc.h))
 		s.campaigns.workTotal = tc.total
 		v := render(s)
 		for _, text := range tc.want {
@@ -383,6 +396,31 @@ func TestCampaignPageFinishDayCountsDeliveriesSinceStart(t *testing.T) {
 			t.Errorf("%d since the start: want %q and 27 of 175:\n%s", since, want, v)
 		}
 	}
+}
+
+func TestCampaignPageShowsTheDeliveriesOfEachHour(t *testing.T) {
+	for _, tc := range []struct {
+		counts  []int
+		atLeast bool
+		want    string
+	}{
+		{[]int{0, 1, 4, 8}, false, "▁▂▅█   about 3 an hour"},
+		{[]int{0, 0, 1}, false, "▁▁█   less than 1 an hour"},
+		{[]int{0, 0}, false, "▁▁   none in the last 2 hours"},
+		{[]int{0}, false, "▁   none in the last hour"},
+		{[]int{2, 3}, true, "▆█   at least 2 an hour"},
+		{[]int{0, 1}, true, "▁█   some delivery times are unknown"},
+	} {
+		s := campaignPageScreen(t, 120, 36)
+		s.campaigns.rows[0].PerHour, s.campaigns.rows[0].PerHourAtLeast = tc.counts, tc.atLeast
+		assertText(t, render(s), []string{"Delivered per hour  " + tc.want, "17 closed without delivery"}, nil)
+	}
+	// A narrow pane has the short name, so that the line stays whole.
+	assertText(t, render(campaignPageScreen(t, 48, 40)), []string{"Per hour  ▃▃▅▅▁▇██▇▅▇▅   about 2 an hour"}, []string{"Delivered per"})
+	// A 4.6 answer has no counts: the line has only the closed count.
+	s := campaignPageScreen(t, 120, 36)
+	s.campaigns.rows[0].PerHour = nil
+	assertText(t, render(s), []string{"│ 17 closed without delivery, not counted"}, []string{"per hour", "an hour", "▁"})
 }
 
 // The approved picture has no held items, so their line has its own golden.
