@@ -92,6 +92,22 @@ func Save(dir string, settings Settings, token string) error {
 	return writeFile(tokenFile, []byte(token), 0o600)
 }
 
+// made are the files that the connector and its database make. The lock file
+// stays: see Lock.
+var made = []string{"config.json", "token", "session.db", "session.db-journal", "connector.db", "connector.db-journal"}
+
+// Remove deletes the connector's files from a state folder, by name. It follows
+// no link and leaves every other file.
+func Remove(dir string) error {
+	var failed []error
+	for _, name := range made {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			failed = append(failed, err)
+		}
+	}
+	return errors.Join(failed...)
+}
+
 // ErrLocked says that another process holds the lock of the state folder.
 var ErrLocked = errors.New("another synth-whatsapp uses this state folder; stop the service first")
 
