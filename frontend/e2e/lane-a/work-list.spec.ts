@@ -157,6 +157,30 @@ test('@active scoped Work shows untracked issues and counts in All and Active', 
   await expect(group).toHaveCount(0)
 })
 
+// #2710 on the seed's "Chain crew" (seed_chain), without prepared answers: #139 waits for two issues. There are two
+// problems: #159 and #160 wait for each other, and the merge of #116, for which #121 waits, cannot be read.
+test('@active the reasons of the real controller lead from the Overview to the filtered Work page', async ({ page }) => {
+  const github = 'https://github.com/example-org/chain-shop/issues/'
+  const issue = (number: number) =>
+    page.getByRole('region', { name: 'Not started' }).getByRole('listitem')
+      .filter({ has: page.getByRole('link', { name: new RegExp(`^#${number} `) }) }) // its title
+  await page.goto('/?team_id=6')
+  const needs = page.getByRole('heading', { name: /^Needs you/ }).locator('xpath=ancestor::section[1]').getByRole('listitem')
+  await expect(needs).toContainText(['#159 and #160 wait for each other', 'The merge of #116 cannot be proven'])
+  await expect(needs.first().getByRole('link')).toHaveAttribute('href', github + 159)
+
+  await page.goto('/work?team_id=6')
+  await expect(issue(139)).toContainText('Waiting for #134 and #91')
+  await expect(issue(139).getByRole('link', { name: '#91', exact: true })).toHaveAttribute('href', github + 91)
+  await expect(issue(139)).not.toContainText('Ready for intake')
+
+  await page.goto('/work?team_id=6&campaign_id=all&category=all&dependency=true') // the link of "And N more"
+  await expect(issue(159)).toContainText('#159 and #160 wait for each other')
+  await expect(issue(160)).toHaveCount(1)
+  await expect(issue(121)).toContainText('The merge of #116 cannot be proven')
+  await expect(page.getByRole('region', { name: 'Not started' }).getByRole('listitem')).toHaveCount(3) // open work is no problem
+})
+
 // #2710: a not-started issue has no details page, so its other blockers open in place.
 for (const theme of ['light', 'dark'] as Theme[]) {
   test(`@active the blockers of waiting work open by keyboard and fit at 1440 and 390 px in ${theme}`, async ({ page }) => {
