@@ -15,23 +15,20 @@ from sqlalchemy import select
 from starlette.websockets import WebSocketDisconnect
 
 from app.config import settings
-from app.database import get_db
 from app.main import app
 from app.api.v1.agent_bridge import router as agent_bridge
 from app.api.v1.cc_bridge import router as cc_bridge
 from app.models.database import (
-    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryUser, MailAgentSession, MailTeamMember, TeamDirector, UserSession,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryUser, TeamDirector, UserSession,
 )
 from app.services import access_revocation, user_sessions
 from app.services.agent_bridge import discovery, spawn, terminal_access
-from app.services.user_sessions import signin_enabled
-from app.services.agent_mail_service import agent_mail_service
 from app.services.cc_bridge.pty_relay import PtyRelay
 from app.services.bridge_terminal_tokens import TicketPrincipal
 from app.utils import peer_process
+from tests.auth_clients import admin, agent, director, gated_app, member
 from tests.users.test_team_directors_api import seed_directed_team
-from tests.users.test_users_api import OPERATOR, acting_as, refusal, seed_user
-from tests.users.test_users_api import user_client as user_client, user_store as user_store
+from tests.users.test_users_api import OPERATOR, refusal, seed_user, user_store as user_store
 from tests.users.test_user_sessions import USER_SESSION, issue_session, signin_config as signin_config
 
 
@@ -39,27 +36,57 @@ from tests.users.test_user_sessions import USER_SESSION, issue_session, signin_c
 def terminal_grants(monkeypatch, user_store):
     monkeypatch.setattr(settings, "operator_token", "test-operator-secret")
     monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: "deck")
-
-    async def isolated_db():
-        async with user_store.begin() as db:
-            yield db
-
-    monkeypatch.setitem(app.dependency_overrides, get_db, isolated_db)
     agent_bridge._terminal_tokens._tokens.clear()
     cc_bridge._terminal_tokens._tokens.clear()
-    yield
+    with gated_app(user_store):
+        yield
     agent_bridge._terminal_tokens._tokens.clear()
     cc_bridge._terminal_tokens._tokens.clear()
 
 
-async def _issue(namespace: str, *, target: str = "deck:0.0", purpose: str = "readonly", headers=None):
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.get(
-            f"/api/v1/{namespace}/token",
-            params={"target": target, "purpose": purpose},
-            headers=headers,
-        )
+@pytest_asyncio.fixture
+async def pane(user_store, discovered, monkeypatch):
+    """The discovered pane deck:0.0, bound to a slot of the watched team, with sign-in required."""
+    world = WatchWorld(user_store, monkeypatch, discovered)
+    await world.bind()
+    return world
+
+
+@pytest_asyncio.fixture
+async def director_client(pane, user_store):
+    """Directs the team of the pane: the least caller who may watch it."""
+    async with user_store() as db, director(app, db, pane.team_id) as caller:
+        yield caller
+
+
+@pytest_asyncio.fixture
+async def member_client(user_store):
+    async with user_store() as db, member(app, db) as caller:
+        yield caller
+
+
+@pytest_asyncio.fixture
+async def admin_client(user_store):
+    """The least caller who may type into a pane, attach a file to it or end it."""
+    async with user_store() as db, admin(app, db) as caller:
+        yield caller
+
+
+async def _get(path: str, params=None, *, caller=None, headers=None):
+    if caller is not None:
+        return await caller.get(path, params=params, headers=headers)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as nobody:
+        return await nobody.get(path, params=params, headers=headers)
+
+
+async def _issue(namespace: str, *, target: str = "deck:0.0", purpose: str = "readonly", caller=None, headers=None):
+    return await _get(f"/api/v1/{namespace}/token", {"target": target, "purpose": purpose}, caller=caller, headers=headers)
+
+
+async def _token(namespace: str, caller, **request) -> str:
+    issued = await _issue(namespace, caller=caller, **request)
+    assert issued.status_code == 200
+    return issued.json()["token"]
 
 
 def _connect(namespace: str, target: str, token: str, mode: str):
@@ -70,102 +97,62 @@ def _connect(namespace: str, target: str, token: str, mode: str):
     )
 
 
+def _refused(namespace: str, target: str, token: str, mode: str) -> int:
+    """The close code of a refused terminal. With sign-in required, the handshake is accepted first."""
+    with pytest.raises(WebSocketDisconnect) as refused, _connect(namespace, target, token, mode) as websocket:
+        websocket.receive_bytes()
+    return refused.value.code
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_interactive_token_requires_operator_and_binds_websocket(namespace, monkeypatch):
+async def test_interactive_token_requires_admin_and_binds_websocket(namespace, pane, admin_client, monkeypatch):
     for headers in (None, {"X-Synth-City-Session-Token": "agent-token"}, {"X-Synth-City-Operator-Token": "wrong"}):
         refused = await _issue(namespace, purpose="interactive", headers=headers)
         assert refused.status_code == 401
         assert "token" not in refused.json()
 
-    wrong_mode = await _issue(
-        namespace,
-        purpose="interactive",
-        headers={"X-Synth-City-Operator-Token": "test-operator-secret"},
-    )
-    with pytest.raises(WebSocketDisconnect) as refused:
-        with _connect(namespace, "deck:0.0", wrong_mode.json()["token"], "readonly"):
-            pass
-    assert refused.value.code == 4401
+    relays = _record_relays(monkeypatch)
+    assert _refused(namespace, "deck:0.0", await _token(namespace, admin_client, purpose="interactive"), "readonly") == 4401
+    assert relays == []
 
-    observed = []
-
-    async def fake_run(self, websocket, *, subprotocol=None):
-        observed.append((self.target, self.read_only))
-        await websocket.accept(subprotocol=subprotocol)
-        await websocket.close()
-
-    monkeypatch.setattr(PtyRelay, "run", fake_run)
-    granted = await _issue(
-        namespace,
-        purpose="interactive",
-        headers={"X-Synth-City-Operator-Token": "test-operator-secret"},
-    )
+    granted = await _issue(namespace, purpose="interactive", caller=admin_client)
     assert granted.status_code == 200
     assert granted.headers["cache-control"] == "no-store"
     with _connect(namespace, "deck:0.0", granted.json()["token"], "interactive") as websocket:
         assert websocket.accepted_subprotocol == f"deck-terminal.{granted.json()['token']}"
-    assert observed == [("deck:0.0", False)]
+    assert relays == [("deck:0.0", False, "%3")]
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_team_director_needs_admin_for_interactive_ticket(namespace, user_client, user_store, monkeypatch):
-    mail_token = "synthetic-terminal-mail-token"
-    async with user_store.begin() as db:
-        director = await seed_user(db, "terminal-director")
-        admin = await seed_user(db, "terminal-admin", "admin")
-        watcher = await seed_user(db, "terminal-member")
-        team = await seed_directed_team(db, director)
-        db.add(AgentPaneBinding(preset_id=team.id, pane_pid=110, pane_proc_start="10", tmux_target="deck:0.0"))
-        member = MailTeamMember(identity_key="terminal-mail-fixture", display_name="Terminal Mail fixture",
-                                repo_id="fixture", repo_path="/fixture", repo_name="fixture")
-        db.add(member)
-        await db.flush()
-        db.add(MailAgentSession(member_id=member.id, source="mcp", session_key="terminal-mail-fixture",
-                                capability_token_hash=agent_mail_service.hash_capability_token(mail_token)))
-
-    path = f"/api/v1/{namespace}/token"
-    params = {"target": "deck:0.0", "purpose": "interactive"}
-    refused = await user_client.get(path, params=params, headers=acting_as(director.id))
+async def test_team_director_needs_admin_for_interactive_ticket(
+    namespace, pane, director_client, member_client, admin_client, user_store, monkeypatch,
+):
+    refused = await _issue(namespace, purpose="interactive", caller=director_client)
     assert refusal(refused) == (403, "admin_required")
     assert "token" not in refused.json()
-    assert (await user_client.get(path, params=params, headers=acting_as(admin.id))).status_code == 200
-    mail_headers = {**OPERATOR, "X-Synth-City-Session-Token": mail_token}
-    assert refusal(await user_client.get(path, params=params, headers=mail_headers)) == (
-        403, "director_action_not_via_mail",
-    )
-    relays = []
+    async with user_store() as db, agent(app, db, slot_id=pane.slot_id) as mate:
+        mail_token = {"X-Synth-City-Session-Token": mate.headers["X-Synth-City-Session-Token"]}
+        assert refusal(await _issue(namespace, purpose="interactive", caller=admin_client, headers=mail_token)) == (
+            403, "director_action_not_via_mail",
+        )
+    assert (await _issue(namespace, purpose="interactive", caller=admin_client)).status_code == 200
 
-    async def fake_run(self, websocket, *, subprotocol=None):
-        relays.append((self.target, self.read_only))
-        await websocket.accept(subprotocol=subprotocol)
-        await websocket.close()
-
-    monkeypatch.setattr(PtyRelay, "run", fake_run)
-    for viewer in (director, watcher):
-        watch = await user_client.get(path, params={"target": "deck:0.0"}, headers=acting_as(viewer.id))
-        assert watch.status_code == 200
-        token = watch.json()["token"]
-        with _connect(namespace, "deck:0.0", token, "readonly") as websocket:
-            assert websocket.accepted_subprotocol == f"deck-terminal.{token}"
-    assert relays == [("deck:0.0", True), ("deck:0.0", True)]
+    relays = _record_relays(monkeypatch)
+    token = await _token(namespace, director_client)
+    with _connect(namespace, "deck:0.0", token, "readonly") as websocket:
+        assert websocket.accepted_subprotocol == f"deck-terminal.{token}"
+    assert relays == [("deck:0.0", True, "%3")]
+    assert refusal(await _issue(namespace, caller=member_client)) == (403, "admin_required")
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_team_director_needs_admin_to_kill_session(namespace, user_client, user_store, monkeypatch):
-    async with user_store.begin() as db:
-        director = await seed_user(db, "kill-director")
-        admin = await seed_user(db, "kill-admin", "admin")
-        team = await seed_directed_team(db, director)
-        db.add(AgentPaneBinding(preset_id=team.id, pane_pid=110, pane_proc_start="10", tmux_target="deck:0.0"))
-
-    monkeypatch.setattr(peer_process, "_run_tmux", lambda *_: "$4\tdeck\t0.0\t%10\t110\t0\n")
-    monkeypatch.setattr(peer_process, "read_proc_stat", lambda pid: (1, "10") if pid == 110 else None)
+async def test_team_director_needs_admin_to_kill_session(namespace, director_client, admin_client, monkeypatch):
     monkeypatch.setattr(spawn, "_spawned_sessions", {})
     killed = []
 
@@ -176,9 +163,9 @@ async def test_team_director_needs_admin_to_kill_session(namespace, user_client,
 
     monkeypatch.setattr(spawn.subprocess, "run", fake_kill)
     path = f"/api/v1/{namespace}/sessions/deck"
-    assert refusal(await user_client.delete(path, headers=acting_as(director.id))) == (403, "admin_required")
+    assert refusal(await director_client.delete(path)) == (403, "admin_required")
     assert killed == []
-    accepted = await user_client.delete(path, headers=acting_as(admin.id))
+    accepted = await admin_client.delete(path)
     assert accepted.status_code == 200
     assert accepted.json() == {"killed": True}
     assert killed == ["deck"]
@@ -186,33 +173,23 @@ async def test_team_director_needs_admin_to_kill_session(namespace, user_client,
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_team_director_needs_admin_to_paste_attachment(user_client, user_store, monkeypatch):
+async def test_team_director_needs_admin_to_paste_attachment(director_client, admin_client, monkeypatch):
     target = "deck:0.0"
-    async with user_store.begin() as db:
-        director = await seed_user(db, "paste-director")
-        admin = await seed_user(db, "paste-admin", "admin")
-        team = await seed_directed_team(db, director)
-        db.add(AgentPaneBinding(preset_id=team.id, pane_pid=110, pane_proc_start="10", tmux_target=target))
-
-    monkeypatch.setattr(peer_process, "_run_tmux", lambda *_: "$4\tdeck\t0.0\t%10\t110\t0\n")
-    monkeypatch.setattr(peer_process, "read_proc_stat", lambda pid: (1, "10") if pid == 110 else None)
     paste = AsyncMock(return_value={"pasted": True, "submitted": True, "target": target})
     monkeypatch.setattr(agent_bridge.agent_bridge_attachment_service, "paste_attachment", paste)
 
-    async def paste_as(user, purpose="attachment"):
-        headers = acting_as(user.id)
-        grant = await user_client.get("/api/v1/agent-bridge/token", headers=headers,
-                                      params={"target": target, "purpose": purpose})
-        assert grant.status_code == 200
-        headers["X-Synth-City-Terminal-Token"] = grant.json()["token"]
-        return await user_client.post(f"/api/v1/agent-bridge/sessions/{target}/attachments/1/paste",
-                                      headers=headers, json={"submit": True})
+    async def paste_as(caller, purpose="attachment"):
+        # The Director gets no attachment ticket, so the admin's shows that the paste itself refuses them.
+        ticket = await _token("agent-bridge", admin_client, purpose=purpose)
+        return await caller.post(f"/api/v1/agent-bridge/sessions/{target}/attachments/1/paste",
+                                 headers={"X-Synth-City-Terminal-Token": ticket}, json={"submit": True})
 
-    assert refusal(await paste_as(director)) == (403, "admin_required")
-    assert (await paste_as(admin, "readonly")).status_code == 401
+    assert refusal(await _issue("agent-bridge", purpose="attachment", caller=director_client)) == (403, "admin_required")
+    assert refusal(await paste_as(director_client)) == (403, "admin_required")
+    assert (await paste_as(admin_client, "readonly")).status_code == 401
     paste.assert_not_awaited()
 
-    accepted = await paste_as(admin)
+    accepted = await paste_as(admin_client)
     assert accepted.status_code == 200
     assert accepted.json() == {"pasted": True, "submitted": True, "target": target}
     paste.assert_awaited_once()
@@ -249,50 +226,30 @@ def test_session_kill_cleans_worktree_only_after_success(monkeypatch, kill_retur
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_interactive_token_refuses_unconfigured_operator_and_missing_target(namespace, monkeypatch):
+async def test_interactive_token_refuses_unconfigured_operator_and_missing_target(namespace, member_client, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", "")
-    refused = await _issue(namespace, purpose="interactive", headers={"X-Synth-City-Operator-Token": ""})
-    assert refused.status_code == 503
-    assert "token" not in refused.json()
+    for key, code in (("", 401), ("any", 503)):
+        refused = await _issue(namespace, purpose="interactive", headers={"X-Synth-City-Operator-Token": key})
+        assert refused.status_code == code
+        assert "token" not in refused.json()
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        missing_target = await client.get(f"/api/v1/{namespace}/token", params={"purpose": "readonly"})
+    missing_target = await _get(f"/api/v1/{namespace}/token", {"purpose": "readonly"}, caller=member_client)
     assert missing_target.status_code == 422
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_readonly_grant_cannot_change_mode_target_or_replay(namespace, monkeypatch):
-    observed = []
+async def test_readonly_grant_cannot_change_mode_target_or_replay(namespace, director_client, monkeypatch):
+    relays = _record_relays(monkeypatch)
+    assert _refused(namespace, "deck:0.0", await _token(namespace, director_client), "interactive") == 4401
+    assert _refused(namespace, "other:0.0", await _token(namespace, director_client), "readonly") == 4401
 
-    async def fake_run(self, websocket, *, subprotocol=None):
-        observed.append((self.target, self.read_only))
-        await websocket.accept(subprotocol=subprotocol)
-        await websocket.close()
-
-    monkeypatch.setattr(PtyRelay, "run", fake_run)
-    token = (await _issue(namespace)).json()["token"]
-    with pytest.raises(WebSocketDisconnect) as refused:
-        with _connect(namespace, "deck:0.0", token, "interactive"):
-            pass
-    assert refused.value.code == 4401
-
-    token = (await _issue(namespace)).json()["token"]
-    with pytest.raises(WebSocketDisconnect) as refused:
-        with _connect(namespace, "other:0.0", token, "readonly"):
-            pass
-    assert refused.value.code == 4401
-
-    token = (await _issue(namespace)).json()["token"]
+    token = await _token(namespace, director_client)
     with _connect(namespace, "deck:0.0", token, "readonly") as websocket:
         assert websocket.accepted_subprotocol == f"deck-terminal.{token}"
-    with pytest.raises(WebSocketDisconnect) as refused:
-        with _connect(namespace, "deck:0.0", token, "readonly"):
-            pass
-    assert refused.value.code == 4401
-    assert observed == [("deck:0.0", True)]
+    assert _refused(namespace, "deck:0.0", token, "readonly") == 4401
+    assert relays == [("deck:0.0", True, "%3")]
 
 
 @pytest.mark.invariant
@@ -301,42 +258,31 @@ async def test_readonly_grant_cannot_change_mode_target_or_replay(namespace, mon
     ("agent-bridge", agent_bridge._terminal_tokens),
     ("cc-bridge", cc_bridge._terminal_tokens),
 ])
-async def test_expired_and_unknown_mode_grants_fail_closed(namespace, store):
-    token = (await _issue(namespace)).json()["token"]
+async def test_expired_and_unknown_mode_grants_fail_closed(namespace, store, director_client):
+    token = await _token(namespace, director_client)
     store._tokens[token] = replace(store._tokens[token], issued_at=store._tokens[token].issued_at - 31)
-    with pytest.raises(WebSocketDisconnect) as refused:
-        with _connect(namespace, "deck:0.0", token, "readonly"):
-            pass
-    assert refused.value.code == 4401
-
-    token = (await _issue(namespace)).json()["token"]
-    with pytest.raises(WebSocketDisconnect) as refused:
-        with _connect(namespace, "deck:0.0", token, "other"):
-            pass
-    assert refused.value.code == 4401
+    assert _refused(namespace, "deck:0.0", token, "readonly") == 4401
+    assert _refused(namespace, "deck:0.0", await _token(namespace, director_client), "other") == 4401
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_attachment_grant_cannot_be_used_for_terminal():
-    token = (await _issue("agent-bridge", purpose="attachment")).json()["token"]
-    with pytest.raises(WebSocketDisconnect) as refused:
-        with _connect("agent-bridge", "deck:0.0", token, "readonly"):
-            pass
-    assert refused.value.code == 4401
+async def test_attachment_grant_cannot_be_used_for_terminal(pane, admin_client):
+    token = await _token("agent-bridge", admin_client, purpose="attachment")
+    assert _refused("agent-bridge", "deck:0.0", token, "readonly") == 4401
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_query_token_and_missing_subprotocol_never_authorize_terminal(namespace):
-    token = (await _issue(namespace)).json()["token"]
+async def test_query_token_and_missing_subprotocol_never_authorize_terminal(namespace, director_client):
+    token = await _token(namespace, director_client)
     with pytest.raises(WebSocketDisconnect) as refused:
         with TestClient(app).websocket_connect(
             f"/api/v1/{namespace}/sessions/deck:0.0/terminal?mode=readonly&token={token}",
             headers={"host": "testserver"},
-        ):
-            pass
+        ) as websocket:
+            websocket.receive_bytes()
     assert refused.value.code == 4401
 
 
@@ -395,23 +341,22 @@ def preview_captures(monkeypatch):
 
 @pytest.fixture
 def fake_panes(monkeypatch, preview_captures):
-    """Discover one synthetic pane for the sign-in-off preview tests."""
+    """Discover one synthetic pane. The previews below ask as an admin: any other caller is also refused a pane that
+    is not their team's, so only an admin shows that discovery itself refuses the target."""
     monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: [{"tmux_target": "deck:0.0", "pane_id": "%3"}])
     return preview_captures
 
 
-async def _preview(namespace: str, target: str, *, headers=None):
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.get(f"/api/v1/{namespace}/sessions/{quote(target, safe='')}/preview", headers=headers)
+async def _preview(namespace: str, target: str, *, caller=None, headers=None):
+    return await _get(f"/api/v1/{namespace}/sessions/{quote(target, safe='')}/preview", caller=caller, headers=headers)
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_preview_refuses_undiscovered_target(namespace, fake_panes):
+async def test_preview_refuses_undiscovered_target(namespace, fake_panes, admin_client):
     # A pane that exists on the tmux server (a shell, another user's session) but is not a discovered agent pane.
-    response = await _preview(namespace, "private:1.0")
+    response = await _preview(namespace, "private:1.0", caller=admin_client)
     assert (response.status_code, response.json()["detail"]) == (404, "session_not_found")
     assert fake_panes == []
 
@@ -420,9 +365,9 @@ async def test_preview_refuses_undiscovered_target(namespace, fake_panes):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
 @pytest.mark.parametrize("record", [{"tmux_target": "deck:0.0"}, {"tmux_target": "deck:0.0", "pane_id": ""}])
-async def test_preview_refuses_discovered_target_without_pane_id(namespace, record, fake_panes, monkeypatch):
+async def test_preview_refuses_discovered_target_without_pane_id(namespace, record, fake_panes, admin_client, monkeypatch):
     monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: [record])
-    response = await _preview(namespace, "deck:0.0")
+    response = await _preview(namespace, "deck:0.0", caller=admin_client)
     assert (response.status_code, response.json()["detail"]) == (404, "session_not_found")
     assert fake_panes == []
 
@@ -431,14 +376,14 @@ async def test_preview_refuses_discovered_target_without_pane_id(namespace, reco
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
 @pytest.mark.parametrize("target", ["deck", "deck:0", "deck:0.0.1", "deck:0.0:1", "deck:0.0 ", "%3"])
-async def test_preview_target_suffix_refused(namespace, target, fake_panes):
+async def test_preview_target_suffix_refused(namespace, target, fake_panes, admin_client):
     # Only the exact discovered target: tmux would resolve each of these forms to some pane.
-    response = await _preview(namespace, target)
+    response = await _preview(namespace, target, caller=admin_client)
     assert (response.status_code, response.json()["detail"]) == (404, "session_not_found")
     assert fake_panes == []
 
 
-# #2191: with sign-in on, terminal tickets and every attach are limited to discovered agent sessions.
+# #2191: terminal tickets and every attach are limited to discovered agent sessions.
 @pytest.fixture
 def discovered(monkeypatch):
     sessions = [{"tmux_target": "deck:0.0", "pane_id": "%3", "pid": "4242"}]
@@ -465,7 +410,6 @@ BRIDGE_STORES = [("agent-bridge", agent_bridge._terminal_tokens), ("cc-bridge", 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace,store", BRIDGE_STORES)
 async def test_readonly_ticket_refuses_undiscovered_target(namespace, store, signin_config, discovered):
-    assert signin_enabled()
     response = await _issue(namespace, target="private:1.0", headers=OPERATOR)
     assert refusal(response) == (404, "session_not_found")
     assert store._tokens == {}
