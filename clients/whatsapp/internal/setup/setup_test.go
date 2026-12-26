@@ -49,7 +49,10 @@ func (p *phone) Linked() bool {
 func (p *phone) State() wa.State          { return p.state }
 func (p *phone) Changes() <-chan struct{} { return nil }
 func (p *phone) Disconnect()              {}
-func (p *phone) Close() error             { p.closed, p.closedLinked = true, p.Linked(); return nil }
+func (p *phone) Logout(context.Context) error {
+	return errors.New("setup does not log out")
+}
+func (p *phone) Close() error { p.closed, p.closedLinked = true, p.Linked(); return nil }
 
 func (p *phone) Connect(ctx context.Context) error {
 	p.state = p.becomes
