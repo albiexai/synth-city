@@ -258,6 +258,7 @@
   "GET /api/v1/factory/audit-events": "read=user",
   "GET /api/v1/factory/campaigns": "read=user supervisor=filter",
   "GET /api/v1/factory/campaigns/{campaign_id}/bottlenecks": "read=user supervisor=campaign:campaign_id",
+  "GET /api/v1/factory/campaigns/{campaign_id}/chain": "read=user supervisor=campaign:campaign_id",
   "GET /api/v1/factory/campaigns/{campaign_id}/health": "read=user supervisor=campaign:campaign_id",
   "GET /api/v1/factory/campaigns/{campaign_id}/snapshot": "read=user supervisor=campaign:campaign_id",
   "GET /api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}": "read=user",

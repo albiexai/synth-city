@@ -8,7 +8,7 @@ The access column describes v4.5. With sign-in configured, send the user session
 
 | Class | Route | Access | Behavior |
 | --- | --- | --- | --- |
-| Safe observation | GET `/api/v1/factory/overview`, `/api/v1/factory/work-items`, `/api/v1/factory/work-items/{item_id}`, `/api/v1/factory/milestone-states`, `/api/v1/factory/repositories`, `/api/v1/factory/repositories/{scope_id}`, `/api/v1/factory/campaigns`, `/api/v1/factory/campaigns/{campaign_id}/bottlenecks`, `/api/v1/factory/campaigns/{campaign_id}/health`, `/api/v1/factory/campaigns/{campaign_id}/snapshot`, `/api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` | User read authority with sign-in on | Reads local records, cached campaign snapshots and a bounded scheduler observation. Shared reads partition their cache by verified visibility and support `ETag` / `If-None-Match` (`304`) |
+| Safe observation | GET `/api/v1/factory/overview`, `/api/v1/factory/work-items`, `/api/v1/factory/work-items/{item_id}`, `/api/v1/factory/milestone-states`, `/api/v1/factory/repositories`, `/api/v1/factory/repositories/{scope_id}`, `/api/v1/factory/campaigns`, `/api/v1/factory/campaigns/{campaign_id}/bottlenecks`, `/api/v1/factory/campaigns/{campaign_id}/chain`, `/api/v1/factory/campaigns/{campaign_id}/health`, `/api/v1/factory/campaigns/{campaign_id}/snapshot`, `/api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` | User read authority with sign-in on | Reads local records, cached campaign snapshots and a bounded scheduler observation. Shared reads partition their cache by verified visibility and support `ETag` / `If-None-Match` (`304`) |
 | Safe observation | GET `/api/v1/factory/metrics` | User read authority with sign-in on | Reads ledger aggregates |
 | Protected observation | GET `/api/v1/factory/audit-events` | User read authority with sign-in on. Members supply a team filter. Operator key with sign-in off. | Reads ledger history |
 | Protected observation | GET `/api/v1/factory/context-keys` | Admin. Operator key with sign-in off. | Reads context-key lookup tables |
@@ -37,6 +37,7 @@ All paths below begin with `/api/v1/factory`. These GET routes read local factor
 | `GET /api/v1/factory/repositories/{scope_id}` | One repository scope observation |
 | `GET /api/v1/factory/campaigns` | Paginated campaigns with their repositories and recorded issue counts (see [Campaigns list](#campaigns-list)) |
 | `GET /api/v1/factory/campaigns/{campaign_id}/bottlenecks` | Whole-campaign and last-4-hours bottleneck ranking and starter diagnosis rules |
+| `GET /api/v1/factory/campaigns/{campaign_id}/chain` | What waits for what in one campaign and repository (see [Campaign chain](#campaign-chain)) |
 | `GET /api/v1/factory/campaigns/{campaign_id}/health` | Item time, cost and the last-four-hours bottleneck for the Overview health block (see [Campaign health](#campaign-health)) |
 | `GET /api/v1/factory/campaigns/{campaign_id}/snapshot` | The campaign header and its full snapshot for the live campaign page (see [Campaign snapshot](#campaign-snapshot)) |
 | `GET /api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` | Stored snapshot pinned by a campaign ask's `referenced_version_id` (see [Pinned snapshot version](#pinned-snapshot-version)) |
@@ -258,6 +259,19 @@ A missing or invalid frozen snapshot gives `no_snapshot` or `snapshot_invalid`.
 - `bottleneck` is the `last_four_hours` window of the ranking, with the window label, its start and cutoff, and its stages. When it is missing, `bottleneck` is `null` and `bottleneck_reason` says why (`snapshot_building`, `no_snapshot`, `snapshot_without_bottlenecks`, or `last_four_hours_invalid`).
 - `actor_labels` maps snapshot member actor identifiers to their display names for the bottleneck window's stages.
 - `cost` is the API-equivalent cost headline so far (covering readable Claude Code and Codex CLI sessions), with `value_usd`, `coverage` (`full`, `partial`, or `unavailable`), `members_total`, `members_known`, `unknown_members` (each with `member` and `reason`), `prices_as_of`, `reasons`, and optional `unattributed` (`events`, `value_usd`, `reasons` when usage events cannot be attributed to a member). Unknown is never zero: `value_usd` is `null` when nothing can be established, with reasons such as `cost_not_recorded`, `snapshot_building`, `no_snapshot`, or `cost_section_invalid`.
+
+### Campaign chain
+
+`GET /api/v1/factory/campaigns/{campaign_id}/chain?scope_id=` returns the campaign's issues in columns and lanes, with what holds what. It reads the database only, so it answers while GitHub is down, and `observed_at` and `links_read_at` (the oldest) say how old the facts are.
+
+- `repositories` lists the campaign's repositories. With several and no `scope_id`, `scope_id` is `null` and the lists are empty.
+- `stations` are the placed issues (`column`, `lane`, `row`, `state` and all `states`), `links` go `from` a blocker `to` the issue that waits, and `longest` is the longest remaining chain. It counts issues, not time.
+- `outside` lists undone blockers from outside the campaign. Their `id` (`outside-1`, …) is the order in this response, and a station names them by it.
+- A blocker in a repository that the reader may not see has `hidden: true` and no repository, number, title or address. The rules are those of the Work page.
+- `problems` are cycles, unread or incomplete links and cancelled blockers. An issue in or behind a cycle has no column: it is in `unplaced`, and its `problem` is an index into `problems`.
+- `pull` is the merged pull request that delivered the issue, else the open one of its work item.
+
+An unknown campaign or a retired team gives `404 resource_not_found`. A `scope_id` of another team gives `422 invalid_filter`. The answer can be up to 5 seconds old.
 
 ### Campaign snapshot
 
