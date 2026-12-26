@@ -770,14 +770,14 @@ async def test_health_reports_remaining_github_quota_and_the_reset_on_exhaustion
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
         client = GithubClient(http=http)
-        await client.list_issues_with_label("o", "r", "ready")
+        await client.list_ready_issues("o", "r", "ready")
         assert set(await root_health()) == {"name", "version", "status", "read_admission"}
         healthy = await health_check()
         assert healthy["github_rate_limit"]["remaining"] == 7
         assert healthy["status"] == "ok"
         remaining = 0
         with pytest.raises(httpx.HTTPStatusError):
-            await client.list_issues_with_label("o", "r", "ready")
+            await client.list_ready_issues("o", "r", "ready")
 
     for body in (await root_health(), await health_check()):
         assert body["health"] == "degraded"
@@ -989,6 +989,7 @@ SUPERVISOR_SEES = {
     "campaign_finish_poll_failed": False,
     "dependency_base_mismatch": True,
     "dependency_links_unreadable": True,
+    "dispatch_round_overdue": True,
     "installation_check_failed": False,
     "item_skipped": True,
     "poll_rolled_back": True,

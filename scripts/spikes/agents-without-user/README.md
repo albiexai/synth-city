@@ -7,19 +7,17 @@ Date: 2026-12-24. Controller: `release/v4.7` at `fbeef4ac`, with no product chan
 
 ## Short answer
 
-- **Six of the seven harnesses registered** after the relaunch with sign-in on: HTTP 200, with the correct team slot.
+- **Six of the seven harnesses registered** in the first trial, after the relaunch with sign-in on: HTTP 200, with the correct team slot.
   They are Claude Code, Copilot CLI, OpenCode 2, Pi, Muse Code and oh-my-pi (trial only).
-- **Codex is not proven.** Without its own login it stops at its sign-in screen and starts no Mail process.
-  A stand-in with the settings that Codex reads did register. That is support, not proof.
+- **Codex registered too**, in the second trial of 2026-12-26 with its own login. In the first trial it stopped at its
+  sign-in screen, and only a stand-in with its settings registered.
 - **Copilot CLI 1.0.129 needs no change.** Its Mail process inherits the environment of the pane, with
   `SYNTH_CITY_TEAM_PRESET_ID` and `SYNTH_CITY_TEAM_SLOT_ID`. SI-A17 is not necessary for this version.
 - No harness answered 401, `bind_pending` or `bind_unverifiable` at its start in a team slot.
-- One item from dispatch to merge was **not tested**. See "The part that is still open".
-
-**Added by the Supervisor, from outside this trial.** Two running factories on v4.6.1 have GitHub sign-in on. Their
-Codex 0.180.0 agents have a team slot and use Mail, and their items go from dispatch to merge. So sign-in alone does
-not stop Codex. These factories do not answer the question of this spike completely: a Director and a Supervisor use
-them, and they run v4.6.1. SI-B1 must still run the full cycle with Codex on v4.7, with nobody signed in.
+- **One item from dispatch to merge passed with Codex and with Claude Code**, on v4.7 with required sign-in and nobody
+  signed in. Claude Code ran without an operator key and needed one wake by hand (#3192). For Codex, the key was in the
+  settings for less than a minute during the item. Its pull request, review and merge came after the removal.
+  See "The full cycle".
 
 ## Results
 
@@ -32,8 +30,8 @@ All rows are for the relaunch with sign-in **on**. The words have these meanings
 
 | Harness | Version | Registration | Send and inbox read | Hooks | Result |
 | --- | --- | --- | --- | --- | --- |
-| Claude Code | 2.1.358 | 200, team slot (harness) | OK (direct) | SessionStart, UserPromptSubmit, SessionEnd (harness); PreToolUse, PostToolUse (direct) | **Pass**. A real turn needs a login |
-| Codex | 0.180.0 | Not reached. 200, team slot (stand-in) | OK (stand-in) | SessionStart, UserPromptSubmit (direct, below the stand-in) | **Needs a login** |
+| Claude Code | 2.1.358 | 200, team slot (harness) | OK (direct) | SessionStart, UserPromptSubmit, SessionEnd (harness); PreToolUse, PostToolUse (direct) | **Pass**, with real turns in the second trial |
+| Codex | 0.180.0 | 200, team slot (harness, second trial) | OK (harness, second trial) | SessionStart, UserPromptSubmit installed; not checked one by one | **Pass** |
 | Copilot CLI | 1.0.129 | 200, team slot (harness) | OK (direct) | All five (direct). None seen from the harness before a login | **Pass**. A real turn needs a login |
 | OpenCode 2 | 2.6.7 | 200, team slot (harness) | OK (harness, stub model) | `session.context`, `tool.execute.after` (harness). Others: see below | **Pass** |
 | Pi | 0.87.1 | 200, team slot (harness) | OK (direct) | It has no Mail hooks. Its extension called `whoami` and closed the session: 200 (harness) | **Pass**. A real turn needs a login |
@@ -87,7 +85,7 @@ did not find a promise of it. Do the check again when the Copilot version change
 | Claude Code, OpenCode 2 | It inherits the environment | Measured |
 | Pi, oh-my-pi | The Synth City extension passes it | Measured |
 | Muse Code | From `SYNTH_CITY_MAIL_TEAM_*`. Empty with sign-in off, set with sign-in on | Measured |
-| Codex | From `env_vars`, which `spawn_session` adds only with sign-in on | The real CLI reads the setting. The start of the process was not seen |
+| Codex | From `env_vars`, which `spawn_session` adds only with sign-in on | The real CLI reads the setting. In the second trial it registered with its team slot. Nobody read the variables of the process |
 
 With sign-in off, Muse and the Codex stand-in registered without team context. The controller found the slot from the
 pane. With sign-in on this is not sufficient, so a team that started before the switch needs the relaunch.
@@ -152,25 +150,36 @@ Limits of the method:
   It then started the shim with a short base environment, `env` and `env_vars`. That base list is our assumption about
   Codex.
 
-## The part that is still open
+## The full cycle
 
-**Harness turns.** A test account, signed in inside the private HOME, is necessary for:
+Second trial, 2026-12-26. Controller: `release/v4.7` at `bd841a5a`. It ran as a new OS user, with its own home, port and
+tmux server, on a harmless copy of a v4.6.1 database. Its GitHub credential could reach only a sandbox repository.
+The team had a Leader, two builders and a reviewer. Merging was automatic, after the reviewer's acceptance and green checks.
 
-- Codex: everything. Its account sign-in or an API key gets it past the first screen.
-- Claude Code, Copilot CLI, Pi and Muse Code: only a real model turn and the hooks that need one. Each needs its own
-  account or API key.
+1. On v4.6.1 with sign-in off, each builder took one small issue from dispatch to merge.
+2. The team was stopped, `upgrade-check` gave exit code 0, and v4.7 started with `SIGNIN_REQUIRED=true`.
+3. The agents were launched again with the operator key. Then the key was removed from the settings and the controller
+   was restarted, with the agents still running. The database had no live user session.
+4. Each builder got a new issue.
 
-**One item from dispatch to merge.** It needs a different set-up, because a test instance does not dispatch:
+| Harness | Version | Dispatch to merge | Result |
+| --- | --- | --- | --- |
+| Codex | 0.180.0 | Under 4 minutes | **Pass** |
+| Claude Code | 2.1.358 | About 15 minutes, 12 of them lost to #3192 | **Pass, with one wake by hand** |
 
-1. Use a new OS user with its own home, ports, tmux server and empty database. Do not set `TEST_INSTANCE`. Start it
-   where `cleanup_orphaned_relays()` cannot see another factory, for example in its own PID namespace: it sends SIGTERM to
-   each `tmux attach-session` process that it finds.
-2. Give it a sandbox repository and a GitHub credential that can reach only that repository.
-3. Make a team with a Leader and a builder. Use a harness that passed here and has a test login.
-4. Launch with sign-in off, stop, turn sign-in on, and relaunch. Sign nobody in.
-5. File one small issue with the ready label. Record each state: dispatch, owner acknowledgement, plan, pull request,
-   checks, merge and completion.
-6. Read the request log. No request after the launch may use the Director key or a user session.
+Limits, so that nobody reads more into this:
+
+- **Claude Code needed one wake by hand.** The Leader approved the plan 17 seconds after the builder's last wake. A wake
+  inside the 30-second cooldown is dropped (#3192). v4.6.1 has the same rule, so sign-in is not the cause.
+- **Codex:** the agents were launched a second time during its item, because the trial set-up had removed their temporary
+  folder. The key was in the settings for less than a minute for that launch. The pull request, the review and the merge
+  came after its removal. The whole Claude Code item ran without a key.
+- An earlier Claude Code item stopped because of that set-up fault. A new issue replaced it.
+- The Leader and the reviewer ran in Claude Code. Copilot CLI, OpenCode 2, Pi and Muse Code did no full item: each needs
+  its own account. For them the registration above is the result. The Director accepted this for the upgrade trial (#2650).
+
+Also found: a slot whose first start stops at a question of the harness is later resumed with a session that does not
+exist (#3187).
 
 ## Check Copilot again
 
