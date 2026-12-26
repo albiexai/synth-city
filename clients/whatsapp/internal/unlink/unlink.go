@@ -34,7 +34,7 @@ type Options struct {
 // Run deletes the files after a logout that WhatsApp confirmed in this run, or
 // with LocalOnly. Every other result keeps them and is an error.
 func Run(ctx context.Context, o Options) error {
-	done := "The files are deleted. WhatsApp was not asked, so the phone still shows the linked device. Remove it there, under Linked devices."
+	done := `The files are deleted. WhatsApp was not asked, so the phone can still show the linked device. If it is under "Linked devices", remove it there.`
 	if !o.LocalOnly {
 		if err := logout(ctx, o); err != nil {
 			return err
