@@ -9,7 +9,7 @@ import re
 import secrets
 import subprocess
 from collections.abc import Awaitable, Collection, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
@@ -1285,22 +1285,33 @@ class GithubDispatchService:
 
     async def _refuse_brief(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, identity: tuple,
-        evaluation: Evaluation | None,
+        evaluation: Evaluation | None, *, checked: WaitingItem | None = None, mark: dict | None = None,
     ) -> None:
-        """The next poll decides again. An item that has started, or an operator hold, keeps the reservation. Commits."""
+        """The next poll decides again. An item that has started, or an operator hold, keeps the reservation. Commits.
+
+        ``checked``: the item before its start check, when its workspace lacks a merge. Then the ``mark`` that the claim
+        took comes back, and a hold is stored only for the repository and the branch that were checked. An unstarted
+        item that keeps its workspace waits for the release.
+        """
         from app.services.dependency_gate import refuse_assignment
         from app.services.dependency_hold_service import store_decision, waiting_item
         from app.services.github_coordination_service import hold_code
 
         await db.refresh(item)
         await db.refresh(scope)
-        held = hold_code()
+        held, source = hold_code(), "workspace" if checked else "assignment"
         if not held and item.first_brief_at is None:
             waiting = waiting_item(scope, item, await github_workspace_service.get_leased_workspace(db, item.id))
-            await refuse_assignment(db, scope, waiting, identity, evaluation)
+            waiting = replace(waiting, scope=checked.scope if checked else waiting.scope)
+            await refuse_assignment(db, scope, waiting, identity, evaluation, source=source, mark=mark)
         elif await self._update_current_item(
-                db, item, identity, dispatch_status="pending", pending_reason=None) and evaluation and not held:
-            await store_decision(db, waiting_item(scope, item, None), evaluation, source="assignment")
+                db, item, identity, dispatch_status="pending",
+                pending_reason="workspace_not_released" if checked and item.first_brief_at is None else None,
+                attention_disposition=mark if checked else GithubWorkItem.attention_disposition,
+        ) and evaluation and (checked or not held):
+            waiting = waiting_item(scope, item, None)
+            waiting = replace(waiting, scope=checked.scope if checked else waiting.scope)
+            await store_decision(db, waiting, evaluation, source=source)
         await db.commit()
 
     async def _start_remains_current(
@@ -1344,16 +1355,16 @@ class GithubDispatchService:
 
     async def _claim_dispatch_start(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem,
-        *, owner_slot_id: int, routing_method: str, require_autonomy: bool, gated: bool = False,
+        *, owner_slot_id: int, routing_method: str, require_autonomy: bool, checked: WaitingItem | None = None,
     ) -> bool:
-        """Reserve capacity in SQL before any brief or launch can escape.
+        """Reserve capacity in SQL before any brief or launch can escape. ``checked``: before its start check.
 
         The no-op preset update takes a writer lock on SQLite and a row lock
         on PostgreSQL. Close the previous read transaction first. The lock is
         held only through local checks and the durable start commit.
         """
         item_id, scope_id, preset_id = item.id, scope.id, scope.preset_id
-        expected_identity, checked_mark = _item_identity(item), item.attention_disposition
+        expected_identity = _item_identity(item)
         await _lock_dispatch_team(db, preset_id)
         await db.refresh(item, with_for_update=True)
         await db.refresh(scope)
@@ -1368,8 +1379,8 @@ class GithubDispatchService:
         ):
             await db.commit()
             return False
-        if gated and (item.attention_disposition != checked_mark
-                      or item.dependency_hold is not None and item.first_brief_at is None):
+        if checked and ((item.attention_disposition or {}).get("audit_event_id") != checked.reservation.mark_event_id
+                        or item.dependency_hold is not None and item.first_brief_at is None):
             await db.commit()  # it was marked or held during the start check
             return False
         preset = await db.get(AgentTeamPreset, preset_id, populate_existing=True)
@@ -1557,30 +1568,6 @@ class GithubDispatchService:
                 await defer_milestone_exit(db, scope, item, check.route.milestone, check.issue["updated_at"])
             except ValueError as error:
                 await recover_session(db, error, discard=True)
-        await db.commit()
-
-    async def _refuse_workspace(
-        self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, workspace: GithubWorkspace,
-        mark: dict | None, evaluation: Evaluation,
-    ) -> None:
-        """End the claim of this item, because its workspace lacks a merge, and give back the ``mark`` that it took.
-
-        An item that has started keeps its attempt and lease. Commits.
-        """
-        from app.services.dependency_gate import refuse_assignment
-        from app.services.dependency_hold_service import hold_text, waiting_item
-        from app.services.dependency_rules import to_json
-
-        if item.first_brief_at is None:
-            await refuse_assignment(db, scope, waiting_item(scope, item, workspace), _item_identity(item), evaluation,
-                                    source="workspace", mark=mark)
-        else:
-            text = await hold_text(db, evaluation)
-            await self._update_current_item(
-                db, item, _item_identity(item), dispatch_status="pending", pending_reason=None, status_note=text,
-                attention_disposition=mark, dependency_checked_at=evaluation.observed_at,
-                dependency_hold={**to_json(evaluation), "source": "workspace", "status_note": text},
-            )
         await db.commit()
 
     async def dispatch_pending(
@@ -1778,7 +1765,7 @@ class GithubDispatchService:
                 )
                 await db.commit()
                 continue
-            check = None
+            check = waiting = mark = None
             if gate_round is not None:
                 from app.services.dependency_gate import check_start
                 from app.services.dependency_hold_service import waiting_item
@@ -1799,6 +1786,7 @@ class GithubDispatchService:
                     await db.commit()
                     continue
                 waiting = waiting_item(scope, item, await github_workspace_service.get_leased_workspace(db, item.id))
+                mark = item.attention_disposition  # exactly this one is taken by the claim
                 check = await check_start(
                     db, scope, gate_round, item, owner_slot_id=owner_slot_id, routing_method=method,
                     slots=preset_slots, leader_slot_id=preset.leader_slot_id if preset else None,
@@ -1810,12 +1798,11 @@ class GithubDispatchService:
                     await self._store_refusal(db, waiting, self._refuse_start(db, scope, item, waiting, check))
                     continue
                 issue_details_by_number[item.issue_number] = check.issue  # for the brief
-            mark = item.attention_disposition  # exactly this one is taken by a claim after a start check
             # Claim before acquire/reset/configure. A second invocation cannot
             # reset a workspace already used by a committed start intent.
             if not await self._claim_dispatch_start(
                 db, scope, item, owner_slot_id=owner_slot_id,
-                routing_method=method, require_autonomy=require_autonomy, gated=check is not None,
+                routing_method=method, require_autonomy=require_autonomy, checked=waiting,
             ):
                 if item.pending_reason == "queued_slot_busy":
                     busy_slots.add(owner_slot_id)
@@ -1891,8 +1878,8 @@ class GithubDispatchService:
                 refused = await check_workspace(
                     scope.id, item, check.evaluation, workspace, item.dispatch_base_ref or attempt_base_ref)
                 if refused is not None:
-                    await self._store_refusal(
-                        db, waiting, self._refuse_workspace(db, scope, item, workspace, mark, refused))
+                    await self._store_refusal(db, waiting, self._refuse_brief(
+                        db, scope, item, start_identity, refused, checked=waiting, mark=mark))
                     continue
             attempt = await self.prepare_attempt(
                 db,
