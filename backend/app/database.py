@@ -9,7 +9,7 @@ from sqlalchemy.exc import OperationalError
 from fastapi import Request
 from starlette.requests import HTTPConnection
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-from app.models.base import Base, configure_sqlite_connection
+from app.models.base import Base, configure_sqlite_connection, stop_broken_connections_at_once
 
 from app.config import settings
 from app.upgrade_bootstrap import prepare_resource_locations
@@ -46,6 +46,7 @@ engine = create_async_engine(
 
 
 if settings.database_url.startswith("sqlite"):
+    stop_broken_connections_at_once(engine.sync_engine)
     @event.listens_for(engine.sync_engine, "connect")
     def _set_sqlite_pragma(dbapi_conn, _):
         configure_sqlite_connection(dbapi_conn)

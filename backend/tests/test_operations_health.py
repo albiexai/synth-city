@@ -989,6 +989,7 @@ SUPERVISOR_SEES = {
     "campaign_finish_poll_failed": False,
     "dependency_base_mismatch": True,
     "dependency_links_unreadable": True,
+    "dispatch_round_overdue": True,
     "installation_check_failed": False,
     "item_skipped": True,
     "poll_rolled_back": True,
