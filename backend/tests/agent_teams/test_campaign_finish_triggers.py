@@ -271,15 +271,14 @@ async def test_unproven_native_liveness_does_not_freeze(db, team, client, monkey
 
 
 @pytest.mark.invariant
-async def test_director_only_controls_and_repeat_freeze(db, team, client, live_member):
+async def test_director_only_controls_and_repeat_freeze(db, team, client, nobody, live_member):
     campaign = team.campaign
     assert (await start(client, campaign)).status_code == 200
     async with callers.agent(main.app, db, slot_id=team.leader_slot.id) as agent:
         agent_token = {"X-Synth-City-Session-Token": agent.headers["X-Synth-City-Session-Token"]}
         for method, suffix, body in (("PATCH", "/time-limit", {"duration_seconds": 60}),
                                     ("POST", "/freeze-now", {})):
-            assert (await client.request(method, path(campaign) + suffix, json=body,
-                                         headers={"X-Synth-City-Operator-Token": ""})).status_code == 401
+            assert (await nobody.request(method, path(campaign) + suffix, json=body)).status_code == 401
             refused = await client.request(method, path(campaign) + suffix, json=body, headers=agent_token)
             assert refused.status_code == 403 and "director_action_not_via_mail" in refused.text
     assert await snapshots.latest(db, campaign.id) is None

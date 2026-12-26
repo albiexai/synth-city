@@ -6,8 +6,6 @@ import pytest
 import pytest_asyncio
 
 from app.api.v1 import campaigns as routes
-from app.config import settings
-from app.database import get_db
 from app.main import app
 from app.models.database import (
     AgentTeamSlot,
@@ -25,16 +23,17 @@ from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_app_auth_service import GithubAppUnconfigured
 from app.services.github_client import GithubClient, GithubClientResponseError
+from tests.agent_teams.conftest import bind_pane
 from tests.agent_teams.test_campaign_asks import _member
 from tests.agent_teams.test_campaign_asks import team as team  # noqa: PLC0414 (pytest fixture)
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue
 from tests.agent_teams.test_campaign_record import db as db  # noqa: PLC0414 (pytest fixture)
 from tests.agent_teams.test_campaign_record import world as world  # noqa: PLC0414 (pytest fixture)
+from tests.auth_clients import director
 
 pytestmark = pytest.mark.asyncio
 _PATH = "/api/v1/agent-teams/campaign-design-reviews"
 _HEAD = "a" * 40
-_OPERATOR = {"X-Synth-City-Operator-Token": "design-review-operator"}
 _REFERENCE = {"kind": "text", "value": "List items in priority order.",
               "source_issue_number": 10, "source_issue_url": "https://github.com/o/a1/issues/10"}
 
@@ -83,15 +82,16 @@ async def _mail_session(db, member):
     row = MailAgentSession(
         member_id=member.id, team_preset_id=member.team_preset_id, team_slot_id=member.team_slot_id,
         source="mcp", session_key=token, capability_token_hash=agent_mail_service.hash_capability_token(token),
-        bound_pane_pid=1234, bound_pane_proc_start="fixture-pane",
+        bound_pane_pid=2**30 + member.id, bound_pane_proc_start="fixture-pane",
     )
     db.add(row)
+    bind_pane(db, row)
     await db.flush()
     return row, {"X-Synth-City-Session-Token": token}
 
 
 @pytest_asyncio.fixture
-async def review_case(db, team, monkeypatch):
+async def review_case(db, team, nobody, monkeypatch):
     first, second = [await db.get(GithubWorkItem, team.world.items[("a1", n)]) for n in (1, 2)]
     ordinary = await db.get(GithubWorkItem, team.world.items[("a2", 3)])
     scope = await db.get(TeamGithubScope, team.world.scopes["a1"])
@@ -115,21 +115,16 @@ async def review_case(db, team, monkeypatch):
     _, outsider_headers = await _mail_session(db, outsider)
     await db.commit()
     fake = DesignGithub()
-    monkeypatch.setattr("app.api.v1.deps.peer_process.pane_is_alive", lambda pid, start: (pid, start) == (1234, "fixture-pane"))
+    monkeypatch.setattr("app.api.v1.deps.peer_process.pane_is_alive", lambda _pid, start: start == "fixture-pane")
     monkeypatch.setattr(routes, "github_client", fake)
-    monkeypatch.setattr(settings, "operator_token", _OPERATOR["X-Synth-City-Operator-Token"])
-
-    async def use_db():
-        yield db
-
-    monkeypatch.setitem(app.dependency_overrides, get_db, use_db)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        yield SimpleNamespace(
-            db=db, scope=scope, campaign=team.campaign, campaign_id=team.campaign.id,
-            items=(first, second), ordinary=ordinary, fake=fake,
-            client=client, reviewer=reviewer, verifier=verifier_headers, builder=builder_headers,
-            outsider=outsider_headers, leader=leader_headers, leader_slot=team.leader_slot,
-        )
+    case = SimpleNamespace(
+        db=db, scope=scope, campaign=team.campaign, campaign_id=team.campaign.id,
+        items=(first, second), ordinary=ordinary, fake=fake,
+        client=nobody, reviewer=reviewer, verifier=verifier_headers, builder=builder_headers,
+        outsider=outsider_headers, leader=leader_headers, leader_slot=team.leader_slot,
+    )
+    async with director(app, db, team.campaign.preset_id) as case.director:
+        yield case
 
 
 async def _opened(case):
@@ -305,7 +300,7 @@ async def test_findings_publish_in_campaign_once_and_only_director_accepts(revie
     accept = f"/api/v1/agent-teams/campaign-design-findings/{allowed['id']}/accept"
     unauthenticated = await case.client.post(accept, headers=case.verifier, json={"reason": "Allow it."})
     assert unauthenticated.status_code in {401, 403}
-    through_mail = await case.client.post(accept, headers=_OPERATOR | case.verifier, json={"reason": "Allow it."})
+    through_mail = await case.director.post(accept, headers=case.verifier, json={"reason": "Allow it."})
     assert through_mail.status_code == 403 and through_mail.json()["detail"]["code"] == "director_action_not_via_mail"
 
     await case.db.refresh(case.reviewer)
@@ -316,7 +311,7 @@ async def test_findings_publish_in_campaign_once_and_only_director_accepts(revie
         with pytest.raises(design.DesignReviewError) as refused:
             await design.accept_finding(case.db, allowed["id"], "Allow it.", actor)
         assert refused.value.code == "design_acceptance_director_required"
-    accepted = await case.client.post(accept, headers=_OPERATOR, json={"reason": "The shorter label is intentional."})
+    accepted = await case.director.post(accept, json={"reason": "The shorter label is intentional."})
     assert accepted.status_code == 200 and accepted.json()["accepted_at"]
 
     case.fake.timeout_after_create = True
@@ -568,7 +563,7 @@ async def test_finish_refuses_without_current_design_evidence(review_case, state
 
         monkeypatch.setattr(snapshots, "build_snapshot", replace_delivery)
 
-    preview = await case.client.get(_finish_path(case), headers=_OPERATOR)
+    preview = await case.director.get(_finish_path(case))
     assert preview.status_code == 200, preview.text
     body = preview.json()
     blockers = body.get("design_blockers", [])
@@ -579,7 +574,7 @@ async def test_finish_refuses_without_current_design_evidence(review_case, state
             assert blocker["finding"]["element"] == "Empty state"
     else:
         assert blockers == []
-    refused = await case.client.post(_finish_path(case), headers=_OPERATOR, json={
+    refused = await case.director.post(_finish_path(case), json={
         "confirm": "FINISH", "expected_open_issues": [[row["repo"], row["issue_number"]] for row in body["open_issues"]],
     })
     assert refused.status_code == 409, refused.text
@@ -597,20 +592,20 @@ async def _accept_undelivered_for_finish(case, reason):
     pending.dispatch_status = "dispatched"
     case.fake.labelled["a1"][1]["state"] = "open"
     await case.db.commit()
-    preview = await case.client.get(_finish_path(case), headers=_OPERATOR)
+    preview = await case.director.get(_finish_path(case))
     assert preview.status_code == 200, preview.text
     blocker, = preview.json()["design_blockers"]
     assert blocker["reason"] == "design_delivery_pending"
     delivery = blocker["delivery"]
     url = f"/api/v1/agent-teams/campaigns/{case.campaign_id}/design-delivery/{case.scope.id}/10/accept"
     payload = {"feature_digest": delivery["feature_digest"], "reason": reason}
-    refused = await case.client.post(url, headers=_OPERATOR | case.verifier, json=payload)
+    refused = await case.director.post(url, headers=case.verifier, json=payload)
     assert refused.status_code == 403
-    blank = await case.client.post(url, headers=_OPERATOR, json=payload | {"reason": " "})
+    blank = await case.director.post(url, json=payload | {"reason": " "})
     assert blank.status_code == 422
-    assert (await case.client.post(url, headers=_OPERATOR, json=payload)).status_code == 200
-    assert (await case.client.post(url, headers=_OPERATOR, json=payload)).status_code == 200
-    different = await case.client.post(url, headers=_OPERATOR, json=payload | {"reason": "Different reason"})
+    assert (await case.director.post(url, json=payload)).status_code == 200
+    assert (await case.director.post(url, json=payload)).status_code == 200
+    different = await case.director.post(url, json=payload | {"reason": "Different reason"})
     assert different.status_code == 409 and different.json()["detail"] == "design_delivery_already_accepted"
 
     # A recorded decision neither follows a changed generation nor replaces a verdict after delivery.
@@ -618,16 +613,16 @@ async def _accept_undelivered_for_finish(case, reason):
     original_head = pending.last_verified_sha
     pending.last_verified_sha = "b" * 40
     await case.db.commit()
-    changed = await case.client.get(_finish_path(case), headers=_OPERATOR)
+    changed = await case.director.get(_finish_path(case))
     changed_blocker, = changed.json()["design_blockers"]
     assert changed_blocker["delivery"]["feature_digest"] != delivery["feature_digest"]
-    stale = await case.client.post(url, headers=_OPERATOR, json=payload)
+    stale = await case.director.post(url, json=payload)
     assert stale.status_code == 409 and stale.json()["detail"] == "design_review_context_changed"
     await case.db.refresh(pending)
     pending.last_verified_sha = original_head
     pending.dispatch_status = "merged"
     await case.db.commit()
-    delivered = await case.client.get(_finish_path(case), headers=_OPERATOR)
+    delivered = await case.director.get(_finish_path(case))
     delivered_blocker, = delivered.json()["design_blockers"]
     assert delivered_blocker["reason"] == "design_verdict_required"
     pending.dispatch_status = "dispatched"
@@ -659,12 +654,12 @@ async def test_finish_freezes_current_design_evidence_after_resolution(review_ca
         source, = await design.review_evidence(case.db, case.campaign_id)
         finding, = source["findings"]
         url = f"/api/v1/agent-teams/campaign-design-findings/{finding['id']}/accept"
-        accepted = await case.client.post(url, headers=_OPERATOR, json={"reason": reason})
+        accepted = await case.director.post(url, json={"reason": reason})
         assert accepted.status_code == 200, accepted.text
     elif resolution == "closed":
         case.fake.created[0]["state"] = "closed"
 
-    preview = await case.client.get(_finish_path(case), headers=_OPERATOR)
+    preview = await case.director.get(_finish_path(case))
     assert preview.status_code == 200 and not preview.json().get("design_blockers"), preview.text
     notes = preview.json().get("design_review_notes")
     if resolution == "legacy_closed":
@@ -674,10 +669,10 @@ async def test_finish_freezes_current_design_evidence_after_resolution(review_ca
     open_issues = [[row["repo"], row["issue_number"]] for row in preview.json()["open_issues"]]
     if resolution == "delivery_accepted":
         assert open_issues == [["o/a1", 2]]
-    started = await case.client.post(_finish_path(case), headers=_OPERATOR,
+    started = await case.director.post(_finish_path(case),
                                      json={"confirm": "FINISH", "expected_open_issues": open_issues})
     assert started.status_code == 200, started.text
-    frozen = await case.client.post(f"{_finish_path(case)}/freeze-now", headers=_OPERATOR)
+    frozen = await case.director.post(f"{_finish_path(case)}/freeze-now")
     assert frozen.status_code == 200, frozen.text
     body = frozen.json()
     assert body["design_review_notes"] == notes
@@ -697,8 +692,7 @@ async def test_finish_freezes_current_design_evidence_after_resolution(review_ca
             assert finding["followup_issue_number"] == case.fake.created[0]["number"]
             assert finding["acceptance_reason"] == (reason if resolution == "accepted" else None)
             case.fake.created[0]["state"] = "open"
-    recomputed = await case.client.post(f"/api/v1/agent-teams/campaigns/{case.campaign_id}/snapshot/recompute",
-                                        headers=_OPERATOR)
+    recomputed = await case.director.post(f"/api/v1/agent-teams/campaigns/{case.campaign_id}/snapshot/recompute")
     assert recomputed.status_code == 204, recomputed.text
     latest = await snapshots.latest(case.db, case.campaign_id)
     assert latest.payload["design_reviews"] == reviews
