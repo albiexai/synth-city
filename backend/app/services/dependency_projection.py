@@ -5,7 +5,7 @@ factory's GitHub access can read, so it never leaves the services as it is.
 """
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping
+from collections.abc import Collection, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, get_args
 
@@ -45,6 +45,13 @@ _UNLINKED_TEXT = "The merge of {issue} cannot be proven: no verified link betwee
 _DETAILS: dict[Unproven, str] = {
     "unreadable": ": the factory could not read it on GitHub",
     "too_many_requests": ": the check needs more requests than one round allows",
+}
+_ELSEWHERE = "an issue in another repository"
+# What must happen before a retry, by the code of ``retry_eligibility``.
+_BEFORE_RETRY = {
+    "pr_preserved": "The pull request of this item comes first",
+    "approval_pending": "The open approval of this item comes first",
+    "active_continuation": "The continuation of this item comes first",
 }
 
 
@@ -110,6 +117,15 @@ async def reader_for(db: AsyncSession, principal: ReadIdentity | None) -> Reader
     return Reader(frozenset(name for name in names if numbers.get(name) is not None), numbers)
 
 
+def _name(blocker: Blocker, target: BaseTarget, reader: Reader) -> str:
+    """Only for a blocker that the reader sees."""
+    return f"#{blocker.number}" if reader.is_own(blocker, target) else f"{blocker.repository}#{blocker.number}"
+
+
+def _listed(names: Sequence[str]) -> str:
+    return " and ".join(filter(None, (", ".join(names[:-1]), names[-1])))
+
+
 def _url(repository: str, number: int) -> str:
     return f"https://github.com/{repository}/issues/{number}"
 
@@ -127,7 +143,7 @@ def project_blocker(
         text = _UNLINKED_TEXT
     elif unproven:
         text += _DETAILS[unproven]
-    name = f"#{blocker.number}" if reader.is_own(blocker, target) else f"{blocker.repository}#{blocker.number}"
+    name = _name(blocker, target, reader)
     return DependencyBlocker(
         repository=blocker.repository, number=blocker.number, title=blocker.title,
         url=_url(blocker.repository, blocker.number), reason=reason,
@@ -159,18 +175,53 @@ def project(evaluation: Evaluation, reader: Reader, *, held: bool) -> Dependency
     )
 
 
-def needs_attention(info: DependencyInfo | None) -> bool:
-    """Whether someone must act on what an item waits for. The filter of the work list uses it; #2707 adds its cases here.
+def project_done(evaluation: Evaluation, blocker: Blocker, reader: Reader, retry_block: str | None) -> DependencyInfo:
+    """For a stopped item whose marked issue is done. ``retry_block``: the code of ``retry_eligibility``."""
+    target = evaluation.target
+    name = _name(blocker, target, reader) if reader.sees(blocker, target) else _ELSEWHERE.capitalize()
+    then = "This item can be retried" if retry_block is None else _BEFORE_RETRY.get(
+        retry_block, "This item cannot be retried yet")
+    return DependencyInfo(state="action", reason="dependency_done", text=f"{name} is done. {then}", blockers=[],
+                          read_at=evaluation.links.read_at)
 
-    It reads the answer for one reader, so a list or a count that it makes says nothing that this answer does not say.
-    A started item only has its warning, except in a cycle: that holds the others.
+
+def project_unlabelled(evaluation: Evaluation, waiting: Collection[Blocker], reader: Reader) -> DependencyInfo:
+    """For an issue without the ready label. ``waiting``: the labelled issues that wait for it."""
+    target = evaluation.target
+    seen = sorted((issue for issue in waiting if reader.sees(issue, target)),
+                  key=lambda issue: (not reader.is_own(issue, target), issue.repository, issue.number))
+    names = [_name(issue, target, reader) for issue in seen[:3]]
+    if len(seen) > len(names):
+        names.append("others")
+    elif len(waiting) > len(seen):
+        names.append(_ELSEWHERE)
+    verb = "waits" if len(names) == 1 else "wait"
+    return DependencyInfo(
+        state="action", reason="label_missing", blockers=[], read_at=evaluation.links.read_at,
+        text=f"#{evaluation.issue[1]} has no ready label and {_listed(names)} {verb} for it")
+
+
+def problems(info: DependencyInfo | None) -> list[tuple[str, DependencyBlocker | None]]:
+    """What someone must act on: each reason, with the blocker when it is about one.
+
+    The filter of the Work page and the count of the team summary both use it, so they always agree. It reads the answer
+    for one reader, so a list or a count that it makes says nothing that this answer does not say. A started item only
+    has its warning, except in a cycle: that holds the others.
     """
     if info is None:
-        return False
-    if info.cycle is not None:
-        return True
-    return info.state == "held" and not ATTENTION_REASONS.isdisjoint(
-        {info.reason, *(blocker.reason for blocker in info.blockers)})
+        return []
+    found = [("cycle", None)] if info.cycle is not None else []
+    if info.state == "action":
+        found.append((info.reason, None))
+    elif info.state == "held":
+        found += [(blocker.reason, blocker) for blocker in info.blockers if blocker.reason in ATTENTION_REASONS]
+        if info.reason in ATTENTION_REASONS and info.reason not in {reason for reason, _ in found}:
+            found.append((info.reason, None))  # only a reading failed: there is no blocker to name
+    return found
+
+
+def needs_attention(info: DependencyInfo | None) -> bool:
+    return bool(problems(info))
 
 
 def project_cycle(cycle: Cycle, reader: Reader, target: BaseTarget) -> CycleInfo:
@@ -186,14 +237,14 @@ def project_cycle(cycle: Cycle, reader: Reader, target: BaseTarget) -> CycleInfo
         link = min(links, key=lambda link: link.repository)
         issues.append(CycleIssue(
             repository=link.repository, number=link.number, url=_url(link.repository, link.number)))
-        names.append(f"#{link.number}" if reader.is_own(link, target) else f"{link.repository}#{link.number}")
+        names.append(_name(link, target, reader))
     hidden = len(issues) < len(cycle.links)
     if hidden:
-        names.append("an issue in another repository")
+        names.append(_ELSEWHERE)
     if not issues:
         text = HIDDEN_TEXT
     elif len(names) == 1:
         text = f"{names[0]} waits for itself"
     else:
-        text = f"{', '.join(names[:-1])} and {names[-1]} wait for each other"
+        text = f"{_listed(names)} wait for each other"
     return CycleInfo(text=text, hidden=hidden, issues=issues)

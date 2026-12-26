@@ -834,17 +834,21 @@ async def work_list(db, filters, limit, cursor, team_ids: frozenset[int] | None 
         campaign=campaign)
 
 
+async def dependency_items(db, query):
+    """The items of ``query`` that can have an answer from ``WorkDependencies``, with the columns that it reads."""
+    item = GithubWorkItem
+    return (await db.execute(query.where(
+        item.dispatch_status.not_in(FINISHED_STATUSES),
+        or_(item.dependency_hold.is_not(None), item.first_brief_at.is_not(None)),
+    ).with_only_columns(item.id, item.scope_id, item.issue_number, item.dispatch_status, item.milestone_replaced_at,
+                        item.first_brief_at, item.dependency_hold))).all()
+
+
 async def _attention_items(db, query, dependencies: WorkDependencies | None) -> list[int]:
     """The items of ``query`` that need attention, by the answer for its reader. Nothing without ``dependencies``."""
     if dependencies is None:
         return []
-    item = GithubWorkItem
-    rows = await db.execute(query.where(
-        item.dispatch_status.not_in(FINISHED_STATUSES),
-        or_(item.dependency_hold.is_not(None), item.first_brief_at.is_not(None)),
-    ).with_only_columns(item.id, item.scope_id, item.issue_number, item.dispatch_status, item.milestone_replaced_at,
-                        item.first_brief_at, item.dependency_hold))
-    return [row.id for row in rows if needs_attention(dependencies.of_item(row))]
+    return [row.id for row in await dependency_items(db, query) if needs_attention(dependencies.of_item(row))]
 
 
 async def _campaign_work_scope(db, filters: wire.WorkFilters, team_ids: frozenset[int] | None,
