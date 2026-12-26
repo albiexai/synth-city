@@ -218,7 +218,7 @@ async def test_cold_health_and_page_reads_share_one_build_and_return_while_it_ru
         await release.wait()
         return result.model_copy(update={"as_of": as_of})
 
-    monkeypatch.setitem(app.dependency_overrides, get_db, request_db)
+    app.dependency_overrides[get_db] = request_db  # The client fixture removes it. monkeypatch would put an old one back.
     monkeypatch.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 0.02)
     monkeypatch.setattr(snapshots, "_clock", lambda: clock)
     builder = AsyncMock(side_effect=cold_build)

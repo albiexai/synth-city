@@ -3,7 +3,7 @@
 import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import HTTPException, Request
@@ -29,8 +29,7 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture
-def register_connection(monkeypatch, user_store):
-    monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
+def register_connection(user_store):
     connections = []
 
     def register(principal, *, interactive=False):
@@ -40,7 +39,8 @@ def register_connection(monkeypatch, user_store):
         access_revocation.register(conn)
         return conn.close
 
-    yield register
+    with patch.object(database, "AsyncSessionLocal", user_store):
+        yield register
     for conn in connections:
         access_revocation.unregister(conn.connection_id)
 
