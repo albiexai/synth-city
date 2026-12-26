@@ -1770,7 +1770,7 @@ async def _check_launch_uses_custom_bootstrap_prompt(db, tmp_path, monkeypatch):
     )
 
     assert calls[0][1].prompt.startswith("Custom team startup prompt.")
-    assert "synth_city_retry_work_item" in calls[0][1].prompt
+    assert "Do not keep a list" in calls[0][1].prompt
 
 
 async def _check_launch_uses_slot_prompt_override(db, tmp_path, monkeypatch):

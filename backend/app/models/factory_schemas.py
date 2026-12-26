@@ -5,8 +5,9 @@ from typing import Annotated, Literal
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 from app.models.api_model import ApiModel as BaseModel
 from app.models.schemas import (
-    AgentStatus, HeadReviewKind, InitialPathComparison, IssueDifficultyProvenance, RequiredCIUnreadableSignal,
-    SupervisorObservation, UnansweredRequestReason, WorkItemDisplayState, wait_label_from_reason,
+    AgentStatus, GithubWorkItemResponse, HeadReviewKind, InitialPathComparison, IssueDifficultyProvenance,
+    RequiredCIUnreadableSignal, SupervisorObservation, UnansweredRequestReason, WorkItemDisplayState,
+    wait_label_from_reason,
 )
 
 
@@ -271,6 +272,16 @@ class CycleInfo(FactoryModel):
     text: str
     issues: list[CycleIssue]
     hidden: bool
+
+
+class ListedGithubWorkItem(GithubWorkItemResponse):
+    """A row of the work item list, with what it waits for as this caller may know it."""
+    dependencies: DependencyInfo | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class GithubWorkItemListResponse(BaseModel):
+    items: list[ListedGithubWorkItem] = Field(default_factory=list)
+    total: int | None = None
 
 
 class DependencyProblem(FactoryModel):

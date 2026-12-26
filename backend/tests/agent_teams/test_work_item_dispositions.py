@@ -1,6 +1,7 @@
 """Regression coverage for deliberate dispositions and genuine attention."""
 
 from datetime import datetime
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -66,7 +67,8 @@ async def test_partial_split_stays_visible_without_counting_as_attention(tmp_pat
         legacy = await _reload_work_item_response(db, parent.id)
         assert legacy.dispatch_status == "escalated"
         assert legacy.display_state.model_dump() == expected
-        listing = await list_github_work_items(team.id, limit=20, db=db)
+        request = SimpleNamespace(state=SimpleNamespace())
+        listing = await list_github_work_items(team.id, request, limit=20, db=db, visibility=("public",))
         assert next(row for row in listing.items if row.id == parent.id).display_state.model_dump() == expected
         assert legacy.retry_block_code == "work_item_split"
         assert not await github_dispatch_service.can_auto_retry_from_issue_update(db, parent)

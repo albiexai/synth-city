@@ -1616,11 +1616,10 @@ def synth_city_get_work_item_context(work_item_id: int, leader_release: bool = F
 
 @mcp.tool()
 def synth_city_list_work_items(status: str = "escalated", limit: int = 100) -> dict:
-    """Leader-only: list this team's GitHub dispatch work items with their
-    work_item_id and issue_number. Defaults to escalated items (pass status=""
-    for all). Use at team start to resolve which escalated dependents are now
-    unblocked (per your dependency map) so you can call synth_city_retry_work_item
-    with the correct work_item_id.
+    """Leader-only: list this team's work items, their state and what they wait for.
+
+    Defaults to escalated items (pass status="" for all). ``dependencies`` says
+    what holds an item, or that a stopped item can be retried.
     """
     registered = _ensure_registered()
     if not registered["ok"]:
@@ -1681,6 +1680,7 @@ def synth_city_list_work_items(status: str = "escalated", limit: int = 100) -> d
                 "retry_block_code": item.get("retry_block_code"),
                 "continuation_nudged_at": item.get("continuation_nudged_at"),
                 "continuation_activated_at": item.get("continuation_activated_at"),
+                **({"dependencies": item["dependencies"]} if item.get("dependencies") else {}),
             }
             for item in items
         ],
@@ -1689,10 +1689,11 @@ def synth_city_list_work_items(status: str = "escalated", limit: int = 100) -> d
 
 @mcp.tool()
 def synth_city_retry_work_item(work_item_id: int, reason: str = "") -> dict:
-    """Leader-only: request re-dispatch of an ESCALATED GitHub work item whose
-    blockers are now resolved. Pass the work_item_id (from the blocker-merged
-    notification's escalated_items) and a short reason, e.g.
-    'prerequisite #816 merged'. Rejected (409) if the item is not escalated.
+    """Leader-only: request a new attempt of a stopped item after its cause is fixed.
+
+    Not for dependencies, unless the item's reason says that it can be retried.
+    Pass the work_item_id and a short reason. Rejected (409) if the item is not
+    escalated.
     """
     _ensure_registered()
     return _dispatch_request(
@@ -1706,7 +1707,7 @@ def synth_city_retry_work_item(work_item_id: int, reason: str = "") -> dict:
 def synth_city_get_backlog_coordination(scope_id: int) -> dict:
     """Current Leader: read the assigned backlog, observations and request version.
 
-    Reconcile reviewed dependency/milestone gates and already-landed fixes even for
+    Reconcile reviewed milestone gates and already-landed fixes even for
     issues without a dispatch-ready label. While ON, this read returns a short-lived
     snapshot_token for publishing a current assessment without another notification.
     Read again immediately before reporting; keep the token private. OFF/HOLD reads
