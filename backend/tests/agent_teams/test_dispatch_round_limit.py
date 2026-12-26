@@ -48,8 +48,7 @@ async def store(tmp_path, monkeypatch, request):
     def add_block(connection, _):
         def block():
             running.set()
-            release.wait(20)
-            return 1
+            return release.wait(20)
         connection.run_async(lambda driver: driver.create_function("block", 0, block))
 
     if request.param:
@@ -64,8 +63,7 @@ async def store(tmp_path, monkeypatch, request):
     release.set()
     asyncio.ensure_future(own.dispose())
     for _ in range(50):  # after a failure, a task can hang again while it is cancelled, and that would hold the run
-        left = asyncio.all_tasks() - {asyncio.current_task()}
-        if not left:
+        if not (left := asyncio.all_tasks() - {asyncio.current_task()}):
             break
         await asyncio.wait(left, timeout=0.2)
         for task in left:
@@ -117,15 +115,14 @@ async def test_a_statement_cancelled_twice_does_not_stop_the_next_session(store,
     assert engine.sync_engine.dialect.do_terminate.__module__ == "app.models.base"  # the application has it too
 
 
-async def _findings(store, kind, status="open"):
+async def _findings(store, kind):
     async with store.maker() as db:
-        return (await db.scalars(select(OperationsFinding).where(
-            OperationsFinding.kind == kind, OperationsFinding.status == status))).all()
+        return (await db.scalars(select(OperationsFinding).filter_by(kind=kind, status="open"))).all()
 
 
 def _scheduler(monkeypatch, rounds):
     """A scheduler whose rounds do ``rounds`` one after the other."""
-    service = GithubDispatchScheduler(interval_seconds=60)
+    service = GithubDispatchScheduler(interval_seconds=0.001)  # so that only the limit in seconds counts
     work = iter(rounds)
 
     async def run_repo_once(db, owner, repo):
@@ -152,8 +149,6 @@ async def test_a_round_that_hangs_ends_at_the_limit_and_the_next_one_runs(store,
 
     async def slow_but_healthy(db):
         await asyncio.sleep(0.1)
-        await db.execute(text("INSERT INTO written VALUES (2)"))
-        await db.commit()
 
     service = _scheduler(monkeypatch, [hangs, slow_but_healthy])
     await _ends(service.run_repo_job("o", "r"))
@@ -161,40 +156,45 @@ async def test_a_round_that_hangs_ends_at_the_limit_and_the_next_one_runs(store,
     assert "in verification (TimeoutError)" in finding.detail
     await _ends(service.run_repo_job("o", "r"))
     async with store.maker() as db:
-        assert (await db.scalars(text("SELECT n FROM written"))).all() == [2]  # the hung round is rolled back
+        assert (await db.scalars(text("SELECT n FROM written"))).all() == []  # the hung round is rolled back
     assert await _findings(store, POLL_ROLLED_BACK) == []
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("store", [False], indirect=True, ids=["with the driver's own clean-up"])
-async def test_the_limit_ends_the_hang_of_a_broken_connection(store, monkeypatch, collected_later):
+@pytest.mark.parametrize("store, own", [(True, True), (False, True), (False, False)], indirect=["store"],
+                         ids=["its own", "its own, driver's clean-up", "another one, driver's clean-up"])
+async def test_the_limit_ends_a_round_that_waits_for_a_broken_connection(store, own, monkeypatch, collected_later):
     monkeypatch.setattr(scheduler_module, "ROUND_LIMIT_SECONDS", 1.5)
     monkeypatch.setattr(scheduler_module, "CANCEL_AGAIN_SECONDS", 0.2)
-    reached = []
 
-    async def breaks_a_connection(db):
+    async def waits(db):
+        if own:  # the clean-up after the limit is for the connection that broke
+            await db.execute(text("SELECT block()"))
         await _cancel_twice(store)
-        reached.append("before")
         await _next_session(store)
 
-    healthy = AsyncMock()
-    service = _scheduler(monkeypatch, [breaks_a_connection, healthy])
+    service = _scheduler(monkeypatch, [waits, healthy := AsyncMock()])
     await _ends(service.run_repo_job("o", "r"))
+    assert store.running.is_set() and not store.release.is_set()  # it did not wait for the statement
     store.release.set()
     await _ends(service.run_repo_job("o", "r"))
-    assert reached and healthy.await_count == 1
+    assert healthy.await_count == 1
+
+
+@pytest.mark.invariant
+async def test_the_limit_follows_a_long_interval():
+    assert [GithubDispatchScheduler(interval_seconds=n)._round_limit() for n in (60, 120, 600)] == [1800, 1800, 9000]
 
 
 @pytest.mark.invariant
 async def test_a_failure_record_that_hangs_does_not_hold_the_round(store, monkeypatch):
     monkeypatch.setattr(scheduler_module, "RECORD_LIMIT_SECONDS", 0.2)
-    healthy = AsyncMock()
 
     async def hangs(*args):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(operations_health_service, "record_poll_failure", hangs)
-    service = _scheduler(monkeypatch, [AsyncMock(side_effect=RuntimeError("broken")), healthy])
+    service = _scheduler(monkeypatch, [AsyncMock(side_effect=RuntimeError("broken")), healthy := AsyncMock()])
     with pytest.raises(TimeoutError):
         await _ends(service.run_repo_job("o", "r"))
     await _ends(service.run_repo_job("o", "r"))

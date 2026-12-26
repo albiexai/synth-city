@@ -47,8 +47,10 @@ logger = logging.getLogger(__name__)
 _JOB_PREFIX = "github-dispatch:"
 _WATCH_JOB = "github-dispatch-watch"  # not with the prefix: it is not the job of a repository
 
-# #3185: a round that hangs must end. This is no target for its duration: a round that it ends stops as in a crash.
+# #3185: a round that hangs must end, and it stops as in a crash. The limit is the longer one of these two. The longest
+# healthy rounds took up to 4 minutes, with an interval of 2.
 ROUND_LIMIT_SECONDS = 1800
+ROUND_LIMIT_INTERVALS = 15
 CANCEL_AGAIN_SECONDS = 30
 RECORD_LIMIT_SECONDS = 60  # to store what happened, after a round or for the watch
 OVERDUE_INTERVALS = 3      # without the end of a round
@@ -164,6 +166,9 @@ class GithubDispatchScheduler:
             if job_id in self._rounds:  # the round itself can have ended the polling of its repository
                 self._rounds[job_id] = _LastEnd(self._clock(), datetime.utcnow(), ended=True)
 
+    def _round_limit(self) -> float:
+        return max(ROUND_LIMIT_SECONDS, ROUND_LIMIT_INTERVALS * self.interval_seconds)
+
     async def _run_within_limit(self, owner: str, repo: str) -> None:
         """Run one round, and return only when it has ended: a repository never has two.
 
@@ -178,13 +183,13 @@ class GithubDispatchScheduler:
             _poll_stage.set("record_success")
             await operations_health_service.record_poll_success(owner, repo)
 
-        context = copy_context()  # the stage of the round, for its failure
+        limit, context = self._round_limit(), copy_context()  # the stage of the round, for its failure
         work = asyncio.create_task(run(), context=context)
         try:
-            ended, _ = await asyncio.wait({work}, timeout=ROUND_LIMIT_SECONDS)
+            ended, _ = await asyncio.wait({work}, timeout=limit)
             if not ended:
                 logger.error("The dispatch round of %s/%s did not end within %s seconds (stage %s)",
-                             owner, repo, ROUND_LIMIT_SECONDS, context[_poll_stage])
+                             owner, repo, limit, context[_poll_stage])
             while not ended:
                 work.cancel()
                 ended, _ = await asyncio.wait({work}, timeout=CANCEL_AGAIN_SECONDS)
