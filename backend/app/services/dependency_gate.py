@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.database import AgentTeamSlot, GithubWorkItem, TeamGithubScope
 from app.services.campaign_progress_service import IssueKey
 from app.services.campaign_record_service import milestone_title
-from app.services.dependency_facts import RequestRoom, load_facts, prove, read_target
+from app.services.dependency_facts import ProofRound, RequestRoom, load_facts, prove, read_target
 from app.services.dependency_hold_service import (
     WaitingItem, _as_read, hold_unstarted, load_waiting, release_held, store_decision,
 )
@@ -63,6 +63,7 @@ class StartCheck:
     issue: Mapping | None  # the second reading
     route: RouteFacts | None
     read_at: datetime  # naive UTC, before the request
+    proofs: ProofRound | None = None  # what ``evaluation`` used; None: it has no facts of a blocker
 
 
 class DependencyGate:
@@ -184,7 +185,7 @@ async def _read_mark(
 async def _evaluate_again(
     db: AsyncSession, scope: TeamGithubScope, gate_round: GateRound, item: GithubWorkItem, issue: Mapping,
     read_at: datetime,
-) -> Evaluation:
+) -> tuple[Evaluation, ProofRound | None]:
     client, target, scope_id = gate_round.client, gate_round.target, scope.id
     key = f"{scope.repo_owner}/{scope.repo_name}".lower(), item.issue_number
     # A confirmed count of 0 sends no request, so an item without links starts also when GraphQL is limited.
@@ -193,17 +194,31 @@ async def _evaluate_again(
     options = {"started": item.first_brief_at is not None, "observed_at": read_at, "mark_event_id": mark_event_id}
     blockers = {*links.blockers, *((mark,) if mark else ())}
     if not blockers:
-        return evaluate(key, target, links, None, {}, **options)
+        return evaluate(key, target, links, None, {}, **options), None
     try:
         proofs = await prove(db, client, scope, blockers, target, room=gate_round.room, turns=gate_round.turns)
         facts = await load_facts(db, blockers, target, proofs)
         await db.commit()
-        return evaluate(key, target, links, mark, facts, **options)
+        return evaluate(key, target, links, mark, facts, **options), proofs
     except GithubRateLimited:
         raise
     except Exception as error:  # noqa: BLE001 - what is not known holds, and the next item is tried
         await _failed(db, f"Issue {key[1]}", scope_id, error)
-        return _without_facts(key, target, links, **options)
+        return _without_facts(key, target, links, **options), None
+
+
+async def decide_again(db: AsyncSession, check: StartCheck, *, started: bool) -> Evaluation:
+    """Judge the blockers of a start check with the current records of the factory.
+
+    It sends no request and does not commit, so it can run under a writer lock.
+    """
+    before = check.evaluation
+    if check.proofs is None:
+        return before
+    mark = next((result.blocker for result in before.results if result.from_mark), None)
+    facts = await load_facts(db, {result.blocker for result in before.results}, before.target, check.proofs)
+    return evaluate(before.issue, before.target, before.links, mark, facts, started=started,
+                    observed_at=before.observed_at, mark_event_id=before.mark_event_id)
 
 
 async def check_start(
@@ -252,10 +267,10 @@ async def check_start(
         outcome = "rerouted"
     if outcome:
         return StartCheck(outcome, None, issue, route, read_at)
-    evaluation = await _evaluate_again(db, scope, gate_round, item, issue, read_at)
+    evaluation, proofs = await _evaluate_again(db, scope, gate_round, item, issue, read_at)
     if isinstance(client, GithubClient):
         client.require_poll_available()  # a limit that a request met on the way ends the round, and holds nothing
-    return StartCheck("held" if evaluation.hold else "start", evaluation, issue, route, read_at)
+    return StartCheck("held" if evaluation.hold else "start", evaluation, issue, route, read_at, proofs)
 
 
 async def refuse_unstarted(db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, check: StartCheck) -> bool:
@@ -277,6 +292,21 @@ async def refuse_unstarted(db: AsyncSession, scope: TeamGithubScope, item: Waiti
     return await release_unstarted(  # the next poll routes it again
         db, scope, item.reservation, only_if=(*_as_read(item), *_still_as_read(scope, check.issue)),
         then=dict(dispatch_status="pending", pending_reason=None, status_note=None))
+
+
+async def refuse_assignment(
+    db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, identity: tuple, evaluation: Evaluation | None,
+) -> bool:
+    """Give back what the caller's own claim had reserved, with the new hold when there is one.
+
+    ``item``: as it is now, with the lease and the mark that it has now. ``identity``: of the claim. False: the item
+    changed meanwhile, or its workspace could not be released.
+    """
+    item = replace(item, reservation=replace(item.reservation, identity=identity, own_claim=True))
+    if evaluation and evaluation.hold and await hold_unstarted(db, scope, item, evaluation, source="assignment"):
+        return True
+    return await release_unstarted(  # without a hold, or when a later round has decided
+        db, scope, item.reservation, then=dict(dispatch_status="pending", pending_reason=None, status_note=None))
 
 
 async def _failed(db: AsyncSession, what: str, scope_id: int, error: Exception) -> None:
