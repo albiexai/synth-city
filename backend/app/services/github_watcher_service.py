@@ -508,32 +508,27 @@ class GithubWatcherService:
 
     async def poll_scope(
         self, db: AsyncSession, scope: TeamGithubScope, client: GithubClient | None = None,
-        *, dependencies: DependencyGate | None = None,
+        *, dependencies: DependencyGate = DependencyGate(),
     ) -> tuple[ReadyList, dict[int, IssueLinks]] | None:
         """Give the reading of the gate for the rest of the round.
 
-        None: no gate, the ready list could not be read, or the scope changed meanwhile.
+        None: the ready list could not be read, or the scope changed meanwhile.
         """
         client = client or github_client
         # #1337: the repository this poll reads. A scope PATCH can change it while the remote read waits.
         scope_id, polled_owner, polled_name = scope.id, scope.repo_owner, scope.repo_name
         design_settings, polled_label = scope.design_review, scope.dispatch_label
-        label_read_started, reading = datetime.utcnow(), None
-        if dependencies is None:
-            labeled = await client.list_issues_with_label(polled_owner, polled_name, polled_label)
-            open_labeled = {issue["number"]: issue for issue in labeled}
-        else:
-            try:
-                reading = await dependencies.read_scope(db, scope, client)
-            except GithubRateLimited:
-                raise
-            except (httpx.HTTPError, GithubClientResponseError) as error:
-                # Only new work stops. The other stages of this scope and the other scopes go on.
-                logger.warning("The ready list of scope %s could not be read: %s", scope_id, type(error).__name__)
-                await operations_health_service.record_ready_list(scope_id, error)
-                return None
-            await operations_health_service.record_ready_list(scope_id, None)
-            label_read_started, open_labeled = reading[0].read_started_at, dict(reading[0].listed)
+        try:
+            ready, links = await dependencies.read_scope(db, scope, client)
+        except GithubRateLimited:
+            raise
+        except (httpx.HTTPError, GithubClientResponseError) as error:
+            # Only new work stops. The other stages of this scope and the other scopes go on.
+            logger.warning("The ready list of scope %s could not be read: %s", scope_id, type(error).__name__)
+            await operations_health_service.record_ready_list(scope_id, error)
+            return None
+        await operations_health_service.record_ready_list(scope_id, None)
+        open_labeled = dict(ready.listed)
         design_references = {}
         if open_labeled:
             already_observed = set(await db.scalars(select(GithubWorkItem.issue_number).where(
@@ -543,8 +538,7 @@ class GithubWatcherService:
                 GithubWorkItem.dispatch_status != "cancelled",
                 GithubWorkItem.design_reference_observed.is_(True),
             )))
-            if reading:
-                await db.commit()  # no request runs in a transaction
+            await db.commit()  # no request runs in a transaction
             design_references = await observe_design_references(
                 client, polled_owner, polled_name, open_labeled, already_observed,
                 GithubDesignReviewSettings.model_validate(design_settings or {}),
@@ -560,7 +554,7 @@ class GithubWatcherService:
             TeamGithubScope.dispatch_label,
         ).where(TeamGithubScope.id == scope_id))).one_or_none()
         if current is None or (current.repo_owner.lower(), current.repo_name.lower()) != (
-                polled_owner.lower(), polled_name.lower()) or (reading and current.dispatch_label != polled_label):
+                polled_owner.lower(), polled_name.lower()) or current.dispatch_label != polled_label:
             await db.rollback()
             return None
         # A settings change invalidates only the optional design observations.
@@ -590,7 +584,7 @@ class GithubWatcherService:
                 continue
             admission_candidates.add(number)
             admission = await self._upsert_item(
-                db, scope, issue, read_started_at=label_read_started, deferrals=deferrals,
+                db, scope, issue, read_started_at=ready.read_started_at, deferrals=deferrals,
             )
             if admission:
                 item, issue_is_current = admission
@@ -607,16 +601,13 @@ class GithubWatcherService:
         await db.commit()
         # #941: a labeled issue still without a work item after its commit, poll after poll, is a finding.
         await operations_health_service.record_admissions(scope_id, admission_candidates)
-        if reading:
-            await withdraw_absent(db, scope, reading[0])
+        await withdraw_absent(db, scope, ready)
         # The two steps compare with ``scope``. A failure can load it again, with settings that this poll did not read.
         polled = _PollSettings(polled_owner, polled_name, polled_label, milestone or None)
         if await _current_settings(db, scope_id) == polled:
             await self._recheck_active_items(db, scope, client, milestone=milestone)
         if await _current_settings(db, scope_id) == polled:
-            await self._reconcile_closed_issues(
-                db, scope, client, open_labeled_numbers=frozenset(open_labeled), milestone=milestone,
-                open_labeled=open_labeled, read_started_at=label_read_started)
+            await self._reconcile_closed_issues(db, scope, client, ready=ready, milestone=milestone)
         await github_dispatch_service.promote_deferred_retries(db, scope)
         scope.last_polled_at = datetime.utcnow()
         await db.commit()
@@ -642,7 +633,7 @@ class GithubWatcherService:
         # A team recorded at the upgrade gets its campaign once, through this poll's client (#1243). It runs in a
         # session of its own and keeps its failures. The campaign backlog is read by its own job.
         await resolve_upgrade_campaign(db, scope, client)
-        return reading
+        return ready, links
 
     async def _upsert_item(
         self, db: AsyncSession, scope: TeamGithubScope, issue: dict, *, read_started_at: datetime | None = None,
@@ -793,10 +784,8 @@ class GithubWatcherService:
         scope: TeamGithubScope,
         client: GithubClient,
         *,
-        open_labeled_numbers: frozenset[int] = frozenset(),
+        ready: ReadyList,
         milestone=None,
-        open_labeled=None,
-        read_started_at: datetime | None = None,
     ) -> None:
         stalled = (
             await db.execute(
@@ -809,33 +798,23 @@ class GithubWatcherService:
                 )
             )
         ).scalars().all()
-        # Presence in the open labeled response proves an issue is open; absence
-        # proves nothing, so absent issues must still be fetched by number.
-        stalled = [
-            item
-            for item in stalled
-            if milestone or item.issue_number not in open_labeled_numbers
-        ]
+        # Presence in the ready list proves an issue is open; absence proves nothing. The
+        # reading has confirmed each absent issue, and an unreadable one changes nothing.
+        stalled = [item for item in stalled if milestone or item.issue_number not in ready.listed]
         if not stalled:
             return
         # Scalars are captured before any await. A failed notification below
         # rolls the session back and expires every loaded row, so later loop
         # entries must never read attributes from the original objects.
         pending = [(item.id, item.issue_number, item.pr_number) for item in stalled]
-        missing = [number for _, number, _ in pending if number not in open_labeled_numbers]
-        current = dict(open_labeled or {})
-        read_started_at = read_started_at or datetime.utcnow()
         scope_id, polled = scope.id, _settings_of(scope, milestone)
-        if missing:
-            await db.commit()  # no request runs in a transaction
-            current.update(await client.get_issues_by_number(polled.owner, polled.name, missing))
         for item_id, issue_number, pr_number in pending:
             if await _current_settings(db, scope_id) != polled:
                 return  # The answers are for other settings. The next poll asks again.
-            issue = current.get(issue_number)
+            issue = ready.issue(issue_number)
             if issue is not None and issue.get("state") != "closed" and milestone and milestone_title(issue) != milestone:
                 await self._isolated(db, scope, item_id,
-                    lambda: self._defer_current(db, scope, item_id, issue, read_started_at))
+                    lambda: self._defer_current(db, scope, item_id, issue, ready.read_started_at))
                 continue
             if issue is None or issue.get("state") != "closed":
                 continue
