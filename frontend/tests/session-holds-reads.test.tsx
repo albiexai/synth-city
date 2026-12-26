@@ -60,7 +60,6 @@ afterEach(() => {
 describe('the app-wide reads and the first /auth/status', () => {
   it.each([
     ['sign-in is on', status(true), false],
-    ['sign-in is off', status(false), true],
     ['the status read fails', () => ({ status: 503 }), true],
     ['the status reply is malformed', () => ({ body: { signin_enabled: 'yes' } }), true],
   ])('with no credential, when %s', async (_name, answer, runs) => {

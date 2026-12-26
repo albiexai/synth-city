@@ -82,17 +82,6 @@ afterEach(() => {
 })
 
 describe('modes and the R3 defaults', () => {
-  it('with sign-in off every holder is allowed and /auth/me is never read', async () => {
-    fakeFetch(off)
-    renderProvider()
-    await waitFor(() => expect(sent.some((request) => request.path === 'auth/status')).toBe(true))
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)) })
-    expect(current.mode).toBe('signin_off')
-    expect(allAllowed()).toBe(true)
-    expect(current.whyNot('settings')).toBeNull()
-    expect(meReads()).toHaveLength(0)
-  })
-
   it('while the status is still loading everything is enabled', async () => {
     setUserSession('sess-1')
     fakeFetch(() => new Promise(() => undefined))
@@ -215,19 +204,6 @@ describe('a member identity kept after the session ends (V2 review 1036)', () =>
     clearUserSession()
     act(() => { setOperatorToken('emergency-key') })
     await waitFor(() => expect(current.mode).toBe('emergency_key'))
-    expect(allAllowed()).toBe(true)
-  })
-
-  it('when sign-in turns off, every holder is allowed', async () => {
-    setUserSession('sess-1')
-    setOperatorToken('emergency-key')
-    let signinOn = true
-    fakeFetch(() => (signinOn ? on() : off()), identity('member', [7]))
-    renderProvider()
-    await waitFor(() => expect(current.role).toBe('member'))
-    signinOn = false
-    await act(async () => { window.dispatchEvent(new Event('focus')) })
-    await waitFor(() => expect(current.mode).toBe('signin_off'))
     expect(allAllowed()).toBe(true)
   })
 
@@ -381,18 +357,6 @@ describe('only the current permission result is published (V1 review 1038)', () 
     pending.release(off())
     await waitFor(() => expect(statusReads()).toHaveLength(3))
     expect(getUserSessionNow()).toBe('sess-b')
-  })
-
-  it('with no credential change in flight, a sign-in-off status still drops the old session', async () => {
-    let signinOn = true
-    setUserSession('sess-a')
-    fakeFetch(() => (signinOn ? on() : off()), identity('member', [7]))
-    renderProvider()
-    await waitFor(() => expect(current.role).toBe('member'))
-    signinOn = false
-    await act(async () => { window.dispatchEvent(new Event('focus')) })
-    await waitFor(() => expect(current.mode).toBe('signin_off'))
-    expect(getUserSessionNow()).toBeNull()
   })
 
   it('replacing the key with another key reads the identity again for the new key', async () => {

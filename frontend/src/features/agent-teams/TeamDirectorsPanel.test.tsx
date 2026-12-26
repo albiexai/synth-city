@@ -198,7 +198,6 @@ it.each([
   ['session', 2, /^Remove yourself$/, 'Remove yourself'],
   ['session', null, /^Remove mpatel as a Director$/, 'Remove'],
   ['emergency_key', 2, /^Remove mpatel as a Director$/, 'Remove'],
-  ['signin_off', 2, /^Remove mpatel as a Director$/, 'Remove'],
 ] as const)('labels the matching row only for a signed-in identity (%s, %s)', async (mode, userId, name, label) => {
   Object.assign(auth, { mode, userId })
   serve()

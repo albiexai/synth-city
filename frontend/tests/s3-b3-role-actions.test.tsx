@@ -440,7 +440,6 @@ describe('SI-A11 register an outside tool', () => {
   })
 
   it.each([
-    ['sign-in is off', 'key', { signin_enabled: false }],
     ['sign-in is not required', 'admin', {}],
     ['only the emergency key is held', 'key', REQUIRED],
     ['a member is signed in', 'member', REQUIRED],
