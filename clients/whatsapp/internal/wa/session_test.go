@@ -3,12 +3,15 @@ package wa
 import (
 	"context"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
 	"synth.local/whatsapp/internal/logx"
@@ -67,8 +70,52 @@ func TestLibraryEventsReachTheSession(t *testing.T) {
 func TestUnlinkedSessionDoesNotConnect(t *testing.T) {
 	s := openFile(t, filepath.Join(t.TempDir(), "session.db"))
 	s.dial = func(context.Context) error { t.Error("an unlinked session dialled"); return nil }
-	if err := s.Connect(context.Background()); s.Linked() || err != ErrNotLinked {
-		t.Fatalf("linked %v, Connect %v", s.Linked(), err)
+	if err := s.Connect(context.Background()); s.Linked() || err != ErrNotLinked || s.State() != LoggedOut {
+		t.Fatalf("linked %v, Connect %v, state %s", s.Linked(), err, s.State())
+	}
+}
+
+// A port on this host stands in for WhatsApp. It takes the TCP connection and
+// never answers the WebSocket request.
+func TestDialThatGetsNoAnswerEnds(t *testing.T) {
+	before := dialLimit
+	t.Cleanup(func() { dialLimit = before })
+	dialLimit = 200 * time.Millisecond
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+
+	s := openFile(t, filepath.Join(t.TempDir(), "session.db"))
+	// A made-up link and a local address, which the library takes from here.
+	s.client.Store.ID = &types.JID{User: "1000", Server: types.DefaultUserServer}
+	s.client.MessengerConfig = &whatsmeow.MessengerConfig{WebsocketURL: "ws://" + silent.Addr().String()}
+	// The cleanup ends a dial that hangs, so that Close can run.
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	ended := make(chan error, 1)
+	go func() { ended <- s.Connect(ctx) }()
+	select {
+	case err := <-ended:
+		if err != ErrNotReached || s.State() != Disconnected {
+			t.Fatalf("Connect %v, state %s", err, s.State())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Connect did not return")
+	}
+}
+
+// A library client with no socket notes that a disconnect was asked for.
+func TestDisconnectReachesTheLibrary(t *testing.T) {
+	s := openFile(t, filepath.Join(t.TempDir(), "session.db"))
+	library := s.client.DangerousInternals()
+	if library.IsExpectedDisconnect() {
+		t.Fatal("a new client already expects a disconnect")
+	}
+	s.Disconnect()
+	if !library.IsExpectedDisconnect() {
+		t.Fatal("Disconnect did not reach the library")
 	}
 }
 
