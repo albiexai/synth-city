@@ -6,10 +6,13 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
 from app.config import settings
 from app.database import get_db
 from app.main import app
 from tests.agent_teams.test_github_verification_service import db  # noqa: F401
+from tests.auth_clients import admin, anonymous, gated_app
 
 
 OPERATOR = "synthetic-setup-preflight-operator"
@@ -175,6 +178,50 @@ async def test_preflight_presence_map_and_host_guidance_are_safe(client, monkeyp
     assert "/synthetic/private/key/path" not in response.text
     assert PRIVATE not in response.text
     assert OPERATOR not in response.text
+
+
+STEPS = {
+    "github_token": "Configure github_token in the backend", "both_keys": "Configure github_token and operator_token",
+    "app": "Configure the existing GitHub App", "harness": "Install the required harness",
+    "restart": "Apply the documented backend restart", "labels": "Create missing labels",
+}
+EVERY_STEP = ["both_keys", "app", "harness", "restart", "labels"]
+
+
+@pytest.mark.parametrize("required, key, token, labels, steps", [
+    (True, "", PRIVATE, ["dispatch", "design"], ["harness"]),
+    (True, "", PRIVATE, [], ["harness", "labels"]),
+    (True, "", "", ["dispatch", "design"], ["github_token", "app", "harness", "restart"]),
+    (True, OPERATOR, PRIVATE, ["dispatch", "design"], EVERY_STEP),  # a configured key: as before
+    (False, OPERATOR, PRIVATE, ["dispatch", "design"], EVERY_STEP),  # sign-in off: as before
+])
+@pytest.mark.asyncio
+async def test_a_factory_without_a_key_lists_only_the_steps_still_to_do(
+    monkeypatch, db, tmp_path, required, key, token, labels, steps,
+):
+    """#3195: it must not send the person to configure a key that this factory does without."""
+    checkout = _init_checkout(tmp_path / "synthetic-repo")
+    monkeypatch.setattr(settings, "signin_required", required)
+    monkeypatch.setattr(settings, "operator_token", key)
+    monkeypatch.setattr(settings, "github_token", token)
+
+    async def repository(*_args, **_kwargs):
+        return {"name": "synthetic-repo", "default_branch": "main"}
+
+    async def existing_labels(*_args, **_kwargs):
+        return labels
+
+    monkeypatch.setattr("app.api.v1.factory.github_client.get_repository", repository)
+    monkeypatch.setattr("app.api.v1.factory.github_client.list_repo_labels", existing_labels)
+    body = {"repo_owner": "example", "repo_name": "synthetic-repo", "repo_path": str(checkout),
+            "dispatch_label": "dispatch", "design_label": "design", "dispatch_auth_mode": "token"}
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as real_app:
+        async with (anonymous(real_app) if key else admin(real_app, db)) as caller:
+            response = await caller.post("/api/v1/factory/setup-preflight", json=body,
+                                         headers={"X-Synth-City-Operator-Token": key} if key else {})
+    assert response.status_code == 200, response.text
+    lines = response.json()["host_guidance"]
+    assert [next(name for name, start in STEPS.items() if line.startswith(start)) for line in lines] == steps
 
 
 @pytest.mark.asyncio
