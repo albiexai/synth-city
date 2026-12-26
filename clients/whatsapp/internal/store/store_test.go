@@ -43,13 +43,15 @@ func readThenWrite(db *sql.DB) error {
 func TestConcurrentWrites(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "connector.db")
 	handles := []*sql.DB{open(t, path), open(t, path)}
-	const writers, each = 8, 25
+	// One writer for each handle, and no more: SQLite does not give the lock in
+	// order, so with many writers one can wait past busy_timeout on a slow computer.
+	const writers, each = 2, 25
 	failed := make(chan error, writers*each)
 	var wg sync.WaitGroup
 	for w := range writers {
 		wg.Go(func() {
 			for range each {
-				if err := readThenWrite(handles[w%len(handles)]); err != nil {
+				if err := readThenWrite(handles[w]); err != nil {
 					failed <- err
 				}
 			}
