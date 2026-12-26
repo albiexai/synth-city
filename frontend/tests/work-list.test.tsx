@@ -296,7 +296,7 @@ describe("why work waits", () => { // invariant
     await open([item(dependencies)], [issue(dependencies, "dispatch_label_missing")]);
     for (const element of [state(), issues()]) {
       const reason = element.querySelector<HTMLElement>("[data-dependency-reason]")!;
-      expect(reason).toHaveTextContent(new RegExp(`^${text.replace(/[.#]/g, "\\$&")}$`));
+      expect(reason.textContent).toBe(text);
       expect(reason.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
       expect(links(reason)).toEqual(expected);
     }
