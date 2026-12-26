@@ -16,7 +16,9 @@ from app.database import Base, _sqlite_columns, _sqlite_migrate_factory_users, g
 from app.models.base import configure_sqlite_connection
 from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, TeamDirector
 from app.services import principal
+from app.services.github_client import GithubUserProfile, github_client
 from app.services.instance_identity import install_factory_instance
+from tests.auth_clients import admin, anonymous, gated_app, member
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 USERS = "/api/v1/users"
@@ -44,6 +46,7 @@ async def user_store(tmp_path, request):
 
 @pytest_asyncio.fixture
 async def user_client(user_store, monkeypatch):
+    """Made-up callers below the gate, for the files that still import this fixture. No test here uses it."""
     async def fixture_user(request, db):
         claimed_id = request.headers.get("X-Fixture-User")
         user = await db.get(FactoryUser, int(claimed_id)) if claimed_id else None
@@ -105,29 +108,48 @@ def refusal(response):
     return response.status_code, detail["code"] if isinstance(detail, dict) else detail
 
 
-async def test_active_user_lifecycle_and_audit(user_client, user_store):
+@pytest_asyncio.fixture
+async def admin_client(user_store):
+    with gated_app(user_store) as app:
+        async with user_store() as db, admin(app, db) as client:
+            yield client
+
+
+async def _own_id(client):
+    return (await client.get("/api/v1/auth/me")).json()["user_id"]
+
+
+async def test_active_user_lifecycle_and_audit(admin_client, user_store, monkeypatch):
+    async def profile(*, login):
+        return GithubUserProfile(91, login, "Fixture Name", None, None)
+
+    monkeypatch.setattr(github_client, "get_user_profile", profile)
+    for name, value in {"github_oauth_client_id": "fixture-client", "github_oauth_client_secret": "fixture-secret",
+                        "synth_city_public_url": "https://factory.invalid"}.items():
+        monkeypatch.setattr(settings, name, value)
+    async with user_store.begin() as db:
+        await seed_user(db, None, "admin", bootstrap=True)
     payload = {"github_login": "fixture-user", "display_name": "Fixture Name", "role": "member"}
-    response = await user_client.post(USERS, headers=OPERATOR, json=payload)
+    response = await admin_client.post(USERS, json=payload | {"github_user_id": 91})
     assert response.status_code == 201
     user = response.json()
     user_id = user["id"]
     legacy = {"id": user_id, **payload, "is_bootstrap": False}
     assert user == {
-        **legacy, "github_user_id": None, "github_avatar_url": None, "removed_at": None, "last_signed_in_at": None,
+        **legacy, "github_user_id": 91, "github_avatar_url": None, "removed_at": None, "last_signed_in_at": None,
     }
-    assert refusal(await user_client.post(USERS, headers=OPERATOR, json=payload)) == (409, "user_exists")
+    assert refusal(await admin_client.post(USERS, json=payload | {"github_user_id": 91})) == (409, "user_exists")
 
-    listing = await user_client.get(USERS)
+    listing = await admin_client.get(USERS)
     assert listing.status_code == 200
     assert {**user, "directed_preset_ids": []} in listing.json()
     assert sum(entry["is_bootstrap"] for entry in listing.json()) == 1
 
-    patched = await user_client.patch(f"{USERS}/{user_id}", headers=OPERATOR,
-                                      json={"role": "admin", "display_name": "New name"})
+    patched = await admin_client.patch(f"{USERS}/{user_id}", json={"role": "admin", "display_name": "New name"})
     assert patched.status_code == 200
     assert patched.json() == {**legacy, "display_name": "New name", "role": "admin"}
-    assert (await user_client.delete(f"{USERS}/{user_id}", headers=OPERATOR)).status_code == 204
-    assert user_id not in {entry["id"] for entry in (await user_client.get(USERS)).json()}
+    assert (await admin_client.delete(f"{USERS}/{user_id}")).status_code == 204
+    assert user_id not in {entry["id"] for entry in (await admin_client.get(USERS)).json()}
 
     async with user_store() as db:
         assert (await db.get(FactoryUser, user_id)).removed_at is not None
@@ -138,7 +160,7 @@ async def test_active_user_lifecycle_and_audit(user_client, user_store):
             assert f"user {user_id}." in entry.sanitized_reason
 
 
-async def test_users_lists_each_users_directed_presets(user_client, user_store):
+async def test_users_lists_each_users_directed_presets(user_store):
     async with user_store.begin() as db:
         first = await seed_user(db, "first", role="admin")
         second = await seed_user(db, "second")
@@ -147,7 +169,9 @@ async def test_users_lists_each_users_directed_presets(user_client, user_store):
         shared_team = await seed_directed_team(db, "shared team", first.id)
         db.add(TeamDirector(preset_id=shared_team, user_id=second.id))
 
-    response = await user_client.get(USERS, headers=OPERATOR)
+    with gated_app(user_store) as app:
+        async with user_store() as db, member(app, db) as reader:
+            response = await reader.get(USERS)
     assert response.status_code == 200
     assignments = {row["id"]: row["directed_preset_ids"] for row in response.json()}
     assert assignments[first.id] == [first_team, shared_team]
@@ -208,42 +232,35 @@ async def test_login_case_migration_ignores_removed(login_migration_db):
     ("PATCH", f"{USERS}/1", {"role": "member"}),
     ("DELETE", f"{USERS}/1", None),
 ])
-async def test_user_writes_require_an_admin(user_client, user_store, method, path, payload):
-    async with user_store.begin() as db:
-        member = await seed_user(db, "fixture-member")
-    assert refusal(await user_client.request(method, path, json=payload)) == (401, "operator_token_required")
-    assert refusal(await user_client.request(method, path, headers=acting_as(member.id),
-                                             json=payload)) == (403, "admin_required")
+async def test_user_writes_require_an_admin(user_store, method, path, payload):
+    with gated_app(user_store) as app:
+        async with user_store() as db, member(app, db) as person, anonymous(app) as nobody:
+            assert refusal(await nobody.request(method, path, json=payload)) == (401, "signin_required")
+            assert refusal(await person.request(method, path, json=payload)) == (403, "admin_required")
 
 
-async def test_bootstrap_user_cannot_be_demoted_or_removed(user_client, user_store):
+async def test_bootstrap_user_cannot_be_demoted_or_removed(admin_client, user_store):
     async with user_store.begin() as db:
         bootstrap = await seed_user(db, None, "admin", bootstrap=True)
-        await seed_user(db, "other-admin", "admin")
     path = f"{USERS}/{bootstrap.id}"
-    assert refusal(await user_client.patch(path, headers=OPERATOR,
-                                           json={"role": "member"})) == (409, "bootstrap_user_fixed")
-    assert refusal(await user_client.delete(path, headers=OPERATOR)) == (409, "bootstrap_user_fixed")
-    assert (await user_client.patch(path, headers=OPERATOR, json={"display_name": "Operator"})).status_code == 200
+    assert refusal(await admin_client.patch(path, json={"role": "member"})) == (409, "bootstrap_user_fixed")
+    assert refusal(await admin_client.delete(path)) == (409, "bootstrap_user_fixed")
+    assert (await admin_client.patch(path, json={"display_name": "Operator"})).status_code == 200
 
 
-async def test_last_active_admin_cannot_be_demoted_or_removed(user_client, user_store):
-    async with user_store.begin() as db:
-        admin = await seed_user(db, "sole-admin", "admin")
-    path = f"{USERS}/{admin.id}"
-    assert refusal(await user_client.patch(path, headers=acting_as(admin.id),
-                                           json={"role": "member"})) == (409, "last_admin")
-    assert refusal(await user_client.delete(path, headers=acting_as(admin.id))) == (409, "last_admin")
+async def test_last_active_admin_cannot_be_demoted_or_removed(admin_client):
+    path = f"{USERS}/{await _own_id(admin_client)}"
+    assert refusal(await admin_client.patch(path, json={"role": "member"})) == (409, "last_admin")
+    assert refusal(await admin_client.delete(path)) == (409, "last_admin")
 
 
-async def test_concurrent_admin_changes_leave_one_active_admin(user_client, user_store):
-    async with user_store.begin() as db:
-        first = await seed_user(db, "first-admin", "admin")
-        second = await seed_user(db, "second-admin", "admin")
-    responses = await asyncio.gather(
-        user_client.patch(f"{USERS}/{first.id}", headers=acting_as(first.id), json={"role": "member"}),
-        user_client.delete(f"{USERS}/{second.id}", headers=acting_as(second.id)),
-    )
+async def test_concurrent_admin_changes_leave_one_active_admin(user_store):
+    with gated_app(user_store) as app:
+        async with user_store() as db, admin(app, db) as first, admin(app, db) as second:
+            first_path, second_path = f"{USERS}/{await _own_id(first)}", f"{USERS}/{await _own_id(second)}"
+            responses = await asyncio.gather(
+                first.patch(first_path, json={"role": "member"}), second.delete(second_path),
+            )
     assert sorted(response.status_code for response in responses) in ([200, 409], [204, 409])
     assert refusal(next(response for response in responses if response.status_code == 409)) == (409, "last_admin")
     async with user_store() as db:
@@ -251,7 +268,7 @@ async def test_concurrent_admin_changes_leave_one_active_admin(user_client, user
             FactoryUser.role == "admin", FactoryUser.removed_at.is_(None))) == 1
 
 
-async def test_user_removal_preserves_all_affected_teams(user_client, user_store):
+async def test_user_removal_preserves_all_affected_teams(admin_client, user_store):
     async with user_store.begin() as db:
         await seed_user(db, None, "admin", bootstrap=True)
         departing = await seed_user(db, "departing-director")
@@ -262,14 +279,14 @@ async def test_user_removal_preserves_all_affected_teams(user_client, user_store
         db.add_all(TeamDirector(preset_id=team.id, user_id=departing.id) for team in teams)
 
     path = f"{USERS}/{departing.id}"
-    denied = await user_client.delete(path, headers=OPERATOR)
+    denied = await admin_client.delete(path)
     assert refusal(denied) == (409, "last_team_director")
     assert denied.json()["detail"]["team_ids"] == [team.id for team in teams]
     async with user_store.begin() as db:
         assert (await db.get(FactoryUser, departing.id)).removed_at is None
         db.add_all(TeamDirector(preset_id=team.id, user_id=successor.id) for team in teams)
 
-    assert (await user_client.delete(path, headers=OPERATOR)).status_code == 204
+    assert (await admin_client.delete(path)).status_code == 204
     async with user_store() as db:
         remaining = (await db.scalars(select(TeamDirector).order_by(TeamDirector.preset_id))).all()
         assert [(entry.preset_id, entry.user_id) for entry in remaining] == [
