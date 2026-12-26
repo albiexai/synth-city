@@ -1568,6 +1568,35 @@ async def test_continuation_requester_cancels_without_operator_impersonation(
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["plan", "continuation"])
+async def test_a_rejection_wakes_the_owner_for_exactly_its_message(client, db, monkeypatch, kind):
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    if kind == "plan":
+        item, members, tokens = await _dispatch_approval_fixture(db)
+        approval = await client.post(
+            "/api/v1/agent-mail/approval-requests", headers={"X-Synth-City-Session-Token": tokens[1]},
+            json={"work_item_id": item.id, "dispatch_nonce": item.dispatch_nonce, "summary": "bounded plan"})
+        path, approval_id = "decisions", approval.json()["id"]
+    else:
+        item, _scope, members, tokens, _workspace = await _continuation_approval_fixture(db)
+        _stub_continuation_github(monkeypatch)
+        proposed = await client.post(
+            f"/api/v1/agent-teams/github-work-items/{item.id}/continuation-requests",
+            headers={"X-Synth-City-Session-Token": tokens[1]}, json=_continuation_request_body(item))
+        path, approval_id = "continuation-decisions", proposed.json()["approval"]["id"]
+    wake = AsyncMock()
+    monkeypatch.setattr(agent_mail_service, "auto_nudge_members", wake)
+    decided = await client.post(
+        f"/api/v1/agent-mail/{path}", headers={"X-Synth-City-Session-Token": tokens[0]},
+        json={"approval_request_id": approval_id, "work_item_id": item.id, "dispatch_nonce": item.dispatch_nonce,
+              "decision": "rejected", "reason": "Revise it"})
+    assert decided.status_code == 200
+    assert wake.await_args.args[1:] == ({members[1].id},)
+    assert wake.await_args.kwargs == {"message_ids": [decided.json()["id"]]}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_continuation_decision_guard_uses_database_current_escalation(
     client, db, monkeypatch
 ):
@@ -2232,11 +2261,12 @@ async def test_explicit_initial_approval_route_commits_authority_then_links_mail
     item, members, tokens = await _dispatch_approval_fixture(db)
     observed_linkage = []
 
-    async def observe_nudge(nudge_db, member_ids, **_kwargs):
+    async def observe_nudge(nudge_db, member_ids, *, message_ids):
         approval = (
             await nudge_db.execute(select(GithubApprovalRequest))
         ).scalar_one()
         observed_linkage.append((approval.request_message_id, member_ids))
+        assert message_ids == [approval.request_message_id]
 
     monkeypatch.setattr(agent_mail_service, "auto_nudge_members", observe_nudge)
     response = await client.post(
