@@ -95,12 +95,13 @@ from app.models.database import (  # noqa: E402
 )
 
 VIEW_KEYS = {"estimate_minutes", "limit_minutes", "extension_minutes", "effective_limit_minutes",
-             "ceiling_minutes", "extension_cap_minutes"}
+             "ceiling_minutes", "extension_cap_minutes", "approximate_used_minutes", "approximate_left_minutes"}
 
 
 def _row(**values):
     return SimpleNamespace(effort_estimate_minutes=values.get("estimate"), effort_limit_minutes=values.get("limit"),
-                           effort_extension_minutes=values.get("extension", 0))
+                           effort_extension_minutes=values.get("extension", 0),
+                           effort_elapsed_seconds=values.get("elapsed", 0))
 
 
 def test_an_item_without_a_recorded_limit_has_no_view():
@@ -110,7 +111,8 @@ def test_an_item_without_a_recorded_limit_has_no_view():
 def test_the_view_shows_the_estimate_the_limit_and_the_room_under_the_ceiling():
     view = service.effort_view(_row(estimate=60, limit=60), SimpleNamespace(max_item_effort_minutes=120))
     assert view == {"estimate_minutes": 60, "limit_minutes": 60, "extension_minutes": 0,
-                    "effective_limit_minutes": 60, "ceiling_minutes": 120, "extension_cap_minutes": 15}
+                    "effective_limit_minutes": 60, "ceiling_minutes": 120, "extension_cap_minutes": 15,
+                    "approximate_used_minutes": 0, "approximate_left_minutes": 60}
 
 
 def test_the_view_shows_an_extension_and_the_room_still_left():
@@ -118,6 +120,9 @@ def test_the_view_shows_an_extension_and_the_room_still_left():
     assert view["extension_minutes"] == 15 and view["effective_limit_minutes"] == 75
     # #1101: another step of up to the per-step cap fits under the ceiling.
     assert view["extension_cap_minutes"] == 15 and set(view) == VIEW_KEYS
+    # #2623: past the limit nothing is left, never a negative number.
+    past = service.effort_view(_row(limit=60, elapsed=75 * 60), SimpleNamespace(max_item_effort_minutes=120))
+    assert (past["approximate_used_minutes"], past["approximate_left_minutes"]) == (75, 0)
 
 
 def test_the_view_clamps_the_next_step_to_the_room_left_under_the_ceiling():
@@ -189,7 +194,7 @@ async def test_the_revision_view_without_a_recorded_limit_shows_none(fx):
 
 @pytest.mark.asyncio
 async def test_the_work_item_context_shows_the_estimate_the_limit_and_the_extension(fx):
-    await _limited(fx, limit=60, effort_extension_minutes=15)
+    await _limited(fx, limit=60, effort_extension_minutes=15, effort_elapsed_seconds=20 * 60 + 59)
     await _revision(fx)
     session = await _owner_session(fx)
     async with fx.maker() as db:
@@ -198,6 +203,8 @@ async def test_the_work_item_context_shows_the_estimate_the_limit_and_the_extens
     assert context.effort is not None
     shown = context.effort.model_dump()
     assert shown["limit_minutes"] == 60 and shown["extension_minutes"] == 15
+    # #2623: the ledger's whole minutes used, and what is left of the limit with its extensions.
+    assert (shown["approximate_used_minutes"], shown["approximate_left_minutes"]) == (20, 55)
     assert shown["effective_limit_minutes"] == 75 and shown["ceiling_minutes"] == 120
     assert context.active_revision is not None and context.active_revision.effort == context.effort
     _no_private_values(fx, shown)

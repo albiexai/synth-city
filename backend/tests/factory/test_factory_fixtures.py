@@ -244,7 +244,8 @@ async def test_v13_frozen_responses_enforce_explicit_field_allowlist():
     """
     safe_item_keys = set(wire.SafeWorkItem.model_fields) - {
         "scope_default_effort_limit_minutes", "plan_estimate_minutes", "plan_limit_minutes", "plan_refusal",
-        "difficulty_provenance", "dispatch_priority",
+        "difficulty_provenance", "dispatch_priority", "approximate_effort_used_minutes",
+        "approximate_effort_left_minutes",
     }
     summary = json.loads((FIXTURES / "schema.json").read_text())["models"]["AgentTeamSummaryResponse"]
     assert set(summary["properties"]) == set(wire.AgentTeamSummaryResponse.model_fields)
