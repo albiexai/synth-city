@@ -1,10 +1,1 @@
 # SI-C6: Harness scope and files. Test files that still run with sign-in off. Paths are relative to backend/.
-tests/test_api_rename.py
-tests/test_claude_install_version.py
-tests/test_file_access_guard.py
-tests/test_harness_scope.py
-tests/test_harness_scope_data_routes.py
-tests/test_harness_scope_response_info.py
-tests/test_memory_no_project.py
-tests/test_projects_api_home_scope.py
-tests/test_settings_write_guard.py
