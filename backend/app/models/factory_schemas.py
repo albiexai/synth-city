@@ -224,6 +224,7 @@ class WorkProjection(FactoryModel):
     workspace: WorkspaceAssociation | None
     actions: list[FactoryAction]
     links: LinkHints
+    dependencies: "DependencyInfo | None" = Field(default=None, exclude_if=lambda value: value is None)
 
 
 # The same words as dependency_rules.HoldReason.
@@ -247,9 +248,10 @@ class DependencyBlocker(FactoryModel):
 class DependencyInfo(FactoryModel):
     """What an item waits for, for one reader. Only dependency_projection.py makes it."""
     state: Literal["held", "warning"]
-    reason: DependencyReason
+    reason: DependencyReason | Literal["cycle"]
     text: str
     blockers: list[DependencyBlocker]
+    cycle: "CycleInfo | None" = Field(default=None, exclude_if=lambda value: value is None)
     read_at: Timestamp | None  # None: the links could not be read
 
 
@@ -352,6 +354,7 @@ class WorkNotStartedIssue(FactoryModel):
     labels: list[str]
     reason: Literal["scope_filtered", "design_label", "dispatch_label_missing", "waiting_for_builder", "ready"]
     lanes: list[str] = Field(default_factory=list)
+    dependencies: "DependencyInfo | None" = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkCampaign(FactoryModel):

@@ -24,7 +24,7 @@ from app.services.dependency_rules import BaseTarget, Evaluation, evaluate, find
 from app.services.github_app_auth_service import GithubAppAuthError
 from app.services.github_client import GithubClient
 from app.services.github_rate_limit_service import github_rate_limit_service
-from app.services.issue_links_service import load_links
+from app.services.issue_links_service import Blocker, load_links
 from app.services.work_item_states import FINISHED_STATUSES, is_done
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,14 @@ DISPLAY_INTERVAL = timedelta(minutes=10)  # a merge, or a new head of the branch
 # that a round drops, and it is there for an issue that never had one. No scope matches its value, so reads leave it out.
 NEWEST_ROUND = 0
 _NEWEST_ROUND_VALUE = {"issue": ["", NEWEST_ROUND], "base_ref": None}
+
+
+@dataclass(frozen=True)
+class Cycle:
+    """Issues that wait for each other. It can name issues that a reader may not see: use ``project_cycle``."""
+    issues: tuple[IssueKey, ...]
+    # For each issue what GitHub said about it as a blocker, with its repository's number: a name can be taken over.
+    links: tuple[frozenset[Blocker], ...]
 
 
 @dataclass(frozen=True)
@@ -118,13 +126,14 @@ async def load_display(db: AsyncSession, scope_ids: Collection[int]) -> dict[tup
             if (value["issue"][0], value["base_ref"]) == (f"{owner}/{name}".lower(), base_ref)}
 
 
-async def load_cycles(db: AsyncSession, scope_ids: Collection[int]) -> list[tuple[IssueKey, ...]]:
-    """Each cycle with an issue of these scopes, once, for display only.
+async def load_cycles(
+    db: AsyncSession, shown_decisions: Mapping[tuple[int, int], Evaluation],
+) -> dict[tuple[int, int], Cycle]:
+    """The cycle of each issue that is in one, by scope and issue number, for display only.
 
-    A cycle can go through the repository of another team, so this reads the decisions of every scope. Its answer can
-    name issues that a reader may not see: only what ``project_cycle`` makes of it may leave the services.
+    A cycle can go through the repository of another team. So ``shown_decisions`` has those of every scope.
     """
-    decisions = await load_display(db, (await db.scalars(select(TeamGithubScope.id))).all())
+    decisions = dict(shown_decisions)
     item = GithubWorkItem
     for row in await db.execute(select(
         item.scope_id, item.issue_number, item.first_brief_at, item.dependency_hold, item.dependency_checked_at,
@@ -150,14 +159,18 @@ async def load_cycles(db: AsyncSession, scope_ids: Collection[int]) -> list[tupl
     for decision in decisions.values():
         if (number := decision.target.repository_id) is not None:
             names[number] = min(decision.issue[0], names.get(number, decision.issue[0]))
-    edges, asked = defaultdict(set), set()
-    for (scope_id, _), decision in decisions.items():
-        issue = names.get(decision.target.repository_id, decision.issue[0]), decision.issue[1]
-        edges[issue].update((names.get(result.blocker.repository_id, result.blocker.repository), result.blocker.number)
-                            for result in decision.results if not result.done)
-        if scope_id in scope_ids:
-            asked.add(issue)
-    return [cycle for cycle in find_cycles(edges) if not asked.isdisjoint(cycle)]
+    edges, links, issues = defaultdict(set), defaultdict(set), {}
+    for key, decision in decisions.items():
+        issues[key] = issue = names.get(decision.target.repository_id, decision.issue[0]), decision.issue[1]
+        for result in decision.results:
+            if not result.done:
+                blocker = result.blocker
+                blocks = names.get(blocker.repository_id, blocker.repository), blocker.number
+                edges[issue].add(blocks)
+                links[blocks].add(blocker)
+    cycles = {issue: Cycle(cycle, tuple(frozenset(links[each]) for each in cycle))
+              for cycle in find_cycles(edges) for issue in cycle}
+    return {key: cycles[issue] for key, issue in issues.items() if issue in cycles}
 
 
 class DependencyDisplay:

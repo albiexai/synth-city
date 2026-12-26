@@ -14,12 +14,13 @@ from app.models.database import (
     AgentTeamPreset, FactoryUser, GithubRepositoryName, MailAgentSession, MailExternalActor, TeamDirector,
     TeamGithubScope,
 )
+from app.services.dependency_display_service import Cycle
 from app.services.dependency_projection import Reader, project, project_cycle, reader_for
 from app.services.dependency_rules import BaseTarget, HoldReason, from_json, to_json
 from app.services.issue_links_service import Blocker
 from app.services.principal import Principal
 from tests.agent_teams.test_dependency_rules import (
-    COMPLETED, ELSEWHERE, MERGED, NOT_PLANNED, OPEN, REOPENED, UNREAD_PULL, UNRESOLVED, issue, judge,
+    COMPLETED, ELSEWHERE, MERGED, NOT_PLANNED, OPEN, REOPENED, TARGET, UNREAD_PULL, UNRESOLVED, issue, judge,
 )
 from tests.test_auth_clients import TEAM_ID
 from tests.test_auth_clients import session_maker as session_maker
@@ -140,19 +141,35 @@ def test_hidden_blocker_leaves_no_trace(reason, started):
     assert answer["blockers"] == [{"reason": reason, "text": HIDDEN, "hidden": True}]
 
 
+def cycle_of(*blockers):
+    """Each issue as GitHub named it: one ``Blocker``, or several from different readings."""
+    links = [each if isinstance(each, tuple) else (each,) for each in blockers]
+    return Cycle(tuple((each[0].repository, each[0].number) for each in links), tuple(map(frozenset, links)))
+
+
 def test_cycle_with_an_outside_issue_is_cut_for_a_limited_reader():
-    cycle = (("o/r", 1), (SECRET.repository, SECRET.number), ("o/r", 2))
-    cut = raw(project_cycle(cycle, FULL))
+    cycle = cycle_of(issue(OPEN, 1), SECRET, issue(OPEN, 2))
+    cut = raw(project_cycle(cycle, FULL, TARGET))
     assert not [secret for secret in ("secret", "4321") if secret in cut]
     assert json.loads(cut) == {
         "text": "#1, #2 and an issue in another repository wait for each other", "hidden": True,
         "issues": [{"repository": "o/r", "number": n, "url": f"https://github.com/o/r/issues/{n}"} for n in (1, 2)],
     }
-    whole = project_cycle(cycle, Reader(FULL.repositories | {SECRET.repository}))
-    assert whole.text == "o/r#1, secret-owner/secret-name#4321 and o/r#2 wait for each other"
+    whole = project_cycle(cycle, Reader(FULL.repositories | {SECRET.repository}), TARGET)
+    assert whole.text == "#1, secret-owner/secret-name#4321 and #2 wait for each other"
     assert (len(whole.issues), whole.hidden) == (3, False)
-    assert project_cycle(cycle[:1], FULL).text == "#1 waits for itself"
-    assert json.loads(raw(project_cycle(cycle, Reader(frozenset())))) == {"text": HIDDEN, "issues": [], "hidden": True}
+    assert project_cycle(cycle_of(issue(OPEN, 1)), FULL, TARGET).text == "#1 waits for itself"
+    # The own repository is visible for everyone, but not while its name has two numbers.
+    assert raw(project_cycle(cycle, Reader(frozenset()), TARGET)) == cut
+    assert json.loads(raw(project_cycle(cycle, Reader(frozenset(), {"o/r": None}), TARGET))) == {
+        "text": HIDDEN, "issues": [], "hidden": True}
+
+
+def test_cycle_hides_an_issue_with_two_repository_numbers():
+    """One reading was before the name was taken over, and the target was read without a number."""
+    taken = issue(OPEN, 2), issue(OPEN, 2, repository_id=70)
+    info = project_cycle(cycle_of(issue(OPEN, 1), taken), FULL, BaseTarget("o/r", None, "main", None))
+    assert info.text == "#1 and an issue in another repository wait for each other"
 
 
 OWN, TEAM, OFF, OTHER = "o/r", "team/one", "team/off", "other/two"  # OWN is the item's repository and has no scope
@@ -272,11 +289,12 @@ async def test_repository_that_took_over_a_name_is_hidden(session_maker, two_sco
                 assert "o/other#6" in text, (case, kind)
                 shown = [word in text for word in ("acme", "taken", "4321", "secret title")]
                 assert shown == [visible] * 4, (case, kind)
-                if case == "taken, not yet recorded":
-                    continue  # a cycle has no numbers, so it needs the recorded conflict
-                cycle = raw(project_cycle((("o/other", 6), (TAKEN, 4321), ("o/other", 7), (TAKEN, 4322)), reader))
+                others = [issue(OPEN, each, "o/other", 8) for each in (6, 7)]
+                cycle = raw(project_cycle(
+                    cycle_of(others[0], taken, others[1], replace(taken, number=4322)), reader, TARGET))
                 assert [word in cycle for word in ("taken", "4321", "4322")] == [visible] * 3, (case, kind)
-                assert visible or "#6, #7 and an issue in another repository wait for each other" in cycle
+                assert visible or (
+                    "o/other#6, o/other#7 and an issue in another repository wait for each other") in cycle
 
 
 @pytest.mark.asyncio
