@@ -11,6 +11,7 @@ from sqlalchemy import update
 
 from app.models.database import TeamGithubScope
 from app.services.github_effort_limit_service import EffortLimitError, effort_limit_service as service
+from tests.auth_clients import gated_app, member
 from tests.agent_teams.test_effort_limit import (  # noqa: F401  (fixtures and helpers shared)
     T0, _code, _extend, _item, _limited, _set, fx,
 )
@@ -170,14 +171,21 @@ def _no_private_values(fx, payload):
     assert fx.nonce not in text and "fixture-lease" not in text
 
 
+async def _revision_view(fx):
+    with gated_app(fx.maker) as app:
+        async with fx.maker() as db, member(app, db) as person:
+            answer = await person.get(f"/api/v1/agent-teams/github-work-items/{fx.item_id}/scope-revisions")
+    assert answer.status_code == 200, answer.text
+    return answer.json()
+
+
 @pytest.mark.asyncio
 async def test_the_revision_view_shows_the_recorded_estimate_and_limit(fx):
     await _limited(fx, limit=60)
     await _revision(fx)
-    async with fx.maker() as db:
-        rows = await agent_teams.list_github_work_item_scope_revisions(fx.item_id, principal=None, db=db)
-    assert len(rows) == 1 and rows[0].effort is not None
-    shown = rows[0].effort.model_dump()
+    rows = await _revision_view(fx)
+    assert len(rows) == 1 and rows[0]["effort"] is not None
+    shown = rows[0]["effort"]
     assert set(shown) == VIEW_KEYS and shown["estimate_minutes"] == 60 and shown["limit_minutes"] == 60
     assert shown["extension_cap_minutes"] == 15
     _no_private_values(fx, shown)
@@ -186,9 +194,8 @@ async def test_the_revision_view_shows_the_recorded_estimate_and_limit(fx):
 @pytest.mark.asyncio
 async def test_the_revision_view_without_a_recorded_limit_shows_none(fx):
     await _revision(fx)
-    async with fx.maker() as db:
-        rows = await agent_teams.list_github_work_item_scope_revisions(fx.item_id, principal=None, db=db)
-    assert rows[0].effort is None
+    rows = await _revision_view(fx)
+    assert rows[0]["effort"] is None
 
 
 @pytest.mark.asyncio
