@@ -934,6 +934,8 @@ export type ChainStation = ChainIssue & {
   lane: string;
   row: number;
   owner: string | null;
+  delivery_note?: "closed_without_delivery";
+  pull?: { number: number; url: string; state: "open" | "merged" };
   /** Ids of the outside blockers that hold this issue. */
   outside: string[];
   /** What it waits for, as this reader may see it. */

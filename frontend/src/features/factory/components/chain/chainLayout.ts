@@ -19,7 +19,8 @@ export type ChainLayout = {
   /** In reading order: by column, then from the top. */
   stations: (Point & { station: ChainStation })[];
   outside: (Point & { outside: ChainOutside })[];
-  lines: { link: string; d: string; longest: boolean }[];
+  /** ``from`` is the number of an issue, or the id of an outside blocker. */
+  lines: { link: string; from: number | string; to: number; d: string; longest: boolean }[];
   /** The left side of the first column with an issue that is not delivered; 0 when there is none or it is the first. */
   start: number;
 };
@@ -69,12 +70,14 @@ export function layoutChain(data: CampaignChainResponse): ChainLayout {
   const lines: ChainLayout["lines"] = [];
   for (const link of data.links) {
     const from = at.get(link.from), to = at.get(link.to);
-    if (from && to) lines.push({ link: `${link.from}-${link.to}`, d: path(from, to, STATION.width), longest: link.longest });
+    if (from && to) lines.push({
+      link: `${link.from}-${link.to}`, from: link.from, to: link.to, d: path(from, to, STATION.width), longest: link.longest });
   }
   for (const each of outside) {
     for (const number of each.outside.holds) {
       const to = at.get(number);
-      if (to) lines.push({ link: `${each.outside.id}-${number}`, d: path(each, to, OUTSIDE_WIDTH), longest: false });
+      if (to) lines.push({
+        link: `${each.outside.id}-${number}`, from: each.outside.id, to: number, d: path(each, to, OUTSIDE_WIDTH), longest: false });
     }
   }
 
