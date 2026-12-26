@@ -365,6 +365,9 @@ func TestCampaignPageShowsTheSelectedRowAtEveryHeight(t *testing.T) {
 	for _, width := range []int{48, 80, 120} {
 		for height := 6; height <= 30; height++ {
 			s := needing(campaignPageScreen(t, width, height))
+			if height%2 == 1 {
+				s.campaigns.chainErr = errors.New("offline") // two more notes above the chain
+			}
 			m, _ := testModel(t, 0)
 			m.campaigns = s.campaigns
 			wantChosen(t, fmt.Sprintf("open %dx%d", width, height), render(s), "Needs you", "#2824")
