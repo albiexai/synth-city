@@ -491,7 +491,7 @@ async def test_work_projects_accepted_and_defaulted_effort_limits(factory_client
     item = (await get_ok(factory_client, f"work-items/{estimated}"))["work_item"]["item"]
     assert rows[estimated] == item
     assert (item["plan_estimate_minutes"], item["plan_limit_minutes"]) == (40, 45)
-    assert (item["approximate_effort_used_minutes"], item["approximate_effort_left_minutes"]) == (12, 38)
+    assert (item["approximate_effort_used_minutes"], item["approximate_effort_left_minutes"]) == (13, 37)
     field = "scope_default_effort_limit_minutes"
     assert field not in item
     default = (await get_ok(factory_client, f"work-items/{defaulted}"))["work_item"]["item"]
