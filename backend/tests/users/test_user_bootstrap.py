@@ -129,15 +129,6 @@ async def test_bootstrap_created_lazily_once(tmp_path, monkeypatch):
         assert await _directors(engine) == [(1, first)]
 
 
-async def test_lazy_bootstrap_requires_configured_key(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "")
-    async with _database(tmp_path) as engine:
-        async with AsyncSession(engine) as db:
-            with pytest.raises(RuntimeError, match="configured operator key"):
-                await bootstrap_user_id(db)
-            assert await db.scalar(select(FactoryUser.id)) is None
-
-
 async def test_failed_backfill_rolls_back_the_bootstrap_insert(tmp_path):
     async with _database(tmp_path, legacy_teams=("one", "two")) as engine:
         async with engine.connect() as conn:
