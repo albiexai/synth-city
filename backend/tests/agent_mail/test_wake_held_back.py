@@ -136,6 +136,23 @@ async def sweep(world, at: str):
 
 
 @pytest_asyncio.fixture
+async def db(tmp_path):
+    """A database file, so that each session has its own connection, as in production (#3244).
+
+    An ordinary wake starts a task that opens a session of its own two seconds later. On one shared in-memory
+    connection, the end of that session rolls back what a slow test is just writing.
+    """
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'held.db'}")
+    # The file is thrown away, so nothing waits for the disk.
+    event.listen(engine.sync_engine, "connect", lambda connection, _: connection.execute("PRAGMA synchronous=OFF"))
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+        yield session
+    await engine.dispose()
+
+
+@pytest_asyncio.fixture
 async def held(db, outside):
     """The brief woke the builder at 12:02:51. It read it. The approval of 12:03:08 is held back and unread."""
     world = await seed(db)
@@ -282,11 +299,12 @@ DEFERRALS = {  # what changes, its value that stops a wake, its value that allow
 
 @pytest.mark.parametrize("moment", ["before the sweep", "during the sweep"])
 @pytest.mark.parametrize("name", DEFERRALS)
-async def test_a_member_that_must_not_be_woken_now_stays_a_candidate(held, outside, monkeypatch, name, moment):
+async def test_a_member_that_must_not_be_woken_now_stays_a_candidate(
+        held, outside, monkeypatch, caplog, name, moment):
     target, field, blocked, allowed = DEFERRALS[name]
     monkeypatch.setattr(settings, "github_coordination_hold_paths", [])
     owner = {"native": outside.native, "settings": settings}.get(target) or getattr(held, target)
-    reads = []
+    member_id, reads = held.member.id, []
 
     async def change(value):
         setattr(owner, field, value)
@@ -302,13 +320,16 @@ async def test_a_member_that_must_not_be_woken_now_stays_a_candidate(held, outsi
     else:
         outside.on_native_read = second_read
     assert await sweep(held, "12:04:00") == []
+    assert "Wake follow-up failed" not in caplog.text  # a sweep that fails also returns []
     assert outside.wakes == 1
 
     outside.on_native_read = None
     await change(allowed)
     # The next sweep finds a claim that was given back. A deferral has no age limit: more than a day later is fine.
     Clock.current = datetime(2026, 12, 26, 12, 5) if reads else datetime(2026, 12, 28)
-    assert await WakeFollowupService().tick(held.db) == [held.member.id]
+    woken = await WakeFollowupService().tick(held.db)
+    assert "Wake follow-up failed" not in caplog.text
+    assert woken == [member_id]
     assert outside.wakes == 2
 
 
