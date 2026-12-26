@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import subprocess
@@ -18,10 +19,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import Settings
 from app.database import Base
-from app.models.database import AgentTeamPreset, Campaign, CampaignUpgradeBackfill, TeamGithubScope
+from app.models.database import AgentTeamPreset, Campaign, CampaignUpgradeBackfill, TeamDirector, TeamGithubScope
 from app.services import campaign_reading_service as readings
 from app.services.agent_team_campaign_service import AgentTeamCampaignService
 from app.services.factory_audit_service import context_key_for
+from app.services.user_sessions import resolve_session
 
 
 @asynccontextmanager
@@ -328,7 +330,8 @@ async def _case_missing_seed_is_unavailable_without_network(db, tmp_path, monkey
     assert (await campaign.summary(db, team.id)).backlog_state == "backlog unavailable"
 
 
-def test_seed_keeps_live_and_deleted_duplicate_teams_and_quiet_idle(tmp_path):
+def _run_seed(tmp_path) -> tuple[Path, Path]:
+    """Run the E2E seed as the instance does. Returns its root and its database."""
     repo = Path(__file__).resolve().parents[3]
     root = tmp_path / "instance"
     root.mkdir()
@@ -343,6 +346,32 @@ def test_seed_keeps_live_and_deleted_duplicate_teams_and_quiet_idle(tmp_path):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
     )
     assert result.returncode == 0, "Synthetic seed failed"
+    return root, database
+
+
+@pytest.mark.asyncio
+async def test_seed_creates_an_admin_and_a_member_and_stores_only_session_digests(tmp_path):
+    _, database = await asyncio.to_thread(_run_seed, tmp_path)
+    seed = (Path(__file__).resolve().parents[3] / "scripts/e2e/seed.py").read_text()
+    sessions = {name.lower(): value for name, value in re.findall(r'^(ADMIN|MEMBER)_SESSION = "([^"]+)"$', seed, re.MULTILINE)}
+    assert set(sessions) == {"admin", "member"}
+    stored = b"".join(file.read_bytes() for file in database.parent.glob("seed.db*"))
+    assert not [name for name, session in sessions.items() if session.encode() in stored]
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
+    async with async_sessionmaker(engine)() as db:
+        now = datetime.now(timezone.utc)
+        people = {name: await resolve_session(db, session, now) for name, session in sessions.items()}
+        assert {name: (user.github_login, user.role, user.is_bootstrap) for name, user in people.items()} == {
+            "admin": ("e2e-admin", "admin", True), "member": ("e2e-member", "member", False)}
+        teams = set(await db.scalars(select(AgentTeamPreset.id)))
+        directed = (await db.execute(select(TeamDirector.preset_id, TeamDirector.user_id))).all()
+        assert set(directed) == {(team, people["admin"].id) for team in teams}
+    await engine.dispose()
+
+
+def test_seed_keeps_live_and_deleted_duplicate_teams_and_quiet_idle(tmp_path):
+    root, database = _run_seed(tmp_path)
     with sqlite3.connect(database) as conn:
         live = conn.execute("SELECT id, name FROM agent_team_presets WHERE name = 'Retired crew'").fetchall()
         assert live == [(4, "Retired crew")]
