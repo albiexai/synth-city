@@ -406,8 +406,8 @@ func TestCampaignPageShowsTheDeliveriesOfEachHour(t *testing.T) {
 	}{
 		{[]int{0, 1, 4, 8}, false, "▁▂▅█   about 3 an hour"},
 		{[]int{0, 0, 1}, false, "▁▁█   less than 1 an hour"},
-		{[]int{0, 0}, false, "▁▁   none in the last 2 hours"},
-		{[]int{0}, false, "▁   none in the last hour"},
+		{[]int{0, 0}, false, "▁▁   none in the last 2 full hours"},
+		{[]int{0}, false, "▁   none in the last full hour"},
 		{[]int{2, 3}, true, "▆█   at least 2 an hour"},
 		{[]int{0, 1}, true, "▁█   some delivery times are unknown"},
 	} {
@@ -415,6 +415,11 @@ func TestCampaignPageShowsTheDeliveriesOfEachHour(t *testing.T) {
 		s.campaigns.rows[0].PerHour, s.campaigns.rows[0].PerHourAtLeast = tc.counts, tc.atLeast
 		assertText(t, render(s), []string{"Delivered per hour  " + tc.want, "17 closed without delivery"}, nil)
 	}
+	// The counts end at the last full hour, so a newer delivery can stand beside "none".
+	fresh := campaignPageScreen(t, 120, 36)
+	fresh.campaigns.rows[0].PerHour = make([]int, 12)
+	fresh.campaigns.rows[0].Delivered = []factory.Delivery{{Number: 5, Title: "Fresh", At: fresh.Now.Add(-5 * time.Minute)}}
+	assertText(t, render(fresh), []string{"none in the last 12 full hours", "5 min  ✓ #5  Fresh"}, nil)
 	// A narrow pane has the short name, so that the line stays whole.
 	assertText(t, render(campaignPageScreen(t, 48, 40)), []string{"Per hour  ▃▃▅▅▁▇██▇▅▇▅   about 2 an hour"}, []string{"Delivered per"})
 	// A 4.6 answer has no counts: the line has only the closed count.

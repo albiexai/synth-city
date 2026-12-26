@@ -121,9 +121,9 @@ func hourAverage(sum, hours int, atLeast bool) string {
 	case atLeast:
 		return "some delivery times are unknown"
 	case sum == 0 && hours == 1:
-		return "none in the last hour"
+		return "none in the last full hour"
 	case sum == 0:
-		return "none in the last " + strconv.Itoa(hours) + " hours"
+		return "none in the last " + strconv.Itoa(hours) + " full hours"
 	case sum < hours:
 		return "less than 1 an hour"
 	}
