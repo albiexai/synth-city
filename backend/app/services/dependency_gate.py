@@ -12,9 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.database import AgentTeamSlot, GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.services.campaign_progress_service import IssueKey
 from app.services.campaign_record_service import milestone_title
-from app.services.dependency_facts import ProofRound, RequestRoom, load_facts, prove, read_target
+from app.services.dependency_facts import (
+    ProofRound, RequestRoom, RoundOver, _CountedClient, load_facts, prove, read_target,
+)
 from app.services.dependency_hold_service import (
-    WaitingItem, _as_read, hold_text, hold_unstarted, load_waiting, release_held, store_decision, unjudged,
+    WaitingItem, _as_read, hold_text, hold_unstarted, load_waiting, release_held, store_decision,
+    store_evaluation, unjudged,
 )
 from app.services.dependency_rules import BaseTarget, Evaluation, evaluate, to_json
 from app.services.github_client import GithubClient, GithubClientResponseError
@@ -31,6 +34,30 @@ from app.services.work_item_states import disposition_kind
 
 logger = logging.getLogger(__name__)
 
+ROUND_MARKS = 50  # requests for the issues of marks, for one scope in one use of a round
+
+
+class MarkReader:
+    """Reads the issues that marks wait for, each at most once. Make one for each use: a reading gets old."""
+
+    def __init__(self):
+        self._room = RequestRoom(ROUND_MARKS)  # many marks must not use up the requests for the proofs
+        self._read: dict[int, Blocker | None] = {}
+
+    async def read(
+        self, client: GithubClient, scope: TeamGithubScope, target: BaseTarget, number: int,
+    ) -> Blocker | None:
+        """``None``: the issue could not be read, and that holds."""
+        if number not in self._read:
+            self._read[number] = None
+            repository = f"{scope.repo_owner}/{scope.repo_name}"
+            try:
+                issue = await read_issue(_CountedClient(client, self._room), repository, number)
+                self._read[number] = issue and blocker_from(repository, target.repository_id, issue)
+            except (RoundOver, GithubClientResponseError):
+                pass
+        return self._read[number]
+
 
 @dataclass(frozen=True)
 class GateRound:
@@ -42,6 +69,7 @@ class GateRound:
     # Not the room of the poll. A poll that used up its own requests must not hold what it has just let go.
     room: RequestRoom = field(default_factory=RequestRoom)
     turns: dict[int, IssueKey] = field(default_factory=dict)
+    marks: MarkReader = field(default_factory=MarkReader)  # the poll has read them too early for a start
 
 
 @dataclass(frozen=True)
@@ -84,7 +112,8 @@ class DependencyGate:
     ) -> GateRound:
         """Decide for every pending item of the scope, and release what a held one had reserved.
 
-        The result is for the starts of the same round.
+        For a stopped item with a "waiting" mark it only stores what it finds. The result is for the starts of the same
+        round.
 
         ``links``: of the listed issues. The links of another issue are unread, and that holds an item that has not
         started. ``db`` must have no pending writes: this commits. A failure is logged and holds or skips an item; only
@@ -92,7 +121,8 @@ class DependencyGate:
         """
         scope_id = scope.id  # a failed release rolls back, and that expires `scope`
         repository = f"{scope.repo_owner}/{scope.repo_name}".lower()
-        waiting = await load_waiting(db, scope)  # this ends the transaction, so the finding has one of its own
+        items = await load_waiting(db, scope)  # this ends the transaction, so the finding has one of its own
+        waiting, stopped = ([item for item in items if item.stopped == value] for value in (False, True))
         # Before the requests: a REST limit ends the round, and the finding must open or close in this very poll.
         await operations_health_service.record_unread_links(
             scope_id, _unread(waiting, ready, links), _links_paused_until(client))
@@ -101,17 +131,22 @@ class DependencyGate:
         waiting = [item for item in waiting
                    if not (item.started and ready.issue(item.issue_number) is None)]
         target, facts = BaseTarget(repository, None, scope.base_ref, None), None
-        if not waiting:
+        items = [*waiting, *stopped]
+        if not items:
             await operations_health_service.settle_base_checks(scope_id, needs)
             return GateRound(ready, target, client)
-        found = {}
-        for item in waiting:
+        found, marks = {}, {}
+        for item in items:
             issue, read = (repository, item.issue_number), links.get(item.issue_number)
             found[issue] = read if read and read.issue == issue else IssueLinks(issue, "unread", False, None, (), None)
         blockers = {blocker for each in found.values() for blocker in each.blockers}
         room = RequestRoom()  # one for the whole round
         try:
             target = await read_target(db, client, scope, room=room)
+            reader = MarkReader()
+            marks = {item.mark_issue: await reader.read(client, scope, target, item.mark_issue)
+                     for item in items if item.mark_issue is not None}
+            blockers |= {mark for mark in marks.values() if mark}
             proofs = await prove(db, client, scope, blockers, target, room=room)
             # Again, after the requests: a merge or new work can have come meanwhile.
             facts = await load_facts(db, blockers, target, proofs)
@@ -120,25 +155,27 @@ class DependencyGate:
             raise
         except Exception as error:  # noqa: BLE001 - the items without links can still start
             await _failed(db, "The facts", scope_id, error)
-        for item in waiting:
+        for item in items:
             issue = repository, item.issue_number
             # The time of the oldest reading: a slow round with old links must not replace a later decision.
-            options = {"started": item.started, "observed_at": ready.read_started_at}
-            links, evaluation = found[issue], None
+            options = {"started": item.started, "observed_at": ready.read_started_at,
+                       "mark_event_id": None if item.mark_issue is None else item.reservation.mark_event_id}
+            links, mark, evaluation = found[issue], marks.get(item.mark_issue), None
             if facts is not None:
                 try:
-                    evaluation = evaluate(issue, target, links, None, facts, **options)
-                    if not item.started and item.reservation.mark_event_id is None and target.head_sha and (
-                            links.status == "read" and links.complete):  # what a mark needs is not known here
+                    evaluation = evaluate(issue, target, links, mark, facts, **options)
+                    if not item.stopped and target.head_sha and (item.mark_issue is None or mark) and (
+                            item.started or links.status == "read" and links.complete):
                         needs[item.reservation.item_id] = target, evaluation.required_shas
                     evaluation = _still_missing(item.reservation.item_id, evaluation)
                 except Exception as error:  # noqa: BLE001 - one bad item must not stop the others
                     await _failed(db, f"Issue {item.issue_number}", scope_id, error)
             if evaluation is None:
-                evaluation = _without_facts(issue, target, links, **options,
-                                            mark_event_id=item.reservation.mark_event_id)
+                evaluation = _without_facts(issue, target, links, **options)
             try:
-                if await store_decision(db, item, evaluation, source="poll"):
+                if item.stopped:
+                    await store_evaluation(db, item, evaluation)
+                elif await store_decision(db, item, evaluation, source="poll"):
                     await release_held(db, scope, item, evaluation)
             except GithubRateLimited:
                 raise
@@ -204,21 +241,6 @@ async def check_workspace(
     return _without_merges(evaluation, missing) if missing else None
 
 
-async def _read_mark(
-    gate_round: GateRound, scope: TeamGithubScope, item: GithubWorkItem,
-) -> tuple[Blocker | None, int | None]:
-    """The issue that a mark waits for, and the mark. The mark alone says that the issue could not be read."""
-    mark = item.attention_disposition
-    if disposition_kind(item.dispatch_status, mark) != "waiting":
-        return None, None
-    repository = f"{scope.repo_owner}/{scope.repo_name}"
-    issue = await read_issue(gate_round.client, repository, mark["dependency_issue_number"])
-    try:
-        return issue and blocker_from(repository, gate_round.target.repository_id, issue), mark["audit_event_id"]
-    except GithubClientResponseError:
-        return None, mark["audit_event_id"]
-
-
 async def _evaluate_again(
     db: AsyncSession, scope: TeamGithubScope, gate_round: GateRound, item: GithubWorkItem, issue: Mapping,
     read_at: datetime,
@@ -227,7 +249,11 @@ async def _evaluate_again(
     key = f"{scope.repo_owner}/{scope.repo_name}".lower(), item.issue_number
     # A confirmed count of 0 sends no request, so an item without links starts also when GraphQL is limited.
     links = (await read_links(client, scope.repo_owner, scope.repo_name, {key[1]: total_blocked_by(issue)}))[key[1]]
-    mark, mark_event_id = await _read_mark(gate_round, scope, item)
+    mark = mark_event_id = None
+    if disposition_kind(item.dispatch_status, item.attention_disposition) == "waiting":
+        mark_event_id = item.attention_disposition["audit_event_id"]
+        mark = await gate_round.marks.read(
+            client, scope, target, item.attention_disposition["dependency_issue_number"])
     options = {"started": item.first_brief_at is not None, "observed_at": read_at, "mark_event_id": mark_event_id}
     blockers = {*links.blockers, *((mark,) if mark else ())}
     if not blockers:
@@ -334,28 +360,25 @@ async def refuse_unstarted(db: AsyncSession, scope: TeamGithubScope, item: Waiti
 
 async def refuse_assignment(
     db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, identity: tuple, evaluation: Evaluation | None,
-    *, source: Literal["assignment", "workspace"] = "assignment", mark: dict | None = None,
+    *, source: Literal["assignment", "workspace"] = "assignment",
 ) -> bool:
     """Give back what the caller's own claim had reserved, with the new hold when there is one.
 
-    ``item``: as it is now, with the lease and the mark that it has now. ``identity``: of the claim. ``mark``: that the
-    claim took, and that a refused workspace gives back. False: the item changed meanwhile, or its workspace could not
-    be released.
+    ``item``: as it is now, with the lease and the mark that it has now. ``identity``: of the claim. False: the item
+    changed meanwhile, or its workspace could not be released.
     """
     item = replace(item, reservation=replace(item.reservation, identity=identity, own_claim=True))
-    if evaluation and evaluation.hold and await hold_unstarted(
-            db, scope, item, evaluation, source=source, mark=mark):
+    if evaluation and evaluation.hold and await hold_unstarted(db, scope, item, evaluation, source=source):
         return True
     kept = None
     if source == "workspace":  # the scope has changed, and the workspace can still stay reserved
         unknown = unjudged(scope, evaluation)
         text = await hold_text(db, unknown)
         kept = dict(dependency_hold={**to_json(unknown), "source": source, "status_note": text},
-                    dependency_checked_at=evaluation.observed_at, attention_disposition=mark)
+                    dependency_checked_at=evaluation.observed_at)
     return await release_unstarted(  # without a hold, or when a later round has decided
-        db, scope, item.reservation, if_kept=kept, then=dict(
-            dispatch_status="pending", pending_reason=None, status_note=None,
-            attention_disposition=mark if source == "workspace" else GithubWorkItem.attention_disposition))
+        db, scope, item.reservation, if_kept=kept,
+        then=dict(dispatch_status="pending", pending_reason=None, status_note=None))
 
 
 async def _failed(db: AsyncSession, what: str, scope_id: int, error: Exception) -> None:

@@ -12,7 +12,9 @@ from app.api.v1.deps import (
 from app.database import get_db
 from app.models.coordination import CoordinationAssessment, CoordinationPolicy, OperatorActionContextPreparation, OwnerFollowupRequest
 from app.models.database import MailAgentSession
-from app.models.schemas import WorkItemDispositionRequest, WorkItemDispositionResult
+from app.models.schemas import (
+    ClearWorkItemDispositionRequest, WorkItemDispositionCleared, WorkItemDispositionRequest, WorkItemDispositionResult,
+)
 from app.services.factory_audit_service import derive_actor
 from app.services.github_coordination_service import CoordinationError, github_coordination_service as service
 from app.services.github_operator_attention_service import github_operator_attention_service
@@ -51,20 +53,45 @@ async def work_item_disposition(
     from app.services.github_work_item_disposition_service import record_disposition
 
     try:
-        if principal is not None:
-            leader = await service.require_leader(db, scope_id, principal)
-            actor = derive_actor(actor_kind="member", member_id=leader.member_id,
-                                 session_id=leader.id, via="mail_tool")
-        else:
-            actor = operator_audit_actor(write_context)
+        actor = await _disposition_actor(db, scope_id, principal, write_context)
         return await record_disposition(db, scope_id=scope_id, work_item_id=work_item_id, request=request, actor=actor)
     except CoordinationError as error:
         await db.rollback()
         raise conflict(error) from error
 
 
+@router.delete("/github-scopes/{scope_id}/work-items/{work_item_id}/disposition",
+               response_model=WorkItemDispositionCleared)
+async def clear_work_item_disposition(
+    scope_id: int, work_item_id: int, request: ClearWorkItemDispositionRequest,
+    principal: MailAgentSession | None = Depends(route_mail_session),
+    write_context: dict = Depends(operator_write_context),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.github_work_item_disposition_service import clear_disposition
+
+    try:
+        actor = await _disposition_actor(db, scope_id, principal, write_context)
+        return await clear_disposition(
+            db, scope_id=scope_id, work_item_id=work_item_id, reason=request.reason, actor=actor)
+    except CoordinationError as error:
+        await db.rollback()
+        raise conflict(error) from error
+
+
+async def _disposition_actor(
+    db: AsyncSession, scope_id: int, principal: MailAgentSession | None, write_context: dict,
+) -> dict:
+    """An agent must be the current Leader of the scope. The route rule has checked everybody else."""
+    if principal is None:
+        return operator_audit_actor(write_context)
+    leader = await service.require_leader(db, scope_id, principal)
+    return derive_actor(actor_kind="member", member_id=leader.member_id, session_id=leader.id, via="mail_tool")
+
+
 def conflict(error: CoordinationError):
-    return HTTPException(status_code=error.status, detail=error.code)
+    detail = {"code": error.code, "message": error.message} if error.message else error.code
+    return HTTPException(status_code=error.status, detail=detail)
 
 
 @router.get("/presets/{preset_id}/human-actions")

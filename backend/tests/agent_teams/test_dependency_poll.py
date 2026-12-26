@@ -213,7 +213,7 @@ async def test_failed_evaluation_starts_only_items_without_links_and_mark(team, 
     real = dependency_gate.evaluate
 
     def evaluate(issue, target, links, *args, **options):
-        if "mark_event_id" not in options:
+        if args[1]:  # with the facts of the round
             raise KeyError("private text")
         return real(issue, target, links, *args, **options)
 
@@ -222,6 +222,7 @@ async def test_failed_evaluation_starts_only_items_without_links_and_mark(team, 
     else:
         monkeypatch.setattr(dependency_gate, "load_facts", AsyncMock(side_effect=KeyError("private text")))
     await team.add(2, attention_disposition=MARK)
+    team.github.answers[f"{ISSUES}/5"] = team.github.issue(5)
     team.github.listed = {1: [team.blocker(40)], 2: [], 3: []}
 
     rows = await team.poll()

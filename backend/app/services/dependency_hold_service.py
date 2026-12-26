@@ -20,12 +20,14 @@ from app.services.dependency_rules import BaseTarget, Evaluation, to_json
 from app.services.github_dispatch_service import (
     _ATTEMPT_MARKERS, WORKSPACE_NOT_RELEASED, _identity_value_clause, _item_identity_clause, refused_workspace_is_kept,
 )
+from app.services.github_work_item_disposition_service import disposition_condition
 from app.services.unstarted_release import Reservation, release_unstarted, reservation_of
+from app.services.work_item_states import disposition_kind
 
 
 @dataclass(frozen=True)
 class WaitingItem:
-    """A pending item as one round read it. The decision of the round is for exactly this item."""
+    """An item as one round read it: pending, or stopped with a "waiting" mark. The decision is for exactly this item."""
 
     issue_number: int
     started: bool
@@ -33,6 +35,8 @@ class WaitingItem:
     reservation: Reservation
     reserved: bool  # an attempt was prepared, or a workspace is leased
     scope: tuple[int, str, str, str]  # id, owner, name and base branch
+    mark_issue: int | None  # the issue that its mark waits for
+    stopped: bool
 
 
 def waiting_item(scope: TeamGithubScope, item: GithubWorkItem, workspace: GithubWorkspace | None) -> WaitingItem:
@@ -40,16 +44,19 @@ def waiting_item(scope: TeamGithubScope, item: GithubWorkItem, workspace: Github
         issue_number=item.issue_number, started=item.first_brief_at is not None,
         retry_requested_at=item.retry_requested_at, reservation=reservation_of(item, workspace),
         reserved=workspace is not None or any(getattr(item, marker) is not None for marker in _ATTEMPT_MARKERS),
-        scope=(scope.id, scope.repo_owner, scope.repo_name, scope.base_ref))
+        scope=(scope.id, scope.repo_owner, scope.repo_name, scope.base_ref),
+        mark_issue=item.attention_disposition["dependency_issue_number"]
+        if disposition_kind(item.dispatch_status, item.attention_disposition) == "waiting" else None,
+        stopped=item.dispatch_status == "escalated")
 
 
 async def load_waiting(db: AsyncSession, scope: TeamGithubScope) -> list[WaitingItem]:
-    """The current pending items of a scope. ``db`` must have no pending writes: this ends the transaction."""
+    """The current items of a scope that wait. ``db`` must have no pending writes: this ends the transaction."""
     rows = (await db.execute(
         select(GithubWorkItem, GithubWorkspace)
         .outerjoin(GithubWorkspace, GithubWorkspace.leased_item_id == GithubWorkItem.id)
-        .where(GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status == "pending",
-               GithubWorkItem.milestone_replaced_at.is_(None))
+        .where(GithubWorkItem.scope_id == scope.id, GithubWorkItem.milestone_replaced_at.is_(None),
+               or_(GithubWorkItem.dispatch_status == "pending", disposition_condition("waiting")))
         .order_by(GithubWorkItem.issue_number).execution_options(populate_existing=True))).all()
     waiting = [waiting_item(scope, item, workspace) for item, workspace in rows]
     await db.commit()
@@ -71,6 +78,13 @@ def _as_read(item: WaitingItem) -> Sequence[ColumnElement[bool]]:
 def _no_later_decision(evaluation: Evaluation) -> ColumnElement[bool]:
     checked = GithubWorkItem.dependency_checked_at
     return or_(checked.is_(None), checked < evaluation.observed_at)
+
+
+def _still_undecided(item: WaitingItem, evaluation: Evaluation) -> Sequence[ColumnElement[bool]]:
+    """The item, with its status and mark, is the one that the round read, and no later round has decided."""
+    mark = GithubWorkItem.attention_disposition["audit_event_id"].as_integer()
+    return (_item_identity_clause(item.reservation.identity),
+            mark.is_not_distinct_from(item.reservation.mark_event_id), *_as_read(item), _no_later_decision(evaluation))
 
 
 async def hold_text(db: AsyncSession, evaluation: Evaluation) -> str | None:
@@ -105,14 +119,21 @@ async def store_decision(
         }
     await db.commit()  # close a WAL read snapshot before the conditional write
     result = await db.execute(update(table).where(
-        _item_identity_clause(item.reservation.identity),  # with its status, so only a pending row is written
-        table.attention_disposition["audit_event_id"].as_integer().is_not_distinct_from(item.reservation.mark_event_id),
-        *_as_read(item), _no_later_decision(evaluation), ~refused_workspace_is_kept(),
+        *_still_undecided(item, evaluation), ~refused_workspace_is_kept(),
     ).values(**values, dependency_checked_at=evaluation.observed_at,
              updated_at=case((same_text, table.updated_at), else_=datetime.utcnow()),
              ).execution_options(synchronize_session=False))
     await db.commit()
     return result.rowcount == 1
+
+
+async def store_evaluation(db: AsyncSession, item: WaitingItem, evaluation: Evaluation) -> None:
+    """Keep what the poll found out for a stopped item, held or not. Nothing else of it changes. Commits."""
+    hold = {**to_json(evaluation), "source": "poll", "status_note": await hold_text(db, evaluation)}
+    await db.execute(update(GithubWorkItem).where(*_still_undecided(item, evaluation)).values(
+        dependency_hold=hold, dependency_checked_at=evaluation.observed_at,
+        updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
+    await db.commit()
 
 
 def unjudged(scope: TeamGithubScope, evaluation: Evaluation) -> Evaluation:
@@ -124,22 +145,21 @@ def unjudged(scope: TeamGithubScope, evaluation: Evaluation) -> Evaluation:
 
 async def hold_unstarted(
     db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, evaluation: Evaluation,
-    *, source: Literal["start", "assignment", "workspace"], mark: dict | None = None,
+    *, source: Literal["start", "assignment", "workspace"],
 ) -> bool:
     """Store the hold and give back what the item had reserved, in one transaction. False: neither happened.
 
-    A refused workspace gives back the ``mark`` that the claim took. It stores its hold also when the release fails:
-    before the attempt is prepared, nothing else shows that the builder is still taken.
+    A refused workspace stores its hold also when the release fails: before the attempt is prepared, nothing else shows
+    that the builder is still taken.
     """
-    text, table, refused = await hold_text(db, evaluation), GithubWorkItem, source == "workspace"
+    text = await hold_text(db, evaluation)
     hold = {**to_json(evaluation), "source": source, "status_note": text}
     return await release_unstarted(
         db, scope, item.reservation, only_if=(*_as_read(item), _no_later_decision(evaluation)),
         then=dict(dispatch_status="pending", pending_reason=None, status_note=text, dependency_hold=hold,
-                  dependency_checked_at=evaluation.observed_at,
-                  attention_disposition=mark if refused else table.attention_disposition),
-        if_kept=dict(dependency_hold=hold, dependency_checked_at=evaluation.observed_at,
-                     attention_disposition=mark) if refused else None)
+                  dependency_checked_at=evaluation.observed_at),
+        if_kept=dict(dependency_hold=hold, dependency_checked_at=evaluation.observed_at)
+        if source == "workspace" else None)
 
 
 async def release_held(db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, evaluation: Evaluation) -> bool:
