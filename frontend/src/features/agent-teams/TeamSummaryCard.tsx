@@ -124,7 +124,7 @@ export function TeamSummaryCard({ presetId, name, running, compact = false, slot
                 ) : 'None set.'}
               </Row>
             )}
-            <Row label={summary.supervisor_source === 'factory' ? 'Factory Supervisor' : 'Supervisor'}>
+            <Row label={summary.supervisor_source === 'factory' ? 'Default Supervisor' : 'Supervisor'}>
               <SupervisorStatus summary={summary} />
             </Row>
             <Row label="Attention">

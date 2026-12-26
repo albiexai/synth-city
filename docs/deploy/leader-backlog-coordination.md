@@ -310,7 +310,7 @@ absolute HOLD marker paths **before enabling coordination**. Any marker,
 including a dangling symlink, pauses coordination. Unreadable or invalid paths
 fail closed. The configured paths are never included in public/agent responses.
 Autonomy OFF and scoped recovery-only operation also prevent coordination and
-Leader assessment writes. The external supervisor remains responsible for
+Leader assessment writes. The external Supervisor remains responsible for
 stopping existing execution; coordination does not override its HOLD.
 
 Deployment follows the existing guarded maintenance procedure: independent
