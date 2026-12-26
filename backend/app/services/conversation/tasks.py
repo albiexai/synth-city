@@ -10,7 +10,8 @@ async def to_the_end(work: Awaitable[_Result]) -> _Result:
     """Wait for the work also when this task is cancelled meanwhile, and then pass the cancellation on.
 
     For the work with the database. A statement that is stopped in the middle can keep SQLite's write lock, and its
-    connection can go back to the pool without a thread that answers.
+    connection can go back to the pool without a thread that answers. A second stop can interrupt that return: then the
+    connection's place in the pool stays taken.
     """
     task, cancelled = asyncio.ensure_future(work), None
     while not task.done():
