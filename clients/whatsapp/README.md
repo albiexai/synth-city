@@ -18,7 +18,8 @@ Synth City imports, links or bundles it.
 | `run` | Holds the WhatsApp session connected until SIGINT or SIGTERM. It passes no message yet. |
 | `setup` | Links the connector to Synth City and to WhatsApp by QR code. |
 | `token` | Saves a new connector token and keeps the WhatsApp link. |
-| `status`, `unlink` | Say that they are not available yet. |
+| `unlink` | Removes the device at WhatsApp, then deletes the files. |
+| `status` | Says that it is not available yet. |
 
 ## Setup
 
@@ -37,6 +38,18 @@ When an admin replaces the token in Synth City, the old one stops at once. Stop
 the service, run `token` in a terminal, type the new token at the hidden prompt
 and start the service. The link and the number mode stay. `token` does not ask
 Synth City about the new token.
+
+## Unlink
+
+Stop the service first. `unlink` connects to WhatsApp and removes this device.
+It deletes the files only after WhatsApp has confirmed that in the same run.
+Every other result keeps them and says what to do.
+
+`unlink --local-only` does not ask WhatsApp. It deletes the files, and the phone
+still shows the linked device: remove it there, under Linked devices.
+
+`unlink` deletes `config.json`, `token`, `session.db`, `connector.db` and their
+journal files. Other files and the lock file stay.
 
 ## WhatsApp session
 

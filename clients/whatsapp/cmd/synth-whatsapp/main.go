@@ -16,13 +16,14 @@ import (
 	"synth.local/whatsapp/internal/config"
 	"synth.local/whatsapp/internal/logx"
 	"synth.local/whatsapp/internal/setup"
+	"synth.local/whatsapp/internal/unlink"
 	"synth.local/whatsapp/internal/wa"
 )
 
 // version is set at build time.
 var version = "dev"
 
-const usage = "usage: synth-whatsapp setup|run|token|status|unlink|version"
+const usage = "usage: synth-whatsapp setup|run|token|status|unlink [--local-only]|version"
 
 func main() {
 	// Without a home folder, config.Dir still takes the two variables.
@@ -35,7 +36,8 @@ func main() {
 func run(ctx context.Context, args []string, getenv func(string) string, home string, terminal setup.Terminal, stdout, stderr io.Writer) int {
 	// The standard log is outside logx, and net/http quotes received bytes in it.
 	log.SetOutput(io.Discard)
-	if len(args) == 1 {
+	localOnly := len(args) == 2 && args[0] == "unlink" && args[1] == "--local-only"
+	if len(args) == 1 || localOnly {
 		switch command := args[0]; command {
 		case "version":
 			fmt.Fprintln(stdout, version)
@@ -46,7 +48,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, home st
 			return exit(stderr, link(ctx, getenv, home, terminal, stderr))
 		case "token":
 			return exit(stderr, newToken(ctx, getenv, home, terminal))
-		case "status", "unlink":
+		case "unlink":
+			return exit(stderr, drop(ctx, getenv, home, localOnly, stdout, stderr))
+		case "status":
 			return unavailable(stderr, command)
 		}
 	}
@@ -108,6 +112,20 @@ func newToken(ctx context.Context, getenv func(string) string, home string, term
 		return errors.New("stopped; the old token stays")
 	}
 	return err
+}
+
+// drop is the unlink command.
+func drop(ctx context.Context, getenv func(string) string, home string, localOnly bool, stdout, stderr io.Writer) error {
+	dir, release, err := locked(getenv, home)
+	if err != nil {
+		return err
+	}
+	defer release()
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	events := logx.New(stderr)
+	return unlink.Run(ctx, unlink.Options{Dir: dir, LocalOnly: localOnly, Out: stdout, Log: events,
+		Open: func() (wa.Session, error) { return openSession(dir, events) }})
 }
 
 // openSession reads a local file only, so a signal does not cut it short.
