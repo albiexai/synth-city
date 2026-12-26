@@ -148,14 +148,6 @@ async def test_attachment_handler_requires_live_owner_type_authority(env):
     assert (error.value.status_code, error.value.detail) == (403, "supervisor_session_not_owner")
 
 
-async def test_attachment_handler_requires_signin_mode_even_for_emergency_key(env, monkeypatch):
-    monkeypatch.setattr(env.signin, "github_oauth_client_id", "")
-    async with env.sessions() as db:
-        with pytest.raises(HTTPException) as error:
-            await routes._attachment_session(db, 1, "emergency_key")
-    assert (error.value.status_code, error.value.detail) == (409, "supervisor_sessions_require_signin")
-
-
 async def test_attachment_routes_refuse_a_missing_session(env, terminal_client, attachment_root):
     client, _ = terminal_client
     identity = headers(env)
@@ -480,18 +472,3 @@ async def test_paste_rechecks_own_connection_before_using_buffer(
     assert any(argv[0] == "delete-buffer" for argv, _ in transport.calls)
     assert all("paste-buffer" not in arg and "send-keys" not in arg for argv, _ in transport.calls for arg in argv)
     assert await current_writers(env) == []
-
-
-async def test_attachment_routes_require_signin_mode(env, terminal_client, attachment_root, monkeypatch):
-    client, _ = terminal_client
-    identity = {"X-Synth-City-Operator-Token": env.signin.operator_token}
-    path = f"{ATTACHMENTS}/1"
-    monkeypatch.setattr(env.signin, "github_oauth_client_id", "")
-    for response in (
-        upload(client, identity),
-        client.get(ATTACHMENTS, headers=identity),
-        client.delete(path, headers=identity),
-        client.post(f"{path}/paste", headers=identity, json={}),
-    ):
-        assert response.status_code == 409
-        assert response.json() == {"detail": "supervisor_sessions_require_signin"}

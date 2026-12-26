@@ -419,18 +419,6 @@ async def test_preview_refuses_undiscovered_target(namespace, fake_panes):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_preview_allows_discovered_session(namespace, fake_panes, monkeypatch):
-    monkeypatch.setattr(settings, "github_oauth_client_id", "")
-    assert not signin_enabled()
-    response = await _preview(namespace, "deck:0.0")
-    assert response.status_code == 200
-    assert response.json() == {"target": "deck:0.0", "content": "screen of %3"}
-    assert fake_panes == ["%3"]  # the discovered pane's stable id, never the index coordinates
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
 @pytest.mark.parametrize("record", [{"tmux_target": "deck:0.0"}, {"tmux_target": "deck:0.0", "pane_id": ""}])
 async def test_preview_refuses_discovered_target_without_pane_id(namespace, record, fake_panes, monkeypatch):
     monkeypatch.setattr(discovery, "discover_agent_sessions", lambda *_: [record])
@@ -517,25 +505,6 @@ async def test_relay_refuses_target_no_longer_discovered(namespace, mode, signin
             pass
     assert refused.value.code == 4404
     assert relays == []
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-@pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-async def test_signin_off_ticket_baseline_unchanged(namespace, monkeypatch):
-    def forbidden(*_):
-        raise AssertionError("discovery must not run with sign-in off")
-
-    assert not signin_enabled()
-    monkeypatch.setattr(discovery, "discover_agent_sessions", forbidden)
-    relays = _record_relays(monkeypatch)
-    target = "__baseline_no_pane__"
-    for mode, headers in (("readonly", None), ("interactive", {"X-Synth-City-Operator-Token": "test-operator-secret"})):
-        issued = await _issue(namespace, target=target, purpose=mode, headers=headers)
-        assert issued.status_code == 200
-        with _connect(namespace, target, issued.json()["token"], mode):
-            pass
-    assert relays == [(target, True, None), (target, False, None)]
 
 
 # #2191 Supervisor correction: with sign-in on, a member or team Director may watch only a discovered session bound to

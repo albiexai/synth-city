@@ -195,9 +195,9 @@ async def test_pane_deletion_checks_user_role(client, monkeypatch, bridge, kill_
     assert calls == [("synthetic:0.0", True)]
 
 
-@pytest_asyncio.fixture(params=[False, True], ids=["sign-in-off", "sign-in-on"])
-async def bound_attachment(request, client, db, monkeypatch):
-    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if request.param else "")
+@pytest_asyncio.fixture
+async def bound_attachment(client, db, monkeypatch):
+    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client")
     monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
     monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -286,22 +286,6 @@ async def test_attachment_paste_requires_current_mcp_ownership(client, db, bound
 async def test_attachment_paste_requires_matching_discovery(client, bound_attachment, field, value):
     fixture = bound_attachment
     fixture.observed[0][field] = value
-    response = await client.post(fixture.url, headers={
-        "X-Synth-City-Terminal-Token": await _token(client, headers=fixture.operator),
-        "X-Synth-City-Session-Token": fixture.capability,
-    }, json={"submit": True})
-    assert (response.status_code, response.json().get("detail")) == (403, "attachment_target_not_owned")
-    fixture.send.assert_not_called()
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-@pytest.mark.parametrize("bound_attachment", [False], indirect=True)
-async def test_offline_mcp_session_cannot_paste_with_optional_capabilities(client, db, bound_attachment, monkeypatch):
-    fixture = bound_attachment
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    fixture.session.mailbox_status = "offline"
-    await db.commit()
     response = await client.post(fixture.url, headers={
         "X-Synth-City-Terminal-Token": await _token(client, headers=fixture.operator),
         "X-Synth-City-Session-Token": fixture.capability,

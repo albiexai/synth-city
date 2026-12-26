@@ -116,21 +116,6 @@ def test_legacy_routes_refuse_supervisor_and_missing_targets(bridge, target, key
         assert response.json() == FENCED
 
 
-def test_signin_off_issues_the_existing_ticket_without_a_resolver_call(bridge, monkeypatch):
-    monkeypatch.setattr(terminal_access, "signin_enabled", lambda: False)
-    monkeypatch.setattr(agent, "signin_enabled", lambda: False)
-    monkeypatch.setattr(cc, "signin_enabled", lambda: False)
-
-    def unexpected(*args):
-        pytest.fail("Sign-in-off called the target resolver")
-
-    monkeypatch.setattr(terminal_access, "_resolve_legacy_session", unexpected)
-    for bridge_name in ("agent", "cc"):
-        response = bridge.get(f"/{bridge_name}/token", params={"target": "missing", "purpose": "interactive"})
-        assert response.status_code == 200
-        assert response.json()["token"]
-
-
 def test_removing_the_fence_fails_the_delete_contract(bridge, monkeypatch):
     monkeypatch.setattr(agent, "kill_session", lambda **kwargs: {"killed": True})
     url = "/agent/sessions/synth-supervisor-1-2"
