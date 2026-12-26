@@ -6,10 +6,11 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubWorkItem, GithubWorkspace, MailMessage, TeamGithubScope,
+    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubWorkItem, GithubWorkspace, MailMessage, MailTeamMember,
+    TeamGithubScope,
 )
 from app.services import factory_audit_service, github_coordination_service, github_workspace_service as workspace_module
 from app.services.agent_mail_service import agent_mail_service
@@ -329,12 +330,12 @@ async def notices(factory, unreleased):  # noqa: F811
         async with factory.maker() as db:
             sent = await github_dispatch_service.remind_held_leases(db, await db.get(TeamGithubScope, factory.ids.scope))
             return sent, list((await db.scalars(select(MailMessage).where(
-                MailMessage.subject == "Release needed: issue #2694").order_by(MailMessage.id))).all())
+                MailMessage.subject.like("Release %: issue #2694")).order_by(MailMessage.id))).all())
 
-    async def attention():
+    async def attention(key="rows"):
         async with factory.maker() as db:
             scope = await db.get(TeamGithubScope, factory.ids.scope)
-            return (await github_operator_attention_service.reminder_snapshot(db, [scope]))["rows"]
+            return (await github_operator_attention_service.reminder_snapshot(db, [scope]))[key]
 
     async def change(model, **values):
         key = GithubWorkItem.id if model is GithubWorkItem else GithubWorkspace.leased_item_id
@@ -349,6 +350,8 @@ async def test_failed_release_reminds_the_builder_and_reaches_the_operator(facto
     token = (await factory.seen()).lease.lease_token
     sent, mails = await notices.remind()
     assert sent == 1 and [mail.recipient_member_id for mail in mails] == [notices.owner_id]
+    assert mails[0].subject == "Release retrying: issue #2694"
+    assert agent_mail_service._stored_sender_type(MailMessage(subject=mails[0].subject)) == "system"  # an old row
     text = mails[0].body_markdown
     assert "Reminder 1 of 4" in text and "tries again" in text and "must wait" in text
     for wrong in ("workspace_released", "lease token", "Commit", token):
@@ -361,6 +364,7 @@ async def test_failed_release_reminds_the_builder_and_reaches_the_operator(facto
     assert (await notices.remind())[0] == 1
     [row] = await notices.attention()
     assert (row.kind, row.issue_number, row.reminder_count, row.reminder_cap) == ("workspace_release", 2694, 4, 4)
+    assert row.retries_by_itself and await notices.attention("retries") == []
     await notices.change(GithubWorkspace, lease_release_reminded_at=long_ago)
     assert (await notices.remind())[0] == 0
 
@@ -369,6 +373,44 @@ async def test_failed_release_reminds_the_builder_and_reaches_the_operator(facto
     assert (await factory.seen()).lease is None
     sent, mails = await notices.remind()
     assert (sent, len(mails), await notices.attention()) == (0, 2, [])
+
+
+async def test_stopped_item_keeps_the_present_subject_and_row(notices):
+    await notices.change(GithubWorkItem, dispatch_status="failed", pending_reason=None)
+    sent, mails = await notices.remind()
+    assert sent == 1 and mails[-1].subject == "Release needed: issue #2694"
+    await notices.change(GithubWorkspace, lease_release_reminder_count=4)
+    [row] = await notices.attention()
+    assert row.retries_by_itself is False and await notices.attention("retries") == []
+
+
+async def test_builder_without_a_member_reaches_the_operator_after_the_same_delay(factory, notices):  # noqa: F811
+    async with factory.maker() as db:
+        (await db.get(AgentTeamPreset, factory.ids.preset)).github_nudge_grace_seconds = 600
+        await db.commit()
+    delay = 600 + 4 * 600 + 15 * 600  # from the first reminder to the fourth
+
+    async def held_for(seconds):
+        await notices.change(GithubWorkspace, leased_at=datetime.utcnow() - timedelta(seconds=seconds))
+        return await notices.attention("retries")
+
+    assert await held_for(delay + 60) == []  # a builder that can get the reminders
+    async with factory.maker() as db:
+        slot_id = (await db.get(MailTeamMember, notices.owner_id)).team_slot_id
+        await db.execute(delete(MailTeamMember).where(MailTeamMember.team_slot_id == slot_id))
+        await db.commit()
+    assert await notices.remind() == (0, [])
+    assert await held_for(delay - 60) == []
+    [row] = await held_for(delay + 60)
+    assert (row.kind, row.issue_number, row.reminder_count, row.reminder_cap, row.retries_by_itself) == (
+        "workspace_release", 2694, 0, 4, True)
+    assert await notices.attention() == []  # the old list keeps its count rule
+
+    await notices.change(GithubWorkspace, lease_release_reminder_count=4)  # one row, never two
+    assert len(await notices.attention()) == 1 and await notices.attention("retries") == []
+    await notices.change(GithubWorkspace, lease_release_reminder_count=0)
+    await notices.change(GithubWorkItem, dispatch_status="failed", pending_reason=None)
+    assert await notices.attention("retries") == []  # a stopped item keeps the present rule
 
 
 @pytest.mark.parametrize("reason", [None, "queued_slot_busy", "dispatch_paused"])
