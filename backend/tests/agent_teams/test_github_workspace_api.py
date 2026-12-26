@@ -1182,16 +1182,27 @@ async def test_work_item_feed_bulk_projects_normalized_continuation_authority(
         if statement.lstrip().upper().startswith("SELECT"):
             statements.append(statement)
 
-    event.listen(db.bind.sync_engine, "before_cursor_execute", count_statement)
-    try:
-        response = await client.get(
-            f"/api/v1/agent-teams/presets/{scope.preset_id}/github-work-items"
-        )
-    finally:
-        event.remove(db.bind.sync_engine, "before_cursor_execute", count_statement)
+    counts, answers = [], []
+    for number in (None, 75):  # one more row needs no more reads
+        if number is not None:
+            db.add(GithubWorkItem(scope_id=scope.id, issue_number=number, issue_title="One more", issue_url="u3",
+                                  github_updated_at=datetime(2026, 1, 1)))
+            await db.commit()
+        statements.clear()
+        event.listen(db.bind.sync_engine, "before_cursor_execute", count_statement)
+        try:
+            answer = await client.get(
+                f"/api/v1/agent-teams/presets/{scope.preset_id}/github-work-items"
+            )
+        finally:
+            event.remove(db.bind.sync_engine, "before_cursor_execute", count_statement)
+        counts.append(len(statements))
+        answers.append(answer)
 
-    assert response.status_code == 200
-    assert len(statements) <= 4
+    response, longer = answers
+    assert response.status_code == longer.status_code == 200
+    assert len(longer.json()["items"]) == 3
+    assert counts[0] == counts[1] <= 10  # 4 for the rows, 6 for what they wait for
     body = response.json()
     assert len(body["items"]) == 2
     projected = next(row for row in body["items"] if row["id"] == item.id)

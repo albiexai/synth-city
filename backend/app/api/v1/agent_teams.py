@@ -40,7 +40,7 @@ from app.api.v1.read_authority import (
 )
 from app.config import settings
 from app.database import get_db
-from app.models.factory_schemas import AgentTeamSummaryResponse
+from app.models.factory_schemas import AgentTeamSummaryResponse, GithubWorkItemListResponse, ListedGithubWorkItem
 from app.services.agent_team_summary_service import TeamSummaryBusy, agent_team_summary_service
 from app.services.github_effort_limit_service import effort_limit_service
 from app.services.principal import Principal
@@ -100,7 +100,6 @@ from app.models.schemas import (
     GithubDesignReviewSettings,
     GithubWorkItemAbandonRequest,
     GithubWorkItemContinuationResponse,
-    GithubWorkItemListResponse,
     GithubWorkItemResumeAttemptRequest,
     GithubWorkItemRetryRequest,
     GithubWorkItemResponse,
@@ -377,6 +376,7 @@ from app.services.factory_delivery_policy import scope_policy
 from app.services.github_coordination_service import CoordinationError
 from app.services.github_issue_difficulty_service import set_issue_difficulty
 from app.services.team_directors_service import UserPolicyError
+from app.services.work_dependencies import load_dependencies
 
 router = APIRouter()
 
@@ -3605,8 +3605,10 @@ async def set_director_issue_difficulty(
 )
 async def list_github_work_items(
     preset_id: int,
+    request: Request,
     limit: int = Query(default=50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
+    visibility: tuple = Depends(factory_read_visibility),
 ):
     try:
         await agent_team_service.require_preset_row(db, preset_id)
@@ -3631,9 +3633,10 @@ async def list_github_work_items(
         db,
         [item for item, _scope, _workspace_path, _total in rows],
     )
+    waits = await load_dependencies(db, await _dependency_reader(request, db, visibility))
     return GithubWorkItemListResponse(
         items=[
-            _work_item_response(
+            ListedGithubWorkItem(**dict(_work_item_response(
                 item,
                 scope,
                 workspace_path,
@@ -3649,7 +3652,7 @@ async def list_github_work_items(
                     None if dispatch_ref_contains_private_binding(item.dispatch_head_ref, item.dispatch_nonce)
                     else item.dispatch_head_ref
                 ),
-            })
+            })), dependencies=waits.of_item(item))
             for item, scope, workspace_path, _total in rows
         ],
         total=rows[0].total if rows else 0,

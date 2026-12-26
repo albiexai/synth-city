@@ -18,6 +18,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import delete, select, update
 
+import mcp_shim.agent_mail_server as shim
 from app.api.v1 import read_authority
 from app.config import settings
 from app.models.database import (
@@ -449,3 +450,28 @@ async def test_filter_follows_the_answer_of_the_reader(world, person, monkeypatc
     monkeypatch.setattr(work_dependencies, "project", silent)
     body = (await problems(person)).json()
     assert (numbers(body["items"]), body["total"]) == ([2], 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signin", [True, False], ids=["sign-in", "no-sign-in"])
+async def test_mail_answer_hides_an_outside_blocker(world, monkeypatch, signin):
+    """The raw answer of ``synth_city_list_work_items``, for an agent whose team does not have the other repository."""
+    await with_secrets(world)
+    await add(world.store, work(world.scope, 3, **held(decision(3, issue(OPEN)))))
+    monkeypatch.setattr(settings, "signin_required", signin)
+    path = f"/api/v1/agent-teams/presets/{world.team}/github-work-items"
+    async with world.store.maker() as db, world.store.maker() as other, emergency_key(world.app) as full, agent(
+            world.app, other, slot_id=world.slot) as limited:
+        answers = [await caller.get(path) for caller in (full, limited)]
+    everything, answer = (response.json() for response in answers)
+    monkeypatch.setattr(shim, "_ensure_registered", lambda: {
+        "ok": True, "data": {"member": {"team_preset_id": world.team}}})
+    monkeypatch.setattr(shim, "_dispatch_request", lambda *_, **__: {"ok": True, "data": answer})
+
+    tool = shim.synth_city_list_work_items(status="pending")
+
+    assert all(secret in json.dumps(everything) for secret in SECRETS)
+    raw = json.dumps([answer, tool])
+    assert not [secret for secret in (*SECRETS, "dependency_hold") if secret in raw]
+    assert {row["issue_number"]: row["dependencies"]["text"] for row in tool["items"]} == {
+        1: HIDDEN_TEXT, 3: "Waiting for #5"}

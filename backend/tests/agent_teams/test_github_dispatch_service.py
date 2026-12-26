@@ -1,5 +1,6 @@
 """Dispatch routing + concurrency tests."""
 import asyncio
+import hashlib
 import logging
 import os
 from types import SimpleNamespace
@@ -606,13 +607,8 @@ async def _exercise_bootstrap_prompt_appends_unblock_only_for_leader(db):
 
     guidance = github_dispatch_service._leader_unblock_instructions()
     assert guidance in leader_text
-    assert "dependency map" in guidance.lower()
-    assert "synth_city_retry_work_item" in guidance
-    assert "github_dispatch_blocker_merged" in guidance
-    assert "all" in guidance.lower()
-    assert "synth_city_list_work_items" in guidance
-    assert "start" in guidance.lower()
-    assert "synth_city_retry_work_item" not in non_leader_text
+    assert "starts each item when its blockers are done" in guidance and "synth_city_list_work_items" in guidance
+    assert "DEPENDENCIES:" not in non_leader_text
 
 
 async def _exercise_bootstrap_prompt_appends_unblock_even_with_custom_prompt(db):
@@ -626,11 +622,29 @@ async def _exercise_bootstrap_prompt_appends_unblock_even_with_custom_prompt(db)
     text = await agent_team_service._bootstrap_prompt(db, preset, leader)
 
     assert text.startswith("CUSTOM standing prompt.")
-    assert "synth_city_retry_work_item" in text
+    assert "Do not keep a list" in text
 
 
 @pytest.mark.asyncio
-async def test_notify_blocker_merged_sends_leader_message_with_escalated_items(db):
+async def test_no_leader_text_asks_for_a_dependency_list():
+    """The bootstrap text and every tool description. The merge notice has its own test."""
+    from mcp_shim.agent_mail_server import mcp
+
+    texts = {tool.name: tool.description for tool in await mcp.list_tools()}
+    assert "synth_city_retry_work_item" in texts
+    texts["bootstrap"] = github_dispatch_service._leader_unblock_instructions()
+    for old in ("dependency map", "Blocked by #", "prerequisite #", "blockers are ALL", "dependency/milestone"):
+        assert not [name for name, text in texts.items() if old.lower() in text.lower()], old
+
+
+def test_review_loop_and_owner_followup_text_is_unchanged():
+    """The text that #2708 had to leave as it was. Change the digest only together with that text."""
+    _, mark, rest = github_dispatch_service._leader_unblock_instructions().partition("PR REVIEW LOOP (leader duty):")
+    assert hashlib.sha256((mark + rest).encode()).hexdigest() == "e37b5b90d016742af91a5f1a047cebd76c0924601baba78eac326582e5eceea5"
+
+
+@pytest.mark.asyncio
+async def test_merge_notice_names_no_retry(db):
     preset, slots, scope = await _team(db)
     architect, backend = slots[0], slots[1]
     from app.services.agent_mail_service import agent_mail_service
@@ -688,12 +702,9 @@ async def test_notify_blocker_merged_sends_leader_message_with_escalated_items(d
     message = hit[0]
     assert message.recipient_member_id == leader_member.id
     assert "816" in (message.subject or "")
-    escalated = {entry["issue_number"] for entry in message.payload["escalated_items"]}
-    assert escalated == {817, 818}
-    work_item_ids = {
-        entry["work_item_id"] for entry in message.payload["escalated_items"]
-    }
-    assert dep1.id in work_item_ids and dep2.id in work_item_ids
+    assert message.payload["escalated_items"] == []
+    assert message.body_markdown == ("Merged: issue #816. The factory starts what was waiting for it "
+                                     "and names a stopped item that can be retried.")
     assert message.payload["issue_number"] == 816
 
 

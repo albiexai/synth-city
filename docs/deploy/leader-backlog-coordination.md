@@ -2,7 +2,8 @@
 
 Issue #434 adds an opt-in reconciliation cycle for explicitly assigned GitHub
 issues, including issues that do not yet have the scope's dispatch-ready label.
-The Leader assesses dependencies and remaining scope. Existing dispatch handles
+The Leader assesses milestone gates and remaining scope. The factory reads the
+"blocked by" links on GitHub and holds each issue itself. Existing dispatch handles
 implementation after the Leader's normal authorized admission workflow.
 
 ## Configure
@@ -68,10 +69,9 @@ Sibling scope changes, new starts and handoffs invalidate stale assessments.
 Scope, slot and participant authority checks remain in force. Reads have finite
 context bounds. Overflow refuses coordination instead of hiding relevant work.
 
-Cross-repository dependencies still require explicit full GitHub links in the
-release plan. The Leader must confirm those prerequisites before admission.
-Deck does not provide a cross-repository dependency graph or an atomic merge of
-several repositories. Keep release publication under the configured review gate.
+A "blocked by" link to an issue in another repository holds work in the same way.
+Deck does not provide an atomic merge of several repositories. Keep release
+publication under the configured review gate.
 
 ## Leader protocol
 
