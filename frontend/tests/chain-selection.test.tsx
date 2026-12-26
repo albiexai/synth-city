@@ -102,9 +102,16 @@ describe("selecting a station of the chain graph", () => { // invariant
     await user.keyboard("{ArrowRight}{Enter}");
     expect(button(101)).toHaveAttribute("aria-pressed", "true");
     within(details()!).getByRole("link", { name: "#102" }).focus();
+    const focused = vi.spyOn(HTMLElement.prototype, "focus");
     await user.keyboard("{Escape}");
     expect(details()).not.toBeInTheDocument();
     expect(button(101)).toHaveFocus();
+    expect(focused.mock.calls.at(-1)).toEqual([{ preventScroll: true }]); // the graph does not move
+    focused.mockRestore();
+
+    // An arrow does not also scroll the box; Alt with an arrow stays the browser's "back".
+    expect(fireEvent.keyDown(button(101), { key: "ArrowLeft" })).toBe(false);
+    expect(fireEvent.keyDown(button(101), { key: "ArrowLeft", altKey: true })).toBe(true);
   });
 
   it("does not move the graph on a selection, and keeps the selection over a refresh", () => {
