@@ -6,7 +6,7 @@ v4.7  Milestone   active                                                release-
 ┃ ! Waiting for input · Slot #2 · Question                                                                             ┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 ╭ Progress ────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ 15%  done   27 of 175 issues                                                                At this pace: Sat 26 Dec │
+│ 15%  done   27 of 175 issues                                                  At this pace: Sat 26 Dec · 17 in a row │
 │ █████████████████▓▓▓▓!▒▒▒▒▒▒▒░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ │
 │ █ 27 delivered   ▓ 5 under way   ! 2 need attention   ▒ 11 queued   ░ 130 not started                                │
 │ Delivered per hour  ▃▃▅▅▁▇██▇▅▇▅   about 2 an hour                           17 closed without delivery, not counted │
@@ -24,13 +24,13 @@ v4.7  Milestone   active                                                release-
 │     Waiting for review · PR #2861                                   │ │ 10  #2661  [DP-D9] One reader                │
 ╰─────────────────────────────────────────────────────────────────────╯ │ 11  #2664  [SI-B2] Upgrade notes             │
 ╭ Just delivered ─────────────────────────────────────────────────────╮ ╰──────────────────────────────────────────────╯
-│ 39 min  ✓ #2696  [DP-D7c] Release an unstarted reservation in one s…│ ╭ Not started · 130 ───────────────────────────╮
-│ 49 min  ✓ #2689  PostgreSQL: starting a campaign fails, because an …│ │ core     72  ███████████████████████████████ │
-│    1 h  ✓ #2682  [DP-C2a] One job reads campaigns, and today's page…│ │ general  37  ███████████████                 │
-│    1 h  ✓ #2675  [DP-D15a] One projection that knows its reader     │ │ Other    21  █████████                       │
-│    1 h  ✓ #2668  [SI-A3] The locality rule on every request         │ ╰──────────────────────────────────────────────╯
-│    2 h  ✓ #2661  [CV-R11] Hide Supervisor conversations from Sessio…│
-│    2 h  ✓ #2654  Mail: a lost reply to the first registration leave…│
-│    3 h  ✓ #2647  [SI-A2] Session method and remembered sessions     │
-╰─────────────────────────────────────────────────────────────────────╯
+│ 39 min  ✓ #2696  [DP-D7c] Release an unstarted reservation in one s…│ ╭ Longest chain left ──────────────────────────╮
+│ 49 min  ✓ #2689  PostgreSQL: starting a campaign fails, because an …│ │ 17 issues, one after another                 │
+│    1 h  ✓ #2682  [DP-C2a] One job reads campaigns, and today's page…│ │ ● #2632  [SI-A4a] The one-time code: issue a…│
+│    1 h  ✓ #2675  [DP-D15a] One projection that knows its reader     │ │ │ #2635  [SI-A6] Sign out everywhere         │
+│    1 h  ✓ #2668  [SI-A3] The locality rule on every request         │ │ │ #2638  [SI-A4b] The command: `synth-city l…│
+│    2 h  ✓ #2661  [CV-R11] Hide Supervisor conversations from Sessio…│ │ │ #2647  [SI-A14] Product and helper scripts │
+│    2 h  ✓ #2654  Mail: a lost reply to the first registration leave…│ │ │ #2650  [SI-B1] Upgrade a copy, and go back │
+│    3 h  ✓ #2647  [SI-A2] Session method and remembered sessions     │ │     + 12 more                                │
+╰─────────────────────────────────────────────────────────────────────╯ ╰──────────────────────────────────────────────╯
 ↑/↓ select  Tab pane  Enter open  i issue  L agent  r reload  ? help  Esc back

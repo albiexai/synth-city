@@ -50,6 +50,15 @@ func campaignPageScreen(t *testing.T, w, h int) screen {
 		row.Delivered = append(row.Delivered, factory.Delivery{Number: int64(2696 - 7*len(row.Delivered)), Title: d.title, At: now.Add(-d.age)})
 	}
 	row.PerHour = []int{1, 1, 2, 2, 0, 3, 4, 4, 3, 2, 3, 2}
+	chain := factory.Chain{Scope: 3, Repository: "octo/app"}
+	for i, title := range []string{"[SI-A4a] The one-time code: issue and redeem", "[SI-A6] Sign out everywhere",
+		"[SI-A4b] The command: `synth-city login`", "[SI-A14] Product and helper scripts", "[SI-B1] Upgrade a copy, and go back",
+		"[SI-C10] E2E: signed-in journeys"} {
+		chain.Issues = append(chain.Issues, factory.ChainIssue{Number: []int64{2632, 2635, 2638, 2647, 2650, 2664}[i], Title: title, UnderWay: i == 0})
+	}
+	for i := range int64(11) {
+		chain.Issues = append(chain.Issues, factory.ChainIssue{Number: 2670 + i, Title: "Later work"})
+	}
 	row.NotStarted = []factory.AreaCount{{Area: "v47-core", Count: 72}, {Area: "v47-general", Count: 37}, {Area: "Other", Count: 23}}
 	work := []factory.Work{
 		item("B1", "changes_requested", 2633, 2858, "[SI-A5a] Terminals follow the session"),
@@ -59,7 +68,8 @@ func campaignPageScreen(t *testing.T, w, h int) screen {
 		item("B5", "independent_acceptance_required", 2797, 2861, "CI: use the test selection in the backend workflow, with a fuller name"),
 	}
 	return screen{Width: w, Height: h, Host: "main factory", Now: now, campaigns: &campaignPanel{rows: []factory.CampaignProgress{row},
-		lastGood: now.Add(-4 * time.Second), work: work, workTotal: 5, workOf: 7, workRead: now.Add(-4 * time.Second), needsRead: now.Add(-4 * time.Second)}}
+		lastGood: now.Add(-4 * time.Second), work: work, workTotal: 5, workOf: 7, workRead: now.Add(-4 * time.Second), needsRead: now.Add(-4 * time.Second),
+		chains: []factory.Chain{chain}, chainRead: now.Add(-4 * time.Second)}}
 }
 
 // needing adds rows for Needs you, with the counts of the approved picture.
@@ -195,6 +205,7 @@ func TestCampaignPageShowsNeedsYouOnlyWhenSomethingNeedsTheReader(t *testing.T) 
 func TestCampaignPageShowsTheLatestDeliveriesAndWhatIsNotStarted(t *testing.T) {
 	s := campaignPageScreen(t, 120, 36)
 	s.campaigns.rows[0].Delivered[1].At = time.Time{} // no merge time
+	s.campaigns.chains = nil                          // the chain would take the room of Not started
 	v := render(s)
 	assertText(t, v, []string{"Just delivered", " 39 min  ✓ #2696  [DP-D7c]", "         ✓ #2689  PostgreSQL", "    1 h  ✓ #2682  [DP-C2a]", "[SI-A2] Session",
 		"Not started · 132", "core     72  ██", "general  37  ██", "Other    23  ██"}, []string{"old backlog", "0 s"})
@@ -223,9 +234,10 @@ func TestCampaignPageShowsTheLatestDeliveriesAndWhatIsNotStarted(t *testing.T) {
 	assertText(t, render(s), []string{"Just delivered", "No known delivery: the backlog is unknown."}, []string{"Nothing is delivered yet."})
 }
 
-// short has three deliveries and no chart, so that each pane can have room.
+// short has three deliveries, no chart and no chain, so that each pane can have room.
 func short(s screen) screen {
 	s.campaigns.rows[0].Delivered, s.campaigns.rows[0].PerHour = s.campaigns.rows[0].Delivered[:3], nil
+	s.campaigns.chains = nil
 	return s
 }
 
@@ -428,6 +440,91 @@ func TestCampaignPageShowsTheDeliveriesOfEachHour(t *testing.T) {
 	assertText(t, render(s), []string{"│ 17 closed without delivery, not counted"}, []string{"per hour", "an hour", "▁"})
 }
 
+func TestCampaignPageShowsTheLongestChain(t *testing.T) {
+	v := render(campaignPageScreen(t, 120, 40))
+	assertText(t, v, []string{"At this pace: Sat 26 Dec · 17 in a row", "Longest chain left", " 17 issues, one after another",
+		"● #2632  [SI-A4a]", "│ #2635  [SI-A6]", "│ #2664  [SI-C10]", "+ 11 more", "Not started"}, []string{"#2670", "At least", "octo/app"})
+	s := campaignPageScreen(t, 120, 40)
+	s.campaigns.chains[0].Incomplete = true
+	assertText(t, render(s), []string{"· at least 17 in a row", "At least 17 issues, one after another"}, nil)
+	// A chain of one is no chain.
+	s.campaigns.chains[0].Issues = s.campaigns.chains[0].Issues[:1]
+	assertText(t, render(s), []string{"At this pace: Sat 26 Dec "}, []string{"in a row", "Longest chain"})
+	// Without a date the chain forecasts nothing.
+	s = campaignPageScreen(t, 120, 40)
+	s.campaigns.rows[0].SinceStart = 4
+	assertText(t, render(s), []string{"No date yet", "Longest chain left"}, []string{"in a row"})
+	// Without Next and Not started the chain alone is the right column.
+	s = campaignPageScreen(t, 120, 40)
+	s.campaigns.rows[0].Next, s.campaigns.rows[0].NotStarted = nil, nil
+	for line := range strings.SplitSeq(render(s), "\n") {
+		if strings.Contains(line, "Longest chain") && !strings.Contains(line, "Under way") {
+			t.Errorf("the chain is not beside the other column: %q", line)
+		}
+	}
+	// In one column the chain comes after Next and before Just delivered.
+	v = render(campaignPageScreen(t, 80, 60))
+	next, chain, done := strings.Index(v, "╭ Next"), strings.Index(v, "╭ Longest chain left"), strings.Index(v, "╭ Just delivered")
+	if next < 0 || chain < next || done < chain {
+		t.Errorf("Next %d, chain %d, Just delivered %d:\n%s", next, chain, done, v)
+	}
+}
+
+// With two repositories the pane follows the selected issue and names its repository.
+func TestCampaignPageShowsTheChainOfTheSelectedRepository(t *testing.T) {
+	s := campaignPageScreen(t, 120, 50)
+	s.campaigns.chains = append(s.campaigns.chains, factory.Chain{Scope: 4, Repository: "octo/docs",
+		Issues: []factory.ChainIssue{{Number: 90, Title: "Guide\x1b[2J one"}, {Number: 91, Title: "Guide two"}}})
+	s.campaigns.work[0].GitHubOwner, s.campaigns.work[0].GitHubRepo = "Octo", "App"
+	s.campaigns.work[1].GitHubOwner, s.campaigns.work[1].GitHubRepo = "octo", "docs"
+	assertText(t, render(s), []string{"· 17 in a row", "17 issues, one after another", "in octo/app"}, []string{"#90", "octo/docs"})
+	s.campaigns.selectKey("down")
+	assertText(t, render(s), []string{"· 2 in a row", "2 issues, one after another", "in octo/docs", "#90  Guide one"}, []string{"● #2632", "in octo/app", "\x1b[2J"})
+	// A Needs you row names the scope of its repository.
+	needs := needing(s)
+	needs.campaigns.sel = campaignSelection{}
+	needs.campaigns.needs[0].Key = "work/4/2824"
+	assertText(t, render(needs), []string{"in octo/docs"}, []string{"in octo/app"})
+	// No issue of either repository is selected.
+	s.campaigns.sel, s.campaigns.needs = campaignSelection{}, nil
+	s.campaigns.work[0].GitHubRepo = "other"
+	assertText(t, render(s), []string{"Longest chain left", "2 repositories: select an issue of one."}, []string{"in a row", "#90"})
+}
+
+// A failed read keeps the last chain and says so. A controller without the API
+// has no chain and no message.
+func TestCampaignPageKeepsTheChainOfAFailedRead(t *testing.T) {
+	m, c := testModel(t, 0)
+	m.client = &workLists{script: c}
+	row := factory.CampaignProgress{Team: factory.Team{ID: 1}, ID: 7, Status: "active", Done: 27, BacklogKnown: true,
+		InScope: 40, StartedAt: epoch.Add(-time.Hour), AsOf: epoch, SinceStart: 27, SinceStartKnown: true}
+	now := epoch
+	read := func(key string) string {
+		c.progress = []factory.CampaignProgress{row}
+		m.receiveCampaigns(m.key(key, now)().(campaignResult), now)
+		return renderCampaigns(screen{Width: 120, Height: 30, Now: now.Add(time.Minute), campaigns: m.campaigns}, false)
+	}
+	c.chains = []factory.Chain{{Scope: 3, Repository: "octo/app", Issues: []factory.ChainIssue{{Number: 61, Title: "First"}, {Number: 62, Title: "Second"}}}}
+	assertText(t, read("p"), []string{"2 issues, one after another", "2 in a row", "#62  Second"}, []string{"Could not read"})
+	c.chains, c.chainErr = nil, errors.New("offline\x1b[2J")
+	assertText(t, read("r"), []string{"Could not read the chain · read 1 min ago", "offline", "#62  Second"}, []string{"in a row", "\x1b[2J"})
+	// The chain of one campaign is never shown for another.
+	row.ID = 8
+	assertText(t, read("r"), []string{"Could not read the chain"}, []string{"#62"})
+	c.chainErr = nil
+	assertText(t, read("r"), nil, []string{"Longest chain", "Could not read", "in a row"})
+}
+
+func TestCampaignPageDropsTheChainWithItsTab(t *testing.T) {
+	m, _ := testModel(t, 0)
+	s := tabbed(campaignPageScreen(t, 120, 40), 3)
+	m.campaigns = s.campaigns
+	m.showCampaign(1)
+	if p := m.campaigns; p.offset != 1 || p.chains != nil || !p.chainRead.IsZero() {
+		t.Errorf("tab %d keeps %d chains, read %v", p.offset, len(p.chains), p.chainRead)
+	}
+}
+
 // The approved picture has no held items, so their line has its own golden.
 func TestCampaignPageNamesTheItemsOutsideTheOtherGroups(t *testing.T) {
 	s := campaignPageScreen(t, 48, 24)
@@ -596,6 +693,7 @@ func TestCampaignPageWordsAttentionAsTheStateOfTheItems(t *testing.T) {
 
 func TestCampaignPageDropsAVersionFromAGroupNameThatStaysUnique(t *testing.T) {
 	s := campaignPageScreen(t, 48, 60)
+	s.campaigns.chains = nil
 	s.campaigns.rows[0].NotStarted = []factory.AreaCount{
 		{Area: "v47-core", Count: 90}, {Area: "v47-api", Count: 80}, {Area: "v48-api", Count: 70},
 		{Area: "v47-docs", Count: 60}, {Area: "docs", Count: 50}, {Area: "v47-", Count: 40},
