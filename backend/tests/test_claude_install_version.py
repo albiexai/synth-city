@@ -21,7 +21,9 @@ from app.services import claude_install_version as reader
 from app.services.claude_install_version import UNKNOWN, UNPROVEN, agent_can_run, agent_launch_path, proven_launch, read_launched_claude
 from app.utils import path_utils
 
-from tests.test_harness_scope import AGENT, HEADER, client, homes  # noqa: F401  (fixtures)
+from tests.test_harness_scope import (  # noqa: F401  (fixtures)
+    AGENT, HEADER, admin_client as client, homes, member_client, session_maker,
+)
 
 API = "/api/v1"
 CONTROLLER_VERSION = "9.9.9"
@@ -136,10 +138,10 @@ async def listed_claude(client, headers=None) -> dict:
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_the_agent_users_native_version_is_shown_by_default_and_names_its_user(scoped, client):
+async def test_the_agent_users_native_version_is_shown_by_default_and_names_its_user(scoped, client, member_client):
     native_install(scoped.agent, "2.1.400")
 
-    for status in (await claude_status(client), await listed_claude(client)):
+    for status in (await claude_status(client), await listed_claude(member_client)):
         assert status["version"] == "2.1.400"
         assert status["version_user"] == AGENT
         assert status["version_source"] == "native"
@@ -295,11 +297,11 @@ async def test_a_malformed_package_file_is_unknown(scoped, client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("package_json", ["[]", "5", "null", '"2.1.350"', "true", '["2.1.350"]'])
-async def test_a_package_file_that_is_valid_json_but_not_an_object_is_unknown_and_not_an_error(scoped, client, package_json):
+async def test_a_package_file_that_is_valid_json_but_not_an_object_is_unknown_and_not_an_error(scoped, client, member_client, package_json):
     launcher = npm_install(scoped.agent, "2.1.350")
     (launcher.parent.parent / "lib" / "node_modules" / "@anthropic-ai" / "claude-code" / "package.json").write_text(package_json)
 
-    for status in (await claude_status(client), await listed_claude(client)):      # 200 with the message, never a server error
+    for status in (await claude_status(client), await listed_claude(member_client)):      # 200 with the message, never a server error
         assert status["version"] is None
         assert status["version_unknown_reason"] == UNKNOWN_TEXT
 
@@ -376,12 +378,12 @@ async def test_an_install_the_controller_cannot_read_is_unknown_with_the_exact_m
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_nothing_is_executed_to_find_the_agent_users_version(scoped, client):
+async def test_nothing_is_executed_to_find_the_agent_users_version(scoped, client, member_client):
     """The agent user's version comes from disk. The only programs the status code runs are the controller's own."""
     native_install(scoped.agent, "2.1.400")
 
     assert (await claude_status(client))["version"] == "2.1.400"
-    assert (await listed_claude(client))["version"] == "2.1.400"
+    assert (await listed_claude(member_client))["version"] == "2.1.400"
 
     assert scoped.executed, "the controller's own --version still runs, as it always did"
     assert all(argv[0].startswith("/fake-bin/") for argv in scoped.executed)               # only the controller's PATH lookups
@@ -390,10 +392,10 @@ async def test_nothing_is_executed_to_find_the_agent_users_version(scoped, clien
 
 
 @pytest.mark.asyncio
-async def test_other_providers_are_unchanged(scoped, client):
+async def test_other_providers_are_unchanged(scoped, member_client):
     native_install(scoped.agent, "2.1.400")
 
-    providers = (await client.get(API + "/providers")).json()["providers"]
+    providers = (await member_client.get(API + "/providers")).json()["providers"]
 
     others = [p for p in providers if p["id"] != "claude-code"]
     assert others and all("version_user" not in p and p["version"] in (CONTROLLER_VERSION, None) for p in others)
@@ -402,8 +404,9 @@ async def test_other_providers_are_unchanged(scoped, client):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/providers", "/providers/claude-code/status"])
-async def test_a_user_outside_the_allowed_list_is_refused(scoped, client, route):
-    response = await client.get(API + route, headers={HEADER: "somebody-else"})
+async def test_a_user_outside_the_allowed_list_is_refused(scoped, client, member_client, route):
+    caller = member_client if route == "/providers" else client
+    response = await caller.get(API + route, headers={HEADER: "somebody-else"})
 
     assert response.status_code == 400, response.text
 
@@ -413,12 +416,12 @@ async def test_a_user_outside_the_allowed_list_is_refused(scoped, client, route)
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_fixed_copy_first_on_the_launch_path_wins_over_a_native_copy_in_the_home(scoped, client):
+async def test_a_fixed_copy_first_on_the_launch_path_wins_over_a_native_copy_in_the_home(scoped, client, member_client):
     native = native_install(scoped.agent, "2.1.400")
     fixed = fixed_copy(scoped)
     scoped.launch(scoped.tools, native.parent)
 
-    for status in (await claude_status(client), await listed_claude(client)):
+    for status in (await claude_status(client), await listed_claude(member_client)):
         assert (status["version"], status["version_source"], status["version_path"]) == (CONTROLLER_VERSION, "controller", str(fixed))
         assert status["binary_path"] == str(fixed) and status["installed"] is True
         assert status["version_note"] == (f"The agent user's home has a different Claude Code: {native} (version 2.1.400). "
