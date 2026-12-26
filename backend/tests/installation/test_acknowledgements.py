@@ -226,11 +226,12 @@ async def test_ack_unknown_code_and_scope(gated, scope, scope_director, user_sto
     for code in ("scope.ready_label", "not.a.check"):
         response = await scope_director.post(ack_path(scope.id, code), json={"reason": "No."})
         assert refusal(response) == (422, "readiness_warning_unknown")
-    # Nobody directs a scope that does not exist, so only the emergency key gets as far as the handler's 404.
+    # An unknown scope has no team, so only an admin gets as far as the handler's 404.
     unknown_scope = ack_path(scope.id + 99, "resources.disk")
     assert refusal(await scope_director.post(unknown_scope, json={"reason": "No."})) == (403, "not_team_director")
-    async with emergency_key(gated) as caller:
-        assert (await caller.post(unknown_scope, json={"reason": "No."})).status_code == 404
+    async with user_store() as db, admin(gated, db) as factory_admin:
+        missing = await factory_admin.post(unknown_scope, json={"reason": "No."})
+        assert refusal(missing) == (404, "GitHub scope not found")
 
 
 async def test_absent_check_stays_unknown_and_lapses_when_a_result_arrives(
