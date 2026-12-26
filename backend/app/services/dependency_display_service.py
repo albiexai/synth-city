@@ -168,8 +168,9 @@ async def load_cycles(
                 blocks = names.get(blocker.repository_id, blocker.repository), blocker.number
                 edges[issue].add(blocks)
                 links[blocks].add(blocker)
-    cycles = {issue: Cycle(cycle, tuple(frozenset(links[each]) for each in cycle))
-              for cycle in find_cycles(edges) for issue in cycle}
+    cycles = {}
+    for cycle in find_cycles(edges):  # one object for all members: a copy for each would grow with the square
+        cycles |= dict.fromkeys(cycle, Cycle(cycle, tuple(frozenset(links[each]) for each in cycle)))
     return {key: cycles[issue] for key, issue in issues.items() if issue in cycles}
 
 
