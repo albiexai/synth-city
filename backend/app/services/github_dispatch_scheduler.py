@@ -173,32 +173,37 @@ class GithubDispatchScheduler:
         """Run one round, and return only when it has ended: a repository never has two.
 
         One cancellation is not enough, so this is no ``asyncio.timeout``. Python drops an exception inside a clean-up
-        of its garbage collector, also a cancellation, and the round goes on.
+        of its garbage collector, also a cancellation, and the round goes on. A late round is never a success.
         """
+        late_in = None  # the stage at the limit
+
         async def run() -> None:
             async with AsyncSessionLocal() as db:
                 await self.run_repo_once(db, owner, repo)
-                _poll_stage.set("sync_jobs")
-                await self.sync_jobs(db)
-            _poll_stage.set("record_success")
-            await operations_health_service.record_poll_success(owner, repo)
+                if late_in is None:
+                    _poll_stage.set("sync_jobs")
+                    await self.sync_jobs(db)
+            if late_in is None:
+                _poll_stage.set("record_success")
+                await operations_health_service.record_poll_success(owner, repo)
 
         limit, context = self._round_limit(), copy_context()  # the stage of the round, for its failure
         work = asyncio.create_task(run(), context=context)
         try:
             ended, _ = await asyncio.wait({work}, timeout=limit)
             if not ended:
+                late_in = context[_poll_stage]
                 logger.error("The dispatch round of %s/%s did not end within %s seconds (stage %s)",
-                             owner, repo, limit, context[_poll_stage])
+                             owner, repo, limit, late_in)
             while not ended:
                 work.cancel()
                 ended, _ = await asyncio.wait({work}, timeout=CANCEL_AGAIN_SECONDS)
-            if work.cancelled():
-                raise TimeoutError
+            if late_in is not None:
+                raise TimeoutError from (None if work.cancelled() else work.exception())
             work.result()
         finally:
             work.cancel()  # when this job itself is stopped
-            _poll_stage.set(context[_poll_stage])
+            _poll_stage.set(late_in or context[_poll_stage])
 
     async def check_rounds(self) -> None:
         """Report each repository whose rounds do not end. A round that hangs cannot do this itself."""
