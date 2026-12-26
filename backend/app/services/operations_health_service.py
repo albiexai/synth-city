@@ -55,6 +55,7 @@ CAMPAIGN_FINISH_POLL_FAILED = "campaign_finish_poll_failed"
 ASSIGNED_MEMBER_CANNOT_WAKE = "assigned_member_cannot_wake"
 DEPENDENCY_BASE_MISMATCH = "dependency_base_mismatch"
 DEPENDENCY_LINKS_UNREADABLE = "dependency_links_unreadable"
+DISPATCH_ROUND_OVERDUE = "dispatch_round_overdue"
 INSTALLATION_CHECK_FAILED = "installation_check_failed"
 INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
 READY_LIST_UNREADABLE = "ready_list_unreadable"
@@ -64,8 +65,8 @@ SUPERVISOR_NOTICE_UNCOVERED = "supervisor_notice_uncovered"
 TWO_SUPERVISORS = "two_supervisors"
 WORKSPACE_PROVISION_FAILED = "workspace_provision_failed"
 KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, DEPENDENCY_BASE_MISMATCH,
-         DEPENDENCY_LINKS_UNREADABLE, INSTALLATION_CHECK_FAILED, ITEM_SKIPPED, POLL_ROLLED_BACK,
-         READY_LIST_UNREADABLE, RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED, SUPERVISOR_NOTICE_UNCOVERED,
+         DEPENDENCY_LINKS_UNREADABLE, DISPATCH_ROUND_OVERDUE, INSTALLATION_CHECK_FAILED, ITEM_SKIPPED,
+         POLL_ROLLED_BACK, READY_LIST_UNREADABLE, RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED, SUPERVISOR_NOTICE_UNCOVERED,
          TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE, WORKSPACE_PROVISION_FAILED)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
@@ -354,7 +355,7 @@ class OperationsHealthService:
             return await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope_id))
         if finding.kind == TEAM_SUMMARY_OVERLOAD:
             return int(finding.subject.removeprefix("team:"))
-        if finding.kind == POLL_ROLLED_BACK and finding.subject.startswith("repo:"):
+        if finding.kind in (POLL_ROLLED_BACK, DISPATCH_ROUND_OVERDUE) and finding.subject.startswith("repo:"):
             owner, _, repo = finding.subject.removeprefix("repo:").partition("/")
             return await db.scalar(
                 select(TeamGithubScope.preset_id).where(
@@ -490,7 +491,7 @@ class OperationsHealthService:
     # ---- detector: a ready list that stays unreadable ---------------------------------------------------
 
     async def record_ready_list(self, scope_id: int, error: Exception | None) -> None:
-        """Called once in each poll with a gate. The third failure in a row opens the finding, a full list closes it."""
+        """Called once in each poll. The third failure in a row opens the finding, a full list closes it."""
         failures = self._ready_list[scope_id] = self._ready_list.get(scope_id, 0) + 1 if error else 0
         subject = f"scope:{scope_id}"
         try:
@@ -727,6 +728,20 @@ class OperationsHealthService:
                 await self.record_workspace_health(scope_id)
         except Exception:
             self._failed("poll success record")
+
+    # ---- detector: the rounds of a repository do not end --------------------------------------------------
+
+    async def record_overdue_rounds(self, overdue: Mapping[str, str], unknown: Set[str]) -> None:
+        """``overdue`` has a text for each repository. ``unknown``: without a finished round, an old finding stays."""
+        try:
+            async with self._session() as db:
+                for repository, detail in overdue.items():
+                    await self._open(db, kind=DISPATCH_ROUND_OVERDUE, subject=f"repo:{repository}", detail=detail)
+                kept = {f"repo:{repository}" for repository in overdue.keys() | unknown}
+                await self._resolve(db, [finding for finding in await self._open_findings(db, DISPATCH_ROUND_OVERDUE)
+                                         if finding.subject not in kept])
+        except Exception:
+            self._failed("overdue dispatch rounds")
 
     # ---- detector: a watched repository has another name -------------------------------------------------
 

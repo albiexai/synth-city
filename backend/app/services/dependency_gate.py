@@ -1,4 +1,4 @@
-"""The dependency gate of a dispatch round. The scheduler takes one, and production has none until DP-D17."""
+"""The dependency gate of a dispatch round: what a poll reads and decides, and the last checks before a start."""
 from __future__ import annotations
 
 import logging
