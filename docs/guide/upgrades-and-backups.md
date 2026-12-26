@@ -115,6 +115,10 @@ Do **not** delete `backend/synth_city.db` during an upgrade. During FastAPI star
 
 Startup schema migrations are forward-only; Synth City does not downgrade a migrated database in place. To roll back to an earlier v4.x version, restore the backup taken before the upgrade:
 
+::: warning From v4.7 to v4.6.1
+v4.6.1 ignores "blocked by" links and starts every ready issue. First follow [Check before going back](/guide/dependencies#check-before-going-back). A restored backup brings back its own pause setting: if dispatch was not paused when you took it, v4.6.1 starts work at once.
+:::
+
 1. **Stop Synth City completely** (`./scripts/dev.sh stop` or your service unit).
 2. **Check out the previous release and reinstall dependencies:**
 
