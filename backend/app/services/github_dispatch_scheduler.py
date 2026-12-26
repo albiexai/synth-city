@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from datetime import datetime
+from time import monotonic
+from typing import NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -43,10 +45,25 @@ from app.services.wake_followup_service import wake_followup_service
 logger = logging.getLogger(__name__)
 
 _JOB_PREFIX = "github-dispatch:"
+_WATCH_JOB = "github-dispatch-watch"  # not with the prefix: it is not the job of a repository
+
+# #3185: a round that hangs must end. This is no target for its duration: a round that it ends stops as in a crash.
+ROUND_LIMIT_SECONDS = 1800
+CANCEL_AGAIN_SECONDS = 30
+RECORD_LIMIT_SECONDS = 60  # to store what happened, after a round or for the watch
+OVERDUE_INTERVALS = 3      # without the end of a round
 
 
 # #1148: the stage a repo run is in, per task, so a poll failure finding says where it failed.
 _poll_stage: ContextVar[str | None] = ContextVar("poll_stage", default=None)
+
+
+class _LastEnd(NamedTuple):
+    """When the last round of a repository ended, or when its polling started if none has."""
+
+    clock: float
+    at: datetime
+    ended: bool
 
 
 class GithubDispatchScheduler:
@@ -67,6 +84,8 @@ class GithubDispatchScheduler:
         self.verification = verification
         self.dependencies = dependencies  # None until DP-D17: links hold nothing
         self.recovery_only_attempt = configured_recovery_only_attempt()
+        self._rounds: dict[str, _LastEnd] = {}  # by the job of a repository that is polled now
+        self._clock = monotonic
 
     def _ensure_scheduler(self):
         if self.scheduler is None:
@@ -79,6 +98,8 @@ class GithubDispatchScheduler:
         scheduler = self._ensure_scheduler()
         async with AsyncSessionLocal() as db:
             await self.sync_jobs(db)
+        scheduler.add_job(self.check_rounds, "interval", seconds=self.interval_seconds, id=_WATCH_JOB,
+                          replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=None)
         if not getattr(scheduler, "running", False):
             scheduler.start()
 
@@ -108,6 +129,7 @@ class GithubDispatchScheduler:
         }
         for stale_id in existing - set(desired):
             scheduler.remove_job(stale_id)
+            self._rounds.pop(stale_id, None)
         for job_id, (owner, repo) in desired.items():
             if job_id in existing:
                 continue
@@ -123,21 +145,70 @@ class GithubDispatchScheduler:
                 # A late run starts late and is not skipped (the default limit is 1 s, #3046).
                 misfire_grace_time=None,
             )
+            self._rounds[job_id] = _LastEnd(self._clock(), datetime.utcnow(), ended=False)
 
     async def run_repo_job(self, owner: str, repo: str) -> None:
         _poll_stage.set("start")
         try:
-            async with AsyncSessionLocal() as db:
-                await self.run_repo_once(db, owner, repo)
-                await self.sync_jobs(db)
-            await operations_health_service.record_poll_success(owner, repo)
+            await self._run_within_limit(owner, repo)
         except GithubRateLimited:
             # The shared window is already visible in health. This was not a completed or rolled-back poll.
             return
         except Exception as error:
             logger.exception("Autonomous GitHub dispatch job failed for %s/%s", owner, repo)
             # #941: the session was discarded with everything it had not committed; say so once.
-            await operations_health_service.record_poll_failure(owner, repo, error, _poll_stage.get())
+            async with asyncio.timeout(RECORD_LIMIT_SECONDS):
+                await operations_health_service.record_poll_failure(owner, repo, error, _poll_stage.get())
+        finally:
+            job_id = self._job_id(owner, repo)
+            if job_id in self._rounds:  # the round itself can have ended the polling of its repository
+                self._rounds[job_id] = _LastEnd(self._clock(), datetime.utcnow(), ended=True)
+
+    async def _run_within_limit(self, owner: str, repo: str) -> None:
+        """Run one round, and return only when it has ended: a repository never has two.
+
+        One cancellation is not enough, so this is no ``asyncio.timeout``. Python drops an exception inside a clean-up
+        of its garbage collector, also a cancellation, and the round goes on.
+        """
+        async def run() -> None:
+            async with AsyncSessionLocal() as db:
+                await self.run_repo_once(db, owner, repo)
+                _poll_stage.set("sync_jobs")
+                await self.sync_jobs(db)
+            _poll_stage.set("record_success")
+            await operations_health_service.record_poll_success(owner, repo)
+
+        context = copy_context()  # the stage of the round, for its failure
+        work = asyncio.create_task(run(), context=context)
+        try:
+            ended, _ = await asyncio.wait({work}, timeout=ROUND_LIMIT_SECONDS)
+            if not ended:
+                logger.error("The dispatch round of %s/%s did not end within %s seconds (stage %s)",
+                             owner, repo, ROUND_LIMIT_SECONDS, context[_poll_stage])
+            while not ended:
+                work.cancel()
+                ended, _ = await asyncio.wait({work}, timeout=CANCEL_AGAIN_SECONDS)
+            if work.cancelled():
+                raise TimeoutError
+            work.result()
+        finally:
+            work.cancel()  # when this job itself is stopped
+            _poll_stage.set(context[_poll_stage])
+
+    async def check_rounds(self) -> None:
+        """Report each repository whose rounds do not end. A round that hangs cannot do this itself."""
+        now, limit = self._clock(), OVERDUE_INTERVALS * self.interval_seconds
+        overdue, unknown = {}, set()
+        for job_id, last in self._rounds.items():
+            repository, at = job_id.removeprefix(_JOB_PREFIX), f"{last.at:%Y-%m-%d %H:%M:%S} UTC"
+            if not last.ended:
+                unknown.add(repository)
+            if now - last.clock > limit:
+                overdue[repository] = f"No dispatch round of {repository} has ended " + (
+                    f"for {limit} seconds. The last one ended at {at}." if last.ended else
+                    f"since the polling started at {at}.")
+        async with asyncio.timeout(RECORD_LIMIT_SECONDS):
+            await operations_health_service.record_overdue_rounds(overdue, unknown)
 
     async def run_repo_once(
         self,
@@ -287,6 +358,7 @@ class GithubDispatchScheduler:
         # #1059: a delivered wake with no activity is repeated once. It never fails the poll.
         _poll_stage.set("wake_followup")
         await wake_followup_service.tick(db)
+        _poll_stage.set("team_observation")
         for preset_id in sorted(teams_to_observe):
             await self._record_team_observation(db, preset_id)
 
