@@ -14,7 +14,7 @@ from app.api.v1.router import router
 from app.config import settings
 from app.database import Base, _sqlite_columns, _sqlite_migrate_factory_users, get_db
 from app.models.base import configure_sqlite_connection
-from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, TeamDirector
+from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, TeamDirector
 from app.services import principal
 from app.services.instance_identity import install_factory_instance
 
@@ -83,6 +83,14 @@ async def seed_directed_team(db, name, user_id):
     await db.flush()
     db.add(TeamDirector(preset_id=team.id, user_id=user_id))
     return team.id
+
+
+async def seed_slot(db, preset_id):
+    slot = AgentTeamSlot(preset_id=preset_id, display_name="Fixture agent", provider="claude-code",
+                         repo_id="fixture", repo_path="/fixture", repo_name="fixture")
+    db.add(slot)
+    await db.flush()
+    return slot.id
 
 
 async def policy_events(db):
