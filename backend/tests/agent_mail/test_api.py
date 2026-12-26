@@ -4057,9 +4057,10 @@ async def test_public_authentication_status_is_one_live_boolean(db, auth_client,
     async with signed_in_member(app, db) as person:
         for key in ("", "synthetic-mode-key", ""):
             monkeypatch.setattr(settings, "operator_token", key)
-            response = await person.get("/api/v1/agent-mail/authentication-status")
-            assert response.status_code == 200
-            assert response.json() == {"director_key_configured": bool(key)}
+            for headers in ({}, {"X-Synth-City-Session-Token": "wrong"}, {"Authorization": "Bearer wrong"}):
+                response = await person.get("/api/v1/agent-mail/authentication-status", headers=headers)
+                assert response.status_code == 200
+                assert response.json() == {"director_key_configured": bool(key)}
 
 
 @pytest.mark.invariant

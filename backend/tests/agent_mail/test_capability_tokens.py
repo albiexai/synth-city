@@ -24,7 +24,7 @@ from app.services.agent_mail_service import agent_mail_service
 from app.utils import peer_process
 from app.utils.peer_process import PeerPane
 from app.utils.repo_utils import derive_repo_identity
-from tests.agent_mail.conftest import app_client
+from tests.agent_mail.conftest import app_client, seat
 from tests.auth_clients import member as signed_in_member
 
 
@@ -160,9 +160,14 @@ async def _slot_session(db, slot, token, *, pane_pid=3000, pane_start="111"):
         bound_pane_proc_start=pane_start,
     )
     db.add(session)
-    if pane_pid is not None:
-        db.add(AgentPaneBinding(pane_pid=pane_pid, pane_proc_start=pane_start,
-                                slot_id=slot.id, preset_id=slot.preset_id))
+    await db.commit()
+    return session
+
+
+async def _bound_slot_session(db, slot, token):
+    """With the pane's binding, so that the sign-in gate lets the session reach what the test is about."""
+    session = await _slot_session(db, slot, token)
+    db.add(AgentPaneBinding(pane_pid=3000, pane_proc_start="111", slot_id=slot.id, preset_id=slot.preset_id))
     await db.commit()
     return session
 
@@ -737,7 +742,7 @@ async def test_live_slot_session_token_authenticates_under_enforcement(
     client, db, slot, monkeypatch
 ):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    await _slot_session(db, slot, "live-slot-token")
+    await _bound_slot_session(db, slot, "live-slot-token")
     observed = []
     monkeypatch.setattr(
         peer_process,
@@ -767,7 +772,7 @@ async def test_dead_or_reused_slot_session_token_is_stale(
     client, db, slot, monkeypatch, proc_stat, token
 ):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    await _slot_session(db, slot, token)
+    await _bound_slot_session(db, slot, token)
     monkeypatch.setattr(peer_process, "read_proc_stat", lambda _pid: proc_stat)
 
     response = await client.get(
@@ -783,7 +788,7 @@ async def test_dead_or_reused_slot_session_token_is_stale(
 @pytest.mark.invariant
 async def test_unobservable_slot_session_fails_closed(client, db, slot, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    await _slot_session(db, slot, "unobservable-slot-token")
+    await _bound_slot_session(db, slot, "unobservable-slot-token")
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: None)
 
     response = await client.get(
@@ -829,19 +834,18 @@ async def test_explicitly_offline_session_token_is_stale(client, db, monkeypatch
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     member = await _member(db, "offline", "offline")
     token = "offline-session-token"
-    db.add(
-        MailAgentSession(
-            member_id=member.id,
-            provider="codex-cli",
-            source="mcp",
-            session_key="mcp:offline",
-            cwd=member.repo_path,
-            mailbox_status="offline",
-            last_seen_at=datetime.utcnow(),
-            capability_token_hash=agent_mail_service.hash_capability_token(token),
-        )
+    session = MailAgentSession(
+        member_id=member.id,
+        provider="codex-cli",
+        source="mcp",
+        session_key="mcp:offline",
+        cwd=member.repo_path,
+        mailbox_status="offline",
+        last_seen_at=datetime.utcnow(),
+        capability_token_hash=agent_mail_service.hash_capability_token(token),
     )
-    await db.commit()
+    db.add(session)
+    await seat(db, session)  # a slot and its bound pane: only "offline" refuses
     monkeypatch.setattr(
         peer_process,
         "pane_is_alive",
@@ -863,7 +867,7 @@ async def test_grace_mode_does_not_apply_slot_liveness_gate(
     client, db, slot, monkeypatch
 ):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    await _slot_session(db, slot, "grace-slot-token")
+    await _bound_slot_session(db, slot, "grace-slot-token")
     monkeypatch.setattr(
         peer_process,
         "pane_is_alive",
