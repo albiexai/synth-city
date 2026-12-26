@@ -958,9 +958,10 @@ async def test_sql_query_count_bounded_between_one_and_hundred_rows(factory_clie
     # Only the hundred-row fixture page has pending items with owner queues (one read) and cancelled items,
     # whose deferral is read in one query (#1937). Neither read grows with the number of rows. A page with verifying
     # items also reads their check watches and head reviews in one query each (#2140). Every page reads who may see
-    # which repository, the decisions and the holds, in as many queries for one row as for a hundred (#2709).
+    # which repository, the decisions and the holds, in as many queries for one row as for a hundred (#2709). So are the
+    # two reads for #2707: the unfinished items with their marks, and what each campaign selects.
     assert measured[1] == measured[0] + 4
-    assert measured[1] <= 21
+    assert measured[1] <= 23
     record_property("query_counts_one_hundred", measured)
 
 

@@ -248,9 +248,12 @@ class DependencyBlocker(FactoryModel):
 
 
 class DependencyInfo(FactoryModel):
-    """What an item waits for, for one reader. Only dependency_projection.py makes it."""
-    state: Literal["held", "warning"]
-    reason: DependencyReason | Literal["cycle"]
+    """What an item waits for, for one reader. Only dependency_projection.py makes it.
+
+    ``action``: it waits for nothing, but someone must act, for ``label_missing`` and ``dependency_done``.
+    """
+    state: Literal["held", "warning", "action"]
+    reason: DependencyReason | Literal["cycle", "label_missing", "dependency_done"]
     text: str
     blockers: list[DependencyBlocker]
     cycle: "CycleInfo | None" = Field(default=None, exclude_if=lambda value: value is None)
@@ -268,6 +271,19 @@ class CycleInfo(FactoryModel):
     text: str
     issues: list[CycleIssue]
     hidden: bool
+
+
+class DependencyProblem(FactoryModel):
+    """What someone must do about a dependency. A cycle is one entry with its issues of this repository."""
+    scope_id: PositiveId
+    repository: str
+    reason: DependencyReason | Literal["cycle", "label_missing", "dependency_done"]
+    issue_numbers: list[PositiveId]
+    work_item_id: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
+    blocker: DependencyBlocker | None = Field(default=None, exclude_if=lambda value: value is None)
+    text: str
+    action: Literal["retry", "add_label", "change_link"] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
 
 
 class IntakeProjection(FactoryModel):
@@ -749,4 +765,7 @@ class AgentTeamSummaryResponse(FactoryModel):
     remaining_work: TeamRemainingWork
     next_actors: list[Literal["owner", "leader", "operator", "controller", "reviewer"]]
     next_actor_coverage_complete: bool
+    # The first 64 problems, and the number of all. Absent: not read, which never means that there are none.
+    dependency_problems: list[DependencyProblem] | None = Field(default=None, exclude_if=lambda value: value is None)
+    dependency_problem_count: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     campaign: TeamCampaignSummary
