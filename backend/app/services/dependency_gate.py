@@ -81,11 +81,12 @@ class DependencyGate:
         started. ``db`` must have no pending writes: this commits. A failure is logged and holds or skips an item; only
         a REST limit of GitHub raises.
         """
+        scope_id = scope.id  # a failed release rolls back, and that expires `scope`
         repository = f"{scope.repo_owner}/{scope.repo_name}".lower()
         waiting = await load_waiting(db, scope)  # this ends the transaction, so the finding has one of its own
         # Before the requests: a REST limit ends the round, and the finding must open or close in this very poll.
         await operations_health_service.record_unread_links(
-            scope.id, _unread(waiting, ready, links), _links_paused_until(client))
+            scope_id, _unread(waiting, ready, links), _links_paused_until(client))
         # Links never hold a started item. When its issue was not read, nothing follows, also not that it may start.
         waiting = [item for item in waiting
                    if not (item.started and ready.issue(item.issue_number) is None)]
@@ -107,7 +108,7 @@ class DependencyGate:
         except GithubRateLimited:
             raise
         except Exception as error:  # noqa: BLE001 - the items without links can still start
-            await _failed(db, "The facts", scope.id, error)
+            await _failed(db, "The facts", scope_id, error)
         for item in waiting:
             issue = repository, item.issue_number
             # The time of the oldest reading: a slow round with old links must not replace a later decision.
@@ -117,7 +118,7 @@ class DependencyGate:
                 try:
                     evaluation = evaluate(issue, target, links, None, facts, **options)
                 except Exception as error:  # noqa: BLE001 - one bad item must not stop the others
-                    await _failed(db, f"Issue {item.issue_number}", scope.id, error)
+                    await _failed(db, f"Issue {item.issue_number}", scope_id, error)
             if evaluation is None:
                 evaluation = _without_facts(issue, target, links, **options,
                                             mark_event_id=item.reservation.mark_event_id)
@@ -127,7 +128,7 @@ class DependencyGate:
             except GithubRateLimited:
                 raise
             except Exception as error:  # noqa: BLE001 - without a stored decision the item does not start
-                await _failed(db, f"The decision for issue {item.issue_number}", scope.id, error)
+                await _failed(db, f"The decision for issue {item.issue_number}", scope_id, error)
 
 
 def _unread(waiting: Collection[WaitingItem], ready: ReadyList, links: Mapping[int, IssueLinks]) -> set[int]:
