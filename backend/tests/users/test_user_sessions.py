@@ -11,24 +11,24 @@ from uuid import UUID
 
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.api.v1.router import router
 from app.config import Settings, settings
-from app.database import Base, _run_sqlite_compat_migrations, get_db
-from app.models.database import FactoryAuditEvent, FactoryUser, MailAgentSession, MailTeamMember, UserSession
+from app.database import Base, _run_sqlite_compat_migrations
+from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, MailAgentSession, UserSession
+from app.main import app
 from app.services import user_sessions
-from app.services.agent_mail_service import agent_mail_service
 from app.services.github_client import GithubUserProfile, github_client
-from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team, seed_user
+from tests.auth_clients import agent, gated_app
+from tests.signin_required import required_signin as required_signin
+from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team, seed_slot, seed_user
 from tests.users.test_users_api import user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
 AUTH = "/api/v1/auth"
 USER_SESSION = "X-Synth-City-User-Session"
 FIXTURE_SECRET = "synthetic-fixture-oauth-secret"
@@ -54,16 +54,9 @@ def signin_config(monkeypatch):
 
 @pytest_asyncio.fixture
 async def client(user_store, signin_config):
-    async def fixture_db():
-        async with user_store() as db:  # Like the app's own: the route guard may commit the session's last use.
-            yield db
-            await db.commit()
-
-    app = FastAPI()
-    app.dependency_overrides[get_db] = fixture_db
-    app.include_router(router, prefix="/api/v1")
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
-        yield http
+    with gated_app(user_store) as app:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            yield http
 
 
 async def issue_session(user_store, login, role="member", client="browser", user_agent=None):
@@ -119,6 +112,7 @@ async def test_session_resolves_to_user_principal(client, user_store, monkeypatc
         "display_name": "member",
         "role": "member",
         "credential": "session",
+        "sign_in_method": "github",
         "directed_preset_ids": [],
         "github_avatar_url": "https://avatars.invalid/member",
         "instance_id": instance_id,
@@ -128,7 +122,8 @@ async def test_session_resolves_to_user_principal(client, user_store, monkeypatc
     # #2402: the setting as-is, which bump-version.sh keeps equal to VERSION.
     assert result.json()["controller_version"] == (Path(__file__).parents[3] / "VERSION").read_text().strip()
     public = await client.get(f"{AUTH}/status")
-    assert public.json() == {"signin_enabled": True, "device_flow_enabled": False, "instance_id": instance_id}
+    assert public.json() == {"signin_enabled": True, "device_flow_enabled": False, "instance_id": instance_id,
+                             "github_signin_available": True, "remembered_sessions": True, "local_signin_available": False}
     assert refusal(await client.get(f"{AUTH}/me")) == (401, "signin_required")
 
 
@@ -251,18 +246,17 @@ async def test_public_status_and_default_settings(client, signin_config, monkeyp
     status = (await client.get(f"{AUTH}/status")).json()
     instance_id = status["instance_id"]
     assert UUID(instance_id).version == 4
-    assert status == {"signin_enabled": True, "device_flow_enabled": False, "instance_id": instance_id}
+    expected = {"signin_enabled": True, "device_flow_enabled": False, "instance_id": instance_id,
+                "github_signin_available": True, "remembered_sessions": True, "local_signin_available": False}
+    assert status == expected
     monkeypatch.setattr(signin_config, "github_device_flow_enabled", True)
-    assert (await client.get(f"{AUTH}/status")).json() == {
-        "signin_enabled": True, "device_flow_enabled": True, "instance_id": instance_id,
-    }
+    assert (await client.get(f"{AUTH}/status")).json() == expected | {"device_flow_enabled": True}
     monkeypatch.setattr(user_sessions, "settings", settings)
-    assert (await client.get(f"{AUTH}/status")).json() == {
-        "signin_enabled": False, "device_flow_enabled": False, "instance_id": instance_id,
-    }
+    assert (await client.get(f"{AUTH}/status")).json() == expected | {"github_signin_available": False}
 
 
 async def test_auth_instance_id_persists_across_process_starts(tmp_path):
+    # Each start is a process of its own, which cannot use gated_app. The route is public.
     script = """
 import asyncio
 import json
@@ -320,7 +314,6 @@ async def test_cannot_issue_session_for_removed_user(user_store):
 
 async def test_removed_user_session_refused_everywhere(client, user_store, previewed_user, monkeypatch):
     from app import database
-    from app.main import app
     from app.services.agent_bridge import discovery, terminal_access
     monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: "fixture")
 
@@ -360,25 +353,18 @@ async def test_removed_user_session_refused_everywhere(client, user_store, previ
 @pytest.mark.parametrize("with_operator_key", [False, True], ids=["session", "session-and-key"])
 async def test_session_with_mail_session_refused_on_user_route(client, user_store, mixed_authority, with_operator_key):
     user_id, _, headers = await issue_session(user_store, "admin", role="admin")
-    mail_token = "synthetic-user-sessions-mail-capability"
-    async with user_store.begin() as db:
-        member = MailTeamMember(identity_key="test-member", display_name="Test member", repo_id="fixture",
-                                repo_path="/fixture", repo_name="fixture")
-        db.add(member)
-        await db.flush()
-        mail = MailAgentSession(member_id=member.id, source="mcp", session_key="fixture-session",
-                                mailbox_status="connected",
-                                capability_token_hash=agent_mail_service.hash_capability_token(mail_token))
-        db.add(mail)
-    headers["X-Synth-City-Session-Token"] = mail_token
     if with_operator_key:
         headers.update(OPERATOR)
-    if mixed_authority:
-        result = await client.post("/api/v1/agent-teams/github-work-items/1/retry", headers=headers, json={})
-    else:
-        result = await client.post("/api/v1/users", headers=headers, json={
-            "github_login": "other", "display_name": "Other", "role": "member",
-        })
+    async with user_store() as db:
+        db.add(AgentTeamPreset(id=1, name="Fixture"))
+        async with agent(app, db, slot_id=await seed_slot(db, 1)) as caller:
+            if mixed_authority:
+                result = await caller.post("/api/v1/agent-teams/github-work-items/1/retry", headers=headers, json={})
+            else:
+                result = await caller.post("/api/v1/users", headers=headers, json={
+                    "github_login": "other", "display_name": "Other", "role": "member",
+                })
+        mail = await db.scalar(select(MailAgentSession))
     assert refusal(result) == (403, "director_action_not_via_mail")
     async with user_store() as db:
         event = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.action_outcome == "rejected"))
@@ -419,7 +405,7 @@ async def test_key_is_checked_before_mail_on_a_mixed_authority_route(client, use
     result = await client.post(url, headers=headers | mail_headers | OPERATOR, json={})
     assert refusal(result) == (401, "session_token_invalid")
     result = await client.post(url, headers=mail_headers | wrong_key, json={})
-    assert refusal(result) == (401, "session_token_invalid")
+    assert refusal(result) == (401, "operator_token_invalid")
 
 
 async def test_member_cannot_revoke_others_sessions(client, user_store):
