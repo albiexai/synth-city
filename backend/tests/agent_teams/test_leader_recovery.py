@@ -231,6 +231,7 @@ async def test_cancel_completes_when_a_replay_writes_the_owner_notice_first(db, 
     a = ready
     first_has_read = asyncio.Event()
     replay_has_written = asyncio.Event()
+    original_wants_the_lock = asyncio.Event()
     delivery_key = lr.github_approval_service.active_cancellation_delivery_key(a.revision)
     create_message = agent_mail_service._create_message_row
     locks = []
@@ -241,6 +242,13 @@ async def test_cancel_completes_when_a_replay_writes_the_owner_notice_first(db, 
         if (code is not None and (code & 0xff) == sqlite3.SQLITE_BUSY
                 and (context.statement or "").startswith("INSERT INTO mail_messages")):
             locks.append(code)
+
+    @event.listens_for(db.bind.sync_engine, "before_cursor_execute")
+    def record_retry_lock(_conn, _cursor, statement, *_):
+        # The replay keeps its write lock until the original asks for it: in a retry, or to record that it gave up.
+        if replay_has_written.is_set() and statement.startswith(
+                ("UPDATE github_work_items", "INSERT INTO factory_audit_events")):
+            original_wants_the_lock.set()
 
     async with async_sessionmaker(db.bind, expire_on_commit=False)() as replay_db:
         async def create_with_interleave(session, request, **kwargs):
@@ -254,6 +262,7 @@ async def test_cancel_completes_when_a_replay_writes_the_owner_notice_first(db, 
             result = await create_message(session, request, **kwargs)
             if owner_notice and session is replay_db:
                 replay_has_written.set()
+                await original_wants_the_lock.wait()  # commit only now, however long the original takes
             return result
 
         monkeypatch.setattr(agent_mail_service, "_create_message_row", create_with_interleave)
@@ -326,6 +335,22 @@ async def test_cancel_notice_retry_preserves_the_committed_action(db, ready, mon
         result = await _cancel(db, a, a.leader_session)
         assert result["status"] == "already_cancelled" and result["notice"] == "already_sent"
         assert await db.scalar(select(MailMessage).where(MailMessage.delivery_key == delivery_key)) is not None
+        # A retry takes the write lock. It ends with the retry, also when it writes nothing (another writer sent the
+        # notice) or fails, and no audit record follows.
+        for second_answer in (None, RuntimeError("after the lock")):
+            cause = sqlite3.OperationalError("database is locked")
+            cause.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            monkeypatch.setattr(lr.github_approval_service, "ensure_active_cancellation_notice",
+                                AsyncMock(side_effect=[OperationalError(None, None, cause), second_answer]))
+            await db.refresh(a.item)
+            await db.refresh(a.revision)
+            delivery = lr.github_approval_service._notify_active_cancellation(db, a.item, a.revision, actor=None)
+            if second_answer:
+                with pytest.raises(RuntimeError):
+                    await delivery
+            else:
+                await delivery
+            assert not db.in_transaction()
 
 
 # --- release a clean workspace -------------------------------------------------------------------------------
