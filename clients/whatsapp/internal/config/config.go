@@ -72,20 +72,44 @@ type Settings struct {
 	OwnNumber bool   `json:"own_number"`
 }
 
-// Save writes the settings and the factory token to a checked state folder.
+// writeFile is os.WriteFile. Tests make it fail.
+var writeFile = os.WriteFile
+
+// Save writes the settings and the factory token to a checked state folder. The
+// old token goes first: after a failed save it cannot go to the new address.
 func Save(dir string, settings Settings, token string) error {
 	data, err := json.Marshal(settings)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), append(data, '\n'), 0o600); err != nil {
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.Remove(tokenFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "token"), []byte(token), 0o600)
+	if err := writeFile(filepath.Join(dir, "config.json"), append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	return writeFile(tokenFile, []byte(token), 0o600)
+}
+
+// made are the files that the connector and its database make. The lock file
+// stays: see Lock.
+var made = []string{"config.json", "token", "session.db", "session.db-journal", "connector.db", "connector.db-journal"}
+
+// Remove deletes the connector's files from a state folder, by name. It follows
+// no link and leaves every other file.
+func Remove(dir string) error {
+	var failed []error
+	for _, name := range made {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			failed = append(failed, err)
+		}
+	}
+	return errors.Join(failed...)
 }
 
 // ErrLocked says that another process holds the lock of the state folder.
-var ErrLocked = errors.New("another synth-whatsapp uses this state folder; stop it first")
+var ErrLocked = errors.New("another synth-whatsapp uses this state folder; stop the service first")
 
 // Lock takes the lock of a checked state folder, so that one process at a time
 // uses its account. The lock ends with release or with the process. The file
