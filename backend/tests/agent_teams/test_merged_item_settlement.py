@@ -2,17 +2,16 @@
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from fastapi import FastAPI
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import settings
-from app.database import get_db
 from app.models.database import (
     Base, FactoryAuditEvent, GithubApprovalRequest, GithubAttemptScopeRevision, GithubHeadReview, GithubMaintenanceEvent,
     GithubWorkItem, MailTeamMember,
@@ -26,7 +25,7 @@ from tests.agent_teams.test_github_verification_service import (  # noqa: F401  
 )
 from tests.agent_teams.test_github_watcher_service import _FakeClient, _issue, _make_scope
 from tests.agent_teams.test_head_acceptance import twin  # noqa: F401
-from tests.auth_clients import admin, gated_app
+from tests.auth_clients import EMERGENCY_KEY, admin, anonymous, gated_app
 
 LABEL = "claude-deck-ready"
 
@@ -525,10 +524,9 @@ async def test_an_exact_replay_is_idempotent_and_a_changed_replay_conflicts(db):
         await _finalize(db, scope, item, client, digest=digest, reason="A different reason for the same operation.")
 
 
-async def _route(db, monkeypatch, client):
-    """The maintenance router over one finalize-merged URL, with the PR read replaced by the fake client's pull."""
+def _merged_pull_reads(monkeypatch, client):
+    """The PR read of the maintenance routes, replaced by the fake client's pull. Returns one entry for each read."""
     from app.api.v1 import factory_maintenance
-    from app.api.v1.router import router
     reads = []
 
     async def merged_pull(db_, scope_, item_):
@@ -536,17 +534,15 @@ async def _route(db, monkeypatch, client):
         return dict(client.pull, merge_commit_sha=MERGE_SHA)
 
     monkeypatch.setattr(factory_maintenance, "read_merged_pull", merged_pull)
-    monkeypatch.setattr(settings, "operator_token", "synthetic-operator")
-    app = FastAPI()
-    app.include_router(router, prefix=settings.api_v1_prefix)
-
-    async def database():
-        yield db
-    app.dependency_overrides[get_db] = database
-    return app, reads
+    return reads
 
 
-OPERATOR = {"X-Synth-City-Operator-Token": "synthetic-operator"}
+@asynccontextmanager
+async def _nobody_and_admin(db):
+    """These routes are for an admin: nobody and an admin, on the real app."""
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
+        async with anonymous(app) as nobody, admin(app, db) as caller:
+            yield nobody, caller
 
 
 @pytest.mark.invariant
@@ -558,7 +554,6 @@ async def test_finalize_route_refuses_an_item_without_a_pr_before_any_read_or_wr
     read = AsyncMock(return_value=dict(client.pull, merge_commit_sha=MERGE_SHA))
     monkeypatch.setattr(github_approval_service, "github_read_token", token)
     monkeypatch.setattr(github_client, "get_pull", read)
-    monkeypatch.setattr(settings, "signin_required", True)  # this file is listed to run with sign-in off
     url = f"{settings.api_v1_prefix}/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/finalize-merged"
     finalize = {"expected_context_sha256": "a" * 64, "operation_id": "op-1", "reason": REASON}
 
@@ -633,7 +628,7 @@ async def stopped_accepted_delivery(db, monkeypatch, tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("case", "code"), [
     ("accepted", None),
-    ("no operator credential", "operator_token_required"),
+    ("nobody", "signin_required"),
     ("head moved", "revision_review_head_changed"),
     ("head moved during checks", "revision_review_head_changed"),
     ("stale verifier", "current_accepted_review_required"),
@@ -702,19 +697,17 @@ async def test_operator_delivers_accepted_work_after_the_continuation_budget_is_
         service_client.merge_result = {"merged": False}
     await db.commit()
 
-    app, _ = await _route(db, monkeypatch, service_client)
     monkeypatch.setattr(factory_maintenance, "github_client", service_client)
     url = f"/api/v1/agent-teams/presets/{a.scope.preset_id}/work-items/{a.item.id}/merge-accepted-delivery"
     body = {"expected_head_sha": a.head}
-    headers = {} if case == "no operator credential" else OPERATOR
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
-        response = await http.post(url, headers=headers, json=body)
+    async with _nobody_and_admin(db) as (nobody, caller):
+        response = await (nobody if case == "nobody" else caller).post(url, json=body)
         if code is None:
             assert response.status_code == 200 and response.json() == {"status": "merged", "pr_number": 5, "head_sha": a.head}
-            repeated = await http.post(url, headers=OPERATOR, json=body)
+            repeated = await caller.post(url, json=body)
             assert repeated.status_code == 409  # a completed merge cannot be sent again
         else:
-            assert response.status_code == (401 if not headers else 409)
+            assert response.status_code == (401 if case == "nobody" else 409)
             assert response.json()["detail"] == code
 
     await db.refresh(a.item)
@@ -806,26 +799,25 @@ async def test_recovery_keeps_other_authority_checks(db, tmp_path, monkeypatch, 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_the_finalize_route_requires_the_operator_in_both_modes():
-    for header in (None, 'wrong', 'synthetic-operator'):
+async def test_the_finalize_route_requires_an_admin_for_a_dry_run_and_for_a_real_one():
+    for person, header in (("nobody", None), ("nobody", "wrong"), ("admin", None)):
         for dry_run in (True, False):
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db:
-                    await _assert_the_finalize_route_requires_the_operator_in_both_modes(
-                        db, monkeypatch, header, dry_run,
-                    )
+                    await _assert_the_finalize_route_requires_an_admin(db, monkeypatch, person, header, dry_run)
 
 
-async def _assert_the_finalize_route_requires_the_operator_in_both_modes(db, monkeypatch, header, dry_run):
+async def _assert_the_finalize_route_requires_an_admin(db, monkeypatch, person, header, dry_run):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
-    app, reads = await _route(db, monkeypatch, client)
+    _merged_pull_reads(monkeypatch, client)
     digest = (await finalize_merged_preview(db, item, scope, _reader(client)))["context_sha256"]
+    monkeypatch.setattr(settings, "operator_token", EMERGENCY_KEY)
     headers = {"X-Synth-City-Operator-Token": header} if header else {}
     body = {"dry_run": True} if dry_run else {"operation_id": "route-1", "expected_context_sha256": digest, "reason": REASON}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
-        response = await http.post(f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/finalize-merged",
-                                   headers=headers, json=body)
-    expected = 200 if header == "synthetic-operator" else 401
+    async with _nobody_and_admin(db) as (nobody, caller):
+        response = await (caller if person == "admin" else nobody).post(
+            f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/finalize-merged", headers=headers, json=body)
+    expected = 200 if person == "admin" else 401
     assert response.status_code == expected
     if expected == 200:
         assert response.headers["cache-control"] == "no-store"
@@ -837,10 +829,10 @@ async def _assert_the_finalize_route_requires_the_operator_in_both_modes(db, mon
 @pytest.mark.asyncio
 async def test_a_dry_run_returns_evidence_and_the_digest_and_changes_and_consumes_nothing(db, monkeypatch):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
-    app, reads = await _route(db, monkeypatch, client)
+    _merged_pull_reads(monkeypatch, client)
     url = f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/finalize-merged"
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
-        preview = await http.post(url, headers=OPERATOR, json={"dry_run": True})
+    async with _nobody_and_admin(db) as (_, http):
+        preview = await http.post(url, json={"dry_run": True})
         assert preview.status_code == 200
         evidence = preview.json()
         assert evidence["merged_head_sha"] == "sha" and evidence["merge_commit_sha"] == MERGE_SHA
@@ -849,7 +841,7 @@ async def test_a_dry_run_returns_evidence_and_the_digest_and_changes_and_consume
         assert await db.scalar(select(func.count()).select_from(GithubMaintenanceEvent)) == 0  # no event recorded
         assert workspace.leased_item_id == item.id  # no lease released
         # the operation id is still unused: the same id now finalizes with the digest the preview returned
-        real = await http.post(url, headers=OPERATOR, json={
+        real = await http.post(url, json={
             "operation_id": "same-id", "expected_context_sha256": evidence["context_sha256"], "reason": REASON})
         assert real.status_code == 200 and real.json()["status"] == "finalized"
     await db.refresh(item)
@@ -869,12 +861,12 @@ async def test_a_real_finalize_missing_a_value_is_refused_before_any_read_or_mut
 
 async def _assert_a_real_finalize_missing_a_value_is_refused_before_any_read_or_mutation(db, monkeypatch, missing):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
-    app, reads = await _route(db, monkeypatch, client)
+    reads = _merged_pull_reads(monkeypatch, client)
     body = {"operation_id": "op-9", "expected_context_sha256": "a" * 64, "reason": REASON}
     del body[missing]
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+    async with _nobody_and_admin(db) as (_, http):
         response = await http.post(f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/finalize-merged",
-                                   headers=OPERATOR, json=body)
+                                   json=body)
     assert response.status_code == 422
     assert reads == []  # not even the PR was read
     await db.refresh(item)
@@ -886,11 +878,10 @@ async def _assert_a_real_finalize_missing_a_value_is_refused_before_any_read_or_
 @pytest.mark.asyncio
 async def test_the_route_reports_a_stale_digest_as_a_plain_409_code(db, monkeypatch):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
-    app, reads = await _route(db, monkeypatch, client)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+    _merged_pull_reads(monkeypatch, client)
+    async with _nobody_and_admin(db) as (_, http):
         response = await http.post(f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/finalize-merged",
-                                   headers=OPERATOR, json={"operation_id": "op-5", "expected_context_sha256": "b" * 64,
-                                                           "reason": REASON})
+                                   json={"operation_id": "op-5", "expected_context_sha256": "b" * 64, "reason": REASON})
     assert response.status_code == 409 and response.json()["detail"] == "finalize_merged_context_changed"
 
 

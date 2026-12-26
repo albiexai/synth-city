@@ -7,12 +7,15 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.api.v1 import agent_teams, deps, factory_maintenance
+from app.api.v1.router import router
 from app.config import settings
+from app.database import get_db
 from app.models.database import FactoryAuditEvent, GithubMergeAttempt, OperationsFinding, TeamDirector, UserSession
 from app.services import github_accepted_delivery_service as delivery, team_directors_service, user_sessions
 from app.services.agent_mail_service import agent_mail_service
@@ -23,7 +26,7 @@ from app.services.operations_health_service import operations_health_service
 from app.services.principal import Principal
 from tests.agent_mail.test_api import _dispatch_approval_fixture
 from tests.agent_teams.test_github_verification_service import db as db
-from tests.agent_teams.test_merged_item_settlement import OPERATOR, _route, stopped_accepted_delivery
+from tests.agent_teams.test_merged_item_settlement import stopped_accepted_delivery
 from tests.agent_teams.test_scope_amendments import green_runs
 from tests.users.test_user_sessions import issue_session, signin_config as signin_config
 
@@ -32,6 +35,23 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 MERGE_SHA = "e" * 40
 REASON = "Deliver the independently accepted changes."
 FINDING = "recovery_merge_parent_mismatch"
+OPERATOR = {"X-Synth-City-Operator-Token": "synthetic-operator"}
+
+
+async def _route(db, monkeypatch, client):
+    """The router over the test's own session, with the PR read replaced by the fake client's pull. #3222 replaces it."""
+    async def merged_pull(db_, scope_, item_):
+        return dict(client.pull, merge_commit_sha=MERGE_SHA)
+
+    monkeypatch.setattr(factory_maintenance, "read_merged_pull", merged_pull)
+    monkeypatch.setattr(settings, "operator_token", "synthetic-operator")
+    app = FastAPI()
+    app.include_router(router, prefix=settings.api_v1_prefix)
+
+    async def database():
+        yield db
+    app.dependency_overrides[get_db] = database
+    return app
 
 
 @pytest_asyncio.fixture
@@ -52,7 +72,7 @@ async def stopped_merge(db, monkeypatch, tmp_path, signin_config):
     db.add_all(TeamDirector(preset_id=a.scope.preset_id, user_id=user) for user in (user_id, admin_id))
     _, _, undirected_admin = await issue_session(users, "undirected-recovery-admin", role="admin")
     await db.commit()
-    app, _ = await _route(db, monkeypatch, github)
+    app = await _route(db, monkeypatch, github)
     monkeypatch.setattr(agent_teams, "github_client", github)
     url = f"/api/v1/agent-teams/presets/{a.scope.preset_id}/work-items/{a.item.id}/recovery-merge"
     return a, github, app, url, (user_id, session_id, headers), (admin_id, admin), undirected_admin
@@ -354,7 +374,7 @@ async def test_retry_records_the_actual_caller(db, monkeypatch, signin_config, c
     user_id, _, director = await issue_session(users, "retry-director")
     db.add(TeamDirector(preset_id=members[0].team_preset_id, user_id=user_id))
     await db.commit()
-    app, _ = await _route(db, monkeypatch, None)
+    app = await _route(db, monkeypatch, None)
     headers = {"director": director, "operator": OPERATOR,
                "leader": {"X-Synth-City-Session-Token": tokens[0]}}[caller]
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:

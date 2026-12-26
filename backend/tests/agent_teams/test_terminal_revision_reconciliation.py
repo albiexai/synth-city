@@ -2,20 +2,19 @@
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-import httpx
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
 from sqlalchemy import event, func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
-from app.database import Base, get_db
+from app.database import Base
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubAttemptScopeRevision,
     GithubWorkItem, GithubWorkspace, MailTeamMember, TeamGithubScope,
 )
 from app.services.github_watcher_service import github_watcher_service
+from tests.auth_clients import EMERGENCY_KEY, admin, anonymous, gated_app, member
 from tests.agent_teams.test_repository_identity import store as store  # SQLite, or the opt-in PostgreSQL database
 
 
@@ -385,41 +384,34 @@ async def test_maintenance_conflict_records_a_fresh_recovery_escalation(db):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_maintenance_routes_require_operator_for_reads_and_writes():
-    for header in (None, 'wrong', 'synthetic-operator'):
-        with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _reconciliation_database() as db:
-                await _check_maintenance_routes_require_operator_for_reads_and_writes(db, monkeypatch, header)
-
-
-async def _check_maintenance_routes_require_operator_for_reads_and_writes(db, monkeypatch, header):
-    from app.api.v1.router import router
-    scope, item, revision, _workspace = await seed(db)
-    monkeypatch.setattr(settings, "operator_token", "synthetic-operator")
-    app = FastAPI()
-    app.include_router(router, prefix=settings.api_v1_prefix)
-    async def database():
-        yield db
-    app.dependency_overrides[get_db] = database
-    headers = {"Origin": "http://localhost:5173"}
-    if header:
-        headers["X-Synth-City-Operator-Token"] = header
-    root = f"/api/v1/agent-teams/presets/{scope.preset_id}"
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        report = await client.get(root + "/terminal-revisions", headers=headers)
-        expected = 200 if header == "synthetic-operator" else 401
-        assert report.status_code == expected
-        fingerprint = report.json()["revisions"][0]["context_sha256"] if expected == 200 else "a" * 64
-        response = await client.post(root + f"/work-items/{item.id}/terminal-revisions/{revision.id}/reconcile",
-            headers=headers, json={"operation_id":"test-api", "expected_context_sha256":fingerprint,
-                                   "reason":"Inspect the terminal item."})
-        assert response.status_code == expected
-        if expected == 200:
-            assert report.headers["cache-control"] == "no-store"
-            assert response.headers["cache-control"] == "no-store"
-            audit = (await db.scalars(select(FactoryAuditEvent).where(
-                FactoryAuditEvent.operation_id == "terminal_revision_reconcile:test-api",
-            ))).one()
-            assert (audit.actor_kind, audit.via) == ("operator", "ui")
+async def test_a_member_reads_the_terminal_revisions_and_only_an_admin_reconciles_one(monkeypatch):
+    monkeypatch.setattr(settings, "operator_token", EMERGENCY_KEY)
+    async with _reconciliation_database() as db:
+        scope, item, revision, _workspace = await seed(db)
+        root = f"/api/v1/agent-teams/presets/{scope.preset_id}"
+        url = f"{root}/work-items/{item.id}/terminal-revisions/{revision.id}/reconcile"
+        body = {"operation_id": "test-api", "expected_context_sha256": "a" * 64, "reason": "Inspect the terminal item."}
+        with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
+            async with anonymous(app) as nobody, member(app, db) as reader, admin(app, db) as caller:
+                for header in (None, "wrong"):
+                    headers = {"Origin": "http://localhost:5173"} | ({"X-Synth-City-Operator-Token": header} if header else {})
+                    assert (await nobody.get(root + "/terminal-revisions", headers=headers)).status_code == 401
+                    assert (await nobody.post(url, headers=headers, json=body)).status_code == 401
+                report = await reader.get(root + "/terminal-revisions", headers={"Origin": "http://localhost:5173"})
+                assert report.status_code == 200 and report.headers["cache-control"] == "no-store"
+                (row,) = report.json()["revisions"]
+                assert row["details_redacted"] is True and "context_sha256" not in row  # the digest is for who may act
+                refused = await reader.post(url, json=body)
+                assert (refused.status_code, refused.json()["detail"]) == (403, {"code": "admin_required"})
+                await db.refresh(revision)
+                assert revision.status == "active"  # neither nobody nor a member changed it
+                report = await caller.get(root + "/terminal-revisions")
+                body["expected_context_sha256"] = report.json()["revisions"][0]["context_sha256"]
+                response = await caller.post(url, headers={"Origin": "http://localhost:5173"}, json=body)
+                assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        audit = (await db.scalars(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.operation_id == "terminal_revision_reconcile:test-api",
+        ))).one()
+        assert (audit.actor_kind, audit.via) == ("operator", "ui")
         await db.refresh(revision)
-        assert revision.status == ("completed" if expected == 200 else "active")
+        assert revision.status == "completed"
