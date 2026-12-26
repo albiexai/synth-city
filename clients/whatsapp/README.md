@@ -18,6 +18,14 @@ Synth City imports, links or bundles it.
 | `run` | Checks the state folder, then says that it is not available yet. |
 | `setup`, `status`, `unlink` | Say that they are not available yet. |
 
+## WhatsApp session
+
+`internal/wa` holds the WhatsApp library behind a small interface. No command
+uses it yet. It turns history off, keeps no message store and reports the link
+as one of these states: `connecting`, `connected`, `disconnected`, `logged_out`,
+`banned`, `replaced`, `outdated`. The last four are final. The trial has not
+confirmed how the library behaves.
+
 ## State folder
 
 The folder is `$STATE_DIRECTORY`, else `$XDG_STATE_HOME/synth-whatsapp`, else
