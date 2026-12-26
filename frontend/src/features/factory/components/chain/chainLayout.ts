@@ -25,19 +25,42 @@ export type ChainLayout = {
   start: number;
 };
 
-/** A line between two stations. A long one runs between two rows, so that it never passes behind a station. */
+type Line = ChainLayout["lines"][number] & { spots: Point[]; source: number; rise: number };
+
+/** A line between two stations. A long one runs between two rows, so that it never passes behind a station.
+ *  ``spots`` are the places where its count can stand: on the last bend, then back along the line. */
 function path(from: Point, to: Point, width: number) {
   const x1 = from.x + width, y1 = from.y + STATION.height / 2, x2 = to.x - 3, y2 = to.y + STATION.height / 2;
   const middle = (x1 + x2) / 2;
+  // Points on the last bend, from ``x0`` at the height ``y0`` to the end. Each destination has its own bend.
+  // The first is past the middle, where two bends can cross, so that it is on one destination's line only.
+  const bend = (x0: number, c1: number, c2: number, y0: number) => [0.65, 0.35].map((t) => ({
+    x: (1 - t) ** 3 * x0 + 3 * (1 - t) ** 2 * t * c1 + 3 * (1 - t) * t ** 2 * c2 + t ** 3 * x2,
+    y: y0 + (y2 - y0) * t * t * (3 - 2 * t),
+  }));
   if (x2 - x1 < COLUMN) {
-    return { d: `M${x1} ${y1}C${middle} ${y1} ${middle} ${y2} ${x2} ${y2}`, mid: { x: middle, y: (y1 + y2) / 2 } };
+    const spots = bend(x1, middle, middle, y1);
+    return { d: `M${x1} ${y1}C${middle} ${y1} ${middle} ${y2} ${x2} ${y2}`, mid: spots[0]!, spots,
+      rise: Math.abs(y2 - y1) };
   }
   const gap = from.y + STATION.height + (ROW - STATION.height) / 2, g = COLUMN - STATION.width;
+  const spots = bend(x2 - g, x2 - g / 3, x2 - g / 2, gap);
+  for (let x = x2 - g - 8; x > x1 + g; x -= 20) spots.push({ x, y: gap });
   return {
     d: `M${x1} ${y1}C${x1 + g / 2} ${y1} ${x1 + g / 3} ${gap} ${x1 + g} ${gap}`
       + `L${x2 - g} ${gap}C${x2 - g / 3} ${gap} ${x2 - g / 2} ${y2} ${x2} ${y2}`,
-    mid: { x: middle, y: gap },
+    mid: spots[0]!, spots, rise: Math.abs(y2 - gap),
   };
+}
+
+/** No two counts share a place. A line with a nearer source, then a flatter one, has less room: it goes first. */
+function separate(lines: Line[]) {
+  const taken: Point[] = [];
+  for (const line of lines.filter((each) => each.passed).sort((a, b) => b.source - a.source || a.rise - b.rise)) {
+    line.mid = line.spots.find((spot) => taken.every((other) => Math.hypot(spot.x - other.x, spot.y - other.y) >= 20))
+      ?? line.mid;
+    taken.push(line.mid);
+  }
 }
 
 /** The links between the stations that show. A folded issue passes its links on; a line counts those that it passes. */
@@ -99,17 +122,19 @@ export function layoutChain(data: CampaignChainResponse, folded = false): ChainL
     return { outside: each, x: EDGE, y };
   });
 
-  const lines: ChainLayout["lines"] = [];
+  const lines: Line[] = [];
   for (const link of through(data.links, (number) => at.has(number))) {
-    lines.push({ link: `${link.from}-${link.to}`, ...link, ...path(at.get(link.from)!, at.get(link.to)!, STATION.width) });
+    const from = at.get(link.from)!;
+    lines.push({ link: `${link.from}-${link.to}`, ...link, source: from.x, ...path(from, at.get(link.to)!, STATION.width) });
   }
   for (const each of outside) {
     for (const number of each.outside.holds) {
       const to = at.get(number);
       if (to) lines.push({ link: `${each.outside.id}-${number}`, from: each.outside.id, to: number, longest: false,
-        passed: 0, ...path(each, to, OUTSIDE_WIDTH) });
+        passed: 0, source: each.x, ...path(each, to, OUTSIDE_WIDTH) });
     }
   }
+  separate(lines);
 
   const unfinished = stations.find(({ station }) => !station.states.includes("delivered"));
   return {
