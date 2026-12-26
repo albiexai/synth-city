@@ -20,7 +20,7 @@ import inspect
 from datetime import datetime, timezone
 
 from sqlalchemy import Integer, and_, exists, func, or_, select, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import aliased
@@ -30,6 +30,7 @@ from app.config import settings
 from app.models.database import AgentTeamPreset, MailExternalActor, MailMessage, MailTeamMember
 from app.models.schemas import MAIL_REQUEST_KINDS, UnansweredRequestItem, UnansweredRequestView
 from app.services.factory_audit_service import sanitize_text
+from app.services.session_recovery import is_query_defect
 
 CANDIDATE_LIMIT = 64          # unresolved candidates evaluated; a 65th unresolved one means "more than we evaluate"
 CANDIDATE_PAGE = CANDIDATE_LIMIT + 1    # roots per keyset page; paging continues past answered roots
@@ -111,7 +112,9 @@ class MailRequestStallService:
                 raise TimeoutError
             scoped = {"work_item_id": work_item_id} if work_item_id is not None else {}
             return await asyncio.wait_for(self._coherent_snapshot(db, preset_id, **scoped), timeout=remaining), None
-        except (TimeoutError, OSError, ValueError, OperationalError) as error:
+        except (TimeoutError, OSError, ValueError, DBAPIError) as error:
+            if is_query_defect(error):
+                raise
             if db.in_transaction():
                 await db.rollback()
             return None, self.failure_reason(error)
@@ -129,7 +132,9 @@ class MailRequestStallService:
             if remaining <= 0:
                 raise TimeoutError
             states, ok, fence = await asyncio.wait_for(self._native_states(db, preset_id), timeout=remaining)
-        except (TimeoutError, OSError, ValueError, OperationalError) as error:
+        except (TimeoutError, OSError, ValueError, DBAPIError) as error:
+            if is_query_defect(error):
+                raise
             if db.in_transaction():
                 await db.rollback()
             states, ok, fence = {}, False, None
@@ -162,7 +167,9 @@ class MailRequestStallService:
                 self._observe(db, preset_id, _naive_utc(now), native_states, native_ok, native_fence,
                                 native_baseline, native_failure, **scoped),
                 timeout=remaining)
-        except (TimeoutError, OSError, ValueError, OperationalError) as error:
+        except (TimeoutError, OSError, ValueError, DBAPIError) as error:
+            if is_query_defect(error):
+                raise
             if db.in_transaction():
                 await db.rollback()
             return UnansweredRequestView(items=[], complete=False, reason=self.failure_reason(error))
