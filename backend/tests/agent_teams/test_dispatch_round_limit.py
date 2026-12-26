@@ -41,7 +41,8 @@ async def _ends(work, seconds=8):
 @pytest_asyncio.fixture(params=[True])
 async def store(tmp_path, monkeypatch, request):
     """A database file as in production. ``block()`` in a statement waits until ``release`` is set."""
-    own = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'round.db'}")
+    # One case waits for the lock after the round limit. The driver's five seconds leave a slow machine too little time.
+    own = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'round.db'}", connect_args={"timeout": 2})
     release, running = threading.Event(), threading.Event()
 
     @event.listens_for(own.sync_engine, "connect")
