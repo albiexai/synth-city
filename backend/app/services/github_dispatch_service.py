@@ -11,6 +11,7 @@ import subprocess
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
 from sqlalchemy import ColumnElement, String, and_, cast, exists, func, literal, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -61,9 +62,9 @@ from app.services.github_dispatch_difficulty import (
     difficulty_from_labels, observe_issue_difficulty, tier_allows_difficulty, tier_allows_difficulty_sql,
 )
 from app.services.github_dispatch_priority import dispatch_order_key, priority_from_labels
+from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt
 from app.services.github_work_item_disposition_service import dependency_dispatch_allowed, pending_dispatch_allowed
-from app.services.ready_list_service import ReadyList
 from app.services.session_recovery import recover_session
 from app.services.work_item_states import disposition_kind
 from app.services.github_workspace_service import (
@@ -73,6 +74,10 @@ from app.services.github_workspace_service import (
     GithubWorkspaceRemoteError,
     github_workspace_service,
 )
+
+if TYPE_CHECKING:
+    from app.services.dependency_gate import GateRound, StartCheck
+    from app.services.dependency_hold_service import WaitingItem
 
 LEASE_RELEASE_REMINDER_CAP = 4
 HANDOFF_QUEUE_TTL = timedelta(minutes=30)
@@ -103,6 +108,10 @@ _START_IDENTITY_FIELDS = (
     "dispatch_nonce", "dispatch_attempt", "dispatch_head_ref", "dispatch_base_ref", "dispatched_at",
     "created_at", "handoff_state", "handoff_target_slot_id",
 )
+
+
+def _what_is_polled(scope: TeamGithubScope) -> tuple[str, str, str, str]:
+    return scope.repo_owner.lower(), scope.repo_name.lower(), scope.dispatch_label, scope.base_ref
 
 
 def _item_identity(item: GithubWorkItem) -> tuple:
@@ -1243,7 +1252,7 @@ class GithubDispatchService:
 
     async def _claim_dispatch_start(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem,
-        *, owner_slot_id: int, routing_method: str, require_autonomy: bool,
+        *, owner_slot_id: int, routing_method: str, require_autonomy: bool, gated: bool = False,
     ) -> bool:
         """Reserve capacity in SQL before any brief or launch can escape.
 
@@ -1266,6 +1275,9 @@ class GithubDispatchService:
             select(GithubWorkItem.id).where(GithubWorkItem.id == item_id, pending_dispatch_allowed())
         ):
             await db.commit()
+            return False
+        if gated and item.dependency_hold is not None and item.first_brief_at is None:
+            await db.commit()  # another controller held it during the start check
             return False
         preset = await db.get(AgentTeamPreset, preset_id, populate_existing=True)
         if scope.preset_id == preset_id and preset is not None and preset.dispatch_paused:
@@ -1395,6 +1407,54 @@ class GithubDispatchService:
             )
         return handled
 
+    async def _escalate_label_removed(
+        self, db: AsyncSession, item: GithubWorkItem, identity: tuple, label: str,
+    ) -> None:
+        note = (
+            f"Required dispatch label `{label}` is absent "
+            "or could not be verified while the item was pending. This poll "
+            "did not acquire a workspace or launch an agent."
+        )
+        if any(getattr(item, marker) is not None for marker in _ATTEMPT_MARKERS):
+            note += (
+                " This item has prepared dispatch-attempt state, so its "
+                "workspace may still be leased and its agent pane may still "
+                "be live. Do NOT retry or release the workspace until the "
+                "owner is confirmed stopped."
+            )
+        await self._escalate_current_item(db, item, identity, "dispatch_label_removed", note)
+
+    async def _refuse_start(
+        self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, waiting: WaitingItem, check: StartCheck,
+    ) -> None:
+        """Write what the start check found. An item that has started keeps its reservation. Commits."""
+        from app.services.dependency_gate import refuse_unstarted
+        from app.services.dependency_hold_service import store_decision
+        from app.services.github_coordination_service import hold_code
+        from app.services.github_watcher_service import defer_milestone_exit
+
+        await db.commit()  # close a WAL read snapshot before the conditional writes
+        if hold_code():
+            return
+        identity = waiting.reservation.identity
+        if not waiting.started:
+            if not await refuse_unstarted(db, scope, waiting, check):
+                await db.commit()
+                return
+            await db.refresh(item)
+        elif check.outcome == "held":
+            await store_decision(db, waiting, check.evaluation, source="start")
+        elif check.outcome == "withdraw":
+            await self._escalate_label_removed(db, item, identity, scope.dispatch_label)
+        elif check.outcome == "unreadable":
+            await self._update_current_item(db, item, identity, pending_reason="issue_unreadable")
+        if check.outcome == "rerouted" and scope.preset_id not in check.route.teams:
+            try:
+                await defer_milestone_exit(db, scope, item, check.route.milestone, check.issue["updated_at"])
+            except ValueError as error:
+                await recover_session(db, error, discard=True)
+        await db.commit()
+
     async def dispatch_pending(
         self,
         db: AsyncSession,
@@ -1406,10 +1466,11 @@ class GithubDispatchService:
         issue_labels_by_number: dict[int, list[str]] | None = None,
         issue_details_by_number: dict[int, dict] | None = None,
         require_autonomy: bool = False,
-        ready: ReadyList | None = None,
+        gate_round: GateRound | None = None,
     ) -> None:
-        """``ready``: the ready list of this round. Then only what the dependency gate let go in this round starts."""
+        """``gate_round``: only what the dependency gate let go in this round starts, and each issue is read again."""
         launcher = launcher or agent_team_service.launch
+        ready, polled = gate_round and gate_round.ready, _what_is_polled(scope)
         if ready is not None:
             issue_details_by_number = {**ready.confirmed, **ready.listed}
             issue_labels_by_number = {number: [label["name"] for label in issue["labels"]]
@@ -1524,25 +1585,7 @@ class GithubDispatchService:
                 item.issue_number not in issue_details_by_number
                 or scope.dispatch_label not in issue_labels
             ):
-                note = (
-                    f"Required dispatch label `{scope.dispatch_label}` is absent "
-                    "or could not be verified while the item was pending. This poll "
-                    "did not acquire a workspace or launch an agent."
-                )
-                if any(getattr(item, marker) is not None for marker in _ATTEMPT_MARKERS):
-                    note += (
-                        " This item has prepared dispatch-attempt state, so its "
-                        "workspace may still be leased and its agent pane may still "
-                        "be live. Do NOT retry or release the workspace until the "
-                        "owner is confirmed stopped."
-                    )
-                await self._escalate_current_item(
-                    db,
-                    item,
-                    pending_identity,
-                    "dispatch_label_removed",
-                    note,
-                )
+                await self._escalate_label_removed(db, item, pending_identity, scope.dispatch_label)
                 await db.commit()
                 continue
             available_memory_mb = self._available_memory_mb()
@@ -1607,11 +1650,50 @@ class GithubDispatchService:
                 )
                 await db.commit()
                 continue
+            check = None
+            if gate_round is not None:
+                from app.services.dependency_gate import check_start
+                from app.services.dependency_hold_service import waiting_item
+
+                # GitHub is asked only about an item that can start now. The claim looks at both again.
+                if await self.slot_is_busy(db, owner_slot_id, exclude_item_id=item.id):
+                    busy_slots.add(owner_slot_id)
+                    await self._update_current_item(
+                        db, item, pending_identity, owner_slot_id=owner_slot_id, routing_method=method,
+                        pending_reason="queued_slot_busy",
+                    )
+                    await db.commit()
+                    continue
+                if await self.scope_active_count(
+                        db, scope.id, exclude_item_id=item.id) >= scope.max_concurrent_dispatched:
+                    if item.pending_reason != "queued_repo_cap":  # it must not look changed in every poll
+                        await self._update_current_item(db, item, pending_identity, pending_reason="queued_repo_cap")
+                    await db.commit()
+                    continue
+                waiting = waiting_item(scope, item, await github_workspace_service.get_leased_workspace(db, item.id))
+                check = await check_start(
+                    db, scope, gate_round, item, owner_slot_id=owner_slot_id, routing_method=method,
+                    slots=preset_slots, leader_slot_id=preset.leader_slot_id if preset else None,
+                )
+                await db.refresh(scope)
+                if _what_is_polled(scope) != polled:
+                    return  # the answer can be about an issue of another repository
+                if check.outcome != "start":
+                    try:
+                        await self._refuse_start(db, scope, item, waiting, check)
+                    except GithubRateLimited:
+                        raise
+                    except Exception as error:  # noqa: BLE001 - the item stays as it is, and the others can start
+                        await recover_session(db, error, discard=True)
+                        logger.warning("The refusal for issue %s of scope %s could not be stored: %s",
+                                       waiting.issue_number, waiting.scope[0], type(error).__name__)
+                    continue
+                issue_details_by_number[item.issue_number] = check.issue  # for the brief
             # Claim before acquire/reset/configure. A second invocation cannot
             # reset a workspace already used by a committed start intent.
             if not await self._claim_dispatch_start(
                 db, scope, item, owner_slot_id=owner_slot_id,
-                routing_method=method, require_autonomy=require_autonomy,
+                routing_method=method, require_autonomy=require_autonomy, gated=check is not None,
             ):
                 if item.pending_reason == "queued_slot_busy":
                     busy_slots.add(owner_slot_id)

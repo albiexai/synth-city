@@ -35,6 +35,14 @@ class WaitingItem:
     scope: tuple[int, str, str, str]  # id, owner, name and base branch
 
 
+def waiting_item(scope: TeamGithubScope, item: GithubWorkItem, workspace: GithubWorkspace | None) -> WaitingItem:
+    return WaitingItem(
+        issue_number=item.issue_number, started=item.first_brief_at is not None,
+        retry_requested_at=item.retry_requested_at, reservation=reservation_of(item, workspace),
+        reserved=workspace is not None or any(getattr(item, marker) is not None for marker in _ATTEMPT_MARKERS),
+        scope=(scope.id, scope.repo_owner, scope.repo_name, scope.base_ref))
+
+
 async def load_waiting(db: AsyncSession, scope: TeamGithubScope) -> list[WaitingItem]:
     """The current pending items of a scope. ``db`` must have no pending writes: this ends the transaction."""
     rows = (await db.execute(
@@ -43,12 +51,7 @@ async def load_waiting(db: AsyncSession, scope: TeamGithubScope) -> list[Waiting
         .where(GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status == "pending",
                GithubWorkItem.milestone_replaced_at.is_(None))
         .order_by(GithubWorkItem.issue_number).execution_options(populate_existing=True))).all()
-    waiting = [WaitingItem(
-        issue_number=item.issue_number, started=item.first_brief_at is not None,
-        retry_requested_at=item.retry_requested_at, reservation=reservation_of(item, workspace),
-        reserved=workspace is not None or any(getattr(item, marker) is not None for marker in _ATTEMPT_MARKERS),
-        scope=(scope.id, scope.repo_owner, scope.repo_name, scope.base_ref),
-    ) for item, workspace in rows]
+    waiting = [waiting_item(scope, item, workspace) for item, workspace in rows]
     await db.commit()
     return waiting
 
@@ -63,6 +66,11 @@ def _as_read(item: WaitingItem) -> Sequence[ColumnElement[bool]]:
         exists().where(TeamGithubScope.id == scope_id, TeamGithubScope.repo_owner == owner,
                        TeamGithubScope.repo_name == name, TeamGithubScope.base_ref == base_ref),
     )
+
+
+def _no_later_decision(evaluation: Evaluation) -> ColumnElement[bool]:
+    checked = GithubWorkItem.dependency_checked_at
+    return or_(checked.is_(None), checked < evaluation.observed_at)
 
 
 async def hold_text(db: AsyncSession, evaluation: Evaluation) -> str | None:
@@ -99,13 +107,25 @@ async def store_decision(
     result = await db.execute(update(table).where(
         _item_identity_clause(item.reservation.identity),  # with its status, so only a pending row is written
         table.attention_disposition["audit_event_id"].as_integer().is_not_distinct_from(item.reservation.mark_event_id),
-        *_as_read(item),
-        or_(table.dependency_checked_at.is_(None), table.dependency_checked_at < evaluation.observed_at),
+        *_as_read(item), _no_later_decision(evaluation),
     ).values(**values, dependency_checked_at=evaluation.observed_at,
              updated_at=case((same_text, table.updated_at), else_=datetime.utcnow()),
              ).execution_options(synchronize_session=False))
     await db.commit()
     return result.rowcount == 1
+
+
+async def hold_unstarted(
+    db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, evaluation: Evaluation, *, source: Literal["start"],
+) -> bool:
+    """Store the hold and give back what the item had reserved, in one transaction. False: neither happened."""
+    text = await hold_text(db, evaluation)
+    return await release_unstarted(
+        db, scope, item.reservation,
+        then=dict(dispatch_status="pending", pending_reason=None, status_note=text,
+                  dependency_hold={**to_json(evaluation), "source": source, "status_note": text},
+                  dependency_checked_at=evaluation.observed_at),
+        only_if=(*_as_read(item), _no_later_decision(evaluation)))
 
 
 async def release_held(db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, evaluation: Evaluation) -> bool:

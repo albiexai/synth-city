@@ -18,7 +18,8 @@ from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, GithubWorkItem, GithubWorkspace, OperationsFinding, TeamGithubScope,
 )
 from app.services import dependency_gate
-from app.services.dependency_rules import from_json
+from app.services.dependency_gate import GateRound
+from app.services.dependency_rules import BaseTarget, from_json
 from app.services.github_client import GithubClientResponseError
 from app.services.github_dispatch_scheduler import GithubDispatchScheduler
 from app.services.github_dispatch_service import github_dispatch_service
@@ -38,7 +39,7 @@ ISSUES = "/repos/Acme/App/issues"
 HEAD_OF_BASE = "/repos/Acme/App/git/ref/heads/main"
 MARK = {"kind": "waiting", "audit_event_id": 7, "dependency_issue_number": 5}
 RESERVED = {"dispatch_nonce": "nonce", "dispatch_attempt": 1, "dispatch_head_ref": "head", "dispatch_base_ref": "main",
-            "routing_method": "label"}
+            "routing_method": "label", "approval_round_count": 1}
 STAGES = ["monitor_dispatched", "monitor_continuation", "verification", "monitor_recovery", "remind_held_leases"]
 
 
@@ -96,11 +97,13 @@ async def team(store, gated_github, monkeypatch):  # noqa: F811
         return SimpleNamespace(launch_id=None, items=[SimpleNamespace(status="created", error=None, tmux_target=None)])
 
     async def dispatch(ready):
+        github.listed = {number: [] for number in ready.listed}
+        gate_round = GateRound(ready, BaseTarget("Acme/App", 1, "main", "e" * 40), github.client)
         async with store() as db:
             scope = await db.get(TeamGithubScope, ids.scope)
             slots = (await db.scalars(select(AgentTeamSlot).order_by(AgentTeamSlot.position))).all()
             await github_dispatch_service.dispatch_pending(
-                db, scope, slots, client=github.client, launcher=launch, ready=ready)
+                db, scope, slots, client=github.client, launcher=launch, gate_round=gate_round)
         return await seen()
 
     async def poll(gate=github.gate):
@@ -147,7 +150,7 @@ async def test_without_a_gate_nothing_changes(team):
 
 
 async def test_a_gated_round_reads_admits_withdraws_decides_releases_and_starts(team):
-    """The held item gives its builder and workspace to the free one. No waiting item has a request of its own."""
+    """The held item gives its builder and workspace to the free one. Only the one that starts has a request of its own."""
     await team.reserve(1)
     await team.add(200)
     team.github.listed = {1: [team.blocker(40)], **{number: [] for number in range(2, 102)}}
@@ -158,7 +161,7 @@ async def test_a_gated_round_reads_admits_withdraws_decides_releases_and_starts(
     rows = await team.poll()
 
     assert team.github.sent == [ISSUES, ISSUES, f"{ISSUES}/200", "/graphql", f"{ISSUES}/2/parent", "/repos/acme/app",
-                                HEAD_OF_BASE]
+                                HEAD_OF_BASE, f"{ISSUES}/2"]
     assert (rows[1].dispatch_status, reason(rows[1]), rows[1].owner_slot_id) == ("pending", "blocked", None)
     assert (rows[2].dispatch_status, rows[2].owner_slot_id) == ("dispatched", team.ids.builder)
     assert rows[101].dispatch_status == "pending" and rows[101].dependency_checked_at
