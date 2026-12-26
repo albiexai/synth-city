@@ -12,7 +12,8 @@ from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, delete, exists, func, or_, select, text, update
+from sqlalchemy import and_, cast, delete, exists, func, or_, select, text, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -72,7 +73,7 @@ from app.services.providers.launch_contract import (
     supports_bedrock,
 )
 from app.services.providers.platform_env import PLATFORM_BEDROCK
-from app.utils.peer_process import read_proc_stat
+from app.utils.peer_process import process_is_confirmed_dead, read_proc_stat
 from app.utils.repo_utils import derive_repo_identity
 from app.services.team_communication_policy import team_communication_guidance
 from app.services.team_directors_service import assign_preset_creator
@@ -147,7 +148,8 @@ class _Start:
 
     result: AgentTeamLaunchResultItem
     row: AgentTeamLaunchItem
-    proc_start: str
+    proc_start: str | None  # None when the first look could not read the process
+    gone: bool  # proved ended at the first look
     mode: str
     before: tuple[str, dict | None]  # the slot's launch mode and options before this launch
     after: tuple[str, dict | None]  # and as this launch left them
@@ -155,6 +157,14 @@ class _Start:
 
 async def wait_for_start() -> None:
     await asyncio.sleep(START_CHECK_SECONDS)
+
+
+def _process_ended(pid: int, proc_start: str | None) -> bool:
+    """True only on proof: the process is dead, or its number now has another one. Unreadable is not proof."""
+    if process_is_confirmed_dead(pid):
+        return True
+    current = read_proc_stat(pid)
+    return proc_start is not None and current is not None and current[1] != proc_start
 
 
 class AgentTeamService:
@@ -1300,7 +1310,7 @@ class AgentTeamService:
 
         prepared_trust: bool | None = None
         spawned: dict[str, Any] = {}
-        proc_stat = None
+        proc_start, gone = None, False
         try:
             if prompt_override:
                 bootstrap_prompt = await self._bootstrap_prompt(
@@ -1337,9 +1347,11 @@ class AgentTeamService:
                 },
                 **({"workspace_trust_prepared": prepared_trust} if prepared_trust is not None else {}),
             )
-            # Seen alive now, so that a later look can say that this process ended.
+            # Which process this is, so that a later look can tell it from another with the same number.
             if spawned.get("pane_pid") is not None:
                 proc_stat = read_proc_stat(spawned["pane_pid"])
+                proc_start = proc_stat[1] if proc_stat else None
+                gone = process_is_confirmed_dead(spawned["pane_pid"])
             before = (slot.launch_mode, slot.launch_options)
             if slot.provider in {"claude-code", PROVIDER_OPENCODE_CLI} and options.session_id:
                 slot.launch_options = {**(slot.launch_options or {}), "session_id": options.session_id}
@@ -1419,8 +1431,9 @@ class AgentTeamService:
                 warnings=plan_item.warnings,
             )
         row = self._record_launch_item(db, launch_id, result)
-        if starts is not None and proc_stat is not None and result.status != "failed":
-            starts.append(_Start(result, row, proc_stat[1], options.mode, before,
+        spawn_with_process = result.action == "spawn" and result.pane_pid is not None
+        if starts is not None and spawn_with_process and result.status != "failed":
+            starts.append(_Start(result, row, proc_start, gone, options.mode, before,
                                  (slot.launch_mode, slot.launch_options)))
         return result
 
@@ -1431,8 +1444,7 @@ class AgentTeamService:
         await db.commit()  # no transaction stays open during the wait
         await wait_for_start()
         for start in starts:
-            current = read_proc_stat(start.result.pane_pid)
-            if current is not None and current[1] == start.proc_start:
+            if not (start.gone or _process_ended(start.result.pane_pid, start.proc_start)):
                 continue
             resumed = start.mode == "resume"
             reason = ENDED_RESUME if resumed else ENDED_NEW
@@ -1445,9 +1457,12 @@ class AgentTeamService:
                 # There is no conversation to resume. A newer launch, or a user's edit of the slot, stands.
                 newer = exists(select(AgentTeamLaunchItem.id).where(
                     AgentTeamLaunchItem.slot_id == start.row.slot_id, AgentTeamLaunchItem.id > start.row.id))
+                stored, expected = AgentTeamSlot.launch_options, start.after[1]
+                if db.get_bind().dialect.name == "postgresql":  # its json type has no equality
+                    stored, expected = cast(stored, JSONB), cast(expected, JSONB)
                 await db.execute(update(AgentTeamSlot).where(
                     AgentTeamSlot.id == start.row.slot_id, AgentTeamSlot.launch_mode == start.after[0],
-                    AgentTeamSlot.launch_options == start.after[1], ~newer,
+                    stored == expected, ~newer,
                 ).values(launch_mode=start.before[0], launch_options=start.before[1])
                     .execution_options(synchronize_session="fetch"))
         await db.commit()
