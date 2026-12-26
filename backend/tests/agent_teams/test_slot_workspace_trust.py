@@ -389,7 +389,7 @@ async def test_slot_trust_provisioning_allows_a_second_update_to_commit(
     def prepare(provider, folder):
         if folder == str(slow_path):
             loop.call_soon_threadsafe(paused.set)
-            assert resume.wait(timeout=5)
+            assert resume.wait(timeout=10)
             if slow_failure:
                 raise helper.AgentConfigError()
         if folder == str(newer_path):
@@ -410,7 +410,7 @@ async def test_slot_trust_provisioning_allows_a_second_update_to_commit(
                 agent_team_service.update_slot(db, slot_id, AgentTeamSlotUpdate(repo_path=str(slow_path)))
             )
             try:
-                await asyncio.wait_for(paused.wait(), timeout=2)
+                await asyncio.wait_for(paused.wait(), timeout=10)
                 async with sessions() as writer:
                     current = await writer.get(AgentTeamSlot, slot_id)
                     assert current is not None

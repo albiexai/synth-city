@@ -1856,6 +1856,28 @@ async def test_changed_deferral_skips_the_issue(maker, monkeypatch, before, answ
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
+@pytest.mark.parametrize("newer", [False, True], ids=["same-second", "newer"])
+async def test_late_departure_does_not_replace_a_faster_admission(maker, newer):
+    """#2703: when both polls saw the same second, the answer of the one that began first is the older one."""
+    async with maker() as db, maker() as other:
+        scope = await _make_scope(db, milestone="V1")
+        left = _milestone_issue(scope, "V2")
+        slow = _PausedClient([{**left, "updated_at": "2099-01-01T00:00:00Z"} if newer else left])
+        task = asyncio.create_task(github_watcher_service.poll_scope(db, scope, slow))
+        await asyncio.wait_for(slow.entered.wait(), 10)
+        polled = await other.get(TeamGithubScope, scope.id)
+        await github_watcher_service.poll_scope(other, polled, _FakeClient(labeled=[_milestone_issue(scope, "V1")]))
+        slow.release.set()
+        await asyncio.wait_for(task, 10)
+
+        assert (await db.scalars(select(GithubWorkItem.dispatch_status))).all() == ["cancelled" if newer else "pending"]
+
+        await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[left]))
+        assert (await db.scalars(select(GithubWorkItem.dispatch_status))).all() == ["cancelled"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_production_poll_still_uses_the_first_page(db):
     scope = await _make_scope(db)
 
