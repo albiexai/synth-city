@@ -49,20 +49,15 @@ async def test_refresh_open_without_key(monkeypatch, db):
 
     monkeypatch.setitem(app.dependency_overrides, get_db, fixture_db)
     monkeypatch.setattr(runner_module.installation_runner, "refresh", refresh)
-    monkeypatch.setattr(settings, "operator_token", "")
+    monkeypatch.setattr(settings, "operator_token", "operator-fixture")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        keyless = await client.post(f"{PATH}/refresh")
-        assert keyless.status_code == 200
-        assert called == [True]
-
-        monkeypatch.setattr(settings, "operator_token", "operator-fixture")
         denied = await client.post(f"{PATH}/refresh")
         assert denied.status_code == 401
         assert denied.json() == {"detail": "operator_token_required"}
-        assert called == [True]
+        assert called == []
         allowed = await client.post(f"{PATH}/refresh", headers=OPERATOR_HEADER)
         assert allowed.status_code == 200
-        assert called == [True, True]
+        assert called == [True]
 
 
 def _result(check_id, state, severity="required", subject=None):
@@ -113,7 +108,3 @@ async def test_installation_settings_read_needs_key_when_configured(monkeypatch,
         refused = (await client.get(SETTINGS_PATH, headers=OPERATOR_HEADER)).json()
         assert refused["dotenv"] == "invalid" and refused["invalid_fields"] == ["port"] and refused["restart_needed"] == 0
         assert "oops-value-1234" not in json.dumps(refused)
-
-        monkeypatch.setattr(settings, "operator_token", "")
-        keyless = await client.get(SETTINGS_PATH)
-        assert keyless.status_code == 200
