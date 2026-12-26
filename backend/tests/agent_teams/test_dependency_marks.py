@@ -8,15 +8,18 @@ import httpx
 import pytest
 
 from app.models.database import GithubWorkItem, GithubWorkspace
+from app.models.schemas import SplitWorkItemRequest, WaitWorkItemRequest
 from app.services import dependency_gate
-from app.services.dependency_rules import from_json
+from app.services.dependency_display_service import load_cycles
+from app.services.dependency_rules import from_json, to_json
 from app.services.factory_audit_service import derive_actor
 from app.services.github_dispatch_service import (
     BriefNotStored, GithubAuthModeUnresolved, github_dispatch_service,
 )
-from app.services.github_work_item_disposition_service import clear_disposition
+from app.services.github_work_item_disposition_service import clear_disposition, record_disposition
 from app.services.github_workspace_service import GithubWorkspaceConfigError, github_workspace_service
 from tests.agent_teams.test_delivery_records import JANUARY, _merge
+from tests.agent_teams.test_dependency_cycles import app, judged
 from tests.agent_teams.test_dependency_poll import (  # noqa: F401 - with the fixture
     HEAD_OF_BASE, ISSUES, MARK, reason, states, team,
 )
@@ -206,6 +209,35 @@ async def test_poll_stores_only_the_evaluation_of_a_stopped_item(team, one, star
         item = await db.get(GithubWorkItem, rows[1].id)
         await github_dispatch_service.reset_for_retry(db, item)
         assert (item.dispatch_status, item.dependency_hold, item.dependency_checked_at) == ("pending", None, None)
+
+
+@pytest.mark.parametrize("other", [
+    SplitWorkItemRequest(kind="split", part_issue_numbers=[6, 7], reason="Smaller issues own the work"),
+    WaitWorkItemRequest(kind="waiting", dependency_issue_number=6, reason="Wait for the other migration"),
+], ids=["split", "other-issue"])
+async def test_replaced_mark_of_a_stopped_item_leaves_no_cycle(team, one, other):  # noqa: F811
+    """#1 waits for #5 only by its mark, and #5 is blocked by #1. No poll evaluates a split again."""
+    links = {"dependency_hold": to_json(judged(1, 9)), "dependency_checked_at": JANUARY}
+    item = await one(dispatch_status="escalated", attention_disposition=None, **links)
+    shown = {(team.ids.scope, 5): judged(5, 1)}
+
+    async def mark(request):
+        """Mark #1. What is stored about it then, and the cycles that the pages show."""
+        async with team.store() as db:
+            await record_disposition(db, scope_id=team.ids.scope, work_item_id=item, request=request,
+                                     actor=derive_actor(actor_kind="operator"))
+        row = (await team.seen())[1]
+        async with team.store() as db:
+            cycles = {cycle.issues for cycle in (await load_cycles(db, shown)).values()}
+        return {name: getattr(row, name) for name in links}, cycles
+
+    first = WaitWorkItemRequest(kind="waiting", dependency_issue_number=5, reason="Wait for data migration")
+    assert await mark(first) == (links, set())  # what a poll knew about the links is not about a mark
+    row = (await team.poll())[1]
+    evaluated = {name: getattr(row, name) for name in links}
+    assert evaluated != links and await mark(first) == (evaluated, {tuple(app(1, 5))})  # an identical repeat
+
+    assert await mark(other) == (dict.fromkeys(links), set())
 
 
 async def test_marks_have_a_request_limit_of_their_own(team, one, monkeypatch):  # noqa: F811
