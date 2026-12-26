@@ -39,6 +39,7 @@ HEAD_OF_BASE = "/repos/Acme/App/git/ref/heads/main"
 MARK = {"kind": "waiting", "audit_event_id": 7, "dependency_issue_number": 5}
 RESERVED = {"dispatch_nonce": "nonce", "dispatch_attempt": 1, "dispatch_head_ref": "head", "dispatch_base_ref": "main",
             "routing_method": "label"}
+STAGES = ["monitor_dispatched", "monitor_continuation", "verification", "monitor_recovery", "remind_held_leases"]
 
 
 @pytest_asyncio.fixture
@@ -162,8 +163,7 @@ async def test_a_gated_round_reads_admits_withdraws_decides_releases_and_starts(
     assert (rows[2].dispatch_status, rows[2].owner_slot_id) == ("dispatched", team.ids.builder)
     assert rows[101].dispatch_status == "pending" and rows[101].dependency_checked_at
     assert rows[200].dispatch_status == "cancelled" and rows[200].milestone_replaced_at
-    assert team.stages == ["monitor_dispatched", "monitor_continuation", "verification", "monitor_recovery",
-                           "remind_held_leases"]
+    assert team.stages == STAGES
 
 
 def _ready(team, *numbers, at=JANUARY):
@@ -242,6 +242,33 @@ async def test_decision_that_cannot_be_stored_starts_nothing(team, monkeypatch, 
 
     assert states(rows) == {1: "pending", 2: "dispatched"} and rows[1].dependency_checked_at is None
     assert "OperationalError" in caplog.text and "private text" not in caplog.text
+
+
+async def test_release_that_fails_does_not_end_the_round(team, monkeypatch, caplog):
+    """The hold and the reservation stay, the next item is decided, and the next round releases."""
+    real, failing = github_workspace_service.force_release_acquisition, [True]
+
+    async def release(db, *args, **options):
+        if failing:
+            failing.pop()
+            await db.execute(select(GithubWorkspace.id))  # the real one also fails in an open transaction
+            raise OperationalError("UPDATE private text", {}, Exception("database is locked"))
+        return await real(db, *args, **options)
+
+    monkeypatch.setattr(github_workspace_service, "force_release_acquisition", release)
+    await team.reserve(3)
+    team.github.listed = {3: [team.blocker(40)], 4: []}
+
+    rows = await team.poll()
+
+    assert team.stages == STAGES and states(rows) == {3: "pending", 4: "pending"}
+    assert (reason(rows[3]), rows[3].owner_slot_id) == ("blocked", team.ids.builder) and rows[4].dependency_checked_at
+    assert "issue 3 of scope" in caplog.text and "OperationalError" in caplog.text
+    assert "private text" not in caplog.text
+
+    rows = await team.poll()
+
+    assert states(rows) == {3: "pending", 4: "dispatched"} and rows[3].owner_slot_id is None
 
 
 async def test_rest_limit_during_the_evaluation_ends_the_poll(team):
