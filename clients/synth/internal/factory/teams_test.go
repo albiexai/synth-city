@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -135,5 +136,36 @@ func TestTeamSummaryCampaignAndSupervisor(t *testing.T) {
 	}
 	if _, err := teamClient(t, nil).TeamSummary(t.Context(), 3, func() time.Time { return now }); !errors.Is(err, ErrUnknownTeam) {
 		t.Errorf("unknown team: %v", err)
+	}
+}
+
+// DP-K1: the team summary of a v4.7 answer. An unknown total is not zero.
+func TestTeamSummaryReadsTheV47Wire(t *testing.T) {
+	number := func(n *int) string {
+		if n == nil {
+			return "unknown"
+		}
+		return strconv.Itoa(*n)
+	}
+	for name, want := range map[string]string{ // done, in scope, closed without delivery
+		"unread_repository":        "0 unknown unknown",
+		"before_first_reading":     "0 unknown unknown",
+		"finished_with_uncertain":  "2 2 0",
+		"held_item":                "0 2 0",
+		"not_started_with_reason":  "0 2 0",
+		"dependency_problems":      "0 2 0",
+		"deliveries":               "3 4 0",
+		"deliveries_without_start": "no campaign",
+	} {
+		body, team := v47Wire(t, name, "summary")
+		c := teamClient(t, map[string]string{teamsPath + "/" + strconv.FormatInt(team, 10) + "/summary": body})
+		s, err := c.TeamSummary(t.Context(), team, time.Now)
+		got := "no campaign"
+		if s.Campaign != nil {
+			got = number(s.Campaign.Done) + " " + number(s.Campaign.InScope) + " " + number(s.Campaign.Closed)
+		}
+		if err != nil || got != want {
+			t.Errorf("%s: %q, %v, want %q", name, got, err, want)
+		}
 	}
 }
