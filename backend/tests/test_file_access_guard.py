@@ -3,21 +3,21 @@
 The API process can read every file on the machine (CAP_DAC_READ_SEARCH, for the cost readers), so a route that reads
 any path exposed the backend's .env and the Director key. These routes now read only their own files (the config files
 the viewer lists, memory Markdown in ~/.claude or a registered project, commands inside their folder), never a
-credential file, and they need the Director key when one is configured.
+credential file, and they need an admin.
 """
 import os
 from pathlib import Path
 
 import pytest
 
-from app.config import settings
+from app.main import app
 from app.utils.safe_paths import PathNotAllowed, allowed_path
 
-from tests.test_harness_scope import client, homes  # noqa: F401  (fixtures)
+from tests.auth_clients import anonymous
+from tests.test_harness_scope import admin_client as client, homes, session_maker  # noqa: F401  (fixtures)
 
 pytestmark = pytest.mark.invariant
 API = "/api/v1"
-KEY = "director-key-for-tests"
 FILE_READS = ["/config/raw?path=x", "/memory/file?file_path=x", "/memory/imports?file_path=x",
               "/codex-config/file?path=x", "/codex-config/raw?path=x"]
 
@@ -50,11 +50,11 @@ def test_a_path_is_allowed_only_inside_its_roots_and_never_a_secret(tmp_path, ca
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", FILE_READS)
-async def test_file_content_reads_need_the_key_when_one_is_configured(client, homes, monkeypatch, route):
-    monkeypatch.setattr(settings, "operator_token", KEY)
-    refused = await client.get(API + route)
-    allowed = await client.get(API + route, headers={"X-Synth-City-Operator-Token": KEY})
-    assert (refused.status_code, refused.json()["detail"]) == (401, "operator_token_required")
+async def test_file_content_reads_need_a_sign_in(client, homes, route):
+    async with anonymous(app) as nobody:
+        refused = await nobody.get(API + route)
+    allowed = await client.get(API + route)
+    assert (refused.status_code, refused.json()["detail"]) == (401, "signin_required")
     assert allowed.status_code not in {401, 503}
 
 
