@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 import app.services as services
 from app.config import Settings
@@ -206,21 +206,57 @@ async def test_dispatch_never_imports_display():
         assert not {"load_display", "load_links", "DependencyDisplayDecision", "GithubIssueLinks"} & used, name
 
 
-async def test_older_decision_never_replaces_a_newer_one(factory):
-    scope = await factory.team()
-    factory.github.add(1, 3)
-    newer = job_module.CampaignReadingJob(interval_seconds=60, clock=lambda: T1 + timedelta(hours=1))
-
-    async def whole_round():  # of another controller, while the older round waits for GitHub
-        factory.github.links[1] = answer(1)
-        factory.github.add(2, 3)
+def _other_controller(factory, after, change):
+    """A whole round of another controller, ``after`` T1, while the round of this one waits for GitHub."""
+    async def whole_round():
+        change()
+        newer = job_module.CampaignReadingJob(interval_seconds=60, clock=lambda: T1 + after)
         await newer.poll_once(client=factory.github.client, sessions=factory.store)
 
     factory.github.during = whole_round
+
+
+@pytest.mark.parametrize("marked", [True, False])  # False: the rows are from before the mark of the newest round
+async def test_older_decision_never_replaces_a_newer_one(factory, marked):
+    scope = await factory.team()
+    factory.github.add(1, 3)
+
+    def unblock():
+        factory.github.links[1] = answer(1)
+        factory.github.add(2, 3)
+
+    _other_controller(factory, timedelta(hours=1), unblock)
+    if not marked:
+        whole_round = factory.github.during
+
+        async def unmarked_round():
+            await whole_round()
+            async with factory.store.begin() as db:
+                await db.execute(delete(DependencyDisplayDecision).where(DependencyDisplayDecision.issue_number == 0))
+
+        factory.github.during = unmarked_round
     await factory.poll()
 
     assert factory.github.during is None
     assert await factory.decisions(scope) == {(scope, 1): None, (scope, 2): WAITS}
+    if not marked:
+        return
+
+    await factory.poll(later=timedelta(hours=2))
+
+    def close():  # issue 1 has a decision, issue 4 has none yet
+        factory.github.add(1, 3, state="closed")
+        factory.github.add(4, 3, state="closed")
+
+    factory.github.add(4, 3)
+    _other_controller(factory, timedelta(hours=4), close)
+    await factory.poll(later=10 * MINUTE)
+    assert factory.github.during is None
+    assert await factory.decisions(scope) == {(scope, 2): WAITS}
+
+    factory.github.add(1, 3, reason="reopened")
+    await factory.poll(later=timedelta(hours=3))
+    assert await factory.decisions(scope) == {(scope, 1): WAITS, (scope, 2): WAITS}
 
 
 async def test_finished_work_has_no_decision(factory):
@@ -267,7 +303,8 @@ async def test_decision_belongs_to_the_repository_and_the_branch_of_the_scope(fa
     factory.github.during = lambda: factory.change(scope, **changed)
     await factory.poll()
     async with factory.store() as db:
-        stored = await db.scalar(select(DependencyDisplayDecision.evaluation))
+        stored = await db.scalar(select(DependencyDisplayDecision.evaluation).where(
+            DependencyDisplayDecision.issue_number == 1))
     assert factory.github.during is None and len(stored["results"]) == 1  # the round wrote nothing
 
 
@@ -291,6 +328,16 @@ async def test_limit_keeps_the_decisions_that_it_cut_off(factory, monkeypatch):
     await factory.poll()  # the round was cut off, so the next one does not wait ten minutes
     assert await factory.decisions(scope) == {(scope, 1): None, (scope, 2): None, (scope, 3): WAITS}
     assert facts._NEXT == {}  # the turn of the poll
+
+    # A round that the limit cut off is still the newest one: an older round that ends late adds nothing.
+    monkeypatch.setattr(display, "ROUND_REQUESTS", facts.ROUND_REQUESTS)
+    factory.github.add(4, 7)
+    _other_controller(factory, timedelta(hours=1), lambda: monkeypatch.setattr(display, "ROUND_REQUESTS", 0))
+    await factory.poll()
+    assert factory.github.during is None and (scope, 4) not in await factory.decisions(scope)
+    monkeypatch.setattr(display, "ROUND_REQUESTS", facts.ROUND_REQUESTS)
+    await factory.poll(later=timedelta(hours=2))
+    assert (await factory.decisions(scope))[scope, 4] is None  # asked now: main has the merge
 
 
 @pytest.mark.parametrize("remaining, asks", [(500, False), (501, True)])
