@@ -92,6 +92,66 @@ func Save(dir string, settings Settings, token string) error {
 	return writeFile(tokenFile, []byte(token), 0o600)
 }
 
+// Saved says that a checked state folder has complete settings.
+func Saved(dir string) bool {
+	var settings Settings
+	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	return err == nil && json.Unmarshal(data, &settings) == nil && settings.Factory != ""
+}
+
+// A new token waits under this name until it takes the place of the old one.
+const newTokenName = "token.new"
+
+// syncFile is (*os.File).Sync. Tests make it fail.
+var syncFile = (*os.File).Sync
+
+// ReplaceToken puts a new token in a checked state folder in one step: after a
+// failed write or a crash the file has the old token or the new one, complete.
+// The caller holds the lock of the folder.
+func ReplaceToken(dir, token string) error {
+	name, next := filepath.Join(dir, "token"), filepath.Join(dir, newTokenName)
+	// The new file keeps the mode of the old one. Its owner is the same user:
+	// Check refuses a file of another one.
+	mode := fs.FileMode(0o600)
+	info, err := os.Lstat(name)
+	if err == nil {
+		mode = info.Mode().Perm()
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("the old token stays: %w", err)
+	}
+	// An interrupted run can leave a file behind.
+	if err := os.Remove(next); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("the old token stays: %w", err)
+	}
+	err = writeNew(next, token, mode)
+	if err == nil {
+		err = os.Rename(next, name)
+	}
+	if err != nil {
+		_ = os.Remove(next)
+		return fmt.Errorf("the old token stays: %w", err)
+	}
+	folder, err := os.Open(dir)
+	if err == nil {
+		err = errors.Join(syncFile(folder), folder.Close())
+	}
+	if err != nil {
+		return fmt.Errorf("the new token is saved, but a crash can bring back the old one: %w", err)
+	}
+	return nil
+}
+
+// writeNew makes a file that is not there yet, and puts it on the disk.
+func writeNew(path, text string, mode fs.FileMode) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(text)
+	// Chmod, because the umask narrows the mode of a new file.
+	return errors.Join(err, file.Chmod(mode), syncFile(file), file.Close())
+}
+
 // ErrLocked says that another process holds the lock of the state folder.
 var ErrLocked = errors.New("another synth-whatsapp uses this state folder; stop the service first")
 
