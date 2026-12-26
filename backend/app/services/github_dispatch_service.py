@@ -464,11 +464,7 @@ class GithubDispatchService:
         self, db: AsyncSession, item: GithubWorkItem, identity: tuple,
         reason: str, note: str | None = None, *, launch_id: int | None = None,
     ) -> bool:
-        """Escalate only the current start. A ``launch_id`` is saved with it.
-
-        The change is committed before its notice. From then on another writer can decide about the item, so a notice
-        that fails must not write the escalation again.
-        """
+        """Escalate only the current start. A ``launch_id`` is saved with it."""
         # The conditional update takes the item writer lock before the escalation can persist state.
         launch_id = item.launch_id if launch_id is None else launch_id
         if not await self._update_current_item(db, item, identity, launch_id=launch_id):
@@ -477,13 +473,23 @@ class GithubDispatchService:
         applied = self._apply_escalation(item, reason, note)
         await db.commit()
         if applied:
-            try:
-                await self._send_escalation_notice(db, item, reason, note, owner_may_be_active=owner_may_be_active)
-                await db.commit()
-            except Exception as error:
-                await recover_session(db, error, discard=True)
-                logger.exception("Failed to send autonomous dispatch escalation notification for item %s", item.id)
+            await self._notify_committed_escalation(db, item, reason, note, owner_may_be_active=owner_may_be_active)
         return True
+
+    async def _notify_committed_escalation(
+        self, db: AsyncSession, item: GithubWorkItem, reason: str, note: str | None, *, owner_may_be_active: bool,
+    ) -> None:
+        """Send the notice of an escalation that is committed.
+
+        From that commit on another writer can decide about the item. So a notice that fails is only logged, and never
+        writes the escalation again.
+        """
+        try:
+            await self._send_escalation_notice(db, item, reason, note, owner_may_be_active=owner_may_be_active)
+            await db.commit()
+        except Exception as error:
+            await recover_session(db, error, discard=True)
+            logger.exception("Failed to send autonomous dispatch escalation notification for item %s", item.id)
 
     @staticmethod
     def retry_eligibility(
@@ -4955,30 +4961,19 @@ class GithubDispatchService:
         *,
         initial_request: GithubApprovalRequest | None = None,
     ) -> None:
+        """Escalate, and commit it in one step with the open changes of the caller. The notice follows."""
         owner_may_be_active = (
             item.dispatch_status == "dispatched" and item.owner_slot_id is not None
         )
-        initial_timeout = reason == "leader_ack_timeout" and initial_request is not None
-        if initial_timeout:
+        if reason == "leader_ack_timeout" and initial_request is not None:
             if not await github_approval_service.supersede_initial_for_timeout(db, item, initial_request):
                 await db.rollback()
                 await db.refresh(item)
                 return
-        applied = self._apply_escalation(item, reason, note)
-        if not applied:
+        if not self._apply_escalation(item, reason, note):
             return
-        if initial_timeout:
-            # Keep escalation and supersession atomic before the notice can fail.
-            await db.commit()
-        try:
-            await self._send_escalation_notice(db, item, reason, note, owner_may_be_active=owner_may_be_active)
-        except Exception as caught_error:
-            await recover_session(db, caught_error, discard=True)
-            logger.exception(
-                "Failed to send autonomous dispatch escalation notification for item %s",
-                item.id,
-            )
-            self._apply_escalation(item, reason, note, preserve_existing_reason=False)
+        await db.commit()
+        await self._notify_committed_escalation(db, item, reason, note, owner_may_be_active=owner_may_be_active)
 
     async def abandon_by_operator(
         self,
