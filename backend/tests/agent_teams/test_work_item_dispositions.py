@@ -92,15 +92,18 @@ async def test_partial_split_stays_visible_without_counting_as_attention(tmp_pat
         assert any(signal.work_item_id == unrelated.id for signal in view.attention)
 
 
-async def test_waiting_work_is_held_until_readmission(db):
+@pytest.mark.parametrize("started", [None, datetime(2026, 7, 4)], ids=["unstarted", "started"])
+async def test_waiting_work_is_held_until_readmission(db, started):
     team, scope, (pending, dependency, escalated) = await seed(db, ("pending", "pending", "escalated"))
     request = WaitWorkItemRequest(kind="waiting", dependency_issue_number=2, reason="Wait for data migration")
+    pending.first_brief_at = started
     await old_mark(db, pending, request)
     await mark(db, escalated, request)
     view = await AgentTeamCampaignService().summary(db, team.id)
     assert view.attention_count == 0
     assert {row.issue_number for row in view.dispositions} == {1, 3}
     assert [row.issue_number for row in view.dispatch_order] == [2]
+    assert await factory._owner_queue_positions(db, [pending.owner_slot_id]) == {dependency.id: (scope.id, 1)}
     assert (await factory.work_detail(db, pending.id)).work_item.display_state.dependency_issue_number == 2
 
     async def allowed():
@@ -118,6 +121,8 @@ async def test_waiting_work_is_held_until_readmission(db):
     assert not await allowed()
     pending.dependency_hold = null()
     assert await allowed() and pending.attention_disposition is not None
+    assert [r.issue_number for r in (await AgentTeamCampaignService().summary(db, team.id)).dispatch_order] == [1, 3]
+    assert (await factory._owner_queue_positions(db, [pending.owner_slot_id]))[pending.id] == (scope.id, 1)
 
 
 async def test_unmarked_escalation_and_failed_work_still_need_attention(db, monkeypatch):
