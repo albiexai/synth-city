@@ -151,6 +151,7 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
     shown = await get_ok(factory_client, "work-items", **scope_params)
     assert shown["total"] == 3 and shown["campaign"]["in_scope"] == 8
     rows = shown["campaign"]["not_started"]
+    assert {row["dependencies"]["text"] for row in rows} == {"Links not read"}  # this GitHub gives no links
     assert {row["issue_number"]: row["reason"] for row in rows} == {
         9050: "dispatch_label_missing",
         9051: "design_label",
@@ -161,6 +162,7 @@ async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
     assert rows[2] == {
         "issue_number": 9052, "title": "Not tracked 9052", "repository": {"owner": "Acme", "name": "Tool"},
         "labels": ["albiex-synth-city-ready", "lane:data"], "reason": "waiting_for_builder", "lanes": ["lane:data"],
+        "dependencies": rows[2]["dependencies"],
     }
     async with factory_store.maker() as db:
         summary = await observed.summary(db, team_id)
@@ -955,9 +957,10 @@ async def test_sql_query_count_bounded_between_one_and_hundred_rows(factory_clie
         measured.append(len(factory_store.statements))
     # Only the hundred-row fixture page has pending items with owner queues (one read) and cancelled items,
     # whose deferral is read in one query (#1937). Neither read grows with the number of rows. A page with verifying
-    # items also reads their check watches and head reviews in one query each (#2140).
+    # items also reads their check watches and head reviews in one query each (#2140). Every page reads who may see
+    # which repository, the decisions and the holds, in as many queries for one row as for a hundred (#2709).
     assert measured[1] == measured[0] + 4
-    assert measured[1] <= 16
+    assert measured[1] <= 21
     record_property("query_counts_one_hundred", measured)
 
 
@@ -1012,7 +1015,9 @@ async def test_factory_gets_do_not_write_or_call_runtime_mutations(factory_clien
         await get_ok(factory_client, path)
     assert not any(s.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "CREATE", "ALTER"))
                    for s in factory_store.statements)
-    assert all(s.lstrip().upper().startswith(("SELECT", "BEGIN")) for s in factory_store.statements)
+    # The PRAGMA asks whether a database of v4.6 has the table of repository names.
+    assert all(s.lstrip().upper().startswith(("SELECT", "BEGIN", 'PRAGMA MAIN.TABLE_INFO("GITHUB_REPOSITORY_NAMES")'))
+               for s in factory_store.statements)
     async with factory_store.maker() as db:
         after = {table.name: (await db.execute(select(table))).all() for table in Base.metadata.tables.values()}
     assert after == before

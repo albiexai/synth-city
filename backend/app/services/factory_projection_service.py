@@ -34,6 +34,7 @@ from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
 from app.services.agent_team_campaign_service import (
     AgentTeamCampaignService, BacklogIssue, _backlog, _parent, _repository, agent_team_campaign_service,
 )
+from app.services.dependency_projection import Reader
 from app.services.github_coordination_service import hold_code
 from app.services.github_dispatch_difficulty import difficulty_from_labels, tier_allows_difficulty
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
@@ -47,6 +48,7 @@ from app.services.github_work_item_projection import _load_work_item_authority, 
 from app.services.github_workspace_readiness import work_item_workspace_wait_reason
 from app.services.initial_path_wait import InitialPathReason, initial_path_reason
 from app.services.providers import get_providers
+from app.services.work_dependencies import WorkDependencies, load_dependencies
 from app.services.work_item_states import ATTENTION_STATUSES, DONE_STATUSES, FINISHED_STATUSES
 
 
@@ -455,7 +457,8 @@ _MISSING_EVIDENCE = frozenset({"no_head_recorded", "checks_not_observed", "no_re
 
 
 def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None, auto_merge=False,
-            workspace_wait_counts: tuple[int, int] | None = None, verifying_facts=None, now=None):
+            workspace_wait_counts: tuple[int, int] | None = None, verifying_facts=None, now=None,
+            dependencies: wire.DependencyInfo | None = None):
     status = item.dispatch_status
     if display_state is not None:
         if display_state.kind == "split" and display_state.ready_to_end:
@@ -478,6 +481,8 @@ def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=Non
     elif legacy.pending_approval_status == "pending":
         actor, code = "leader", "approval_pending"
     elif status == "pending":
+        if dependencies is not None and dependencies.state == "held":
+            return wire.WaitingActor(actor="unknown", reason_code="dependency_hold", summary=dependencies.text)
         if workspace_wait_counts is not None and legacy.workspace_wait_reason == "no_free_workspace":
             disabled, leased = workspace_wait_counts
             return wire.WaitingActor(
@@ -564,7 +569,7 @@ async def _workspace_wait_counts(db: AsyncSession, scope_ids: set[int]) -> dict[
     return {scope_id: (disabled, leased) for scope_id, disabled, leased in rows}
 
 
-async def work_projections(db, rows, now, owner_positions=None):
+async def work_projections(db, rows, now, owner_positions=None, dependencies: WorkDependencies | None = None):
     from app.services.agent_status_service import agent_status_service
     if not rows:
         return []
@@ -676,6 +681,7 @@ async def work_projections(db, rows, now, owner_positions=None):
             safe["last_verified_sha"] = None
         queue_order = owner_positions.get(item.id)
         identity = github_identity(scope)
+        depends = dependencies.of_item(item) if dependencies else None
         review_facts = []
         head = observed_heads[item.id]
         if head and item.attempt_phase != "diagnostic":
@@ -702,7 +708,8 @@ async def work_projections(db, rows, now, owner_positions=None):
                             auto_merge=scope.merge_policy == "auto",
                             workspace_wait_counts=workspace_waits.get(scope.id),
                             verifying_facts=dataclasses.replace(verifying_facts[item.id], owner_name=slot.display_name if slot else None)
-                            if item.id in verifying_facts else None, now=routing_time),
+                            if item.id in verifying_facts else None, now=routing_time, dependencies=depends),
+            dependencies=depends,
             review_facts=review_facts,
             session=owner_session, approver_session=leader_session,
             policy=wire.WorkPolicy(merge_policy=scope.merge_policy, max_verification_retries=scope.max_verification_retries,
@@ -763,14 +770,18 @@ def _board_rank(sort: str):
     return None
 
 
-async def work_list(db, filters, limit, cursor, team_ids: frozenset[int] | None = None):
+async def work_list(db, filters, limit, cursor, team_ids: frozenset[int] | None = None, reader: Reader | None = None):
+    """Without a ``reader`` the answer says nothing about dependencies."""
     await validate_filters(db, filters)
+    dependencies = await load_dependencies(db, reader) if reader is not None else None
     query = work_query(filters)
     if team_ids is not None:  # a Supervisor's read (S3c): only its teams, before counts and pagination
         query = query.where(AgentTeamPreset.id.in_(sorted(team_ids)))
     campaign = None
     if filters.campaign_id is not None:
-        team_id, selected, campaign, ended = await _campaign_work_scope(db, filters, team_ids)
+        team_id, selected, campaign, ended, finished = await _campaign_work_scope(db, filters, team_ids, dependencies)
+        if finished:  # it shows the state at its end, and the decisions are those of today
+            dependencies = None
         repository = func.lower(TeamGithubScope.repo_owner + "/" + TeamGithubScope.repo_name)
         query = query.where(AgentTeamPreset.id == team_id,
                             tuple_(repository, GithubWorkItem.issue_number).in_(sorted(selected)))
@@ -817,10 +828,12 @@ async def work_list(db, filters, limit, cursor, team_ids: frozenset[int] | None 
     now = utc_now()
     return wire.WorkListResponse(generated_at=now, filters=filters, total=selected_counts.total,
         has_more=has_more, next_cursor=encode_cursor(kind, filters, rows[-1][0], cursor_rank) if has_more else None,
-        counts=selected_counts, items=await work_projections(db, rows, now, owner_positions), campaign=campaign)
+        counts=selected_counts, items=await work_projections(db, rows, now, owner_positions, dependencies),
+        campaign=campaign)
 
 
-async def _campaign_work_scope(db, filters: wire.WorkFilters, team_ids: frozenset[int] | None):
+async def _campaign_work_scope(db, filters: wire.WorkFilters, team_ids: frozenset[int] | None,
+                               dependencies: WorkDependencies | None):
     campaign = await db.get(Campaign, filters.campaign_id)
     if (campaign is None or (team_ids is not None and campaign.preset_id not in team_ids)
             or await current_context_key(db, "team", campaign.preset_id) != campaign.team_context_key):
@@ -838,11 +851,11 @@ async def _campaign_work_scope(db, filters: wire.WorkFilters, team_ids: frozense
     )).all()
     view = None
     if campaign.status != "finished":
-        view = await _open_campaign_view(db, filters, campaign, scopes)
+        view = await _open_campaign_view(db, filters, campaign, scopes, dependencies)
     if view is None:  # finished, before this read or during it
         await db.refresh(campaign)
         view = await _finished_campaign_view(db, filters, campaign, scopes)
-    return team, *view, campaign.finished_at
+    return team, *view, campaign.finished_at, campaign.status == "finished"
 
 
 def _current_rows(query, until):
@@ -888,7 +901,7 @@ def _lists_not_started(filters):
     return filters.category in ("all", "open") and filters.owner_slot_id is None and filters.provider is None
 
 
-async def _open_campaign_view(db, filters: wire.WorkFilters, campaign: Campaign, scopes):
+async def _open_campaign_view(db, filters: wire.WorkFilters, campaign: Campaign, scopes, dependencies):
     """The numbers of the team's summary, and the issues behind them. None: the campaign finished meanwhile."""
     team = campaign.preset_id
     backlogs = {scope.id: await agent_team_campaign_service.campaign_backlog(db, campaign, scope.id)
@@ -915,7 +928,7 @@ async def _open_campaign_view(db, filters: wire.WorkFilters, campaign: Campaign,
             others.discard((f"{parent[0]}/{parent[1]}".lower(), parent[2]))
     not_started = None
     if read and _lists_not_started(filters):
-        not_started = await _not_started_issues(db, filters, team, repositories, known, grouped.groups)
+        not_started = await _not_started_issues(db, filters, team, repositories, known, grouped.groups, dependencies)
     return _selected(filters, grouped, others), wire.WorkCampaign(
         id=campaign.id, selector=campaign.selector, in_scope=summary.in_scope_count, done=summary.done_count,
         not_started=not_started, counts=summary.counts, note=summary.backlog_note,
@@ -1026,7 +1039,7 @@ async def _finish_result(db, filters: wire.WorkFilters, campaign: Campaign, scop
 async def _not_started_issues(
     db: AsyncSession, filters: wire.WorkFilters, team: int,
     repositories: dict[str, TeamGithubScope], backlog: dict[campaign_progress.IssueKey, BacklogIssue],
-    groups: Mapping[campaign_progress.IssueKey, str],
+    groups: Mapping[campaign_progress.IssueKey, str], dependencies: WorkDependencies | None = None,
 ) -> list[wire.WorkNotStartedIssue]:
     listed = defaultdict(list)
     for repo, number in sorted(key for key, group in groups.items() if group == "not_started"):
@@ -1059,6 +1072,7 @@ async def _not_started_issues(
             rows.append(wire.WorkNotStartedIssue(
                 issue_number=number, title=issue.title, labels=list(issue.labels), reason=reason, lanes=lanes,
                 repository=wire.GithubIdentity(owner=scope.repo_owner, name=scope.repo_name),
+                dependencies=dependencies.of_issue(scope.id, number) if dependencies else None,
             ))
     return rows
 
@@ -1080,12 +1094,14 @@ def _not_started_reason(issue, scope, routes, blocked, builders, busy):
     return "ready", []
 
 
-async def work_detail(db, item_id):
+async def work_detail(db, item_id, reader: Reader | None = None):
     rows = (await db.execute(work_query(wire.FactoryFilters()).where(GithubWorkItem.id == item_id))).all()
     if not rows:
         raise FactoryReadError("resource_not_found", 404)
     now = utc_now()
-    return wire.WorkDetailResponse(generated_at=now, work_item=(await work_projections(db, rows, now))[0],
+    dependencies = await load_dependencies(db, reader) if reader is not None else None
+    work_item, = await work_projections(db, rows, now, dependencies=dependencies)
+    return wire.WorkDetailResponse(generated_at=now, work_item=work_item,
         initial_path_comparison=work_item_path_comparison(rows[0][0]))
 
 
