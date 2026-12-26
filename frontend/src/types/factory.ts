@@ -921,3 +921,29 @@ export type CampaignListResponse = {
   has_more: boolean;
   next_cursor: string | null;
 };
+
+// #2714: the chain of a campaign (GET /factory/campaigns/{id}/chain). Only the fields that the web app reads.
+export type ChainState = "delivered" | "under_way" | "ready" | "blocked" | "label_missing" | "needs_attention";
+
+export type ChainIssue = { issue_number: number; title: string; url: string; state: ChainState };
+
+export type ChainProblem = {
+  reason: "cycle" | "links_unread" | "blocker_unknown" | "blocker_cancelled";
+  text: string;
+  issue_numbers: number[];
+  /** A cancelled blocker. One that the reader may not see has no address. */
+  blocker?: { url?: string };
+};
+
+export type CampaignChainResponse = {
+  repositories: { scope_id: number; repository: string }[];
+  /** Null: the team has several repositories and none is chosen. */
+  scope_id: number | null;
+  note: CampaignNote | "not_recorded" | null;
+  /** Null: nothing has been read, so the lists say nothing. */
+  observed_at: string | null;
+  stations: ChainIssue[];
+  longest: { issue_numbers: number[]; length: number; incomplete: boolean };
+  problems: ChainProblem[];
+  unplaced: ChainIssue[];
+};
