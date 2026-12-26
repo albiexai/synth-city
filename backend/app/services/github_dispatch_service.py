@@ -1679,15 +1679,14 @@ class GithubDispatchService:
                 if _what_is_polled(scope) != polled:
                     return  # the answer can be about an issue of another repository
                 if check.outcome != "start":
-                    scope_id = scope.id  # an error in the release expires `scope`
                     try:
                         await self._refuse_start(db, scope, item, waiting, check)
                     except GithubRateLimited:
                         raise
                     except Exception as error:  # noqa: BLE001 - the item stays as it is, and the others can start
-                        logger.warning("The refusal for issue %s of scope %s could not be stored: %s",
-                                       waiting.issue_number, scope_id, type(error).__name__)
                         await recover_session(db, error, discard=True)
+                        logger.warning("The refusal for issue %s of scope %s could not be stored: %s",
+                                       waiting.issue_number, waiting.scope[0], type(error).__name__)
                     continue
                 issue_details_by_number[item.issue_number] = check.issue  # for the brief
             # Claim before acquire/reset/configure. A second invocation cannot
