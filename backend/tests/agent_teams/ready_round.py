@@ -1,0 +1,53 @@
+"""One dispatch round for tests that call the dispatcher directly: every pending item is ready and has no links."""
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import select, update
+
+from app.models.database import GithubWorkItem
+from app.services.dependency_gate import GateRound
+from app.services.dependency_hold_service import waiting_item
+from app.services.dependency_rules import BaseTarget
+from app.services.github_dispatch_service import github_dispatch_service
+from app.services.github_workspace_service import github_workspace_service
+from app.services.ready_list_service import ReadyList
+
+
+class _Round:
+    """The GitHub of the round. It answers the second reading of an issue; another request passes to ``client``."""
+
+    def __init__(self, issues, client):
+        self._issues, self._client = issues, client
+
+    async def get_issue(self, _owner, _repo, number):
+        return self._issues[number]
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+
+async def dispatch_ready(db, scope, slots, *, labels=None, details=None, client=None, **options):
+    """``labels``: of each issue, beside the ready label. ``details``: other fields. Both by issue number."""
+    pending = (await db.execute(select(GithubWorkItem.issue_number, GithubWorkItem.github_updated_at).where(
+        GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status == "pending"))).all()
+    repository, now = f"{scope.repo_owner}/{scope.repo_name}", datetime.utcnow() - timedelta(minutes=1)
+    issues = {number: {
+        "number": number, "title": f"Issue {number}", "state": "open", "milestone": None,
+        "html_url": f"https://github.com/{repository}/issues/{number}",
+        "repository_url": f"https://api.github.com/repos/{repository}",
+        "updated_at": (updated_at + timedelta(seconds=1)).replace(tzinfo=timezone.utc).isoformat(),
+        "labels": [{"name": name} for name in [scope.dispatch_label, *(labels or {}).get(number, ())]],
+        "issue_dependencies_summary": {"total_blocked_by": 0}, **(details or {}).get(number, {}),
+    } for number, updated_at in pending}
+    await db.execute(update(GithubWorkItem).where(
+        GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status == "pending",
+    ).values(dependency_checked_at=now, updated_at=GithubWorkItem.updated_at))
+    await db.commit()
+    await github_dispatch_service.dispatch_pending(db, scope, slots, client=client, gate_round=GateRound(
+        ReadyList(issues, {}, frozenset(), now), BaseTarget(repository.lower(), 1, "main", "e" * 40),
+        _Round(issues, client)), **options)
+
+
+async def claim_start(db, scope, item, **options):
+    lease = await github_workspace_service.get_leased_workspace(db, item.id)
+    return await github_dispatch_service._claim_dispatch_start(
+        db, scope, item, checked=waiting_item(scope, item, lease), **options)

@@ -13,6 +13,7 @@ from app.models.schemas import (
 )
 from app.services.agent_team_service import agent_team_service
 from app.services.github_dispatch_service import github_dispatch_service
+from tests.agent_teams.ready_round import dispatch_ready
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
@@ -151,10 +152,10 @@ async def test_v19_import_activation_refuses_dispatch_without_assignment(db, tmp
         launched.append(preset_id)
         raise AssertionError("dispatch must refuse before any launch")
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db, scope, list(preset.slots), launcher=fake_launcher,
-        issue_labels_by_number={19: [scope.dispatch_label]},
-        issue_details_by_number={19: {"body": "v19"}}, )
+        labels={19: [scope.dispatch_label]},
+        details={19: {"body": "v19"}}, )
     await db.refresh(item)
     assert launched == []
     assert item.pending_reason == "leader_unavailable"

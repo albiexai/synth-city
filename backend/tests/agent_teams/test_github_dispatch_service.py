@@ -57,6 +57,7 @@ from app.services.github_workspace_service import (
 from app.services.github_app_auth_service import github_app_auth_service
 from app.services.github_approval_service import github_approval_service
 from app.utils.peer_process import read_proc_stat
+from tests.agent_teams.ready_round import claim_start, dispatch_ready
 from tests.agent_teams.test_github_verification_service import _database
 
 
@@ -1264,13 +1265,13 @@ async def test_dispatch_pending_stamps_dispatched_at(db):
     async def fake_launcher(db_, preset_id, request):
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={910: [scope.dispatch_label, "area:backend"]},
-        issue_details_by_number={910: {"body": "do the thing"}},
+        labels={910: [scope.dispatch_label, "area:backend"]},
+        details={910: {"body": "do the thing"}},
     )
     await db.refresh(item)
     assert item.dispatch_status == "dispatched"
@@ -1897,14 +1898,14 @@ async def test_dispatch_pending_launches_and_marks_dispatched(db):
         launched["override"] = request.repo_path_override
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         client=_LabelsClient(["area:backend"]),
         classify=None,
         launcher=fake_launcher,
-        issue_labels_by_number={20: ["area:backend"]},
+        labels={20: ["area:backend"]},
     )
     await db.refresh(item)
     assert item.dispatch_status == "dispatched"
@@ -1953,12 +1954,12 @@ async def _exercise_dispatch_captures_pane_pid_from_launch_result(db, monkeypatc
 
     monkeypatch.setattr(github_workspace_service, "_read_proc_start", lambda _pid: "9001")
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={201: ["area:backend"]},
+        labels={201: ["area:backend"]},
     )
 
     workspace = (
@@ -1996,12 +1997,12 @@ async def _exercise_dispatch_resolves_pane_pid_from_tmux_target(db, monkeypatch)
     monkeypatch.setattr(github_dispatch_service, "_resolve_pane_pid", lambda _target: 5252)
     monkeypatch.setattr(github_workspace_service, "_read_proc_start", lambda _pid: "9002")
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={202: ["area:backend"]},
+        labels={202: ["area:backend"]},
     )
 
     workspace = (
@@ -2049,12 +2050,12 @@ async def _exercise_dispatch_without_resolvable_pane_pid_still_dispatches(db, mo
 
     monkeypatch.setattr(github_dispatch_service, "_resolve_pane_pid", lambda _target: None)
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={203: ["area:backend"]},
+        labels={203: ["area:backend"]},
     )
 
     workspace = (
@@ -2094,12 +2095,12 @@ async def _exercise_dispatch_keeps_pid_pair_null_when_proc_start_is_unreadable(d
 
     monkeypatch.setattr(github_workspace_service, "_read_proc_start", unreadable)
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={204: ["area:backend"]},
+        labels={204: ["area:backend"]},
     )
 
     workspace = (
@@ -2177,13 +2178,13 @@ async def _check_dispatch_pending_passes_issue_specific_owner_brief(db, monkeypa
         launched["request"] = request
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={833: [scope.dispatch_label, "area:backend"]},
-        issue_details_by_number={
+        labels={833: [scope.dispatch_label, "area:backend"]},
+        details={
             833: {
                 "body": "Acceptance criteria and verification steps.",
                 "labels": [
@@ -2385,13 +2386,13 @@ async def test_design_dispatch_brief_uses_design_pipeline_language(db):
         launched["request"] = request
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={835: [scope.dispatch_label, "area:backend"]},
-        issue_details_by_number={835: {"body": "Capture design rationale."}},
+        labels={835: [scope.design_label, "area:backend"]},
+        details={835: {"body": "Capture design rationale."}},
     )
 
     prompt = launched["request"].slot_prompt_overrides[backend.id]
@@ -2428,13 +2429,13 @@ async def test_dispatch_brief_uses_discovery_when_leader_member_missing(db):
         launched["request"] = request
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={837: [scope.dispatch_label, "area:backend"]},
-        issue_details_by_number={837: {"body": "Tiny docs follow-up."}},
+        labels={837: [scope.dispatch_label, "area:backend"]},
+        details={837: {"body": "Tiny docs follow-up."}},
     )
 
     prompt = launched["request"].slot_prompt_overrides[backend.id]
@@ -2471,13 +2472,13 @@ async def test_dispatch_pending_reuses_and_still_passes_the_repo_override(db):
         launched["override"] = request.repo_path_override
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         client=_LabelsClient(["area:backend"]),
         launcher=fake_launcher,
-        issue_labels_by_number={23: ["area:backend"]},
+        labels={23: ["area:backend"]},
     )
 
     assert launched["reuse_existing"] is True
@@ -2515,13 +2516,13 @@ async def test_dispatch_pending_queues_same_batch_items_for_same_slot(db):
         launches.append(request.slot_ids[0])
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         client=_LabelsClient(["area:backend"]),
         launcher=fake_launcher,
-        issue_labels_by_number={24: ["area:backend"], 25: ["area:backend"]},
+        labels={24: ["area:backend"], 25: ["area:backend"]},
     )
     await db.refresh(first)
     await db.refresh(second)
@@ -2566,13 +2567,13 @@ async def test_dispatch_pending_commits_success_before_later_plan_block(db):
         return _Result()
 
     docs = await _slot(db, preset, 2, "Docs", area_labels=["area:docs"])
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         [*slots, docs],
         client=_LabelsClient(["area:backend", "area:docs"]),
         launcher=fake_launcher,
-        issue_labels_by_number={26: ["area:docs"], 27: ["area:backend"]},
+        labels={26: ["area:docs"], 27: ["area:backend"]},
     )
     await db.refresh(first)
     await db.refresh(second)
@@ -2758,13 +2759,13 @@ async def _exercise_dispatch_pending_marks_failed_launch_result_failed(db):
     async def fake_launcher(db_, preset_id, request):
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         client=_LabelsClient(["area:backend"]),
         launcher=fake_launcher,
-        issue_labels_by_number={28: ["area:backend"]},
+        labels={28: ["area:backend"]},
     )
     await db.refresh(item)
     assert item.dispatch_status == "failed"
@@ -2801,13 +2802,13 @@ async def test_dispatch_pending_queues_when_slot_busy(db):
     async def fake_launcher(db_, preset_id, request):
         raise AssertionError("should not launch a busy slot")
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         client=_LabelsClient(["area:backend"]),
         launcher=fake_launcher,
-        issue_labels_by_number={22: ["area:backend"]},
+        labels={22: ["area:backend"]},
     )
     await db.refresh(item)
     assert item.dispatch_status == "pending"
@@ -2856,12 +2857,12 @@ async def test_dispatch_proceeds_with_only_standing_session(db, monkeypatch):
         launches.append(request)
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={42: ["area:backend"]},
+        labels={42: ["area:backend"]},
     )
 
     await db.refresh(item)
@@ -2909,12 +2910,12 @@ async def test_dispatch_without_wakeable_session_keeps_issue_brief_for_spawn(db)
         launches.append(request)
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={43: ["area:backend"]},
+        labels={43: ["area:backend"]},
     )
 
     assert len(launches) == 1
@@ -2953,12 +2954,12 @@ async def test_ambiguous_slot_blocks_and_leases_nothing(db, monkeypatch):
     db.add(item)
     await db.commit()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=_launcher_that_must_not_run,
-        issue_labels_by_number={950: ["area:backend"]},
+        labels={950: ["area:backend"]},
     )
 
     await db.refresh(item)
@@ -3014,12 +3015,12 @@ async def test_ambiguous_check_resyncs_before_counting(db, monkeypatch):
     db.add(item)
     await db.commit()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=_launcher_that_must_not_run,
-        issue_labels_by_number={951: ["area:backend"]},
+        labels={951: ["area:backend"]},
     )
 
     await db.refresh(item)
@@ -3058,12 +3059,12 @@ async def _exercise_ambiguous_check_holds_when_discovery_loses_known_session(db,
     db.add(item)
     await db.commit()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=_launcher_that_must_not_run,
-        issue_labels_by_number={952: ["area:backend"]},
+        labels={952: ["area:backend"]},
     )
 
     await db.refresh(item)
@@ -3137,12 +3138,12 @@ async def _exercise_ambiguous_check_holds_when_discovery_raises(db, monkeypatch)
     db.add(item)
     await db.commit()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=_launcher_that_must_not_run,
-        issue_labels_by_number={954: ["area:backend"]},
+        labels={954: ["area:backend"]},
     )
 
     await db.refresh(item)
@@ -3185,12 +3186,12 @@ async def test_ambiguous_check_allows_one_nudgeable_pane(db, monkeypatch):
     async def successful_launcher(*_args, **_kwargs):
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=successful_launcher,
-        issue_labels_by_number={953: ["area:backend"]},
+        labels={953: ["area:backend"]},
     )
 
     await db.refresh(item)
@@ -3220,12 +3221,12 @@ async def test_ambiguous_check_allows_empty_slot_to_spawn(db):
     async def successful_launcher(*_args, **_kwargs):
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=successful_launcher,
-        issue_labels_by_number={954: ["area:backend"]},
+        labels={954: ["area:backend"]},
     )
 
     await db.refresh(item)
@@ -3265,12 +3266,12 @@ async def test_dispatch_pending_queues_when_scope_concurrency_cap_reached(db):
     async def fake_launcher(db_, preset_id, request):
         raise AssertionError("repo cap should queue before launch")
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={31: ["area:backend"]},
+        labels={31: ["area:backend"]},
     )
     await db.refresh(item)
     assert backend.id != slots[0].id
@@ -3304,12 +3305,12 @@ async def test_dispatch_queues_when_available_memory_below_floor(db, monkeypatch
     async def fake_launcher(db_, preset_id, request):
         raise AssertionError("should not launch below the memory floor")
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={45: ["area:backend"]},
+        labels={45: ["area:backend"]},
     )
 
     await db.refresh(item)
@@ -3340,12 +3341,12 @@ async def test_dispatch_proceeds_when_available_memory_above_floor(db, monkeypat
         launches.append(request)
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={46: ["area:backend"]},
+        labels={46: ["area:backend"]},
     )
 
     await db.refresh(item)
@@ -3377,12 +3378,12 @@ async def test_dispatch_fails_open_when_available_memory_unknown(db, monkeypatch
         launches.append(request)
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={47: ["area:backend"]},
+        labels={47: ["area:backend"]},
     )
 
     await db.refresh(item)
@@ -3445,12 +3446,12 @@ async def test_scope_concurrency_ignores_human_review_and_escalated_items(db):
     async def fake_launcher(db_, preset_id, request):
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={35: ["area:backend"]},
+        labels={35: ["area:backend"]},
     )
     await db.refresh(item)
     assert item.dispatch_status == "dispatched"
@@ -7739,12 +7740,12 @@ async def _check_dispatch_pending_queues_when_no_workspace_is_available(db, tmp_
     async def fake_launcher(*_args, **_kwargs):
         raise AssertionError("launcher must not run without a workspace")
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={950: ["area:backend"]},
+        labels={950: ["area:backend"]},
     )
 
     assert item.dispatch_status == "pending"
@@ -7781,6 +7782,7 @@ async def test_prepared_dispatch_reuses_persisted_owner_head_and_route(db, monke
         dispatch_head_ref=head,
         dispatch_base_ref="origin/master",
         approval_round_count=1,
+        first_brief_at=None if shared_area else datetime.utcnow(),  # only started work keeps an owner without the area
     )
     db.add(item)
     await db.commit()
@@ -7799,12 +7801,12 @@ async def test_prepared_dispatch_reuses_persisted_owner_head_and_route(db, monke
         captured["request"] = request
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={960: labels},
+        labels={960: labels},
     )
 
     request = captured["request"]
@@ -7850,12 +7852,12 @@ async def test_torn_attempt_escalates_without_aborting_next_item(db):
     async def fake_launcher(*_args, **_kwargs):
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={962: ["area:backend"]},
+        labels={962: ["area:backend"]},
     )
 
     assert torn.dispatch_status == "escalated"
@@ -7893,7 +7895,7 @@ async def test_disabled_prepared_owner_keeps_attempt_and_lease(db):
     async def forbidden_launcher(*_args, **_kwargs):
         raise AssertionError("unavailable prepared owners must not launch")
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
@@ -7949,12 +7951,12 @@ async def _check_known_launch_failure_releases_workspace(db, launch_status):
     async def fake_launcher(*_args, **_kwargs):
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={951: ["area:backend"]},
+        labels={951: ["area:backend"]},
     )
 
     workspace = (
@@ -8006,12 +8008,12 @@ async def _check_success_or_unknown_launch_status_retains_workspace(db, launch_s
     async def fake_launcher(*_args, **_kwargs):
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={952: ["area:backend"]},
+        labels={952: ["area:backend"]},
     )
 
     workspace = (
@@ -8048,12 +8050,12 @@ async def test_tmux_target_vetoes_release_for_failure_status(db):
     async def fake_launcher(*_args, **_kwargs):
         return _Result()
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={953: ["area:backend"]},
+        labels={953: ["area:backend"]},
     )
 
     workspace = (
@@ -8082,12 +8084,12 @@ async def test_value_error_releases_lease_immediately(db):
     async def fake_launcher(*_args, **_kwargs):
         raise ValueError("blocked plan")
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db,
         scope,
         slots,
         launcher=fake_launcher,
-        issue_labels_by_number={954: ["area:backend"]},
+        labels={954: ["area:backend"]},
     )
 
     workspaces = (
@@ -8120,12 +8122,12 @@ async def test_unexpected_launch_exception_retains_lease_and_escalates(db):
         raise RuntimeError("commit failed after spawn")
 
     with pytest.raises(RuntimeError, match="commit failed after spawn"):
-        await github_dispatch_service.dispatch_pending(
+        await dispatch_ready(
             db,
             scope,
             slots,
             launcher=fake_launcher,
-            issue_labels_by_number={955: ["area:backend"]},
+            labels={955: ["area:backend"]},
         )
 
     workspace = (
@@ -8281,8 +8283,8 @@ async def test_concurrent_dispatch_claims_before_workspace_effects(tmp_path, mon
                 AgentTeamSlot.preset_id == preset_id))).all())
             label = "area:website" if index == 1 and case in {"distinct_owners", "repo_cap"} else "area:backend"
             labels = {9000: ["area:backend"], 9001: ["area:website"]} if case == "repo_cap" else {9000: [label]}
-            await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-                issue_labels_by_number=labels)
+            await dispatch_ready(db, scope, slots, launcher=launcher,
+                labels=labels)
 
     try:
         await asyncio.wait_for(asyncio.gather(dispatch(0), dispatch(1)), timeout=20)
@@ -8456,7 +8458,7 @@ async def _check_queued_handoff_waits_for_unavailable_target(db, monkeypatch, ta
 
         monkeypatch.setattr(github_dispatch_service, "slot_is_busy", lower_tier_after_target_read)
 
-    await github_dispatch_service.dispatch_pending(db, scope, [owner, target])
+    await dispatch_ready(db, scope, [owner, target])
 
     assert queued.handoff_state == "queued"
     assert queued.owner_slot_id == owner.id
@@ -8495,12 +8497,12 @@ async def test_oldest_queued_handoff_gets_target_across_repository_scopes(db, mo
     monkeypatch.setattr(agent_mail_service, "send_direct_message", notice)
     slots = [first_owner, target, second_owner]
 
-    await github_dispatch_service.dispatch_pending(db, second_scope, slots)
+    await dispatch_ready(db, second_scope, slots)
     assert newer.handoff_state == older.handoff_state == "queued"
     notice.assert_not_awaited()
 
-    await github_dispatch_service.dispatch_pending(db, first_scope, slots)
-    await github_dispatch_service.dispatch_pending(db, second_scope, slots)
+    await dispatch_ready(db, first_scope, slots)
+    await dispatch_ready(db, second_scope, slots)
     assert older.handoff_state == "pending"
     assert newer.handoff_state == "queued"
     notice.assert_awaited_once()
@@ -8564,7 +8566,7 @@ async def test_expired_handoff_releases_target_before_cleanup(db, monkeypatch):
 
     notice = AsyncMock()
     monkeypatch.setattr(agent_mail_service, "send_direct_message", notice)
-    await github_dispatch_service.dispatch_pending(db, scope, slots)
+    await dispatch_ready(db, scope, slots)
     assert (queued.handoff_state, queued.handoff_target_slot_id, queued.handoff_expires_at) == (None, None, None)
     assert queued.owner_slot_id == slots[0].id
     notice.assert_not_awaited()
@@ -8625,7 +8627,7 @@ async def test_queued_handoff_wins_concurrent_dispatch_claim_across_scopes(tmp_p
             async with maker(info={"claim": True}) as session:
                 scope = await session.get(TeamGithubScope, candidate_scope_id)
                 candidate = await session.get(GithubWorkItem, candidate_id)
-                return await github_dispatch_service._claim_dispatch_start(
+                return await claim_start(
                     session, scope, candidate, owner_slot_id=target_id, routing_method="label", require_autonomy=False,
                 )
 
@@ -8703,7 +8705,7 @@ async def test_handoff_withdrawal_releases_the_target_in_the_dispatch_transactio
 
     async def claim():
         async with maker() as db:
-            return await github_dispatch_service._claim_dispatch_start(
+            return await claim_start(
                 db, await db.get(TeamGithubScope, other_id), await db.get(GithubWorkItem, candidate_id),
                 owner_slot_id=target_id, routing_method="label", require_autonomy=False,
             )
@@ -8789,7 +8791,7 @@ async def test_committed_start_without_launch_cannot_be_started_again(db, monkey
     item = GithubWorkItem(scope_id=scope.id, issue_number=9030, issue_title="Interrupted start", issue_url="u",
         github_updated_at=datetime.utcnow(), dispatch_status="pending")
     db.add(item); await db.commit()
-    assert await github_dispatch_service._claim_dispatch_start(db, scope, item,
+    assert await claim_start(db, scope, item,
         owner_slot_id=slots[1].id, routing_method="label", require_autonomy=False)
     reset, launcher = AsyncMock(), AsyncMock()
     monkeypatch.setattr(github_workspace_service, "reset_workspace", reset)
@@ -8797,8 +8799,8 @@ async def test_committed_start_without_launch_cannot_be_started_again(db, monkey
     async with maker() as restarted:
         refreshed_scope = await restarted.get(TeamGithubScope, scope.id)
         refreshed_slots = list((await restarted.scalars(select(AgentTeamSlot))).all())
-        await github_dispatch_service.dispatch_pending(restarted, refreshed_scope, refreshed_slots,
-            launcher=launcher, issue_labels_by_number={9030: ["area:backend"]})
+        await dispatch_ready(restarted, refreshed_scope, refreshed_slots,
+            launcher=launcher, labels={9030: ["area:backend"]})
         persisted = await restarted.get(GithubWorkItem, item.id)
         assert persisted.dispatch_status == "dispatched" and persisted.dispatch_nonce is None
         assert persisted.dispatched_at is not None
@@ -8990,8 +8992,8 @@ async def _check_dispatch_rechecks_authority_after_brief(db, monkeypatch, tmp_pa
 
     brief, launcher = AsyncMock(side_effect=changed_brief), AsyncMock()
     monkeypatch.setattr(github_dispatch_service, "store_assignment", brief)
-    await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-        require_autonomy=True, issue_labels_by_number={9050: ["area:backend"]})
+    await dispatch_ready(db, scope, slots, launcher=launcher,
+        require_autonomy=True, labels={9050: ["area:backend"]})
     assert brief.await_count == 1 and launcher.await_count == 0
     assert item.dispatch_status == "dispatched"  # Delivery may have woken an existing harness.
     assert item.dispatch_nonce is not None
@@ -9026,8 +9028,8 @@ async def test_stale_queue_refusal_cannot_change_the_winning_owner(wal_dispatch_
             db.info["stalled"] = stalled
             scope = await db.get(TeamGithubScope, scope_id)
             slots = list((await db.scalars(select(AgentTeamSlot).where(AgentTeamSlot.preset_id == preset_id))).all())
-            await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-                issue_labels_by_number={9060: ["area:backend"] if stalled else ["area:docs"]})
+            await dispatch_ready(db, scope, slots, launcher=launcher,
+                labels={9060: ["area:backend"] if stalled else ["area:docs"]})
 
     stale = asyncio.create_task(dispatch(True))
     await asyncio.wait_for(reached.wait(), timeout=10)
@@ -9457,9 +9459,9 @@ async def _check_priority_selects_actual_launch_over_newest_first_creation(db, p
 
     labels = {number: [scope.dispatch_label, "area:backend", *priorities.get(number, [])]
               for number in (790, 789, 788)}
-    await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-        issue_labels_by_number=labels,
-        issue_details_by_number={number: {"body": "Approved ready work"} for number in labels})
+    await dispatch_ready(db, scope, slots, launcher=launcher,
+        labels=labels,
+        details={number: {"body": "Approved ready work"} for number in labels})
     for item in items:
         await db.refresh(item)
     assert [item.issue_number for item in items if item.dispatch_status == "dispatched"] == [expected]
@@ -9497,8 +9499,8 @@ async def test_priority_busy_top_candidate_preserves_other_area_progress(db, mon
         launches.extend(request.slot_ids)
         return SimpleNamespace(launch_id=102)
 
-    await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-        issue_labels_by_number={788: ["area:backend", "priority:1"], 790: ["area:frontend", "priority:2"]})
+    await dispatch_ready(db, scope, slots, launcher=launcher,
+        labels={788: ["area:backend", "priority:1"], 790: ["area:frontend", "priority:2"]})
     await db.refresh(higher)
     await db.refresh(lower)
     assert higher.dispatch_status == "pending" and higher.pending_reason == "queued_slot_busy"
@@ -9524,8 +9526,8 @@ async def test_priority_current_poll_removes_stale_stored_priority_before_launch
     async def launcher(*_args):
         return SimpleNamespace(launch_id=103)
 
-    await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-        issue_labels_by_number={790: ["area:backend"], 788: ["area:backend"]})
+    await dispatch_ready(db, scope, slots, launcher=launcher,
+        labels={790: ["area:backend"], 788: ["area:backend"]})
     for item in items:
         await db.refresh(item)
     assert [item.issue_number for item in items if item.dispatch_status == "dispatched"] == [788]
@@ -9552,8 +9554,8 @@ async def test_priority_selects_owner_before_repository_capacity_is_consumed(db)
         launches.extend(request.slot_ids)
         return SimpleNamespace(launch_id=104)
 
-    await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-        issue_labels_by_number={790: ["area:frontend", "priority:2"], 788: ["area:backend", "priority:1"]})
+    await dispatch_ready(db, scope, slots, launcher=launcher,
+        labels={790: ["area:frontend", "priority:2"], 788: ["area:backend", "priority:1"]})
     items = (await db.scalars(select(GithubWorkItem).order_by(GithubWorkItem.issue_number))).all()
     assert launches == [slots[1].id]
     assert items[0].dispatch_status == "dispatched"
@@ -9729,8 +9731,8 @@ async def test_dispatch_records_difficulty_refusal_before_acquiring_a_workspace(
     labels = ["area:backend", "difficulty:medium"]
     acquire = AsyncMock(side_effect=AssertionError("a blocked issue must not acquire a workspace"))
     monkeypatch.setattr(github_workspace_service, "acquire", acquire)
-    await github_dispatch_service.dispatch_pending(
-        db, scope, slots, client=_LabelsClient(labels), launcher=_never_launch, issue_labels_by_number={45: labels})
+    await dispatch_ready(
+        db, scope, slots, client=_LabelsClient(labels), launcher=_never_launch, labels={45: labels})
     await db.refresh(item)
     assert item.dispatch_status == "pending" and item.pending_reason == "difficulty_above_tier"
     assert item.issue_difficulty == "medium" and item.owner_slot_id is None
@@ -9747,9 +9749,9 @@ async def test_untiered_slot_launches_a_high_difficulty_issue(db):
     launcher = AsyncMock(side_effect=_launch_ok)
     labels = ["area:backend", "difficulty:high"]
 
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db, scope, slots, client=_LabelsClient(labels), launcher=launcher,
-        issue_labels_by_number={45: labels},
+        labels={45: labels},
     )
 
     launcher.assert_awaited_once()
@@ -9768,7 +9770,7 @@ async def test_claim_boundary_refuses_a_prepared_owner_below_the_difficulty(db):
     item.issue_difficulty = "high"
     await github_dispatch_service.prepare_attempt(db, item, owner_slot_id=owner.id, routing_method="label",
                                                   base_ref="origin/master")
-    claimed = await github_dispatch_service._claim_dispatch_start(
+    claimed = await claim_start(
         db, scope, item, owner_slot_id=owner.id, routing_method="label", require_autonomy=False)
     assert not claimed and item.dispatch_status == "pending"
     assert item.pending_reason == "difficulty_above_tier" and item.dispatch_nonce
@@ -9811,7 +9813,7 @@ async def _check_difficulty_is_rechecked_at_the_final_start_fence(db, monkeypatc
     monkeypatch.setattr(dispatch, "_dispatch_authorized", change_tier_after_read)
     monkeypatch.setattr(dispatch, "store_assignment", brief)
     labels = ["area:backend", "difficulty:medium"]
-    await dispatch.dispatch_pending(
+    await github_dispatch_service.dispatch_pending(
         db, scope, slots, client=_LabelsClient(labels), launcher=_never_launch, issue_labels_by_number={45: labels})
     await db.refresh(item)
     assert item.pending_reason == "difficulty_above_tier" and item.dispatch_nonce
@@ -9824,8 +9826,8 @@ async def _check_difficulty_is_rechecked_at_the_final_start_fence(db, monkeypatc
 async def test_item_without_an_area_label_stays_pending_and_never_goes_to_the_leader(db):
     preset, slots, scope = await _team(db)
     item = await _pending_item(db, scope, 45)
-    await github_dispatch_service.dispatch_pending(
-        db, scope, slots, client=_LabelsClient([]), launcher=_never_launch, issue_labels_by_number={45: []})
+    await dispatch_ready(
+        db, scope, slots, client=_LabelsClient([]), launcher=_never_launch, labels={45: []})
     await db.refresh(item)
     assert item.dispatch_status == "pending"
     assert item.pending_reason == "no_eligible_owner"
@@ -9843,14 +9845,14 @@ async def test_pending_item_becomes_dispatchable_when_an_eligible_slot_appears(d
     preset, slots, scope = await _team(db)
     item = await _pending_item(db, scope, 46)
     labels = {46: ["area:docs"]}
-    await github_dispatch_service.dispatch_pending(
-        db, scope, slots, client=_LabelsClient(["area:docs"]), launcher=_never_launch, issue_labels_by_number=labels)
+    await dispatch_ready(
+        db, scope, slots, client=_LabelsClient(["area:docs"]), launcher=_never_launch, labels=labels)
     await db.refresh(item)
     assert (item.dispatch_status, item.pending_reason) == ("pending", "no_eligible_owner")
     docs = await _slot(db, preset, 2, "Docs", area_labels=["area:docs"])
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db, scope, [*slots, docs], client=_LabelsClient(["area:docs"]), launcher=_launch_ok,
-        issue_labels_by_number=labels)
+        labels=labels)
     await db.refresh(item)
     assert item.dispatch_status == "dispatched" and item.owner_slot_id == docs.id
     assert item.routing_method == "label" and item.pending_reason is None
@@ -9864,9 +9866,9 @@ async def _exercise_a_team_with_only_a_leader_keeps_every_item_pending(db):
     architect.area_labels = ["area:backend"]
     await db.commit()
     item = await _pending_item(db, scope, 47)
-    await github_dispatch_service.dispatch_pending(
+    await dispatch_ready(
         db, scope, slots, client=_LabelsClient(["area:backend"]), launcher=_never_launch,
-        issue_labels_by_number={47: ["area:backend"]})
+        labels={47: ["area:backend"]})
     await db.refresh(item)
     assert (item.dispatch_status, item.pending_reason, item.owner_slot_id) == ("pending", "no_eligible_owner", None)
 
@@ -9882,7 +9884,7 @@ async def test_claim_boundary_refuses_a_leader_or_coordinator_owner():
                 architect, backend = slots
                 owner = architect if who == "leader" else await _slot(db, preset, 2, "Coordinator", role="coordinator")
                 item = await _pending_item(db, scope, 48)
-                claimed = await github_dispatch_service._claim_dispatch_start(
+                claimed = await claim_start(
                     db, scope, item, owner_slot_id=owner.id, routing_method="label", require_autonomy=False)
                 await db.refresh(item)
                 assert claimed is False
@@ -9902,7 +9904,7 @@ async def test_claim_boundary_still_accepts_an_eligible_owner(db):
     preset, slots, scope = await _team(db)
     architect, backend = slots
     item = await _pending_item(db, scope, 49)
-    claimed = await github_dispatch_service._claim_dispatch_start(
+    claimed = await claim_start(
         db, scope, item, owner_slot_id=backend.id, routing_method="label", require_autonomy=False)
     await db.refresh(item)
     assert claimed is True and item.dispatch_status == "dispatched" and item.owner_slot_id == backend.id
@@ -9914,8 +9916,8 @@ async def test_no_eligible_owner_reason_and_note_reach_the_queue_projection(db):
     from app.services.github_work_item_projection import _work_item_response
     preset, slots, scope = await _team(db)
     item = await _pending_item(db, scope, 50)
-    await github_dispatch_service.dispatch_pending(
-        db, scope, slots, client=_LabelsClient([]), launcher=_never_launch, issue_labels_by_number={50: []})
+    await dispatch_ready(
+        db, scope, slots, client=_LabelsClient([]), launcher=_never_launch, labels={50: []})
     await db.refresh(item)
     projected = _work_item_response(item, scope)
     assert projected.dispatch_status == "pending"
@@ -9994,8 +9996,8 @@ async def test_a_harmless_role_change_after_the_claim_still_launches(db, monkeyp
 
     monkeypatch.setattr(github_dispatch_service, "store_assignment", AsyncMock(side_effect=change_role))
     launcher = AsyncMock(return_value=_Launched())
-    await github_dispatch_service.dispatch_pending(
-        db, scope, slots, launcher=launcher, issue_labels_by_number={9102: ["area:backend"]})
+    await dispatch_ready(
+        db, scope, slots, launcher=launcher, labels={9102: ["area:backend"]})
     await db.refresh(item)
     assert launcher.await_count == 1 and item.dispatch_status == "dispatched"
 
@@ -10085,7 +10087,7 @@ async def test_claim_refuses_a_padded_mixed_case_role_set_after_routing():
                     db, item, slots, ["area:backend"], leader_slot_id=preset.leader_slot_id)
                 slots[1].role = role
                 await db.commit()
-                assert not await github_dispatch_service._claim_dispatch_start(
+                assert not await claim_start(
                     db, scope, item, owner_slot_id=owner, routing_method=method, require_autonomy=False)
                 await db.refresh(item)
                 assert item.pending_reason == "no_eligible_owner" and item.owner_slot_id is None
@@ -10120,8 +10122,8 @@ async def _poll(db, scope, slots, labels, launched):
         launched.append(request.slot_ids)
         return SimpleNamespace(launch_id=1081)
 
-    await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-        issue_labels_by_number=labels, issue_details_by_number={number: {"body": "Approved ready work"} for number in labels})
+    await dispatch_ready(db, scope, slots, launcher=launcher,
+        labels=labels, details={number: {"body": "Approved ready work"} for number in labels})
 
 
 async def _dispatched(db, scope):
@@ -10304,8 +10306,8 @@ async def test_dispatch_pause_defers_ready_work_until_the_next_resumed_poll(db, 
     monkeypatch.setattr(github_dispatch_service, "store_assignment", AsyncMock())
 
     for _ in range(3):
-        await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-            issue_labels_by_number={9153: ["area:backend"]})
+        await dispatch_ready(db, scope, slots, launcher=launcher,
+            labels={9153: ["area:backend"]})
         await db.refresh(pending)
         assert (pending.dispatch_status, pending.pending_reason) == ("pending", "dispatch_paused")
     launcher.assert_not_awaited()
@@ -10315,8 +10317,8 @@ async def test_dispatch_pause_defers_ready_work_until_the_next_resumed_poll(db, 
     await agent_team_service.set_dispatch_pause(db, preset.id, paused=False, reason="Drain complete")
     await db.refresh(pending)
     assert (pending.dispatch_status, pending.pending_reason) == ("pending", None)
-    await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-        issue_labels_by_number={9153: ["area:backend"]})
+    await dispatch_ready(db, scope, slots, launcher=launcher,
+        labels={9153: ["area:backend"]})
     assert (pending.dispatch_status, pending.pending_reason) == ("dispatched", None)
     launcher.assert_awaited_once()
 
@@ -10332,7 +10334,7 @@ async def test_dispatch_pause_set_after_routing_fences_the_new_claim(db):
         db, item, slots, ["area:backend"], leader_slot_id=preset.leader_slot_id)
     preset.dispatch_paused = True
     await db.commit()
-    assert not await github_dispatch_service._claim_dispatch_start(
+    assert not await claim_start(
         db, scope, item, owner_slot_id=owner, routing_method=method, require_autonomy=True)
     assert (item.dispatch_status, item.pending_reason, item.owner_slot_id) == ("pending", "dispatch_paused", None)
 
@@ -10356,7 +10358,7 @@ async def test_dispatch_pause_after_a_committed_claim_keeps_that_start_in_flight
     monkeypatch.setattr(github_workspace_service, "acquire", acquire)
     monkeypatch.setattr(github_dispatch_service, "store_assignment", AsyncMock())
     launcher = AsyncMock(return_value=_Launched())
-    await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-        issue_labels_by_number={9155: ["area:backend"]}, require_autonomy=True)
+    await dispatch_ready(db, scope, slots, launcher=launcher,
+        labels={9155: ["area:backend"]}, require_autonomy=True)
     launcher.assert_awaited_once()
     assert item.dispatch_status == "dispatched" and preset.dispatch_paused
