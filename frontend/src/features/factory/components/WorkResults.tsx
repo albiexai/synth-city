@@ -26,9 +26,11 @@ function notStartedReason(issue: WorkNotStartedIssue) {
 }
 
 export function WorkResults({
-  query = "", campaignQuery, showOwnerQueue = false, showCampaignTotal = false,
+  query = "", withIssues = false, campaignQuery, showOwnerQueue = false, showCampaignTotal = false,
 }: {
   query?: string;
+  /** Issues without a work item belong to this list, so it says when some can be missing. */
+  withIssues?: boolean;
   /** The API lists issues without a work item only for a campaign. This read adds them to a list of all time.
    *  Null: they belong to the list, but the campaign is not known. */
   campaignQuery?: string | null;
@@ -44,16 +46,19 @@ export function WorkResults({
   const { getPosition, rememberPosition } = state;
   const campaign = state.data?.campaign;
   const issues = useObservation<WorkListResponse>(campaignQuery ? `factory/work-items?${campaignQuery}` : null);
-  const notStarted = (campaign ?? issues.data?.campaign)?.not_started ?? [];
-  const unread = campaignQuery !== undefined && issues.data === null;
+  const source = campaign ?? issues.data?.campaign;
+  const notStarted = source?.not_started ?? [];
+  // An answer without the campaign's total comes from a campaign with an unread repository.
+  const unread = campaignQuery === null || (withIssues && Boolean(campaignQuery ?? campaign) && source?.in_scope == null);
+  const missing = unread ? " · not-started issues may be missing" : "";
   const tracked = state.data?.total ?? 0;
   const total = (showCampaignTotal ? campaign?.in_scope : undefined) ?? tracked;
   const exact = showCampaignTotal && campaign ? campaignCount(campaign) : null;
   // #2683: beside the shared words, which are the only campaign total, these numbers say only what the list holds.
   const listed = `${tracked} matching work ${tracked === 1 ? "item" : "items"}${notStarted.length > 0 ? ` · ${notStarted.length} not started` : ""}`;
   const count = exact ? listed : campaign && notStarted.length > 0
-    ? `${tracked + notStarted.length} in ${campaign.selector} · ${tracked} work ${tracked === 1 ? "item" : "items"} · ${notStarted.length} not started`
-    : `${total} ${total === 1 ? "item" : "items"}${campaign ? ` in ${campaign.selector}` : `, all time${unread ? " · not-started issues not read yet" : notStarted.length > 0 ? ` · ${notStarted.length} not started` : ""}`}`;
+    ? `${tracked + notStarted.length} in ${campaign.selector} · ${tracked} work ${tracked === 1 ? "item" : "items"} · ${notStarted.length} not started${missing}`
+    : `${total} ${total === 1 ? "item" : "items"}${campaign ? ` in ${campaign.selector}` : `, all time${notStarted.length > 0 ? ` · ${notStarted.length} not started` : ""}`}${missing}`;
   useLayoutEffect(() => {
     const element = root.current;
     if (!element) return;
