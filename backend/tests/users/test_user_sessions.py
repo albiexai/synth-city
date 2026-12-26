@@ -26,7 +26,7 @@ from app.services.github_client import GithubUserProfile, github_client
 from tests.auth_clients import agent, gated_app
 from tests.signin_required import required_signin as required_signin
 from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team, seed_slot, seed_user
-from tests.users.test_users_api import user_store as user_store
+from tests.users.test_users_api import admin_client as admin_client, user_store as user_store
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
 AUTH = "/api/v1/auth"
@@ -312,7 +312,7 @@ async def test_cannot_issue_session_for_removed_user(user_store):
         assert await db.scalar(select(UserSession.id)) is None
 
 
-async def test_removed_user_session_refused_everywhere(client, user_store, previewed_user, monkeypatch):
+async def test_removed_user_session_refused_everywhere(client, admin_client, user_store, previewed_user, monkeypatch):
     from app import database
     from app.services.agent_bridge import discovery, terminal_access
     monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: "fixture")
@@ -334,7 +334,7 @@ async def test_removed_user_session_refused_everywhere(client, user_store, previ
     assert (await client.get(f"{AUTH}/me", headers=headers)).status_code == 200
     assert (await client.post(write, headers=headers, json=previewed_user)).status_code == 201
     assert (await client.get(ticket, headers=headers, params=ticket_query)).status_code == 200
-    assert (await client.delete(f"{write}/{user_id}", headers=OPERATOR)).status_code == 204
+    assert (await admin_client.delete(f"{write}/{user_id}")).status_code == 204
     async with user_store() as db:
         assert (await db.get(UserSession, session_id)).revoked_at is not None
     for response in (
@@ -408,7 +408,7 @@ async def test_key_is_checked_before_mail_on_a_mixed_authority_route(client, use
     assert refusal(result) == (401, "operator_token_invalid")
 
 
-async def test_member_cannot_revoke_others_sessions(client, user_store):
+async def test_member_cannot_revoke_others_sessions(client, admin_client, user_store):
     _, first, first_headers = await issue_session(user_store, "member")
     _, other, other_headers = await issue_session(user_store, "other")
     listing = await client.get(f"{AUTH}/sessions", headers=first_headers)
@@ -418,19 +418,18 @@ async def test_member_cannot_revoke_others_sessions(client, user_store):
         403, "user_session_revoke_forbidden",
     )
     assert (await client.get(f"{AUTH}/me", headers=other_headers)).status_code == 200
-    assert (await client.delete(f"{AUTH}/sessions/{other}", headers=OPERATOR)).status_code == 204
+    assert (await admin_client.delete(f"{AUTH}/sessions/{other}")).status_code == 204
     assert refusal(await client.get(f"{AUTH}/me", headers=other_headers)) == (401, "user_session_invalid")
     assert (await client.post(f"{AUTH}/sign-out", headers=first_headers)).status_code == 204
     assert refusal(await client.get(f"{AUTH}/me", headers=first_headers)) == (401, "user_session_invalid")
 
 
-async def test_owner_can_delete_their_session(client, user_store):
+async def test_owner_can_delete_their_session(client, admin_client, user_store):
     _, session_id, headers = await issue_session(user_store, "member")
     assert (await client.delete(f"{AUTH}/sessions/{session_id}", headers=headers)).status_code == 204
     assert refusal(await client.get(f"{AUTH}/me", headers=headers)) == (401, "user_session_invalid")
-    assert refusal(await client.delete(f"{AUTH}/sessions/{session_id + 1}", headers=OPERATOR)) == (
-        404, "user_session_not_found",
-    )
+    # The admin's session is older, so the next ID is absent.
+    assert refusal(await admin_client.delete(f"{AUTH}/sessions/{session_id + 1}")) == (404, "user_session_not_found")
 
 
 async def test_no_token_in_caplog(client, user_store, caplog, tmp_path):

@@ -115,11 +115,18 @@ async def admin_client(user_store):
             yield client
 
 
+@pytest_asyncio.fixture
+async def member_client(user_store):
+    with gated_app(user_store) as app:
+        async with user_store() as db, member(app, db) as client:
+            yield client
+
+
 async def _own_id(client):
     return (await client.get("/api/v1/auth/me")).json()["user_id"]
 
 
-async def test_active_user_lifecycle_and_audit(admin_client, user_store, monkeypatch):
+async def test_active_user_lifecycle_and_audit(admin_client, member_client, user_store, monkeypatch):
     async def profile(*, login):
         return GithubUserProfile(91, login, "Fixture Name", None, None)
 
@@ -140,7 +147,7 @@ async def test_active_user_lifecycle_and_audit(admin_client, user_store, monkeyp
     }
     assert refusal(await admin_client.post(USERS, json=payload | {"github_user_id": 91})) == (409, "user_exists")
 
-    listing = await admin_client.get(USERS)
+    listing = await member_client.get(USERS)
     assert listing.status_code == 200
     assert {**user, "directed_preset_ids": []} in listing.json()
     assert sum(entry["is_bootstrap"] for entry in listing.json()) == 1
@@ -149,7 +156,7 @@ async def test_active_user_lifecycle_and_audit(admin_client, user_store, monkeyp
     assert patched.status_code == 200
     assert patched.json() == {**legacy, "display_name": "New name", "role": "admin"}
     assert (await admin_client.delete(f"{USERS}/{user_id}")).status_code == 204
-    assert user_id not in {entry["id"] for entry in (await admin_client.get(USERS)).json()}
+    assert user_id not in {entry["id"] for entry in (await member_client.get(USERS)).json()}
 
     async with user_store() as db:
         assert (await db.get(FactoryUser, user_id)).removed_at is not None
@@ -160,7 +167,7 @@ async def test_active_user_lifecycle_and_audit(admin_client, user_store, monkeyp
             assert f"user {user_id}." in entry.sanitized_reason
 
 
-async def test_users_lists_each_users_directed_presets(user_store):
+async def test_users_lists_each_users_directed_presets(member_client, user_store):
     async with user_store.begin() as db:
         first = await seed_user(db, "first", role="admin")
         second = await seed_user(db, "second")
@@ -169,9 +176,7 @@ async def test_users_lists_each_users_directed_presets(user_store):
         shared_team = await seed_directed_team(db, "shared team", first.id)
         db.add(TeamDirector(preset_id=shared_team, user_id=second.id))
 
-    with gated_app(user_store) as app:
-        async with user_store() as db, member(app, db) as reader:
-            response = await reader.get(USERS)
+    response = await member_client.get(USERS)
     assert response.status_code == 200
     assignments = {row["id"]: row["directed_preset_ids"] for row in response.json()}
     assert assignments[first.id] == [first_team, shared_team]

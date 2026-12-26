@@ -254,6 +254,7 @@ async def test_removed_user_history_bounds_pages_and_uses_only_current_unambiguo
                 actor_kind="operator", actor_user_id=admin_id, actor_credential=credential, actor_reference=reference,
                 sanitized_reason=f"Removed user {user.id}.",
             ))
+        reader = {"X-Synth-City-User-Session": await create_session(db, active.id, "browser", None)}
 
     path = f"{API}/users/history"
     first = await read_client.get(path, params={"limit": 1}, headers=admin)
@@ -273,7 +274,7 @@ async def test_removed_user_history_bounds_pages_and_uses_only_current_unambiguo
         422, "invalid_history_cursor",
     )
     assert (await read_client.get(path, params={"limit": 101}, headers=admin)).status_code == 422
-    directory = (await read_client.get(f"{API}/users", headers=admin)).json()
+    directory = (await read_client.get(f"{API}/users", headers=reader)).json()
     assert {entry["id"] for entry in directory} == {admin_id, active.id}
 
 
@@ -282,20 +283,21 @@ async def test_user_history_reports_real_removal_and_current_bootstrap_claim(rea
     async with user_store.begin() as db:
         member = await seed_user(db, "remove-me")
         await seed_user(db, "legacy-claim", "admin", bootstrap=True)
+    _, _, admin = await issue_session(user_store, "history-admin", role="admin")
     path = f"{API}/users/history"
     claim_path = f"{API}/users/bootstrap/claim"
-    history = await read_client.get(path, headers=OPERATOR)
+    history = await read_client.get(path, headers=admin)
     assert history.json()["bootstrap_claim"] == {
         "github_login": "legacy-claim", "github_user_id": None, "claimed_at": None,
     }
     assert (await read_client.delete(f"{API}/users/{member.id}", headers=OPERATOR)).status_code == 204
     assert (await read_client.delete(claim_path, headers=OPERATOR)).status_code == 204
-    unclaimed = (await read_client.get(path, headers=OPERATOR)).json()
+    unclaimed = (await read_client.get(path, headers=admin)).json()
     assert unclaimed["bootstrap_claim"] is None
     assert unclaimed["removed"][0]["removed_by"] == "Emergency key"
     claim = {name: previewed_user[name] for name in ("github_login", "github_user_id")}
     assert (await read_client.post(claim_path, headers=OPERATOR, json=claim)).status_code == 200
-    current = (await read_client.get(path, headers=OPERATOR)).json()["bootstrap_claim"]
+    current = (await read_client.get(path, headers=admin)).json()["bootstrap_claim"]
     assert (current["github_login"], current["github_user_id"]) == ("other", 91)
     async with user_store() as db:
         event = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.sanitized_reason.like("Claimed bootstrap user %.")))
