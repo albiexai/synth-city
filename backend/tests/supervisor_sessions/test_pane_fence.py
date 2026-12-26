@@ -24,6 +24,7 @@ FENCED = {"detail": {"code": "supervisor_pane_fenced", "message": "Use the Super
 
 @pytest.fixture
 def bridge(monkeypatch):
+    """Not the gated app: this is about the fence below the gate, which stops even a caller that every rule lets in."""
     app = FastAPI()
     app.include_router(agent.router, prefix="/agent")
     app.include_router(cc.router, prefix="/cc")
@@ -46,11 +47,9 @@ def bridge(monkeypatch):
 
     monkeypatch.setattr(read_authority, "read_identity", identity)
     monkeypatch.setattr(read_authority, "_authenticate_read", authenticate)
-    monkeypatch.setattr(terminal_access, "signin_enabled", lambda: True)
     monkeypatch.setattr(terminal_access, "discovered_pane", unused_discovery)
     monkeypatch.setattr(terminal_access.discovery, "discovered_pane_id", unused_discovery)
     for module in (cc, agent):
-        monkeypatch.setattr(module, "signin_enabled", lambda: True)
         monkeypatch.setattr(module, "_terminal_tokens", TerminalTokenStore())
         monkeypatch.setattr(module, "authorize_admin", authenticate)
         monkeypatch.setattr(module, "capture_pane_preview", unused)
@@ -116,21 +115,6 @@ def test_legacy_routes_refuse_supervisor_and_missing_targets(bridge, target, key
         assert response.json() == FENCED
 
 
-def test_signin_off_issues_the_existing_ticket_without_a_resolver_call(bridge, monkeypatch):
-    monkeypatch.setattr(terminal_access, "signin_enabled", lambda: False)
-    monkeypatch.setattr(agent, "signin_enabled", lambda: False)
-    monkeypatch.setattr(cc, "signin_enabled", lambda: False)
-
-    def unexpected(*args):
-        pytest.fail("Sign-in-off called the target resolver")
-
-    monkeypatch.setattr(terminal_access, "_resolve_legacy_session", unexpected)
-    for bridge_name in ("agent", "cc"):
-        response = bridge.get(f"/{bridge_name}/token", params={"target": "missing", "purpose": "interactive"})
-        assert response.status_code == 200
-        assert response.json()["token"]
-
-
 def test_removing_the_fence_fails_the_delete_contract(bridge, monkeypatch):
     monkeypatch.setattr(agent, "kill_session", lambda **kwargs: {"killed": True})
     url = "/agent/sessions/synth-supervisor-1-2"
@@ -139,7 +123,7 @@ def test_removing_the_fence_fails_the_delete_contract(bridge, monkeypatch):
         assert bridge.delete(url).status_code == 403
 
     assert_fenced()
-    monkeypatch.setattr(terminal_access, "signin_enabled", lambda: False)
+    monkeypatch.setitem(bridge.app.dependency_overrides, terminal_access.refuse_supervisor_pane, lambda: None)
     with pytest.raises(AssertionError):
         assert_fenced()
 
