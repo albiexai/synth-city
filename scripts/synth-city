@@ -36,14 +36,16 @@ case "${1:-}" in
       '       synth-city sign-in [--port N | --end-all]' \
       '       synth-city agent-mail apply <harness> --url URL' \
       '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]' \
-      '       synth-city dependencies before-upgrade [--json]'
+      '       synth-city dependencies before-upgrade [--json]' \
+      '       synth-city dependencies before-downgrade [--withdraw] [--json]'
     ;;
   *)
     printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' \
       '       synth-city sign-in [--port N | --end-all]' \
       '       synth-city agent-mail apply <harness> --url URL' \
       '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]' \
-      '       synth-city dependencies before-upgrade [--json]' >&2
+      '       synth-city dependencies before-upgrade [--json]' \
+      '       synth-city dependencies before-downgrade [--withdraw] [--json]' >&2
     exit 3
     ;;
 esac
