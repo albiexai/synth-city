@@ -86,6 +86,19 @@ def absent_rows(db: AsyncSession, scope: TeamGithubScope) -> Callable[[set[int]]
     return absent
 
 
+async def read_issue(client: GithubClient, repository: str, number: int) -> dict | None:
+    """One issue in any state. ``None``: it is not there, or it could not be read. A REST limit raises."""
+    try:
+        issue = await client.get_issue(*repository.split("/"), number)
+        if issue is not None:
+            _require_issue(issue, repository)
+        return issue
+    except GithubRateLimited:
+        raise
+    except (httpx.HTTPError, GithubClientResponseError):
+        return None
+
+
 async def read_ready_list(
     client: GithubClient, scope: TeamGithubScope, *, absent: Callable[[set[int]], Awaitable[Collection[int]]],
 ) -> ReadyList:
@@ -108,14 +121,8 @@ async def read_ready_list(
     confirmed: dict[int, dict] = {}
     unreadable: set[int] = set()
     for number in sorted(await absent(set(listed))):
-        try:
-            issue = await client.get_issue(owner, repo, number)
-            if issue is None:
-                raise GithubClientResponseError("GitHub ready issue was not found")
-            _require_issue(issue, repository)
-        except GithubRateLimited:
-            raise
-        except (httpx.HTTPError, GithubClientResponseError):
+        issue = await read_issue(client, repository, number)
+        if issue is None:
             unreadable.add(number)
         else:
             confirmed[number] = issue
