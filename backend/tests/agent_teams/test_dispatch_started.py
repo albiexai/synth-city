@@ -11,8 +11,10 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 
 from app.models.database import (
-    AgentTeamLaunchItem, AgentTeamPreset, AgentTeamSlot, GithubWorkItem, GithubWorkspace, MailMessage, TeamGithubScope,
+    AgentTeamLaunchItem, AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubAttemptScopeRevision, GithubWorkItem,
+    GithubWorkspace, MailMessage, TeamGithubScope,
 )
+from app.services import owner_observation_pause
 from app.services.agent_bridge import spawn
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
@@ -23,9 +25,10 @@ from app.services.github_watcher_service import defer_milestone_exit, github_wat
 from app.services.github_workspace_service import github_workspace_service
 from tests.agent_teams.test_agent_team_service import _provider, _ready_install_status
 from tests.agent_teams.test_github_dispatch_service import (  # noqa: F401  (two autouse fixtures)
-    _pending_item, _team, _wal_dispatch_sessions, host_has_enough_memory, no_discovered_panes,
+    _active_continuation, _pending_item, _team, _wal_dispatch_sessions, host_has_enough_memory, no_discovered_panes,
 )
 from tests.agent_teams.test_github_watcher_service import _FakeClient, _milestone_issue
+from tests.agent_teams.test_repository_identity import store as store  # SQLite, or the opt-in PostgreSQL database
 
 pytestmark = [pytest.mark.invariant, pytest.mark.asyncio]
 
@@ -453,6 +456,179 @@ async def test_failed_notice_keeps_what_the_caller_saved_with_the_escalation(fac
     assert failing.await_count == 1
     assert (item.dispatch_status, item.escalation_reason) == ("escalated", "retry_count_exhausted")
     assert (item.retry_count, item.last_verified_sha) == (1, "a" * 40)
+
+
+DECISIONS = pytest.mark.parametrize("decision", ["cancelled", "deferred", "new attempt"])
+
+
+class Attempts:
+    """#3136: running attempts, and a second session that decides about one of them at a chosen moment."""
+
+    def __init__(self, store, wake):
+        self.store, self.wake, self.after_decision = store, wake, None
+
+    async def start(self, count=1, *, revision="completed", **values):
+        async with self.store() as db:
+            _, _, scope = await _team(db)
+            old, self.ids = datetime.utcnow() - timedelta(days=1), []
+            for number in range(1, count + 1):  # The number of an owner's slot must differ from its member's.
+                owner = AgentTeamSlot(id=100 + number, preset_id=scope.preset_id, position=1 + number, display_name=f"Owner {number}",
+                                      provider="codex-cli", repo_id="r", repo_path="/tmp/r", repo_name="r")
+                db.add(owner)
+                await db.flush()
+                item, _, row, _ = await _active_continuation(
+                    db, scope, owner, issue_number=number, activated_at=old, owner_contact_at=old)
+                item.continuation_nudged_at = old + timedelta(minutes=1)
+                row.status = revision
+                for name, value in values.items():
+                    setattr(item, name, value)
+                self.ids.append(item.id)
+            await db.commit()
+            self.head_ref = item.dispatch_head_ref
+            self.scope, self.repo = scope.id, {"full_name": f"{scope.repo_owner}/{scope.repo_name}"}
+
+    async def rows(self):
+        async with self.store() as db:
+            return [(await db.execute(select(model.__table__).order_by(model.id))).all() for model in (
+                GithubWorkItem, GithubAttemptScopeRevision, GithubWorkspace, MailMessage, FactoryAuditEvent)]
+
+    async def decide(self, decision):
+        if self.after_decision is not None:
+            return
+        async with self.store() as db:
+            item, scope = await db.get(GithubWorkItem, self.ids[-1]), await db.get(TeamGithubScope, self.scope)
+            status = item.dispatch_status
+            if decision == "cancelled":
+                item.dispatch_status, item.status_note = "cancelled", "Ended by the operator."
+            else:
+                item.dispatch_status = "escalated"
+                await github_workspace_service.release(db, item.id)
+                await db.commit()
+                if decision == "deferred":
+                    await defer_milestone_exit(db, scope, item, "V2")
+                else:
+                    pr_number = item.pr_number
+                    await github_dispatch_service.reset_for_retry(db, item)
+                    item.dispatch_status, item.dispatch_nonce, item.pr_number = status, "next-attempt", pr_number
+                    item.dispatched_at = datetime.utcnow()
+            await db.commit()
+        self.after_decision = await self.rows()
+
+    async def monitor(self, name):
+        async with self.store() as db:
+            scope = await db.get(TeamGithubScope, self.scope)
+            slots = list((await db.scalars(select(AgentTeamSlot).order_by(AgentTeamSlot.position))).all())
+            wakes = [dict.fromkeys((slot.id for slot in slots[1:]), "offline")] if name == "monitor_dispatched" else []
+            await getattr(github_dispatch_service, name)(db, scope, slots, *wakes)
+
+    async def verify(self, answer, decision):
+        """One round of the verifier. The decision is made while GitHub answers about the pull request."""
+        async def get_pull(*_args, **_kwargs):
+            await self.decide(decision)
+            head = "someone/else" if answer == "wrong head" else self.head_ref
+            return {"number": 1, "state": "closed", "merged_at": None, "base": {"ref": "master", "repo": self.repo},
+                    "head": {"ref": head, "sha": "a" * 40, "repo": self.repo}}
+
+        async with self.store() as db:
+            await github_verification_service.process_scope(
+                db, await db.get(TeamGithubScope, self.scope), SimpleNamespace(get_pull=get_pull))
+
+
+@pytest_asyncio.fixture
+async def attempts(store, monkeypatch):
+    wake = AsyncMock()
+    monkeypatch.setattr(agent_mail_service, "auto_nudge_members", wake)
+    return Attempts(store, wake)
+
+
+@DECISIONS
+@pytest.mark.parametrize("nudge_error", [None, _locked()], ids=["sent", "failed"])
+@pytest.mark.parametrize("monitor", ["monitor_dispatched", "monitor_continuation"])
+async def test_monitor_keeps_a_decision_made_during_the_notice_of_another_item(attempts, monitor, nudge_error, decision):
+    """The failed notice reloads the second item. Then the item is current again, but no longer in this round."""
+    if monitor == "monitor_dispatched":
+        await attempts.start(2, active_scope_revision=0, pr_number=None)
+    else:
+        await attempts.start(2, revision="active")
+
+    async def nudge(*_args, **_kwargs):
+        await attempts.decide(decision)
+        if nudge_error is not None:
+            raise nudge_error
+
+    attempts.wake.side_effect = nudge
+    await attempts.monitor(monitor)
+    assert attempts.after_decision is not None
+    assert await attempts.rows() == attempts.after_decision
+
+
+@DECISIONS
+async def test_refused_escalation_saves_nothing_of_its_caller(attempts, monkeypatch, caplog, decision):
+    """The decision comes after the monitor has read the item, right before it ends the revision and escalates."""
+    await attempts.start(revision="active")
+
+    async def gap(*_args):
+        await attempts.decide(decision)
+        return False
+
+    monkeypatch.setattr(owner_observation_pause, "handle_observation_gap", gap)
+    caplog.set_level("INFO", logger="app.services.github_dispatch_service")
+    await attempts.monitor("monitor_continuation")
+    assert await attempts.rows() == attempts.after_decision
+    refusals = [record for record in caplog.records if "changed after it was read" in record.message]
+    assert [record.levelname for record in refusals] == ["INFO"]
+
+
+@DECISIONS
+@pytest.mark.parametrize("status", ["verifying", "ready_for_review"])
+@pytest.mark.parametrize("answer, retries", [("wrong head", 0), ("wrong head", 9), ("closed", 0)])
+async def test_verifier_keeps_a_decision_made_while_github_answers(attempts, answer, retries, status, decision):
+    await attempts.start(active_scope_revision=0, dispatch_status=status, ack_received_at=datetime.utcnow())
+    async with attempts.store() as db:
+        (await db.get(TeamGithubScope, attempts.scope)).max_verification_retries = retries
+        await db.commit()
+    await attempts.verify(answer, decision)
+    assert await attempts.rows() == attempts.after_decision
+
+
+@DECISIONS
+@pytest.mark.parametrize("answer, heads", [("wrong head", 1), ("wrong head", 9), ("closed", 9)])
+async def test_verifier_keeps_a_decision_about_a_submitted_revision(attempts, answer, heads, decision):
+    await attempts.start(revision="submitted", dispatch_status="verifying", ack_received_at=datetime.utcnow())
+    async with attempts.store() as db:
+        row = (await db.scalars(select(GithubAttemptScopeRevision))).one()
+        row.max_failed_heads, row.submitted_at, row.submitted_head_sha = heads, datetime.utcnow(), "a" * 40
+        await db.commit()
+    await attempts.verify(answer, decision)
+    assert await attempts.rows() == attempts.after_decision
+
+
+@DECISIONS
+@pytest.mark.parametrize("retries", [0, 9])
+async def test_decision_after_a_failed_verification_wins(attempts, retries, decision):
+    """The charge, the owner's Mail and the new state are one commit. Only then is the owner woken."""
+    await attempts.start(active_scope_revision=0, dispatch_status="verifying", ack_received_at=datetime.utcnow())
+    seen = []
+
+    async def nudge(*_args, **_kwargs):
+        if not seen:
+            item, = (await attempts.rows())[0]
+            seen.append((item.dispatch_status, item.retry_count, item.last_verified_sha))
+            await attempts.decide(decision)
+
+    attempts.wake.side_effect = nudge
+    async with attempts.store() as db:
+        item, scope = await db.get(GithubWorkItem, attempts.ids[0]), await db.get(TeamGithubScope, attempts.scope)
+        scope.max_verification_retries = retries
+        await db.commit()
+        await github_verification_service._record_failed_verification_attempt(
+            db, scope, item, "a" * 40, "Checks failed.", subject="Checks", body_markdown="Checks failed.", payload={},
+            retry_status="dispatched")
+    assert seen == [("dispatched" if retries else "escalated", 1, "a" * 40)]
+    after = await attempts.rows()
+    assert after == attempts.after_decision
+    notices = ["Checks"] if retries else ["Checks", "Autonomy escalation: retry_count_exhausted"]
+    assert [mail.subject for mail in after[3]][:len(notices)] == notices
 
 
 @pytest.mark.parametrize("outcome, trust_changed", [("refused", True), ("missing", False)])
