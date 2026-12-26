@@ -7,9 +7,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import (
     factory_read_visibility, operator_audit_actor, operator_write_context,
-    require_mail_session, require_mail_session_or_operator, route_mail_session,
+    require_mail_session, route_mail_session,
 )
 from app.api.v1.factory import _dependency_reader
+from app.api.v1.read_authority import ReadIdentity, require_agent_or_user
 from app.database import get_db
 from app.models.coordination import CoordinationAssessment, CoordinationPolicy, OperatorActionContextPreparation, OwnerFollowupRequest
 from app.models.database import MailAgentSession
@@ -158,10 +159,11 @@ async def coordination_policy(scope_id: int, request: CoordinationPolicy, db: As
 @router.get("/github-scopes/{scope_id}/coordination-request")
 async def coordination_request(
     scope_id: int, request: Request, response: Response,
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    caller: ReadIdentity | None = Depends(require_agent_or_user),
     db: AsyncSession = Depends(get_db), visibility: tuple = Depends(factory_read_visibility),
 ):
     response.headers["Cache-Control"] = "no-store"
+    principal = caller if isinstance(caller, MailAgentSession) else None  # only an agent can get a token
     try:
         if principal is not None:
             await service.require_leader(db, scope_id, principal)

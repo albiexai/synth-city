@@ -4,21 +4,16 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
-from app.api.v1.router import router
 from app.cli import doctor
-from app.config import settings
-from app.database import get_db
 from app.models.database import (
     AgentTeamPreset, FactoryAuditEvent, FactoryUser, InstallationAcknowledgement, TeamDirector, TeamGithubScope,
 )
-from app.services import principal
 from app.services.installation import acknowledgements, checks, engine, layout, readiness
+from tests.auth_clients import admin, anonymous, director, emergency_key, gated_app, member
 from tests.users import test_users_api
-from tests.users.test_users_api import OPERATOR, refusal, seed_user
+from tests.users.test_users_api import refusal, seed_user
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 SCOPES = "/api/v1/agent-teams/github-scopes"
@@ -26,36 +21,39 @@ SCOPES = "/api/v1/agent-teams/github-scopes"
 user_store = test_users_api.user_store
 
 
-def acting(user_id, credential="session"):
-    return {"X-Fixture-User": str(user_id), "X-Fixture-Credential": credential}
+@pytest.fixture
+def gated(user_store):
+    with gated_app(user_store) as app:
+        yield app
+
+
+async def add_scope(store, name="Acknowledging team"):
+    async with store.begin() as db:
+        team = AgentTeamPreset(name=name)
+        db.add(team)
+        await db.flush()
+        scope = TeamGithubScope(preset_id=team.id, repo_owner="fixture", repo_name="repo", repo_path="/tmp/fixture-repo")
+        db.add(scope)
+        await db.flush()
+    return scope
 
 
 @pytest_asyncio.fixture
-async def client(user_store, monkeypatch):
-    async def fixture_user(request, db):
-        claimed = request.headers.get("X-Fixture-User")
-        user = await db.get(FactoryUser, int(claimed)) if claimed else None
-        if user and user.removed_at is None:
-            credential = request.headers.get("X-Fixture-Credential", "session")
-            return principal.Principal(user.id, user.role, credential, "api")
-        return None
+async def scope(user_store):
+    return await add_scope(user_store)
 
-    async def isolated_db():
-        async with user_store() as db:
-            try:
-                yield db
-                await db.commit()
-            except Exception:
-                await db.rollback()
-                raise
 
-    monkeypatch.setattr(settings, "operator_token", OPERATOR["X-Synth-City-Operator-Token"])
-    monkeypatch.setattr(principal, "PRINCIPAL_SOURCES", [fixture_user, principal.operator_key_source])
-    app = FastAPI()
-    app.dependency_overrides[get_db] = isolated_db
-    app.include_router(router, prefix="/api/v1")
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
-        yield http
+@pytest_asyncio.fixture
+async def scope_director(gated, user_store, scope):
+    """The caller that acknowledges: a member who directs only the scope's team."""
+    async with user_store() as db, director(gated, db, scope.preset_id) as caller:
+        yield caller
+
+
+async def director_of(store, scope):
+    async with store() as db:
+        return (await db.scalars(select(FactoryUser).join(TeamDirector, TeamDirector.user_id == FactoryUser.id)
+                                 .where(TeamDirector.preset_id == scope.preset_id))).one()
 
 
 def result(check_id, state, now, evidence=None, subject=None):
@@ -72,19 +70,6 @@ def cache_with(monkeypatch, *rows):
     monkeypatch.setattr(engine, "check_cache", cache)
 
 
-async def seed_scope(store, director_login="director"):
-    async with store.begin() as db:
-        director = await seed_user(db, director_login)
-        team = AgentTeamPreset(name="Acknowledging team", created_by_user_id=director.id)
-        db.add(team)
-        await db.flush()
-        db.add(TeamDirector(preset_id=team.id, user_id=director.id, added_by_user_id=director.id))
-        scope = TeamGithubScope(preset_id=team.id, repo_owner="fixture", repo_name="repo", repo_path="/tmp/fixture-repo")
-        db.add(scope)
-        await db.flush()
-    return director, scope
-
-
 async def warnings(store, scope_id):
     async with store() as db:
         held = await acknowledgements.load_acknowledgements(db, scope_id)
@@ -95,22 +80,23 @@ def ack_path(scope_id, code):
     return f"{SCOPES}/{scope_id}/readiness-warnings/{code}/acknowledge"
 
 
-async def test_ack_marks_acknowledged_with_evidence_and_audit(client, user_store, monkeypatch):
-    director, scope = await seed_scope(user_store)
+async def test_ack_marks_acknowledged_with_evidence_and_audit(scope, scope_director, user_store, monkeypatch):
     evidence = {"backup_id": "5", "created_at": "2026-12-01T00:00:00+00:00"}
     cache_with(monkeypatch, lambda now: result("services.backup_age", "warn", now, evidence))
-    response = await client.post(ack_path(scope.id, "services.backup_age"), headers=acting(director.id),
-                                 json={"reason": "  Backups run nightly on the host.  "})
+    response = await scope_director.post(ack_path(scope.id, "services.backup_age"),
+                                         json={"reason": "  Backups run nightly on the host.  "})
     assert response.status_code == 200
     body = response.json()
-    assert body["acknowledged"] is True and body["acknowledged_by"] == "director"
+    person = await director_of(user_store, scope)
+    assert body["acknowledged"] is True and body["acknowledged_by"] == person.github_login
     assert body["reason"] == "Backups run nightly on the host."
     async with user_store() as db:
         row = (await db.scalars(select(InstallationAcknowledgement))).one()
         events = (await db.scalars(select(FactoryAuditEvent).where(
             FactoryAuditEvent.event_kind == "installation.warning_acknowledged"))).all()
     assert row.evidence == evidence and row.fingerprint == "backup:5"
-    assert (row.actor_credential, row.actor_label, row.actor_user_id) == ("session", "director", director.id)
+    assert (row.actor_credential, row.actor_label, row.actor_user_id) == (
+        "session", person.github_login, person.id)
     assert len(events) == 1 and events[0].scope_id == scope.id
     assert events[0].after_values == {"kind": "services.backup_age", "status": "acknowledged"}
     assert events[0].sanitized_reason == "Backups run nightly on the host."
@@ -118,36 +104,37 @@ async def test_ack_marks_acknowledged_with_evidence_and_audit(client, user_store
     shown = (await warnings(user_store, scope.id))["services.backup_age"]
     assert shown["state"] == "warn"
     assert (shown["acknowledged"], shown["acknowledged_by"], shown["reason"]) == (
-        True, "director", "Backups run nightly on the host.")
+        True, person.github_login, "Backups run nightly on the host.")
 
 
 @pytest.mark.parametrize("payload", [{"reason": ""}, {"reason": "   "}, {"reason": "x" * 501}, {}])
-async def test_ack_requires_reason(client, user_store, monkeypatch, payload):
-    director, scope = await seed_scope(user_store)
+async def test_ack_requires_reason(scope, scope_director, user_store, monkeypatch, payload):
     cache_with(monkeypatch, lambda now: result("resources.disk", "warn", now))
-    response = await client.post(ack_path(scope.id, "resources.disk"), headers=acting(director.id), json=payload)
+    response = await scope_director.post(ack_path(scope.id, "resources.disk"), json=payload)
     assert response.status_code == 422
     async with user_store() as db:
         assert (await db.scalars(select(InstallationAcknowledgement))).all() == []
 
 
-async def test_ack_by_non_director_403(client, user_store, monkeypatch):
-    _director, scope = await seed_scope(user_store)
-    async with user_store.begin() as db:
-        outsider = await seed_user(db, "outsider")
-        admin = await seed_user(db, "admin", "admin")
+async def test_ack_by_non_director_403(gated, scope, user_store, monkeypatch):
     cache_with(monkeypatch, lambda now: result("resources.disk", "warn", now))
-    for user in (outsider, admin):
-        response = await client.post(ack_path(scope.id, "resources.disk"), headers=acting(user.id),
-                                     json={"reason": "Not mine to accept."})
-        assert refusal(response) == (403, "not_team_director")
+    other = await add_scope(user_store, "Another team")
+    async with (user_store() as db, member(gated, db) as outsider, director(gated, db, other.preset_id) as neighbour,
+                admin(gated, db) as factory_admin, anonymous(gated) as nobody):
+        for caller, expected in (
+            (outsider, (403, "not_team_director")), (neighbour, (403, "not_team_director")),
+            (factory_admin, (403, "not_team_director")), (nobody, (401, "signin_required")),
+        ):
+            response = await caller.post(ack_path(scope.id, "resources.disk"), json={"reason": "Not mine to accept."})
+            assert refusal(response) == expected
+    async with user_store() as db:
+        assert (await db.scalars(select(InstallationAcknowledgement))).all() == []
 
 
-async def test_ack_lapses_when_fingerprint_changes(client, user_store, monkeypatch):
-    director, scope = await seed_scope(user_store)
+async def test_ack_lapses_when_fingerprint_changes(scope, scope_director, user_store, monkeypatch):
     cache_with(monkeypatch, lambda now: result("services.backup_age", "warn", now, {"backup_id": "5"}))
-    assert (await client.post(ack_path(scope.id, "services.backup_age"), headers=acting(director.id),
-                              json={"reason": "Accepted until the next backup."})).status_code == 200
+    assert (await scope_director.post(ack_path(scope.id, "services.backup_age"),
+                                      json={"reason": "Accepted until the next backup."})).status_code == 200
     assert (await warnings(user_store, scope.id))["services.backup_age"]["acknowledged"] is True
     # A new backup is taken: the same warning state, a new backup id.
     cache_with(monkeypatch, lambda now: result("services.backup_age", "warn", now, {"backup_id": "6"}))
@@ -156,47 +143,36 @@ async def test_ack_lapses_when_fingerprint_changes(client, user_store, monkeypat
         False, None, None, None)
 
 
-async def test_an_acknowledgement_never_holds_for_another_scope(client, user_store, monkeypatch):
+async def test_an_acknowledgement_never_holds_for_another_scope(scope, scope_director, user_store, monkeypatch):
     # V2 review 1049: the same global warning with the same evidence, acknowledged in one scope only.
-    director, scope_a = await seed_scope(user_store)
-    async with user_store.begin() as db:
-        team = AgentTeamPreset(name="Second team", created_by_user_id=director.id)
-        db.add(team)
-        await db.flush()
-        db.add(TeamDirector(preset_id=team.id, user_id=director.id, added_by_user_id=director.id))
-        scope_b = TeamGithubScope(preset_id=team.id, repo_owner="fixture", repo_name="other", repo_path="/tmp/fixture-other")
-        db.add(scope_b)
-        await db.flush()
+    scope_b = await add_scope(user_store, "Second team")
     cache_with(monkeypatch, lambda now: result("services.backup_age", "warn", now, {"backup_id": "5"}))
-    assert (await client.post(ack_path(scope_a.id, "services.backup_age"), headers=acting(director.id),
-                              json={"reason": "Accepted for this repository."})).status_code == 200
-    assert (await warnings(user_store, scope_a.id))["services.backup_age"]["acknowledged"] is True
+    assert (await scope_director.post(ack_path(scope.id, "services.backup_age"),
+                                      json={"reason": "Accepted for this repository."})).status_code == 200
+    assert (await warnings(user_store, scope.id))["services.backup_age"]["acknowledged"] is True
     other = (await warnings(user_store, scope_b.id))["services.backup_age"]
     assert (other["acknowledged"], other["acknowledged_by"], other["acknowledged_at"], other["reason"]) == (
         False, None, None, None)
 
 
-async def test_the_latest_acknowledgement_wins(client, user_store, monkeypatch):
-    director, scope = await seed_scope(user_store)
+async def test_the_latest_acknowledgement_wins(scope, scope_director, user_store, monkeypatch):
     cache_with(monkeypatch, lambda now: result("resources.disk", "warn", now))
     for reason in ("First reason.", "Second reason."):
-        assert (await client.post(ack_path(scope.id, "resources.disk"), headers=acting(director.id),
-                                  json={"reason": reason})).status_code == 200
+        assert (await scope_director.post(ack_path(scope.id, "resources.disk"),
+                                          json={"reason": reason})).status_code == 200
     assert (await warnings(user_store, scope.id))["resources.disk"]["reason"] == "Second reason."
 
 
-async def test_ack_lapses_when_the_evidence_changes(client, user_store, monkeypatch):
-    director, scope = await seed_scope(user_store)
+async def test_ack_lapses_when_the_evidence_changes(scope, scope_director, user_store, monkeypatch):
     cache_with(monkeypatch, lambda now: result("resources.disk", "warn", now, {"free_percent": "9"}))
-    assert (await client.post(ack_path(scope.id, "resources.disk"), headers=acting(director.id),
-                              json={"reason": "Cleanup is scheduled."})).status_code == 200
+    assert (await scope_director.post(ack_path(scope.id, "resources.disk"),
+                                      json={"reason": "Cleanup is scheduled."})).status_code == 200
     cache_with(monkeypatch, lambda now: result("resources.disk", "warn", now, {"free_percent": "4"}))
     assert (await warnings(user_store, scope.id))["resources.disk"]["acknowledged"] is False
 
 
 @pytest.mark.parametrize(("code", "unit"), [("resources.memory", "MiB"), ("resources.disk", "GiB")])
-async def test_resource_ack_tracks_state_and_threshold(client, user_store, monkeypatch, code, unit):
-    director, scope = await seed_scope(user_store)
+async def test_resource_ack_tracks_state_and_threshold(scope, scope_director, user_store, monkeypatch, code, unit):
 
     def observe(available, threshold, state="warn"):
         cache_with(monkeypatch, lambda now: result(code, state, now, {
@@ -204,8 +180,8 @@ async def test_resource_ack_tracks_state_and_threshold(client, user_store, monke
         }))
 
     observe(2, 10)
-    assert (await client.post(ack_path(scope.id, code), headers=acting(director.id),
-                              json={"reason": "Resource cleanup is scheduled."})).status_code == 200
+    assert (await scope_director.post(ack_path(scope.id, code),
+                                      json={"reason": "Resource cleanup is scheduled."})).status_code == 200
     observe(4, 10)
     assert (await warnings(user_store, scope.id))[code]["acknowledged"] is True
 
@@ -217,8 +193,8 @@ async def test_resource_ack_tracks_state_and_threshold(client, user_store, monke
 
 @pytest.mark.parametrize(("code", "unit"), [("resources.memory", "MiB"), ("resources.disk", "GiB")])
 @pytest.mark.parametrize("valid", [True, False], ids=["legacy", "inconsistent-fingerprint"])
-async def test_resource_ack_recognizes_valid_legacy_fingerprint(client, user_store, monkeypatch, code, unit, valid):
-    director, scope = await seed_scope(user_store)
+async def test_resource_ack_recognizes_valid_legacy_fingerprint(
+        scope, scope_director, user_store, monkeypatch, code, unit, valid):
 
     def observe(available, threshold):
         cache_with(monkeypatch, lambda now: result(code, "warn", now, {
@@ -228,8 +204,8 @@ async def test_resource_ack_recognizes_valid_legacy_fingerprint(client, user_sto
     observe(2, 10)
     with monkeypatch.context() as legacy:
         legacy.setattr(acknowledgements, "current_fingerprint", acknowledgements.default_fingerprint)
-        assert (await client.post(ack_path(scope.id, code), headers=acting(director.id),
-                                  json={"reason": "Resource cleanup is scheduled."})).status_code == 200
+        assert (await scope_director.post(ack_path(scope.id, code),
+                                          json={"reason": "Resource cleanup is scheduled."})).status_code == 200
     async with user_store.begin() as db:
         stored = (await db.scalars(select(InstallationAcknowledgement))).one()
         if not valid:
@@ -245,25 +221,25 @@ async def test_resource_ack_recognizes_valid_legacy_fingerprint(client, user_sto
         assert (stored.fingerprint, stored.evidence) == (saved_fingerprint, saved_evidence)
 
 
-async def test_ack_unknown_code_scope_and_key(client, user_store, monkeypatch):
-    director, scope = await seed_scope(user_store)
+async def test_ack_unknown_code_and_scope(gated, scope, scope_director, user_store, monkeypatch):
     cache_with(monkeypatch)
     for code in ("scope.ready_label", "not.a.check"):
-        response = await client.post(ack_path(scope.id, code), headers=acting(director.id), json={"reason": "No."})
+        response = await scope_director.post(ack_path(scope.id, code), json={"reason": "No."})
         assert refusal(response) == (422, "readiness_warning_unknown")
-    missing = await client.post(ack_path(scope.id + 99, "resources.disk"), headers=OPERATOR, json={"reason": "No."})
-    assert missing.status_code == 404
-    monkeypatch.setattr(settings, "operator_token", None)
-    keyless = await client.post(ack_path(scope.id, "resources.disk"), json={"reason": "No."})
-    assert refusal(keyless) == (503, "operator_token_unconfigured")
+    # An unknown scope has no team, so only an admin gets as far as the handler's 404.
+    unknown_scope = ack_path(scope.id + 99, "resources.disk")
+    assert refusal(await scope_director.post(unknown_scope, json={"reason": "No."})) == (403, "not_team_director")
+    async with user_store() as db, admin(gated, db) as factory_admin:
+        missing = await factory_admin.post(unknown_scope, json={"reason": "No."})
+        assert refusal(missing) == (404, "GitHub scope not found")
 
 
-async def test_absent_check_stays_unknown_and_lapses_when_a_result_arrives(client, user_store, monkeypatch):
-    director, scope = await seed_scope(user_store)
+async def test_absent_check_stays_unknown_and_lapses_when_a_result_arrives(
+        scope, scope_director, user_store, monkeypatch):
     cache_with(monkeypatch)  # no result for the scope's Supervisor binding
     before = readiness.cached_readiness(scope.id)
-    assert (await client.post(ack_path(scope.id, "scope.supervisor_bound"), headers=acting(director.id),
-                              json={"reason": "Supervisor is bound next week."})).status_code == 200
+    assert (await scope_director.post(ack_path(scope.id, "scope.supervisor_bound"),
+                                      json={"reason": "Supervisor is bound next week."})).status_code == 200
     async with user_store() as db:
         held = await acknowledgements.load_acknowledgements(db, scope.id)
     after = readiness.cached_readiness(scope.id, acknowledgements=held)
@@ -277,11 +253,10 @@ async def test_absent_check_stays_unknown_and_lapses_when_a_result_arrives(clien
     assert (arrived["state"], arrived["acknowledged"]) == ("warn", False)
 
 
-async def test_unknown_check_is_never_a_known_result(client, user_store, monkeypatch):
-    director, scope = await seed_scope(user_store)
+async def test_unknown_check_is_never_a_known_result(scope, scope_director, user_store, monkeypatch):
     cache_with(monkeypatch, lambda now: result("resources.memory", "unknown", now, {"threshold_MiB": "10"}))
-    assert (await client.post(ack_path(scope.id, "resources.memory"), headers=acting(director.id),
-                              json={"reason": "Probe is flaky."})).status_code == 200
+    assert (await scope_director.post(ack_path(scope.id, "resources.memory"),
+                                      json={"reason": "Probe is flaky."})).status_code == 200
     entry = (await warnings(user_store, scope.id))["resources.memory"]
     assert (entry["state"], entry["acknowledged"]) == ("unknown", True)
     now = datetime.now(UTC)
@@ -292,12 +267,12 @@ async def test_unknown_check_is_never_a_known_result(client, user_store, monkeyp
     assert (await warnings(user_store, scope.id))["resources.memory"]["acknowledged"] is False
 
 
-async def test_an_unknown_backup_check_never_holds_for_a_known_backup_warning(client, user_store, monkeypatch):
+async def test_an_unknown_backup_check_never_holds_for_a_known_backup_warning(
+        scope, scope_director, user_store, monkeypatch):
     # The backup check's own fingerprint ignores the state; an unknown result must still never match a known one.
-    director, scope = await seed_scope(user_store)
     cache_with(monkeypatch, lambda now: result("services.backup_age", "unknown", now))
-    assert (await client.post(ack_path(scope.id, "services.backup_age"), headers=acting(director.id),
-                              json={"reason": "History unreadable for now."})).status_code == 200
+    assert (await scope_director.post(ack_path(scope.id, "services.backup_age"),
+                                      json={"reason": "History unreadable for now."})).status_code == 200
     cache_with(monkeypatch, lambda now: result("services.backup_age", "warn", now))  # "No backup is recorded"
     assert (await warnings(user_store, scope.id))["services.backup_age"]["acknowledged"] is False
 
@@ -331,15 +306,13 @@ async def doctor_warnings(store, monkeypatch, tmp_path, scope_id, row):
 
 
 async def test_a_credential_in_a_reason_is_never_stored_returned_audited_or_shown(
-        client, user_store, monkeypatch, tmp_path):
+        scope, scope_director, user_store, monkeypatch, tmp_path):
     # V1 review 1057: the reason is validated as typed, then redacted before it is stored, returned or audited.
-    director, scope = await seed_scope(user_store)
     marker, typed = fake_credential_reason()
     now = datetime.now(UTC)
     row = result("resources.disk", "warn", now)
     cache_with(monkeypatch, row)
-    response = await client.post(ack_path(scope.id, "resources.disk"), headers=acting(director.id),
-                                 json={"reason": typed})
+    response = await scope_director.post(ack_path(scope.id, "resources.disk"), json={"reason": typed})
     assert response.status_code == 200
     async with user_store() as db:
         stored = (await db.scalars(select(InstallationAcknowledgement))).one().reason
@@ -352,9 +325,8 @@ async def test_a_credential_in_a_reason_is_never_stored_returned_audited_or_show
         assert "[redacted]" in text and text.startswith("Accepted after rotation;")
 
 
-async def test_a_stored_raw_reason_is_redacted_when_shown(client, user_store, monkeypatch, tmp_path):
+async def test_a_stored_raw_reason_is_redacted_when_shown(scope, user_store, monkeypatch, tmp_path):
     # A row written another way (or before the write path redacted) still never shows the credential.
-    _director, scope = await seed_scope(user_store)
     marker, typed = fake_credential_reason()
     now = datetime.now(UTC)
     row = result("resources.disk", "warn", now)
@@ -371,35 +343,33 @@ async def test_a_stored_raw_reason_is_redacted_when_shown(client, user_store, mo
         assert marker not in entry["reason"] and "[redacted]" in entry["reason"]
 
 
-async def test_a_deleted_or_removed_actor_is_never_shown_as_the_emergency_key(client, user_store, monkeypatch):
-    director, scope = await seed_scope(user_store)
+async def test_a_deleted_or_removed_actor_is_never_shown_as_the_emergency_key(
+        scope, scope_director, user_store, monkeypatch):
     cache_with(monkeypatch, lambda now: result("resources.disk", "warn", now))
-    assert (await client.post(ack_path(scope.id, "resources.disk"), headers=acting(director.id),
-                              json={"reason": "Accepted."})).status_code == 200
+    assert (await scope_director.post(ack_path(scope.id, "resources.disk"),
+                                      json={"reason": "Accepted."})).status_code == 200
+    person = await director_of(user_store, scope)
     async with user_store.begin() as db:
-        (await db.get(FactoryUser, director.id)).removed_at = datetime.now(UTC).replace(tzinfo=None)
-    assert (await warnings(user_store, scope.id))["resources.disk"]["acknowledged_by"] == "director"
+        (await db.get(FactoryUser, person.id)).removed_at = datetime.now(UTC).replace(tzinfo=None)
+    assert (await warnings(user_store, scope.id))["resources.disk"]["acknowledged_by"] == person.github_login
     async with user_store.begin() as db:
-        await db.delete(await db.get(TeamDirector, (scope.preset_id, director.id)))
-        await db.execute(TeamGithubScope.__table__.update().values(preset_id=scope.preset_id))
-        preset = await db.get(AgentTeamPreset, scope.preset_id)
-        preset.created_by_user_id = None
+        await db.delete(await db.get(TeamDirector, (scope.preset_id, person.id)))
         await db.flush()
-        await db.delete(await db.get(FactoryUser, director.id))
+        await db.delete(await db.get(FactoryUser, person.id))
     async with user_store() as db:
         row = (await db.scalars(select(InstallationAcknowledgement))).one()
     assert row.actor_user_id is None
     shown = (await warnings(user_store, scope.id))["resources.disk"]
-    assert shown["acknowledged_by"] == "director"
+    assert shown["acknowledged_by"] == person.github_login
     assert shown["acknowledged_by"] != acknowledgements.EMERGENCY_KEY_LABEL
 
 
-async def test_an_emergency_key_acknowledgement_is_shown_as_the_emergency_key(client, user_store, monkeypatch):
-    _director, scope = await seed_scope(user_store)
+async def test_an_emergency_key_acknowledgement_is_shown_as_the_emergency_key(gated, scope, user_store, monkeypatch):
     async with user_store.begin() as db:
         bootstrap = await seed_user(db, "bootstrap-admin", "admin", bootstrap=True)
     cache_with(monkeypatch, lambda now: result("resources.disk", "warn", now))
-    response = await client.post(ack_path(scope.id, "resources.disk"), headers=OPERATOR, json={"reason": "Accepted."})
+    async with emergency_key(gated) as caller:
+        response = await caller.post(ack_path(scope.id, "resources.disk"), json={"reason": "Accepted."})
     assert response.status_code == 200
     assert response.json()["acknowledged_by"] == acknowledgements.EMERGENCY_KEY_LABEL
     async with user_store() as db:
@@ -410,11 +380,10 @@ async def test_an_emergency_key_acknowledgement_is_shown_as_the_emergency_key(cl
     assert shown["acknowledged_by"] == acknowledgements.EMERGENCY_KEY_LABEL
 
 
-async def test_deleting_a_scope_with_acknowledgements_succeeds(client, user_store, monkeypatch):
-    director, scope = await seed_scope(user_store)
+async def test_deleting_a_scope_with_acknowledgements_succeeds(scope, scope_director, user_store, monkeypatch):
     cache_with(monkeypatch, lambda now: result("resources.disk", "warn", now))
-    assert (await client.post(ack_path(scope.id, "resources.disk"), headers=acting(director.id),
-                              json={"reason": "Accepted."})).status_code == 200
+    assert (await scope_director.post(ack_path(scope.id, "resources.disk"),
+                                      json={"reason": "Accepted."})).status_code == 200
     async with user_store.begin() as db:
         await db.delete(await db.get(TeamGithubScope, scope.id))
     async with user_store() as db:

@@ -12,6 +12,7 @@ import pytest_asyncio
 from fastapi import Response, routing
 from fastapi.routing import APIRoute
 from httpx import ASGITransport, AsyncClient, MockTransport
+from jsonschema import Draft202012Validator
 from starlette.routing import Route
 
 from app import database
@@ -24,7 +25,7 @@ from app.api.v1.route_authority import ROUTE_AUTHORITY, iter_route_contexts
 from app.config import settings
 from app.main import app
 from app.models.database import (
-    AgentTeamPreset, FactoryAuditEvent, FactoryUser, GithubApprovalRequest, GithubWorkItem, GithubWorkspace, MailAgentSession,
+    AgentPaneBinding, AgentTeamPreset, FactoryAuditEvent, FactoryUser, GithubApprovalRequest, GithubWorkItem, GithubWorkspace, MailAgentSession,
     MailExternalActor, MailMessage, MailTeamMember, SigninAttempt, TeamDirector,
 )
 from app.services import agent_mail_install_service, github_device_signin, github_signin
@@ -33,9 +34,11 @@ from app.services.bridge_terminal_tokens import ActorTicketPrincipal, MailTicket
 from app.services.codex_config_service import CodexConfigService
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.github_client import GithubUserProfile, github_client
+from app.services.github_coordination_service import github_coordination_service
 from app.services.providers import launch_options
 from app.services.user_sessions import create_session
 from sqlalchemy import delete, select
+from tests.agent_teams.test_github_coordination import _make_team
 from tests.agent_teams.test_terminal_revision_reconciliation import seed
 from tests.auth_clients import agent
 from tests.factory.test_factory_context_keys import add_team, record
@@ -398,6 +401,108 @@ async def test_member_revisions_redact_command_details(read_client, user_store, 
         (full_terminal,) = response.json()["revisions"]
         assert len(full_terminal["context_sha256"]) == 64
         assert "details_redacted" not in full_terminal
+
+
+FULL_ROW, SHORT_ROW = "GithubApprovalRequestResponse", "RedactedGithubApprovalRequestResponse"
+
+
+def documented_rows(row) -> list[str]:
+    """The approval rows of the OpenAPI document that this real row fits."""
+    components = app.openapi()["components"]
+    return [name for name in (FULL_ROW, SHORT_ROW) if Draft202012Validator(
+        {"$ref": f"#/components/schemas/{name}", "components": components}).is_valid(row)]
+
+
+def test_the_document_names_both_rows_of_the_approval_history():
+    """A field that is added to one row needs a decision about the other. (#3255)"""
+    document = app.openapi()
+    path = f"{API}/agent-teams/github-work-items/{{item_id}}/approval-requests"
+    answer, cancelled = (
+        document["paths"][route][method]["responses"]["200"]["content"]["application/json"]["schema"]
+        for route, method in ((path, "get"), (path + "/{request_id}/cancel", "post")))
+    full, short = ({"$ref": f"#/components/schemas/{name}"} for name in (FULL_ROW, SHORT_ROW))
+    assert answer["anyOf"] == [{"type": "array", "items": full}, {"type": "array", "items": short}]
+    assert cancelled == full
+    full, short = (document["components"]["schemas"][name] for name in (FULL_ROW, SHORT_ROW))
+    assert short["properties"].keys() ^ full["properties"].keys() == {"dispatch_nonce", "reason", "details_redacted"}
+    assert short["properties"]["details_redacted"]["const"] is True
+    assert set(short["required"]) == set(full["required"]) - {"dispatch_nonce"} | {"details_redacted"}
+
+
+@pytest.mark.asyncio
+async def test_approval_history_for_each_caller_of_the_read_gate(read_client, user_store, mail_headers):
+    """A person gets no nonce and no free text. An agent cannot tell another team's item from none. (#3250)"""
+    async with user_store() as db:
+        scope, item, revision, _ = await seed(db)
+        db.add(GithubApprovalRequest(
+            work_item_id=item.id, request_kind="initial_plan", approval_round=1, dispatch_nonce="synthetic-nonce",
+            owner_member_id=revision.owner_member_id, leader_member_id=revision.owner_member_id,
+            request_fingerprint="synthetic-fingerprint", status="rejected", reason="synthetic-reason",
+        ))
+        slot_id = await seed_slot(db, scope.preset_id)
+        await db.commit()
+    _, _, member = await issue_session(user_store, "member")
+    _, _, admin = await issue_session(user_store, "admin", role="admin")
+    url, missing = (f"{API}/agent-teams/github-work-items/{number}/approval-requests" for number in (item.id, 999))
+    short_rows = []
+
+    for headers in (member, admin):
+        response = await read_client.get(url, headers=headers)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        (row,) = response.json()
+        assert {"dispatch_nonce", "reason"}.isdisjoint(row) and row["details_redacted"] is True
+        assert (row["status"], row["request_delivery_status"]) == ("rejected", "not_pending")
+        assert documented_rows(row) == [SHORT_ROW]
+        short_rows.append(row)
+        assert refusal(await read_client.get(missing, headers=headers)) == (404, "work_item_not_found")
+
+    async with user_store() as db, agent(app, db, slot_id=slot_id) as teammate:
+        for response in (await teammate.get(url), await read_client.get(url, headers=OPERATOR)):
+            assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+            (row,) = response.json()
+            assert (row["dispatch_nonce"], row["reason"]) == ("synthetic-nonce", "synthetic-reason")
+            assert "details_redacted" not in row
+            assert documented_rows(row) == [FULL_ROW]
+            shared = {name: value for name, value in row.items() if name not in ("dispatch_nonce", "reason")}
+            assert short_rows == [shared | {"details_redacted": True}] * 2  # the times too, with their Z
+
+    assert refusal(await read_client.get(url)) == (401, "signin_required")
+    for path in (url, missing):
+        assert refusal(await read_client.get(path, headers=mail_headers)) == (403, "not_team_member")
+
+
+@pytest.mark.asyncio
+async def test_coordination_request_gives_its_token_to_the_leader_alone(read_client, user_store, monkeypatch):
+    """Every signed-in person reads the request. Of the agents only the current Leader does. (#3250)"""
+    await add_team(user_store, 98, "Other team")
+    async with user_store() as db:
+        team = await _make_team(db, monkeypatch)
+        await github_coordination_service.reconcile(db, team.scope_id, team.client)
+        db.add(AgentPaneBinding(preset_id=team.preset.id, slot_id=team.leader.team_slot_id,
+                                pane_pid=team.leader.bound_pane_pid, pane_proc_start=team.leader.bound_pane_proc_start))
+        other_slot = await seed_slot(db, 98)
+        await db.commit()
+    monkeypatch.setattr("app.services.github_coordination_service.github_client", team.client)
+    _, _, member = await issue_session(user_store, "member")
+    _, _, admin = await issue_session(user_store, "admin", role="admin")
+    leader = {"X-Synth-City-Session-Token": "fixture-session-token"}
+    url, missing = (f"{API}/agent-teams/github-scopes/{number}/coordination-request" for number in (team.scope_id, 999))
+
+    for headers, has_token in ((leader, True), (member, False), (admin, False), (OPERATOR, False)):
+        response = await read_client.get(url, headers=headers)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert [seen["issue_number"] for seen in response.json()["observations"]] == [7, 8]
+        assert ("snapshot_token" in response.json(), "token" in response.text) == (has_token, has_token)
+
+    assert refusal(await read_client.get(url)) == (401, "signin_required")
+    async with user_store() as db, agent(app, db, slot_id=team.item.owner_slot_id) as teammate:
+        for autonomy in (True, False):  # with autonomy off no token exists, and the read is still the Leader's
+            (await db.get(AgentTeamPreset, team.preset.id)).autonomy_enabled = autonomy
+            await db.commit()
+            assert refusal(await teammate.get(url)) == (403, "current_leader_required")
+    async with user_store() as db, agent(app, db, slot_id=other_slot) as outsider:
+        for path in (url, missing):
+            assert refusal(await outsider.get(path)) == (403, "not_team_member")
 
 
 @pytest.mark.asyncio
@@ -791,7 +896,7 @@ async def test_bound_actor_attachment_ticket_retains_actor_and_team(read_client,
 @pytest.mark.asyncio
 async def test_actor_reads_limited_to_own_team(read_client, user_store, mail_headers):
     token = "synthetic-actor-read-key"
-    await add_team(user_store, 1, "Actor team")
+    await add_team(user_store, 1, "Actor team", scope=(11, "fixture", "own"))
     await add_team(user_store, 2, "Other team")
     async with user_store.begin() as db:
         actor = MailExternalActor(actor_key="read-actor", display_name="Read actor",
@@ -800,6 +905,11 @@ async def test_actor_reads_limited_to_own_team(read_client, user_store, mail_hea
         await db.flush()
         team = await db.get(AgentTeamPreset, 1)
         team.supervisor_actor_id = actor.id
+        item = GithubWorkItem(scope_id=11, issue_number=1, issue_title="Fixture", issue_url="fixture",
+                              github_updated_at=datetime(2026, 1, 1))
+        db.add(item)
+        await db.flush()
+        item_id = item.id
 
     base = f"{API}/agent-teams/presets"
     bearer = {"Authorization": f"Bearer {token}"}
@@ -809,6 +919,9 @@ async def test_actor_reads_limited_to_own_team(read_client, user_store, mail_hea
     assert refusal(await read_client.get(other, headers=bearer)) == (403, "not_team_member")
     assert refusal(await read_client.get(own, headers=bearer | mail_headers)) == (403, "not_team_member")
     assert [team["id"] for team in (await read_client.get(base, headers=bearer)).json()["presets"]] == [1]
+    for path in (f"github-work-items/{item_id}/approval-requests", "github-scopes/11/coordination-request"):
+        response = await read_client.get(f"{API}/agent-teams/{path}", headers=bearer)
+        assert refusal(response) == (401, "signin_required")  # not for an actor, also on its own team
     _, _, member = await issue_session(user_store, "actor-test-user")
     assert (await read_client.get(other, headers=member)).status_code == 200
 

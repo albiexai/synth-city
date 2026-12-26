@@ -36,7 +36,8 @@ from app.api.v1.deps import (
 )
 from app.api.v1.factory import _dependency_reader
 from app.api.v1.read_authority import (
-    ActorReadIdentity, ReadIdentity, read_identity, read_team_scope, require_user_or_legacy_operator,
+    ActorReadIdentity, ReadIdentity, read_identity, read_team_scope, require_agent_or_user,
+    require_user_or_legacy_operator,
 )
 from app.config import settings
 from app.database import get_db
@@ -112,6 +113,7 @@ from app.models.schemas import (
     GithubWorkspaceReadinessResponse,
     GithubWorkspaceResponse,
     MailMessageCreate,
+    RedactedGithubApprovalRequestResponse,
     TeamGithubScopeCreate,
     TeamGithubContinuationPolicyUpdate,
     TeamGithubScopeListResponse,
@@ -1974,14 +1976,14 @@ async def _observe_committed_request_notice(
 
 @router.get(
     "/github-work-items/{item_id}/approval-requests",
-    response_model=list[GithubApprovalRequestResponse],
+    response_model=list[GithubApprovalRequestResponse] | list[RedactedGithubApprovalRequestResponse],
 )
 async def list_github_work_item_initial_approvals(
     item_id: int,
     response: Response,
     limit: int = Query(default=50, ge=1, le=200),
     before_id: int | None = Query(default=None, gt=0),
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    caller: ReadIdentity | None = Depends(require_agent_or_user),
     db: AsyncSession = Depends(get_db),
 ):
     item = await db.get(GithubWorkItem, item_id)
@@ -1990,7 +1992,7 @@ async def list_github_work_item_initial_approvals(
     scope = await db.get(TeamGithubScope, item.scope_id)
     if scope is None:
         raise HTTPException(status_code=404, detail="scope_not_found")
-    if principal is not None and principal.team_preset_id != scope.preset_id:
+    if isinstance(caller, MailAgentSession) and caller.team_preset_id != scope.preset_id:
         raise HTTPException(status_code=403, detail="not_team_member")
     query = select(GithubApprovalRequest).where(
         GithubApprovalRequest.work_item_id == item_id,
@@ -2002,7 +2004,11 @@ async def list_github_work_item_initial_approvals(
         await db.execute(query.order_by(GithubApprovalRequest.id.desc()).limit(limit))
     ).scalars().all()
     response.headers["Cache-Control"] = "no-store"
-    return [_approval_authority_response(approval) for approval in approvals]
+    history = [_approval_authority_response(approval) for approval in approvals]
+    if isinstance(caller, (Principal, ActorReadIdentity)):
+        # The nonce proves the current attempt, and the reason is free text. Both are for agents and the operator key.
+        return [RedactedGithubApprovalRequestResponse(**row.model_dump(), details_redacted=True) for row in history]
+    return history
 
 
 async def _scope_revision_read_identity(
