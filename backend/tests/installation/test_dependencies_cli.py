@@ -458,6 +458,29 @@ async def test_settings_that_change_meanwhile_are_never_safe(team, back, tmp_pat
     assert await back() == (1, {1: "held"}), back.problems
 
 
+@pytest.mark.parametrize("written", [False, True])
+@pytest.mark.asyncio
+async def test_idle_database_counts_only_while_it_stays_the_same(team, back, tmp_path, monkeypatch, written):  # noqa: F811
+    """The writer closes between the last two looks: its commit moves from the write-ahead log to the file."""
+    await back.set_state("paused")
+    await team.store.kw["bind"].dispose()
+    before = {file.name: file.read_bytes() for file in tmp_path.glob("names.db*")}
+    writer, real, looks = sqlite3.connect(tmp_path / "names.db", check_same_thread=False), cli._file_state, []
+
+    def file_state(database):
+        looks.append(real(database))
+        if len(looks) == 2:
+            writer.close()
+        return looks[-1]
+
+    monkeypatch.setattr(cli, "_file_state", file_state)
+    team.github.during[ISSUES] = AsyncMock(side_effect=lambda: written and writer.executescript(
+        "UPDATE team_github_scopes SET dispatch_label = 'new-ready'"))
+    assert (await back())[0] == (2 if written else 0), back.problems
+    writer.close()
+    assert ({file.name: file.read_bytes() for file in tmp_path.glob("names.db*")} == before) != written
+
+
 @pytest.mark.parametrize("change", ["made", "queued again"])
 @pytest.mark.asyncio
 async def test_item_that_the_poll_changes_meanwhile_is_never_safe(team, back, change):  # noqa: F811
