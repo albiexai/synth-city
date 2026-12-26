@@ -123,9 +123,10 @@ def _unlabelled(
                if decision.issue not in worked and is_ready(key)]
     for item in items:
         key = item.scope_id, item.issue_number
-        # Not every item is in a reading. A poll withdraws one without the label, but only before its first brief.
-        if (item.dispatch_status == "pending" or _is_marked(item)) and (
-                is_ready(key) or key not in labels and item.first_brief_at is None):
+        queued = item.dispatch_status == "pending"
+        # Not every item is in a reading. A poll withdraws one without the label, but not a started or a stopped one.
+        if (queued or _is_marked(item)) and (
+                is_ready(key) or key not in labels and queued and item.first_brief_at is None):
             waiting += filter(None, [_stored(scopes, item)])
     waits = defaultdict(set)
     for each in waiting:
