@@ -1,8 +1,9 @@
 # v4.7 upgrade trial (SI-B1)
 
-Issue: #2650. Date of part 1: 2026-12-26. Controller: v4.6.1, then `release/v4.7` at `bd841a5a`.
+Issue: #2650. Date: 2026-12-26, part 2 from 22:45 to 23:36 UTC. Controller: v4.6.1, then `release/v4.7` at `bd841a5a`
+(part 1) and `5f4c89dd` (part 2).
 
-**State: part 1 is done except the boxes for a second person and for the complete GitHub settings. Part 2 is open.**
+**State: both parts are done. The defects that were found are listed below.**
 
 ## The copy
 
@@ -30,8 +31,8 @@ Issue: #2650. Date of part 1: 2026-12-26. Controller: v4.6.1, then `release/v4.7
 | Mail from the browser | **Pass.** The Leader was woken and answered in 8 seconds. The answer is there after reopening |
 | `--end-all` with an open terminal | **Pass.** The terminal closed after 0.1 seconds, and the page asked for a login |
 | Half of the GitHub settings | **Pass.** GitHub sign-in is not offered, and the link sign-in still works |
-| Second person in a second tab | **Open** |
-| Complete GitHub settings, second person signs in | **Open** |
+| Second person in a second tab | **Pass.** The first tab loaded again as the second person, and its terminal closed at once. A sign-out in the second tab closed the terminal after 0.2 seconds, and the first tab showed the sign-in page |
+| Complete GitHub settings, second person signs in | **Pass.** The first administrator was recognised as the same user. The second person was added on the Users page first, then signed in as a member |
 | Back to v4.6.1 and up again | **Pass.** Same number of teams, slots, items and messages each time; the integrity check is clean |
 
 **Local or remote.** The link sign-in is offered on `localhost` and through a local tunnel port. It is refused for a public
@@ -52,7 +53,35 @@ is offered on the same computer, and refused from another address, also with a f
 
 ## Part 2: a factory with GitHub sign-in on
 
-**Open.**
+All five settings were there, the operator key included, for v4.7 and for v4.6.1. v4.6.1 answered `signin_enabled: true`,
+and a request without a credential got 401.
+
+Each credential was shown in four forms: as it is, with its stored prefix in front (`local:` or `browser:`), as the whole
+stored form, and as the digest alone.
+
+| Credential | v4.7 | v4.6.1, without `--end-all` | v4.6.1, after `--end-all` |
+| --- | --- | --- | --- |
+| Local session of the administrator | Accepted | Refused | Refused |
+| Browser Mail token, before its rotation | Refused | Refused | Refused |
+| Browser Mail token, rotated | Accepted | Refused | Refused |
+| Second person: signed-out, revoked and expired session, and the Mail token of each | Refused | Refused | Refused |
+| For comparison: a live GitHub session of the administrator | Accepted | **Accepted**, as intended | Refused |
+| For comparison: the browser Mail token of that session | Accepted | Refused | Refused |
+
+"Accepted" is only for the credential as it is. The three other forms were refused each time.
+
+| Box | Result |
+| --- | --- |
+| Up again after the way back without `--end-all` | **Pass.** The check gave READY. The live sessions work again, and the ended ones stay refused |
+| The second person's Mail | **Pass.** A message that the second person had sent before the way back was still there, with the Leader's answer, also after loading the page again. They were still signed in |
+| Data | **Pass.** The same number of teams, items, messages, users and sessions each time; the database check is clean |
+
+**How the credentials were made.** The test sessions came from the application's own `create_session`, not from a browser.
+The Mail tokens, the sign-out and the revocation went through the API. The expired session got an end in the past by a
+change in the copy's database. The sign-ins with GitHub, the second tab and the second person's Mail were done by people
+in a browser. The sign-out with an open terminal was repeated by a script, because no terminal was open the first time.
+
+`--end-all` ended the first administrator's sessions. The session of the second person is not in its scope.
 
 ## Defects
 
@@ -62,6 +91,7 @@ is offered on the same computer, and refused from another address, also with a f
 | #3192 | A wake inside the 30-second cooldown is lost, and the agent waits without end | No |
 | #3193 | The upgrade check stays blocked by an old escalated item of a closed issue | Yes, the check is new |
 | #3195 | Two pages send the user to the operator key although it is not needed | Yes |
+| #3268 | A button that is held back looks active, and a click says nothing | No |
 
 ## Notes for the upgrade guide (SI-D7)
 
