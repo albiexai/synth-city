@@ -166,17 +166,33 @@ func (p *campaignPanel) shownChain() (chain *factory.Chain, unchosen bool) {
 	if len(p.chains) == 1 {
 		return &p.chains[0], false
 	}
-	if list := p.focused(); list >= 0 {
-		rows := p.issueRows(list)
-		repo := rows[p.sel.marks[list].find(rows)].repo
-		for i, c := range p.chains {
-			// A Needs you row names the scope, the other rows name the repository.
-			if repo == strconv.FormatInt(c.Scope, 10) || strings.EqualFold(repo, c.Repository) {
+	// A chain that has the focus stays on its repository.
+	if p.sel.pinned && p.sel.list == listChain {
+		if i := p.chainOf(p.sel.marks[listChain].repo); i >= 0 && longChain(p.chains[i]) {
+			return &p.chains[i], false
+		}
+	}
+	// Else it follows the selected row of the other lists.
+	for _, list := range []int{p.sel.list, listNeeds, listUnder, listNext} {
+		if list == listChain {
+			continue
+		}
+		if rows := p.issueRows(list); len(rows) > 0 {
+			if i := p.chainOf(rows[p.sel.marks[list].find(rows)].repo); i >= 0 {
 				return &p.chains[i], false
 			}
+			break
 		}
 	}
 	return nil, slices.ContainsFunc(p.chains, longChain)
+}
+
+// chainOf is the place of the chain of a row's repository, or -1. A Needs you
+// row names the scope, the other rows name the repository.
+func (p *campaignPanel) chainOf(repo string) int {
+	return slices.IndexFunc(p.chains, func(c factory.Chain) bool {
+		return repo == strconv.FormatInt(c.Scope, 10) || strings.EqualFold(repo, c.Repository)
+	})
 }
 
 // inRow words the chain for the finish line. It is empty for a chain that cannot
@@ -226,7 +242,12 @@ func chainPane(s screen, p ink, width, room int) []string {
 	}
 	// The frame, the notes, the rows and the line that says how many more there are.
 	room = min(room, len(notes)+chainRows+3)
-	return listPane(p, "Longest chain left", notes, items, len(items), width, room, -1)
+	selected := panel.selectedItem(listChain)
+	// The selected row is worth more than the notes.
+	if selected >= 0 && len(notes) > room-3 {
+		notes = nil
+	}
+	return listPane(p, "Longest chain left", notes, items, len(items), width, room, selected)
 }
 
 // campaignProgressBody is the content of the Progress pane, width cells wide.
@@ -596,6 +617,12 @@ func keptRows(panel *campaignPanel, wide bool) int {
 			keep++ // an item has two lines
 		}
 	case listNext:
+	case listChain:
+		failed = panel.chainErr
+		keep++ // the count of issues
+		if len(panel.chains) > 1 {
+			keep++ // the repository
+		}
 	default:
 		return 0 // Needs you is first, so it has its room
 	}
@@ -615,10 +642,22 @@ func campaignLists(s screen, p ink, width, room int) []string {
 	chain := func(w, r int) []string { return chainPane(s, p, w, r) }
 	oneColumn := !wide || (row.ID == 0 && row.Delivered == nil) ||
 		(row.Next == nil && len(row.NotStarted) == 0 && chain(width, room) == nil)
-	if keep := keptRows(s.campaigns, wide); keep > 0 && oneColumn && s.campaigns.focused() == listNext {
-		under = func(w, r int) []string { return underWayPane(s, p, wide, w, r-keep) }
-	}
 	next := func(w, r int) []string { return nextPane(s, p, w, r) }
+	// The panes before the focused list leave room for it.
+	if keep := keptRows(s.campaigns, wide); keep > 0 {
+		leave := func(pane func(int, int) []string) func(int, int) []string {
+			return func(w, r int) []string { return pane(w, r-keep) }
+		}
+		switch list := s.campaigns.focused(); {
+		case list == listNext && oneColumn:
+			under = leave(under)
+		case list == listChain:
+			next = leave(next)
+			if oneColumn {
+				under = leave(under)
+			}
+		}
+	}
 	done := func(w, r int) []string { return deliveredPane(s, p, w, r) }
 	todo := func(w, r int) []string { return notStartedPane(s, p, w, r) }
 	if oneColumn {

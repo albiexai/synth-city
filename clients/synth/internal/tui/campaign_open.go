@@ -56,13 +56,14 @@ func (m *model) openRow(key string, now time.Time) tea.Cmd {
 		return nil
 	}
 	rows := p.issueRows(list)
-	at := rows[p.sel.marks[list].find(rows)].item
+	row := rows[p.markAt(list, rows)]
+	at := row.item
 	client, team := m.client, p.current().Team.ID
 	switch list {
 	case listUnder:
 		return m.openWork(key, p.work[at], p.workRead, now)
-	case listNext:
-		q := p.current().Next[at]
+	case listNext, listChain:
+		q := factory.QueuedIssue{Repository: row.repo, Number: row.issue}
 		owner, repo, _ := strings.Cut(q.Repository, "/")
 		switch {
 		case !githubissue.ValidRef(owner, repo, q.Number):
@@ -85,7 +86,7 @@ func (m *model) openRow(key string, now time.Time) tea.Cmd {
 	return m.findRow(key, func(ctx context.Context) (factory.Work, string) { return neededIssue(ctx, client, team, r) })
 }
 
-// queuedWork finds the work item of a Next row, which names no work item. Only
+// queuedWork finds the work item of a Next or chain row, which names none. Only
 // one item of this team and repository can be it.
 func queuedWork(ctx context.Context, client reader, team int64, q factory.QueuedIssue) (factory.Work, string) {
 	matches, err := client.SearchIssue(ctx, factory.Query{Team: team}, q.Number)
