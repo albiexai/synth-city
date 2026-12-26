@@ -16,6 +16,7 @@ from app.models.database import (
 )
 from app.services import factory_projection_service as projections
 from app.services import supervisor_caller as caller
+from tests.users.test_read_authority import SHORT_ROW, documented_rows
 from tests.users.test_supervisor_caller import API, HEADERS
 from tests.users.test_supervisor_caller import client as client
 from tests.users.test_supervisor_caller import signin_config as signin_config
@@ -156,6 +157,7 @@ async def test_approval_history_is_redacted_and_the_coordination_request_refused
     assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
     (row,) = response.json()
     assert row["details_redacted"] is True and {"dispatch_nonce", "reason"}.isdisjoint(row)
+    assert documented_rows(row) == [SHORT_ROW]
     assert refusal(await client.get(_on(request, teams[0]), headers=HEADERS)) == (401, "signin_required")
 
 
