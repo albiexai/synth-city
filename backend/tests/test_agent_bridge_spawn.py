@@ -6,6 +6,10 @@ from inspect import getsource, getsourcefile
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from tests.agent_teams.conftest import db  # noqa: F401
+from tests.auth_clients import admin, gated_app
 
 
 def test_claude_worktree_uses_generated_session_name_when_blank(monkeypatch, tmp_path):
@@ -845,7 +849,6 @@ _TEAM_MAIL_FIXTURE_ENV = {
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("signin_on", [False, True], ids=["sign-in-off", "sign-in-on"])
 @pytest.mark.parametrize(("provider", "extra_env", "complete_team"), [
     pytest.param("codex-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="codex-team"),
     pytest.param("codex-cli", {"SYNTH_CITY_TEAM_SLOT_ID": "34"}, False, id="codex-slot-only"),
@@ -857,19 +860,11 @@ _TEAM_MAIL_FIXTURE_ENV = {
     pytest.param("muse-cli", None, False, id="muse-ordinary"),
     pytest.param("claude-code", _TEAM_MAIL_FIXTURE_ENV, True, id="another-provider"),
 ])
-def test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, complete_team, signin_on):
-    from app.config import settings
+def test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, complete_team):
     from app.services.agent_bridge import spawn
     from app.services.agent_mail_install_service import MCP_SERVER_NAME
     from app.services.providers.base import SpawnCommandOptions
-    from app.services.user_sessions import signin_enabled
 
-    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if signin_on else "")
-    monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
-    monkeypatch.setattr(settings, "operator_token", "synthetic-operator")
-    monkeypatch.setattr(settings, "synth_city_public_url", "https://fixture.invalid")
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    assert signin_enabled() is signin_on
     calls = []
 
     def fake_run(args, **kwargs):
@@ -885,9 +880,8 @@ def test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, compl
     # The original pane environment is still available to the hooks.
     for key, value in (extra_env or {}).items():
         assert pane_env[key] == value
-    forwards = complete_team and signin_on
     overrides = [part for part in command if part.startswith(f"mcp_servers.{MCP_SERVER_NAME}.env_vars=")]
-    if provider == "codex-cli" and forwards:
+    if provider == "codex-cli" and complete_team:
         assert len(overrides) == 1
         override = tomllib.loads(overrides[0])["mcp_servers"][MCP_SERVER_NAME]
         passed_to_mcp = {name: pane_env[name] for name in override["env_vars"] if name in pane_env}
@@ -897,8 +891,8 @@ def test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, compl
         assert overrides == []
 
     if provider == "muse-cli":
-        assert pane_env["SYNTH_CITY_MAIL_TEAM_PRESET_ID"] == ("12" if forwards else "")
-        assert pane_env["SYNTH_CITY_MAIL_TEAM_SLOT_ID"] == ("34" if forwards else "")
+        assert pane_env["SYNTH_CITY_MAIL_TEAM_PRESET_ID"] == ("12" if complete_team else "")
+        assert pane_env["SYNTH_CITY_MAIL_TEAM_SLOT_ID"] == ("34" if complete_team else "")
     else:
         assert "SYNTH_CITY_MAIL_TEAM_PRESET_ID" not in pane_env
         assert "SYNTH_CITY_MAIL_TEAM_SLOT_ID" not in pane_env
@@ -966,30 +960,23 @@ def test_codex_mail_invariant_detects_removed_environment_presence_guard(tmp_pat
 
 
 @pytest.mark.removal_probe
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Team Mail requires sign-in, complete context and provider-specific forwarding.")
-@pytest.mark.parametrize(("condition", "replacement", "provider", "extra_env", "complete_team", "signin_on"), [
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Team Mail requires complete context and provider-specific forwarding.")
+@pytest.mark.parametrize(("condition", "replacement", "provider", "extra_env", "complete_team"), [
     pytest.param('elif not supervisor and provider.id in {"codex-cli", "muse-cli"}:',
-                 'elif not supervisor:', "copilot-cli", _TEAM_MAIL_FIXTURE_ENV, True, True, id="provider-guard"),
-    pytest.param('mail_team_context = signin_enabled() and all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)',
-                 'mail_team_context = signin_enabled()', "codex-cli", {"SYNTH_CITY_TEAM_SLOT_ID": "34"},
-                 False, True, id="complete-context-guard"),
-    pytest.param('mail_team_context = signin_enabled() and all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)',
-                 'mail_team_context = all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)',
-                 "codex-cli", _TEAM_MAIL_FIXTURE_ENV, True, False, id="codex-signin-guard"),
-    pytest.param('mail_team_context = signin_enabled() and all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)',
-                 'mail_team_context = all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)',
-                 "muse-cli", _TEAM_MAIL_FIXTURE_ENV, True, False, id="muse-signin-guard"),
+                 'elif not supervisor:', "copilot-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="provider-guard"),
+    pytest.param(' and all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)', '', "codex-cli", {"SYNTH_CITY_TEAM_SLOT_ID": "34"},
+                 False, id="complete-context-guard"),
     pytest.param('if provider.id == "codex-cli":', 'if True:',
-                 "muse-cli", _TEAM_MAIL_FIXTURE_ENV, True, True, id="codex-provider-selection"),
+                 "muse-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="codex-provider-selection"),
     pytest.param('command[1:1] = ["--config", f"mcp_servers.{MCP_SERVER_NAME}.env_vars={json.dumps(TEAM_MAIL_ENV_NAMES)}"]',
-                 'pass', "codex-cli", _TEAM_MAIL_FIXTURE_ENV, True, True, id="codex-forwarding-removed"),
+                 'pass', "codex-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="codex-forwarding-removed"),
     pytest.param('team_env.get(name, "") if mail_team_context else ""', '""',
-                 "muse-cli", _TEAM_MAIL_FIXTURE_ENV, True, True, id="alias-forwarding-removed"),
+                 "muse-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="alias-forwarding-removed"),
 ])
 def test_codex_team_mail_invariant_detects_removed_forwarding(tmp_path, monkeypatch, condition, replacement,
-                                                             provider, extra_env, complete_team, signin_on):
+                                                             provider, extra_env, complete_team):
     _replace_codex_forwarding_condition(monkeypatch, replacement, condition=condition)
-    test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, complete_team, signin_on)
+    test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, complete_team)
 
 
 @pytest.mark.parametrize("extra_env", [
@@ -1066,26 +1053,13 @@ def test_managed_kill_refuses_a_name_outside_its_namespace(monkeypatch):
 
 
 @pytest.mark.invariant
+@pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
-@pytest.mark.parametrize("signin_on", [False, True], ids=["sign-in-off", "sign-in-on"])
-def test_legacy_spawn_uses_an_unreserved_name_for_a_prefixed_workspace(monkeypatch, tmp_path, namespace, signin_on):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
+async def test_legacy_spawn_uses_an_unreserved_name_for_a_prefixed_workspace(monkeypatch, tmp_path, db, namespace):  # noqa: F811
     from app.api.v1.agent_bridge import router as agent_bridge
-    from app.api.v1.cc_bridge import router as cc_bridge
-    from app.api.v1.deps import route_mail_session
-    from app.config import settings
     from app.services.agent_bridge import spawn
     from app.services.supervisor_sessions.tmux import SUPERVISOR_SESSION_PREFIX
-    from app.services.user_sessions import signin_enabled
 
-    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if signin_on else "")
-    monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
-    monkeypatch.setattr(settings, "operator_token", "synthetic-operator")
-    monkeypatch.setattr(settings, "synth_city_public_url", "https://fixture.invalid")
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    assert signin_enabled() is signin_on
     directory = tmp_path / "synth-supervisor-fixture"
     directory.mkdir()
     provider = SimpleNamespace(
@@ -1102,12 +1076,10 @@ def test_legacy_spawn_uses_an_unreserved_name_for_a_prefixed_workspace(monkeypat
         return SimpleNamespace(returncode=0, stdout="123|%7|0.0", stderr="")
 
     monkeypatch.setattr(spawn.subprocess, "run", fake_run)
-    app = FastAPI()
-    router = agent_bridge.router if namespace == "agent-bridge" else cc_bridge.router
-    app.include_router(router, prefix=f"/{namespace}")
-    app.dependency_overrides[route_mail_session] = lambda: None
-    with TestClient(app) as client:
-        response = client.post(f"/{namespace}/sessions", json={"directory": str(directory), "mode": "plain"})
+    # An admin: the least person who starts a session that belongs to no team.
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
+        async with admin(app, db) as caller:
+            response = await caller.post(f"/api/v1/{namespace}/sessions", json={"directory": str(directory), "mode": "plain"})
 
     assert response.status_code == 200
     name = response.json()["session_name"]

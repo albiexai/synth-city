@@ -751,8 +751,4 @@ async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypa
         assert (await client.get(launch_options_url, headers=emergency)).status_code == 403
         assert (await client.get(url, headers=emergency)).status_code == 403
         assert (await client.post(url, headers=emergency, json=env.payload.model_dump())).status_code == 403
-        signin_config.github_oauth_client_secret = ""
-        for method, path in (("GET", url), ("GET", session_url), ("GET", launch_options_url), ("POST", url)):
-            response = await client.request(method, path, json=env.payload.model_dump())
-            assert response.status_code == 409 and response.json()["detail"] == "supervisor_sessions_require_signin"
     assert len(env.spawner.calls) == 1

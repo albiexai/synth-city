@@ -5,7 +5,7 @@
   "DELETE /api/v1/agent-bridge/sessions/{target}": "admin targets=pane:target",
   "GET /api/v1/agent-bridge/sessions/{target}/attachments": "read=ticket",
   "POST /api/v1/agent-bridge/sessions/{target}/attachments": "agent_or_team_director targets=pane:target inline case=tests/test_agent_bridge_attachments.py",
-  "DELETE /api/v1/agent-bridge/sessions/{target}/attachments/{attachment_id}": "agent_or_team_director targets=pane:target inline case=none-yet",
+  "DELETE /api/v1/agent-bridge/sessions/{target}/attachments/{attachment_id}": "agent_or_team_director targets=pane:target inline case=tests/test_agent_bridge_attachments.py",
   "POST /api/v1/agent-bridge/sessions/{target}/attachments/{attachment_id}/paste": "admin targets=pane:target allow_mail_session",
   "GET /api/v1/agent-bridge/sessions/{target}/preview": "read=user",
   "WEBSOCKET /api/v1/agent-bridge/sessions/{target}/terminal": "admin targets=pane:target inline case=tests/test_bridge_terminal_authority.py",
