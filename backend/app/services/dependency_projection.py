@@ -157,7 +157,7 @@ def project(evaluation: Evaluation, reader: Reader, *, held: bool) -> Dependency
 
 
 def needs_attention(info: DependencyInfo | None) -> bool:
-    """Whether someone must act on what an item waits for. The filter of the work list and the attention list use it.
+    """Whether someone must act on what an item waits for. The filter of the work list uses it; #2707 adds its cases here.
 
     It reads the answer for one reader, so a list or a count that it makes says nothing that this answer does not say.
     A started item only has its warning, except in a cycle: that holds the others.

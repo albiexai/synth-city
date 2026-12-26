@@ -309,6 +309,12 @@ async def test_old_fields_are_unchanged(factory_client, factory_store, monkeypat
     assert after == row
 
 
+async def with_conflict(world, name):
+    async with world.store.maker() as db:
+        await db.execute(update(GithubRepositoryName).where(GithubRepositoryName.name == name).values(conflict=True))
+        await db.commit()
+
+
 ATTENTION = {"blocker_unknown", "repository_unresolved", "blocker_cancelled", "blocker_reopened", "merge_unproven",
              "merge_not_in_base"}
 
@@ -398,6 +404,7 @@ async def test_filter_pages_while_an_item_changes(world, person, order):
 @pytest.mark.parametrize("full_first", [True, False], ids=["full-first", "limited-first"])
 async def test_filter_shows_each_reader_only_their_own(world, monkeypatch, full_first):
     """The other team's item is in no list, total or page of a limited Supervisor, and its issue has no name there."""
+    secrets = r"o/other|[#/]4321|secret title"
     await with_secrets(world)
     await add(world.store, work(world.scope, 3, **held(decision(3, CANCELLED_SECRET))), work(world.other, 4321, **held(replace(
         judge(issue(OPEN, 2), target=BaseTarget("o/other", 8, "main", None)), issue=("o/other", 4321)))))
@@ -417,9 +424,13 @@ async def test_filter_shows_each_reader_only_their_own(world, monkeypatch, full_
             assert numbers(campaign.json()["items"]) == [3]
             assert numbers(campaign.json()["campaign"]["not_started"]) == [2]
             for answer in (every, campaign):
-                found = re.search(r"o/other|[#/]4321|secret title", answer.text)
+                found = re.search(secrets, answer.text)
                 assert bool(found) is (caller is full), found
                 assert (HIDDEN_TEXT in answer.text) is (caller is limited)
+        await with_conflict(world, "o/other")  # the same caller, and the answer from before is still in the cache
+        answer = await problems(full, campaign_id=world.campaign)
+        assert numbers(answer.json()["items"]) == [3] and HIDDEN_TEXT in answer.text
+        assert not re.search(secrets, answer.text)
 
 
 @pytest.mark.asyncio
