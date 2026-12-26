@@ -7,7 +7,7 @@ import { WORK_FILTER_CHANGE } from "./rememberedWorkFilters";
 
 const select = "h-9 rounded-md border bg-background px-2";
 
-function NameSelect({
+export function NameSelect({
   label,
   all,
   options,
