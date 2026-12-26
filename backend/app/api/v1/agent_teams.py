@@ -113,6 +113,7 @@ from app.models.schemas import (
     GithubWorkspaceReadinessResponse,
     GithubWorkspaceResponse,
     MailMessageCreate,
+    RedactedGithubApprovalRequestResponse,
     TeamGithubScopeCreate,
     TeamGithubContinuationPolicyUpdate,
     TeamGithubScopeListResponse,
@@ -1975,7 +1976,7 @@ async def _observe_committed_request_notice(
 
 @router.get(
     "/github-work-items/{item_id}/approval-requests",
-    response_model=list[GithubApprovalRequestResponse],
+    response_model=list[GithubApprovalRequestResponse] | list[RedactedGithubApprovalRequestResponse],
 )
 async def list_github_work_item_initial_approvals(
     item_id: int,
@@ -2006,10 +2007,7 @@ async def list_github_work_item_initial_approvals(
     history = [_approval_authority_response(approval) for approval in approvals]
     if isinstance(caller, (Principal, ActorReadIdentity)):
         # The nonce proves the current attempt, and the reason is free text. Both are for agents and the operator key.
-        return JSONResponse([
-            {**approval.model_dump(mode="json", exclude={"dispatch_nonce", "reason"}), "details_redacted": True}
-            for approval in history
-        ], headers={"Cache-Control": "no-store"})
+        return [RedactedGithubApprovalRequestResponse(**row.model_dump(), details_redacted=True) for row in history]
     return history
 
 

@@ -2466,6 +2466,27 @@ class GithubApprovalRequestResponse(BaseModel):
         return "linked" if self.request_message_id is not None else "delivery_pending"
 
 
+class RedactedGithubApprovalRequestResponse(BaseModel):
+    """The approval row without the attempt's nonce and the free-text reason. (#3255)"""
+
+    id: int
+    work_item_id: int
+    request_kind: str
+    approval_round: int
+    owner_member_id: int
+    leader_member_id: int
+    request_message_id: Optional[int] = None
+    decision_message_id: Optional[int] = None
+    scope_revision_id: Optional[int] = None
+    status: str
+    created_at: datetime
+    decided_at: Optional[datetime] = None
+    superseded_at: Optional[datetime] = None
+    request_delivery_status: Literal["linked", "delivery_pending", "not_pending"]
+    # Required: it tells the short row from the full one. ApiModel drops the type from the OpenAPI document.
+    details_redacted: Literal[True] = Field(json_schema_extra={"type": "boolean", "const": True})
+
+
 class MailMessageResponse(BaseModel):
     id: int
     thread_root_id: Optional[int] = None
