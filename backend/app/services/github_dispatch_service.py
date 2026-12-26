@@ -8,6 +8,7 @@ import logging
 import re
 import secrets
 import subprocess
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 
@@ -241,6 +242,16 @@ _ROLE_TRIM = " \t\r\n"
 def _ineligible_owner(slot: AgentTeamSlot, leader_slot_id: int | None) -> bool:
     """The Leader approves every plan, and a coordinator never builds, so neither may own an item."""
     return slot.id == leader_slot_id or (slot.role or "").strip(_ROLE_TRIM).lower() == "coordinator"
+
+
+def builders_for(
+    slots: Iterable[AgentTeamSlot], labels: Collection[str], difficulty: str | None, leader_slot_id: int | None,
+) -> tuple[list[AgentTeamSlot], list[AgentTeamSlot], list[AgentTeamSlot]]:
+    """The enabled builders by position, those that may take this difficulty, and those that an area label names."""
+    enabled = sorted((slot for slot in slots if slot.enabled and not _ineligible_owner(slot, leader_slot_id)),
+                     key=lambda slot: slot.position)
+    eligible = [slot for slot in enabled if tier_allows_difficulty(slot.capability_tier, difficulty)]
+    return enabled, eligible, [slot for slot in eligible if set(labels).intersection(slot.area_labels or [])]
 
 
 def _eligible_owner_condition(preset_id: int):
@@ -1057,18 +1068,12 @@ class GithubDispatchService:
         busy_slots: set[int] | None = None,
         session_notes: dict[int, str | None] | None = None,
     ) -> tuple[int | None, str]:
-        enabled = [
-            slot for slot in preset_slots
-            if slot.enabled and not _ineligible_owner(slot, leader_slot_id)
-        ]
-        enabled.sort(key=lambda slot: slot.position)
-        if not enabled:
-            return None, "no_eligible_owner"
-
         issue_label_set = set(issue_labels)
         difficulty = difficulty_from_labels(issue_labels) if issue_labels else item.issue_difficulty
-        eligible = [slot for slot in enabled if tier_allows_difficulty(slot.capability_tier, difficulty)]
-        area_matches = [slot.id for slot in eligible if issue_label_set.intersection(slot.area_labels or [])]
+        enabled, eligible, area_slots = builders_for(preset_slots, issue_label_set, difficulty, leader_slot_id)
+        if not enabled:
+            return None, "no_eligible_owner"
+        area_matches = [slot.id for slot in area_slots]
         if area_matches:
             if len(area_matches) == 1:
                 return area_matches[0], "label"
