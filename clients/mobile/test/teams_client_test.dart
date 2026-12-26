@@ -42,6 +42,13 @@ Matcher _limited(DateTime deadline) => throwsA(
   ),
 );
 
+/// One answer of a v4.7 wire fixture (DP-K1a).
+Map<String, dynamic> _v47(String name, String view) {
+  final file = File('../../backend/tests/fixtures/v47_wire/$name.json');
+  return (jsonDecode(file.readAsStringSync()) as Map<String, dynamic>)[view]
+      as Map<String, dynamic>;
+}
+
 void main() {
   final origin = Uri.parse('https://factory.example');
   const path = '/api/v1/agent-teams/presets';
@@ -512,5 +519,33 @@ void main() {
       (method: 'GET', target: path, auth: null),
       (method: 'GET', target: path, auth: null),
     ]);
+  });
+
+  test('reads the team counts of the v4.7 summaries', () async {
+    // Done, in scope and closed without delivery. A null count is unknown.
+    for (final MapEntry(key: name, value: want) in {
+      'unread_repository': (0, null, null),
+      'before_first_reading': (0, null, null),
+      'finished_with_uncertain': (2, 2, 0),
+      'held_item': (0, 2, 0),
+      'not_started_with_reason': (0, 2, 0),
+      'dependency_problems': (0, 2, 0),
+      'deliveries': (3, 4, 0),
+      'deliveries_without_start': null, // no active campaign
+    }.entries) {
+      final body = _v47(name, 'summary');
+      final client = FactoryClient(transport: _Transport((_) => _json(body)));
+      addTearDown(client.close);
+
+      final summary = await client.teamSummary(origin, body['preset_id'] as int);
+      final campaign = summary.activeCampaign;
+      expect(
+        campaign == null
+            ? null
+            : (campaign.done, campaign.inScope, campaign.closed),
+        want,
+        reason: name,
+      );
+    }
   });
 }
