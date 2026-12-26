@@ -109,37 +109,36 @@ def make_supervisor_repo(repo: Path) -> None:
         subprocess.run([*git, *args], check=True)
 
 
-async def seed_signin_users() -> None:
-    import httpx
+# Fixed test values, like the Director key of the instance. frontend/e2e/support/person.ts stores them in the page.
+ADMIN_SESSION = "e2e-admin-session-000000000000000000000000"
+MEMBER_SESSION = "e2e-member-session-00000000000000000000000"
 
-    from app.config import settings
-    from app.main import app
-    from app.services.user_sessions import signin_enabled
+
+def seed_people(s: Seeder) -> None:
+    """An admin who directs every seeded team, a member, and one session for each. Only the digests are stored."""
+    from app.services.user_sessions import _token_digest
     from fake_github import ADMIN, MEMBER
 
-    if not settings.test_instance or signin_enabled():
-        raise SystemExit("seed: sign-in users require an isolated seed with OAuth off")
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://127.0.0.1",
-        headers={"X-Synth-City-Operator-Token": settings.operator_token},
-    ) as client:
-        users = settings.api_v1_prefix + "/users"
-        claim = await client.post(users + "/bootstrap/claim", json={"github_login": ADMIN})
-        if claim.status_code != 200:
-            raise SystemExit(f"seed: bootstrap claim failed with status {claim.status_code}")
-        member = await client.post(users, json={
-            "github_login": MEMBER, "display_name": "E2E Member", "role": "member",
-        })
-        if member.status_code != 201:
-            raise SystemExit(f"seed: member creation failed with status {member.status_code}")
+    # init_db made the first admin.
+    admin_id = s.conn.execute("SELECT id FROM factory_users WHERE is_bootstrap").fetchone()[0]
+    s.conn.execute("UPDATE factory_users SET github_login = ? WHERE id = ?", (ADMIN, admin_id))
+    member_id = s.insert("factory_users", github_login=MEMBER, display_name="E2E Member", role="member",
+                         is_bootstrap=False, created_at=at(), browser_actor_admission=0)
+    s.conn.execute("INSERT INTO team_directors (preset_id, user_id, added_at) "
+                   "SELECT id, ?, ? FROM agent_team_presets", (admin_id, at()))
+    # A session ends by the real clock, also when E2E_SEED_NOW is another time.
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    for user_id, session in ((admin_id, ADMIN_SESSION), (member_id, MEMBER_SESSION)):
+        s.insert("user_sessions", user_id=user_id, token_sha256=_token_digest(session, "github"), client="browser",
+                 created_at=now.isoformat(sep=" "), last_used_at=now.isoformat(sep=" "),
+                 expires_at=(now + timedelta(days=7)).isoformat(sep=" "), sign_in_method="github", remembered=False)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", required=True, type=Path)
     parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("--signin-users", action="store_true")
+    parser.add_argument("--supervisor-repo", action="store_true")
     args = parser.parse_args()
 
     db_path: Path = args.database.resolve()
@@ -154,12 +153,13 @@ def main() -> int:
         from scenarios import seed_all  # noqa: E402  (scripts/e2e on sys.path)
 
         with conn:
-            seed_all(Seeder(conn), root=args.root.resolve())
+            seeder = Seeder(conn)
+            seed_all(seeder, root=args.root.resolve())
+            seed_people(seeder)
     finally:
         conn.close()
-    if args.signin_users:
+    if args.supervisor_repo:
         make_supervisor_repo(args.root.resolve() / "repos" / "quiet-lib")
-        asyncio.run(seed_signin_users())
     print(f"seed: wrote {db_path}", file=sys.stderr)
     return 0
 

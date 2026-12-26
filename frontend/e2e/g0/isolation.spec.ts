@@ -200,15 +200,15 @@ test.describe('instance isolation', () => {
   })
 
   test('@active a run accepts its own instance', async ({ baseURL }) => {
-    await expect(verifyInstance(String(baseURL), process.env.E2E_RUN_TOKEN)).resolves.toBeUndefined()
+    await expect(verifyInstance(String(baseURL), process.env.E2E_RUN_TOKEN)).resolves.toMatch(/^\//)
   })
 
   test('@active explicit ports override the free-port choice', async () => {
-    await expect(resolvePorts({ E2E_PORT: '12345', E2E_ISOLATION_PORT: '12346' })).resolves.toEqual({
-      port: 12345, isolationPort: 12346,
+    await expect(resolvePorts({ E2E_PORT: '12345', E2E_ISOLATION_PORT: '12346', E2E_SIGNED_IN_PORT: '12347' })).resolves.toEqual({
+      port: 12345, isolationPort: 12346, signedInPort: 12347,
     })
     const chosen = await resolvePorts({})
-    expect(chosen.port).not.toBe(chosen.isolationPort)
+    expect(new Set(Object.values(chosen)).size).toBe(3)
     expect(await canBind(chosen.port)).toBe(true)
     await expect(resolvePorts({ E2E_PORT: 'not-a-port' })).rejects.toThrow('E2E_PORT is not a port')
   })
