@@ -3,10 +3,9 @@ package setup
 import (
 	"context"
 	"errors"
-	"strings"
+	"fmt"
 
 	"synth.local/whatsapp/internal/config"
-	"synth.local/whatsapp/internal/factory"
 )
 
 // ReplaceToken asks for a new connector token and saves it. It changes nothing
@@ -19,18 +18,9 @@ func ReplaceToken(ctx context.Context, dir string, terminal Terminal) error {
 	if !config.Saved(dir) {
 		return errors.New("there is no saved configuration; run synth-whatsapp setup")
 	}
-	token, err := terminal.secret(ctx, "New connector token (hidden): ")
+	token, err := terminal.token(ctx, "New connector token (hidden): ")
 	if err != nil {
-		return err
-	}
-	more, err := terminal.discard()
-	if err != nil {
-		return err
-	}
-	// Spaces only: a line break is refused, and not cut off.
-	token = strings.Trim(token, " \t")
-	if more || !factory.ValidToken(token) {
-		return errors.New("the token is empty or has a character that a token cannot have; the old token stays")
+		return fmt.Errorf("%w; the old token stays", err)
 	}
 	if err := config.ReplaceToken(dir, token); err != nil {
 		return err

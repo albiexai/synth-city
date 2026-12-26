@@ -65,11 +65,10 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	token, err := term.secret(ctx, "Connector token (hidden): ")
+	token, err := term.token(ctx, "Connector token (hidden): ")
 	if err != nil {
 		return err
 	}
-	token = strings.TrimSpace(token)
 	answer, err := connector.CheckSetup(ctx, token)
 	if err != nil {
 		return err

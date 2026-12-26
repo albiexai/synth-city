@@ -10,6 +10,8 @@ import (
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
+
+	"synth.local/whatsapp/internal/factory"
 )
 
 // Terminal is the administrator's terminal.
@@ -44,6 +46,25 @@ func (t Terminal) secret(ctx context.Context, question string) (string, error) {
 	})
 	t.say("") // the hidden Enter
 	return text, err
+}
+
+// token asks for a connector token with the hidden prompt, for setup and for
+// the token command. It refuses an empty token and pasted text with a line
+// break, and leaves none of that text for the shell.
+func (t Terminal) token(ctx context.Context, question string) (string, error) {
+	typed, err := t.secret(ctx, question)
+	if err != nil {
+		return "", err
+	}
+	more, err := t.discard()
+	if err != nil {
+		return "", err
+	}
+	token := strings.TrimSpace(typed)
+	if more || !factory.ValidToken(token) {
+		return "", errors.New("the token is empty or has a character that a token cannot have")
+	}
+	return token, nil
 }
 
 // discard drops the typed text that follows the line that was read, and says
