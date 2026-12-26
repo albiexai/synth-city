@@ -77,7 +77,10 @@ class SlackSocket:
 
     @property
     def connected_since(self) -> datetime | None:
-        """The start of the present connection. A planned change to a new connection does not move it."""
+        """The start of the present connection, or the last event since then that was lost or not stored.
+
+        A planned change to a new connection does not move it.
+        """
         return self.status.since if self.status.state == "connected" else None
 
     @property
@@ -176,6 +179,8 @@ class SlackSocket:
                 await handle(payload)
             except Exception as error:
                 logger.warning("A Slack event was not stored (%s). Slack sends it again.", type(error).__name__)
+                # Slack stops after some repeats. The event can be a "no", so a later "yes" must not count.
+                self._report("connected", self.status.last_error_code, again=True)
                 return True
         await connection.send(json.dumps({"envelope_id": envelope_id}))
         return True
