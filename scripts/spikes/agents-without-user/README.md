@@ -14,8 +14,10 @@ Date: 2026-12-24. Controller: `release/v4.7` at `fbeef4ac`, with no product chan
 - **Copilot CLI 1.0.129 needs no change.** Its Mail process inherits the environment of the pane, with
   `SYNTH_CITY_TEAM_PRESET_ID` and `SYNTH_CITY_TEAM_SLOT_ID`. SI-A17 is not necessary for this version.
 - No harness answered 401, `bind_pending` or `bind_unverifiable` at its start in a team slot.
-- **One item from dispatch to merge passed with Codex and with Claude Code**, on v4.7 with required sign-in, nobody
-  signed in and no operator key. See "The full cycle".
+- **One item from dispatch to merge passed with Codex and with Claude Code**, on v4.7 with required sign-in and nobody
+  signed in. Claude Code ran without an operator key and needed one wake by hand (#3192). For Codex, the key was in the
+  settings for less than a minute during the item. Its pull request, review and merge came after the removal.
+  See "The full cycle".
 
 ## Results
 
@@ -83,7 +85,7 @@ did not find a promise of it. Do the check again when the Copilot version change
 | Claude Code, OpenCode 2 | It inherits the environment | Measured |
 | Pi, oh-my-pi | The Synth City extension passes it | Measured |
 | Muse Code | From `SYNTH_CITY_MAIL_TEAM_*`. Empty with sign-in off, set with sign-in on | Measured |
-| Codex | From `env_vars`, which `spawn_session` adds only with sign-in on | The real CLI reads the setting. The start of the process was not seen |
+| Codex | From `env_vars`, which `spawn_session` adds only with sign-in on | The real CLI reads the setting. In the second trial it registered with its team slot. Nobody read the variables of the process |
 
 With sign-in off, Muse and the Codex stand-in registered without team context. The controller found the slot from the
 pane. With sign-in on this is not sufficient, so a team that started before the switch needs the relaunch.
