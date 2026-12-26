@@ -118,7 +118,7 @@ func TestCampaignDecodeKeepsTheIDAndTheLists(t *testing.T) {
 	}{
 		"all": {map[string]any{"campaign_id": 7, "dispatch_order": order, "latest_done": done, "not_started_groups": groups}, 7,
 			[]QueuedIssue{{Position: 3, Number: 2634, Title: "Next"}},
-			[]Delivery{{"Newest", time.Date(2026, 12, 24, 9, 10, 0, 0, time.UTC)}, {Title: "No time"}, {"Zoned", time.Date(2026, 12, 24, 8, 0, 0, 0, time.UTC)}},
+			[]Delivery{{Title: "Newest", At: time.Date(2026, 12, 24, 9, 10, 0, 0, time.UTC)}, {Title: "No time"}, {Title: "Zoned", At: time.Date(2026, 12, 24, 8, 0, 0, 0, time.UTC)}},
 			[]AreaCount{{"core", 9}, {"Other", 2}}},
 		"empty": {map[string]any{"campaign_id": nil, "dispatch_order": []any{}, "latest_done": []any{}, "not_started_groups": []any{}}, 0,
 			[]QueuedIssue{}, []Delivery{}, nil},
@@ -132,6 +132,54 @@ func TestCampaignDecodeKeepsTheIDAndTheLists(t *testing.T) {
 		}
 		if !reflect.DeepEqual(row.Delivered, tc.delivered) || !reflect.DeepEqual(row.NotStarted, tc.areas) {
 			t.Errorf("%s: delivered %#v, areas %#v", name, row.Delivered, row.NotStarted)
+		}
+	}
+}
+
+// delivered_recent has all rows and their numbers. A controller without it
+// keeps the three rows of latest_done.
+func TestCampaignDecodeKeepsAllRecentDeliveries(t *testing.T) {
+	latest := []any{map[string]any{"title": "Old field", "merged_at": nil}}
+	var recent []any
+	want := []Delivery{}
+	for i := range 5 {
+		recent = append(recent, map[string]any{"issue_number": 40 - i, "title": "Re\x1b[2Jcent", "merged_at": "2026-12-24T09:10:00"})
+		want = append(want, Delivery{Number: int64(40 - i), Title: "Recent", At: time.Date(2026, 12, 24, 9, 10, 0, 0, time.UTC)})
+	}
+	for name, tc := range map[string]struct {
+		recent any
+		want   []Delivery
+	}{
+		"all rows":   {recent, want},
+		"none known": {[]any{}, []Delivery{}},
+		"null":       {nil, []Delivery{{Title: "Old field"}}},
+	} {
+		row := decodeCampaign(campaignWire(t, map[string]any{"campaign_status": "active", "latest_done": latest, "delivered_recent": tc.recent}), Team{ID: 4})
+		if row.Err != nil || !reflect.DeepEqual(row.Delivered, tc.want) {
+			t.Errorf("%s: delivered %#v, %v", name, row.Delivered, row.Err)
+		}
+	}
+}
+
+// Counts that cannot be true give no chart, not a chart of zeroes.
+func TestCampaignDecodeCountsDeliveriesOfEachHour(t *testing.T) {
+	hours := func(counts ...int) map[string]any { return map[string]any{"counts": counts} }
+	for name, tc := range map[string]struct {
+		value   any // delivered_per_hour; done_count is 4
+		counts  []int
+		atLeast bool
+	}{
+		"hours":              {hours(1, 0, 3), []int{1, 0, 3}, false},
+		"some times unknown": {map[string]any{"counts": []int{1}, "incomplete": true}, []int{1}, true},
+		"no full hour yet":   {hours(), nil, false},
+		"null":               {nil, nil, false},
+		"negative":           {hours(1, -1), nil, false},
+		"more than done":     {hours(2, 3), nil, false},
+		"too many hours":     {hours(make([]int, 13)...), nil, false},
+	} {
+		row := decodeCampaign(campaignWire(t, map[string]any{"campaign_status": "active", "delivered_per_hour": tc.value}), Team{ID: 4})
+		if row.Err != nil || !reflect.DeepEqual(row.PerHour, tc.counts) || row.PerHourAtLeast != tc.atLeast {
+			t.Errorf("%s: hours %v, at least %t, %v", name, row.PerHour, row.PerHourAtLeast, row.Err)
 		}
 	}
 }
