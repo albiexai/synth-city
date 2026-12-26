@@ -1,5 +1,5 @@
 // Package filter decides which WhatsApp messages reach the factory: the owner's,
-// and nothing else. CV-W3b makes an Incoming from a library message.
+// and nothing else.
 package filter
 
 import (
@@ -40,12 +40,13 @@ type Content struct {
 }
 
 // Decision is what becomes of a message. A message that is not forwarded has
-// only a fixed Reason, so no log of a Decision can name its sender.
+// only a fixed Reason and Err, so no log of a Decision can name its sender.
 type Decision struct {
 	Forward bool
 	Reason  string
 	Change  string // edited or deleted: Event then has the id of the original
 	Event   factory.Inbound
+	Err     error // of a failed id lookup; log a fixed event name, never its text
 }
 
 // Filter decides for one linked account.
@@ -70,8 +71,8 @@ func (f *Filter) Decide(m Incoming) Decision {
 	if user == "" || (server != types.DefaultUserServer && server != types.HiddenUserServer) {
 		return drop("not_one_to_one")
 	}
-	if reason := f.ours(m.ID); reason != "" {
-		return drop(reason)
+	if d := f.ours(m.ID); d.Reason != "" {
+		return d
 	}
 	if f.OwnNumber && (!m.FromMe || !slices.Contains(f.Own, m.Chat)) {
 		return drop("other_chat")
@@ -95,7 +96,9 @@ func (f *Filter) Decide(m Incoming) Decision {
 	if content.Kind == "" {
 		return drop("no_content")
 	}
-	if !linked && !(content.Kind == "text" && codeForm.MatchString(content.Text)) {
+	// A code counts only as a text message that was typed now.
+	typed := content.Kind == "text" && !content.Forwarded && content.Change == ""
+	if !linked && !(typed && codeForm.MatchString(content.Text)) {
 		return drop("unlinked")
 	}
 	event := factory.Inbound{ChatKey: key, SenderKey: key, ExternalMessageID: m.ID, SentAt: m.Sent,
@@ -114,22 +117,22 @@ func (f *Filter) Decide(m Incoming) Decision {
 		event.EntryMethod = "voice"
 	}
 	if content.Change != "" {
-		if reason := f.ours(content.Target); reason != "" {
-			return drop(reason)
+		if d := f.ours(content.Target); d.Reason != "" {
+			return d
 		}
 		event.ExternalMessageID = content.Target
 	}
 	return Decision{Forward: true, Change: content.Change, Event: event}
 }
 
-// ours gives the reason to drop: the id is our own, or nobody can say.
-func (f *Filter) ours(id string) string {
+// ours gives the drop: the id is our own, or nobody can say. Else it is empty.
+func (f *Filter) ours(id string) Decision {
 	ours, err := f.IDs.IsOurs(context.Background(), id)
 	switch {
 	case err != nil:
-		return "lookup_failed"
+		return Decision{Reason: "lookup_failed", Err: err}
 	case ours:
-		return "own_id"
+		return drop("own_id")
 	}
-	return ""
+	return Decision{}
 }

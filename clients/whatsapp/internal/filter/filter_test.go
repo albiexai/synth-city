@@ -54,7 +54,12 @@ func unread(t *testing.T, chat string, fromMe bool) Incoming {
 
 func dropped(t *testing.T, f *Filter, m Incoming, reason string) {
 	t.Helper()
-	if got := f.Decide(m); got != (Decision{Reason: reason}) {
+	got := f.Decide(m)
+	if (got.Err != nil) != (reason == "lookup_failed") {
+		t.Errorf("chat %q: error %v with the reason %q", m.Chat, got.Err, reason)
+	}
+	got.Err = nil
+	if got != (Decision{Reason: reason}) {
 		t.Errorf("chat %q: decision %+v, want only the reason %q", m.Chat, got, reason)
 	}
 }
@@ -210,6 +215,14 @@ func TestUnlinkedSenderIsNotLogged(t *testing.T) {
 	for _, body := range []string{"hello", "link-ABCD234", "link-ABCD23456", " link-ABCD2345", "link-ABCD2345\n",
 		"link-ABCDO123", "lin\u212a-ABCD2345", "link-ABCD234\u017f", "my code is link-ABCD2345"} {
 		dropped(t, f, text(other, body, false), "unlinked")
+	}
+	// A code counts only as a typed text message.
+	for _, c := range []Content{{Kind: "image", Text: "link-ABCD2345"},
+		{Kind: "text", Text: "link-ABCD2345", Forwarded: true},
+		{Kind: "text", Text: "link-ABCD2345", Change: "edited", Target: "FIRST"}} {
+		m := text(other, "", false)
+		m.Content = func() Content { return c }
+		dropped(t, f, m, "unlinked")
 	}
 	for _, body := range []string{"link-ABCD2345", "LINK-wxyz6789"} {
 		if got := forwarded(t, f, text(other, body, false)).Event; got.ChatKey != other || *got.Text != body {
