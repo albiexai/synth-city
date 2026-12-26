@@ -515,6 +515,16 @@ func TestCampaignPageKeepsTheChainOfAFailedRead(t *testing.T) {
 	assertText(t, read("r"), nil, []string{"Longest chain", "Could not read", "in a row"})
 }
 
+func TestCampaignPageDropsTheChainWithItsTab(t *testing.T) {
+	m, _ := testModel(t, 0)
+	s := tabbed(campaignPageScreen(t, 120, 40), 3)
+	m.campaigns = s.campaigns
+	m.showCampaign(1)
+	if p := m.campaigns; p.offset != 1 || p.chains != nil || !p.chainRead.IsZero() {
+		t.Errorf("tab %d keeps %d chains, read %v", p.offset, len(p.chains), p.chainRead)
+	}
+}
+
 // The approved picture has no held items, so their line has its own golden.
 func TestCampaignPageNamesTheItemsOutsideTheOtherGroups(t *testing.T) {
 	s := campaignPageScreen(t, 48, 24)
