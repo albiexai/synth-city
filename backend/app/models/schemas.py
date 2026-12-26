@@ -2327,7 +2327,10 @@ class GithubRevisionReviewResponse(GithubReviewCauseResponse):
 
 
 class GithubEffortView(BaseModel):
-    """The recorded estimate and effort limit of a work item (#968): plain minutes, no ledger time and no secret."""
+    """The recorded estimate and effort limit of a work item (#968): plain minutes and no secret.
+
+    The used and left minutes are the advisory ledger's and are approximate (#2623).
+    """
 
     estimate_minutes: Optional[int] = None
     limit_minutes: int
@@ -2335,6 +2338,8 @@ class GithubEffortView(BaseModel):
     effective_limit_minutes: int
     ceiling_minutes: Optional[int] = None
     extension_cap_minutes: int = 0
+    approximate_used_minutes: Optional[int] = None
+    approximate_left_minutes: Optional[int] = None
 
 
 class GithubScopeRevisionResponse(BaseModel):
@@ -3606,6 +3611,8 @@ class GithubWorkItemResponse(BaseModel):
     scope_default_effort_limit_minutes: int | None = Field(default=None, exclude=True)
     plan_estimate_minutes: int | None = Field(default=None, exclude=True)
     plan_limit_minutes: int | None = Field(default=None, exclude=True)
+    approximate_effort_used_minutes: int | None = Field(default=None, exclude=True)
+    approximate_effort_left_minutes: int | None = Field(default=None, exclude=True)
     auto_merged_at: Optional[datetime] = None
     active_scope_revision: int
     active_scope_summary: Optional[str] = None
