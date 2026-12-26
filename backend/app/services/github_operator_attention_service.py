@@ -4,10 +4,10 @@ import re
 import time
 from datetime import datetime, timedelta
 
-from sqlalchemy import or_, select, tuple_
+from sqlalchemy import exists, or_, select, tuple_
 
 from app.models.coordination import CoordinationDisposition
-from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubAttemptScopeRevision, GithubBacklogCoordination, GithubWorkItem, GithubWorkspace, TeamGithubScope
+from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubAttemptScopeRevision, GithubBacklogCoordination, GithubWorkItem, GithubWorkspace, MailTeamMember, TeamGithubScope
 from app.services.github_client import github_client
 from app.services.github_coordination_service import hold_code
 from app.services.github_operator_context_service import (
@@ -75,10 +75,15 @@ class GithubOperatorAttentionService:
         return observed
 
     async def reminder_snapshot(self, db, scopes, *, provider=None, now=None):
-        """One current notification-limit row per lease or backlog scope."""
+        """One current notification-limit row per lease or backlog scope.
+
+        ``retries``: failed releases whose builder has no member record, so that no reminder can report them.
+        """
         from app.models.factory_schemas import ReminderAttention
         from app.services.factory_audit_service import sanitize_text
-        from app.services.github_dispatch_service import github_dispatch_service, LEASE_RELEASE_REMINDER_CAP
+        from app.services.factory_delivery_policy import owner_contact_windows
+        from app.services.github_dispatch_service import (
+            github_dispatch_service, release_reminder_delay, LEASE_RELEASE_REMINDER_CAP)
         from app.services.github_coordination_service import _MAX_SNAPSHOT_REQUESTS
         from datetime import timezone
 
@@ -87,31 +92,47 @@ class GithubOperatorAttentionService:
             now = now.astimezone(timezone.utc).replace(tzinfo=None)
         scope_ids = [scope.id for scope in scopes[:32]]
         if not scope_ids:
-            return {"rows": [], "complete": len(scopes) <= 32}
-        query = select(GithubWorkspace, GithubWorkItem, TeamGithubScope, AgentTeamSlot).join(
+            return {"rows": [], "retries": [], "complete": len(scopes) <= 32}
+        leases = select(GithubWorkspace, GithubWorkItem, TeamGithubScope, AgentTeamSlot, AgentTeamPreset).join(
             GithubWorkItem, GithubWorkItem.id == GithubWorkspace.leased_item_id,
-        ).join(TeamGithubScope, TeamGithubScope.id == GithubWorkspace.scope_id).outerjoin(
+        ).join(TeamGithubScope, TeamGithubScope.id == GithubWorkspace.scope_id).join(
+            AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id,
+        ).outerjoin(
             AgentTeamSlot, AgentTeamSlot.id == GithubWorkItem.owner_slot_id,
         ).where(GithubWorkspace.scope_id.in_(scope_ids),
             GithubWorkItem.scope_id == GithubWorkspace.scope_id,
             github_dispatch_service.lease_must_end(),
-            GithubWorkspace.lease_release_reminder_count >= LEASE_RELEASE_REMINDER_CAP,
         ).order_by(GithubWorkspace.id).limit(65)
         if provider is not None:
-            query = query.where(AgentTeamSlot.provider == provider)
-        held = (await db.execute(query)).all()
-        rows = []
-        for workspace, item, scope, slot in held[:64]:
-            if not github_dispatch_service.release_reminder_needed(scope, item):
-                continue
+            leases = leases.where(AgentTeamSlot.provider == provider)
+        capped = GithubWorkspace.lease_release_reminder_count >= LEASE_RELEASE_REMINDER_CAP
+        held = (await db.execute(leases.where(capped))).all()
+        unreminded = (await db.execute(leases.where(
+            ~capped, GithubWorkItem.dispatch_status == "pending",
+            ~exists(select(MailTeamMember.id).where(MailTeamMember.team_slot_id == GithubWorkItem.owner_slot_id)),
+        ))).all()
+
+        def lease_row(workspace, item, scope, slot):
             started = workspace.leased_at or workspace.lease_release_reminder_started_at
-            rows.append(ReminderAttention(kind="workspace_release", scope_id=scope.id,
+            return ReminderAttention(kind="workspace_release", scope_id=scope.id,
                 work_item_id=item.id, issue_number=item.issue_number,
                 owner_slot_id=item.owner_slot_id,
                 owner_name=sanitize_text(slot.display_name, limit=160) if slot else None,
                 reminder_count=workspace.lease_release_reminder_count,
                 reminder_cap=LEASE_RELEASE_REMINDER_CAP, waiting_since=started,
-                elapsed_seconds=max(0, int((now - started).total_seconds())) if started else None))
+                elapsed_seconds=max(0, int((now - started).total_seconds())) if started else None,
+                retries_by_itself=item.dispatch_status == "pending")
+
+        rows = [lease_row(workspace, item, scope, slot) for workspace, item, scope, slot, _ in held[:64]
+                if github_dispatch_service.release_reminder_needed(scope, item)]
+        retries = []
+        for workspace, item, scope, slot, preset in unreminded[:64]:
+            _, grace = owner_contact_windows(preset)
+            row = lease_row(workspace, item, scope, slot)
+            # As late as the last reminder of a reachable builder.
+            delay = sum(release_reminder_delay(grace, count) for count in range(1, LEASE_RELEASE_REMINDER_CAP))
+            if row.elapsed_seconds is None or row.elapsed_seconds >= delay:
+                retries.append(row)
         backlog_query = select(GithubBacklogCoordination, AgentTeamSlot).join(
             TeamGithubScope, TeamGithubScope.id == GithubBacklogCoordination.scope_id,
         ).join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id).outerjoin(
@@ -142,7 +163,8 @@ class GithubOperatorAttentionService:
                     if state.last_requested_at else None,
                 notification_budget_resets_at=now.replace(hour=0, minute=0, second=0, microsecond=0)
                     + timedelta(days=1) if daily_capped else None))
-        return {"rows": rows, "complete": len(scopes) <= 32 and len(held) <= 64 and len(backlog) <= 32}
+        return {"rows": rows, "retries": retries, "complete":
+                len(scopes) <= 32 and len(held) <= 64 and len(unreminded) <= 64 and len(backlog) <= 32}
 
     async def dispatch_snapshot(self, db, scopes):
         actions, complete = [], True

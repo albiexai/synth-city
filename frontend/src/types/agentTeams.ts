@@ -290,6 +290,7 @@ export interface ReminderAttention {
   waiting_since?: string | null
   elapsed_seconds?: number | null
   notification_budget_resets_at?: string | null
+  retries_by_itself?: boolean
 }
 
 export interface TeamSummaryCoverageReason {
@@ -324,6 +325,7 @@ export interface AgentTeamSummary {
   // Missing on an older server. A row that cannot be read is ignored.
   reminder_attention?: ReminderAttention[]
   reminder_attention_complete?: boolean
+  release_retries?: ReminderAttention[]
   checked_at: string
   valid_until: string
   coverage_complete: boolean

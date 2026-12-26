@@ -28,6 +28,10 @@ const held = {
   kind: 'workspace_release', scope_id: 1, work_item_id: 4, issue_number: 104, owner_slot_id: 2,
   owner_name: 'B1 Backend', reminder_count: 4, reminder_cap: 4, waiting_since: stamp, elapsed_seconds: 6 * 3600,
 }
+const retrying = { ...held, retries_by_itself: true }
+const unreminded = { ...retrying, work_item_id: 9, issue_number: 120, reminder_count: 0 }
+const retryText = (issue: number) =>
+  `Release retrying: Albiex Synth City could not release the workspace of #${issue} and tries again by itself`
 const backlog = {
   kind: 'backlog_reconcile', scope_id: 1, issue_numbers: [7, 8], owner_name: 'L1 Leader', reminder_count: 3, reminder_cap: 3,
   elapsed_seconds: 1800,
@@ -129,6 +133,18 @@ describe('Overview Needs you', () => {
   })
 
   // invariant
+  it('asks nobody to act while the factory retries a release, with or without a reminder', async () => {
+    await overviewWith({ 1: summary({ reminder_attention: [retrying] as never, release_retries: [unreminded] as never }) })
+    const list = screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
+    const [reminded, silent] = within(list).getAllByRole('listitem')
+    expect(reminded).toHaveTextContent(retryText(104))
+    expect(reminded).toHaveTextContent('reminder 4 of 4 · waiting 6 h')
+    expect(silent).toHaveTextContent(retryText(120))
+    expect(silent).toHaveTextContent('no reminder was sent · waiting 6 h')
+    expect(list).not.toHaveTextContent('still holds the workspace')
+  })
+
+  // invariant
   it('shows nothing when the field is absent, empty or malformed', async () => {
     for (const value of [undefined, [], [{ kind: 'x' }], 'broken']) {
       cleanup()
@@ -159,6 +175,16 @@ describe('team card', () => {
     expect(within(item).getByRole('link', { name: '#104' })).toHaveAttribute('href', '/work/4')
     expect(within(region).queryByText('None open.')).not.toBeInTheDocument()
     expect(within(region).getByText('Backlog requests unanswered').closest('li')).toHaveTextContent('L1 Leader · 3 of 3 requests · 30 min')
+  })
+
+  // invariant
+  it('says that a release is retried, with or without a reminder', async () => {
+    const region = await card(summary({ reminder_attention: [retrying] as never, release_retries: [unreminded] as never }))
+    const [reminded, silent] = within(region).getAllByText('Release retrying').map((label) => label.closest('li')!)
+    expect(reminded).toHaveTextContent('#104. Albiex Synth City could not release the workspace and tries again by itself · 6 h')
+    expect(silent).toHaveTextContent('#120. Albiex Synth City could not release the workspace and tries again by itself · no reminder was sent · 6 h')
+    expect(within(region).queryByText('None open.')).not.toBeInTheDocument()
+    expect(within(region).queryByText('Release reminders unanswered')).not.toBeInTheDocument()
   })
 
   // invariant

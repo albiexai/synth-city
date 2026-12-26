@@ -578,6 +578,11 @@
               "title": "Reminder Count",
               "type": "integer"
             },
+            "retries_by_itself": {
+              "default": false,
+              "title": "Retries By Itself",
+              "type": "boolean"
+            },
             "scope_id": {
               "exclusiveMinimum": 0,
               "title": "Scope Id",
@@ -1993,6 +1998,13 @@
           "title": "Preset Id",
           "type": "integer"
         },
+        "release_retries": {
+          "items": {
+            "$ref": "#/$defs/ReminderAttention"
+          },
+          "title": "Release Retries",
+          "type": "array"
+        },
         "remaining_work": {
           "$ref": "#/$defs/TeamRemainingWork"
         },
@@ -2378,6 +2390,11 @@
               "title": "Reminder Count",
               "type": "integer"
             },
+            "retries_by_itself": {
+              "default": false,
+              "title": "Retries By Itself",
+              "type": "boolean"
+            },
             "scope_id": {
               "exclusiveMinimum": 0,
               "title": "Scope Id",
@@ -2489,6 +2506,13 @@
           "format": "date-time",
           "title": "Generated At",
           "type": "string"
+        },
+        "release_retries": {
+          "items": {
+            "$ref": "#/$defs/ReminderAttention"
+          },
+          "title": "Release Retries",
+          "type": "array"
         },
         "reminder_attention": {
           "items": {
