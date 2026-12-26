@@ -1,5 +1,6 @@
 import type { AgentProviderId } from './providers'
 import type { AgentStatus } from './agentStatus'
+import type { DependencyProblem } from './factory'
 
 export type AgentTeamProvider = AgentProviderId
 export type AgentTeamLaunchAction = 'reuse' | 'adopt' | 'spawn' | 'skip' | 'blocked'
@@ -333,6 +334,9 @@ export interface AgentTeamSummary {
   hold_code: 'hold' | 'recovery_only' | 'hold_unavailable' | null
   attention: TeamSummaryAttention[]
   required_ci_unreadable?: TeamRequiredCIUnreadable[]
+  // Missing on an older server, and when they could not be read. The list has the first 64, the count has all.
+  dependency_problems?: DependencyProblem[]
+  dependency_problem_count?: number
   human_actions: TeamSummaryHumanAction[]
   remaining_work: TeamRemainingWork
   next_actors: ('owner' | 'leader' | 'operator' | 'controller' | 'reviewer')[]
