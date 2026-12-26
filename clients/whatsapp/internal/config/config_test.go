@@ -138,3 +138,28 @@ func TestRefusesWrongType(t *testing.T) {
 	chmod(t, path, 0o600)
 	refused(t, dir, "a folder in place of a state file")
 }
+
+func TestSaveWritesPrivateFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := Prepare(dir, os.Geteuid()); err != nil {
+		t.Fatal(err)
+	}
+	// A second save replaces what the first one wrote.
+	for _, token := range []string{"a-longer-first-token", "second"} {
+		if err := Save(dir, Settings{Factory: "http://127.0.0.1:8000", OwnNumber: true}, token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]string{
+		"config.json": `{"factory":"http://127.0.0.1:8000","own_number":true}` + "\n",
+		"token":       "second",
+	} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(data) != want {
+			t.Errorf("%s holds %q, %v; want %q", name, data, err, want)
+		}
+	}
+	if err := Check(dir, os.Geteuid()); err != nil {
+		t.Errorf("the saved files are not private: %v", err)
+	}
+}
