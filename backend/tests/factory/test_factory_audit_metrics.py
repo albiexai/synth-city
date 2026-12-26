@@ -976,6 +976,18 @@ async def test_c09_production_notification_observer_records_uncertainty(db, monk
     assert tuple(outcome) == ("uncertain", "lifecycle_notification")
 
 
+async def reconcile_closed(db, scope, client):
+    """The step of the poll for closed issues. The ready list has confirmed the issue of every item."""
+    from app.models.database import GithubWorkItem
+    from app.services.github_watcher_service import github_watcher_service
+    from app.services.ready_list_service import ReadyList
+
+    numbers = (await db.scalars(select(GithubWorkItem.issue_number).where(GithubWorkItem.scope_id == scope.id))).all()
+    issues = await client.get_issues_by_number(scope.repo_owner, scope.repo_name, numbers)
+    await github_watcher_service._reconcile_closed_issues(
+        db, scope, client, ready=ReadyList({}, issues, frozenset(), datetime.utcnow()))
+
+
 async def test_c09_real_watcher_loop_records_uncertainty(db, monkeypatch):
     """C09: the watcher's own closed-issue loop with a failing notifier after
     the committed transition records explicit uncertainty bound to the real
@@ -1018,8 +1030,7 @@ async def test_c09_real_watcher_loop_records_uncertainty(db, monkeypatch):
     monkeypatch.setattr(_watcher.github_watcher_service, "observer_session_factory",
                         lambda: db.info["session_maker"](), raising=False)
     scope_obj = await db.get(TeamGithubScope, 1)
-    await _watcher.github_watcher_service._reconcile_closed_issues(
-        db, scope_obj, FakeClient())
+    await reconcile_closed(db, scope_obj, FakeClient())
 
     # The transition completed and its unsettled notification is uncertain,
     # bound to the real revision row id.
@@ -1045,8 +1056,7 @@ async def test_c09_real_watcher_loop_records_uncertainty(db, monkeypatch):
     # The transition is never replayed: the completed item is no longer
     # reconcilable, so a second loop adds no fact; protected state is unchanged.
     scope_obj = await db.get(TeamGithubScope, 1)
-    await _watcher.github_watcher_service._reconcile_closed_issues(
-        db, scope_obj, FakeClient())
+    await reconcile_closed(db, scope_obj, FakeClient())
     completed = (await db.execute(text(
         "SELECT COUNT(*) FROM factory_audit_events"))).scalar_one()
     assert completed == 2
@@ -1121,11 +1131,11 @@ async def test_c09_tainted_session_and_real_send_failure(db, monkeypatch):
     monkeypatch.setattr(_watcher.github_watcher_service, "observer_session_factory",
                         lambda: maker(), raising=False)
     scope_obj = await db.get(TeamGithubScope, 1)
-    await _watcher.github_watcher_service._reconcile_closed_issues(db, scope_obj, FakeClient())
+    await reconcile_closed(db, scope_obj, FakeClient())
     # Replay models a fresh production poll: the scope is re-read
     # asynchronously rather than reused across rollback boundaries.
     scope_obj = await db.get(TeamGithubScope, 1)
-    await _watcher.github_watcher_service._reconcile_closed_issues(db, scope_obj, FakeClient())
+    await reconcile_closed(db, scope_obj, FakeClient())
 
     facts = (await db.execute(text(
         "SELECT action_outcome, operation_id, event_kind FROM factory_audit_events"
@@ -1767,7 +1777,7 @@ async def test_c09_watcher_accepted_send_then_failure_records_one_action(store, 
     for _poll in range(2):
         async with store() as db:
             scope = await db.get(TeamGithubScope, 5)
-            await github_watcher_service._reconcile_closed_issues(db, scope, ClosedIssue())
+            await reconcile_closed(db, scope, ClosedIssue())
 
     delivery = await _facts(store, event_kind="delivery_evidence")
     notices = await _facts(store, event_kind="lifecycle_notification")
@@ -3411,7 +3421,6 @@ async def _check_r02_watcher_records_sourced_terminal_non_delivery(
     response reports the matching terminal outcome and no delivery."""
     from app.models.database import TeamGithubScope
     from app.services.github_dispatch_service import github_dispatch_service
-    from app.services.github_watcher_service import github_watcher_service
 
     await _install_marker(store)
     await _seed_team(store)
@@ -3430,7 +3439,7 @@ async def _check_r02_watcher_records_sourced_terminal_non_delivery(
 
     async with store() as db:
         scope = await db.get(TeamGithubScope, 5)
-        await github_watcher_service._reconcile_closed_issues(db, scope, ClosedIssue())
+        await reconcile_closed(db, scope, ClosedIssue())
     async with store() as db:
         row = (await db.execute(text(
             "SELECT delivery_outcome, fact_source, fact_time FROM factory_audit_events"
@@ -3554,7 +3563,6 @@ async def _check_a30_closed_unmerged_terminal_consumer_keeps_continuation_guards
         GithubApprovalRequest, GithubAttemptScopeRevision, TeamGithubScope,
     )
     from app.services.github_dispatch_service import github_dispatch_service
-    from app.services.github_watcher_service import github_watcher_service
 
     await _install_marker(store)
     await _seed_team(store)
@@ -3627,7 +3635,7 @@ async def _check_a30_closed_unmerged_terminal_consumer_keeps_continuation_guards
                  "nonce_changed_during_read": change_nonce}.get(case))
     async with store() as db:
         scope = await db.get(TeamGithubScope, 5)
-        await github_watcher_service._reconcile_closed_issues(db, scope, github)
+        await reconcile_closed(db, scope, github)
 
     facts = await _facts(store, event_kind="delivery_evidence")
     after = await _authority(store, 130)
@@ -3696,7 +3704,7 @@ async def _check_t01_terminal_claim_refuses_continuing_authority_on_both_paths(
         GithubApprovalRequest, GithubAttemptScopeRevision, TeamGithubScope,
     )
     from app.services.github_dispatch_service import github_dispatch_service
-    from app.services.github_watcher_service import GithubWatcherService, github_watcher_service
+    from app.services.github_watcher_service import GithubWatcherService
 
     await _install_marker(store)
     await _seed_team(store)
@@ -3768,7 +3776,7 @@ async def _check_t01_terminal_claim_refuses_continuing_authority_on_both_paths(
 
     async with store() as db:
         scope = await db.get(TeamGithubScope, 5)
-        await github_watcher_service._reconcile_closed_issues(db, scope, ClosedNotPlanned())
+        await reconcile_closed(db, scope, ClosedNotPlanned())
 
     facts = await _facts(store, event_kind="delivery_evidence")
     after = await _authority(store, 160)
