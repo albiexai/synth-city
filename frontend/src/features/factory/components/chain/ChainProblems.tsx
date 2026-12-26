@@ -1,7 +1,16 @@
 import { AlertTriangle } from "lucide-react";
-import type { CampaignChainResponse, ChainProblem } from "@/types/factory";
+import type { CampaignChainResponse, ChainProblem, ChainState } from "@/types/factory";
 import { anchor } from "../styles";
-import { chainStates } from "./chainStates";
+
+// The words of the approved mockup (DP-V1b).
+const chainStates: Record<ChainState, string> = {
+  delivered: "Delivered",
+  under_way: "Under way",
+  ready: "Ready",
+  blocked: "Blocked",
+  label_missing: "Label missing",
+  needs_attention: "Needs attention",
+};
 
 /** The problems of the chain and the issues that have no place in it, as text with links. */
 export function ChainProblems({ data }: { data: CampaignChainResponse }) {
