@@ -20,6 +20,7 @@ from app.models.database import FactoryAuditEvent, FactoryContextKey
 from app.services import factory_audit_service as audit
 from app.services import factory_metrics_service as metrics
 from app.services.user_bootstrap import ensure_bootstrap_admin
+from tests.agent_teams.ready_round import dispatch_ready
 
 pytestmark = pytest.mark.asyncio
 
@@ -1955,9 +1956,9 @@ async def _check_c08_dispatch_pending_launch_failures_record_scheduler_releases(
         slots = list((await db.execute(
             select(AgentTeamSlot).where(AgentTeamSlot.preset_id == 8)
             .order_by(AgentTeamSlot.position))).scalars().all())
-        await github_dispatch_service.dispatch_pending(
+        await dispatch_ready(
             db, scope, slots, launcher=launcher,
-            issue_labels_by_number={86: ["area:backend"]})
+            labels={86: ["area:backend"]})
 
     async with store() as db:
         status, lease_item = (await db.execute(text(
