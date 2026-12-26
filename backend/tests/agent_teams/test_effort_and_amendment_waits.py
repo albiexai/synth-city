@@ -32,7 +32,7 @@ async def _effort_events(fx):
 
 
 async def _at_limit(fx):
-    await _limited(fx, limit=15, effort_elapsed_seconds=899, effort_last_tick_at=T0)
+    await _limited(fx, limit=15, effort_elapsed_seconds=898, effort_last_tick_at=T0)
     await _tick(fx, T0 + timedelta(seconds=2))
 
 
