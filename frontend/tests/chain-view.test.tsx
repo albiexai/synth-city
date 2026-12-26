@@ -127,6 +127,24 @@ describe("the chain view of the Work page", () => { // invariant
     expect(Object.fromEntries(address())).toEqual({ team_id: "2", view: "chain" });
   });
 
+  it("opens the graph anew for another repository, also one that it read before", async () => {
+    const two = [{ scope_id: 3, repository: "example/shop" }, { scope_id: 1, repository: "example/api" }];
+    fixtureFetch((path, query) => {
+      if (path === "factory/repositories") return jsonResponse(repositories.normal.response);
+      if (path === "factory/campaigns") return jsonResponse({ campaigns: [{ id: 7, selector: "milestone:v9", team: { id: 1 } }] });
+      return jsonResponse(chain({ repositories: two, scope_id: Number(query.get("scope_id")) }));
+    });
+    await open("/work?team_id=1&scope_id=3&view=chain");
+    const show = async (scope: string) => {
+      fireEvent.change(screen.getByRole("combobox", { name: "Repository" }), { target: { value: scope } });
+      await settle();
+      await settle();
+      return screen.getByRole("group", { name: "Chain graph" });
+    };
+    const other = await show("1");
+    expect(await show("3")).not.toBe(other);
+  });
+
   it("names the longest remaining chain, what it does not count, and that it can be longer", async () => {
     serve(chain({
       longest: { issue_numbers: [101, 102, 103], length: 2, incomplete: true },
@@ -158,6 +176,9 @@ describe("the chain view of the Work page", () => { // invariant
       })),
     }));
     await open("/work?team_id=1&view=chain");
+
+    // The issues with a place are in the graph; the others are in the list below.
+    expect(within(screen.getByRole("group", { name: "Chain graph" })).getAllByRole("button")).toHaveLength(2);
 
     const [cycle, cancelled, unread] = within(screen.getByRole("list", { name: "Problems" })).getAllByRole("listitem");
     expect(cycle).toHaveTextContent("#201 and #202 wait for each other");
