@@ -413,9 +413,10 @@ def work_filters(
     owner_slot_id: int | None = Query(None, ge=1, le=2**63 - 1),
     issue_number: int | None = Query(None, ge=1, le=2**63 - 1),
     sort: str = Query("updated", pattern="^(updated|status|priority)$"),
+    dependency: bool = Query(False),
 ):
     return wire.WorkFilters(**selected.model_dump(), campaign_id=campaign_id, category=category, owner_slot_id=owner_slot_id,
-                            issue_number=issue_number, sort=sort)
+                            issue_number=issue_number, sort=sort, dependency=dependency)
 
 
 async def _shared_projection(request, db, visibility, query, model, load, *, retain=None):
