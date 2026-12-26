@@ -4,19 +4,21 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models.database  # noqa: F401
 from app.config import settings
-from app.database import Base, get_db
-from app.main import app
-from app.models.database import BridgeSessionAttachment, MailAgentSession, MailTeamMember
+from app.database import Base
+from app.models.database import (
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, BridgeSessionAttachment, MailAgentSession, MailTeamMember,
+)
+from app.services.agent_bridge import terminal_access
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.agent_mail_service import agent_mail_service
-from app.services import principal
+from tests.auth_clients import admin, anonymous, director, emergency_key, gated_app, member
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 
@@ -32,21 +34,38 @@ async def db():
     await engine.dispose()
 
 
-@pytest_asyncio.fixture
-async def client(db):
-    async def _override():
-        yield db
+@pytest.fixture
+def gated(db):
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as real_app:
+        yield real_app
 
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c
-    app.dependency_overrides.clear()
+
+@pytest_asyncio.fixture
+async def admin_client(gated, db):
+    """An admin: the least person who gets an attachment ticket."""
+    async with admin(gated, db) as caller:
+        yield caller
+
+
+client = admin_client
+
+
+@pytest_asyncio.fixture
+async def member_client(gated, db):
+    async with member(gated, db) as caller:
+        yield caller
+
+
+@pytest_asyncio.fixture
+async def anonymous_client(gated):
+    """No user credential: nobody, or an agent that sends only its Mail token."""
+    async with anonymous(gated) as caller:
+        yield caller
 
 
 @pytest.fixture(autouse=True)
 def attachment_boundaries(monkeypatch, tmp_path):
-    monkeypatch.setattr(settings, "operator_token", "test-operator-secret")
+    monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: target.partition(":")[0])
     monkeypatch.setattr(settings, "bridge_attachment_dir", str(tmp_path / "attachments"))
     monkeypatch.setattr(settings, "bridge_attachment_agent_root", None)
     monkeypatch.setattr(settings, "bridge_attachment_max_bytes", 1024)
@@ -65,11 +84,10 @@ def attachment_boundaries(monkeypatch, tmp_path):
     )
 
 
-async def _token(client, *, target="snazzyemail:0.0", headers=None) -> str:
+async def _token(client, *, target="snazzyemail:0.0") -> str:
     response = await client.get(
         "/api/v1/agent-bridge/token",
         params={"target": target, "purpose": "attachment"},
-        headers=headers,
     )
     assert response.status_code == 200
     return response.json()["token"]
@@ -120,7 +138,7 @@ async def test_attachment_token_is_required_and_single_use(client):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_attachment_token_is_bound_to_target_and_cannot_paste_anonymously(client, monkeypatch):
+async def test_attachment_token_is_bound_to_target_and_cannot_paste_anonymously(client, anonymous_client, monkeypatch):
     token = await _token(client)
     mismatched = await client.get(
         "/api/v1/agent-bridge/sessions/other:0.0/attachments",
@@ -139,7 +157,7 @@ async def test_attachment_token_is_bound_to_target_and_cannot_paste_anonymously(
         "app.services.agent_bridge.attachments.subprocess.run",
         lambda args, **_kwargs: calls.append(args),
     )
-    refused = await client.post(
+    refused = await anonymous_client.post(
         f"/api/v1/agent-bridge/sessions/snazzyemail:0.0/attachments/{upload.json()['id']}/paste",
         headers={"X-Synth-City-Terminal-Token": await _token(client)},
         json={"submit": False},
@@ -150,14 +168,10 @@ async def test_attachment_token_is_bound_to_target_and_cannot_paste_anonymously(
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_image_paste_refuses_a_member(client, monkeypatch):
-    async def member_source(request, db):
-        return principal.Principal(user_id=1, role="member", credential="emergency_key", via="api")
-
-    monkeypatch.setattr(principal, "PRINCIPAL_SOURCES", [member_source])
+async def test_image_paste_refuses_a_member(client, member_client):
     base = "/api/v1/agent-bridge/sessions/snazzyemail:0.0"
     token = {"X-Synth-City-Terminal-Token": await _token(client)}
-    paste = await client.post(f"{base}/attachments/1/paste", json={"submit": False}, headers=token)
+    paste = await member_client.post(f"{base}/attachments/1/paste", json={"submit": False}, headers=token)
     assert (paste.status_code, paste.json()["detail"]["code"]) == (403, "admin_required")
 
 
@@ -167,56 +181,52 @@ async def test_image_paste_refuses_a_member(client, monkeypatch):
     ("agent-bridge", "app.api.v1.agent_bridge.router.kill_session"),
     ("cc-bridge", "app.services.cc_bridge.spawn.kill_session"),
 ])
-async def test_pane_deletion_checks_user_role(client, monkeypatch, bridge, kill_handler):
-    role = "member"
-
-    async def session_source(request, db):
-        # A synthetic credential source exercises the role without an operator key.
-        return principal.Principal(user_id=1, role=role, credential="test_session", via="api")  # type: ignore[arg-type]
-
+async def test_pane_deletion_checks_user_role(client, member_client, monkeypatch, bridge, kill_handler):
     calls = []
 
     def kill_session(*, session_name, cleanup_worktree):
         calls.append((session_name, cleanup_worktree))
         return {"success": True}
 
-    monkeypatch.setattr(principal, "PRINCIPAL_SOURCES", [session_source])
     monkeypatch.setattr(kill_handler, kill_session)
     path = f"/api/v1/{bridge}/sessions/synthetic:0.0"
 
-    refused = await client.delete(path)
+    refused = await member_client.delete(path)
     assert (refused.status_code, refused.json()["detail"]["code"]) == (403, "admin_required")
     assert calls == []
 
-    role = "admin"
     accepted = await client.delete(path, params={"cleanup_worktree": "true"})
     assert accepted.status_code == 200
     assert accepted.json() == {"success": True}
     assert calls == [("synthetic:0.0", True)]
 
 
-@pytest_asyncio.fixture(params=[False, True], ids=["sign-in-off", "sign-in-on"])
-async def bound_attachment(request, client, db, monkeypatch):
-    monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client" if request.param else "")
-    monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
-    monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+@pytest_asyncio.fixture
+async def bound_attachment(client, db, monkeypatch):
     target_names = {"snazzyemail:0.0": "snazzyemail", "other:0.0": "other"}
     monkeypatch.setattr("app.services.agent_bridge.terminal_access._resolve_legacy_session", target_names.get)
-    operator = {"X-Synth-City-Operator-Token": settings.operator_token}
     upload = await client.post(
         "/api/v1/agent-bridge/sessions/snazzyemail:0.0/attachments",
-        headers={"X-Synth-City-Terminal-Token": await _token(client, headers=operator)},
+        headers={"X-Synth-City-Terminal-Token": await _token(client)},
         files={"file": ("screen.png", PNG_BYTES, "image/png")},
     )
     assert upload.status_code == 200
     capability = "synthetic-attachment-capability"
-    member = MailTeamMember(identity_key="attachment-fixture", display_name="Attachment fixture",
-                            repo_id="fixture", repo_path="/fixture", repo_name="fixture")
-    db.add(member)
+    mate = MailTeamMember(identity_key="attachment-fixture", display_name="Attachment fixture",
+                          repo_id="fixture", repo_path="/fixture", repo_name="fixture")
+    team = AgentTeamPreset(name="Fixture team")
+    db.add_all([mate, team])
     await db.flush()
+    slot = AgentTeamSlot(preset_id=team.id, display_name="Fixture", provider="claude-code", repo_id="fixture",
+                         repo_path="/fixture", repo_name="fixture")
+    db.add(slot)
+    await db.flush()
+    # With sign-in required, an agent's token needs a slot, and its pane must be bound to that slot.
+    db.add(AgentPaneBinding(preset_id=team.id, slot_id=slot.id, pane_pid=31337, pane_proc_start="123"))
     session = MailAgentSession(
-        member_id=member.id,
+        member_id=mate.id,
+        team_preset_id=team.id,
+        team_slot_id=slot.id,
         source="mcp",
         session_key="attachment-fixture",
         capability_token_hash=agent_mail_service.hash_capability_token(capability),
@@ -237,26 +247,26 @@ async def bound_attachment(request, client, db, monkeypatch):
     monkeypatch.setattr(agent_bridge_attachment_service, "_send_tmux_prompt", send)
     return SimpleNamespace(
         url=f"/api/v1/agent-bridge/sessions/snazzyemail:0.0/attachments/{upload.json()['id']}/paste",
-        session=session, observed=observed, send=send, capability=capability, operator=operator,
+        session=session, observed=observed, send=send, capability=capability,
     )
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_current_mcp_session_pastes_its_attachment_by_pane_id(client, bound_attachment):
+async def test_current_mcp_session_pastes_its_attachment_by_pane_id(client, anonymous_client, bound_attachment):
     fixture = bound_attachment
     headers = {
-        "X-Synth-City-Terminal-Token": await _token(client, headers=fixture.operator),
+        "X-Synth-City-Terminal-Token": await _token(client),
         "X-Synth-City-Session-Token": fixture.capability,
     }
-    response = await client.post(fixture.url, headers=headers, json={"submit": True})
+    response = await anonymous_client.post(fixture.url, headers=headers, json={"submit": True})
     assert response.status_code == 200
     assert response.json() == {"pasted": True, "submitted": True, "target": "snazzyemail:0.0"}
     fixture.send.assert_called_once()
     assert fixture.send.call_args.args[0] == "%7"
     assert fixture.send.call_args.kwargs == {"submit": True}
 
-    assert (await client.post(fixture.url, headers=headers, json={"submit": True})).status_code == 401
+    assert (await anonymous_client.post(fixture.url, headers=headers, json={"submit": True})).status_code == 401
     fixture.send.assert_called_once()
 
 
@@ -265,29 +275,33 @@ async def test_current_mcp_session_pastes_its_attachment_by_pane_id(client, boun
 @pytest.mark.parametrize("field,value", [
     ("source", "hook"), ("tmux_target", "other:0.0"), ("pane_id", None),
     ("pid", 31338), ("bound_pane_pid", None), ("bound_pane_proc_start", None),
-    ("bound_pane_proc_start", "124"),
+    ("bound_pane_proc_start", "124"), ("mailbox_status", "offline"),
 ])
-async def test_attachment_paste_requires_current_mcp_ownership(client, db, bound_attachment, field, value):
+async def test_attachment_paste_requires_current_mcp_ownership(client, gated, db, bound_attachment, field, value):
     fixture = bound_attachment
     setattr(fixture.session, field, value)
     await db.commit()
-    response = await client.post(fixture.url, headers={
-        "X-Synth-City-Terminal-Token": await _token(client, headers=fixture.operator),
-        "X-Synth-City-Session-Token": fixture.capability,
-        **fixture.operator,
-    }, json={"submit": True})
-    assert (response.status_code, response.json().get("detail")) == (403, "attachment_target_not_owned")
+    ticket = await _token(client)
+    # About the key: next to an agent's token it opens nothing more.
+    async with emergency_key(gated) as keyed:
+        response = await keyed.post(fixture.url, headers={
+            "X-Synth-City-Terminal-Token": ticket, "X-Synth-City-Session-Token": fixture.capability,
+        }, json={"submit": True})
+    # The token check itself refuses a session that is offline or has lost its pane; the paste refuses the others.
+    stale = field in {"bound_pane_pid", "bound_pane_proc_start", "mailbox_status"}
+    expected = (401, "session_token_stale") if stale else (403, "attachment_target_not_owned")
+    assert (response.status_code, response.json().get("detail")) == expected
     fixture.send.assert_not_called()
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field,value", [("pane_id", "%8"), ("pid", "31338"), ("tmux_target", "other:0.0")])
-async def test_attachment_paste_requires_matching_discovery(client, bound_attachment, field, value):
+async def test_attachment_paste_requires_matching_discovery(client, anonymous_client, bound_attachment, field, value):
     fixture = bound_attachment
     fixture.observed[0][field] = value
-    response = await client.post(fixture.url, headers={
-        "X-Synth-City-Terminal-Token": await _token(client, headers=fixture.operator),
+    response = await anonymous_client.post(fixture.url, headers={
+        "X-Synth-City-Terminal-Token": await _token(client),
         "X-Synth-City-Session-Token": fixture.capability,
     }, json={"submit": True})
     assert (response.status_code, response.json().get("detail")) == (403, "attachment_target_not_owned")
@@ -296,35 +310,19 @@ async def test_attachment_paste_requires_matching_discovery(client, bound_attach
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bound_attachment", [False], indirect=True)
-async def test_offline_mcp_session_cannot_paste_with_optional_capabilities(client, db, bound_attachment, monkeypatch):
-    fixture = bound_attachment
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    fixture.session.mailbox_status = "offline"
-    await db.commit()
-    response = await client.post(fixture.url, headers={
-        "X-Synth-City-Terminal-Token": await _token(client, headers=fixture.operator),
-        "X-Synth-City-Session-Token": fixture.capability,
-    }, json={"submit": True})
-    assert (response.status_code, response.json().get("detail")) == (403, "attachment_target_not_owned")
-    fixture.send.assert_not_called()
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_mcp_attachment_paste_requires_ticket_and_same_origin(client, bound_attachment):
+async def test_mcp_attachment_paste_requires_ticket_and_same_origin(client, anonymous_client, bound_attachment):
     fixture = bound_attachment
     ticket = "X-Synth-City-Terminal-Token"
     capability = {"X-Synth-City-Session-Token": fixture.capability}
-    other_target_ticket = await _token(client, target="other:0.0", headers=fixture.operator)
-    valid_ticket = await _token(client, headers=fixture.operator)
+    other_target_ticket = await _token(client, target="other:0.0")
+    valid_ticket = await _token(client)
     for extra, expected in (
         ({}, 401),
         ({ticket: other_target_ticket}, 401),
         ({ticket: valid_ticket, "Origin": "https://unrelated.example"}, 403),
         ({ticket: valid_ticket, "X-Synth-City-Session-Token": "synthetic-invalid-capability"}, 401),
     ):
-        response = await client.post(fixture.url, headers={**capability, **extra}, json={"submit": True})
+        response = await anonymous_client.post(fixture.url, headers={**capability, **extra}, json={"submit": True})
         assert response.status_code == expected
     fixture.send.assert_not_called()
 
@@ -378,10 +376,7 @@ async def test_paste_attachment_sends_literal_text_then_delayed_enter(client, mo
 
     response = await client.post(
         f"/api/v1/agent-bridge/sessions/snazzyemail:0.0/attachments/{attachment_id}/paste",
-        headers={
-            "X-Synth-City-Terminal-Token": await _token(client),
-            "X-Synth-City-Operator-Token": "test-operator-secret",
-        },
+        headers={"X-Synth-City-Terminal-Token": await _token(client)},
         json={"submit": True, "prefix": "Look: ", "suffix": "\nthanks"},
     )
 
@@ -415,10 +410,7 @@ async def test_paste_attachment_can_require_interactive_relay(client, monkeypatc
 
     response = await client.post(
         f"/api/v1/agent-bridge/sessions/snazzyemail:0.0/attachments/{attachment_id}/paste",
-        headers={
-            "X-Synth-City-Terminal-Token": await _token(client),
-            "X-Synth-City-Operator-Token": "test-operator-secret",
-        },
+        headers={"X-Synth-City-Terminal-Token": await _token(client)},
         json={"submit": False, "require_interactive_relay": True},
     )
 
@@ -447,7 +439,35 @@ async def test_delete_attachment_removes_file_and_row(client, db):
     assert response.status_code == 200
     assert response.json()["deleted"] is True
     assert not Path(storage_path).exists()
-    assert await db.get(BridgeSessionAttachment, attachment_id) is None
+    assert await db.get(BridgeSessionAttachment, attachment_id, populate_existing=True) is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_upload_and_delete_refuse_a_caller_without_a_ticket(client, gated, db):
+    """Both routes check only the ticket. An admin gets one; the nearest caller who does not is the pane's Director."""
+    target = "snazzyemail:0.0"
+    base = f"/api/v1/agent-bridge/sessions/{target}/attachments"
+    image = {"file": ("screen.png", PNG_BYTES, "image/png")}
+    used = {"X-Synth-City-Terminal-Token": await _token(client)}
+    attachment_id = (await client.post(base, headers=used, files=image)).json()["id"]
+    team = AgentTeamPreset(name="Team of the pane")
+    db.add(team)
+    await db.flush()
+    db.add(AgentPaneBinding(preset_id=team.id, pane_pid=31337, pane_proc_start="123", tmux_target=target))
+    async with director(gated, db, team.id) as director_client:
+        ticket = await director_client.get("/api/v1/agent-bridge/token", params={"target": target, "purpose": "attachment"})
+        assert (ticket.status_code, ticket.json()["detail"]) == (403, {"code": "admin_required"})
+        for method, url, body in (("POST", base, {"files": image}), ("DELETE", f"{base}/{attachment_id}", {})):
+            other_target = {"X-Synth-City-Terminal-Token": await _token(client, target="other:0.0")}
+            for caller, headers in ((director_client, {}), (client, {}), (client, used), (client, other_target)):
+                refused = await caller.request(method, url, headers=headers, **body)
+                assert (refused.status_code, refused.json()["detail"]) == (401, "Invalid or expired token")
+
+    kept = (await db.scalars(select(BridgeSessionAttachment))).one()
+    assert (kept.id, kept.target) == (attachment_id, target)
+    files = [path for path in Path(settings.bridge_attachment_dir).rglob("*") if path.is_file()]
+    assert files == [Path(kept.storage_path)] and files[0].read_bytes() == PNG_BYTES
 
 
 @pytest.mark.asyncio

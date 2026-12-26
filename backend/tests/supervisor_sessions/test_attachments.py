@@ -18,7 +18,8 @@ from app.api.v1.read_authority import ActorReadIdentity
 from app.config import settings
 from app.database import _run_sqlite_compat_migrations
 from app.models.database import (
-    MailAgentSession, MailExternalActor, MailTeamMember, SupervisorSession, SupervisorWriterReservation, UserSession,
+    AgentPaneBinding, AgentTeamSlot, MailAgentSession, MailExternalActor, MailTeamMember, SupervisorSession,
+    SupervisorWriterReservation, UserSession,
 )
 from app.services.agent_bridge import terminal_access
 from app.services.agent_bridge.attachments import AttachmentNotFound, agent_bridge_attachment_service
@@ -146,14 +147,6 @@ async def test_attachment_handler_requires_live_owner_type_authority(env):
         with pytest.raises(HTTPException) as error:
             await routes._attachment_session(db, 1, identity)
     assert (error.value.status_code, error.value.detail) == (403, "supervisor_session_not_owner")
-
-
-async def test_attachment_handler_requires_signin_mode_even_for_emergency_key(env, monkeypatch):
-    monkeypatch.setattr(env.signin, "github_oauth_client_id", "")
-    async with env.sessions() as db:
-        with pytest.raises(HTTPException) as error:
-            await routes._attachment_session(db, 1, "emergency_key")
-    assert (error.value.status_code, error.value.detail) == (409, "supervisor_sessions_require_signin")
 
 
 async def test_attachment_routes_refuse_a_missing_session(env, terminal_client, attachment_root):
@@ -420,8 +413,13 @@ async def test_agent_identities_cannot_paste(env, terminal_client, attachment_ro
         )
         db.add(member)
         await db.flush()
+        slot = AgentTeamSlot(preset_id=1, display_name="Fixture", provider="claude-code", repo_id="fixture",
+                             repo_path="/fixture", repo_name="fixture")
+        db.add(slot)
+        await db.flush()
+        db.add(AgentPaneBinding(preset_id=1, slot_id=slot.id, pane_pid=PID, pane_proc_start=START))
         db.add(MailAgentSession(
-            member_id=member.id, source="mcp", session_key="fixture",
+            member_id=member.id, source="mcp", session_key="fixture", team_preset_id=1, team_slot_id=slot.id,
             capability_token_hash=agent_mail_service.hash_capability_token(mail_token),
             pid=PID, bound_pane_pid=PID, bound_pane_proc_start=START,
         ))
@@ -480,18 +478,3 @@ async def test_paste_rechecks_own_connection_before_using_buffer(
     assert any(argv[0] == "delete-buffer" for argv, _ in transport.calls)
     assert all("paste-buffer" not in arg and "send-keys" not in arg for argv, _ in transport.calls for arg in argv)
     assert await current_writers(env) == []
-
-
-async def test_attachment_routes_require_signin_mode(env, terminal_client, attachment_root, monkeypatch):
-    client, _ = terminal_client
-    identity = {"X-Synth-City-Operator-Token": env.signin.operator_token}
-    path = f"{ATTACHMENTS}/1"
-    monkeypatch.setattr(env.signin, "github_oauth_client_id", "")
-    for response in (
-        upload(client, identity),
-        client.get(ATTACHMENTS, headers=identity),
-        client.delete(path, headers=identity),
-        client.post(f"{path}/paste", headers=identity, json={}),
-    ):
-        assert response.status_code == 409
-        assert response.json() == {"detail": "supervisor_sessions_require_signin"}

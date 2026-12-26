@@ -445,9 +445,3 @@ async def test_ticket_role_and_mobile_limits(env, terminal_client):
     issue(client, identity)
     response = client.get(path, params={"purpose": "type"}, headers=identity)
     assert response.status_code == 403 and response.json() == {"detail": "read_only_session"}
-
-
-async def test_ticket_signin_off_is_409(env, terminal_client, monkeypatch):
-    client, _ = terminal_client
-    monkeypatch.setattr(env.signin, "github_oauth_client_id", "")
-    assert client.get(f"{PATH}/1/terminal-ticket").status_code == 409
