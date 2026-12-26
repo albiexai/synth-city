@@ -17,9 +17,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.api.v1.agent_teams as agent_teams_routes
 from app.config import settings
-from app.database import Base, get_db
-from app.main import app
+from app.database import Base
 from app.models.database import (
+    AgentPaneBinding,
     AgentTeamPreset,
     AgentTeamSlot,
     FactoryAuditEvent,
@@ -84,20 +84,14 @@ async def client_and_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
-
-    async def _get_db():
-        async with maker() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = _get_db
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport,
-        base_url="http://test",
-        headers={"X-Synth-City-Session-Token": DEFAULT_TOKEN},
-    ) as ac:
-        yield ac, maker
-    app.dependency_overrides.clear()
+    with auth_clients.gated_app(maker) as gated:
+        transport = httpx.ASGITransport(app=gated)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-Synth-City-Session-Token": DEFAULT_TOKEN},
+        ) as ac:
+            yield ac, maker
     await engine.dispose()
 
 
@@ -108,21 +102,25 @@ async def wal_client_and_db(tmp_path):
         await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
-
-    async def _get_db():
-        async with maker() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = _get_db
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport,
-        base_url="http://test",
-        headers={"X-Synth-City-Session-Token": DEFAULT_TOKEN},
-    ) as ac:
-        yield ac, maker
-    app.dependency_overrides.clear()
+    with auth_clients.gated_app(maker) as gated:
+        transport = httpx.ASGITransport(app=gated)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-Synth-City-Session-Token": DEFAULT_TOKEN},
+        ) as ac:
+            yield ac, maker
     await engine.dispose()
+
+
+async def _bind_pane(db, slot_id):
+    """Bind the live pane of a slot's Mail token, which sign-in requires. Return the slot's team."""
+    slot = None if slot_id is None else await db.get(AgentTeamSlot, slot_id)
+    pane = select(AgentPaneBinding.id).where(AgentPaneBinding.slot_id == slot_id)
+    if slot is not None and await db.scalar(pane) is None:
+        db.add(AgentPaneBinding(pane_pid=1000 + slot_id, pane_proc_start=f"start-{slot_id}",
+                                slot_id=slot_id, preset_id=slot.preset_id))
+    return None if slot is None else slot.preset_id
 
 
 async def _seed_item(maker, **overrides):
@@ -182,6 +180,7 @@ async def _seed_item(maker, **overrides):
         existing_session.team_slot_id = owner.id
         existing_session.bound_pane_pid = 1000 + owner.id
         existing_session.bound_pane_proc_start = f"start-{owner.id}"
+        await _bind_pane(db, owner.id)
         values = {
             "scope_id": scope.id,
             "issue_number": 1,
@@ -284,6 +283,7 @@ async def _seed_leased_item(
         existing_session.team_slot_id = owner.id
         existing_session.bound_pane_pid = 1000 + owner.id
         existing_session.bound_pane_proc_start = f"start-{owner.id}"
+        await _bind_pane(db, owner.id)
         scope = TeamGithubScope(
             preset_id=preset.id,
             repo_owner="o",
@@ -337,6 +337,7 @@ async def _token_for_slot(maker, slot_id: int | None, *, key: str = "mcp:auth") 
                 source="mcp",
                 session_key=key,
                 team_slot_id=slot_id,
+                team_preset_id=await _bind_pane(db, slot_id),
                 capability_token_hash=agent_mail_service.hash_capability_token(token),
                 bound_pane_pid=(1000 + slot_id if slot_id is not None else None),
                 bound_pane_proc_start=(
@@ -1909,8 +1910,8 @@ async def test_an_unbound_session_cannot_speak_for_a_slot(client_and_db):
         json={"work_item_id": item_id, "status": "triaging", "note": "n"},
         headers=_auth(token),
     )
-    assert response.status_code == 403
-    assert response.json()["detail"] == "session_not_slot_bound"
+    assert response.status_code == 401  # Sign-in refuses a token with no bound pane before the status rule.
+    assert response.json()["detail"] == "session_token_stale"
 
 
 @pytest.mark.asyncio
@@ -2129,7 +2130,7 @@ async def test_pull_report_of_a_cancelled_attempt_is_refused_and_saves_nothing(
     wal_client_and_db, monkeypatch, status, extra,
 ):
     _, maker = wal_client_and_db
-    monkeypatch.setattr(settings, "signin_required", True)  # The older tests in this file still run with sign-in off.
+    monkeypatch.setattr(settings, "signin_required", True)
     item_id, owner_id, *_ = await _seed_leased_item(maker, dispatch_status="dispatched")
     monkeypatch.setattr(settings, "github_app_bot_login", "deck[bot]")
     monkeypatch.setattr(github_app_auth_service, "require_configuration", lambda **_kwargs: None)
