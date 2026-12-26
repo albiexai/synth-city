@@ -63,11 +63,11 @@ def held(evaluation):
     return {"dependency_hold": to_json(evaluation), "dependency_checked_at": evaluation.observed_at}
 
 
-async def linked(store, links):
+async def linked(store, links, *, complete=True):
     at = (START + timedelta(days=2)).replace(tzinfo=timezone.utc)  # after the job's own failed attempt
     async with store.maker() as db:
         await store_links(db, "acme/one", [
-            IssueLinks(("acme/one", number), "read", True, len(found), tuple(found), at)
+            IssueLinks(("acme/one", number), "read", complete, len(found), tuple(found), at)
             for number, found in links.items()], started_at=at)
 
 
@@ -187,6 +187,41 @@ async def test_team_that_is_off_has_decisions(factory_store):
     assert (ids.scopes["one"], 2) in result.dependencies.decisions
 
 
+@pytest.mark.parametrize("unknown, problem", [
+    ("no decision", "links_unread"), ("links unread", "links_unread"), ("links incomplete", "blocker_unknown")])
+async def test_unknown_dependencies_are_never_ready(factory_store, unknown, problem):
+    ids = await campaign_team(factory_store, "one")
+    await reading(factory_store, one=[listed(1, LABEL)])
+    if unknown != "links unread":
+        await linked(factory_store, {1: []}, complete=unknown != "links incomplete")
+    if unknown != "no decision":
+        await shown(factory_store, ids.scopes["one"], decided(1))
+
+    result = await chain_of(factory_store, ids.campaign)
+
+    assert states(result) == {1: {"blocked"}}
+    assert [(found.reason, found.numbers) for found in result.chain.problems] == [(problem, (1,))]
+
+
+async def test_queued_work_is_ready_only_with_its_label_and_before_its_start(factory_store):
+    ids = await campaign_team(factory_store, "one")
+    scope, started = ids.scopes["one"], START + timedelta(hours=2)
+    waiting = {"kind": "waiting", "dependency_issue_number": 9}
+    await add(factory_store, *(work(scope, number) for number in (1, 2, 3)), work(scope, 4, first_brief_at=started),
+              work(scope, 5, attention_disposition=waiting),
+              work(scope, 6, "cancelled", first_brief_at=started))  # withdrawn: it is not started work
+    await reading(factory_store, one=[
+        listed(1, LABEL), listed(2), listed(3), listed(4, LABEL), listed(5, LABEL), listed(6, LABEL)])
+    await linked(factory_store, {number: [] for number in (1, 2, 4, 5, 6)} | {3: [blocker(1)]})
+    await shown(factory_store, scope, *(decided(number) for number in (1, 2, 4, 5, 6)), decided(3, blocker(1)))
+
+    result = await chain_of(factory_store, ids.campaign)
+
+    assert states(result) == {
+        1: {"ready"}, 2: {"label_missing"}, 3: {"label_missing", "blocked"}, 4: {"under_way"}, 5: {"blocked"},
+        6: {"ready"}}
+
+
 async def test_reopened_delivered_blocker_needs_attention(factory_store):
     ids = await campaign_team(factory_store, "one")
     await add(factory_store, work(ids.scopes["one"], 1, "merged", auto_merged_at=START + timedelta(hours=2)))
@@ -214,6 +249,8 @@ async def test_chain_and_work_page_agree_on_states(client, factory_store):
     await reading(factory_store, one=[
         listed(1, closed="completed"), listed(2, closed="completed"), listed(3, LABEL, "area:ui"), listed(4, LABEL),
         listed(5, LABEL), listed(6, LABEL), listed(7), listed(8, closed="not_planned")])
+    await linked(factory_store, {number: [] for number in (1, 2, 3, 4, 6, 7)} | {5: [blocker(3)]})
+    await shown(factory_store, scope, decided(6), decided(7))
 
     result = await chain_of(factory_store, ids.campaign)
 
