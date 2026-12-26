@@ -430,6 +430,23 @@ async def test_team_that_is_resumed_meanwhile_is_refused(team, back, options):  
     assert await team.seen() == rows
 
 
+@pytest.mark.parametrize("options", [(), ("--withdraw",)], ids=["check", "withdraw"])
+@pytest.mark.parametrize("model, change", [
+    (TeamGithubScope, {"dispatch_label": "new-ready"}), (TeamGithubScope, {"base_ref": "origin/next"}),
+    (AgentTeamPreset, {"backlog_milestone": "Next"})], ids=["label", "branch", "milestone"])
+@pytest.mark.asyncio
+async def test_settings_that_change_meanwhile_are_never_safe(team, back, model, change, options):  # noqa: F811
+    """The answer is about the old settings. With the old label the item would be withdrawn; it has the new one."""
+    await back.set_state("paused")
+    if options:
+        await team.add(1)
+        team.github.answers[f"{ISSUES}/1"] = team.github.issue(1, labels=("new-ready",))
+    rows, row_id = await team.seen(), team.ids.scope if model is TeamGithubScope else team.ids.preset
+    team.github.during[ISSUES] = lambda: team.change(model, row_id, **change)
+    assert (await back(*options))[0] == 2 and "changed" in back.problems[0]
+    assert await team.seen() == rows
+
+
 @pytest.mark.parametrize("change", ["made", "queued again"])
 @pytest.mark.asyncio
 async def test_item_that_the_poll_changes_meanwhile_is_never_safe(team, back, change):  # noqa: F811
