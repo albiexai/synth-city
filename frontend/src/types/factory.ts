@@ -921,3 +921,58 @@ export type CampaignListResponse = {
   has_more: boolean;
   next_cursor: string | null;
 };
+
+// #2714: the chain of a campaign (GET /factory/campaigns/{id}/chain). Only the fields that the web app reads.
+export type ChainState = "delivered" | "under_way" | "ready" | "blocked" | "label_missing" | "needs_attention";
+
+export type ChainIssue = { issue_number: number; title: string; url: string; state: ChainState };
+
+/** An issue with a place in the graph. */
+export type ChainStation = ChainIssue & {
+  states: ChainState[];
+  column: number;
+  lane: string;
+  row: number;
+  owner: string | null;
+  /** Ids of the outside blockers that hold this issue. */
+  outside: string[];
+  /** What it waits for, as this reader may see it. */
+  dependencies?: { blockers: { hidden: boolean; reason: string; text: string; url?: string }[] };
+};
+
+/** An undone blocker from outside the campaign. A hidden one names nothing. */
+export type ChainOutside = {
+  id: string;
+  hidden: boolean;
+  repository?: string;
+  issue_number?: number;
+  title?: string;
+  url?: string;
+  reason: string;
+  holds: number[];
+};
+
+export type ChainProblem = {
+  reason: "cycle" | "links_unread" | "blocker_unknown" | "blocker_cancelled";
+  text: string;
+  issue_numbers: number[];
+  /** A cancelled blocker. One that the reader may not see has no address. */
+  blocker?: { url?: string };
+};
+
+export type CampaignChainResponse = {
+  repositories: { scope_id: number; repository: string }[];
+  /** Null: the team has several repositories and none is chosen. */
+  scope_id: number | null;
+  note: CampaignNote | "not_recorded" | null;
+  /** Null: nothing has been read, so the lists say nothing. */
+  observed_at: string | null;
+  lanes: string[];
+  stations: ChainStation[];
+  /** From the blocker to the issue that waits. */
+  links: { from: number; to: number; longest: boolean }[];
+  outside: ChainOutside[];
+  longest: { issue_numbers: number[]; length: number; incomplete: boolean };
+  problems: ChainProblem[];
+  unplaced: ChainIssue[];
+};

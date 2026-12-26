@@ -1,5 +1,6 @@
 import { useSearchParams } from "react-router-dom";
 import type { CampaignListResponse } from "@/types/factory";
+import { ChainView } from "../components/chain/ChainView";
 import { WaitingNotice } from "../components/WaitingNotice";
 import { ReadStatus } from "../components/ReadStatus";
 import { WorkResults } from "../components/WorkResults";
@@ -12,12 +13,15 @@ import { useRememberedWorkFilters, WORK_FILTER_CHANGE } from "../rememberedWorkF
 export function WorkPage() {
   const restoring = useRememberedWorkFilters();
   const [, setParams] = useSearchParams();
-  const { params, ready, selectedTeam } = useFactoryFilters(true);
+  const { params, ready, selectedTeam, teams } = useFactoryFilters(true);
   const choice = params.get("campaign_id");
+  const chain = params.get("view") === "chain";
+  // A chain belongs to one team. With only one team, no choice is necessary.
+  const team = chain && !selectedTeam && teams.length === 1 ? teams[0].value : selectedTeam;
   const live = useObservation<CampaignListResponse>(
-    ready && !restoring && selectedTeam ? `factory/campaigns?status=live&team_id=${selectedTeam}&limit=1` : null,
+    ready && !restoring && team ? `factory/campaigns?status=live&team_id=${team}&limit=1` : null,
   );
-  const active = live.data?.campaigns?.find((row) => String(row.team?.id) === selectedTeam);
+  const active = live.data?.campaigns?.find((row) => String(row.team?.id) === team);
   const activeId = active ? String(active.id) : null;
   const campaignId = choice === "all" ? null : isCampaignId(choice) ? choice : activeId;
   const waitingForCampaign = Boolean(selectedTeam) && !isCampaignId(choice) &&
@@ -33,35 +37,67 @@ export function WorkPage() {
   else withDefault.delete("campaign_id");
   const query = factoryQuery(withDefault, true);
   const owner = params.get("owner_slot_id");
+  // A chain is always of one campaign, so "All time" means the live one there.
+  const chainId = ready && !restoring ? (isCampaignId(choice) ? choice : activeId) : null;
+  const show = (view: "table" | "chain") => {
+    const next = new URLSearchParams(params);
+    if (view === "chain") next.set("view", view);
+    else next.delete("view");
+    setParams(next);
+  };
   return (
     <section className="space-y-5">
       <h2 className="text-2xl font-semibold">Work</h2>
       <p className="text-muted-foreground">
         Work across your teams. Open an item to see its history and actions.
       </p>
-      {(active || campaignId) && (
-        <label className="grid w-fit min-w-0 max-w-full gap-1 text-sm">
-          Work scope
-          <select
-            className="h-9 min-w-0 max-w-full rounded-md border bg-background px-2"
-            value={campaignId ?? "all"}
-            onChange={(event) => {
-              const next = new URLSearchParams(params);
-              next.set("campaign_id", event.target.value);
-              next.set("category", category);
-              next.delete("cursor");
-              setParams(next, { state: WORK_FILTER_CHANGE });
-            }}
-          >
-            {active && <option value={String(active.id)}>{`This campaign (${active.selector})`}</option>}
-            {campaignId && campaignId !== activeId && <option value={campaignId}>Campaign #{campaignId}</option>}
-            <option value="all">All time</option>
-          </select>
-        </label>
-      )}
+      <div className="flex flex-wrap items-end gap-3">
+        {(active || campaignId) && (
+          <label className="grid w-fit min-w-0 max-w-full gap-1 text-sm">
+            Work scope
+            <select
+              className="h-9 min-w-0 max-w-full rounded-md border bg-background px-2"
+              value={(chain ? chainId : campaignId) ?? "all"}
+              onChange={(event) => {
+                const next = new URLSearchParams(params);
+                next.set("campaign_id", event.target.value);
+                next.set("category", category);
+                next.delete("cursor");
+                setParams(next, { state: WORK_FILTER_CHANGE });
+              }}
+            >
+              {active && <option value={String(active.id)}>{`This campaign (${active.selector})`}</option>}
+              {campaignId && campaignId !== activeId && <option value={campaignId}>Campaign #{campaignId}</option>}
+              {!chain && <option value="all">All time</option>}
+            </select>
+          </label>
+        )}
+        <div role="group" aria-label="View" className="flex gap-1 rounded-md border bg-card p-0.5">
+          {(["table", "chain"] as const).map((view) => (
+            <button
+              key={view}
+              type="button"
+              aria-pressed={chain === (view === "chain")}
+              onClick={() => show(view)}
+              className="h-7.5 rounded px-3 text-sm aria-pressed:bg-accent aria-pressed:font-semibold"
+            >
+              {view === "table" ? "Table" : "Chain"}
+            </button>
+          ))}
+        </div>
+      </div>
+      {live.error && <ReadStatus state={live} />}
+      {chain ? (
+        <ChainView
+          params={params}
+          teams={teams}
+          teamId={team}
+          campaignId={chainId}
+          noCampaign={Boolean(team) && !chainId && live.data !== null}
+        />
+      ) : (<>
       <FactoryFilters work defaultWorkCategory={defaultCategory} />
       {waitingForCampaign && <p role="status" className="text-sm text-muted-foreground">Checking campaign scope…</p>}
-      {live.error && <ReadStatus state={live} />}
       {canList && !owner && (
         <WaitingNotice
           teamId={Number(params.get("team_id")) || undefined}
@@ -73,6 +109,7 @@ export function WorkPage() {
           showCampaignTotal={!owner && category === "all"}
           showOwnerQueue={Boolean(owner) && category === "queued"} />
       )}
+      </>)}
     </section>
   );
 }
