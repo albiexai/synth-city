@@ -498,6 +498,9 @@ async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => P
   }
 }
 
+/** What became of a sign-out. 'refused': any final answer but a 2xx. 'unreachable': no answer in time, no network, or a 5xx. */
+export type SignOutOutcome = 'ended' | 'refused' | 'unreachable'
+
 /**
  * End this tab's session. (1) No request starts from now until the end. (2) The stored session is cleared at once and
  * never restored. (3) Requests already sent are waited for, at most five seconds, so none is answered after the
@@ -506,12 +509,13 @@ async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => P
  * revoked: an answer of 2xx, or 401 (it had already ended), or another 4xx is final; a network error, a 5xx or a try
  * that does not answer within five seconds is tried once more after a second. When both tries fail, the tab is still
  * signed out and the server ends the session at its own limit. (5) Whatever happens, requests may start again at the
- * end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds.
+ * end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds. Answers what the last try of (4) came to, or null when there was
+ * no session to end.
  */
-export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession, everywhere = false): Promise<void> {
+export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession, everywhere = false): Promise<SignOutOutcome | null> {
   cancelRemember()
   const session = getUserSession() ?? sessionToRevoke()
-  if (!session) return
+  if (!session) return null
   signingOut = true
   sessionGeneration++
   window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
@@ -524,16 +528,18 @@ export async function endSession(revoke: (session: string, signal: AbortSignal) 
     ])
     clearTimeout(waited)
     await cleared
-    let ended = false
+    let outcome: SignOutOutcome = 'unreachable'
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const response = await revokeAttempt(revoke, session)
-        ended = response.ok  // Not a 401: it can also mean that only this request was refused.
+        // Not a 401: it can also mean that only this request was refused.
+        outcome = response.ok ? 'ended' : response.status < 500 ? 'refused' : 'unreachable'
         if (response.status < 500) break
       } catch { /* The network failed, or the try did not answer in time: try once more. */ }
       if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, REVOKE_RETRY_MS))
     }
-    sessionAnswered(session, ended, everywhere)
+    sessionAnswered(session, outcome === 'ended', everywhere)
+    return outcome
   } finally {
     signingOut = false
     window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
