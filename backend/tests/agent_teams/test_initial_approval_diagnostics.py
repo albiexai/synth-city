@@ -128,7 +128,7 @@ async def test_history_is_authenticated_bounded_and_reports_delivery(review_db):
         await db.rollback()
     with gated_app(f.maker) as app:
         async with f.maker() as db, anonymous(app) as client, emergency_key(app) as key:
-            # The handler refuses a signed-in person, so the key reads the other pages.
+            # The emergency key reads the other pages.
             path = f"/api/v1/agent-teams/github-work-items/{f.item_id}/approval-requests"
             owner = {"X-Synth-City-Session-Token": f.tokens[1]}
             assert (await client.get(path)).status_code == 401
