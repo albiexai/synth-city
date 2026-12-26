@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ChainGraph } from "../src/features/factory/components/chain/ChainGraph";
 import { layoutChain } from "../src/features/factory/components/chain/chainLayout";
@@ -62,7 +62,7 @@ describe("the chain graph", () => { // invariant
       station(102, 1, { title: "<img src=x onerror=alert(1)>" }),
       station(101, 0, { state: "under_way", states: ["under_way"], owner: "B2" }),
     ])} />);
-    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(
+    expect(within(scrollBox()).getAllByRole("button").map((button) => button.textContent)).toEqual(
       ["#101Issue title 101Under way · B2", "#102<img src=x onerror=alert(1)>Blocked"]);
     expect(document.querySelector("img")).toBeNull();
   });
@@ -123,5 +123,45 @@ describe("the chain graph", () => { // invariant
         // Reopened after its delivery: it still counts as delivered.
         : { state: "needs_attention", states: ["delivered", "needs_attention"] })))} />);
     expect(scrollBox().scrollLeft).toBe(0);
+  });
+
+  const hide = () => fireEvent.click(screen.getByRole("button", { name: "Hide delivered" }));
+  const shown = () => [...document.querySelectorAll("button[data-item]")].map((each) => each.getAttribute("data-item"));
+  const lines = () => [...document.querySelectorAll("path[data-link]")].map((line) => [line.getAttribute("data-link"),
+    line.classList.contains("chain-longest"), document.querySelector(`[data-passed="${line.getAttribute("data-link")}"]`)?.textContent]);
+
+  it("folds delivered issues, draws their links through with their number, and keeps the thick chain", () => {
+    render(<ChainGraph data={chain([
+      station(201, 0), station(202, 1, done),
+      // Reopened after its delivery: it is folded too.
+      station(203, 2, { state: "needs_attention", states: ["delivered", "needs_attention"] }),
+      station(204, 3), station(205, 1, { row: 1 }), station(207, 0, { row: 1 }),
+      station(209, 3, { row: 1 }),
+    ], { links: [{ from: 201, to: 202, longest: true }, { from: 202, to: 203, longest: true },
+      { from: 203, to: 204, longest: true }, { from: 201, to: 205, longest: false },
+      { from: 207, to: 202, longest: false }, { from: 202, to: 209, longest: false }] })} />);
+    hide();
+    expect(shown()).toEqual(["201", "207", "205", "204", "209"]);
+    // A line is thick only when each step that it passes is thick: #207 joins by a thin step, #209 leaves by one.
+    expect(lines()).toEqual([["201-204", true, "2"], ["207-204", false, "2"], ["201-205", false, undefined],
+      ["201-209", false, "1"], ["207-209", false, "1"]]);
+    // The empty columns close up, and so does the row that a folded issue left.
+    expect([...document.querySelectorAll<HTMLElement>("button[data-item]")].map((each) => [each.style.left, each.style.top]))
+      .toEqual([["8px", "26px"], ["8px", "130px"], ["236px", "26px"], ["464px", "26px"], ["464px", "130px"]]);
+    hide();
+    expect(shown()).toHaveLength(7);
+    expect(lines().map((line) => line[2])).toEqual(Array(6).fill(undefined));
+  });
+
+  it("opens again at the opening position when delivered issues are folded and shown", () => {
+    viewport(320);
+    render(<ChainGraph data={chain(Array.from({ length: 8 }, (_, column) =>
+      station(101 + column, column, column < 5 ? done : {})))} />);
+    scrollBox().scrollLeft = 17;
+    hide();
+    expect(scrollBox().scrollLeft).toBe(0);
+    scrollBox().scrollLeft = 17;
+    hide();
+    expect(scrollBox().scrollLeft).toBe(8 + 5 * 228 - 40 - 36);
   });
 });
