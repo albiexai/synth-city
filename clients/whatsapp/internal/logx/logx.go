@@ -21,7 +21,18 @@ var (
 	Stopped        = Event{"stopped"}
 	libraryWarning = Event{"library_warning"}
 	libraryError   = Event{"library_error"}
+	NotLinked      = Event{"not_linked_run_setup"}
 )
+
+// Link is the event for a state of the WhatsApp link. It takes the fixed codes
+// of hello only.
+func Link(state string) Event {
+	switch state {
+	case "connecting", "connected", "disconnected", "logged_out", "banned", "replaced", "outdated":
+		return Event{"link_" + state}
+	}
+	return Event{"link_unknown"}
+}
 
 // Field is one safe value.
 type Field struct{ key, value string }

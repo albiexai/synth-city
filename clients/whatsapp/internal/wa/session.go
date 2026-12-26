@@ -24,6 +24,7 @@ type Session interface {
 	// Linked says whether the session file holds a link to a phone.
 	Linked() bool
 	// Connect starts to connect. ctx lasts as long as the connection does.
+	// Without a link, the state becomes logged_out.
 	Connect(ctx context.Context) error
 	// Disconnect closes the connection and keeps the link.
 	Disconnect()
@@ -122,6 +123,7 @@ func (s *session) Linked() bool { return s.linked() }
 
 func (s *session) Connect(ctx context.Context) error {
 	if !s.linked() {
+		s.set(LoggedOut)
 		return ErrNotLinked
 	}
 	if s.State().Final() {

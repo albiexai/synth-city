@@ -14,8 +14,11 @@ import (
 
 const folderName = "synth-whatsapp"
 
+// The lock file.
+const lockName = "lock"
+
 // Files are the state files that Check looks at.
-var Files = []string{"config.json", "token", "session.db", "connector.db"}
+var Files = []string{"config.json", "token", "session.db", "connector.db", lockName}
 
 // Dir returns the state folder: STATE_DIRECTORY, else the folder below
 // XDG_STATE_HOME, else the folder below the home folder.
@@ -60,6 +63,27 @@ func Check(dir string, uid int) error {
 		}
 	}
 	return nil
+}
+
+// ErrLocked says that another process holds the lock of the state folder.
+var ErrLocked = errors.New("another synth-whatsapp uses this state folder; stop it first")
+
+// Lock takes the lock of a checked state folder, so that one process at a time
+// uses its account. The lock ends with release or with the process. The file
+// stays: a second process could lock a new file while the first holds the old.
+func Lock(dir string) (release func(), err error) {
+	file, err := os.OpenFile(filepath.Join(dir, lockName), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrLocked
+		}
+		return nil, fmt.Errorf("lock the state folder %s: %w", dir, err)
+	}
+	return func() { _ = file.Close() }, nil
 }
 
 // private checks one path. kind is fs.ModeDir for a folder and 0 for a file.
