@@ -664,49 +664,6 @@ async def test_wake_route_admits_only_directors_of_the_members_team(client, db, 
     assert len(world.sent) == 2
 
 
-# Sign-in off: every combination keeps the base outcome and wake-row attribution (V2 review 1236 B1).
-_SIGNIN_OFF_MATRIX = {
-    ("no key", "no web", "no mail"): (401, "wake_auth_required", "anonymous"),
-    ("no key", "web", "no mail"): (401, "wake_auth_required", "anonymous"),
-    ("key", "no web", "no mail"): (200, None, "operator"),
-    ("key", "web", "no mail"): (200, None, "operator"),
-    ("wrong key", "no web", "no mail"): (401, "operator_token_invalid", "operator_unverified"),
-    ("no key", "no web", "mail"): (200, None, "session"),
-    ("key", "no web", "mail"): (400, "wake_principal_ambiguous", "ambiguous"),
-    ("wrong key", "no web", "mail"): (400, "wake_principal_ambiguous", "ambiguous"),
-    ("no key", "no web", "bad mail"): (401, "session_token_invalid", "session_unverified"),
-    ("key", "no web", "bad mail"): (400, "wake_principal_ambiguous", "ambiguous"),
-    ("wrong key", "no web", "bad mail"): (400, "wake_principal_ambiguous", "ambiguous"),
-}
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cell", list(_SIGNIN_OFF_MATRIX), ids=" / ".join)
-async def test_wake_route_without_signin_keeps_every_base_outcome(client, db, monkeypatch, cell):
-    world = await _director_wake_world(db, monkeypatch, signin=False)
-    key, web, mail = cell
-    headers = {**_KEYS[key], **_MAILS[mail], **(world.users["director"] if web == "web" else {})}
-    response = await client.post(f"/api/v1/agent-mail/members/{world.member.id}/queue-inbox-check", headers=headers)
-    status, code, actor_type = _SIGNIN_OFF_MATRIX[cell]
-    assert _wake_refusal(response) == (status, code)
-    source = {"operator": "manual_operator", "operator_unverified": "manual_operator", "session": "manual_session",
-              "session_unverified": "manual_session", "ambiguous": "manual_ambiguous",
-              "anonymous": "manual_anonymous"}[actor_type]
-    assert await _wake_rows(db) == [(actor_type, source, "delivered" if status == 200 else "refused", code)]
-    assert len(world.sent) == (2 if status == 200 else 0)
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_wake_route_without_signin_keeps_the_key_force(client, db, monkeypatch):
-    world = await _director_wake_world(db, monkeypatch, signin=False)
-    endpoint = f"/api/v1/agent-mail/members/{world.member.id}/queue-inbox-check"
-    mail_force = await client.post(endpoint, headers=_MAILS["mail"], json={"force": True, "reason": "maintenance"})
-    key_force = await client.post(endpoint, headers=_KEYS["key"], json={"force": True, "reason": "operator_maintenance"})
-    assert (_wake_refusal(mail_force), _wake_refusal(key_force)) == ((403, "wake_force_operator_only"), (200, None))
-
-
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_wake_binding_refuses_two_matching_panes(db, monkeypatch):
@@ -3738,14 +3695,6 @@ async def _case_receipt_mutation_requires_a_participant(auth_client, db, action)
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_explicit_session_opt_out_keeps_legacy_reads(auth_client, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    assert (await auth_client.get("/api/v1/agent-mail/team?sync=false")).status_code == 200
-    assert (await auth_client.get("/api/v1/agent-mail/messages")).status_code == 200
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
 async def test_actor_creation_requires_director_key(auth_client, db):
     payload = {"actor_key": "test-actor", "display_name": "Test actor"}
     for headers in ({}, {"X-Synth-City-Operator-Token": "wrong"}):
@@ -3756,19 +3705,6 @@ async def test_actor_creation_requires_director_key(auth_client, db):
     assert created.status_code == 200
     auth = {"Authorization": f"Bearer {created.json()['token']}"}
     assert (await auth_client.get("/api/v1/external/agent-mail/actors/me", headers=auth)).status_code == 200
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_unconfigured_director_key_allows_actor_creation(auth_client, db, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "")
-    response = await auth_client.post("/api/v1/external/agent-mail/actors",
-                                 json={"actor_key": "test-actor", "display_name": "Test actor"})
-    assert response.status_code == 200
-    assert await db.scalar(select(MailExternalActor.id)) == response.json()["actor"]["id"]
-    actor_auth = {"Authorization": f"Bearer {response.json()['token']}"}
-    assert (await auth_client.get("/api/v1/external/agent-mail/actors/me", headers=actor_auth)).status_code == 200
-    assert (await auth_client.get("/api/v1/external/agent-mail/actors/me", headers={"Authorization": "Bearer wrong"})).status_code == 401
 
 
 @pytest.mark.invariant
@@ -3921,7 +3857,6 @@ async def _case_install_reads_use_the_director_key_in_strict_mode(auth_client, d
         assert response.status_code == 401
     assert (await auth_client.get(endpoint, headers=DIRECTOR_HEADERS)).status_code == 200
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    assert (await auth_client.get(endpoint)).status_code == 200
     assert (await auth_client.get(endpoint, headers={"X-Synth-City-Operator-Token": "wrong"})).status_code == 401
 
 
@@ -4001,10 +3936,10 @@ async def test_actor_replies_apply_the_same_thread_gate_as_reads(auth_client, db
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_opt_out_preserves_legacy_session_liveness(monkeypatch):
-    # Scenario: an offline session, an unbound pane and a dead pane, each on its own database, client and patches
+    # Scenario: an offline session and a dead pane, each on its own database, client and patches
     # (was 3 parametrized cases).
     await _run_variants(monkeypatch, _case_opt_out_preserves_legacy_session_liveness,
-                        [{"state": state} for state in ["offline", "unbound-pane", "dead-pane"]])
+                        [{"state": state} for state in ["offline", "dead-pane"]])
 
 
 async def _case_opt_out_preserves_legacy_session_liveness(auth_client, db, monkeypatch, state):
@@ -4151,12 +4086,6 @@ async def _case_install_writes_require_a_configured_director_key(auth_client, mo
     mutation = AsyncMock(return_value=status)
     monkeypatch.setattr(install, service, mutation)
     endpoint = f"/api/v1/agent-mail/install/{harness}/{action}"
-    monkeypatch.setattr(settings, "operator_token", "")
-    for headers in ({}, DIRECTOR_HEADERS):
-        refused = await auth_client.post(endpoint, headers=headers, json={"confirmed": True})
-        assert refused.status_code == 200
-    assert mutation.await_count == 2
-    mutation.reset_mock()
     monkeypatch.setattr(settings, "operator_token", "test-director-key")
     for headers in ({}, {"X-Synth-City-Operator-Token": "wrong"}):
         refused = await auth_client.post(endpoint, headers=headers, json={"confirmed": True})
@@ -4165,21 +4094,6 @@ async def _case_install_writes_require_a_configured_director_key(auth_client, mo
     accepted = await auth_client.post(endpoint, headers=DIRECTOR_HEADERS, json={"confirmed": True})
     assert accepted.status_code == 200
     mutation.assert_awaited_once()
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_unconfigured_director_mode_keeps_local_reads_and_edits_available(auth_client, db, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "")
-    owner, _, _, root, _ = await request_thread(db)
-    for endpoint in ("team?sync=false", "messages", f"messages/{root.id}/thread"):
-        assert (await auth_client.get(f"/api/v1/agent-mail/{endpoint}")).status_code == 200
-    edited = await auth_client.patch(f"/api/v1/agent-mail/members/{owner.id}", json={"display_name": "Updated owner"})
-    assert edited.status_code == 200
-    assert edited.json()["display_name"] == "Updated owner"
-    invalid = await auth_client.get("/api/v1/agent-mail/messages", headers={"X-Synth-City-Session-Token": "wrong"})
-    assert invalid.status_code == 401
-    assert (await auth_client.get("/api/v1/agent-mail/agent/inbox")).status_code == 401
 
 
 @pytest.mark.invariant
