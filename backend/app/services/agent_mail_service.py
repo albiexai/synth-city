@@ -66,6 +66,7 @@ MCP_HEARTBEAT_TTL_SECONDS = 3600
 OBSERVED_TTL_SECONDS = 300
 STALE_REQUEST_MINUTES = 15
 AUTO_NUDGE_COOLDOWN_SECONDS = 30
+HELD_BACK_REASON = "cooldown"  # the reason of a wake that the cooldown held back
 # #2777: a Mail server's own proposal for its token, at least 256 bits (43 URL-safe characters).
 _PROPOSED_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _MAX_REGISTRATION_PROOFS = 4096
@@ -3099,6 +3100,12 @@ class AgentMailService:
                 and last_nudge_at is not None
                 and last_nudge_at > cooldown_cutoff
             ):
+                # #3192: keep it in the ledger. The wake follow-up sends it after the cooldown.
+                unread, pending = await self.counts_for_member(db, member_id)
+                db.add(MailWakeAttempt(
+                    member_id=member_id, actor_type="server", source="auto_nudge", reason_code=HELD_BACK_REASON,
+                    correlation_id=uuid4().hex, unread_count=unread, pending_count=pending, result="refused"))
+                await db.commit()
                 continue
             try:
                 result = await self._wake_member(

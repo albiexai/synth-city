@@ -131,7 +131,7 @@ Nine of these timing/publication fields can be overridden per team preset (seven
 | `GITHUB_OWNER_IDLE_TIMEOUT_SECONDS` | `int` | `900` | Default idle threshold before nudging an active work-item owner (overridable per team via `TeamWorkSettings`, `60..86400`) |
 | `GITHUB_TEAM_IDLE_TIMEOUT_SECONDS` | `int` | `1800` | `30..86400`; default idle threshold for team-level idle detection (overridable per team via `TeamWorkSettings`) |
 | `MAIL_REQUEST_UNANSWERED_SECONDS` | `int` | `1200` | `60..86400`; age after which a pending context request or handoff to an idle member is flagged as unanswered (overridable per team via `TeamWorkSettings`) |
-| `WAKE_FOLLOWUP_ENABLED` | `bool` | `true` | Repeats a delivered wake once when no activity follows within `WAKE_FOLLOWUP_DELAY_SECONDS` (overridable per team via `TeamWorkSettings`) |
+| `WAKE_FOLLOWUP_ENABLED` | `bool` | `true` | Repeats a delivered wake once when no activity follows within `WAKE_FOLLOWUP_DELAY_SECONDS`, and sends a wake that the 30-second cooldown held back (overridable per team via `TeamWorkSettings`). With `false`, a held-back wake is recorded but not sent later |
 | `WAKE_FOLLOWUP_DELAY_SECONDS` | `int` | `120` | `30..3600`; delay before sending a single follow-up wake (overridable per team via `TeamWorkSettings`) |
 | `GITHUB_NUDGE_GRACE_SECONDS` | `int` | `180` | Minimum grace period between dispatch nudges (overridable per team via `TeamWorkSettings`, `30..3600`) |
 | `GITHUB_MIN_AVAILABLE_MEMORY_MB` | `int` | `3000` | Minimum host available memory (MiB) required before dispatch launches new agent work |
