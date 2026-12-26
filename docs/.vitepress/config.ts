@@ -18,6 +18,7 @@ const guideSidebar = [
     items: [
       { text: 'Factory Operating Model', link: '/guide/operating-model' },
       { text: 'Autonomous GitHub Dispatch', link: '/autonomy' },
+      { text: 'Dependencies Between Issues', link: '/guide/dependencies' },
       { text: 'Supervised Factory Playbook', link: '/guide/supervised-factory-playbook' },
       { text: 'Supervisor Guide', link: '/guide/supervisor-guide' },
       { text: 'Security Model', link: '/guide/security' },
