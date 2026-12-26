@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import sqlite3
+from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -34,15 +35,16 @@ from app.services.user_bootstrap import bootstrap_user_id
 from app.services.user_sessions import USER_SESSION_HEADER, create_session, revoke_session
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
-from tests.auth_clients import agent, anonymous, director, gated_app
+from tests.auth_clients import admin as as_admin, agent, anonymous, director, gated_app, member as as_member
 
 
 @pytest_asyncio.fixture
 async def client(db, monkeypatch):
-    # The app and the test share one session, as the tests read rows back. Each request names its own caller.
+    # The app makes its own sessions on the test's database. Each request names its own caller.
     monkeypatch.setattr(settings, "operator_token", "test-director-key")
     with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as gated:
-        async with anonymous(gated) as caller:
+        async with anonymous(gated) as caller, AsyncExitStack() as signed_in:
+            caller.sign_in = signed_in.enter_async_context
             yield caller
 
 
@@ -185,16 +187,17 @@ async def _browser_user(db, name, role, *, team_id=None):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_external_actor_inventory_requires_director_and_omits_token_material(client):
+async def test_external_actor_inventory_requires_director_and_omits_token_material(client, db):
     active_token, active = await _actor_token(client, "alpha", "Alpha")
     revoked_token, revoked = await _actor_token(client, "beta", "Beta")
     assert (await client.get(f"{ACTORS_PATH}/me", headers=_auth(active_token))).status_code == 200
-    assert (await client.post(f"{ACTORS_PATH}/{revoked['id']}/revoke", headers=DIRECTOR_HEADERS)).status_code == 200
+    boss = await client.sign_in(as_admin(app, db))
+    assert (await boss.post(f"{ACTORS_PATH}/{revoked['id']}/revoke")).status_code == 200
 
     for headers in ({}, _auth(active_token), {"X-Synth-City-Operator-Token": "invalid"}):
         assert (await client.get(ACTORS_PATH, headers=headers)).status_code == 401
 
-    response = await client.get(ACTORS_PATH, headers=DIRECTOR_HEADERS)
+    response = await boss.get(ACTORS_PATH)
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "no-store"
     assert '"token"' not in response.text
@@ -219,7 +222,9 @@ async def test_external_actor_credential_lifecycle_and_audit(client, db):
     path = f"{ACTORS_PATH}/{actor['id']}"
     me = f"{ACTORS_PATH}/me"
 
-    rotated = await client.post(f"{path}/rotate", headers=DIRECTOR_HEADERS)
+    boss = await client.sign_in(as_admin(app, db))
+    boss_ref = f"user:{await db.scalar(select(FactoryUser.id).where(FactoryUser.github_login.like('fixture-admin-%')))}"
+    rotated = await boss.post(f"{path}/rotate")
     assert rotated.status_code == 200
     assert rotated.headers["Cache-Control"] == "no-store"
     rotated_token = rotated.json()["token"]
@@ -229,23 +234,23 @@ async def test_external_actor_credential_lifecycle_and_audit(client, db):
     assert (await client.post("/api/v1/external/agent-mail/supervisor-checkin",
                               headers=_auth(rotated_token), json={"preset_id": 1})).status_code == 422
 
-    revoked = await client.post(f"{path}/revoke", headers=DIRECTOR_HEADERS)
+    revoked = await boss.post(f"{path}/revoke")
     assert revoked.status_code == 200
     assert revoked.json()["revoked_at"] is not None
-    assert revoked.json()["revoked_by"] == "shared-operator-credential"
+    assert revoked.json()["revoked_by"] == boss_ref
     revoker = select(MailExternalActor.revoked_by).where(MailExternalActor.id == actor["id"])
-    assert await db.scalar(revoker) == "shared-operator-credential"
+    assert await db.scalar(revoker) == boss_ref
     assert "token" not in revoked.json()
     assert (await client.get(me, headers=_auth(rotated_token))).status_code == 401
     assert (await client.get("/api/v1/external/agent-mail/supervisor-inbox",
                              headers=_auth(rotated_token))).status_code == 401
     assert (await client.post("/api/v1/external/agent-mail/supervisor-checkin",
                               headers=_auth(rotated_token), json={"preset_id": 1})).status_code == 401
-    assert (await client.post(f"{path}/rotate", headers=DIRECTOR_HEADERS)).status_code == 409
+    assert (await boss.post(f"{path}/rotate")).status_code == 409
     payload = {"actor_key": actor["actor_key"], "display_name": "Updated name"}
     assert (await client.post(ACTORS_PATH, headers=DIRECTOR_HEADERS, json=payload)).status_code == 409
 
-    restored = await client.post(f"{path}/restore", headers=DIRECTOR_HEADERS)
+    restored = await boss.post(f"{path}/restore")
     assert restored.status_code == 200
     assert restored.json()["actor"]["id"] == actor["id"]
     assert restored.json()["actor"]["revoked_by"] is None
@@ -253,7 +258,7 @@ async def test_external_actor_credential_lifecycle_and_audit(client, db):
     restored_token = restored.json()["token"]
     assert (await client.get(me, headers=_auth(rotated_token))).status_code == 401
     assert (await client.get(me, headers=_auth(restored_token))).status_code == 200
-    assert (await client.post(f"{path}/restore", headers=DIRECTOR_HEADERS)).status_code == 409
+    assert (await boss.post(f"{path}/restore")).status_code == 409
 
     upsert = await client.post(ACTORS_PATH, headers=DIRECTOR_HEADERS, json=payload)
     assert upsert.status_code == 200
@@ -270,6 +275,7 @@ async def test_external_actor_credential_lifecycle_and_audit(client, db):
     assert [event.source for event in events] == [
         f"external_agent_mail.{action}_actor" for action in ("rotate", "revoke", "restore", "rotate")
     ]
+    assert [event.actor_reference for event in events] == [boss_ref] * 3 + ["shared-operator-credential"]
     for event in events:
         assert event.actor_kind == "operator" and event.via == "api"
         assert event.context_snapshot["external_actor_id"] == actor["id"]
@@ -311,7 +317,8 @@ async def concurrent_actor_client(tmp_path, monkeypatch):
             await conn.run_sync(Base.metadata.create_all)
 
         with gated_app(sessions) as gated:
-            async with anonymous(gated) as client:
+            async with anonymous(gated) as client, AsyncExitStack() as signed_in:
+                client.sign_in = signed_in.enter_async_context
                 yield client, sessions
     finally:
         await engine.dispose()
@@ -361,12 +368,13 @@ async def test_actor_authentication_fences_a_credential_change_after_the_lookup(
     old, actor = await _actor_token(client)
     changed = None
     async with sessions() as reader:
+        boss = await client.sign_in(as_admin(app, reader))
         execute = reader.execute
 
         async def change_credential_after_lookup(*args, **kwargs):
             nonlocal changed
             result = await execute(*args, **kwargs)
-            changed = await client.post(f"{ACTORS_PATH}/{actor['id']}/{action}", headers=DIRECTOR_HEADERS)
+            changed = await boss.post(f"{ACTORS_PATH}/{actor['id']}/{action}")
             assert changed.status_code == 200
             return result
 
@@ -382,7 +390,7 @@ async def test_actor_authentication_fences_a_credential_change_after_the_lookup(
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_actor_rotation_rolls_back_if_audit_write_fails(client, monkeypatch):
+async def test_actor_rotation_rolls_back_if_audit_write_fails(client, db, monkeypatch):
     from app.services import factory_audit_service
 
     old, actor = await _actor_token(client)
@@ -391,7 +399,8 @@ async def test_actor_rotation_rolls_back_if_audit_write_fails(client, monkeypatc
         raise factory_audit_service.AuditWriteError("synthetic failure")
 
     monkeypatch.setattr(factory_audit_service, "record_event", refuse_audit)
-    result = await client.post(f"{ACTORS_PATH}/{actor['id']}/rotate", headers=DIRECTOR_HEADERS)
+    boss = await client.sign_in(as_admin(app, db))
+    result = await boss.post(f"{ACTORS_PATH}/{actor['id']}/rotate")
     assert result.status_code == 503
     assert result.json() == {"detail": "external_actor_audit_unavailable"}
     assert (await client.get(f"{ACTORS_PATH}/me", headers=_auth(old))).status_code == 200
@@ -471,7 +480,8 @@ async def test_external_actor_roster_follows_current_team_bindings(client, db, m
     assert response.status_code == 200
     assert response.json()["members"] == []
 
-    operator_roster = await client.get("/api/v1/agent-mail/team?sync=false", headers=DIRECTOR_HEADERS)
+    reader = await client.sign_in(as_member(app, db))
+    operator_roster = await reader.get("/api/v1/agent-mail/team?sync=false")
     assert operator_roster.status_code == 200
     assert {member["id"] for member in operator_roster.json()["members"]} == {
         first_member.id, second_member.id, standalone.id,
@@ -627,9 +637,10 @@ async def test_browser_actor_capacity_retires_oldest_within_one_admission(client
     other = await _seed_browser_actors(db, other_id, 1)
     if operation == "operator_restore":
         restored_id, = await _seed_browser_actors(db, user_id, 1, oldest_offset=8)
-        revoke = await client.post(f"{ACTORS_PATH}/{restored_id}/revoke", headers=DIRECTOR_HEADERS)
+        boss = await client.sign_in(as_admin(app, db))
+        revoke = await boss.post(f"{ACTORS_PATH}/{restored_id}/revoke")
         assert revoke.status_code == 200
-        restore = await client.post(f"{ACTORS_PATH}/{restored_id}/restore", headers=DIRECTOR_HEADERS)
+        restore = await boss.post(f"{ACTORS_PATH}/{restored_id}/restore")
         assert restore.status_code == 200
         actor_id, token = restore.json()["actor"]["id"], restore.json()["token"]
         assert actor_id == restored_id
@@ -666,7 +677,8 @@ async def test_reopening_capacity_retired_tab_preserves_identity_and_explicit_re
     assert (await client.get(me, headers=_auth(old_token))).status_code == 401
     assert (await client.get(me, headers=_auth(new_token))).status_code == 200
 
-    revoke = await client.post(f"{ACTORS_PATH}/{reopened['id']}/revoke", headers=DIRECTOR_HEADERS)
+    boss = await client.sign_in(as_admin(app, db))
+    revoke = await boss.post(f"{ACTORS_PATH}/{reopened['id']}/revoke")
     assert revoke.status_code == 200
     refused = await client.post(ACTORS_PATH, headers=headers, json={"actor_key": key, "display_name": "Same tab"})
     assert refused.status_code == 409
@@ -827,6 +839,8 @@ async def test_browser_actor_rechecks_role_directorship_and_removed_user(client,
     home_team = world.team_ids[0]
     user_id, session = await _browser_user(db, "Changing tab user", "admin", team_id=home_team)
     token, _ = await _actor_token(client, "changing-user-tab", headers=session)
+    boss = await client.sign_in(as_admin(app, db))
+    lead = await client.sign_in(director(app, db, home_team))
     path = "/api/v1/external/agent-mail/messages"
     user_path = f"/api/v1/users/{user_id}"
 
@@ -837,17 +851,17 @@ async def test_browser_actor_rechecks_role_directorship_and_removed_user(client,
 
     first, second = world.member_ids
     assert (await send(second)).status_code == 200
-    assert (await client.patch(user_path, headers=DIRECTOR_HEADERS, json={"role": "member"})).status_code == 200
+    assert (await boss.patch(user_path, json={"role": "member"})).status_code == 200
     _assert_browser_send_refused(await send(second))
     assert (await send(first)).status_code == 200
     directors = f"/api/v1/agent-teams/presets/{home_team}/directors"
-    assert (await client.delete(f"{directors}/{user_id}", headers=DIRECTOR_HEADERS)).status_code == 204
+    assert (await lead.delete(f"{directors}/{user_id}")).status_code == 204
     _assert_browser_send_refused(await send(first))
-    assert (await client.post(directors, headers=DIRECTOR_HEADERS, json={"user_id": user_id})).status_code == 201
+    assert (await lead.post(directors, json={"user_id": user_id})).status_code == 201
     assert (await send(first)).status_code == 200
-    assert (await client.patch(user_path, headers=DIRECTOR_HEADERS, json={"role": "admin"})).status_code == 200
+    assert (await boss.patch(user_path, json={"role": "admin"})).status_code == 200
     assert (await send(second)).status_code == 200
-    assert (await client.delete(user_path, headers=DIRECTOR_HEADERS)).status_code == 204
+    assert (await boss.delete(user_path)).status_code == 204
     await db.commit()
     assert (await send(first)).status_code == 401
 
@@ -879,7 +893,8 @@ async def test_removed_browser_actor_stays_retired_after_readmission(client, db,
     first_send = await send(old_token)
     assert first_send.status_code == 200
     old_thread_id = first_send.json()["message"]["id"]
-    assert (await client.delete(f"/api/v1/users/{user_id}", headers=DIRECTOR_HEADERS)).status_code == 204
+    boss = await client.sign_in(as_admin(app, db))
+    assert (await boss.delete(f"/api/v1/users/{user_id}")).status_code == 204
     await db.commit()
     assert await db.scalar(select(MailExternalActor.revoked_at).where(MailExternalActor.id == old_actor["id"]))
     assert (await send(old_token)).status_code == 401
@@ -903,7 +918,7 @@ async def test_removed_browser_actor_stays_retired_after_readmission(client, db,
     await db.commit()
     stale_id = stale.id
     assert (await send(stale_token)).status_code == 401
-    refuse_restore = await client.post(f"{ACTORS_PATH}/{old_actor['id']}/restore", headers=DIRECTOR_HEADERS)
+    refuse_restore = await boss.post(f"{ACTORS_PATH}/{old_actor['id']}/restore")
     assert refuse_restore.status_code == 409
     new_token, new_actor = await _actor_token(client, tab_key, headers=fresh_session)
     assert await db.scalar(select(MailExternalActor.revoked_at).where(MailExternalActor.id == stale_id))
@@ -1185,7 +1200,8 @@ async def test_external_context_request_preserves_sender_attribution(client, db)
     assert body["message"]["sender_actor_id"] == body["actor"]["id"]
     assert body["recipients"][0]["member_id"] == recipient.id
 
-    messages = await client.get("/api/v1/agent-mail/messages", headers={"X-Synth-City-Operator-Token": "test-director-key"})
+    reader = await client.sign_in(as_member(app, db))
+    messages = await reader.get("/api/v1/agent-mail/messages")
     assert messages.status_code == 200
     assert messages.json()[0]["sender_name"] == "OpenClaw"
     assert messages.json()[0]["sender_type"] == "external_actor"
@@ -1305,7 +1321,8 @@ async def test_external_delivery_reports_non_tmux_agent_as_delivered_waiting(cli
     assert body["recipients"][0]["wake_state"] == "delivered_waiting"
     assert body["recipients"][0]["wake_attempted"] is False
     assert body["recipients"][0]["wake_succeeded"] is False
-    roster = await client.get("/api/v1/agent-mail/team?sync=false", headers=DIRECTOR_HEADERS)
+    reader = await client.sign_in(as_member(app, db))
+    roster = await reader.get("/api/v1/agent-mail/team?sync=false")
     member = next(m for m in roster.json()["members"] if m["id"] == recipient.id)
     assert member["agent_status"]["session_state"] == "online"
     assert member["agent_status"]["wake_state"] == "cannot_wake"
