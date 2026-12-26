@@ -154,12 +154,14 @@ async def store_links(
     """Store one attempt for each issue, only where it started after the stored one. Commits.
 
     A failed attempt changes the status and the time of the attempt, and nothing else of an issue that was read before.
+    The read and the unread issues are committed apart: each row stands alone, and a transaction with one statement
+    takes its rows in one order, so two writers cannot lock each other.
     """
     started = started_at.astimezone(timezone.utc).replace(tzinfo=None)
     insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
     statement = insert(GithubIssueLinks.__table__)
     rows = {"read": [], "unread": []}
-    for value in sorted(links, key=lambda value: value.issue):  # one order, so two writers cannot lock each other
+    for value in sorted(links, key=lambda value: value.issue):  # the order in which every writer takes the rows
         rows[value.status].append({
             "repository": repository.lower(), "issue_number": value.issue[1], "status": value.status,
             "complete": value.complete, "total": value.total, "attempted_at": started,
@@ -176,7 +178,7 @@ async def store_links(
                 set_={name: statement.excluded[name] for name in changed},
                 where=GithubIssueLinks.attempted_at < statement.excluded.attempted_at,
             ), values)
-    await db.commit()
+            await db.commit()  # the other statement must not wait while this one keeps its rows locked
 
 
 async def load_links(db: AsyncSession, repository: str, numbers: Iterable[int]) -> dict[int, StoredLinks]:
