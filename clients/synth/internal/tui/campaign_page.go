@@ -155,8 +155,83 @@ func deliveredLines(row factory.CampaignProgress, p ink, width int) []string {
 	return append(lines, p.apply(quiet, closed))
 }
 
+// chainRows is the most issues that the chain pane shows, as in the approved picture.
+const chainRows = 6
+
+func longChain(c factory.Chain) bool { return len(c.Issues) > 1 }
+
+// shownChain is the chain of the repository of the selected issue. unchosen says
+// that there are several repositories and no selected issue names one of them.
+func (p *campaignPanel) shownChain() (chain *factory.Chain, unchosen bool) {
+	if len(p.chains) == 1 {
+		return &p.chains[0], false
+	}
+	if list := p.focused(); list >= 0 {
+		rows := p.issueRows(list)
+		repo := rows[p.sel.marks[list].find(rows)].repo
+		for i, c := range p.chains {
+			// A Needs you row names the scope, the other rows name the repository.
+			if repo == strconv.FormatInt(c.Scope, 10) || strings.EqualFold(repo, c.Repository) {
+				return &p.chains[i], false
+			}
+		}
+	}
+	return nil, slices.ContainsFunc(p.chains, longChain)
+}
+
+// inRow words the chain for the finish line. It is empty for a chain that cannot
+// be read now, or that is shorter than two.
+func (p *campaignPanel) inRow() string {
+	chain, _ := p.shownChain()
+	if p.chainErr != nil || chain == nil || !longChain(*chain) {
+		return ""
+	}
+	text := strconv.Itoa(len(chain.Issues)) + " in a row"
+	if chain.Incomplete {
+		text = "at least " + text
+	}
+	return " · " + text
+}
+
+// chainPane is absent when there is no chain of two or more.
+func chainPane(s screen, p ink, width, room int) []string {
+	panel := s.campaigns
+	chain, unchosen := panel.shownChain()
+	var notes []string
+	var items [][]string
+	if err := panel.chainErr; err != nil {
+		notes = readFailed(p, "the chain", err, panel.chainRead, s.Now)
+	}
+	switch {
+	case unchosen:
+		notes = append(notes, p.apply(quiet, " "+strconv.Itoa(len(panel.chains))+" repositories: select an issue of one."))
+	case chain != nil && longChain(*chain):
+		count := strconv.Itoa(len(chain.Issues)) + " issues, one after another"
+		if chain.Incomplete {
+			count = "At least " + count
+		}
+		notes = append(notes, " "+count)
+		if len(panel.chains) > 1 {
+			notes = append(notes, p.apply(quiet, " in "+plain(chain.Repository)))
+		}
+		for _, issue := range chain.Issues {
+			mark := p.apply(quiet, "│")
+			if issue.UnderWay {
+				mark = p.apply(accent, "●")
+			}
+			items = append(items, []string{" " + mark + " " + p.apply(link, workID(issue.Number)) + "  " + plain(issue.Title)})
+		}
+	case notes == nil:
+		return nil
+	}
+	// The frame, the notes, the rows and the line that says how many more there are.
+	room = min(room, len(notes)+chainRows+3)
+	return listPane(p, "Longest chain left", notes, items, len(items), width, room, -1)
+}
+
 // campaignProgressBody is the content of the Progress pane, width cells wide.
-func campaignProgressBody(row factory.CampaignProgress, p ink, width int) []string {
+// inRow follows the finish day, when there is one.
+func campaignProgressBody(row factory.CampaignProgress, p ink, width int, inRow string) []string {
 	groups, total := campaignGroups(row)
 	count := strconv.Itoa(row.Done) + " done"
 	if row.BacklogKnown && total > 0 {
@@ -164,6 +239,9 @@ func campaignProgressBody(row factory.CampaignProgress, p ink, width int) []stri
 		count = strconv.Itoa(percent) + "%  done   " + strconv.Itoa(row.Done) + " of " + strconv.Itoa(total) + " issues"
 	}
 	pace, style := campaignPace(row, total)
+	if strings.HasPrefix(pace, "At this pace: ") {
+		pace += inRow
+	}
 	var body []string
 	if gap := width - ansi.StringWidth(count) - ansi.StringWidth(pace); gap >= 3 {
 		body = []string{p.apply(ready, count) + strings.Repeat(" ", gap) + p.apply(style, pace)}
@@ -529,11 +607,14 @@ func keptRows(panel *campaignPanel, wide bool) int {
 
 // campaignLists is two columns from narrowWidth, with Under way and Just
 // delivered on the left. Below it, or with nothing for one side, it is one stack.
+// Next, the chain and Not started are the right side.
 func campaignLists(s screen, p ink, width, room int) []string {
 	row := s.campaigns.current()
 	wide := width >= narrowWidth
 	under := func(w, r int) []string { return underWayPane(s, p, wide, w, r) }
-	oneColumn := !wide || (row.ID == 0 && row.Delivered == nil) || (row.Next == nil && len(row.NotStarted) == 0)
+	chain := func(w, r int) []string { return chainPane(s, p, w, r) }
+	oneColumn := !wide || (row.ID == 0 && row.Delivered == nil) ||
+		(row.Next == nil && len(row.NotStarted) == 0 && chain(width, room) == nil)
 	if keep := keptRows(s.campaigns, wide); keep > 0 && oneColumn && s.campaigns.focused() == listNext {
 		under = func(w, r int) []string { return underWayPane(s, p, wide, w, r-keep) }
 	}
@@ -541,11 +622,11 @@ func campaignLists(s screen, p ink, width, room int) []string {
 	done := func(w, r int) []string { return deliveredPane(s, p, w, r) }
 	todo := func(w, r int) []string { return notStartedPane(s, p, w, r) }
 	if oneColumn {
-		return stack(width, room, under, next, done, todo)
+		return stack(width, room, under, next, chain, done, todo)
 	}
 	leftWidth := width*3/5 - 1
 	left := stack(leftWidth, room, under, done)
-	right := stack(width-leftWidth-1, room, next, todo)
+	right := stack(width-leftWidth-1, room, next, chain, todo)
 	var lines []string
 	for i := range max(len(left), len(right)) {
 		l, r := "", ""
@@ -784,7 +865,7 @@ func renderCampaignPage(s screen, p ink) string {
 	}
 	if room := h - len(lines) - 1 - keep; room >= 3 && !unread {
 		var body []string
-		for _, line := range campaignProgressBody(row, p, max(1, w-4)) {
+		for _, line := range campaignProgressBody(row, p, max(1, w-4), panel.inRow()) {
 			body = append(body, " "+line)
 		}
 		lines = append(lines, boxPane(p, "Progress", "", body, w, min(room, len(body)+2), false)...)
