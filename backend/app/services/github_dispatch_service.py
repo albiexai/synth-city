@@ -75,6 +75,7 @@ from app.services.github_workspace_service import (
     GithubWorkspaceRemoteError,
     github_workspace_service,
 )
+from app.utils.json_columns import same_value
 
 if TYPE_CHECKING:
     from app.services.dependency_gate import GateRound, StartCheck
@@ -584,7 +585,7 @@ class GithubDispatchService:
                 GithubAttemptScopeRevision.status == previous_status,
                 GithubAttemptScopeRevision.owner_member_id == previous.owner_member_id,
                 GithubAttemptScopeRevision.owner_slot_id == previous.owner_slot_id,
-                GithubAttemptScopeRevision.allowed_paths == revision.amendment_base_paths,
+                same_value(GithubAttemptScopeRevision.allowed_paths, revision.amendment_base_paths),
             ).values(status="superseded").execution_options(synchronize_session=False))
             if old_result.rowcount != 1:
                 await db.rollback()
@@ -4830,7 +4831,7 @@ class GithubDispatchService:
                 TeamGithubScope.enabled.is_(True), TeamGithubScope.preset_id == expected_scope[1])),
             exists(select(AgentTeamSlot.id).where(AgentTeamSlot.id == leader.id,
                 AgentTeamSlot.preset_id == preset.id, AgentTeamSlot.enabled == expected_leader[0],
-                AgentTeamSlot.provider == expected_leader[1], AgentTeamSlot.launch_options == expected_leader[2])),
+                AgentTeamSlot.provider == expected_leader[1], same_value(AgentTeamSlot.launch_options, expected_leader[2]))),
             *fence,
         ]
         if workspace is not None:

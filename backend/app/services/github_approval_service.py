@@ -49,6 +49,7 @@ from app.services.github_plan_refusal_service import (
 )
 from app.services.github_recovery_gate import configured_recovery_only_attempt
 from app.services.sqlite_busy_retry import SqliteBusyExhausted, retry_when_busy
+from app.utils.json_columns import same_value
 
 
 logger = logging.getLogger(__name__)
@@ -62,7 +63,7 @@ def continuation_reasons(scope):
 def continuation_policy_matches(scope):
     return exists(select(TeamGithubScope.id).where(
         TeamGithubScope.id == scope.id, TeamGithubScope.continuation_enabled == scope.continuation_enabled,
-        TeamGithubScope.continuation_allowed_reasons == scope.continuation_allowed_reasons,
+        same_value(TeamGithubScope.continuation_allowed_reasons, scope.continuation_allowed_reasons),
     ))
 
 
@@ -549,7 +550,7 @@ class GithubApprovalService:
             exists(select(AgentTeamPreset.id).where(AgentTeamPreset.id == c["team_id"],
                 AgentTeamPreset.autonomy_enabled.is_(True), AgentTeamPreset.leader_slot_id == c["leader_slot_id"])),
             exists(select(TeamGithubScope.id).where(TeamGithubScope.enabled.is_(True),
-                *(getattr(TeamGithubScope, key) == value for key, value in c["scope"].items()))),
+                *(same_value(getattr(TeamGithubScope, key), value) for key, value in c["scope"].items()))),
             exists(select(GithubWorkspace.id).where(GithubWorkspace.id == c["workspace_id"],
                 GithubWorkspace.leased_item_id == c["id"], GithubWorkspace.scope_id == c["scope_id"],
                 GithubWorkspace.enabled.is_(True), GithubWorkspace.lease_token == c["lease_token"],
@@ -582,7 +583,7 @@ class GithubApprovalService:
             slot_id, provider, launch = c["actor_launch"]
             clauses.append(exists(select(AgentTeamSlot.id).where(AgentTeamSlot.id == slot_id,
                 AgentTeamSlot.enabled.is_(True), AgentTeamSlot.provider == provider,
-                AgentTeamSlot.launch_options == launch)))
+                same_value(AgentTeamSlot.launch_options, launch))))
         return clauses
 
     async def claim_healthy_scope_context(self, db, context):
@@ -947,7 +948,7 @@ class GithubApprovalService:
 
     @staticmethod
     def amendment_revision_conditions(revision):
-        return [getattr(GithubAttemptScopeRevision, key) == getattr(revision, key) for key in (
+        return [same_value(getattr(GithubAttemptScopeRevision, key), getattr(revision, key)) for key in (
             "id", "work_item_id", "dispatch_nonce", "revision", "owner_slot_id", "owner_member_id",
             "origin_kind", "phase", "execution_target", "summary", "allowed_paths", "allowed_actions",
             "allowed_commands", "prohibited_actions", "tool_fallbacks", "baseline_head_sha", "baseline_tree_sha",
@@ -1133,7 +1134,7 @@ class GithubApprovalService:
                     GithubAttemptScopeRevision.id == conflict_baseline.id,
                     GithubAttemptScopeRevision.status == "completed",
                     GithubAttemptScopeRevision.submitted_head_sha == conflict_baseline.submitted_head_sha,
-                    GithubAttemptScopeRevision.allowed_paths == conflict_baseline.allowed_paths,
+                    same_value(GithubAttemptScopeRevision.allowed_paths, conflict_baseline.allowed_paths),
                 ))]
 
         revision_count, failed_head_count = await self.continuation_budget_usage(

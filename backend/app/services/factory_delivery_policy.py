@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from sqlalchemy import JSON, exists, or_, select, update
+from sqlalchemy import exists, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.database import AgentTeamPreset, GithubDeliveryPolicyEvent, GithubWorkItem, TeamGithubScope
 from app.models.schemas import DeliveryRequiredCheck, FactoryDeliveryPolicy
+from app.utils.json_columns import same_json, same_value
 
 
 def scope_policy(scope: TeamGithubScope) -> FactoryDeliveryPolicy:
@@ -40,9 +41,7 @@ def policy_context(item: GithubWorkItem) -> tuple:
 
 def policy_context_conditions(context: tuple) -> list:
     revision, policy = context
-    value = (or_(GithubWorkItem.delivery_policy.is_(None), GithubWorkItem.delivery_policy == JSON.NULL)
-             if policy is None else GithubWorkItem.delivery_policy == policy)
-    return [GithubWorkItem.delivery_policy_revision == revision, value]
+    return [GithubWorkItem.delivery_policy_revision == revision, same_json(GithubWorkItem.delivery_policy, policy)]
 
 
 async def claim_policy_context(db: AsyncSession, item: GithubWorkItem, context: tuple) -> bool:
@@ -94,7 +93,7 @@ async def adopt_attempt_policy(db: AsyncSession, item: GithubWorkItem, scope: Te
         exists(select(TeamGithubScope.id).where(
             TeamGithubScope.id == scope.id,
             TeamGithubScope.delivery_policy_revision == target_policy_revision,
-            TeamGithubScope.delivery_policy == (scope.delivery_policy or {}),
+            same_value(TeamGithubScope.delivery_policy, scope.delivery_policy or {}),
         )),
     ).values(delivery_policy=value, delivery_policy_revision=target_policy_revision)
       .execution_options(synchronize_session=False))

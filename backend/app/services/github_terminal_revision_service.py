@@ -11,6 +11,7 @@ from app.models.database import (
     AgentTeamSlot, FactoryAuditEvent, GithubAttemptScopeRevision, GithubMaintenanceEvent, GithubWorkItem, TeamGithubScope,
 )
 from app.services import factory_audit_service as audit
+from app.utils.json_columns import same_value
 
 TERMINAL_ITEMS = ("merged", "completed", "closed", "cancelled", "withdrawn")
 TERMINAL_REVISIONS = ("completed", "cancelled", "rejected", "exhausted", "expired", "superseded")
@@ -22,7 +23,7 @@ class TerminalRevisionContextChanged(ValueError):
 
 
 def _same(column, value):
-    return column.is_(None) if value is None else column == value
+    return same_value(column, value)
 
 
 def _digest(value):
