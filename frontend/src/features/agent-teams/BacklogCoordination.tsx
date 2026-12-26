@@ -248,7 +248,6 @@ export function BacklogCoordination({ scopeId, permission, withOperatorToken }: 
       </div>
       <ReadOnlyNotice id={noticeId} reason={reason} addSelfPresetId={permission?.addSelfPresetId} />
       <Button variant="outline" size="sm" disabled={!data && reason === null}
-        className="aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
         aria-disabled={reason !== null || undefined} aria-describedby={reason ? noticeId : undefined}
         onClick={() => { if (!permission || permission.isAllowed()) configure() }}>Configure backlog</Button>
     </div>
