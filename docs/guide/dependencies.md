@@ -166,13 +166,11 @@ A stopped item needs nothing, with one exception. If someone asked for its retry
 
 `--withdraw` is the only option that writes. It first withdraws the items of kind `withdraw`, and those of kind
 `prepared` whose ready label is gone. It does so only in a repository that is off or whose team is paused. Then the check
-runs.
-
-A repository that is off must stay off until its list is empty. The check says so.
+runs. A repository that is off must stay off until its list is empty. The check says so.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Complete. Nothing is left to do. |
 | 1 | Complete. The list shows what is left. |
-| 2 | **Not safe.** A reading failed or was incomplete, a team that is on is not paused, or work items or settings changed during the check. |
+| 2 | **Not safe.** A reading failed or was incomplete, a team that is on is not paused, or the database, work items or settings changed during the check. |
 | 3 | Wrong arguments. |
