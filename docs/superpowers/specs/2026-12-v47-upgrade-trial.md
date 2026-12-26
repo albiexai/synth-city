@@ -1,6 +1,6 @@
 # v4.7 upgrade trial (SI-B1)
 
-Issue: #2650. Date: 2026-12-26, part 2 from 22:45 to 23:35 UTC. Controller: v4.6.1, then `release/v4.7` at `bd841a5a`
+Issue: #2650. Date: 2026-12-26, part 2 from 22:45 to 23:46 UTC. Controller: v4.6.1, then `release/v4.7` at `bd841a5a`
 (part 1) and `5f4c89dd` (part 2).
 
 **State: both parts are done. The defects that were found are listed below.**
@@ -77,7 +77,7 @@ stored form, and as the digest alone.
 | --- | --- |
 | Up again after the way back without `--end-all` | **Pass.** The check gave READY. The live sessions work again, and the ended ones stay refused |
 | The second person's Mail | **Pass.** A message that the second person had sent before the way back was still there, with the Leader's answer, also after loading the page again. They were still signed in |
-| `dependencies before-downgrade` | **Not run before the two ways back of part 2.** It ran after the last way up: complete, exit 1. Nothing was left for the trial team. It named ten copied items of the source factory's team, which is switched off. The run in the right order is in the rehearsal (#2720) |
+| `dependencies before-downgrade` | **Pass for the trial team.** It did not run before the first two ways back, so a third one was made at 23:46 in the order of the procedure: this check, `--end-all`, v4.6.1, v4.7. Every credential was refused again. The exit code was 1 and not 0, because the check also named ten copied items of the source factory's team, which is switched off. For the trial team nothing was left |
 | Data | **Pass.** The same number of teams, items, messages, users and sessions each time; the database check is clean |
 
 **How the credentials were made.** The test sessions came from the application's own `create_session`, not from a browser.
