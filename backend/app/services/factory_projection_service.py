@@ -864,13 +864,28 @@ async def _campaign_work_scope(db, filters: wire.WorkFilters, team_ids: frozense
         repository_query(wire.FactoryFilters(team_id=team, scope_id=filters.scope_id))
         .order_by(TeamGithubScope.id)
     )).all()
+    view = await campaign_view(db, filters, campaign, scopes, dependencies)
+    return team, view.selected, view.campaign, campaign.finished_at, campaign.status == "finished"
+
+
+@dataclass(frozen=True)
+class CampaignView:
+    selected: set[campaign_progress.IssueKey]  # the issues whose work rows the Work page lists
+    campaign: wire.WorkCampaign
+    issues: Mapping[campaign_progress.IssueKey, BacklogIssue]  # from the stored readings, without those that left
+    groups: Mapping[campaign_progress.IssueKey, str]
+
+
+async def campaign_view(db, filters: wire.WorkFilters, campaign: Campaign, scopes,
+                        dependencies: WorkDependencies | None = None) -> CampaignView:
+    """The members of a campaign and their groups, for the Work page and the chain (#2713)."""
     view = None
     if campaign.status != "finished":
         view = await _open_campaign_view(db, filters, campaign, scopes, dependencies)
     if view is None:  # finished, before this read or during it
         await db.refresh(campaign)
         view = await _finished_campaign_view(db, filters, campaign, scopes)
-    return team, *view, campaign.finished_at, campaign.status == "finished"
+    return view
 
 
 def _current_rows(query, until):
@@ -944,11 +959,11 @@ async def _open_campaign_view(db, filters: wire.WorkFilters, campaign: Campaign,
     not_started = None
     if read and _lists_not_started(filters):
         not_started = await _not_started_issues(db, filters, team, repositories, known, grouped.groups, dependencies)
-    return _selected(filters, grouped, others), wire.WorkCampaign(
+    return CampaignView(_selected(filters, grouped, others), wire.WorkCampaign(
         id=campaign.id, selector=campaign.selector, in_scope=summary.in_scope_count, done=summary.done_count,
         not_started=not_started, counts=summary.counts, note=summary.backlog_note,
         repositories=summary.backlog_repositories, uncertain_closed_count=summary.uncertain_closed_count,
-        observed_at=summary.backlog_observed_at)
+        observed_at=summary.backlog_observed_at), known, grouped.groups)
 
 
 async def _campaign_readings(db, campaign: Campaign, scopes):
@@ -985,7 +1000,7 @@ async def _finished_campaign_view(db, filters: wire.WorkFilters, campaign: Campa
         if values["in_scope"] is None:  # an unknown total always has a reason
             values["note"] = "not_recorded"
         values.setdefault("done", len(delivered))
-        return period, wire.WorkCampaign(id=campaign.id, selector=campaign.selector, **values)
+        return CampaignView(period, wire.WorkCampaign(id=campaign.id, selector=campaign.selector, **values), {}, {})
 
     # The shared rule for issues that left, with the campaign's end as its clock.
     until_end = AgentTeamCampaignService(wall_clock=(lambda: end.replace(tzinfo=timezone.utc)) if end else None)
@@ -1021,13 +1036,13 @@ async def _finished_campaign_view(db, filters: wire.WorkFilters, campaign: Campa
     not_started = None
     if _lists_not_started(filters):
         not_started = await _not_started_issues(db, filters, team, repositories, known, grouped.groups)
-    return _selected(filters, grouped, others), wire.WorkCampaign(
+    return CampaignView(_selected(filters, grouped, others), wire.WorkCampaign(
         id=campaign.id, selector=campaign.selector, in_scope=grouped.total if complete else None,
         done=members["done"] + len(delivered & others), not_started=not_started,
         counts=wire.CampaignCounts(total=grouped.total, **{
             group: members[group] for group in get_args(campaign_partition.Group)}),
         note=note, repositories=states, uncertain_closed_count=len(grouped.uncertain),
-        observed_at=min(attempts[scope.id].observed_at for scope in read))
+        observed_at=min(attempts[scope.id].observed_at for scope in read)), known, grouped.groups)
 
 
 async def _finish_result(db, filters: wire.WorkFilters, campaign: Campaign, scopes) -> dict | None:
