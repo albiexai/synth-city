@@ -19,9 +19,12 @@ import asyncio
 import inspect
 from datetime import datetime, timezone
 
-from sqlalchemy import and_, exists, func, or_, select, text
+from sqlalchemy import Integer, and_, exists, func, or_, select, text
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql.functions import FunctionElement
 
 from app.config import settings
 from app.models.database import AgentTeamPreset, MailExternalActor, MailMessage, MailTeamMember
@@ -39,6 +42,28 @@ NATIVE_INPUT_ROWS = 256      # the native input read bound the fence is checked 
 SNAPSHOT_ATTEMPTS = 3        # coherent-snapshot attempts before the read fails closed
 REASON_PRIORITY = ("candidate_limit", "stall_timeout", "inputs_changing", "fence_changed", "native_unknown",
                    "ambiguous_legacy_request", "reply_scan_limit", "entry_limit")
+
+
+class _LinkedItem(FunctionElement):
+    """The work item id of a payload when it is a positive JSON integer, or NULL."""
+
+    type = Integer()
+    inherit_cache = True
+
+
+@compiles(_LinkedItem)
+def _linked_item(element, compiler, **kw):
+    payload = compiler.process(element.clauses, **kw)
+    value = f"json_extract({payload}, '$.work_item_id')"
+    return f"CASE WHEN json_type({payload}, '$.work_item_id') = 'integer' AND {value} > 0 THEN {value} END"
+
+
+@compiles(_LinkedItem, "postgresql")
+def _linked_item_postgresql(element, compiler, **kw):
+    payload = compiler.process(element.clauses, **kw)
+    value = f"({payload} ->> 'work_item_id')"
+    return (f"CASE WHEN json_typeof({payload} -> 'work_item_id') = 'number' AND {value} ~ '^[1-9][0-9]*$' "
+            f"THEN {value}::numeric END")
 
 
 class _IncoherentRead(ValueError):
@@ -144,10 +169,9 @@ class MailRequestStallService:
 
     @staticmethod
     def request_scope_filter(work_item_id):
-        linked_item = func.json_extract(MailMessage.payload, "$.work_item_id")
+        linked_item = _LinkedItem(MailMessage.payload)
         # Older requests without a proven item link can still affect the team.
-        return or_(linked_item.is_(None), func.json_type(MailMessage.payload, "$.work_item_id") != "integer",
-                   linked_item <= 0, linked_item == work_item_id)
+        return or_(linked_item.is_(None), linked_item == work_item_id)
 
     @classmethod
     def _request_filters(cls, preset_id, work_item_id=None):
@@ -156,7 +180,7 @@ class MailRequestStallService:
             MailMessage.kind.in_(MAIL_REQUEST_KINDS),
             MailMessage.request_status == "pending",
             # Approval requests have their own window and timeout flow.
-            func.json_extract(MailMessage.payload, "$.approval_request_id").is_(None),
+            MailMessage.payload["approval_request_id"].as_string().is_(None),
             *((cls.request_scope_filter(work_item_id),) if work_item_id is not None else ()),
         )
 
@@ -165,10 +189,10 @@ class MailRequestStallService:
         last_reply = select(func.max(reply.id)).where(
             reply.thread_root_id == MailMessage.id, reply.sender_member_id == MailMessage.recipient_member_id,
             reply.id > MailMessage.id, reply.kind.in_(("message", "answer")),
-            func.json_extract(reply.payload, "$.resolves_request_id").is_(None),
+            reply.payload["resolves_request_id"].as_string().is_(None),
         ).scalar_subquery()
         rows = await db.execute(select(MailMessage.id, MailMessage.recipient_member_id,
-            func.json_extract(MailMessage.payload, "$.work_item_id"), last_reply)
+            MailMessage.payload["work_item_id"].as_string(), last_reply)
             .join(MailTeamMember, MailTeamMember.id == MailMessage.recipient_member_id)
             .where(*self._request_filters(preset_id, work_item_id))
             .order_by(MailMessage.id).limit(ANCESTRY_READ_BUDGET + 1))
@@ -193,7 +217,7 @@ class MailRequestStallService:
                    ~exists().where(reply.sender_member_id == MailMessage.recipient_member_id,
                                    reply.thread_root_id == MailMessage.id, reply.id > MailMessage.id,
                                    reply.kind.in_(("message", "answer")),
-                                   func.json_extract(reply.payload, "$.resolves_request_id").is_(None))))
+                                   reply.payload["resolves_request_id"].as_string().is_(None))))
         if after is not None:
             created_at, last_id = after
             query = query.where(or_(MailMessage.created_at > created_at,
@@ -228,7 +252,7 @@ class MailRequestStallService:
         A single range of the thread_root_id index in rowid order: no sort, no scan of the table.
         """
         return (select(MailMessage.id, MailMessage.kind, MailMessage.sender_member_id,
-                       func.json_extract(MailMessage.payload, "$.resolves_request_id").label("resolves"))
+                       MailMessage.payload["resolves_request_id"].as_string().label("resolves"))
                 .where(MailMessage.thread_root_id == parent_id, MailMessage.id > request_id)
                 .order_by(MailMessage.id.asc()).limit(limit))
 
@@ -285,6 +309,27 @@ class MailRequestStallService:
         connection = await db.connection()
         return (await connection.get_raw_connection()).driver_connection
 
+    async def _postgresql_snapshot(self, db, preset_id):
+        """The same proof on PostgreSQL: a read-only REPEATABLE READ transaction reads one committed snapshot.
+
+        It has a short session of its own. On PostgreSQL each earlier read of the caller's session has a transaction
+        open, and that one stays as it is: to end it would expire the caller's objects.
+        """
+        from app.services.agent_activity_service import _team_inputs
+
+        async with AsyncSession(db.bind) as own:
+            await own.connection(execution_options={"isolation_level": "REPEATABLE READ", "postgresql_readonly": True})
+            # The driver opens the transaction with the first statement. SHOW does that and takes no snapshot yet.
+            await own.execute(text("SHOW transaction_isolation"))
+            driver, identity = await self._pinned_driver(own), {}
+            entries = await _team_inputs(own, preset_id, NATIVE_INPUT_ROWS, identity=identity)
+            # Look at the transaction first: the query for the isolation would open a new one.
+            pinned = await self._pinned_driver(own) is driver and driver.is_in_transaction()
+            isolation = await own.scalar(text("SELECT current_setting('transaction_isolation')"))
+            if not pinned or isolation != "repeatable read":
+                raise _IncoherentRead("the observation was not pinned to one read transaction")
+            return {entry[0]: entry for entry in entries}, identity
+
     async def _coherent_snapshot(self, db, preset_id, *, work_item_id=None):
         """(native inputs by slot, identity by slot) proven to come from one unchanged database state.
 
@@ -292,6 +337,7 @@ class MailRequestStallService:
         transaction can pin an old snapshot, whatever the data version says), and is accepted only if
         PRAGMA data_version is the same before and after the builder: that value changes if and only if
         another connection committed in between. Three attempts, then it fails closed.
+        PostgreSQL has another proof: see _postgresql_snapshot.
         """
         from app.services.agent_activity_service import _team_inputs
 
@@ -300,6 +346,8 @@ class MailRequestStallService:
                 parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
             # A builder that cannot report identity cannot prove it: fail closed.
             raise _IncoherentRead("the native input builder does not report identity")
+        if db.get_bind().dialect.name == "postgresql":
+            return await self._postgresql_snapshot(db, preset_id)
         if work_item_id is not None:
             # A short SQLite read transaction gives all native queries one committed snapshot.
             # Independent progress commits do not invalidate it. Relevant binding changes are
