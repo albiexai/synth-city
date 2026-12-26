@@ -327,52 +327,65 @@ async def test_mark_that_came_with_a_failed_read_stays(team, base, monkeypatch):
     assert (row.dispatch_status, row.attention_disposition, await base.lease()) == ("pending", MARK, None)
 
 
-@pytest.mark.parametrize("started", [True, False])
-async def test_operator_hold_releases_nothing(team, base, monkeypatch, started):  # noqa: F811
-    """It begins during the check. The claim ends, and an unstarted item shows that its builder is still taken."""
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("scope", ["same-scope", "changed-scope"])
+@pytest.mark.parametrize("release", ["works", "fails", "operator-hold"])
+async def test_refusal_keeps_the_mark_and_a_reserved_builder(team, base, monkeypatch, release, scope, started):  # noqa: F811
+    """While the workspace is reserved, the builder is busy. Nothing about the old branch is stored after a change."""
+    service, changed = github_workspace_service, scope == "changed-scope"
+    look, revoke = service.missing_merges, AsyncMock()
+    if release == "fails":
+        revoke.side_effect = GithubWorkspaceCredentialRevokeError("Unable to revoke the credential")
+
     async def missing_merges(_workspace, shas):
-        monkeypatch.setattr(github_coordination_service, "hold_code", lambda: "operator_hold")
+        if changed:
+            await team.change(TeamGithubScope, team.ids.scope, base_ref="origin/other")
+        if release == "operator-hold":
+            monkeypatch.setattr(github_coordination_service, "hold_code", lambda: "operator_hold")
         return list(shas)
 
-    look, revoke = github_workspace_service.missing_merges, AsyncMock()
-    monkeypatch.setattr(github_workspace_service, "missing_merges", missing_merges)
-    monkeypatch.setattr(github_workspace_service, "revoke_push_token", revoke)
+    monkeypatch.setattr(service, "missing_merges", missing_merges)
+    monkeypatch.setattr(service, "revoke_push_token", revoke)
     item = await team.add(1, attention_disposition=MARK, first_brief_at=JANUARY if started else None)
     await needs_the_mark(team, base)
+    git(base.origin, "branch", "other")
+    base.on_github(git(base.origin, "rev-parse", "other"), "other")
 
     row = (await team.poll())[1]
 
-    assert held(row) == REFUSED and row.attention_disposition == MARK
-    assert row.pending_reason == (None if started else "workspace_not_released")
-    assert (row.owner_slot_id, await base.lease()) == (team.ids.builder, item)
+    kept = started or release != "works"
+    unknown = ("pending", "links_unread", "workspace") if kept else ("pending", None, None)
+    assert held(row) == (unknown if changed else REFUSED)
+    assert row.attention_disposition == MARK and row.dispatch_nonce is None
+    assert row.pending_reason == ("workspace_not_released" if kept and not started else None)
+    assert (row.owner_slot_id, await base.lease()) == ((team.ids.builder, item) if kept else (None, None))
+    assert revoke.await_count == (not started and release != "operator-hold")
+    if changed and kept:
+        assert row.dependency_hold["target"]["branch"] == "origin/other" and not row.dependency_hold["results"]
+        assert "main" not in f"{row.status_note} {row.dependency_hold['status_note']}"
     async with team.store() as db:
-        assert started or await github_dispatch_service.slot_is_busy(db, team.ids.builder)
-    revoke.assert_not_awaited()
+        assert await github_dispatch_service.slot_is_busy(db, team.ids.builder) == kept
+        assert await github_dispatch_service.scope_active_count(db, team.ids.scope) == kept
 
+    revoke.side_effect = None
     monkeypatch.setattr(github_coordination_service, "hold_code", lambda: None)
-    monkeypatch.setattr(github_workspace_service, "missing_merges", look)
-    if not started:
-        assert ((await team.poll())[1].owner_slot_id, await base.lease()) == (None, None)
-        revoke.assert_awaited_once()
+    monkeypatch.setattr(service, "missing_merges", look)
+    if kept and not started:
+        row = (await team.poll())[1]
+        assert (row.owner_slot_id, await base.lease(), row.attention_disposition) == (None, None, MARK)
     row = (await team.poll())[1]
 
     assert (row.dispatch_status, row.dependency_hold, row.attention_disposition) == ("dispatched", None, None)
+    assert row.dispatch_base_ref == ("origin/other" if changed else "origin/main")
 
 
-@pytest.mark.parametrize("started", [True, False])
-async def test_changed_scope_stores_no_hold_and_ends_the_claim(team, base, monkeypatch, started):  # noqa: F811
-    async def missing_merges(_workspace, shas):
-        await team.change(TeamGithubScope, team.ids.scope, base_ref="origin/other")
-        return list(shas)
-
-    monkeypatch.setattr(github_workspace_service, "missing_merges", missing_merges)
-    item = await team.add(1, attention_disposition=MARK, first_brief_at=JANUARY if started else None)
-    await needs_the_mark(team, base)
-
-    row = (await team.poll())[1]
-
-    assert held(row) == ("pending", None, None) and row.attention_disposition == MARK
-    assert (row.owner_slot_id, await base.lease()) == ((team.ids.builder, item) if started else (None, None))
+async def test_held_start_without_a_workspace_leaves_the_builder_free(team):  # noqa: F811
+    item = await team.add(1, first_brief_at=JANUARY, owner_slot_id=team.ids.builder, dependency_hold={"source": "poll"})
+    async with team.store() as db:
+        assert not await github_dispatch_service.slot_is_busy(db, team.ids.builder)
+    await team.change(GithubWorkspace, team.ids.workspace, leased_at=JANUARY, lease_token="lease", leased_item_id=item)
+    async with team.store() as db:
+        assert await github_dispatch_service.slot_is_busy(db, team.ids.builder)
 
 
 async def test_failed_release_keeps_the_builder_until_it_works(team, base, monkeypatch):  # noqa: F811

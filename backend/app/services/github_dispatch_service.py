@@ -148,13 +148,22 @@ def refused_workspace_is_kept():
     )
 
 
+def _held_start_is_reserved():
+    """An item that has started waits with its workspace. After a retry it can have no attempt (#2701)."""
+    return and_(
+        GithubWorkItem.dispatch_status == "pending", GithubWorkItem.first_brief_at.is_not(None),
+        GithubWorkItem.dependency_hold.is_not(None),
+        exists(select(GithubWorkspace.id).where(GithubWorkspace.leased_item_id == GithubWorkItem.id)),
+    )
+
+
 def occupied_work_condition():
     """Work that reserves its owner, even before a launch result is known."""
     return or_(
         GithubWorkItem.dispatch_status.in_(_BUSY_STATUSES),
         (GithubWorkItem.dispatch_status == "pending")
         & GithubWorkItem.dispatch_nonce.is_not(None),
-        refused_workspace_is_kept(),
+        refused_workspace_is_kept(), _held_start_is_reserved(),
         GithubWorkItem.dispatch_status.in_(("escalated", "failed"))
         & GithubWorkItem.dispatch_nonce.is_not(None)
         & exists(select(GithubWorkspace.id).where(
@@ -1290,11 +1299,11 @@ class GithubDispatchService:
         """The next poll decides again. An item that has started, or an operator hold, keeps the reservation. Commits.
 
         ``checked``: the item before its start check, when its workspace lacks a merge. Then the ``mark`` that the claim
-        took comes back, and a hold is stored only for the repository and the branch that were checked. An unstarted
-        item that keeps its workspace waits for the release.
+        took comes back. When the repository or the branch has changed since, the hold of an item that keeps its
+        workspace says only that nothing is known. An unstarted one waits for the release.
         """
         from app.services.dependency_gate import refuse_assignment
-        from app.services.dependency_hold_service import store_decision, waiting_item
+        from app.services.dependency_hold_service import store_decision, unjudged, waiting_item
         from app.services.github_coordination_service import hold_code
 
         await db.refresh(item)
@@ -1311,7 +1320,9 @@ class GithubDispatchService:
         ) and evaluation and (checked or not held):
             waiting = waiting_item(scope, item, None)
             waiting = replace(waiting, scope=checked.scope if checked else waiting.scope)
-            await store_decision(db, waiting, evaluation, source=source)
+            if not await store_decision(db, waiting, evaluation, source=source) and checked:
+                await db.refresh(scope)
+                await store_decision(db, waiting_item(scope, item, None), unjudged(scope, evaluation), source=source)
         await db.commit()
 
     async def _start_remains_current(
