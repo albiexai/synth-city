@@ -46,6 +46,8 @@ type script struct {
 	members       []factory.TeamMember
 	memberReads   []int64
 	summary       factory.TeamSummary
+	chains        []factory.Chain
+	chainErr      error
 }
 
 func (s *script) List(ctx context.Context, q factory.Query) (factory.Page, error) {
@@ -102,6 +104,10 @@ func (s *script) AgentPanes(ctx context.Context, team int64) ([]factory.AgentPan
 	s.lastCtx, s.panesTeam = ctx, team
 	s.panesCalls++
 	return s.panes, nil
+}
+
+func (s *script) CampaignChains(context.Context, int64) ([]factory.Chain, error) {
+	return s.chains, s.chainErr
 }
 
 func (s *script) Inbox(context.Context, int64) (factory.Inbox, error)            { return factory.Inbox{}, nil }
