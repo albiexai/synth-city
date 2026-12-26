@@ -27,7 +27,8 @@ from app.services.github_client import github_client
 from app.services.github_offline import github_signin_http_client, warn_ignored_github_api_base
 from app.services.user_sessions import create_session
 from tests.auth_clients import anonymous, gated_app, member
-from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team, seed_user, user_store as user_store
+from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team, seed_user
+from tests.users.test_users_api import admin_client as admin_client, user_store as user_store
 
 pytestmark = pytest.mark.invariant
 VERIFIER = "v" * 43
@@ -139,11 +140,11 @@ async def web(user_store, monkeypatch):
             yield client, provider
 
 
-async def listed_logins(user_store):
-    """The user list for a member, without that member."""
+async def listed_logins(user_store, admin_client):
+    """The user list for a member, without that member and the admin."""
     async with user_store() as db, member(app, db) as reader:
-        own_id = (await reader.get(AUTH_ME)).json()["user_id"]
-        return [row["github_login"] for row in (await reader.get(USERS)).json() if row["id"] != own_id]
+        own_ids = [(await caller.get(AUTH_ME)).json()["user_id"] for caller in (reader, admin_client)]
+        return [row["github_login"] for row in (await reader.get(USERS)).json() if row["id"] not in own_ids]
 
 
 async def seed_pinned(user_store, *, login="fixture-member", user_id=51, role="member"):
@@ -1121,7 +1122,7 @@ async def test_login_renamed_and_taken_over_not_admitted(web, user_store):
 
 
 @pytest.mark.asyncio
-async def test_signin_refreshes_login(web, user_store):
+async def test_signin_refreshes_login(web, admin_client, user_store):
     client, provider = web
     user_id = await seed_pinned(user_store)
     provider.signed_in_user = profile(51, "renamed-member")
@@ -1130,7 +1131,7 @@ async def test_signin_refreshes_login(web, user_store):
     async with user_store() as db:
         assert (await db.get(FactoryUser, user_id)).github_login == "renamed-member"
     provider.logins["fixture-member"] = profile(52)
-    response = await client.post(USERS, headers=OPERATOR, json={
+    response = await admin_client.post(USERS, json={
         "github_login": "fixture-member", "github_user_id": 52, "role": "member",
     })
     assert response.status_code == 201
@@ -1241,15 +1242,14 @@ def test_callback_query_not_logged(caplog):
 
 
 @pytest.mark.asyncio
-async def test_add_user_pins_numeric_id(web, user_store):
-    client, _ = web
-    preview = await client.get(f"{USERS}/github/fixture-member", headers=OPERATOR)
+async def test_add_user_pins_numeric_id(web, admin_client, user_store):
+    preview = await admin_client.get(f"{USERS}/github/fixture-member")
     assert preview.json() == {
         "github_user_id": 51, "login": "fixture-member", "name": "Fixture Member",
         "avatar_url": "https://avatars.test/fixture", "created_at": "2024-01-02T03:04:05Z",
     }
-    assert await listed_logins(user_store) == [None]  # Only the bootstrap user.
-    added = await client.post(USERS, headers=OPERATOR, json={
+    assert await listed_logins(user_store, admin_client) == []
+    added = await admin_client.post(USERS, json={
         "github_login": "Fixture-Member", "github_user_id": 51, "role": "member",
     })
     assert added.status_code == 201
@@ -1258,35 +1258,35 @@ async def test_add_user_pins_numeric_id(web, user_store):
 
 
 @pytest.mark.asyncio
-async def test_add_user_refuses_changed_identity(web, user_store):
-    client, provider = web
+async def test_add_user_refuses_changed_identity(web, admin_client, user_store):
+    _, provider = web
     provider.logins["fixture-member"] = profile(52)
     payload = {"github_login": "fixture-member", "github_user_id": 51, "role": "member"}
-    assert refusal(await client.post(USERS, headers=OPERATOR, json=payload)) == (409, "github_identity_changed")
-    assert refusal(await client.post(USERS, headers=OPERATOR, json=payload | {"github_login": "missing"})) == (
+    assert refusal(await admin_client.post(USERS, json=payload)) == (409, "github_identity_changed")
+    assert refusal(await admin_client.post(USERS, json=payload | {"github_login": "missing"})) == (
         404, "github_login_not_found",
     )
-    assert await listed_logins(user_store) == [None]  # Only the bootstrap user.
+    assert await listed_logins(user_store, admin_client) == []
 
 
 @pytest.mark.asyncio
-async def test_user_and_bootstrap_writes_require_preview_id_before_lookup(web):
+async def test_user_and_bootstrap_writes_require_preview_id_before_lookup(web, admin_client):
     client, provider = web
     payload = {"github_login": "fixture-member"}
-    for path, body in ((USERS, payload | {"role": "member"}), (CLAIM, payload)):
-        result = await client.post(path, headers=OPERATOR, json=body)
+    for result in (await admin_client.post(USERS, json=payload | {"role": "member"}),
+                   await client.post(CLAIM, headers=OPERATOR, json=payload)):
         assert refusal(result) == (422, "github_user_id_required")
     assert not provider.calls
 
 
 @pytest.mark.asyncio
-async def test_readd_removed_user_revives_row(web, user_store):
+async def test_readd_removed_user_revives_row(web, admin_client, user_store):
     client, _ = web
     user_id = await seed_pinned(user_store)
     token = (await sign_in(client)).json()["session_token"]
-    assert (await client.delete(f"{USERS}/{user_id}", headers=OPERATOR)).status_code == 204
+    assert (await admin_client.delete(f"{USERS}/{user_id}")).status_code == 204
     assert refusal(await sign_in(client, code="synthetic-removed-user-code")) == (403, "not_admitted")
-    result = await client.post(USERS, headers=OPERATOR, json={
+    result = await admin_client.post(USERS, json={
         "github_login": "fixture-member", "github_user_id": 51, "role": "admin",
     })
     assert result.status_code == 201
@@ -1295,13 +1295,13 @@ async def test_readd_removed_user_revives_row(web, user_store):
 
 
 @pytest.mark.asyncio
-async def test_login_case_insensitive_unique(web):
-    client, provider = web
+async def test_login_case_insensitive_unique(web, admin_client):
+    _, provider = web
     payload = {"github_login": "fixture-member", "github_user_id": 51, "role": "member"}
-    assert (await client.post(USERS, headers=OPERATOR, json=payload)).status_code == 201
+    assert (await admin_client.post(USERS, json=payload)).status_code == 201
     provider.logins["fixture-member"] = profile(52, "Fixture-Member")
     conflict = payload | {"github_login": "Fixture-Member", "github_user_id": 52}
-    assert refusal(await client.post(USERS, headers=OPERATOR, json=conflict)) == (409, "user_exists")
+    assert refusal(await admin_client.post(USERS, json=conflict)) == (409, "user_exists")
 
 
 @pytest.mark.asyncio
@@ -1402,17 +1402,17 @@ async def test_bootstrap_unclaim_revokes_sessions(web, user_store):
 
 
 @pytest.mark.asyncio
-async def test_last_signin_hidden_from_members(web, user_store):
+async def test_last_signin_hidden_from_members(web, admin_client, user_store):
     client, provider = web
     user_id = await seed_pinned(user_store)
     token = (await sign_in(client)).json()["session_token"]
     headers = {USER_SESSION: token}
     observed = await client.get(USERS, headers=headers)
-    assert observed.json()[0]["last_signed_in_at"] is None
+    assert next(row for row in observed.json() if row["id"] == user_id)["last_signed_in_at"] is None
     count = len(provider.calls)
     assert refusal(await client.get(f"{USERS}/github/fixture-member", headers=headers)) == (403, "admin_required")
     assert len(provider.calls) == count
-    admin_response = await client.get(USERS, headers=OPERATOR)
+    admin_response = await admin_client.get(USERS)
     assert admin_response.headers["cache-control"] == "no-store"
     admin_rows = admin_response.json()
     assert next(row for row in admin_rows if row["id"] == user_id)["last_signed_in_at"] is not None
