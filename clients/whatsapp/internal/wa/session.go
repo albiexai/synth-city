@@ -27,6 +27,8 @@ type Session interface {
 	// Connect starts to connect. ctx lasts as long as the connection does.
 	// Without a link, the state becomes logged_out.
 	Connect(ctx context.Context) error
+	// Scan links a session that has no link, by QR code. show gets each code.
+	Scan(ctx context.Context, show func(code string)) error
 	// Disconnect closes the connection and keeps the link.
 	Disconnect()
 	// State is the state now.
@@ -56,6 +58,7 @@ type session struct {
 	online func() bool // has a socket
 	dial   func(context.Context) error
 	hangUp func()
+	codes  func(context.Context) (<-chan whatsmeow.QRChannelItem, error)
 	now    func() time.Time
 }
 
@@ -103,16 +106,18 @@ func open(ctx context.Context, db *sql.DB, log waLog.Logger) (*session, error) {
 	}
 	client := whatsmeow.NewClient(device, log)
 	quiet(client)
-	// The client of a linked device. The one for the QR link is not set here.
-	client.SetWebsocketHTTPClient(&http.Client{
+	// The library has one client for a linked device and one for the QR link.
+	limited := &http.Client{
 		Transport: http.DefaultTransport.(*http.Transport).Clone(),
 		Timeout:   dialLimit,
-	})
+	}
+	client.SetWebsocketHTTPClient(limited)
+	client.SetPreLoginHTTPClient(limited)
 	s := newSession()
 	s.client, s.db = client, db
 	s.linked = func() bool { return client.Store.ID != nil }
 	s.dial, s.hangUp = client.ConnectContext, client.Disconnect
-	s.online = client.IsConnected
+	s.online, s.codes = client.IsConnected, client.GetQRChannel
 	client.AddEventHandlerWithSuccessStatus(s.handle)
 	return s, nil
 }

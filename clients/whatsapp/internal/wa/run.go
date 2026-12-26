@@ -22,6 +22,11 @@ type keeper struct {
 	log     *logx.Log
 	after   func(time.Duration) <-chan time.Time
 	random  func() float64
+	once    bool // return at the first connection or final state
+}
+
+func newKeeper(session Session, log *logx.Log) *keeper {
+	return &keeper{session: session, log: log, after: time.After, random: rand.Float64}
 }
 
 // Keep holds the session connected until ctx ends. ctx also lasts as long as
@@ -29,8 +34,7 @@ type keeper struct {
 // the connection and waits, so that hello can report the state and the service
 // manager does not start the connector again and again.
 func Keep(ctx context.Context, session Session, log *logx.Log) {
-	k := &keeper{session: session, log: log, after: time.After, random: rand.Float64}
-	k.keep(ctx)
+	newKeeper(session, log).keep(ctx)
 }
 
 func (k *keeper) keep(ctx context.Context) {
@@ -45,6 +49,8 @@ func (k *keeper) keep(ctx context.Context) {
 			k.log.Write(logx.Link(string(state)))
 		}
 		switch {
+		case k.once && (state == Connected || state.Final()):
+			return
 		case state.Final():
 			k.session.Disconnect()
 			<-ctx.Done()
