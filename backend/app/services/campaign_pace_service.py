@@ -125,7 +125,7 @@ async def _deliver(db, row, campaign, version, author, now):
     row.status, row.sent_at, row.mail_root_id = "open", now, root.id
     row.author_role, row.author_label = role, label
     row.author_member_id, row.author_slot_id, row.author_actor_id = member, slot, actor
-    return member
+    return member, root.id
 
 
 async def _close(db, row, mail_status="superseded"):
@@ -134,10 +134,10 @@ async def _close(db, row, mail_status="superseded"):
         await db.execute(update(MailMessage).where(MailMessage.id == row.mail_root_id).values(request_status=mail_status))
 
 
-async def _nudge(db, member):
+async def _nudge(db, member, message_id):
     if member is not None:
         try:
-            await agent_mail_service.auto_nudge_members(db, {member})
+            await agent_mail_service.auto_nudge_members(db, {member}, message_ids=[message_id])
         except Exception as error:
             logger.warning("Pace summary wake failed (%s)", type(error).__name__)
 
@@ -153,7 +153,7 @@ async def poll_once(sessions, *, now=None):
     for row_id, campaign_id in ids:
         try:
             async with sessions() as db:
-                member = None
+                wake = None, None
                 async with db.begin():
                     await _reserve(db, campaign_id)
                     row = await db.get(CampaignPaceRequest, row_id)
@@ -164,12 +164,12 @@ async def poll_once(sessions, *, now=None):
                         if campaign and version and campaign.status == "finished":
                             author = await _author(db, campaign, record_gap=True)
                         if author:
-                            member = await _deliver(db, row, campaign, version, author, now)
+                            wake = await _deliver(db, row, campaign, version, author, now)
                         else:
                             row.status = "no_author"
                     elif row is not None and row.status == "open" and row.sent_at <= now - REQUEST_TIME:
                         await _close(db, row)
-                await _nudge(db, member)
+                await _nudge(db, *wake)
         except Exception as error:
             failures += 1
             logger.warning("Pace summary poll failed for campaign %s (%s)", campaign_id, type(error).__name__)
@@ -199,8 +199,8 @@ async def ask_again(db, campaign_id, *, now=None):
                                   status="due")
         db.add(row)
         await db.flush()
-        member = await _deliver(db, row, campaign, version, author, now)
-    await _nudge(db, member)
+        wake = await _deliver(db, row, campaign, version, author, now)
+    await _nudge(db, *wake)
     return await read(db, campaign_id, now=now)
 
 
