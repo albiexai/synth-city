@@ -31,6 +31,7 @@ from app.models.database import (
 from app.services import github_watcher_service as watcher_module
 from app.services.github_client import GithubClient, GithubClientResponseError
 from app.services.github_watcher_service import GithubWatcherService, defer_milestone_exit, github_watcher_service
+from tests.agent_teams.ready_round import ReadyClient
 
 
 class _RecordingTransport(httpx.AsyncBaseTransport):
@@ -284,13 +285,13 @@ async def db(tmp_path):
         yield session
 
 
-class _FakeClient:
+class _FakeClient(ReadyClient):
     def __init__(self, labeled=None, by_number=None):
         self._labeled = labeled or []
         self._by_number = by_number or {}
         self.by_number_calls = []
 
-    async def list_issues_with_label(self, owner, repo, label):
+    async def labeled(self, label):
         return list(self._labeled)
 
     async def get_open_issues_by_number(self, owner, repo, numbers):
@@ -376,7 +377,7 @@ async def _assert_milestone_move_waits_for_original_owner_in_either_poll_order(d
         original.dispatch_nonce = "prepared"
         original.dispatch_base_ref = "release/v1"
         original.dispatch_head_ref = "work/issue-1"
-        original.dispatched_at = original.github_updated_at
+        original.dispatched_at = original.first_brief_at = original.github_updated_at
         original.pending_reason = "queued_no_workspace"
         await db.commit()
 
@@ -863,7 +864,7 @@ async def test_milestone_exit_defers_or_notifies_once(db, status, caplog):
                           github_updated_at=datetime(2026, 7, 1), dispatch_status=status, owner_slot_id=owner.id)
     db.add(item)
     if status == "pending":
-        item.dispatch_nonce = "prepared"
+        item.dispatch_nonce, item.first_brief_at = "prepared", item.github_updated_at  # it can have work
         await db.flush()
         workspace = GithubWorkspace(scope_id=scope.id, path="/tmp/r-held", leased_item_id=item.id)
         db.add(workspace)
@@ -1685,7 +1686,7 @@ class _PausedClient(_FakeClient):
         super().__init__(labeled=labeled)
         self.entered, self.release = asyncio.Event(), asyncio.Event()
 
-    async def list_issues_with_label(self, owner, repo, label):
+    async def labeled(self, label):
         self.entered.set()
         await self.release.wait()
         return list(self._labeled)
@@ -1762,9 +1763,9 @@ class _ConfirmingClient(_FakeClient):
             other.execute("BEGIN IMMEDIATE")
             other.rollback()
 
-    async def list_issues_with_label(self, owner, repo, label):
+    async def labeled(self, label):
         await self._require_no_writer()
-        return await super().list_issues_with_label(owner, repo, label)
+        return await super().labeled(label)
 
     async def get_issues_by_number(self, owner, repo, numbers):
         await self._require_no_writer()

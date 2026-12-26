@@ -1,4 +1,4 @@
-"""One dispatch round for tests that call the dispatcher directly: every pending item is ready and has no links."""
+"""Rounds of the dependency gate for tests about something else: every pending item is ready and has no links."""
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
@@ -10,6 +10,29 @@ from app.services.dependency_rules import BaseTarget
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_workspace_service import github_workspace_service
 from app.services.ready_list_service import ReadyList
+
+
+def ready_issue(owner, repo, issue):
+    """A complete row of the ready list. ``issue`` has the fields that the test needs."""
+    return {"title": "Issue", "state": "open", "updated_at": "2026-07-04T00:00:00Z", "labels": [],
+            "issue_dependencies_summary": {"total_blocked_by": 0}, **issue,
+            "milestone": issue.get("milestone") and {"number": 1, **issue["milestone"]},
+            "html_url": f"https://github.com/{owner}/{repo}/issues/{issue['number']}",
+            "repository_url": f"https://api.github.com/repos/{owner}/{repo}"}
+
+
+class ReadyClient:
+    """The requests of the gate, for a fake GitHub with ``labeled(label)`` and ``get_issues_by_number``."""
+
+    async def list_issues_with_label(self, _owner, _repo, label):  # until the switch (#3174)
+        return await self.labeled(label)
+
+    async def list_ready_issues(self, owner, repo, label):
+        return [ready_issue(owner, repo, issue) for issue in await self.labeled(label)]
+
+    async def get_issue(self, owner, repo, number):
+        issue = (await self.get_issues_by_number(owner, repo, [number])).get(number)
+        return issue and ready_issue(owner, repo, {"number": number, **issue})
 
 
 class _Round:

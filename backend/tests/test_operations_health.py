@@ -42,6 +42,7 @@ from app.services.operations_health_service import (
     ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, ITEM_SKIPPED, MISSING_ADMISSION_POLLS, POLL_ROLLED_BACK, SKIPPED_POLLS, VERIFYING_AFTER_MERGE,
     VERIFYING_AFTER_MERGE_MINUTES, OperationsHealthService,
 )
+from tests.agent_teams.ready_round import ReadyClient
 
 
 @pytest_asyncio.fixture
@@ -420,9 +421,9 @@ async def test_the_watcher_reports_what_it_listed_after_its_admissions_commit(op
     monkeypatch.setattr(watcher_module.github_dispatch_service, "promote_deferred_retries", _async_noop)
     monkeypatch.setattr(watcher_module, "resolve_upgrade_campaign", _async_noop)
 
-    class Lister:
-        async def list_issues_with_label(self, owner, repo, label):
-            return [{"number": 7, "title": "x", "html_url": "u", "updated_at": "2026-11-15T00:00:00Z", "labels": []}]
+    class Lister(ReadyClient):
+        async def labeled(self, label):
+            return [{"number": 7, "title": "x", "html_url": "u", "updated_at": "2026-11-15T00:00:00Z", "labels": [{"name": label}]}]
 
     async with ops.maker() as db:
         scope = await db.get(TeamGithubScope, seeded.scope_id)

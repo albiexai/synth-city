@@ -7,15 +7,13 @@ import pytest
 from sqlalchemy import select, update
 
 from app.models.database import GithubMilestoneWait, GithubWorkItem, GithubWorkspace
-from app.models.schemas import WaitWorkItemRequest
 from app.services.agent_team_service import agent_team_service
-from app.services.factory_audit_service import derive_actor
 from app.services.github_client import GithubClient, GithubClientResponseError
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_rate_limit_service import GithubRateLimited, GithubRateLimitService
 from app.services.github_watcher_service import github_watcher_service
-from app.services.github_work_item_disposition_service import record_disposition
 from app.services.ready_list_service import absent_rows, read_ready_list
+from tests.agent_teams.ready_round import dispatch_ready
 from tests.agent_teams.test_github_dispatch_service import (  # noqa: F401  (fixtures)
     _team, db, host_has_enough_memory, no_discovered_panes,
 )
@@ -31,7 +29,8 @@ def issue(number, /, **changes):
     return {
         "number": number, "title": f"issue {number}", "state": "open", "milestone": None,
         "html_url": f"https://github.com/o/r/issues/{number}", "repository_url": API,
-        "updated_at": "2026-12-01T00:00:00Z", "labels": [{"name": READY}], **changes,
+        "updated_at": "2026-12-01T00:00:00Z", "labels": [{"name": READY}],
+        "issue_dependencies_summary": {"total_blocked_by": 0}, **changes,
     }
 
 
@@ -127,8 +126,7 @@ async def _dispatch(session, scope, slots, status="created"):
     async def launcher(*_args):
         return SimpleNamespace(launch_id=1, items=[SimpleNamespace(status=status, error=None, tmux_target=None)])
 
-    await github_dispatch_service.dispatch_pending(
-        session, scope, slots, launcher=launcher, issue_labels_by_number={7: [READY, "area:backend"]})
+    await dispatch_ready(session, scope, slots, launcher=launcher, labels={7: ["area:backend"]})
 
 
 @pytest.mark.parametrize("state", ["marked", "held", "paused", "failed", "escalated", "milestone wait"])
@@ -145,9 +143,8 @@ async def test_every_absent_row_is_confirmed(db, state):  # noqa: F811
     await github_watcher_service.poll_scope(db, scope, Poll())
     item = await db.scalar(select(GithubWorkItem))
     if state == "marked":
-        await record_disposition(
-            db, scope_id=scope.id, work_item_id=item.id, actor=derive_actor(actor_kind="operator"),
-            request=WaitWorkItemRequest(kind="waiting", dependency_issue_number=5, reason="Needs #5"))
+        item.attention_disposition = {"kind": "waiting", "dependency_issue_number": 5, "reason": "Needs #5"}
+        await db.commit()
     elif state == "held":
         await db.execute(update(GithubWorkspace).values(enabled=False))
         await _dispatch(db, scope, slots)

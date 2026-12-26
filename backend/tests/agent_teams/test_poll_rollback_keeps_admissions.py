@@ -33,6 +33,7 @@ from app.services.github_dispatch_scheduler import GithubDispatchScheduler
 from app.services.github_owner_followup_service import github_owner_followup_service
 from app.services.github_watcher_service import github_watcher_service
 from app.services.operations_health_service import operations_health_service
+from tests.agent_teams.ready_round import ReadyClient
 
 STAGES = ("dispatch_pending", "monitor_dispatched", "monitor_continuation", "verification", "monitor_recovery",
           "remind_held_leases")
@@ -85,7 +86,7 @@ def _issue(number, dispatch_label="claude-deck-ready"):
             "updated_at": "2026-11-17T10:00:00Z", "labels": [{"name": dispatch_label}], "state": "open"}
 
 
-class _Client:
+class _Client(ReadyClient):
     """Lists the labelled issues of the repo; every other read answers 'nothing'."""
 
     def __init__(self, *numbers):
@@ -95,7 +96,7 @@ class _Client:
     def label(self, number, dispatch_label="claude-deck-ready"):
         self.issues.append(_issue(number, dispatch_label))
 
-    async def list_issues_with_label(self, owner, repo, label):
+    async def labeled(self, label):
         if self.list_error is not None:
             raise self.list_error
         return [issue for issue in self.issues if {"name": label} in issue["labels"]]

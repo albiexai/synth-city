@@ -39,6 +39,12 @@ async def mark(db, item, request):
     )
 
 
+async def old_mark(db, item, request):
+    """A mark of a pending item from before the upgrade. From #3174 a new one is refused."""
+    item.attention_disposition = {**request.model_dump(), "audit_event_id": 7}
+    await db.commit()
+
+
 async def attention_work(db, scope):
     return await factory.work_list(db, WorkFilters(scope_id=scope.id, category="attention"), 20, None)
 
@@ -249,7 +255,9 @@ async def test_clear_is_audited(db, status, request_of):
     _team, _scope, (item, _other) = await seed(db, (status, "pending"))
     item.dependency_hold = {"mark_event_id": 7}
     assert (await clear(db, item)).model_dump() == {"cleared": False}
-    marked = await mark(db, item, request_of)
+    marked = [] if status == "pending" else [(await mark(db, item, request_of)).audit_event_id]
+    if not marked:
+        await old_mark(db, item, request_of)
 
     cleared = await clear(db, item, "  No longer needed ")
 
@@ -259,8 +267,8 @@ async def test_clear_is_audited(db, status, request_of):
     assert item.dependency_hold == ({"mark_event_id": 7} if status == "pending" else None)
     events = (await db.scalars(select(FactoryAuditEvent).where(
         FactoryAuditEvent.event_kind == "work_item_disposition").order_by(FactoryAuditEvent.id))).all()
-    assert [event.id for event in events] == [marked.audit_event_id, cleared.audit_event_id]
-    assert (events[1].before_values["kind"], events[1].after_values["kind"], events[1].sanitized_reason) == (
+    assert [event.id for event in events] == [*marked, cleared.audit_event_id]
+    assert (events[-1].before_values["kind"], events[-1].after_values["kind"], events[-1].sanitized_reason) == (
         request_of.kind, None, "No longer needed")
     assert (await clear(db, item)).model_dump() == {"cleared": False}
 
@@ -268,7 +276,7 @@ async def test_clear_is_audited(db, status, request_of):
 async def test_clear_refuses_work_under_way_and_an_empty_reason(db):
     """Between the claim and its brief the start still compares the mark."""
     _team, _scope, (item, _other) = await seed(db, ("pending", "pending"))
-    await mark(db, item, WAIT)
+    await old_mark(db, item, WAIT)
     assert await refused(clear(db, item, "  ")) == ("disposition_reason_required", 422)
     item.dispatch_status = "dispatched"
     await db.commit()
