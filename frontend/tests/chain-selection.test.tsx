@@ -132,6 +132,11 @@ describe("selecting a station of the chain graph", () => { // invariant
     view.rerender(<ChainGraph data={{ ...data, stations: data.stations.slice(0, 2), links: data.links.slice(0, 1), outside: [data.outside[0]] }} />);
     expect(details()).not.toBeInTheDocument();
     expect(dimmed()).toEqual([]);
+    expect(screen.getByRole("status")).toHaveTextContent("Selection cleared.");
+    // It comes back without the choice.
+    view.rerender(<ChainGraph data={data} />);
+    expect(button(103)).toHaveAttribute("aria-pressed", "false");
+    expect(details()).not.toBeInTheDocument();
   });
 
   it("clears the selection on a fold, and then counts and marks only what shows", () => {
@@ -147,5 +152,8 @@ describe("selecting a station of the chain graph", () => { // invariant
     view.rerender(<ChainGraph data={{ ...data, stations: data.stations.map((each) =>
       each.issue_number === 103 ? { ...each, state: "delivered", states: ["delivered"] } : each) }} />);
     expect(details()).not.toBeInTheDocument();
+    // The response still has it, so the choice stays: it shows again when the issue is open again.
+    view.rerender(<ChainGraph data={data} />);
+    expect(button(103)).toHaveAttribute("aria-pressed", "true");
   });
 });
