@@ -1,41 +1,41 @@
-import hashlib
 import asyncio
 import io
 import os
 from datetime import datetime
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+import app.api.v1.agent_mail as agent_mail_routes
 from app.config import settings
-from app.database import Base, get_db, _run_sqlite_compat_migrations
 from app.main import app
-from app.models.database import MailAgentSession, MailPaneLifecycle, MailTeamMember
+from app.database import Base, _run_sqlite_compat_migrations
+from app.models.database import MailAgentSession, MailTeamMember
 from app.models.schemas import MailAgentRegisterRequest
 from app.services.agent_mail_service import MailAuthorityError, agent_mail_service
 from app.utils import peer_process
+from tests.agent_mail.conftest import app_client, seat
+from tests.auth_clients import admin
 
 
 @pytest_asyncio.fixture
 async def client(db):
-    async def override():
-        yield db
-    app.dependency_overrides[get_db] = override
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http_client:
-            yield http_client
-    finally:
-        app.dependency_overrides.clear()
+    async with app_client(db) as http_client:
+        yield http_client
 
 
 @pytest_asyncio.fixture
-async def registered(db, tmp_path):
+async def registered(db, tmp_path, monkeypatch):
     request = MailAgentRegisterRequest(source="mcp", provider="pi-cli", cwd=str(tmp_path), session_key="mcp:pi-close", pid=os.getpid())
     member, session = await agent_mail_service.register_session(db, request)
     token = await agent_mail_service.ensure_capability_token(db, session)
+    await seat(db, session)
+    # A registration through the route claims this slot, from its bound pane: so it reaches the closed-key check.
+    request = request.model_copy(update={"team_preset_id": session.team_preset_id, "team_slot_id": session.team_slot_id})
+    pane = peer_process.PeerPane(session.bound_pane_pid, session.bound_pane_proc_start, None, 1)
+    monkeypatch.setattr(agent_mail_routes, "resolve_request_pane", lambda _request: pane)
     return request, member, session, token
 
 
@@ -50,7 +50,7 @@ async def test_closed_key_never_registers_or_rebinds(client, db, registered, mon
     assert close.status_code == 200 and close.json()["closed"]
     headers = {} if presented is None else {"X-Synth-City-Session-Token": token if presented == "correct" else presented}
     response = await client.post("/api/v1/agent-mail/agent/register", json=request.model_dump(), headers=headers)
-    assert response.status_code == 409
+    assert (response.status_code, response.json()["detail"]) == (409, "session_token_closed")
     await db.refresh(session)
     assert session.member_id == member.id and session.mailbox_status == "offline"
     assert session.closed_at is not None
@@ -83,11 +83,11 @@ async def test_operator_retirement_exact_identity_and_admission_barrier(client, 
     session.bound_pane_pid = 54321
     session.bound_pane_proc_start = "111"
     await db.commit()
-    monkeypatch.setattr(settings, "operator_token", "fixture-operator")
     monkeypatch.setattr(peer_process, "pane_is_alive_strict", lambda *_: liveness)
     payload = {"pane_pid": 54321, "pane_proc_start": "111"}
     assert (await client.post("/api/v1/agent-mail/sessions/retire-dead-pane", json=payload)).status_code == 401
-    response = await client.post("/api/v1/agent-mail/sessions/retire-dead-pane", json=payload, headers={"X-Synth-City-Operator-Token": "fixture-operator"})
+    async with admin(app, db) as person:
+        response = await person.post("/api/v1/agent-mail/sessions/retire-dead-pane", json=payload)
     await db.refresh(session)
     if liveness is not False:
         assert response.status_code == 409 and session.closed_at is None
@@ -157,28 +157,26 @@ def test_strict_liveness_rejects_invalid_pid_before_file_access(monkeypatch, pan
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_operator_retirement_rejects_path_pid(client, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "fixture-operator")
-    response = await client.post(
-        "/api/v1/agent-mail/sessions/retire-dead-pane",
-        json={"pane_pid": "../../etc/passwd", "pane_proc_start": "1"},
-        headers={"X-Synth-City-Operator-Token": "fixture-operator"},
-    )
+async def test_operator_retirement_rejects_path_pid(client, db):
+    async with admin(app, db) as person:
+        response = await person.post(
+            "/api/v1/agent-mail/sessions/retire-dead-pane",
+            json={"pane_pid": "../../etc/passwd", "pane_proc_start": "1"},
+        )
     assert response.status_code == 422
 
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_mint_close_race_is_a_structured_conflict(client, db, tmp_path, monkeypatch):
+async def test_mint_close_race_is_a_structured_conflict(client, db, tmp_path, monkeypatch, registered):
     original = agent_mail_service.ensure_capability_token
     async def close_before_mint(database, session):
         await database.execute(update(MailAgentSession).where(MailAgentSession.id == session.id).values(closed_at=datetime.utcnow(), mailbox_status="offline"))
         await database.commit()
         return await original(database, session)
     monkeypatch.setattr(agent_mail_service, "ensure_capability_token", close_before_mint)
-    response = await client.post("/api/v1/agent-mail/agent/register", json={
-        "source": "mcp", "provider": "pi-cli", "cwd": str(tmp_path), "session_key": "mcp:mint-race",
-    })
+    request = registered[0].model_copy(update={"session_key": "mcp:mint-race"})
+    response = await client.post("/api/v1/agent-mail/agent/register", json=request.model_dump())
     assert response.status_code == 409 and response.json()["detail"] == "session_token_closed"
     assert "capability_token" not in response.json()
 
