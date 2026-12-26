@@ -276,9 +276,8 @@ async def test_changed_requirement_ends_the_wait_at_once(team, base, change):  #
 
 
 @pytest.mark.parametrize("started", [True, False])
-async def test_refused_item_gets_back_its_mark(team, base, started):  # noqa: F811
-    """After the third failure the start check holds: the poll does not judge marks yet. A started item also keeps its
-    attempt and lease."""
+async def test_branch_moved_back_with_an_older_prepared_workspace_and_a_mark(team, base, started):  # noqa: F811
+    """After the third failure the poll holds. A started item also keeps its attempt and lease."""
     await team.reserve(1)
     item = (await team.seen())[1]
     await team.change(GithubWorkItem, item.id, first_brief_at=JANUARY if started else None, attention_disposition=MARK)
@@ -286,18 +285,22 @@ async def test_refused_item_gets_back_its_mark(team, base, started):  # noqa: F8
     if not started:
         git(base.origin, "reset", "--quiet", "--hard", base.old)
 
-    for source in ["workspace"] * 3 + ["start"]:
+    for source in ["workspace"] * 3 + ["poll"]:
         row = (await team.poll())[1]
 
         assert held(row) == ("pending", "merge_not_in_base", source)
         assert row.attention_disposition == MARK
         assert (row.dispatch_nonce, row.owner_slot_id, await base.lease()) == (
             ("nonce", team.ids.builder, item.id) if started else (None, None, None))
-    assert await base.findings() == [("open", 1)]
+    for answer, status in ((httpx.Response(502), "open"), (
+            {**team.github.issue(5), "state_reason": "reopened"}, "resolved")):
+        team.github.answers[f"{ISSUES}/5"] = answer  # unread: nobody knows; reopened: no merge is needed
+        await team.poll()
+        assert await base.findings() == [(status, 1)]
 
 
 async def test_mark_that_changed_during_the_check_stays(team, base):  # noqa: F811
-    """The claim takes only the mark that was checked, so a refusal can never bring back an older one."""
+    """The claim refuses a mark that nobody has checked, and leaves it as it is."""
     item, newer = await team.add(1, attention_disposition=MARK), {**MARK, "audit_event_id": 8}
     await needs_the_mark(team, base)
     team.github.during[f"{ISSUES}/5"] = lambda: team.change(GithubWorkItem, item, attention_disposition=newer)

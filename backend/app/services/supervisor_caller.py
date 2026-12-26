@@ -20,6 +20,7 @@ SUPERVISOR_WRITES: frozenset[tuple[str, str]] = frozenset(
     for method, path in (
         ("POST", "/presets/{preset_id}/work-items/{item_id}/end-stopped"),
         ("PUT", "/github-scopes/{scope_id}/work-items/{work_item_id}/disposition"),
+        ("DELETE", "/github-scopes/{scope_id}/work-items/{work_item_id}/disposition"),
         ("POST", "/github-work-items/{work_item_id}/retry"),
         ("PUT", "/presets/{preset_id}/dispatch-pause"),
         ("POST", "/campaigns/{campaign_id}/snapshot/recompute"),

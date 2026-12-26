@@ -3549,6 +3549,17 @@ class WorkItemDispositionResult(BaseModel):
     audit_event_id: int
 
 
+class ClearWorkItemDispositionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class WorkItemDispositionCleared(BaseModel):
+    cleared: bool  # False: the item had no mark
+    audit_event_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class GithubWorkItemResponse(BaseModel):
     id: int
     scope_id: int

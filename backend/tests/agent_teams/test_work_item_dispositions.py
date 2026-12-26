@@ -21,7 +21,10 @@ from app.services.agent_team_campaign_service import AgentTeamCampaignService
 from app.services.factory_audit_service import derive_actor
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_operator_attention_service import github_operator_attention_service
-from app.services.github_work_item_disposition_service import pending_dispatch_allowed, record_disposition
+from app.services.github_coordination_service import CoordinationError
+from app.services.github_work_item_disposition_service import (
+    clear_disposition, pending_dispatch_allowed, record_disposition,
+)
 from app.services.github_work_item_projection import _reload_work_item_response
 from tests.agent_teams.test_agent_team_summary import InspectionAttention, _summary_database, seed, service
 from tests.agent_teams.test_github_coordination import _make_team
@@ -207,3 +210,68 @@ async def test_disposition_endpoint_authenticates_and_audits_without_taking_a_le
     assert events[0].scope_id == team.scope_id and events[0].sanitized_reason == request["reason"]
     await db.refresh(team.lease, attribute_names=["leased_item_id"])
     assert team.lease.leased_item_id is None
+
+
+WAIT = WaitWorkItemRequest(kind="waiting", dependency_issue_number=2, reason="Wait for data migration")
+
+
+async def clear(db, item, reason="No longer needed"):
+    return await clear_disposition(db, scope_id=item.scope_id, work_item_id=item.id, reason=reason,
+                                   actor=derive_actor(actor_kind="operator"))
+
+
+async def refused(call):
+    with pytest.raises(CoordinationError) as error:
+        await call
+    return error.value.code, error.value.status
+
+
+async def test_stopped_item_can_still_wait(db):
+    """Also when links hold work. An old mark of a pending item can be repeated, but not changed."""
+    _team, scope, (stopped, started, old) = await seed(db, ("escalated", "pending", "pending"))
+    started.first_brief_at = datetime.utcnow()
+    await db.commit()
+    waiting = WaitWorkItemRequest(kind="waiting", dependency_issue_number=9, reason="Wait for data migration")
+    before = await mark(db, old, waiting)
+
+    async def gated(item, request):
+        return await record_disposition(db, scope_id=scope.id, work_item_id=item.id, request=request,
+                                        actor=derive_actor(actor_kind="operator"), links_hold=True)
+
+    assert (await gated(stopped, waiting)).display_state.dependency_issue_number == 9
+    assert await refused(gated(started, waiting)) == ("disposition_invalid_work_item_state", 409)
+    assert await gated(old, waiting) == before
+    assert await refused(gated(old, WAIT)) == ("use_blocked_by_link", 409)
+
+
+@pytest.mark.parametrize("status, request_of", [("pending", WAIT), ("escalated", WAIT), ("escalated", split(2, 4))])
+async def test_clear_is_audited(db, status, request_of):
+    _team, _scope, (item, _other) = await seed(db, (status, "pending"))
+    item.dependency_hold = {"mark_event_id": 7}
+    assert (await clear(db, item)).model_dump() == {"cleared": False}
+    marked = await mark(db, item, request_of)
+
+    cleared = await clear(db, item, "  No longer needed ")
+
+    await db.refresh(item)
+    assert (item.dispatch_status, item.attention_disposition) == (status, None)
+    # The next poll decides again for a pending item. Nobody evaluates a stopped one without a mark.
+    assert item.dependency_hold == ({"mark_event_id": 7} if status == "pending" else None)
+    events = (await db.scalars(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.event_kind == "work_item_disposition").order_by(FactoryAuditEvent.id))).all()
+    assert [event.id for event in events] == [marked.audit_event_id, cleared.audit_event_id]
+    assert (events[1].before_values["kind"], events[1].after_values["kind"], events[1].sanitized_reason) == (
+        request_of.kind, None, "No longer needed")
+    assert (await clear(db, item)).model_dump() == {"cleared": False}
+
+
+async def test_clear_refuses_work_under_way_and_an_empty_reason(db):
+    """Between the claim and its brief the start still compares the mark."""
+    _team, _scope, (item, _other) = await seed(db, ("pending", "pending"))
+    await mark(db, item, WAIT)
+    assert await refused(clear(db, item, "  ")) == ("disposition_reason_required", 422)
+    item.dispatch_status = "dispatched"
+    await db.commit()
+    assert await refused(clear(db, item)) == ("disposition_invalid_work_item_state", 409)
+    await db.refresh(item)
+    assert item.attention_disposition["kind"] == "waiting"
