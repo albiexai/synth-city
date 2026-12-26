@@ -218,28 +218,30 @@ async def test_facts_that_cannot_be_read_again_refuse(team, start, monkeypatch, 
     assert await lease(team) == (None, None) and "private text" not in caplog.text
 
 
-@pytest.mark.parametrize("change", ["pause", "marked-issue"])
-async def test_started_item_keeps_its_attempt(team, start, change):  # noqa: F811
-    """Its work can still exist."""
+@pytest.mark.parametrize("change", ["pause", "marked-issue", "mark"])
+async def test_migrated_started_mark_is_refused_at_the_assignment(team, start, change):  # noqa: F811
+    """The poll and the start check let the item go. It keeps its mark, and its attempt: its work can still exist."""
     await team.reserve(1)
     item = (await team.seen())[1].id
     await team.add(5, dispatch_status="merged")
-    await team.change(GithubWorkItem, item, first_brief_at=JANUARY,
-                      attention_disposition=MARK if change == "marked-issue" else None)
+    await team.change(GithubWorkItem, item, first_brief_at=JANUARY, attention_disposition=MARK)
+    newer = {**MARK, "audit_event_id": 8}
     team.github.listed = {1: []}
     team.github.answers[f"{ISSUES}/5"] = {**team.github.issue(5), "state": "closed", "state_reason": "completed"}
 
     async def restart(*_args, **_options):
         await _item(team.store, number=5, status="dispatched")
 
-    found = await start(restart if change == "marked-issue" else
-                        setting(team, AgentTeamPreset, team.ids.preset, dispatch_paused=True))
+    found = await start({
+        "pause": setting(team, AgentTeamPreset, team.ids.preset, dispatch_paused=True), "marked-issue": restart,
+        "mark": setting(team, GithubWorkItem, item, attention_disposition=newer)}[change])
 
     row = found.rows[1]
     assert (found.briefs, found.launches, row.dispatch_status, row.first_brief_at) == ([], 0, "pending", JANUARY)
     assert (row.dispatch_nonce, row.owner_slot_id, await lease(team)) == ("nonce", team.ids.builder, (item, "lease"))
     assert (reason(row), row.dependency_hold and row.dependency_hold["source"]) == (
         ("blocked", "assignment") if change == "marked-issue" else (None, None))
+    assert row.attention_disposition == (newer if change == "mark" else MARK)
 
 
 @pytest.mark.parametrize("change", ["pause", "unreadable"])
@@ -263,9 +265,12 @@ async def test_stored_brief_is_not_launched_after_a_change(team, start, monkeypa
     assert await lease(team) == before_lease
 
 
-async def test_two_controllers_store_one_brief(team, start):  # noqa: F811
-    """The second one waits for the first, and then finds its brief."""
+@pytest.mark.parametrize("started", [None, JANUARY], ids=["unstarted", "started"])
+async def test_two_controllers_store_one_brief(team, start, started):  # noqa: F811
+    """The second one waits for the first, and then finds its brief. The first brief has taken the mark away."""
     team.github.listed = {1: [team.blocker(40, "CLOSED", "COMPLETED")]}
+    team.github.answers[f"{ISSUES}/5"] = {**team.github.issue(5), "state": "closed", "state_reason": "completed"}
+    await team.add(1, first_brief_at=started, attention_disposition=MARK)
 
     async def change(_db, item, **options):
         async with team.store() as db:

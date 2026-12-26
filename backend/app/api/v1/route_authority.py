@@ -413,6 +413,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("PUT", "/agent-teams/github-scopes/{scope_id}/work-items/{work_item_id}/disposition"): Authority(
         "agent_or_team_director", (("scope", "scope_id"), ("work_item", "work_item_id")),
     ),
+    ("DELETE", "/agent-teams/github-scopes/{scope_id}/work-items/{work_item_id}/disposition"): Authority(
+        "agent_or_team_director", (("scope", "scope_id"), ("work_item", "work_item_id")),
+    ),
     ("POST", "/agent-teams/github-scopes/{scope_id}/operator-action-contexts/prepare"): Authority(
         "agent", (("scope", "scope_id"),), reason="Agent Mail session and the route's existing session authority checks.",
     ),

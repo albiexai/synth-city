@@ -91,6 +91,7 @@
   "POST /api/v1/agent-teams/github-scopes/{scope_id}/owner-followups": "agent targets=scope:scope_id",
   "POST /api/v1/agent-teams/github-scopes/{scope_id}/readiness-warnings/{code}/acknowledge": "team_director targets=scope:scope_id",
   "GET /api/v1/agent-teams/github-scopes/{scope_id}/settings": "read=user supervisor=scope:scope_id",
+  "DELETE /api/v1/agent-teams/github-scopes/{scope_id}/work-items/{work_item_id}/disposition": "agent_or_team_director targets=scope:scope_id,work_item:work_item_id",
   "PUT /api/v1/agent-teams/github-scopes/{scope_id}/work-items/{work_item_id}/disposition": "agent_or_team_director targets=scope:scope_id,work_item:work_item_id",
   "GET /api/v1/agent-teams/github-scopes/{scope_id}/workspaces": "read=admin",
   "POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces": "team_director targets=scope:scope_id",
