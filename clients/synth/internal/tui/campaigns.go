@@ -27,6 +27,10 @@ type campaignPanel struct {
 	workOf    int64 // the campaign that work belongs to
 	workRead  time.Time
 	workErr   error
+	// The longest chains of the campaign that work belongs to, one for each repository.
+	chains    []factory.Chain
+	chainRead time.Time
+	chainErr  error
 	// Needs you on the pane page: the last good reading of one team's rows.
 	needs        []factory.InboxRow
 	needsPartial bool  // some observations of the team were unavailable
@@ -77,6 +81,8 @@ type campaignResult struct {
 	workErr   error
 	needs     factory.Inbox
 	needsErr  error
+	chains    []factory.Chain
+	chainErr  error
 }
 
 func (m *model) readCampaigns() tea.Cmd {
@@ -105,6 +111,7 @@ func (m *model) readCampaigns() tea.Cmd {
 			// Only the campaign's id selects its work.
 			if row.ID > 0 {
 				msg.work, msg.workTotal, msg.workErr = underWay(ctx, client, row.ID)
+				msg.chains, msg.chainErr = client.CampaignChains(ctx, row.ID)
 			}
 		}
 		return msg
@@ -122,6 +129,7 @@ func (m *model) showCampaign(step int) tea.Cmd {
 	p.stop()
 	p.offset, p.sel = next, campaignSelection{}
 	p.work, p.workTotal, p.workOf, p.workRead, p.workErr = nil, 0, 0, time.Time{}, nil
+	p.chains, p.chainRead, p.chainErr = nil, time.Time{}, nil
 	p.needs, p.needsPartial, p.needsOf, p.needsRead, p.needsErr = nil, false, 0, time.Time{}, nil
 	return m.readCampaigns()
 }
@@ -167,6 +175,7 @@ func (m *model) receiveCampaigns(msg campaignResult, now time.Time) {
 			// The rows of one campaign or team are never shown for another.
 			if row.ID != p.workOf {
 				p.work, p.workTotal, p.workRead, p.workOf = nil, 0, time.Time{}, row.ID
+				p.chains, p.chainRead = nil, time.Time{}
 			}
 			if row.Team.ID != p.needsOf {
 				p.needs, p.needsPartial, p.needsRead, p.needsOf = nil, false, time.Time{}, row.Team.ID
@@ -174,6 +183,9 @@ func (m *model) receiveCampaigns(msg campaignResult, now time.Time) {
 			if msg.detailed {
 				if p.workErr = msg.workErr; msg.workErr == nil {
 					p.work, p.workTotal, p.workRead = msg.work, msg.workTotal, now
+				}
+				if p.chainErr = msg.chainErr; msg.chainErr == nil {
+					p.chains, p.chainRead = msg.chains, now
 				}
 				if p.needsErr = msg.needsErr; msg.needsErr == nil {
 					p.needs, p.needsPartial, p.needsRead = msg.needs.Rows, len(msg.needs.Warnings) > 0, now
