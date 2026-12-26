@@ -200,6 +200,8 @@ export type SafeWorkItem = {
   scope_default_effort_limit_minutes?: number | null;
   plan_estimate_minutes?: number | null;
   plan_limit_minutes?: number | null;
+  approximate_effort_used_minutes?: number | null;
+  approximate_effort_left_minutes?: number | null;
   plan_refusal?: PlanRefusal | null;
   updated_at: string;
 };
