@@ -435,7 +435,11 @@ async def test_decision_after_a_monitor_escalation_wins_also_when_its_nudge_fail
 @pytest.mark.parametrize("stored", [False, True], ids=["before-it-is-stored", "in-its-nudge"])
 async def test_failed_notice_keeps_what_the_caller_saved_with_the_escalation(factory, monkeypatch, stored):
     await factory.poll()
-    failing = AsyncMock(side_effect=RuntimeError("no pane"))
+
+    async def fail(db, *_args, **_kwargs):
+        await _break_session(db, factory.ids.preset)
+
+    failing = AsyncMock(side_effect=fail)
     monkeypatch.setattr(*((agent_mail_service, "auto_nudge_members") if stored else
                           (github_dispatch_service, "_send_escalation_broadcast")), failing)
     async with factory.maker() as db:
