@@ -4714,6 +4714,7 @@ class GithubVerificationService:
             )
             return
 
+        await lock_terminal_transition(db, item)  # The decision of another writer wins, before anything is charged.
         await db.refresh(item)
         await db.refresh(revision)
         if (
@@ -4755,7 +4756,6 @@ class GithubVerificationService:
                     note,
                     attempt_exhausted=attempt_exhausted,
                 )
-                await db.commit()
             elif item.dispatch_status != retry_status or revision.status != "active":
                 now = datetime.utcnow()
                 item.dispatch_status = retry_status
@@ -4766,7 +4766,7 @@ class GithubVerificationService:
                 revision.submitted_head_sha = None
                 revision.submitted_at = None
                 self._set_failure_note(item, note)
-                await db.commit()
+            await db.commit()
             if not owner_notice_sent:
                 await self._notify_continuation_verification_failure(
                     db,
@@ -4873,12 +4873,14 @@ class GithubVerificationService:
         retry_status: str,
         owner_notice_sent: bool = False,
     ) -> None:
+        # Hold the item from here to the commit. The charge, the owner's Mail and the new state are saved together.
+        await lock_terminal_transition(db, item)
         if head_sha and item.last_verified_sha == head_sha:
             if item.dispatch_status != retry_status:
                 item.dispatch_status = retry_status
                 self._set_failure_note(item, note)
                 item.updated_at = datetime.utcnow()
-                await db.commit()
+            await db.commit()
             return
 
         item.last_verified_sha = head_sha
@@ -4891,8 +4893,9 @@ class GithubVerificationService:
             reason_code="failed_verification_attempt",
             source="github_verification_service._record_failed_verification_attempt")
         self._set_failure_note(item, note)
+        owner_to_wake = None
         if not owner_notice_sent:
-            await github_dispatch_service.notify_owner(
+            owner_to_wake = await github_dispatch_service.notify_owner(
                 db,
                 item,
                 subject=subject,
@@ -4902,6 +4905,7 @@ class GithubVerificationService:
                     "retry_count": item.retry_count,
                     "head_sha": head_sha,
                 },
+                commit=False,
             )
         if item.retry_count > scope.max_verification_retries:
             await github_dispatch_service.escalate(
@@ -4914,6 +4918,8 @@ class GithubVerificationService:
             item.dispatch_status = retry_status
             item.updated_at = datetime.utcnow()
         await db.commit()
+        if owner_to_wake is not None:
+            await agent_mail_service.auto_nudge_members(db, {owner_to_wake})
 
     def _head_sha(self, pull: dict) -> str | None:
         sha = (pull.get("head") or {}).get("sha")
