@@ -108,8 +108,7 @@ def _team_state(scope_id: int | None = None):
 async def _facts(settings) -> dict[str, object]:
     """Every database fact that the way back rests on, as plain values, read through a new open of the database.
 
-    Two readings with the same facts say that nothing changed in between. A table that the check starts to read
-    belongs here too; a test compares them.
+    Equal readings: nothing changed in between. A test compares this list with the columns that the check reads.
     """
     from sqlalchemy import select
 

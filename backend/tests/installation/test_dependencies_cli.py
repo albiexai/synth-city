@@ -468,8 +468,11 @@ _CHANGES = {  # one change of each kind of fact, as a second program makes it
     "nothing": "SELECT 1",
     "credential": "UPDATE team_github_scopes SET github_auth_mode = 'app'",
     "switch": "UPDATE team_github_scopes SET enabled = 0",
-    "queued again": "UPDATE github_work_items SET dispatch_status = 'pending', retry_requested_at = NULL",
-    "mark": "UPDATE github_work_items SET attention_disposition = '{}'",
+    **{column: f"UPDATE github_work_items SET {column} = {value}" for column, value in {
+        "dispatch_status": "'pending'", "attention_disposition": "'{}'", "issue_number": 9, "pr_number": 7,
+        "active_scope_revision": 1, "retry_requested_at": "NULL", "dispatch_nonce": "'n'", "dispatch_head_ref": "'h'",
+        "dispatch_base_ref": "'b'", **dict.fromkeys(("github_updated_at", "milestone_replaced_at"), "'2026-02-02 00:00:00'"),
+    }.items()},
     "start": f"UPDATE github_work_items SET first_brief_at = '{JANUARY}.000000'",
     "workspace": "UPDATE github_workspaces SET leased_item_id = 1",
     "approval": ("github_approval_requests", dict(
@@ -560,9 +563,7 @@ async def test_second_reading_does_not_trust_the_file(team, back, tmp_path, monk
 
     def change():
         if case == "replaced":
-            with sqlite3.connect(tmp_path / "new.db") as new:
-                old.backup(new)
-            new.close()
+            old.execute("VACUUM INTO ?", (str(tmp_path / "new.db"),))
             write(tmp_path / "new.db", _NEW_LABEL)
             os.replace(tmp_path / "new.db", file)
         elif case == "second reading":
