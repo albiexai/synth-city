@@ -6,15 +6,14 @@ from xml.etree import ElementTree
 import pytest
 import pytest_asyncio
 import segno
-from httpx import ASGITransport, AsyncClient
 
-from app import database
 from app.api.v1.read_authority import READ_AUTHORITY
 from app.config import settings
-from app.main import app
 from app.services import connect_phone
-from tests.users.test_user_sessions import issue_session, signin_config as signin_config  # noqa: F401
-from tests.users.test_users_api import OPERATOR, refusal, user_store as user_store  # noqa: F401
+from app.services.user_sessions import USER_SESSION_HEADER
+from tests.auth_clients import EMERGENCY_KEY, admin, anonymous, emergency_key, gated_app, member
+from tests.users.test_user_sessions import issue_session
+from tests.users.test_users_api import refusal, user_store as user_store  # noqa: F401
 
 PATH = f"{settings.api_v1_prefix}/installation/connect-phone"
 STATUS = f"{settings.api_v1_prefix}/auth/status"
@@ -22,14 +21,25 @@ PUBLIC_URL = "https://factory.invalid"
 BORDER = 4  # the quiet zone of the specification, written out here so a change to the constant is seen
 
 
+CLIENT_SECRET = "synthetic-client-secret"
+
+
+@pytest.fixture
+def gated(user_store, monkeypatch):  # noqa: F811
+    """The app of a factory where a phone can sign in."""
+    for name, value in {
+        "github_oauth_client_id": "synthetic-client", "github_oauth_client_secret": CLIENT_SECRET,
+        "synth_city_public_url": PUBLIC_URL, "github_device_flow_enabled": True, "operator_token": EMERGENCY_KEY,
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+    with gated_app(user_store) as app:
+        yield app
+
+
 @pytest_asyncio.fixture
-async def client(user_store, signin_config, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
-    signin_config.github_device_flow_enabled = True
-    signin_config.mobile_session_idle_minutes = 60
-    signin_config.mobile_session_max_hours = 24
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
-        yield http
+async def factory_admin(gated, user_store):  # noqa: F811
+    async with user_store() as db, admin(gated, db) as caller:
+        yield caller
 
 
 def payload_for(url, instance_id):
@@ -72,13 +82,12 @@ async def instance_id(client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("url", [PUBLIC_URL, "https://factory.example.ts.net:8443/base/"])
-async def test_payload_matches_the_settings(url, client, user_store, signin_config):  # noqa: F811
-    signin_config.synth_city_public_url = url
-    _, _, admin = await issue_session(user_store, "fixture-admin", role="admin")
+async def test_payload_matches_the_settings(url, factory_admin, monkeypatch):
+    monkeypatch.setattr(settings, "synth_city_public_url", url)
 
-    response = await client.get(PATH, headers=admin)
+    response = await factory_admin.get(PATH)
 
-    expected = payload_for(url.rstrip("/"), await instance_id(client))
+    expected = payload_for(url.rstrip("/"), await instance_id(factory_admin))
     assert response.status_code == 200
     assert response.json()["available"] is True
     assert response.json()["payload"] == expected
@@ -104,51 +113,36 @@ async def test_payload_matches_the_settings(url, client, user_store, signin_conf
     ],
     ids=lambda change: "-".join(f"{key}={value or 'empty'}" for key, value in change.items()),
 )
-async def test_nothing_is_shown_when_a_condition_fails(change, client, signin_config):  # noqa: F811
+async def test_nothing_is_shown_when_a_condition_fails(change, factory_admin, monkeypatch):
     for name, value in change.items():
-        setattr(signin_config, name, value)
+        monkeypatch.setattr(settings, name, value)
 
-    response = await client.get(PATH, headers=OPERATOR)
-
-    assert response.status_code == 200
-    assert response.json() == {"available": False}
-
-
-@pytest.mark.asyncio
-async def test_a_page_read_without_the_key_is_answered_not_refused(client, signin_config):  # noqa: F811
-    # The browser sends the Director key only on some reads, and not on this one. With sign-in off and a key configured,
-    # the read must still get a plain answer (#2129, V2 review 1191, V1 review 1192).
-    signin_config.github_oauth_client_id = ""
-    assert signin_config.operator_token
-
-    response = await client.get(PATH)
+    response = await factory_admin.get(PATH)
 
     assert response.status_code == 200
     assert response.json() == {"available": False}
 
 
 @pytest.mark.asyncio
-async def test_only_admins_read_the_code(client, user_store, signin_config):  # noqa: F811
-    _, _, member = await issue_session(user_store, "fixture-member")
+async def test_only_admins_read_the_code(gated, factory_admin, user_store):  # noqa: F811
     _, _, phone = await issue_session(user_store, "fixture-phone", client="mobile")
-    _, _, admin = await issue_session(user_store, "fixture-admin", role="admin")
 
     assert READ_AUTHORITY[("GET", PATH)] == "admin"
-    assert refusal(await client.get(PATH)) == (401, "signin_required")
-    assert refusal(await client.get(PATH, headers=member)) == (403, "admin_required")
-    assert refusal(await client.get(PATH, headers=phone)) == (403, "admin_required")
-    assert (await client.get(PATH, headers=admin)).json()["available"] is True
-    assert (await client.get(PATH, headers=OPERATOR)).json()["available"] is True
+    async with user_store() as db, member(gated, db) as person, anonymous(gated) as nobody:
+        assert refusal(await nobody.get(PATH)) == (401, "signin_required")
+        assert refusal(await person.get(PATH)) == (403, "admin_required")
+        assert refusal(await nobody.get(PATH, headers=phone)) == (403, "admin_required")
+    assert (await factory_admin.get(PATH)).json()["available"] is True
+    async with emergency_key(gated) as caller:
+        assert (await caller.get(PATH)).json()["available"] is True
 
 
 @pytest.mark.asyncio
-async def test_the_answer_holds_no_secret(client, user_store, signin_config):  # noqa: F811
-    _, _, admin = await issue_session(user_store, "fixture-admin", role="admin")
-
-    answer = (await client.get(PATH, headers=admin)).json()
+async def test_the_answer_holds_no_secret(factory_admin):
+    answer = (await factory_admin.get(PATH)).json()
 
     assert set(answer) == {"available", "payload", "svg"}
-    for secret in (signin_config.github_oauth_client_secret, signin_config.operator_token, *admin.values()):
+    for secret in (CLIENT_SECRET, EMERGENCY_KEY, factory_admin.headers[USER_SESSION_HEADER]):
         assert secret not in answer["payload"] + answer["svg"]
 
 

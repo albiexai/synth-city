@@ -1,25 +1,22 @@
 """#1261 part 1: confirm, persist and atomically freeze a campaign."""
 import asyncio
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
 
 from app.api.v1 import campaigns as routes
-from app.config import settings
-from app.database import get_db
 from app.main import app
 from app.models.database import Campaign, CampaignSnapshot, FactoryAuditEvent
 from app.services import campaign_finish_service as finish
 from app.services import campaign_record_service as records
 from app.services import campaign_snapshot_service as snapshots
+from tests.agent_teams.conftest import app_on
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue, db as db, world as world
 from tests.agent_teams.test_campaign_snapshot import OPERATOR, SYSTEM, T0, _second_session
-from tests.test_audit_via import SESSION_TOKEN, _session
+from tests.auth_clients import director, emergency_key
 
 pytestmark = pytest.mark.asyncio
-OPERATOR_KEY = "campaign-finish-test-operator-key"
 OPEN = [["o/a1", 1]]
 OPEN_ISSUE = {"repo": "o/a1", "issue_number": 1, "title": "Issue 1", "state": "open"}
 
@@ -45,16 +42,11 @@ async def github(monkeypatch):
 
 
 @pytest_asyncio.fixture
-async def client(db, github, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
-
-    async def override():
-        yield db
-
-    monkeypatch.setitem(app.dependency_overrides, get_db, override)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
-                                 headers={"X-Synth-City-Operator-Token": OPERATOR_KEY}) as session:
-        yield session
+async def client(db, world, github):
+    """A Director of the campaign's team."""
+    with app_on(db) as app:
+        async with director(app, db, world.team) as person:
+            yield person
 
 
 def path(campaign):
@@ -66,15 +58,16 @@ async def start(client, campaign, expected=OPEN, **kwargs):
 
 
 @pytest.mark.invariant
-async def test_finish_requires_direct_operator_and_confirmation(client, db, campaign, tmp_path):
-    refusal = await client.get(path(campaign), headers={"X-Synth-City-Operator-Token": ""})
-    assert refusal.status_code == 401 and "operator_token_required" in refusal.text
-    refusal = await start(client, campaign, headers={"X-Synth-City-Operator-Token": "wrong"})
+async def test_finish_requires_direct_operator_and_confirmation(client, nobody, agent_token, db, campaign):
+    refusal = await nobody.get(path(campaign))
+    assert refusal.status_code == 401 and "signin_required" in refusal.text
+    async with emergency_key(app) as key:
+        refusal = await start(key, campaign, headers={"X-Synth-City-Operator-Token": "wrong"})
     assert refusal.status_code == 401
-    await _session(db, tmp_path)
-    refusal = await client.get(path(campaign), headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
+    from_agent = await agent_token(campaign.preset_id)
+    refusal = await client.get(path(campaign), headers=from_agent)
     assert refusal.status_code == 403 and "director_action_not_via_mail" in refusal.text
-    refusal = await start(client, campaign, headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
+    refusal = await start(client, campaign, headers=from_agent)
     assert refusal.status_code == 403 and "director_action_not_via_mail" in refusal.text
     refusal = await client.post(path(campaign), json={"expected_open_issues": OPEN})
     assert refusal.status_code == 400 and "director_confirmation_required" in refusal.text
