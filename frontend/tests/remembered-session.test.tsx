@@ -19,7 +19,7 @@ import { deleteBridgeAttachment } from '../src/features/cc-bridge/api'
 import { useTerminal } from '../src/features/cc-bridge/useTerminal'
 import { anonymousApiClient, apiFetch, clearUserSession, endSession, getUserSession, isSigningOut, resetRequestTracking, setSigninEnabled, stopSending } from '../src/lib/api'
 import { migrateBrowserStorage, PRODUCT_STORAGE_KEYS } from '../src/lib/browserStorageMigration'
-import { cancelRemember, isBlocked, loadsWhenRestored, offerRemembered, sessionAnswered, sessionToRevoke, setUserSession, signOutEnded } from '../src/lib/pageCredential'
+import { askedEverywhere, cancelRemember, isBlocked, loadsWhenRestored, offerRemembered, sessionAnswered, sessionToRevoke, setUserSession, signOutEnded } from '../src/lib/pageCredential'
 import { loadPage } from '../src/lib/pageLoad'
 
 // SI-A10 (#2643): a session that the browser keeps for all tabs. The backend is faked at fetch. The other tab is a change
@@ -243,10 +243,11 @@ describe('the end of a remembered session', () => {
 
   // Only a 2xx says that the factory did it: a 401 can also refuse only this request.
   describe.each([['this session', false], ['everywhere', true]])('a sign-out of %s', (_what, everywhere) => {
-    it.each<[string, () => Response | Promise<Response>, number, boolean]>([
-      ['2xx', () => json(200, { ended_sessions: 3 }), 1, true], ['401', () => json(401), 1, false], ['403', () => json(403), 1, false],
-      ['500', () => json(500), 2, false], ['no answer in time', () => new Promise(() => {}), 2, false],
-    ])('clears first, then asks the factory, and the sign-in page says what it did: %s', async (_name, answer, tries, ended) => {
+    it.each<[string, () => Response | Promise<Response>, number, 'ended' | 'refused' | 'unreachable']>([
+      ['2xx', () => json(200, { ended_sessions: 3 }), 1, 'ended'], ['401', () => json(401), 1, 'refused'], ['403', () => json(403), 1, 'refused'],
+      ['500', () => json(500), 2, 'unreachable'], ['no answer in time', () => new Promise(() => {}), 2, 'unreachable'],
+      ['no network', () => Promise.reject(new TypeError('down')), 2, 'unreachable'],
+    ])('clears first, then asks the factory, and the sign-in page says what it did: %s', async (_name, answer, tries, outcome) => {
       localStorage.setItem(REMEMBERED, ANA)
       await load()
       const path = everywhere ? 'auth/sign-out-everywhere' : 'auth/sign-out'
@@ -261,27 +262,31 @@ describe('the end of a remembered session', () => {
       vi.useRealTimers()
       expect(atRevoke).toBeNull()
       expect(calls.filter((call) => call.path.startsWith('auth/sign-out'))).toEqual(Array(tries).fill({ path, credential: ANA }))
-      const reason = ended ? null : everywhere ? 'everywhere_unconfirmed' : 'unconfirmed'
+      const ended = outcome === 'ended'
+      const reason = ended ? null : everywhere ? 'everywhere_unconfirmed' : outcome
       expect(loadPage).toHaveBeenCalledExactlyOnceWith(reason ? `/sign-in?reason=${reason}` : '/sign-in')
       // What the next page shows.
       await load(vi.mocked(loadPage).mock.lastCall![0]!)
-      expect(screen.queryByText('Signed out everywhere') !== null).toBe(everywhere && ended)
-      if (ended) expect(screen.queryByRole('alert')).toBeNull()
-      else expect(screen.getByRole('alert')).toHaveTextContent(everywhere ? /did not confirm it, so all your sessions.* may still be valid/ : /did not confirm it, so the session may still be valid/)
+      expect(says()).toEqual(ended ? [everywhere ? 'Signed out everywhere' : 'Signed out'] : [])
+      if (ended) expect([screen.queryByRole('alert'), screen.queryByText(everywhere ? 'The factory has ended all your sessions.' : 'The factory has ended your session.')]).toEqual([null, expect.anything()])
+      else expect(screen.getByRole('alert')).toHaveTextContent(everywhere ? /did not confirm it, so all your sessions.* may still be valid/
+        : outcome === 'refused' ? /The factory refused the request, so the session may still be valid there/ : /The factory could not be reached or had an error, so the session may still be valid there/)
     })
   })
 
-  const everywhereConfirmed = async () => {
+  /** What the sign-in page says that the factory has confirmed. */
+  const says = () => ['Signed out everywhere', 'Signed out'].filter((title) => screen.queryByText(title))
+  const KINDS = [['Signed out everywhere', 'synthCityEndedEverywhere', 'auth/sign-out-everywhere'], ['Signed out', 'synthCityEndedSession', 'auth/sign-out']] as const
+  const confirmed = async (path: string) => {
     localStorage.setItem(REMEMBERED, ANA)
     await load()
-    answers['auth/sign-out-everywhere'] = () => json(200, { ended_sessions: 3 })
-    await signOut('Sign out everywhere')
-    await click('Sign out everywhere')
+    answers[path] = () => json(200, { ended_sessions: 3 })
+    await signOut(path.endsWith('everywhere') ? 'Sign out everywhere' : 'Sign out')
+    if (path.endsWith('everywhere')) await click('Sign out everywhere')
     await waitFor(() => expect(loadPage).toHaveBeenCalledOnce())
   }
-  const says = () => screen.queryByText('Signed out everywhere') !== null
 
-  it.each(['a new tab', 'after a refusal', 'without required sign-in'])('an address never says "Signed out everywhere": %s', async (when) => {
+  it.each(['a new tab', 'after a refusal', 'without required sign-in'])('an address never says that the factory has ended a session: %s', async (when) => {
     if (when.startsWith('after')) {
       localStorage.setItem(REMEMBERED, ANA)
       await load()
@@ -292,46 +297,49 @@ describe('the end of a remembered session', () => {
     } // The warning page is not loaded here: it would use up a note that was left by mistake.
     if (when.startsWith('without')) {
       status = { signin_enabled: true, device_flow_enabled: false }
-      sessionStorage.setItem('synthCityEndedEverywhere', '1')
+      for (const [, note] of KINDS) sessionStorage.setItem(note, '1')
     }
-    for (const reason of ['everywhere', ...(when.startsWith('without') ? ['unconfirmed', 'everywhere_unconfirmed'] : [])]) {
+    for (const reason of ['everywhere', 'ended', ...(when.startsWith('without') ? ['unconfirmed', 'refused', 'unreachable', 'everywhere_unconfirmed'] : [])]) {
       await load(`/sign-in?reason=${reason}`)
-      expect([reason, says(), screen.queryByRole('alert')]).toEqual([reason, false, null])
+      expect([reason, says(), screen.queryByRole('alert')]).toEqual([reason, [], null])
     }
   })
 
-  it('still warns when the factory does not answer the next page either', async () => {
+  // 'unconfirmed' comes from a page of an earlier version, or from a sign-out without a session.
+  it.each(['everywhere_unconfirmed', 'unconfirmed', 'refused', 'unreachable'])('still warns when the factory does not answer the next page either: %s', async (reason) => {
     answers['auth/status'] = () => json(500)
-    await load('/sign-in?reason=everywhere_unconfirmed')
+    await load(`/sign-in?reason=${reason}`)
     expect(screen.getByText('Signed out here')).toBeVisible()
   })
 
-  it('says "Signed out everywhere" once', async () => {
-    await everywhereConfirmed()
+  it.each(KINDS)('says "%s" once', async (title, _note, path) => {
+    await confirmed(path)
     const address = vi.mocked(loadPage).mock.lastCall![0]!
     await load(address)
-    expect(says()).toBe(true)
+    expect(says()).toEqual([title])
     await load(address)
-    expect(says()).toBe(false) // Loaded again.
+    expect(says()).toEqual([]) // Loaded again.
   })
 
-  it('says nothing about a session that began later', async () => {
-    await everywhereConfirmed()
+  it.each(KINDS)('says nothing about a session that began later: %s', async (_title, _note, path) => {
+    await confirmed(path)
     localStorage.setItem(REMEMBERED, BEN)
     await load('/sign-in')
-    expect(says()).toBe(false)
-    await load('/sign-in?reason=everywhere_unconfirmed')
-    expect(screen.queryByRole('alert')).toBeNull()
+    expect(says()).toEqual([])
+    for (const reason of ['everywhere_unconfirmed', 'refused', 'unreachable']) {
+      await load(`/sign-in?reason=${reason}`)
+      expect(screen.queryByRole('alert')).toBeNull()
+    }
     localStorage.removeItem(REMEMBERED)
     await load('/sign-in')
-    expect(says()).toBe(false) // The note is gone, also when it was not shown.
+    expect(says()).toEqual([]) // The note is gone, also when it was not shown.
   })
 
-  it.each([['setItem', true], ['getItem', true], ['removeItem', true], ['removeItem', 'ignored']] as const)('does not claim it when the browser refuses the note: %s, %s', async (method, how) => {
-    refuse(method, (_area, key) => key === 'synthCityEndedEverywhere' && how)
-    await everywhereConfirmed()
+  it.each(KINDS.flatMap(([title, note, path]) => ([['setItem', true], ['getItem', true], ['removeItem', true], ['removeItem', 'ignored']] as const).map((row) => [title, ...row, note, path] as const)))('does not say "%s" when the browser refuses the note: %s, %s', async (_title, method, how, note, path) => {
+    refuse(method, (_area, key) => key === note && how)
+    await confirmed(path)
     await load(vi.mocked(loadPage).mock.lastCall![0]!)
-    expect([says(), screen.queryByRole('alert')]).toEqual([false, null])
+    expect([says(), screen.queryByRole('alert')]).toEqual([[], null])
   })
 
   it('a sign-out everywhere asks first, names what ends, and Cancel sends nothing', async () => {
@@ -347,15 +355,16 @@ describe('the end of a remembered session', () => {
     expect(localStorage.getItem(REMEMBERED)).toBe(ANA)
   })
 
-  it('a factory without required sign-in keeps the one button', async () => {
+  it.each([403, 200])('a factory without required sign-in keeps the one button, and says nothing more: %s', async (code) => {
     status = { signin_enabled: true, device_flow_enabled: false }
     sessionStorage.setItem(OWN.session, OLGA)
     await load()
     expect(await screen.findByRole('button', { name: 'Sign out' })).toBeVisible()
     expect(screen.queryByRole('button', { name: 'Sign out options' })).toBeNull()
-    answers['auth/sign-out'] = () => json(403)
+    answers['auth/sign-out'] = () => json(code)
     await click('Sign out')
-    await waitFor(() => expect(window.location.pathname + window.location.search).toBe('/sign-in'))
+    await waitFor(() => expect(isSigningOut()).toBe(false))
+    expect([window.location.pathname + window.location.search, says(), screen.queryByRole('alert'), sessionStorage.length]).toEqual(['/sign-in', [], null, 0])
   })
 
   it.each([['Ben signs in in another tab', true], ['Back restores the page', false]])('a running sign-out ends before the page loads: %s', async (_name, signsIn) => {
@@ -374,7 +383,7 @@ describe('the end of a remembered session', () => {
 })
 
 describe('a page that must not send', () => {
-  it.each([['403', () => json(403), OLGA], ['no answer', () => Promise.reject(new Error('down')), ANA], ['401', () => json(401, { detail: 'user_session_invalid' }), OLGA], ['403 before the status', () => json(403), OLGA], ['200 before the status', () => json(200), OLGA], ['403 for every session', () => json(403), ANA], ['200 for every session', () => json(200), ANA]])('a blocked page only signs out, until the factory confirms it: %s', async (name, answer, who) => {
+  it.each([['403', () => json(403), OLGA], ['no answer', () => Promise.reject(new Error('down')), ANA], ['401', () => json(401, { detail: 'user_session_invalid' }), OLGA], ['403 before the status', () => json(403), OLGA], ['200 before the status', () => json(200), OLGA], ['200', () => json(200), OLGA], ['403 for every session', () => json(403), ANA], ['200 for every session', () => json(200), ANA]])('a blocked page only signs out, until the factory confirms it: %s', async (name, answer, who) => {
     const everywhere = name.endsWith('every session')
     const [path, item] = everywhere ? ['auth/sign-out-everywhere', 'Sign out everywhere'] : ['auth/sign-out', 'Sign out']
     ;(who === OLGA ? sessionStorage : localStorage).setItem(who === OLGA ? OWN.session : REMEMBERED, who)
@@ -399,6 +408,7 @@ describe('a page that must not send', () => {
     expect(screen.queryByRole('button')).toBeNull()
     const asked = calls.filter((call) => call.path.startsWith('auth/sign-out'))
     expect([new Set(asked.map((call) => call.path)), new Set(asked.map(({ credential }) => credential)), loadsWhenRestored(), vi.mocked(loadPage).mock.calls]).toEqual([new Set([path]), new Set([who]), false, []])
+    if (!everywhere) expect(sessionStorage.getItem('synthCityEndedSession')).toBeNull() // This page has said it, and it does not load another one.
   })
 
   const stops = { works: () => {}, blocked: () => { refuse('removeItem', (_area, key) => !key.includes('actor')); clearOperatorToken() }, 'about to load': stopSending }
@@ -490,11 +500,37 @@ describe('a page that must not send', () => {
     if (stored) await click('Sign out').then(() => waitFor(() => expect(calls.at(-1)).toEqual({ path: 'auth/sign-out', credential: stored })))
   })
 
-  it('the answer to a sign-out does not count for the next session', () => {
+  it.each<[string, boolean, () => unknown]>([
+    ['reads it', false, () => { setUserSession(BEN); getUserSession() }],
+    ['stores it, and the browser then refuses every read', true, () => { refuse('getItem', (_area, key) => key === OWN.session); setUserSession(BEN); offerRemembered(true) }],
+    ['finds it with the offer, after one refused read', true, () => {
+      let reads = 0
+      refuse('getItem', (_area, key) => key === OWN.session && ++reads === 1)
+      sessionStorage.setItem(OWN.session, BEN)
+      getUserSession()
+      offerRemembered(true)
+    }],
+  ])('the answer to a sign-out does not count for the next session, when the page %s', (_how, blocks, next) => {
     resetAuthState()
-    sessionAnswered(OLGA, true)
-    setUserSession(BEN)
-    expect([getUserSession(), signOutEnded(), sessionToRevoke()]).toEqual([BEN, undefined, BEN])
+    sessionAnswered(OLGA, true, true)
+    next()
+    expect([isBlocked(), signOutEnded(), askedEverywhere(), sessionToRevoke()]).toEqual([blocks, undefined, false, BEN])
+  })
+
+  it('a blocked page does not give the answer about the session before, and can end the new one', async () => {
+    sessionStorage.setItem(OWN.session, OLGA)
+    answers['auth/status'] = () => json(500)
+    await load()
+    await click('Sign out')
+    await waitFor(() => expect(signOutEnded()).toBe(true))
+    refuse('getItem', (_area, key) => key === OWN.session)
+    act(() => finishSignin(BEN, '/teams', vi.fn()))
+    answers = {}
+    await act(() => requestAuthRefresh())
+    expect([isBlocked(), screen.queryByText('The factory has ended your session.')]).toEqual([true, null])
+    await click('Sign out')
+    expect(await screen.findByText('The factory has ended your session.')).toBeVisible()
+    expect(calls.filter(({ path }) => path === 'auth/sign-out').map(({ credential }) => credential)).toEqual([OLGA, BEN])
   })
 
   it('blocks when the old name of the key could not be converted', async () => {
@@ -1335,7 +1371,7 @@ async function trial(own: (typeof ROWS)[number][1], remembered: boolean, step: s
   const seen: string[] = []
   let [ended, marksRefused] = [false, 0]
   for (const method of ['getItem', 'setItem', 'removeItem'] as const) refuse(method, (area, key) => {
-    if (/actor|provider|nav|EndedEverywhere/.test(key)) return false // No credentials.
+    if (/actor|provider|nav|EndedEverywhere|EndedSession/.test(key)) return false // No credentials.
     const call = `${area === localStorage ? 'browser' : 'tab'} ${method}`
     const at = seen.push(`${call} ${key}`) - 1
     const refusal = refusals.find(({ at: from, how }) => how === 'once' || how === 'ignored' ? from === at : seen[from]?.startsWith(call) && (how === 'for good' || !ended))

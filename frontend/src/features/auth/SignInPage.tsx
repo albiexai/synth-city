@@ -6,7 +6,7 @@ import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/ope
 import { afterSignins, ApiHttpError, apiErrorMessage, endSession, revokeEverywhere, revokeSession, signOutRunning, SIGNING_OUT_EVENT } from '@/lib/api'
 import { askedEverywhere, getUserSession, isBlocked, isStopped, sessionToRevoke, signOutEnded, subscribePage } from '@/lib/pageCredential'
 import { loadPage } from '@/lib/pageLoad'
-import { fetchMe, sameOriginPath, startWebSignin, takeEndedEverywhere } from './api'
+import { fetchMe, sameOriginPath, startWebSignin, takeEnded, type Ended } from './api'
 import { ContinueAs } from './ContinueAs'
 import { KeepSignedIn } from './KeepSignedIn'
 import { LocalSignIn, type LocalSignInHandle } from './LocalSignIn'
@@ -19,6 +19,10 @@ const signInAction = 'h-12 w-full rounded-lg text-[15px] max-sm:shadow-none sm:h
 
 type Notice = { title: string; text: string; done?: boolean; retry?: 'again' | 'different'; keyFirst?: boolean }
 
+const ENDED: Record<Ended, Notice> = {
+  session: { title: 'Signed out', text: 'The factory has ended your session.', done: true },
+  everywhere: { title: 'Signed out everywhere', text: 'The factory has ended all your sessions.', done: true },
+}
 const NEVER_READ = 'If you were signed in, that session may still be valid.'
 
 /** The plain-words state for a refusal code or a reason. A code the page does not know reads as "start again". */
@@ -55,7 +59,13 @@ function noticeFor(error: string | null, reason: string | null, required: boolea
   }
   // Only a factory that requires sign-in answers these (without its status we cannot know), and not about a later session.
   if (required === false || getUserSession() !== null) return null
-  if (reason === 'unconfirmed') {
+  if (reason === 'refused') {
+    return { title: 'Signed out here', text: 'The factory refused the request, so the session may still be valid there.' }
+  }
+  if (reason === 'unreachable') {
+    return { title: 'Signed out here', text: 'The factory could not be reached or had an error, so the session may still be valid there.' }
+  }
+  if (reason === 'unconfirmed') {  // There was no session to end, or a page of an earlier version asks.
     return { title: 'Signed out here', text: 'The factory did not confirm it, so the session may still be valid there.' }
   }
   if (reason === 'everywhere_unconfirmed') {
@@ -134,12 +144,15 @@ export function SignInPage() {
   const { status, statusFailed, key } = useAuthState()
   const returnTo = sameOriginPath(params.get('returnTo'))
   // Not from the address: anybody can write that. Not in noticeFor: the note can be taken only once.
-  const [endedEverywhere, setEndedEverywhere] = useState(false)
+  const [ended, setEnded] = useState<Ended | null>(null)
   // The page that signs out shows this page too, but the note is for the one that loads after it.
-  useEffect(() => { if (!isStopped() && takeEndedEverywhere()) setEndedEverywhere(true) }, [])
+  useEffect(() => {
+    if (isStopped()) return
+    const [session, everywhere] = [takeEnded('session'), takeEnded('everywhere')]
+    if (session || everywhere) setEnded(everywhere ? 'everywhere' : 'session')
+  }, [])
   const notice = noticeFor(params.get('error'), params.get('reason'), status ? status.remembered_sessions === true : undefined)
-    ?? (endedEverywhere && status?.remembered_sessions && getUserSession() === null
-      ? { title: 'Signed out everywhere', text: 'The factory has ended all your sessions.', done: true } : null)
+    ?? (ended && status?.remembered_sessions && getUserSession() === null ? ENDED[ended] : null)
   const [starting, setStarting] = useState(false)
   const [startError, setStartError] = useState<string | null>(null)
   const [keepGitHub, setKeepGitHub] = useState(false)
