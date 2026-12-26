@@ -51,7 +51,8 @@ async function serve(page: Page, state: { running: boolean; clear: boolean; find
   for (const { id } of presets) {
     const summary = await read(page, `/api/v1/agent-teams/presets/${id}/summary`)
     if (state.clear) {
-      Object.assign(summary, { human_actions: [], attention: [], waiting_input: [], reminder_attention: [], required_ci_unreadable: [] })
+      Object.assign(summary, { human_actions: [], attention: [], waiting_input: [], reminder_attention: [], required_ci_unreadable: [],
+        dependency_problems: [], dependency_problem_count: 0 })
       const supervisor = summary.supervisor_observation as Json | null
       if (supervisor) supervisor.attention = null
     }
