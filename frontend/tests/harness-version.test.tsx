@@ -9,7 +9,7 @@ import { fetchAgentTeamPresets } from '../src/features/agent-teams/api'
 import type { AgentProviderId, ProviderOperations } from '../src/types/providers'
 import fixture from './fixtures/provider-operations/v1/catalog.json'
 import { jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
-import { fixtureFetch } from './helpers/authStatus'
+import { fixtureFetch, asMember } from './helpers/authStatus'
 
 // #1069: the Harnesses UI shows the chosen user's Claude Code version, or the exact unknown message, whether or not
 // the controller has a claude of its own (installed describes the controller's binary).
@@ -58,6 +58,7 @@ const AGENT_KNOWN: Claude = { installed: true, version: '2.1.326', version_user:
 const AGENT_UNKNOWN: Claude = { installed: true, version: null, version_user: 'agentuser', version_source: null, version_unknown_reason: UNKNOWN }
 
 beforeEach(() => {
+  asMember()
   resetProviderOperations(); updateNativeMetadata([]); localStorage.clear()
   vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [] } as never)
 })

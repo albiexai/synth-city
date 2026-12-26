@@ -13,7 +13,7 @@ import { resetFactoryReads } from '../src/features/factory/reads'
 import { resetProviderOperations } from '../src/hooks/useProviders'
 import { clearNativeCatalogs, updateNativeMetadata } from '../src/features/native-settings/surfaceRegistry'
 import { jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
-import { fixtureFetch } from './helpers/authStatus'
+import { fixtureFetch, asMember } from './helpers/authStatus'
 import work from './fixtures/factory/v1/work-items.json'
 import detail from './fixtures/factory/v1/work-item.json'
 import overview from './fixtures/factory/v1/overview.json'
@@ -26,7 +26,7 @@ const providers = Object.entries(catalogs.providers).map(([id, catalog]) => ({
 }))
 function Location() { const location = useLocation(); return <output aria-label="Current route">{location.pathname}{location.search}</output> }
 function standard(path: string) { return operationsFixtureResponse(path) ?? jsonResponse(path === 'providers' ? { providers } : path === 'factory/overview' ? overview.normal.response : path === 'factory/work-items' ? work.first_page.response : {}) }
-beforeEach(() => { resetFactoryReads(); resetProviderOperations(); updateNativeMetadata([]); localStorage.clear(); window.history.replaceState({}, '', '/') })
+beforeEach(() => { asMember(); resetFactoryReads(); resetProviderOperations(); updateNativeMetadata([]); localStorage.clear(); window.history.replaceState({}, '', '/') })
 afterEach(() => { cleanup(); resetFactoryReads(); resetProviderOperations(); clearNativeCatalogs(); vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('navigation hierarchy preserves destinations and actions', () => { // invariant

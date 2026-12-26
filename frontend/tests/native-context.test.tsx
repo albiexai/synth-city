@@ -26,7 +26,7 @@ import { verifiedBridgeSession } from "../src/features/factory/contextLinks";
 import type { AgentProviderStatus } from "../src/types/providers";
 import type { CCSession } from "../src/features/cc-bridge/types";
 import adapters from "./fixtures/factory/native-adapters.json";
-import { answeringAuthStatus } from "./helpers/authStatus";
+import { answeringAuthStatus, asAdmin } from "./helpers/authStatus";
 import { PermissionsProvider } from "../src/features/auth/usePermissions";
 import { refreshAuth, resetAuthState } from "../src/features/auth/useSession";
 import { clearUserSession, setUserSession } from "../src/lib/authHeaders";
@@ -89,6 +89,8 @@ const statuses = [
   },
 })) as AgentProviderStatus[];
 beforeEach(() => {
+  // Harness settings editors are an admin read (useAdminReadAccess).
+  asAdmin();
   resetFactoryReads();
   resetProviderOperations();
   updateNativeMetadata(statuses);
@@ -133,6 +135,7 @@ describe("native adapters", () => { // invariant
       const { requests } = fixtureFetch((path) =>
         operationsFixtureResponse(path) ?? jsonResponse({ providers: statuses }),
       );
+      vi.stubGlobal('fetch', answeringAuthStatus(globalThis.fetch))
       renderRoute(
         <ProviderProvider>
           <NativeRoute />

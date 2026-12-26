@@ -11,7 +11,7 @@ import { apiClient } from '../src/lib/api'
 import { providerOperationKeys, type AgentProviderId, type AgentProviderStatus, type ProviderOperations } from '../src/types/providers'
 import fixture from './fixtures/provider-operations/v1/catalog.json'
 import { jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
-import { fixtureFetch } from './helpers/authStatus'
+import { fixtureFetch, asAdmin } from './helpers/authStatus'
 
 vi.mock('../src/features/config/ConfigViewerPage', () => ({ ConfigViewerPage: function Editor() {
   const { selectedProviderId } = useProviderContext()
@@ -47,6 +47,8 @@ function clearProviderScenario() {
  vi.unstubAllGlobals()
 }
 function prepareProviderScenario() {
+ // Harness settings editors are an admin read (useAdminReadAccess).
+ asAdmin()
  resetProviderOperations()
  updateNativeMetadata([])
  localStorage.clear()
