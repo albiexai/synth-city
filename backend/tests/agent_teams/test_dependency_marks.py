@@ -220,8 +220,7 @@ async def test_marks_have_a_request_limit_of_their_own(team, one, monkeypatch): 
     assert reason(rows[2]) == "links_unread" and HEAD_OF_BASE in team.github.sent
 
 
-@pytest.mark.parametrize("gated", [True, False], ids=["gate", "no-gate"])
-async def test_split_mark_releases_nothing(team, one, gated):  # noqa: F811
+async def test_split_mark_releases_nothing(team, one):  # noqa: F811
     """All parts of issue 5 are merged. Issue 5 is still not done, so what waits for it goes on waiting."""
     await one()
     await team.add(5, dispatch_status="escalated", attention_disposition={
@@ -229,25 +228,24 @@ async def test_split_mark_releases_nothing(team, one, gated):  # noqa: F811
     for part in (6, 7):
         await team.add(part, dispatch_status="merged", pr_number=part)
 
-    rows = await team.poll(**{} if gated else {"gate": None})
+    rows = await team.poll()
 
     assert states(rows) == {1: "pending", 5: "escalated", 6: "merged", 7: "merged"}
     assert rows[1].attention_disposition == MARK
 
 
-@pytest.mark.parametrize("gated", [True, False], ids=["gate", "no-gate"])
 @STARTED
-async def test_cleared_mark_lets_the_item_start(team, one, gated, started):  # noqa: F811
-    item, gate = await one(first_brief_at=started), {} if gated else {"gate": None}
+async def test_cleared_mark_lets_the_item_start(team, one, started):  # noqa: F811
+    item = await one(first_brief_at=started)
     team.github.answers[ISSUE] = team.github._ready(1)
-    assert (await team.poll(**gate))[1].dispatch_status == "pending"
+    assert (await team.poll())[1].dispatch_status == "pending"
 
     async with team.store() as db:
         cleared = await clear_disposition(db, scope_id=team.ids.scope, work_item_id=item, reason="Not needed",
                                           actor=derive_actor(actor_kind="operator"))
 
     assert cleared.cleared
-    row = (await team.poll(**gate))[1]
+    row = (await team.poll())[1]
     assert (row.dispatch_status, row.dependency_hold, row.attention_disposition) == ("dispatched", None, None)
 
 

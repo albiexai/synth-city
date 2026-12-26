@@ -43,7 +43,7 @@ from app.services.github_dispatch_service import ESCALATION_REASONS, _eligible_o
 from app.services.github_plan_refusal_service import current_plan_refusal_id
 from app.services.github_stopped_attempt_actor import StoppedAttemptStep, stopped_attempt_policy, stopped_attempt_step
 from app.services.github_watcher_service import _blocked_admission_numbers, matches_milestone_route, milestone_routes
-from app.services.github_work_item_disposition_service import disposition_condition
+from app.services.github_work_item_disposition_service import disposition_condition, pending_dispatch_allowed
 from app.services.github_work_item_projection import _load_work_item_authority, _work_item_response, work_item_path_comparison
 from app.services.github_workspace_readiness import work_item_workspace_wait_reason
 from app.services.initial_path_wait import InitialPathReason, initial_path_reason
@@ -536,7 +536,7 @@ async def _owner_queue_positions(db, slot_ids):
         .join(AgentTeamSlot, and_(AgentTeamSlot.id == item.owner_slot_id,
                                   AgentTeamSlot.preset_id == TeamGithubScope.preset_id))
         .where(item.dispatch_status == "pending", item.owner_slot_id.in_(slot_ids),
-               ~disposition_condition("waiting"))
+               pending_dispatch_allowed())
     )).all()
     by_scope_owner = defaultdict(list)
     for row in queued:
@@ -793,9 +793,11 @@ async def work_list(db, filters, limit, cursor, team_ids: frozenset[int] | None 
     if filters.owner_slot_id is not None and filters.category == "queued" and filters.sort == "updated":
         owner_positions = await _owner_queue_positions(db, [filters.owner_slot_id])
         selected_ids = (await db.scalars(query.with_only_columns(GithubWorkItem.id))).all()
-        visible = sorted(owner_positions.keys() & set(selected_ids), key=owner_positions.__getitem__)
+        # A held item has no position. It stays in the list, after the others.
+        visible = sorted(selected_ids, key=lambda item_id: (
+            item_id not in owner_positions, owner_positions.get(item_id), item_id))
         # A cursor cannot cross a changed queue, even if its last item still exists.
-        ordered = [(item_id, owner_positions[item_id]) for item_id in visible]
+        ordered = [(item_id, owner_positions.get(item_id)) for item_id in visible]
         kind = f"owner-queue:{sha256(repr(ordered).encode()).hexdigest()}"
         after = decode_cursor(cursor, kind, filters)
         if after and after[1] not in visible:
@@ -805,7 +807,7 @@ async def work_list(db, filters, limit, cursor, team_ids: frozenset[int] | None 
         rows = []
         if page_ids:
             rows = (await db.execute(query.where(GithubWorkItem.id.in_(page_ids)))).all()
-            rows.sort(key=lambda row: owner_positions[row[0].id])
+            rows.sort(key=lambda row: visible.index(row[0].id))
         selected_counts = wire.FactoryCounts(total=len(visible), queued=len(visible))
     else:
         after = decode_cursor(cursor, kind, filters)

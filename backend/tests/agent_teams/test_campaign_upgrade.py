@@ -549,7 +549,7 @@ async def test_poll_still_resolves_the_campaign_of_an_upgraded_team(maker, teams
     async def none(*_args):
         return []
 
-    client.list_issues_with_label = client.list_repo_labels = none
+    client.list_ready_issues = client.list_repo_labels = none
     client.get_open_issues_by_number = client.get_issues_by_number = none
     async with maker() as db:
         scope = await db.scalar(select(TeamGithubScope).where(TeamGithubScope.preset_id == teams["M"]))

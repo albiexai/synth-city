@@ -288,7 +288,8 @@ async def test_finished_campaign_says_nothing_of_today(world, person):
 
 @pytest.mark.asyncio
 async def test_old_fields_are_unchanged(factory_client, factory_store, monkeypatch):
-    """fixtures/v461_work_answers.json has the answers of v4.6.1 for the same rows. A hold changes ``waiting`` only."""
+    """fixtures/v461_work_answers.json has the answers of v4.6.1 for the same rows. A hold changes ``waiting``
+    and takes the position away."""
     monkeypatch.setattr(settings, "signin_required", False)
     recorded = json.loads((Path(__file__).parents[1] / "fixtures" / "v461_work_answers.json").read_text())
     before = {**recorded["list"], "items": recorded["items"]}
@@ -306,6 +307,7 @@ async def test_old_fields_are_unchanged(factory_client, factory_store, monkeypat
     after = (await factory_client.get(f"{WORK}/{row['item']['id']}")).json()["work_item"]
     assert after.pop("dependencies")["state"] == "held"
     assert after.pop("waiting")["reason_code"] == "dependency_hold" and row.pop("waiting")
+    assert row.pop("owner_queue_position")
     assert after == row
 
 
