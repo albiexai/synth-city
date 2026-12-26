@@ -105,14 +105,14 @@ async def team(store, gated_github, monkeypatch):  # noqa: F811
                 db, scope, slots, client=github.client, launcher=launch, gate_round=gate_round)
         return await seen()
 
-    async def poll(gate=github.gate):
+    async def poll():
         github.sent.clear()
         stages.clear()
         verification = SimpleNamespace(
             process_scope=AsyncMock(side_effect=lambda *_, **__: stages.append("verification")))
-        scheduler = GithubDispatchScheduler(verification=verification, **({"dependencies": gate} if gate else {}))
+        scheduler = GithubDispatchScheduler(verification=verification)
         async with store() as db:
-            github.db = db if gate else None
+            github.db = db
             await scheduler.run_repo_once(db, "Acme", "App", client=github.client, launcher=launch)
         return await seen()
 
@@ -132,20 +132,6 @@ def reason(row):
 
 def states(rows):
     return {number: row.dispatch_status for number, row in rows.items()}
-
-
-async def test_without_a_gate_nothing_changes(team):
-    """The first page only, no links, and one read for each pending item: an issue with an open blocker starts."""
-    team.github.listed = {1: [team.blocker(40)], **{number: [] for number in range(2, 102)}}
-    team.github.answers |= {f"{ISSUES}/{number}": team.github.issue(number, labels=(READY, AREA))
-                            for number in range(1, 101)}
-
-    rows = await team.poll(gate=None)
-
-    assert team.github.sent == [ISSUES, *(f"{ISSUES}/{number}" for number in range(1, 101))]
-    assert states(rows) == {1: "dispatched", **dict.fromkeys(range(2, 101), "pending")}
-    assert {row.pending_reason for number, row in rows.items() if number > 1} == {"queued_slot_busy"}
-    assert all(row.dependency_checked_at is None and row.dependency_hold is None for row in rows.values())
 
 
 async def test_a_gated_round_reads_admits_withdraws_decides_releases_and_starts(team):

@@ -1,17 +1,30 @@
-"""DP-D17 (#2703): with the dependency gate, a ready list that cannot be read stops only new work.
+"""DP-D17 (#2703, #3174): links hold work, and a ready list that cannot be read stops only new work.
 
 Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated, disposable database to run the same tests on PostgreSQL.
 """
+import inspect
 from datetime import datetime, timezone
 
 import httpx
 import pytest
 from sqlalchemy import select
 
-from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkspace, OperationsFinding, TeamGithubScope
+from app.config import settings
+from app.main import github_dispatch_scheduler
+from app.models.factory_schemas import WorkFilters
+from app.models.database import (
+    AgentTeamPreset, AgentTeamSlot, GithubWorkItem, GithubWorkspace, OperationsFinding, TeamGithubScope,
+)
+from app.services.agent_team_campaign_service import AgentTeamCampaignService
+from app.services.dependency_gate import DependencyGate
+from app.services.factory_projection_service import work_list
+from app.services.github_dispatch_scheduler import GithubDispatchScheduler
+from app.services.github_dispatch_service import GithubDispatchService
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.operations_health_service import operations_health_service
-from tests.agent_teams.test_dependency_poll import AREA, ISSUES, READY, STAGES, states, team  # noqa: F401 - the fixture
+from tests.agent_teams.test_dependency_poll import (  # noqa: F401 - the fixture
+    AREA, ISSUES, READY, STAGES, reason, states, team,
+)
 from tests.agent_teams.test_github_dispatch_service import (  # noqa: F401 - the fixtures
     host_has_enough_memory, no_discovered_panes,
 )
@@ -114,17 +127,84 @@ async def test_rate_limit_of_the_ready_list_ends_the_round(team):  # noqa: F811
     assert team.stages == [] and await findings(team) == []
 
 
-async def test_dispatch_without_the_gate_is_unchanged(team):  # noqa: F811
-    """The gate is off until DP-D17b: a failed list ends the round, and an issue with an open blocker starts."""
-    team.github.listed = {1: [team.blocker(40)]}
-    team.github.answers[f"{ISSUES}/1"] = team.github.issue(1, labels=(READY, AREA))
-    for _ in range(3):
-        fail_once(team)
-        with pytest.raises(httpx.ConnectError):
-            await team.poll(gate=None)
-    assert team.stages == [] and await team.seen() == {} and await findings(team) == []
+async def test_first_poll_after_the_upgrade_holds_before_it_dispatches(team):  # noqa: F811
+    """Issue 1 waited before the upgrade, so nobody has evaluated it."""
+    await team.add(1)
+    team.github.listed = {1: [team.blocker(40)], 2: []}
 
-    rows = await team.poll(gate=None)
+    rows = await team.poll()
 
-    assert states(rows) == {1: "dispatched"} and team.github.sent == [ISSUES, f"{ISSUES}/1"]
-    assert team.stages == STAGES and rows[1].dependency_checked_at is None
+    assert states(rows) == {1: "pending", 2: "dispatched"}
+    assert (reason(rows[1]), rows[1].first_brief_at) == ("blocked", None)
+
+
+async def test_ready_issue_101_starts(team):  # noqa: F811
+    """GitHub gives 100 issues on a page."""
+    team.github.listed = {**{number: [team.blocker(500)] for number in range(1, 101)}, 101: []}
+
+    rows = await team.poll()
+
+    assert [number for number, row in rows.items() if row.dispatch_status == "dispatched"] == [101]
+
+
+async def test_no_request_per_waiting_item(team):  # noqa: F811
+    """One half waits for a blocker, the other half for the builder."""
+    async def requests(waiting):
+        team.github.listed = {1: [], **{number: [team.blocker(500)] if number % 2 else []
+                                        for number in range(2, waiting + 2)}}
+        rows = await team.poll()
+        assert len(rows) == waiting + 1 and rows[1].dispatch_status == "dispatched"
+        return team.github.sent.copy()
+
+    await requests(2)  # it also starts issue 1, and reads the number of the repository
+    few = await requests(2)
+
+    assert await requests(40) == few
+
+
+async def test_held_item_does_not_take_the_builder_or_a_place(team):  # noqa: F811
+    await team.reserve(1)
+    await team.change(GithubWorkItem, (await team.seen())[1].id, dispatch_priority=1)
+    team.github.changes[1]["labels"].append({"name": "priority:1"})
+    team.github.listed = {1: [team.blocker(40)], 2: [], 3: []}
+
+    rows = await team.poll()
+
+    assert states(rows) == {1: "pending", 2: "dispatched", 3: "pending"}
+    assert (rows[1].owner_slot_id, rows[2].owner_slot_id) == (None, team.ids.builder)
+    assert f"{ISSUES}/1" not in team.github.sent  # the round does not even look at it
+    # A held item that has started keeps its builder. It has no position, and stands after the others in the list.
+    await team.change(GithubWorkItem, rows[1].id, owner_slot_id=team.ids.builder)
+    async with team.store() as db:
+        queue = await work_list(db, WorkFilters(owner_slot_id=team.ids.builder, category="queued"), 20, None)
+        campaign = await AgentTeamCampaignService().summary(db, team.ids.preset)
+    assert [(row.item.issue_number, row.owner_queue_position) for row in queue.items] == [(3, 1), (1, None)]
+    assert [(row.issue_number, row.dispatch_position) for row in campaign.dispatch_order] == [(3, 1)]
+
+
+async def test_label_removed_while_paused_is_withdrawn(team):  # noqa: F811
+    await team.change(AgentTeamPreset, team.ids.preset, dispatch_paused=True)
+    await team.add(1)
+    team.github.answers[f"{ISSUES}/1"] = team.github.issue(1, labels=(AREA,))
+
+    row = (await team.poll())[1]
+
+    assert row.dispatch_status == "cancelled" and row.milestone_replaced_at
+
+
+async def test_recovery_only_mode_is_unchanged(team, monkeypatch):  # noqa: F811
+    """It reads no list, evaluates nothing and starts nothing."""
+    await team.add(1)
+    team.github.listed = {1: []}
+    monkeypatch.setattr(settings, "github_recovery_only_attempt", f"{team.ids.scope}:99:9:{'a' * 16}:branch")
+    before = await team.seen()
+
+    assert await team.poll() == before and team.github.sent == team.stages == []
+
+
+def test_production_never_runs_without_a_gate():
+    """``main`` starts this scheduler. Nobody can make one, or a round of the dispatcher, without a gate."""
+    assert type(github_dispatch_scheduler.dependencies) is DependencyGate
+    assert "dependencies" not in inspect.signature(GithubDispatchScheduler).parameters
+    given = inspect.signature(GithubDispatchService.dispatch_pending).parameters["gate_round"]
+    assert given.default is inspect.Parameter.empty and "None" not in str(given.annotation)

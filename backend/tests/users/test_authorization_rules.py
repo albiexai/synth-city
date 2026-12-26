@@ -326,7 +326,7 @@ CASES = {
     "agent_or_team_director scope+work_item": _case(
         f"PUT {TEAMS}/github-scopes/{{scope_id}}/work-items/{{work_item_id}}/disposition", "director",
         {**FOR_TEAM, "other_supervisor": NOT_ACTING}, {"kind": "waiting", "dependency_issue_number": 2,
-        "reason": "Fixture"}, agent=(409, "leader_unavailable")),
+        "reason": "Fixture"}, answer=(409, "use_blocked_by_link"), agent=(409, "leader_unavailable")),
     "agent_or_team_director work_item": _case(f"POST {TEAMS}/github-work-items/{{work_item_id}}/retry", "director",
                                               {**FOR_TEAM, "other_supervisor": NOT_ACTING}, {},
                                               answer=(409, "not_escalated"), agent=(403, "current_leader_required")),

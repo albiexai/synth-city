@@ -250,20 +250,6 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
-    async def list_issues_with_label(self, owner: str, repo: str, label: str) -> list[dict]:
-        client = self._client()
-        try:
-            resp = await client.get(
-                f"/repos/{owner}/{repo}/issues",
-                params={"labels": label, "state": "open", "per_page": 100},
-                headers=self._headers(),
-            )
-            github_rate_limit_service.raise_for_status(resp)
-            return [issue for issue in resp.json() if "pull_request" not in issue]
-        finally:
-            if self._http is None:
-                await client.aclose()
-
     async def get_open_issues_by_number(
         self, owner: str, repo: str, numbers: list[int]
     ) -> dict[int, dict]:

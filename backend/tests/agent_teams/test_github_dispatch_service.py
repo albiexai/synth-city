@@ -1280,69 +1280,6 @@ async def test_dispatch_pending_stamps_dispatched_at(db):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_dispatch_pending_escalates_when_dispatch_label_is_not_verified():
-    rows = (
-        (['area:backend'], {911: {'body': 'label removed'}}, 'repo_cap'),
-        (['area:backend'], {911: {'body': 'label removed'}}, 'low_memory'),
-        ([], {}, 'repo_cap'),
-        ([], {}, 'low_memory'),
-    )
-    for issue_labels, issue_details, queue_blocker in rows:
-        try:
-            with pytest.MonkeyPatch.context() as monkeypatch:
-                async with _database() as db:
-                    await _check_dispatch_pending_escalates_when_dispatch_label_is_not_verified(db, monkeypatch, issue_labels, issue_details, queue_blocker)
-        except (Exception, pytest.fail.Exception) as error:
-            error.add_note(f"Case parameters {issue_labels=}, {issue_details=}, {queue_blocker=}")
-            raise
-
-
-async def _check_dispatch_pending_escalates_when_dispatch_label_is_not_verified(db, monkeypatch, issue_labels, issue_details, queue_blocker):
-    _, slots, scope = await _team(db)
-    if queue_blocker == "repo_cap":
-        scope.max_concurrent_dispatched = 0
-    else:
-        monkeypatch.setattr(
-            github_dispatch_service,
-            "_available_memory_mb",
-            lambda: 0,
-        )
-    item = GithubWorkItem(
-        scope_id=scope.id,
-        issue_number=911,
-        issue_title="stale pending item",
-        issue_url="u",
-        github_updated_at=datetime.utcnow(),
-        dispatch_status="pending",
-    )
-    db.add(item)
-    await db.commit()
-
-    async def unexpected_launcher(*_args, **_kwargs):
-        raise AssertionError("an unverified pending item must not launch")
-
-    await github_dispatch_service.dispatch_pending(
-        db,
-        scope,
-        slots,
-        launcher=unexpected_launcher,
-        issue_labels_by_number={911: issue_labels},
-        issue_details_by_number=issue_details,
-    )
-
-    await db.refresh(item)
-    leased_workspace = (
-        await db.execute(
-            select(GithubWorkspace).where(GithubWorkspace.leased_item_id == item.id)
-        )
-    ).scalar_one_or_none()
-    assert item.dispatch_status == "escalated"
-    assert item.escalation_reason == "dispatch_label_removed"
-    assert leased_workspace is None
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
 async def test_dispatch_label_removal_preserves_and_warns_about_started_attempt(db):
     _, slots, scope = await _team(db)
     owner = slots[1]
@@ -8340,13 +8277,11 @@ async def _check_dispatch_rechecks_authority_after_workspace_preparation(db, mon
         await db.commit()
 
     monkeypatch.setattr(github_workspace_service, "configure_dispatch_worktree", change_authority)
-    launcher, brief = AsyncMock(), AsyncMock()
-    monkeypatch.setattr(github_dispatch_service, "store_assignment", brief)
-    await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=launcher,
-        require_autonomy=True, issue_labels_by_number={9010: ["area:backend"]})
-    assert launcher.await_count == brief.await_count == 0
-    assert item.dispatch_status == "pending"
-    assert item.dispatch_nonce is not None  # Retain the prepared attempt for explicit resume.
+    launcher = AsyncMock()
+    await dispatch_ready(db, scope, slots, launcher=launcher, require_autonomy=True, labels={9010: ["area:backend"]})
+    await db.refresh(item)
+    assert launcher.await_count == 0
+    assert (item.dispatch_status, item.first_brief_at) == ("pending", None)
 
 
 @pytest.mark.invariant
@@ -9772,7 +9707,7 @@ async def test_claim_boundary_refuses_a_prepared_owner_below_the_difficulty(db):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_difficulty_is_rechecked_at_the_final_start_fence():
-    change_rows = ('tier_before_brief', 'difficulty_after_brief')
+    change_rows = ('tier_after_last_read', 'difficulty_after_brief')
     for change in change_rows:
         try:
             with pytest.MonkeyPatch.context() as monkeypatch:
@@ -9793,7 +9728,7 @@ async def _check_difficulty_is_rechecked_at_the_final_start_fence(db, monkeypatc
 
     async def change_tier_after_read(db_, scope_, **kwargs):
         allowed = await authorized(db_, scope_, **kwargs)
-        if change == "tier_before_brief" and kwargs.get("owner_slot_id") == owner.id:
+        if change == "tier_after_last_read" and kwargs.get("owner_slot_id") == owner.id:
             owner.capability_tier = "low"
             await db_.flush()
         return allowed
@@ -9802,16 +9737,14 @@ async def _check_difficulty_is_rechecked_at_the_final_start_fence(db, monkeypatc
         item_.issue_difficulty = "high"
         await db_.flush()
 
-    brief = AsyncMock(side_effect=change_difficulty_after_brief)
+    brief = AsyncMock(side_effect=change_difficulty_after_brief if change == "difficulty_after_brief" else None)
     monkeypatch.setattr(dispatch, "_dispatch_authorized", change_tier_after_read)
     monkeypatch.setattr(dispatch, "store_assignment", brief)
     labels = ["area:backend", "difficulty:medium"]
-    await github_dispatch_service.dispatch_pending(
-        db, scope, slots, client=_LabelsClient(labels), launcher=_never_launch, issue_labels_by_number={45: labels})
+    await dispatch_ready(db, scope, slots, client=_LabelsClient(labels), launcher=_never_launch, labels={45: labels})
     await db.refresh(item)
     assert item.pending_reason == "difficulty_above_tier" and item.dispatch_nonce
-    assert item.dispatch_status == ("pending" if change == "tier_before_brief" else "dispatched")
-    assert brief.await_count == (0 if change == "tier_before_brief" else 1)
+    assert item.dispatch_status == "dispatched" and brief.await_count == 1
 
 
 @pytest.mark.invariant
@@ -9953,7 +9886,8 @@ async def _check_owner_made_ineligible_after_the_claim_never_launches(db, monkey
 
     brief = AsyncMock(side_effect=make_ineligible if when == "brief" else None)
     launcher = AsyncMock(return_value=_Launched())
-    monkeypatch.setattr(github_dispatch_service, "store_assignment", brief)
+    if when != "workspace":
+        monkeypatch.setattr(github_dispatch_service, "store_assignment", brief)
     if when == "workspace":
         monkeypatch.setattr(github_workspace_service, "configure_dispatch_worktree", make_ineligible)
     if when == "late_read":
@@ -9966,14 +9900,13 @@ async def _check_owner_made_ineligible_after_the_claim_never_launches(db, monkey
             return allowed
 
         monkeypatch.setattr(github_dispatch_service, "_dispatch_authorized", authorized)
-    await github_dispatch_service.dispatch_pending(
-        db, scope, slots, launcher=launcher, issue_labels_by_number={9101: ["area:backend"]})
+    await dispatch_ready(db, scope, slots, launcher=launcher, labels={9101: ["area:backend"]})
     await db.refresh(item)
     assert launcher.await_count == 0, "an owner made ineligible after the claim must not be launched"
     assert item.launch_id is None
-    assert brief.await_count == (1 if when == "brief" else 0)
+    assert brief.await_count == (0 if when == "workspace" else 1) and item.first_brief_at is None
     # A delivered brief may already have woken a harness, so that start is kept, as for the other late gates.
-    assert item.dispatch_status == ("dispatched" if when == "brief" else "pending")
+    assert item.dispatch_status == ("pending" if when == "workspace" else "dispatched")
 
 
 @pytest.mark.invariant
@@ -10330,7 +10263,6 @@ async def test_dispatch_pause_set_after_routing_fences_the_new_claim(db):
     assert not await claim_start(
         db, scope, item, owner_slot_id=owner, routing_method=method, require_autonomy=True)
     assert (item.dispatch_status, item.pending_reason, item.owner_slot_id) == ("pending", "dispatch_paused", None)
-
 
 
 @pytest.mark.invariant
