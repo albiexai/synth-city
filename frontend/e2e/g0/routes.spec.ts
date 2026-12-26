@@ -11,9 +11,10 @@ const heading = (name: string | RegExp) => ({ name, exact: typeof name === 'stri
 test('@active Overview loads', async ({ page }) => {
   await page.goto('/')
   await expect(page.getByRole('heading', heading('Overview'))).toBeVisible()
-  // #508: the status tiles replace the sentence "5 matching work items". The seed has one item in each state.
-  for (const name of ['Needs attention', 'In progress', 'Needs review', 'Queued', 'Finished']) {
-    await expect(page.getByRole('link', { name: new RegExp(`^${name}\\s*1$`) })).toBeVisible()
+  // #508: the status tiles replace the sentence "5 matching work items". The seed has one item in each state, and
+  // #3154 adds a second finished one: the merged pull request of the chain view's team.
+  for (const [name, count] of [['Needs attention', 1], ['In progress', 1], ['Needs review', 1], ['Queued', 1], ['Finished', 2]]) {
+    await expect(page.getByRole('link', { name: new RegExp(`^${name}\\s*${count}$`) })).toBeVisible()
   }
 })
 

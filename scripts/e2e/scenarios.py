@@ -426,6 +426,74 @@ def seed_lane_c(s: Seeder) -> None:
            autonomy=False, leader_slot=None)
 
 
+# #3154: the chain view. A team with two repositories. The first has 60 issues in five lanes, one cycle, two outside
+# blockers, one issue with two states and one merged pull request. The offline campaign poll reads the links.
+CHAIN_TEAM = 6
+CHAIN_LANES = ["area:api", "area:web", "area:data", "area:docs", "area:ops"]
+
+
+def chain_issue(number: int, title: str, blocked_by: list[int], *, lane: str = "area:api", done: bool = False,
+                ready: bool = True, milestone: bool = True) -> dict[str, Any]:
+    row = {"number": number, "title": title, "blocked_by": blocked_by,
+           "labels": [{"name": lane}] + ([{"name": "deck-ready"}] if ready else [])}
+    if milestone:
+        row["milestone"] = {"number": 9, "title": "Chain 1.0"}
+    if done:
+        row.update(state="closed", state_reason="completed")
+    return row
+
+
+def chain_backlog() -> list[dict[str, Any]]:
+    """#101 to #158 make five parallel chains. The first four steps and #128, in the middle of
+    a chain, are delivered. #159 and #160 wait for each other."""
+    issues = []
+    for index in range(58):
+        step, lane = divmod(index, len(CHAIN_LANES))
+        number = 101 + index
+        blocked_by = [number - len(CHAIN_LANES)] if step else []
+        if number == 122:
+            blocked_by.append(118)  # a link across two lanes
+        if number == 133:
+            blocked_by.append(90)
+        if number == 139:
+            blocked_by.append(91)
+        issues.append(chain_issue(
+            number, f"Step {step + 1} of the {CHAIN_LANES[lane][5:]} work", blocked_by,
+            lane=CHAIN_LANES[lane], done=step < 4 or number == 128, ready=number != 147))
+    issues += [chain_issue(159, "Move the settings to the new store", [160]),
+               chain_issue(160, "Remove the old settings store", [159])]
+    issues += [chain_issue(number, title, [], milestone=False)
+               for number, title in ((90, "Choose the payment provider"), (91, "Approve the data policy"))]
+    docs = [chain_issue(201, "Write the install guide", []), chain_issue(202, "Write the upgrade guide", [201])]
+    return [{"owner": "example-org", "repo": name, "available": True,
+             "milestones": [{"number": 9, "title": "Chain 1.0"}], "issues": rows}
+            for name, rows in (("chain-shop", issues), ("chain-docs", docs))]
+
+
+def seed_chain(s: Seeder, root: Path) -> None:
+    repo = make_repo(root, "chain-shop")
+    preset(s, CHAIN_TEAM, "Chain crew", "Deliver the chain of the shop.", autonomy=False, leader_slot=None)
+    slots(s, CHAIN_TEAM, [{"id": 16, "name": "E1 Builder", "role": "implementer", "provider": "claude-code",
+                           "color": "green"}], repo)
+    s.conn.execute("UPDATE agent_team_slots SET area_labels = ? WHERE id = 16", (json.dumps(CHAIN_LANES),))
+    scope(s, 5, CHAIN_TEAM, "example-org", "chain-shop", repo, enabled=False)
+    scope(s, 6, CHAIN_TEAM, "example-org", "chain-docs", make_repo(root, "chain-docs"), enabled=False)
+    item(s, 60, 5, "example-org", "chain-shop", 116, "Step 4 of the api work", "merged", pr=171)
+
+
+async def seed_chain_campaign() -> None:
+    from app.database import AsyncSessionLocal
+    from app.models.database import Campaign
+    from app.services.factory_audit_service import context_key_for
+
+    start = SEED_NOW - timedelta(days=2)
+    async with AsyncSessionLocal() as db:
+        lifetime = await context_key_for(db, "team", CHAIN_TEAM)
+        db.add(Campaign(id=2902, team_context_key=lifetime, preset_id=CHAIN_TEAM, selector="milestone:Chain 1.0",
+                        status="active", started_at=start, created_at=start))
+        await db.commit()
+
+
 def seed_campaign_backlogs(s: Seeder, root: Path) -> None:
     """Give the live duplicate-name team a backlog; keep Quiet team idle."""
     scope(s, 4, DUPLICATE_NAME_TEAM, "example-org", "retired-site",
@@ -441,6 +509,7 @@ def seed_campaign_backlogs(s: Seeder, root: Path) -> None:
                      "milestone": {"number": 7, "title": "Retired site 1.0"}}]},
         {"owner": "example-org", "repo": "sample-app", "available": False,
          "milestones": [{"number": 8, "title": "Sample app 2.0"}], "issues": []},
+        *chain_backlog(),
     ]}
     (root / "campaign-backlog.json").write_text(json.dumps(data))
 
@@ -816,9 +885,11 @@ def seed_all(s: Seeder, *, root: Path) -> None:
     asyncio.run(reconcile_lane_g_revision())
     asyncio.run(seed_history())
     delete_retired_team(s)
+    seed_chain(s, root)
     seed_campaign_backlogs(s, root)
     s.conn.commit()
     asyncio.run(seed_pace_campaign())
+    asyncio.run(seed_chain_campaign())
     if os.environ.get("E2E_NO_PANES") != "1":
         start_panes(root)
         bind_mail_sessions(s, root)
