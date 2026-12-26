@@ -364,7 +364,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_get_backlog_coordination",
-    "description": "Current Leader: read the assigned backlog, observations and request version.\n\n    Reconcile reviewed dependency/milestone gates and already-landed fixes even for\n    issues without a dispatch-ready label. While ON, this read returns a short-lived\n    snapshot_token for publishing a current assessment without another notification.\n    Read again immediately before reporting; keep the token private. OFF/HOLD reads\n    grant no publication challenge. This tool grants no implementation authority.\n    ",
+    "description": "Current Leader: read the assigned backlog, observations and request version.\n\n    Reconcile reviewed milestone gates and already-landed fixes even for\n    issues without a dispatch-ready label. While ON, this read returns a short-lived\n    snapshot_token for publishing a current assessment without another notification.\n    Read again immediately before reporting; keep the token private. OFF/HOLD reads\n    grant no publication challenge. This tool grants no implementation authority.\n    ",
     "inputSchema": {
       "properties": {
         "scope_id": {
@@ -774,7 +774,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_list_work_items",
-    "description": "Leader-only: list this team's GitHub dispatch work items with their\n    work_item_id and issue_number. Defaults to escalated items (pass status=\"\"\n    for all). Use at team start to resolve which escalated dependents are now\n    unblocked (per your dependency map) so you can call synth_city_retry_work_item\n    with the correct work_item_id.\n    ",
+    "description": "Leader-only: list this team's work items, their state and what they wait for.\n\n    Defaults to escalated items (pass status=\"\" for all). ``dependencies`` says\n    what holds an item, or that a stopped item can be retried.\n    ",
     "inputSchema": {
       "properties": {
         "status": {
@@ -1972,7 +1972,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_retry_work_item",
-    "description": "Leader-only: request re-dispatch of an ESCALATED GitHub work item whose\n    blockers are now resolved. Pass the work_item_id (from the blocker-merged\n    notification's escalated_items) and a short reason, e.g.\n    'prerequisite #816 merged'. Rejected (409) if the item is not escalated.\n    ",
+    "description": "Leader-only: request a new attempt of a stopped item after its cause is fixed.\n\n    Not for dependencies, unless the item's reason says that it can be retried.\n    Pass the work_item_id and a short reason. Rejected (409) if the item is not\n    escalated.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {

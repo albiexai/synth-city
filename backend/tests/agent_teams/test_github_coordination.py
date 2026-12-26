@@ -1,4 +1,5 @@
 """Isolated backlog coordination regressions; no GitHub or live panes."""
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,16 +12,21 @@ from sqlalchemy import func, select, update
 from app.config import settings
 from app.models.coordination import CoordinationAssessment, CoordinationPolicy
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubAttemptScopeRevision, GithubBacklogCoordination,
-    GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, MailTeamMember,
+    AgentTeamPreset, AgentTeamSlot, DependencyDisplayDecision, GithubApprovalRequest, GithubAttemptScopeRevision,
+    GithubBacklogCoordination,
+    GithubRepositoryName, GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, MailTeamMember,
     TeamGithubScope,
 )
 from app.services.agent_mail_service import agent_mail_service
+from app.services.dependency_projection import HIDDEN_TEXT
+from app.services.dependency_rules import to_json
 from app.services.github_coordination_service import (
     CoordinationError, external_hold_code, github_coordination_service as service, hold_code,
 )
 from app.services.github_dispatch_service import github_dispatch_service
+from app.services.issue_links_service import Blocker
 from tests.agent_teams.ready_round import dispatch_ready
+from tests.agent_teams.test_dependency_rules import OPEN, issue, judge
 from tests.agent_teams.test_github_verification_service import _database
 
 
@@ -656,6 +662,41 @@ async def test_daily_cap_does_not_block_signed_publication_or_hide_current_asses
     await service.reconcile(db, team.scope_id, team.client)
     assert (await service.summary(db, team.scope_id))["assessment_current"]
     assert await db.scalar(select(func.count()).select_from(MailMessage)) == 1
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_leader_read_says_what_an_issue_waits_for(db, team, monkeypatch):
+    """#7 is a held item and #8 has none. The Leader's team does not have the repository of one blocker."""
+    from app.database import get_db
+    from app.main import app
+    held = judge(Blocker("o/other", 8, 4321, "secret title", *OPEN), issue(OPEN))
+    team.item.dispatch_status, team.item.dependency_hold = "pending", to_json(replace(held, issue=("o/r", 7)))
+    db.add_all([GithubRepositoryName(name="o/r", repository_id=7, checked_at=held.observed_at), DependencyDisplayDecision(
+        scope_id=team.scope_id, issue_number=8, observed_at=held.observed_at,
+        evaluation={**to_json(replace(held, issue=("o/r", 8))), "base_ref": team.scope.base_ref})])
+    await db.commit()
+    await service.reconcile(db, team.scope_id, team.client)
+    monkeypatch.setattr("app.services.github_coordination_service.github_client", team.client)
+
+    async def fixture_db():
+        yield db
+    monkeypatch.setitem(app.dependency_overrides, get_db, fixture_db)
+
+    async def read():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
+            answer = await client.get(f"/api/v1/agent-teams/github-scopes/{team.scope_id}/coordination-request",
+                                      headers={"X-Synth-City-Session-Token": "fixture-session-token"})
+        assert answer.status_code == 200 and answer.json()["snapshot_token"], answer.text
+        assert not [word for word in ("o/other", "4321", "secret title", "dependency_hold") if word in answer.text]
+        return [seen.get("dependencies") for seen in answer.json()["observations"]]
+
+    for info in await read():
+        assert [(each["text"], each["hidden"]) for each in info["blockers"]] == [
+            (HIDDEN_TEXT, True), ("Waiting for #5", False)]
+    team.client.issues[8]["state"] = "closed"
+    assert [info is None for info in await read()] == [False, True]
+    assert "dependencies" not in str((await service.state(db, team.scope_id)).snapshot)  # it is for all readers
 
 
 @pytest.mark.invariant

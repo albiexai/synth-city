@@ -3641,11 +3641,6 @@ class GithubWorkItemResponse(BaseModel):
         return self
 
 
-class GithubWorkItemListResponse(BaseModel):
-    items: List[GithubWorkItemResponse] = Field(default_factory=list)
-    total: int | None = None
-
-
 class GithubWorkItemContinuationResponse(BaseModel):
     work_item_id: int
     issue_number: int

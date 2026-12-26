@@ -9,6 +9,7 @@ from app.api.v1.deps import (
     factory_read_visibility, operator_audit_actor, operator_write_context,
     require_mail_session, require_mail_session_or_operator, route_mail_session,
 )
+from app.api.v1.factory import _dependency_reader
 from app.database import get_db
 from app.models.coordination import CoordinationAssessment, CoordinationPolicy, OperatorActionContextPreparation, OwnerFollowupRequest
 from app.models.database import MailAgentSession
@@ -156,15 +157,18 @@ async def coordination_policy(scope_id: int, request: CoordinationPolicy, db: As
 
 @router.get("/github-scopes/{scope_id}/coordination-request")
 async def coordination_request(
-    scope_id: int, response: Response,
+    scope_id: int, request: Request, response: Response,
     principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db), visibility: tuple = Depends(factory_read_visibility),
 ):
     response.headers["Cache-Control"] = "no-store"
     try:
         if principal is not None:
             await service.require_leader(db, scope_id, principal)
-        return await service.request(db, scope_id, principal=principal)
+        result = await service.request(db, scope_id, principal=principal)
+        reader = await _dependency_reader(request, db, visibility)
+        result["observations"] = await service.with_dependencies(db, scope_id, result["observations"], reader)
+        return result
     except CoordinationError as error:
         raise conflict(error) from error
 
