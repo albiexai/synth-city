@@ -16,6 +16,7 @@ from app.services import factory_metrics_service as metrics
 from app.services.github_client import GithubClientResponseError, GithubCommitSnapshot, GithubPullFile, GithubTreeEntry
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_watcher_service import GithubWatcherService
+from tests.agent_teams.ready_round import ReadyClient
 from tests.factory.test_factory_audit_metrics import (  # noqa: F401  (fixtures and helpers of the audit tests)
     _a34_non_delivery, _install_marker, _seed_team, _seed_work, store,
 )
@@ -697,8 +698,8 @@ async def test_a_deleted_work_item_still_gets_its_facts(store):
 
 
 # 13
-class _PollClient(_Client):
-    async def list_issues_with_label(self, owner, repo, label):
+class _PollClient(ReadyClient, _Client):
+    async def labeled(self, label):
         return []
 
     async def list_repo_labels(self, owner, repo):
