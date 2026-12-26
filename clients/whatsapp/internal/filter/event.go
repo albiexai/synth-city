@@ -28,7 +28,12 @@ func FromEvent(e *events.Message) (Incoming, bool) {
 	}
 	return Incoming{ID: info.ID, Chat: chat.String(), Alt: alt.String(), Sent: info.Timestamp, FromMe: info.IsFromMe,
 		Replayed: e.SourceWebMsg != nil || e.UnavailableRequestID != "",
-		Content:  func() Content { return contentOf(e) }}, true
+		Content: func() Content {
+			c := contentOf(e)
+			// The library takes this wrapper off, and its text has no forwarded mark.
+			c.Forwarded = c.Forwarded || e.IsBotForwarded
+			return c
+		}}, true
 }
 
 // sentTo says that the message has no device-sent destination, or that the

@@ -80,7 +80,7 @@ func TestEventKinds(t *testing.T) {
 			Content{Kind: "text", Text: "hi", Forwarded: true}},
 		{&waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: str("link-ABCD2345"), ContextInfo: forward}},
 			Content{Kind: "image", Forwarded: true}},
-		{&waE2E.Message{AudioMessage: &waE2E.AudioMessage{PTT: &yes}}, Content{Kind: "voice"}},
+		{&waE2E.Message{AudioMessage: &waE2E.AudioMessage{PTT: &yes, ContextInfo: forward}}, Content{Kind: "voice", Forwarded: true}},
 		{&waE2E.Message{AudioMessage: &waE2E.AudioMessage{}}, Content{Kind: "other"}},
 		{&waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{Text: str("x")}}, Content{Kind: "reaction"}},
 		{&waE2E.Message{EncReactionMessage: &waE2E.EncReactionMessage{}}, Content{Kind: "reaction"}},
@@ -154,6 +154,7 @@ func TestBothIdFormsAreRead(t *testing.T) {
 		event     *events.Message
 		chat, alt string
 	}{{in, ownerLID, owner}, {out, meLID, me}} {
+		c.event.Info.Chat.Device = 7 // the chat is read without its device
 		m, ok := FromEvent(c.event)
 		if !ok || m.ID != "M1" || m.Chat != c.chat || m.Alt != c.alt || m.FromMe != c.event.Info.IsFromMe ||
 			!m.Sent.Equal(c.event.Info.Timestamp) {
@@ -184,12 +185,34 @@ func TestOwnMessageWithoutRecipient(t *testing.T) {
 	}
 	taken(t, peer, false)
 	taken(t, parsed(t, waBinary.Attrs{"from": jid(me)}), true)
-	for destination, want := range map[string]bool{me: true, meLID: true, other: false, "": false} {
+	for destination, want := range map[string]bool{me: true, meLID: true, "15550000001:7@s.whatsapp.net": true, "900000001:7@lid": true, other: false, "": false, "15550000001:x@s.whatsapp.net": false} {
 		e := event(me, true, &waE2E.Message{DeviceSentMessage: &waE2E.DeviceSentMessage{
 			DestinationJID: str(destination), Message: hello()}})
 		if destination != "" { // an empty one must not match an empty alternative
 			e.Info.RecipientAlt = jid(meLID)
 		}
 		taken(t, e, want)
+	}
+	// The library puts our own chat when the recipient is missing. It still
+	// reads the alternative, so both it and the destination can name a friend.
+	friend := parsed(t, waBinary.Attrs{"from": jid(me), "peer_recipient_lid": jid("900000003@lid")})
+	friend.Info.DeviceSentMeta = &types.DeviceSentMeta{DestinationJID: "900000003@lid"}
+	m, _ := FromEvent(friend)
+	dropped(t, filter(true), m, "other_chat")
+}
+
+func TestForwardedBotAnswerIsNotTyped(t *testing.T) {
+	raw := &waE2E.Message{BotForwardedMessage: &waE2E.FutureProofMessage{
+		Message: &waE2E.Message{Conversation: str("link-ABCD2345")}}}
+	m, _ := FromEvent(event(other, false, raw))
+	dropped(t, filter(false), m, "unlinked")
+	m, _ = FromEvent(event(owner, false, raw))
+	if !forwarded(t, filter(false), m).Event.Forwarded {
+		t.Error("a forwarded answer of a bot is not marked")
+	}
+	edit := event(owner, false, wrapped(hello()))
+	edit.IsBotForwarded = true
+	if !read(t, edit).Forwarded {
+		t.Error("an edit of a bot's forwarded answer is not marked")
 	}
 }
