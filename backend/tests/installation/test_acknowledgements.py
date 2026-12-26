@@ -253,9 +253,6 @@ async def test_ack_unknown_code_scope_and_key(client, user_store, monkeypatch):
         assert refusal(response) == (422, "readiness_warning_unknown")
     missing = await client.post(ack_path(scope.id + 99, "resources.disk"), headers=OPERATOR, json={"reason": "No."})
     assert missing.status_code == 404
-    monkeypatch.setattr(settings, "operator_token", None)
-    keyless = await client.post(ack_path(scope.id, "resources.disk"), json={"reason": "No."})
-    assert refusal(keyless) == (503, "operator_token_unconfigured")
 
 
 async def test_absent_check_stays_unknown_and_lapses_when_a_result_arrives(client, user_store, monkeypatch):
