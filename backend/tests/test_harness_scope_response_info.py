@@ -15,7 +15,7 @@ from app.config import settings
 from app.models.schemas import ActiveSessionsResponse, PlanListResponse, SessionProjectListResponse, UsageSummaryResponse
 from app.utils import path_utils
 
-from tests.test_harness_scope import AGENT, HEADER, client, homes  # noqa: F401  (fixtures)
+from tests.test_harness_scope import AGENT, HEADER, admin_client as client, homes, session_maker  # noqa: F401  (fixtures)
 from tests.test_harness_scope_data_routes import API, data, write_plan  # noqa: F401  (fixtures and builders)
 
 ROUTES = ["/sessions/projects", "/usage/summary", "/context/active", "/plans", "/plans?provider=codex-cli"]

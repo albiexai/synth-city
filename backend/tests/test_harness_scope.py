@@ -17,9 +17,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models.database  # noqa: F401
 from app.config import settings
-from app.database import Base, get_db
+from app.database import Base
 from app.main import app
 from app.utils import path_utils
+from tests.auth_clients import admin, anonymous, gated_app, member
 
 AGENT = "agentuser"
 HEADER = "X-Harness-Scope-User"
@@ -54,7 +55,6 @@ def _make_homes(tmp_path, monkeypatch):
     _populate(controller, "ctl")  # the controller has nothing: the page used to say "None yet"
     _populate(agent, "agt", skills=1, agents=2, commands=1, servers=3)
     monkeypatch.setenv("HOME", str(controller))
-    monkeypatch.setattr(settings, "operator_token", "")
     monkeypatch.setattr(
         path_utils.pwd, "getpwnam",
         lambda name: SimpleNamespace(pw_dir=str(agent)) if name == AGENT else (_ for _ in ()).throw(KeyError(name)),
@@ -68,22 +68,31 @@ def homes(tmp_path, monkeypatch):
 
 
 @pytest_asyncio.fixture
-async def client():
+async def session_maker():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-
-    async def _override():
-        async with maker() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c
-    app.dependency_overrides.clear()
+    yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def admin_client(session_maker):
+    """An admin: only an admin may read or change what is in a home."""
+    with gated_app(session_maker) as gated:
+        async with session_maker() as db, admin(gated, db) as caller:
+            yield caller
+
+
+client = admin_client  # who `client` is, here and where a test file imports it
+
+
+@pytest_asyncio.fixture
+async def member_client(session_maker):
+    """A member: the provider list is the one page here that every signed-in person may read."""
+    with gated_app(session_maker) as gated:
+        async with session_maker() as db, member(gated, db) as caller:
+            yield caller
 
 
 async def _counts(client, headers=None) -> dict:
@@ -308,9 +317,10 @@ async def test_the_oauth_token_goes_to_the_home_of_the_user_who_started_the_flow
     for headers in ({}, {HEADER: AGENT}, {HEADER: controller}):
         with fresh_oauth_flow() as homes:
             state = await _start(client, controller)
-            response = await client.get(
-                "/api/v1/mcp/auth/callback", params={"code": "c", "state": state}, headers=headers,
-            )
+            async with anonymous(app) as redirected:  # the identity provider sends the browser here with no sign-in
+                response = await redirected.get(
+                    "/api/v1/mcp/auth/callback", params={"code": "c", "state": state}, headers=headers,
+                )
             assert response.status_code == 200, response.text
             assert _credentials(homes.controller).exists()
             assert not _credentials(homes.agent).exists()
@@ -321,10 +331,11 @@ async def test_the_oauth_token_goes_to_the_home_of_the_user_who_started_the_flow
 async def test_a_flow_started_on_the_agent_page_writes_the_agent_home_even_from_a_controller_callback(oauth_flow, client):
     state = await _start(client, AGENT)
 
-    response = await client.get(
-        "/api/v1/mcp/auth/callback", params={"code": "c", "state": state},
-        headers={HEADER: path_utils.controller_user_name()},
-    )
+    async with anonymous(app) as redirected:
+        response = await redirected.get(
+            "/api/v1/mcp/auth/callback", params={"code": "c", "state": state},
+            headers={HEADER: path_utils.controller_user_name()},
+        )
 
     assert response.status_code == 200, response.text
     assert _credentials(oauth_flow.agent).exists() and not _credentials(oauth_flow.controller).exists()
@@ -333,7 +344,7 @@ async def test_a_flow_started_on_the_agent_page_writes_the_agent_home_even_from_
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_the_mcp_cache_is_kept_apart_per_user_home(homes, client, monkeypatch):
+async def test_the_mcp_cache_is_kept_apart_per_user_home(homes, client, session_maker, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", AGENT)
     controller = path_utils.controller_user_name()
     (homes.controller / ".claude.json").write_text(json.dumps({"mcpServers": {"same": {"command": "ctl-cmd"}}}))
@@ -341,8 +352,7 @@ async def test_the_mcp_cache_is_kept_apart_per_user_home(homes, client, monkeypa
     from app.services.mcp_service import MCPService
 
     service = MCPService()
-    engine_session = app.dependency_overrides[get_db]
-    async for db in engine_session():
+    async with session_maker() as db:
         token = path_utils.set_scope_home(homes.agent)
         try:
             await service.update_server_cache(
