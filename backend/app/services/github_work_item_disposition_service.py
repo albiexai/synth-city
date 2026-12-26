@@ -78,12 +78,11 @@ def disposition_condition(kind: str | None = None):
 def pending_dispatch_allowed():
     """No dependency holds the item. The links of one that has started stop nothing, but its mark does.
 
-    A mark whose issue could not be read has no result in the hold, so this looks for the mark itself. A mark that
-    no poll has judged yet holds too."""
+    A mark whose issue could not be read has no result in the hold, so this looks for the mark itself."""
     item = GithubWorkItem
-    return and_(item.milestone_replaced_at.is_(None), or_(
-        and_(item.dependency_hold.is_(None),
-             or_(item.dependency_checked_at.is_not(None), ~disposition_condition("waiting"))),
+    judged = or_(item.dependency_checked_at.is_not(None), ~disposition_condition("waiting"))  # else the mark holds
+    return and_(item.milestone_replaced_at.is_(None), judged, or_(
+        item.dependency_hold.is_(None),
         and_(item.first_brief_at.is_not(None), item.dependency_hold["mark_event_id"].as_integer().is_(None))))
 
 
