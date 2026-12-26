@@ -12,16 +12,28 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
-
-from app.models.database import AgentTeamPreset, FactoryAuditEvent, GithubWorkItem, MailAgentSession, MailExternalActor, TeamGithubScope
+from app.main import app
+from app.models.database import (
+    AgentTeamPreset, FactoryAuditEvent, GithubWorkItem, MailAgentSession, MailExternalActor, TeamDirector,
+    TeamGithubScope,
+)
+from app.models.schemas import MailExternalActorCreate
+from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services import github_issue_difficulty_service as difficulty_service
 from app.services.github_app_auth_service import github_app_auth_service
 from app.services.github_client import github_client
 from app.utils import peer_process
 from tests.agent_mail.test_api import _dispatch_approval_fixture, client  # noqa: F401
-from tests.agent_mail.test_external_api import _actor_token
+from tests.auth_clients import director, member
 
 pytestmark = pytest.mark.asyncio
+
+
+async def _supervisor_token(db, key):
+    """An outside Supervisor's own credential and actor id. No person is the caller of this set-up."""
+    created = await external_agent_mail_service.create_actor(
+        db, MailExternalActorCreate(actor_key=key, display_name="Supervisor"))
+    return created.token, created.actor.id
 
 
 @pytest_asyncio.fixture
@@ -72,13 +84,15 @@ async def difficulty_world(client, db, monkeypatch):
             raise AssertionError(f"Unexpected GitHub request {request.method} {path}")
         return httpx.Response(200, json=[{"name": name} for name in sorted(labels)])
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(github), base_url="https://api.github.com") as transport:
+    async with (httpx.AsyncClient(transport=httpx.MockTransport(github), base_url="https://api.github.com") as transport,
+                director(app, db, team.id) as person, member(app, db) as reader):
         monkeypatch.setattr(github_client, "_http", transport)
+        director_id = await db.scalar(select(TeamDirector.user_id).where(TeamDirector.preset_id == team.id))
         yield SimpleNamespace(
             item=item, scope=scope, team=team, leader=members[0], labels=labels, writes=writes, remote=remote,
             leader_headers={"X-Synth-City-Session-Token": tokens[0]},
             owner_headers={"X-Synth-City-Session-Token": tokens[1]},
-            director_headers={"X-Synth-City-Operator-Token": "test-director-key"},
+            director=person, director_reference=f"user:{director_id}", reader=reader,
             mail_path=f"/api/v1/agent-mail/work-items/{item.id}/difficulty",
             director_path=f"/api/v1/agent-teams/github-work-items/{item.id}/difficulty",
             supervisor_path=f"/api/v1/external/agent-mail/work-items/{item.id}/difficulty",
@@ -102,7 +116,7 @@ async def test_leader_write_is_audited_and_visible(client, db, difficulty_world)
     assert (await write(client, w.mail_path, w.leader_headers, "medium")).json() == expected
     assert w.labels == {"bug", "ready", "difficulty:medium"}
     assert w.writes == [("add", ["difficulty:medium"])]
-    detail = await client.get(f"/api/v1/factory/work-items/{w.item.id}")
+    detail = await w.reader.get(f"/api/v1/factory/work-items/{w.item.id}")
     assert detail.status_code == 200
     assert detail.json()["work_item"]["item"]["difficulty_provenance"] == expected
     events = (await db.scalars(select(FactoryAuditEvent).where(
@@ -117,16 +131,16 @@ async def test_privileged_override_wins_even_at_a_lower_tier(client, db, difficu
     w = difficulty_world
     assert (await write(client, w.mail_path, w.leader_headers, "high")).status_code == 200
     if source == "supervisor":
-        token, actor = await _actor_token(client, "difficulty-supervisor", "Supervisor")
-        headers = {"Authorization": f"Bearer {token}"}
+        token, actor_id = await _supervisor_token(db, "difficulty-supervisor")
+        caller, headers = client, {"Authorization": f"Bearer {token}"}
         assert (await write(client, w.supervisor_path, headers, "low")).status_code == 403
-        w.team.supervisor_actor_id = actor["id"]
+        w.team.supervisor_actor_id = actor_id
         await db.commit()
-        path, reference = w.supervisor_path, f"external_actor:{actor['id']}"
+        path, reference = w.supervisor_path, f"external_actor:{actor_id}"
     else:
-        path, headers, reference = w.director_path, w.director_headers, "shared-operator-credential"
-        assert (await write(client, path, {**headers, **w.leader_headers}, "low")).status_code == 403
-    override = await write(client, path, headers, "low")
+        caller, path, headers, reference = w.director, w.director_path, {}, w.director_reference
+        assert (await write(caller, path, w.leader_headers, "low")).status_code == 403
+    override = await write(caller, path, headers, "low")
     assert override.status_code == 200 and override.json() == {
         "difficulty": "low", "source": source, "actor_reference": reference,
     }
@@ -140,8 +154,8 @@ async def test_privileged_override_wins_even_at_a_lower_tier(client, db, difficu
 @pytest.mark.invariant
 async def test_supervisor_revocation_during_label_read_prevents_the_write(client, db, difficulty_world, monkeypatch):
     w = difficulty_world
-    token, actor = await _actor_token(client, "difficulty-revoked", "Supervisor")
-    w.team.supervisor_actor_id = actor["id"]
+    token, actor_id = await _supervisor_token(db, "difficulty-revoked")
+    w.team.supervisor_actor_id = actor_id
     await db.commit()
 
     read_labels = difficulty_service._read_labels
@@ -149,7 +163,7 @@ async def test_supervisor_revocation_during_label_read_prevents_the_write(client
     async def revoke_after_read(*args, **kwargs):
         labels = await read_labels(*args, **kwargs)
         async with async_sessionmaker(db.bind)() as writer:
-            await writer.execute(update(MailExternalActor).where(MailExternalActor.id == actor["id"]).values(
+            await writer.execute(update(MailExternalActor).where(MailExternalActor.id == actor_id).values(
                 revoked_at=datetime.utcnow(), revoked_by="shared-operator-credential",
             ))
             await writer.commit()
@@ -171,11 +185,11 @@ async def test_external_label_is_protected_without_claiming_an_author(client, db
     refused = await write(client, w.mail_path, w.leader_headers, "medium")
     assert refused.status_code == 409 and refused.json()["detail"] == "difficulty_override_protected"
     assert w.writes == []
-    detail = await client.get(f"/api/v1/factory/work-items/{w.item.id}")
+    detail = await w.reader.get(f"/api/v1/factory/work-items/{w.item.id}")
     assert detail.json()["work_item"]["item"]["difficulty_provenance"] == {
         "difficulty": "high", "source": "github", "actor_reference": None,
     }
-    assert (await write(client, w.director_path, w.director_headers, "low")).status_code == 200
+    assert (await write(w.director, w.director_path, {}, "low")).status_code == 200
     assert w.labels == {"bug", "ready", "difficulty:low"}
 
 
@@ -226,7 +240,7 @@ async def test_rejects_stale_leader_and_wrong_issue_before_github_access(client,
 
     w.item.issue_url = "https://github.com/o/different/issues/91"
     await db.commit()
-    refused = await write(client, w.director_path, w.director_headers, "low")
+    refused = await write(w.director, w.director_path, {}, "low")
     assert refused.status_code == 409 and refused.json()["detail"] == "difficulty_issue_mismatch"
     assert w.remote.authorization == []
 
@@ -396,7 +410,7 @@ async def test_failed_label_write_stays_uncertain_when_readback_matches(client, 
 async def test_override_keeps_existing_requested_label(client, difficulty_world):
     w = difficulty_world
     w.labels.update({"difficulty:low", "difficulty:high"})
-    result = await write(client, w.director_path, w.director_headers, "low")
+    result = await write(w.director, w.director_path, {}, "low")
     assert result.status_code == 200 and result.json()["difficulty"] == "low"
     assert w.writes == [("remove", "difficulty:high")]
     assert w.labels == {"bug", "ready", "difficulty:low"}

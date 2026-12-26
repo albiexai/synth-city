@@ -3,17 +3,18 @@
 Generic message and thread reads always redact lease tokens.
 External actor reads also redact lease tokens from bodies and payloads.
 """
-import httpx
 import pytest
 import pytest_asyncio
 
-from app.config import settings
-from app.database import get_db
 from app.main import app
-from app.models.schemas import MailMessageCreate
+from app.models.database import AgentTeamPreset
+from app.models.schemas import MailExternalActorCreate, MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
+from app.services.external_agent_mail_service import external_agent_mail_service
 
+from tests.agent_mail.conftest import app_client
 from tests.agent_mail.test_api import _member, _session_headers
+from tests.auth_clients import member
 
 LEASE = "1fad69cb13958580"
 SHA = "0b6274c9ced07978fb14976aa84d87e58a86ef28"
@@ -31,16 +32,9 @@ BODY = (
 
 
 @pytest_asyncio.fixture
-async def client(db, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "test-director-key")
-    async def _override():
-        yield db
-
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c
-    app.dependency_overrides.clear()
+async def client(db):
+    async with app_client(db) as http_client:
+        yield http_client
 
 
 async def _brief(db, owner):
@@ -54,13 +48,26 @@ async def _brief(db, owner):
     ))
 
 
+async def _bound_supervisor(db, owner, actor_key):
+    """With sign-in required, an outside tool sends only to a team that it supervises. Returns its bearer header."""
+    created = await external_agent_mail_service.create_actor(
+        db, MailExternalActorCreate(actor_key=actor_key, display_name="Supervisor"))
+    team = AgentTeamPreset(name=f"{actor_key} team", supervisor_actor_id=created.actor.id)
+    db.add(team)
+    await db.flush()
+    owner.team_preset_id = team.id
+    await db.commit()
+    return {"Authorization": f"Bearer {created.token}"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.invariant
 async def test_message_list_never_returns_a_lease_token(client, db):
     owner = await _member(db, "lease-owner", "lease-owner")
     await _brief(db, owner)
 
-    response = await client.get("/api/v1/agent-mail/messages", headers={"X-Synth-City-Operator-Token": "test-director-key"})
+    async with member(app, db) as person:
+        response = await person.get("/api/v1/agent-mail/messages")
 
     assert response.status_code == 200
     assert LEASE not in response.text
@@ -80,11 +87,12 @@ async def test_thread_read_never_returns_a_lease_token(client, db):
     owner = await _member(db, "lease-thread", "lease-thread")
     sent = await _brief(db, owner)
 
-    for query in ("", f"?member_id={owner.id}"):
-        response = await client.get(f"/api/v1/agent-mail/messages/{sent.id}/thread{query}", headers={"X-Synth-City-Operator-Token": "test-director-key"})
-        assert response.status_code == 200
-        assert LEASE not in response.text
-        assert 'lease_token="[redacted]"' in response.json()["root"]["body_markdown"]
+    async with member(app, db) as person:
+        for query in ("", f"?member_id={owner.id}"):
+            response = await person.get(f"/api/v1/agent-mail/messages/{sent.id}/thread{query}")
+            assert response.status_code == 200
+            assert LEASE not in response.text
+            assert 'lease_token="[redacted]"' in response.json()["root"]["body_markdown"]
 
 
 @pytest.mark.asyncio
@@ -104,12 +112,7 @@ async def test_owner_inbox_still_delivers_the_lease_token(client, db):
 @pytest.mark.invariant
 async def test_external_actor_thread_never_returns_a_lease_token(client, db):
     owner = await _member(db, "lease-external", "lease-external")
-    actor = await client.post(
-        "/api/v1/external/agent-mail/actors",
-        headers={"X-Synth-City-Operator-Token": "test-director-key"},
-        json={"actor_key": "lease-supervisor", "display_name": "Supervisor"},
-    )
-    bearer = {"Authorization": f"Bearer {actor.json()['token']}"}
+    bearer = await _bound_supervisor(db, owner, "lease-supervisor")
     sent = await client.post(
         "/api/v1/external/agent-mail/messages",
         headers=bearer,
@@ -128,12 +131,7 @@ async def test_external_actor_thread_never_returns_a_lease_token(client, db):
 @pytest.mark.invariant
 async def test_external_request_status_reads_never_return_a_lease_token(client, db):
     owner = await _member(db, "lease-request", "lease-request")
-    actor = await client.post(
-        "/api/v1/external/agent-mail/actors",
-        headers={"X-Synth-City-Operator-Token": "test-director-key"},
-        json={"actor_key": "lease-requester", "display_name": "Supervisor"},
-    )
-    bearer = {"Authorization": f"Bearer {actor.json()['token']}"}
+    bearer = await _bound_supervisor(db, owner, "lease-requester")
     sent = await client.post(
         "/api/v1/external/agent-mail/context-requests",
         headers=bearer,
