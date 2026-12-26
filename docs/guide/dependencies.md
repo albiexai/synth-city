@@ -8,7 +8,9 @@ any team. No setting is needed.
 On GitHub, open the issue that has to wait. In **Relationships**, choose **Mark as blocked by**.
 
 Label every prepared issue with the team's ready label from the start. In the repository settings of a team, this label is
-the **Dispatch label**. The factory starts each issue when its blockers are done. If two issues block each other, both stay held. Remove one of the two links.
+the **Dispatch label**. The factory starts each issue when its blockers are done. GitHub refuses a link
+that makes two issues block each other. A circle of three or more issues is possible: all of them stay held until you
+remove one of the links.
 
 ## Change the order
 
