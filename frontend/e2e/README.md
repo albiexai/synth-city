@@ -41,6 +41,8 @@ Only the test-instance campaign poll fills the campaign cache. Observations expi
 
 The live duplicate-name `Retired crew` has one not-started milestone issue. `Release crew` has an unavailable backlog. `Quiet team` keeps its idle state.
 
+`Chain crew` is for the chain view. Its repository `chain-shop` has 60 campaign issues in five lanes, one cycle, two outside blockers and one merged pull request. Its second repository, `chain-docs`, has two issues.
+
 ### Refusals
 
 The instance refuses to start (exit status 2) when:
