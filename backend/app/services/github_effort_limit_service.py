@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 # A single tick adds at most this much, so a missed monitor never books a long gap as work.
 MAX_TICK_SECONDS = 300
 _REASON_LIMIT = 500
+# #2623: idle states whose observation time is no earlier than the end of the owner's turn.
+_DATED_IDLE_REASONS = ("native_turn_completed", "native_turn_interrupted", "native_input_requested")
 # An extension serves the working attempt and its review corrections: a PR under review is "verifying" (#1059).
 _EXTENDABLE_STATUSES = ("dispatched", "verifying")
 _UNSET = object()
@@ -56,6 +58,24 @@ def _minutes_text(value) -> str:
     from app.services.request_preflight import _minutes_text as text
 
     return text(value)
+
+
+def _overrun_minutes(item, limit_minutes: int, extension_minutes: int) -> int:
+    """The whole used minutes past the limit and its extensions (#2623), counted as the views show them.
+
+    So an extension of N minutes after the limit shows exactly N minutes left.
+    """
+    used = (getattr(item, "effort_elapsed_seconds", None) or 0) // 60
+    return max(0, used - limit_minutes - extension_minutes)
+
+
+def approximate_minutes(item) -> tuple[int, int] | None:
+    """The ledger's whole minutes used and what is left of the limit and its extensions (#2623); approximate."""
+    limit = getattr(item, "effort_limit_minutes", None)
+    if limit is None:
+        return None
+    used = (getattr(item, "effort_elapsed_seconds", None) or 0) // 60
+    return used, max(0, limit + (item.effort_extension_minutes or 0) - used)
 
 
 def plan_split_suggestion(limit_minutes: int) -> str:
@@ -136,21 +156,25 @@ class GithubEffortLimitService:
     def effort_view(cls, item, scope) -> dict | None:
         """What an item's recorded estimate, limit and extension look like in a view, or ``None`` without a limit.
 
-        Plain numbers only: no ledger time, no nonce, no lease. ``extension_cap_minutes`` is the most the Leader may
-        add with the next extension: the per-step cap within the room left under the ceiling (#1101).
+        Plain numbers only: no nonce, no lease. The used and left minutes come from the ledger and are approximate.
+        ``extension_cap_minutes`` is the most the Leader may ask for next: the per-step cap within the room left under
+        the ceiling (#1101) after any overrun, which an extension adds as well (#2623).
         """
         limit = getattr(item, "effort_limit_minutes", None)
         if limit is None:
             return None
         extension = item.effort_extension_minutes or 0
         ceiling = getattr(scope, "max_item_effort_minutes", None)
+        used, left = approximate_minutes(item)
         return {
             "estimate_minutes": item.effort_estimate_minutes,
             "limit_minutes": limit,
             "extension_minutes": extension,
             "effective_limit_minutes": limit + extension,
             "ceiling_minutes": ceiling,
-            "extension_cap_minutes": cls.extension_cap_for(limit, ceiling, extension, scope=scope),
+            "extension_cap_minutes": cls.extension_cap_for(
+                limit, ceiling, extension + _overrun_minutes(item, limit, extension), scope=scope),
+            "approximate_used_minutes": used, "approximate_left_minutes": left,
         }
 
     # -- ledger -----------------------------------------------------------------------------------------------------
@@ -165,7 +189,17 @@ class GithubEffortLimitService:
                        GithubWorkItem.effort_last_tick_at.is_not(None), decision_waits.pending_effort_waits()))
         )).all()
         observations = None
-        if any(row.provider == "codex-cli" and row.dispatch_status not in TERMINAL_ITEMS for row in items):
+        observe = any(row.provider == "codex-cli" and row.dispatch_status not in TERMINAL_ITEMS for row in items)
+        for row in items:
+            if observe:
+                break
+            try:  # #2623: an owner of any harness is observed when a decision wait reaches the gap to be counted.
+                item = await db.get(GithubWorkItem, row.id, populate_existing=True)
+                observe = (item.dispatch_status == "dispatched" and item.effort_last_tick_at is not None
+                           and bool(await decision_waits.item_wait_intervals(db, item, since=item.effort_last_tick_at)))
+            except Exception as exc:
+                logger.warning("effort_wait_read_failed work_item_id=%s error_type=%s", row.id, type(exc).__name__)
+        if observe:
             try:
                 async with db.begin_nested():
                     observations = await activity.observe_poll_team(db, scope.preset_id, timeout=2, source="effort_ledger")
@@ -179,33 +213,76 @@ class GithubEffortLimitService:
             except Exception as exc:  # advisory accounting must never break the monitor
                 logger.warning("effort_ledger_tick_failed work_item_id=%s error_type=%s", row.id, type(exc).__name__)
 
-    async def _provider_blocked(self, db, item, observed, now):
-        lease = None
-        if item.dispatch_status not in TERMINAL_ITEMS:
-            lease = (await db.execute(
-                select(GithubWorkspace.leased_at, GithubWorkspace.leased_owner_pid, GithubWorkspace.leased_owner_proc_start)
-                .join(TeamGithubScope, TeamGithubScope.id == GithubWorkspace.scope_id)
-                .join(AgentTeamSlot, AgentTeamSlot.preset_id == TeamGithubScope.preset_id)
-                .where(GithubWorkspace.leased_item_id == item.id, GithubWorkspace.scope_id == item.scope_id,
-                       GithubWorkspace.enabled.is_(True), GithubWorkspace.lease_token.is_not(None),
-                       GithubWorkspace.leased_owner_pid.is_not(None),
-                       GithubWorkspace.leased_owner_proc_start.is_not(None),
-                       AgentTeamSlot.id == item.owner_slot_id, AgentTeamSlot.enabled.is_(True),
-                       AgentTeamSlot.provider == "codex-cli")
-            )).one_or_none()
+    async def _owner_lease(self, db, item):
+        """The attempt's leased workspace and owner harness, or ``None`` when the item holds no usable lease."""
+        if item.dispatch_status in TERMINAL_ITEMS:
+            return None
+        return (await db.execute(
+            select(GithubWorkspace.leased_at, GithubWorkspace.leased_owner_pid, GithubWorkspace.leased_owner_proc_start,
+                   AgentTeamSlot.provider)
+            .join(TeamGithubScope, TeamGithubScope.id == GithubWorkspace.scope_id)
+            .join(AgentTeamSlot, AgentTeamSlot.preset_id == TeamGithubScope.preset_id)
+            .where(GithubWorkspace.leased_item_id == item.id, GithubWorkspace.scope_id == item.scope_id,
+                   GithubWorkspace.enabled.is_(True), GithubWorkspace.lease_token.is_not(None),
+                   GithubWorkspace.leased_owner_pid.is_not(None),
+                   GithubWorkspace.leased_owner_proc_start.is_not(None),
+                   AgentTeamSlot.id == item.owner_slot_id, AgentTeamSlot.enabled.is_(True))
+        )).one_or_none()
 
-        blocked_at = recovered_at = None
-        if (lease and lease.leased_at and observed and observed.binding_identity
+    @staticmethod
+    def _observed_on_lease(item, lease, observed, now) -> datetime | None:
+        """The observation's time when it is of the leased pane during this attempt, else ``None``."""
+        if not (lease and lease.leased_at and observed and observed.binding_identity
                 and observed.observed_at and observed.observed_at.tzinfo):
-            when = observed.observed_at.astimezone(UTC).replace(tzinfo=None)
-            if (observed.pane_lifetime == (lease.leased_owner_pid, lease.leased_owner_proc_start)
-                    and lease.leased_at <= when <= now
-                    and (item.dispatched_at is None or item.dispatched_at <= when)):
-                if (observed.reason == activity.PROVIDER_USAGE_LIMIT
-                        and item.dispatch_status == "dispatched" and item.ack_received_at is not None):
-                    blocked_at = when
-                elif observed.state in ("working", "idle"):
-                    recovered_at = when
+            return None
+        when = observed.observed_at.astimezone(UTC).replace(tzinfo=None)
+        if (observed.pane_lifetime != (lease.leased_owner_pid, lease.leased_owner_proc_start)
+                or not lease.leased_at <= when <= now
+                or (item.dispatched_at is not None and item.dispatched_at > when)):
+            return None
+        return when
+
+    async def _waited_idle_seconds(self, db, item, observed, *, last: datetime, now: datetime) -> int:
+        """#2623: the seconds since ``last`` in a recorded decision wait with the owner proven not working.
+
+        The proof is the current observation of the leased pane. A turn that ended dates the idle time from that
+        end. A shown input prompt dates it from the start of its recorded episode; a cleared prompt proves nothing,
+        because its end is only the time it was seen gone. Anything else counts as work.
+        """
+        lease = await self._owner_lease(db, item)
+        when = self._observed_on_lease(item, lease, observed, now)
+        if when is None or observed.state != "idle":
+            return 0
+        waited = await decision_waits.item_wait_intervals(db, item, since=last)
+        if observed.reason in _DATED_IDLE_REASONS:
+            idle_from = when
+        elif observed.reason == "native_input_wait":
+            prompts = await decision_waits.open_input_wait_starts(db, item.owner_slot_id, since=lease.leased_at)
+            if not prompts:
+                return 0
+            idle_from = max(prompts)
+        else:
+            return 0
+        covered, total = max(last, idle_from), 0.0
+        for start, end in sorted(waited, key=lambda span: span[0]):
+            stop = min(end or now, now)
+            if stop > max(start, covered):
+                total += (stop - max(start, covered)).total_seconds()
+                covered = stop
+        return int(total)
+
+    async def _provider_blocked(self, db, item, observed, now):
+        lease = await self._owner_lease(db, item)
+        if lease is not None and lease.provider != "codex-cli":
+            lease = None
+        blocked_at = recovered_at = None
+        when = self._observed_on_lease(item, lease, observed, now)
+        if when is not None:
+            if (observed.reason == activity.PROVIDER_USAGE_LIMIT
+                    and item.dispatch_status == "dispatched" and item.ack_received_at is not None):
+                blocked_at = when
+            elif observed.state in ("working", "idle"):
+                recovered_at = when
         return await decision_waits.reconcile_provider_wait(
             db, item, lease_at=lease.leased_at if lease else None,
             blocked_at=blocked_at, recovered_at=recovered_at, now=now)
@@ -272,7 +349,8 @@ class GithubEffortLimitService:
                             result = "started"
                         else:
                             result = "counted"
-                            gap = max(0, min(int((now - last).total_seconds()), MAX_TICK_SECONDS))
+                            waited = await self._waited_idle_seconds(db, item, observed, last=last, now=now)
+                            gap = max(0, min(int((now - last).total_seconds()) - waited, MAX_TICK_SECONDS))
                         if not terminal or last is not None:
                             await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item.id).values(
                                 effort_elapsed_seconds=GithubWorkItem.effort_elapsed_seconds + gap,
@@ -475,7 +553,8 @@ class GithubEffortLimitService:
         """Grant one Leader extension step (#1101). A single guarded update decides; a loser changes nothing.
 
         The Leader may extend repeatedly: each step is within the per-step cap of the original limit, and the limit
-        plus every extension stays within the scope ceiling.
+        plus every extension stays within the scope ceiling. The step means that many more working minutes from now:
+        an overrun is added on top of it, within the same ceiling (#2623).
 
         The caller states the extension total it saw (#1100). A call whose total is no longer the recorded one is
         refused, so a replayed or concurrent call never grants twice.
@@ -531,12 +610,15 @@ class GithubEffortLimitService:
             await db.rollback()
             raise EffortLimitError("extension_exceeds_cap", status_code=400, message=(
                 f"One extension is at most {step_cap} minutes for a limit of {limit} minutes."))
+        # #2623: the asked minutes are working minutes from now, so time already booked past the limit is added.
+        overrun = _overrun_minutes(item, limit, used)
+        granted = overrun + minutes
         room = self.ceiling_room(limit, used, ceiling)
-        if room is not None and minutes > room:
+        if room is not None and granted > room:
             try:
                 # The refusal and the Supervisor's notice use the same writer and validated state.
                 if status in _EXTENDABLE_STATUSES and await self._add_ceiling_notice(
-                        db, item=item, scope=scope, requested=minutes, room=room, leader_member_id=leader_member_id):
+                        db, item=item, scope=scope, requested=granted, room=room, leader_member_id=leader_member_id):
                     await db.commit()
                 else:
                     await db.rollback()
@@ -545,7 +627,8 @@ class GithubEffortLimitService:
                 logger.exception("Could not record the effort ceiling notice for work item %s", work_item_id)
             raise EffortLimitError("extension_exceeds_ceiling", status_code=400, message=(
                 f"{room} minutes of room are left: the limit of {limit} minutes plus the extensions of {used} minutes "
-                f"may not pass the scope ceiling of {ceiling} minutes (max_item_effort_minutes)."))
+                f"may not pass the scope ceiling of {ceiling} minutes (max_item_effort_minutes). The step needs "
+                f"{granted} minutes: {minutes} asked and {overrun} already past the limit."))
         refusal, contact = await self._read_activity(db, item, scope, now)
         if refusal is not None:
             await db.rollback()
@@ -563,7 +646,7 @@ class GithubEffortLimitService:
             exists(select(GithubWorkspace.id).where(
                 GithubWorkspace.leased_item_id == work_item_id,
                 GithubWorkspace.lease_last_owner_contact_at == contact)),
-        ).values(effort_extension_minutes=expected + minutes, effort_extension_decided_at=now,
+        ).values(effort_extension_minutes=expected + granted, effort_extension_decided_at=now,
                  effort_extension_reason=reason)
             .execution_options(synchronize_session=False))
         if result.rowcount != 1:
@@ -579,8 +662,9 @@ class GithubEffortLimitService:
                 db, event_kind="effort_extension", source="github_effort_limit_service.extend", occurred_at=now,
                 actor=audit.derive_actor(actor_kind="member", member_id=leader_member_id),
                 action_outcome="granted", scope_id=scope_id, item_id=work_item_id,
-                sanitized_reason=(f"Extended by {minutes} minutes to an effective limit of {limit + expected + minutes}"
-                                  f" minutes. Reason: {reason[:150]} Evidence: {evidence}"))
+                sanitized_reason=(f"Extended by {minutes} minutes from now (plus {overrun} already past the limit) to "
+                                  f"an effective limit of {limit + expected + granted} minutes. "
+                                  f"Reason: {reason[:150]} Evidence: {evidence}"))
             await self._record_effort_waits(db, work_item_id, now=now, extended_by=leader_member_id,
                                             extended_from=expected)
         except Exception:

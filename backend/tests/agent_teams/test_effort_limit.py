@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -20,8 +21,8 @@ from app.api.v1.agent_teams import report_dispatch_status
 from app.config import settings
 from app.database import Base
 from app.models.database import (
-    AgentTeamLaunch, AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubOwnerObservationPause,
-    GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, TeamGithubScope,
+    AgentTeamLaunch, AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubApprovalRequest,
+    GithubOwnerObservationPause, GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, TeamGithubScope,
 )
 from app.models.schemas import DispatchStatusReport, MailApprovalRequestCreate
 from app.services import agent_activity_service as activity
@@ -361,6 +362,7 @@ async def test_an_approved_plan_without_an_estimate_uses_the_ceiling_at_decision
         assert service.effort_view(item, await db.get(TeamGithubScope, fx.scope_id, populate_existing=True)) == {
             "estimate_minutes": None, "limit_minutes": 15, "extension_minutes": 0,
             "effective_limit_minutes": 15, "ceiling_minutes": 15, "extension_cap_minutes": 0,
+            "approximate_used_minutes": 0, "approximate_left_minutes": 15,
         }
 
     assert await _code(_extend(fx, 1)) == "extension_exceeds_ceiling"
@@ -1656,3 +1658,216 @@ def test_the_charter_line_says_the_leader_extends_within_the_ceiling():
     text = policy_guidance(scope_policy(SimpleNamespace(delivery_policy=None)), None)
     assert "the Leader extends within the scope ceiling; beyond it, the Supervisor decides" in text
     assert "Ask the operator at the limit" not in text
+
+
+# --- #2623: decision waits, the extension after the limit ----------------------------------------------------------
+
+
+class _Clock(datetime):
+    at = T0
+
+    @classmethod
+    def utcnow(cls):
+        return cls.at
+
+
+def _turn_ended(at, *, pid=1001, state="idle", reason="native_turn_completed"):
+    return _codex_evidence(at, state, reason, pid=pid)
+
+
+async def _waiting_item(fx, limit=60):
+    await _limited(fx, limit=limit, dispatched_at=T0 - timedelta(minutes=30))
+    await _bind_codex_lease(fx, T0 - timedelta(minutes=30))
+
+
+async def _open_wait(fx, monkeypatch, kind, at, until=None):
+    """Record one wait of ``kind`` through its real writer, open from ``at`` and ended at ``until`` if given."""
+    monkeypatch.setattr(waits, "datetime", _Clock)
+    async with fx.maker() as db:
+        item = await _item(fx, db)
+        if kind == "request":
+            request = GithubApprovalRequest(
+                work_item_id=fx.item_id, request_kind="continuation", owner_member_id=fx.owner,
+                leader_member_id=fx.leader, dispatch_nonce=fx.nonce, approval_round=1, status="pending",
+                created_at=at, request_fingerprint="test")
+            db.add(request)
+            await waits.record_wait_started(db, request, source="test")
+            end = partial(waits.record_wait_ended, db, [request.id], outcome="approved", source="test", ended_at=until)
+        elif kind in ("mail", "ceiling", "effort"):
+            message = MailMessage(kind="context_request", sender_type="member", sender_member_id=fx.owner,
+                                  recipient_member_id=fx.leader, audience_type="member", audience_id=str(fx.leader),
+                                  body_markdown="Which of the two?", request_status="pending", created_at=at,
+                                  delivery_key=f"test-wait:{kind}", payload={})
+            db.add(message)
+            await db.flush()
+            if kind == "mail":
+                await waits.record_mail_wait_started(db, message, source="test")
+                end = partial(waits.record_mail_wait_ended, db, message.id, outcome="answered", source="test")
+            elif kind == "ceiling":
+                await waits.record_ceiling_wait_started(db, message, item_id=fx.item_id,
+                                                        leader_member_id=fx.leader, source="test")
+                end = partial(waits.record_ceiling_wait_ended, db, item_id=fx.item_id, outcome="ceiling_raised",
+                              ended_at=until, source="test")
+            else:
+                await waits.record_effort_wait_started(db, item_id=fx.item_id, notice_id=message.id,
+                                                       noticed_at=at, owner_member_id=fx.owner,
+                                                       leader_member_id=fx.leader, source="test")
+                end = partial(waits.record_effort_wait_ended, db, item_id=fx.item_id, outcome="extended",
+                              ended_at=until, source="test")
+        else:
+            await waits.record_input_wait_started(
+                db, preset_id=(await db.get(TeamGithubScope, item.scope_id)).preset_id,
+                slot_id=fx.owner_slot, binding_id=7, started_at=at, reason="question", owner_member_id=fx.owner,
+                awaited_member_id=fx.leader, awaited_actor_id=None, source="test")
+            end = partial(waits.record_input_wait_ended, db, binding_id=7, started_at=at, outcome="cleared",
+                          ended_at=until, source="test")
+        if until is not None:
+            _Clock.at = until
+            await end()
+        await db.commit()
+
+
+async def _booked(fx, ticks):
+    """Tick at each ``(minute, observation)`` and return the seconds the ledger holds."""
+    for minute, observed in ticks:
+        await _tick(fx, T0 + timedelta(minutes=minute), observed=observed)
+    async with fx.maker() as db:
+        return (await _item(fx, db)).effort_elapsed_seconds
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["request", "effort", "ceiling", "mail"])
+async def test_an_open_decision_wait_is_not_counted_while_the_owner_is_idle(fx, monkeypatch, kind):
+    await _waiting_item(fx)
+    await _tick(fx, T0)
+    await _open_wait(fx, monkeypatch, kind, T0 + timedelta(minutes=1))
+    idle = _turn_ended(T0 + timedelta(minutes=1))
+    # One working minute before the wait; nothing after it, over two ticks.
+    assert await _booked(fx, [(3, idle), (6, idle)]) == 60
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_wait_with_a_working_or_unproven_owner_still_counts(fx, monkeypatch):
+    await _waiting_item(fx)
+    await _tick(fx, T0)
+    await _open_wait(fx, monkeypatch, "request", T0)
+    at = T0 + timedelta(minutes=1)
+    ticks = [
+        (1, _turn_ended(at, state="working", reason="native_progress")),
+        (2, _turn_ended(at, state="unknown", reason="native_turn_interrupted")),  # some harnesses end unsure
+        (3, _turn_ended(at, state="stopped", reason="process_stopped")),
+        (4, _turn_ended(at, pid=2002)),  # idle, on a pane that does not hold the lease
+        (5, _turn_ended(T0 - timedelta(hours=1))),  # a turn end from before the lease
+        (6, None),
+    ]
+    assert await _booked(fx, ticks) == 6 * 60
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_wait_that_ends_between_two_ticks_counts_the_time_the_owner_worked(fx, monkeypatch):
+    await _waiting_item(fx)
+    await _tick(fx, T0)
+    await _open_wait(fx, monkeypatch, "request", T0 + timedelta(minutes=1), T0 + timedelta(minutes=3))
+    working = _turn_ended(T0 + timedelta(minutes=4), state="working", reason="native_progress")
+    assert await _booked(fx, [(4, working)]) == 4 * 60
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("idle_from, booked", [(0, 2 * 60), (2, 3 * 60), (3, 4 * 60)])
+async def test_a_finished_wait_is_left_out_only_where_the_owner_was_idle(fx, monkeypatch, idle_from, booked):
+    """A wait from minute 1 to minute 3, seen at minute 4 with the owner idle since ``idle_from``."""
+    await _waiting_item(fx)
+    await _tick(fx, T0)
+    await _open_wait(fx, monkeypatch, "mail", T0 + timedelta(minutes=1), T0 + timedelta(minutes=3))
+    assert await _booked(fx, [(4, _turn_ended(T0 + timedelta(minutes=idle_from)))]) == booked
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_overlapping_waits_are_left_out_once_and_a_long_gap_stays_capped(fx, monkeypatch):
+    await _waiting_item(fx)
+    await _tick(fx, T0)
+    await _open_wait(fx, monkeypatch, "request", T0 + timedelta(minutes=1), T0 + timedelta(minutes=3))
+    await _open_wait(fx, monkeypatch, "mail", T0 + timedelta(minutes=2), T0 + timedelta(minutes=4))
+    idle = _turn_ended(T0)
+    assert await _booked(fx, [(5, idle)]) == 2 * 60
+    assert await _booked(fx, [(65, idle)]) == 2 * 60 + 300
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_an_input_prompt_is_left_out_only_while_it_is_still_shown(fx, monkeypatch):
+    await _waiting_item(fx)
+    await _tick(fx, T0)
+
+    def shown(minute):
+        return _codex_evidence(T0 + timedelta(minutes=minute), "idle", "native_input_wait")
+
+    await _open_wait(fx, monkeypatch, "input", T0 + timedelta(minutes=1))
+    assert await _booked(fx, [(3, shown(3)), (5, shown(5))]) == 60
+    # The prompt is gone at the next observation: when it was cleared is unknown, so the whole gap counts.
+    async with fx.maker() as db:
+        _Clock.at = T0 + timedelta(minutes=8)
+        await waits.record_input_wait_ended(db, binding_id=7, started_at=T0 + timedelta(minutes=1),
+                                            outcome="cleared", ended_at=_Clock.at, source="test")
+        await db.commit()
+    working = _turn_ended(T0 + timedelta(minutes=8), state="working", reason="native_progress")
+    assert await _booked(fx, [(8, working)]) == 60 + 3 * 60
+
+
+@pytest.mark.asyncio
+async def test_the_monitor_observes_an_owner_of_any_harness_when_a_wait_reaches_the_gap(fx, monkeypatch):
+    await _waiting_item(fx)
+    async with fx.maker() as db:
+        await db.execute(update(AgentTeamSlot).where(AgentTeamSlot.id == fx.owner_slot)
+                         .values(provider="claude-code"))
+        await db.commit()
+    calls = []
+
+    async def observe(db, preset_id, **_kwargs):
+        calls.append(preset_id)
+        return {fx.owner_slot: _turn_ended(T0)}
+
+    monkeypatch.setattr(activity, "observe_poll_team", observe)
+
+    async def poll(minute):
+        async with fx.maker() as db:
+            await service.tick_scope(db, await db.get(TeamGithubScope, fx.scope_id),
+                                     now=T0 + timedelta(minutes=minute))
+
+    await poll(0)
+    await poll(1)
+    assert calls == []  # no wait, nothing to prove
+    await _open_wait(fx, monkeypatch, "request", T0 + timedelta(minutes=1))
+    await poll(2)
+    assert len(calls) == 1
+    async with fx.maker() as db:
+        assert (await _item(fx, db)).effort_elapsed_seconds == 60
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_an_extension_after_the_limit_passed_gives_the_asked_minutes_from_now(fx):
+    await _limited(fx, limit=60, effort_elapsed_seconds=70 * 60)
+    await _scope_ceiling(fx, 85)
+    result = await _extend(fx, 15)
+    # Ten minutes over, plus the fifteen asked for: fifteen are left, and the step cap bounds only the asked ones.
+    assert result["extension_minutes"] == 25 and result["effective_limit_minutes"] == 85
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_an_overrun_that_leaves_no_room_under_the_ceiling_refuses_the_extension(fx):
+    await _limited(fx, limit=60, effort_elapsed_seconds=70 * 60)
+    await _scope_ceiling(fx, 84)
+    async with fx.maker() as db:
+        view = service.effort_view(await _item(fx, db), await db.get(TeamGithubScope, fx.scope_id))
+    assert view["extension_cap_minutes"] == 14
+    assert await _code(_extend(fx, 15)) == "extension_exceeds_ceiling"
+    async with fx.maker() as db:
+        assert (await _item(fx, db)).effort_extension_minutes == 0
+    assert (await _extend(fx, 14))["effective_limit_minutes"] == 84

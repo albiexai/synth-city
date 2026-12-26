@@ -4158,6 +4158,30 @@
               "title": "Approval Round Count",
               "type": "integer"
             },
+            "approximate_effort_left_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Approximate Effort Left Minutes"
+            },
+            "approximate_effort_used_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Approximate Effort Used Minutes"
+            },
             "attempt_phase": {
               "title": "Attempt Phase",
               "type": "string"
@@ -5907,6 +5931,30 @@
             "approval_round_count": {
               "title": "Approval Round Count",
               "type": "integer"
+            },
+            "approximate_effort_left_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Approximate Effort Left Minutes"
+            },
+            "approximate_effort_used_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Approximate Effort Used Minutes"
             },
             "attempt_phase": {
               "title": "Attempt Phase",
