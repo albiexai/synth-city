@@ -6,7 +6,7 @@ its mark and its scope are those that the round read, and only when no later rou
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal
 
@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.services import github_coordination_service
 from app.services.dependency_projection import project, reader_for
-from app.services.dependency_rules import Evaluation, to_json
+from app.services.dependency_rules import BaseTarget, Evaluation, to_json
 from app.services.github_dispatch_service import (
     _ATTEMPT_MARKERS, WORKSPACE_NOT_RELEASED, _identity_value_clause, _item_identity_clause, refused_workspace_is_kept,
 )
@@ -113,6 +113,13 @@ async def store_decision(
              ).execution_options(synchronize_session=False))
     await db.commit()
     return result.rowcount == 1
+
+
+def unjudged(scope: TeamGithubScope, evaluation: Evaluation) -> Evaluation:
+    """For the branch that the scope has now. What was found out about another one says nothing about it."""
+    return replace(
+        evaluation, target=BaseTarget(f"{scope.repo_owner}/{scope.repo_name}", None, scope.base_ref, None),
+        links=replace(evaluation.links, status="unread", complete=False, blockers=(), read_at=None), results=())
 
 
 async def hold_unstarted(

@@ -14,9 +14,9 @@ from app.services.campaign_progress_service import IssueKey
 from app.services.campaign_record_service import milestone_title
 from app.services.dependency_facts import ProofRound, RequestRoom, load_facts, prove, read_target
 from app.services.dependency_hold_service import (
-    WaitingItem, _as_read, hold_unstarted, load_waiting, release_held, store_decision,
+    WaitingItem, _as_read, hold_text, hold_unstarted, load_waiting, release_held, store_decision, unjudged,
 )
-from app.services.dependency_rules import BaseTarget, Evaluation, evaluate
+from app.services.dependency_rules import BaseTarget, Evaluation, evaluate, to_json
 from app.services.github_client import GithubClient, GithubClientResponseError
 from app.services.github_dispatch_difficulty import difficulty_from_labels, tier_allows_difficulty
 from app.services.github_rate_limit_service import GithubRateLimited, github_rate_limit_service
@@ -346,8 +346,14 @@ async def refuse_assignment(
     if evaluation and evaluation.hold and await hold_unstarted(
             db, scope, item, evaluation, source=source, mark=mark):
         return True
+    kept = None
+    if source == "workspace":  # the scope has changed, and the workspace can still stay reserved
+        unknown = unjudged(scope, evaluation)
+        text = await hold_text(db, unknown)
+        kept = dict(dependency_hold={**to_json(unknown), "source": source, "status_note": text},
+                    dependency_checked_at=evaluation.observed_at, attention_disposition=mark)
     return await release_unstarted(  # without a hold, or when a later round has decided
-        db, scope, item.reservation, then=dict(
+        db, scope, item.reservation, if_kept=kept, then=dict(
             dispatch_status="pending", pending_reason=None, status_note=None,
             attention_disposition=mark if source == "workspace" else GithubWorkItem.attention_disposition))
 
