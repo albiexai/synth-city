@@ -24,9 +24,6 @@ def ready_issue(owner, repo, issue):
 class ReadyClient:
     """The requests of the gate, for a fake GitHub with ``labeled(label)`` and ``get_issues_by_number``."""
 
-    async def list_issues_with_label(self, _owner, _repo, label):  # until the switch (#3174)
-        return await self.labeled(label)
-
     async def list_ready_issues(self, owner, repo, label):
         return [ready_issue(owner, repo, issue) for issue in await self.labeled(label)]
 

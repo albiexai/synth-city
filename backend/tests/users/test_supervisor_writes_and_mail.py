@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -21,7 +20,6 @@ from app.models.database import (
 from app.services import factory_audit_service as audit
 from app.services import github_accepted_delivery_service as delivery
 from app.services import github_issue_difficulty_service as difficulty
-from app.services import github_work_item_disposition_service as dispositions
 from app.services import supervisor_caller as caller, supervisor_ownership
 from app.services.agent_mail_service import agent_mail_service
 from app.services.external_agent_mail_service import external_agent_mail_service
@@ -473,17 +471,9 @@ async def _new_mark(client):
         "kind": "waiting", "dependency_issue_number": 2, "reason": "Fixture."})
 
 
-async def test_new_mark_on_unstarted_item_explains_the_link(client, teams, monkeypatch):
-    monkeypatch.setattr(dispositions, "record_disposition", partial(dispositions.record_disposition, links_hold=True))
+async def test_new_mark_on_unstarted_item_explains_the_link(client, teams):
     response = await _new_mark(client)
     assert response.status_code == 409 and response.json()["detail"] == {
         "code": "use_blocked_by_link",
         "message": "This item has not started. Open issue #1 on GitHub and add 'blocked by #2'. "
                    "The factory holds it until #2 is delivered."}
-
-
-async def test_without_a_gate_a_new_mark_is_still_accepted(client, teams):
-    """Links hold nothing before DP-D17."""
-    response = await _new_mark(client)
-    assert response.status_code == 200, response.text
-    assert response.json()["display_state"] == {"kind": "waiting", "dependency_issue_number": 2}
