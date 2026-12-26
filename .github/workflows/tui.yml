@@ -5,6 +5,7 @@ on:
     paths:
       - 'clients/synth/**'
       - 'backend/tests/factory/fixtures/**'
+      - 'backend/tests/fixtures/v47_wire/**'
       - '.github/workflows/tui.yml'
   push:
     paths:
