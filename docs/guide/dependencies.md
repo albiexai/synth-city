@@ -162,7 +162,7 @@ their links again, for every configured repository. It does not rely on what the
 | An item whose work has started, that waits again with an old **waiting** mark. v4.6.1 takes the marked issue for done. | `mark` | Clear the mark, but only if the work can start safely. Or bring the merge into the branch. Otherwise keep dispatch paused after going back. |
 | Work under way, or a start without a result | `under_way` | Let it finish, or stop it. |
 
-A stopped item needs nothing. If someone asked for its retry, and it never started, it is listed like a waiting one.
+A stopped item needs nothing, with one exception. If someone asked for its retry and its work never started, v4.6.1 can queue it again and ignores its links. So the check lists it as `held` while a blocker holds its issue.
 
 `--withdraw` is the only option that writes. It first withdraws the items of kind `withdraw`, and those of kind
 `prepared` whose ready label is gone. It does so only in a repository that is off or whose team is paused. Then the check
