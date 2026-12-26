@@ -10,55 +10,79 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.api.v1 import agent_mail as agent_mail_routes
 from app.config import settings
-from app.database import get_db
 from app.main import app
-from app.models.database import GithubWorkItem, MailAgentSession, TeamGithubScope
+from app.models.database import AgentPaneBinding, GithubWorkItem, MailAgentSession, TeamGithubScope
 from app.models.schemas import MailAgentRegisterRequest, TeamGithubScopeCreate
+from app.services.agent_bridge import terminal_access
 from app.services.agent_mail_service import agent_mail_service
 from app.utils import peer_process
+from app.utils.peer_process import PeerPane
 from tests.agent_mail.conftest import db  # noqa: F401
-from tests.agent_mail.test_capability_tokens import (
-    _slot_session, client, slot, team_slots,  # noqa: F401
-)
+from tests.agent_mail.test_capability_tokens import _slot_session, slot, team_slots  # noqa: F401
+from tests.auth_clients import EMERGENCY_KEY, admin, anonymous, emergency_key, gated_app
 from tests.upgrade.conftest import v31_install  # noqa: F401
 from tests.upgrade.v31_fixture import SemanticSnapshot, copy_database_set
+
+
+@pytest_asyncio.fixture
+async def client(db):  # noqa: F811
+    """Nobody: these tests are about the headers, so each request shows its own credential."""
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as gated:
+        async with anonymous(gated) as caller:
+            yield caller
+
+
+def _call_from_the_pane(monkeypatch):
+    """Every request comes from the pane that `_bind_the_pane` gives to a slot. An agent's Mail needs both (SI-A18)."""
+    monkeypatch.setattr(agent_mail_routes, 'resolve_request_pane', lambda _: PeerPane(3000, '111', 'team:0.1', peer_pid=3001))
+    monkeypatch.setattr(peer_process, 'pane_is_alive', lambda *_: True)
+
+
+async def _bind_the_pane(db, slot):
+    db.add(AgentPaneBinding(pane_pid=3000, pane_proc_start='111', slot_id=slot.id, preset_id=slot.preset_id))
+    await db.commit()
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['operator', 'session'])
 async def test_t_h1_live_new_header_works_and_old_header_is_refused(client, db, slot, monkeypatch, kind):
-    monkeypatch.setattr(settings, 'operator_token', 'synthetic-operator')
     monkeypatch.setattr(settings, 'mail_capability_tokens_required', True)
     monkeypatch.setattr(peer_process, 'pane_is_alive', lambda *_: True)
+    await _bind_the_pane(db, slot)
     session = await _slot_session(db, slot, 'synthetic-session')
     assert session.closed_at is None and session.mailbox_status == 'connected'
     assert session.bound_pane_pid is not None and session.bound_pane_proc_start is not None
-    value = f'synthetic-{kind}'
+    value = EMERGENCY_KEY if kind == 'operator' else 'synthetic-session'
     suffix = kind.title() + '-Token'
     # A live session reads its inbox; operator access uses a protected team read.
     endpoint = '/api/v1/agent-mail/agent/inbox' if kind == 'session' else '/api/v1/agent-mail/team?sync=false'
-    good = await client.get(endpoint, headers={f'X-Synth-City-{suffix}': value})
-    assert good.status_code == 200
-    refused = await client.get(endpoint, headers={f'X-Deck-{suffix}': value})
-    assert refused.status_code == 401
+    async with emergency_key(app):
+        good = await client.get(endpoint, headers={f'X-Synth-City-{suffix}': value})
+        assert good.status_code == 200
+        refused = await client.get(endpoint, headers={f'X-Deck-{suffix}': value})
+        assert refused.status_code == 401
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_t_h1_terminal_header_is_paired_and_has_no_old_alias(client, monkeypatch):
-    monkeypatch.setattr(settings, 'operator_token', 'synthetic-operator')
-    granted = await client.get('/api/v1/agent-bridge/token', params={'target': 'fixture:0.0', 'purpose': 'attachment'})
+async def test_t_h1_terminal_header_is_paired_and_has_no_old_alias(client, db, monkeypatch):
+    monkeypatch.setattr(terminal_access, '_resolve_legacy_session', lambda _: 'fixture')  # an ordinary pane, no tmux
+    ticket = {'target': 'fixture:0.0', 'purpose': 'attachment'}
+    async with admin(app, db) as person:
+        granted = await person.get('/api/v1/agent-bridge/token', params=ticket)
+        another = await person.get('/api/v1/agent-bridge/token', params=ticket)
     assert granted.status_code == 200
     token = granted.json()['token']
     endpoint = '/api/v1/agent-bridge/sessions/fixture:0.0/attachments'
     good = await client.get(endpoint, headers={'X-Synth-City-Terminal-Token': token})
     assert good.status_code == 200
-    another = await client.get('/api/v1/agent-bridge/token', params={'target': 'fixture:0.0', 'purpose': 'attachment'})
     fresh_token = another.json()['token']
     refused = await client.get(endpoint, headers={'X-Claude-Deck-Terminal-Token': fresh_token})
     assert refused.status_code == 401
@@ -71,6 +95,7 @@ async def test_t_h1_terminal_header_is_paired_and_has_no_old_alias(client, monke
 async def test_t_h2_matching_hash_never_revives_an_ineligible_session(client, db, slot, monkeypatch, state):
     monkeypatch.setattr(settings, 'mail_capability_tokens_required', True)
     monkeypatch.setattr(peer_process, 'pane_is_alive', lambda *_: state != 'stale-pane')
+    await _bind_the_pane(db, slot)
     session = await _slot_session(db, slot, 'synthetic-old')
     if state == 'closed':
         session.closed_at = datetime.utcnow()
@@ -89,11 +114,15 @@ async def test_t_h2_matching_hash_never_revives_an_ineligible_session(client, db
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_t_h2_stop_then_fresh_registration_gets_new_row_key_and_token(client, db, tmp_path, monkeypatch):
+async def test_t_h2_stop_then_fresh_registration_gets_new_row_key_and_token(client, db, slot, monkeypatch):
+    _call_from_the_pane(monkeypatch)
+    await _bind_the_pane(db, slot)
     monkeypatch.setattr(settings, 'mail_capability_tokens_required', True)
     monkeypatch.setattr(agent_mail_service, 'auto_nudge_members', AsyncMock(return_value=[]))
-    request = MailAgentRegisterRequest(source='mcp', provider='pi-cli', cwd=str(tmp_path), session_key='synthetic-before-stop')
-    member, previous = await agent_mail_service.register_session(db, request)
+    request = MailAgentRegisterRequest(source='mcp', provider='codex-cli', cwd=slot.repo_path, session_key='synthetic-before-stop',
+                                       team_slot_id=slot.id, team_preset_id=slot.preset_id)
+    member, previous = await agent_mail_service.register_session(
+        db, request, pane=agent_mail_routes.resolve_request_pane(None))
     token = await agent_mail_service.ensure_capability_token(db, previous)
     old_id, old_hash = previous.id, previous.capability_token_hash
     stopped = await client.post('/api/v1/agent-mail/agent/close', headers={'X-Synth-City-Session-Token': token})
@@ -185,15 +214,33 @@ async def test_t_h2_pinned_v31_stop_then_current_fresh_session_preserves_history
     script = '''
 import asyncio, json
 import httpx
+from app.api.v1 import agent_mail as routes
 from app.main import app
-from app.database import init_db
+from app.database import AsyncSessionLocal, init_db
+from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot
 from app.services.agent_mail_service import agent_mail_service
+from app.utils import peer_process
+from app.utils.repo_utils import derive_repo_identity
 from unittest.mock import AsyncMock
 async def main():
     await init_db()
     agent_mail_service.auto_nudge_members = AsyncMock(return_value=[])
+    peer_process.pane_is_alive = lambda *_: True
+    routes.resolve_request_pane = lambda _: peer_process.PeerPane(3000, '111', 'team:0.1', peer_pid=3001)
+    async with AsyncSessionLocal() as db:
+        team = AgentTeamPreset(name='C3 team')
+        db.add(team)
+        await db.flush()
+        repo = derive_repo_identity(__import__('sys').argv[1])
+        slot = AgentTeamSlot(preset_id=team.id, display_name='C3 agent', provider='codex-cli', repo_id=repo['repo_id'],
+                             repo_path=repo['repo_root'], repo_name=repo['repo_name'])
+        db.add(slot)
+        await db.flush()
+        db.add(AgentPaneBinding(pane_pid=3000, pane_proc_start='111', slot_id=slot.id, preset_id=team.id))
+        await db.commit()
+        claim = {'team_slot_id': slot.id, 'team_preset_id': team.id}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
-        body={'source':'mcp','provider':'pi-cli','cwd':__import__('sys').argv[1],'session_key':'c3-v31-before-stop'}
+        body={'source':'mcp','provider':'codex-cli','cwd':__import__('sys').argv[1],'session_key':'c3-v31-before-stop',**claim}
         registered=await client.post('/api/v1/agent-mail/agent/register',json=body)
         assert registered.status_code==200, registered.text
         token=registered.json()['capability_token']
@@ -219,14 +266,13 @@ asyncio.run(main())
     monkeypatch.setattr(database.settings, 'database_url', f'sqlite+aiosqlite:///{copied}')
     monkeypatch.setattr(settings, 'mail_capability_tokens_required', True)
     monkeypatch.setattr(agent_mail_service, 'auto_nudge_members', AsyncMock(return_value=[]))
+    _call_from_the_pane(monkeypatch)
     try:
         await database.init_db()
         before.assert_preserved(SemanticSnapshot.capture(copied))
-        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
-            async def override():
-                yield session
-            app.dependency_overrides[get_db] = override
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        with gated_app(maker) as gated:
+            async with maker() as session, anonymous(gated) as client:
                 endpoint = '/api/v1/agent-mail/agent/inbox'
                 old = await client.get(endpoint, headers={'X-Synth-City-Session-Token': previous['token']})
                 assert old.status_code == 401 and old.json()['detail'] == 'session_token_closed'
@@ -257,5 +303,4 @@ asyncio.run(main())
                         assert {name: stopped[name] for name in row} == row
                         assert set(stopped) - set(row) <= {'tool_catalog'} and stopped.get('tool_catalog') is None
     finally:
-        app.dependency_overrides.clear()
         await engine.dispose()

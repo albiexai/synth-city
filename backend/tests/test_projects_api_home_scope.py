@@ -1,13 +1,11 @@
 """Project add and discover accept only paths in the home tree, like browse."""
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models.database  # noqa: F401
-from app.config import settings
-from app.database import Base, get_db
-from app.main import app
+from app.database import Base
+from tests.auth_clients import admin, gated_app
 
 
 @pytest_asyncio.fixture
@@ -18,23 +16,15 @@ async def client(tmp_path, monkeypatch):
     (home / "link-out").symlink_to(tmp_path / "outside")
     (tmp_path / "home-sibling").mkdir()
     monkeypatch.setenv("HOME", str(home))
-    # These tests cover path rules; the Director-key guard has its own tests.
-    monkeypatch.setattr(settings, "operator_token", "")
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
 
-    async def _override():
-        async with maker() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c, home, tmp_path / "outside"
-    app.dependency_overrides.clear()
+    with gated_app(maker) as app:
+        async with maker() as db, admin(app, db) as c:
+            yield c, home, tmp_path / "outside"
     await engine.dispose()
 
 
