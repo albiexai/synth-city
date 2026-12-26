@@ -42,6 +42,7 @@ from app.services.github_workspace_service import (
     github_workspace_service,
 )
 from app.utils import peer_process
+from tests import auth_clients
 
 DEFAULT_TOKEN = "default-owner-token"
 
@@ -2127,9 +2128,9 @@ async def test_pr_opened_maps_upstream_failures_to_stable_http_contracts(
 async def test_pull_report_of_a_cancelled_attempt_is_refused_and_saves_nothing(
     wal_client_and_db, monkeypatch, status, extra,
 ):
-    ac, maker = wal_client_and_db
+    _, maker = wal_client_and_db
+    monkeypatch.setattr(settings, "signin_required", True)  # The older tests in this file still run with sign-in off.
     item_id, owner_id, *_ = await _seed_leased_item(maker, dispatch_status="dispatched")
-    token = await _token_for_slot(maker, owner_id, key=f"mcp:late:{status}")
     monkeypatch.setattr(settings, "github_app_bot_login", "deck[bot]")
     monkeypatch.setattr(github_app_auth_service, "require_configuration", lambda **_kwargs: None)
     monkeypatch.setattr(github_app_auth_service, "mint_repository_token", AsyncMock(return_value="fake"))
@@ -2156,11 +2157,10 @@ async def test_pull_report_of_a_cancelled_attempt_is_refused_and_saves_nothing(
         get_pull=get_pull, list_pulls_for_head=pulls, get_ref=AsyncMock(return_value={"ref": "refs/heads/deck/test-attempt"}),
         get_repository=AsyncMock(return_value={"default_branch": "master"})))
 
-    response = await ac.post(
-        "/api/v1/agent-teams/dispatch-status",
-        json={"work_item_id": item_id, "status": status, "lease_token": "lease-current", **extra},
-        headers=_auth(token),
-    )
+    with auth_clients.gated_app(maker) as gated:
+        async with maker() as db, auth_clients.agent(gated, db, slot_id=owner_id) as owner:
+            response = await owner.post("/api/v1/agent-teams/dispatch-status", json={
+                "work_item_id": item_id, "status": status, "lease_token": "lease-current", **extra})
 
     assert (response.status_code, response.json()["detail"]) == (409, "dispatch_report_context_changed")
     async with maker() as db:
