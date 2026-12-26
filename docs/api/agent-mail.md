@@ -151,6 +151,13 @@ This Admin-only endpoint opts one session in or out of Agent Mail wake attempts:
 
 Wake participation changes are recorded in the Admin-only `GET /api/v1/agent-mail/wake-attempts` audit. The audit records the actor type, reason code, target session, and enabled/disabled result without capability tokens or message content.
 
+A member gets at most one automatic wake in 30 seconds. A wake that this cooldown holds back is recorded in the same audit with `result` `refused` and `reason_code` `cooldown`. The next dispatch poll after the cooldown (60 seconds apart by default) sends one wake for all of them if:
+
+- the member still has unread Mail from after its last delivered wake, and its native state is known to be idle, without an open question;
+- the wake follow-up is on for its team, and no HOLD, paused automation or observation pause applies.
+
+Otherwise the wake waits for a later poll, without a time limit. An unknown native state also waits. A wake that the terminal refused is not repeated. If the server stopped in between, the audit decides: with only a `claimed` row, a later poll sends the wake after 5 minutes; with an `attempted` row as well, its outcome is unknown and it is not sent again. Without an active repository scope there is no poll, so nothing is sent later.
+
 ### Retire Dead Pane
 
 ```http
