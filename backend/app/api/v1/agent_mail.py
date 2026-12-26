@@ -619,7 +619,7 @@ async def request_work_item_approval(
     if response.status == "pending":
         try:
             await agent_mail_service.auto_nudge_members(
-                db, {response.leader_member_id}
+                db, {response.leader_member_id}, message_ids=[response.request_message_id],
             )
         except Exception as exc:
             # The message is durable. A best-effort wake is not a submission
@@ -715,6 +715,7 @@ async def decide_work_item(
         await agent_mail_service.auto_nudge_members(
             db,
             {approval.owner_member_id},
+            message_ids=[message.id],
         )
     except Exception as exc:
         if not decided:
@@ -898,6 +899,7 @@ async def decide_work_item_continuation(
                 await agent_mail_service.auto_nudge_members(
                     db,
                     {approval.owner_member_id},
+                    message_ids=[linked.id],
                 )
     except Exception as exc:
         if not decided:

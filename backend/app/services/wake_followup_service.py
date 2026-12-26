@@ -17,7 +17,7 @@ MailAgentSession.last_seen_at is not evidence. Session sync and heartbeats refre
 that is doing nothing.
 
 The same sweep sends the wakes that the cooldown of `auto_nudge_members` held back (#3192): one wake for
-each delivered wake, after the cooldown, while Mail from after that wake is unread. It needs a known idle
+each delivered wake, after the cooldown, while Mail that asked for it is unread. It needs a known idle
 state too. A member that must not be woken now stays a candidate, without an age limit. A wake that the
 transport refused, or whose outcome is unknown, is not repeated.
 """
@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -72,15 +72,21 @@ def _naive_utc(value: datetime) -> datetime:
 
 @dataclass(frozen=True)
 class HeldBack:
-    """The first wake that the cooldown held back after the member's last delivered wake."""
+    """The wakes that the cooldown held back after the member's last delivered wake. The first one names them."""
     id: int
     member_id: int
     last_id: int
     last_at: datetime
+    receipts: tuple[int, ...]  # of the Mail that asked for a wake: other Mail never causes a late wake
 
     @property
     def reason(self) -> str:
         return f"held_back:{self.id}"
+
+    @property
+    def unread(self):
+        return exists().where(MailReceipt.member_id == self.member_id, MailReceipt.id.in_(self.receipts),
+                              MailReceipt.read_at.is_(None), MailReceipt.created_at >= self.last_at)
 
 
 class WakeFollowupService:
@@ -138,21 +144,25 @@ class WakeFollowupService:
 
     @staticmethod
     async def _held_back(db: AsyncSession) -> dict[int, HeldBack]:
-        """The open held-back wake of each member that has unread Mail from after its last delivered wake."""
-        attempt, last, first = MailWakeAttempt, aliased(MailWakeAttempt), aliased(MailWakeAttempt)
+        """The open held-back wake of each member that has not read all the Mail that asked for one."""
+        attempt, last = MailWakeAttempt, aliased(MailWakeAttempt)
         newest = select(attempt.member_id, func.max(attempt.id).label("last_id")).where(
             attempt.result == "delivered", attempt.member_id.is_not(None)).group_by(attempt.member_id).subquery()
-        oldest = select(newest.c.last_id, func.min(attempt.id).label("held_id")).where(
-            attempt.member_id == newest.c.member_id, attempt.id > newest.c.last_id,
-            attempt.source == "auto_nudge", attempt.reason_code == HELD_BACK_REASON,
-        ).group_by(newest.c.last_id).subquery()
-        rows = await db.execute(select(first.id, first.member_id, last.id, last.created_at).where(
-            first.id == oldest.c.held_id, last.id == oldest.c.last_id,
-            first.failure_code.is_(None),  # set when the transport refused the late wake
-            exists().where(MailReceipt.member_id == first.member_id, MailReceipt.read_at.is_(None),
-                           MailReceipt.created_at >= last.created_at),
-        ).order_by(first.member_id))
-        return {row[1]: HeldBack(*row) for row in rows}
+        rows = await db.execute(select(
+            attempt.id, attempt.member_id, last.id, last.created_at, attempt.reason_code, attempt.failure_code,
+        ).where(
+            last.id == newest.c.last_id, attempt.member_id == newest.c.member_id, attempt.id > last.id,
+            attempt.source == "auto_nudge", attempt.reason_code.startswith(f"{HELD_BACK_REASON}:"),
+        ).order_by(attempt.member_id, attempt.id))
+        held: dict[int, HeldBack] = {}
+        ended = set()
+        for held_id, member_id, last_id, last_at, reason, failure in rows:
+            first = held.setdefault(member_id, HeldBack(held_id, member_id, last_id, last_at, ()))
+            held[member_id] = replace(first, receipts=(*first.receipts, *map(int, reason.split(":")[1:])))
+            if failure:  # the transport refused the late wake
+                ended.add(member_id)
+        return {member_id: entry for member_id, entry in held.items()
+                if member_id not in ended and await db.scalar(select(entry.unread))}
 
     async def _may_wake_held_back(self, db: AsyncSession, entry: HeldBack, now: datetime,
                                   *, claimed_at: datetime | None = None) -> bool:
@@ -194,8 +204,7 @@ class WakeFollowupService:
             return False  # another sweep can have the claim by now
         attempt = MailWakeAttempt
         wanted = await db.scalar(select(and_(
-            exists().where(MailReceipt.member_id == member.id, MailReceipt.read_at.is_(None),
-                           MailReceipt.created_at >= entry.last_at),
+            entry.unread,
             ~exists().where(attempt.member_id == member.id, attempt.id > entry.last_id, or_(
                 attempt.result == "delivered",
                 and_(attempt.result == "attempted", attempt.reason_code != entry.reason,
