@@ -4,7 +4,7 @@ import { stateLabel } from "../filterHelpers";
 import { DependencyReason } from "./DependencyReason";
 import { GithubLink } from "./GithubLink";
 import { RelativeTime } from "./RelativeTime";
-import { PlanEstimate, PlanRefusalNotice, ScopeEffortLimit } from "./ScopeEffortLimit";
+import { EffortUsed, PlanEstimate, PlanRefusalNotice, ScopeEffortLimit } from "./ScopeEffortLimit";
 import { anchor } from "./styles";
 import { saysDependency, securityReviewSentence, waitingSentence } from "../waitingActor";
 
@@ -149,6 +149,7 @@ export function WorkTable({ rows, showOwnerQueue = false }: { rows: WorkProjecti
                   <SplitParts work={work} />
                   <ScopeEffortLimit minutes={work.item.scope_default_effort_limit_minutes} />
                   <PlanEstimate estimate={work.item.plan_estimate_minutes} limit={work.item.plan_limit_minutes} />
+                  <EffortUsed used={work.item.approximate_effort_used_minutes} left={work.item.approximate_effort_left_minutes} />
                   <PlanRefusalNotice refusal={work.item.plan_refusal} />
                 </td>
                 <td

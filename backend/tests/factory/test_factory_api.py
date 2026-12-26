@@ -28,7 +28,8 @@ PRIVATE = "synthetic-private-forbidden"
 # Effort fields that the wire leaves out when they are empty.
 OPTIONAL_WORK_ITEM_FIELDS = {
     "scope_default_effort_limit_minutes", "plan_estimate_minutes", "plan_limit_minutes", "plan_refusal",
-    "difficulty_provenance", "dispatch_priority",
+    "difficulty_provenance", "dispatch_priority", "approximate_effort_used_minutes",
+    "approximate_effort_left_minutes",
 }
 
 pytestmark = pytest.mark.asyncio
@@ -479,7 +480,8 @@ async def test_work_projects_accepted_and_defaulted_effort_limits(factory_client
         await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id).values(
             max_item_effort_minutes=120, max_plan_estimate_minutes=45))
         await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == estimated).values(
-            effort_estimate_minutes=40, effort_limit_minutes=40))
+            effort_estimate_minutes=40, effort_limit_minutes=40, effort_extension_minutes=10,
+            effort_elapsed_seconds=12 * 60 + 30))
         await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == defaulted).values(
             effort_estimate_minutes=None, effort_limit_minutes=75))
         await db.commit()
@@ -489,6 +491,7 @@ async def test_work_projects_accepted_and_defaulted_effort_limits(factory_client
     item = (await get_ok(factory_client, f"work-items/{estimated}"))["work_item"]["item"]
     assert rows[estimated] == item
     assert (item["plan_estimate_minutes"], item["plan_limit_minutes"]) == (40, 45)
+    assert (item["approximate_effort_used_minutes"], item["approximate_effort_left_minutes"]) == (13, 37)
     field = "scope_default_effort_limit_minutes"
     assert field not in item
     default = (await get_ok(factory_client, f"work-items/{defaulted}"))["work_item"]["item"]
@@ -498,6 +501,7 @@ async def test_work_projects_accepted_and_defaulted_effort_limits(factory_client
     historical = (await get_ok(factory_client, f"work-items/{legacy}"))["work_item"]["item"]
     assert rows[legacy] == historical
     assert field not in historical
+    assert "approximate_effort_used_minutes" not in historical
     # The plan limit is the smaller of the plan limit and the item ceiling, as the plan check reads it.
     async with factory_store.maker() as db:
         await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id).values(max_item_effort_minutes=30))
