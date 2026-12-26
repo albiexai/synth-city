@@ -9,7 +9,7 @@ from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
-from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubWorkspace, MailAgentSession, MailTeamMember, TeamGithubScope
+from app.models.database import AgentPaneBinding, AgentTeamLaunchItem, AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubWorkspace, MailAgentSession, MailTeamMember, TeamGithubScope
 from app.models.schemas import (
     AgentTeamCreateFromMailRequest,
     AgentTeamCreateFromBridgeRequest,
@@ -178,6 +178,7 @@ def no_real_process_boundaries(monkeypatch):
         fake_sync_observed_sessions,
     )
     monkeypatch.setattr("app.services.agent_team_service.discover_agent_sessions", lambda: [])
+    monkeypatch.setattr("app.services.agent_team_service.START_CHECK_SECONDS", 0)
 
 
 @pytest.mark.asyncio
@@ -2393,6 +2394,59 @@ async def test_stale_team_env_does_not_reattach_after_slot_provider_change(db, t
 
 
 @pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["first start ended", "resume ended", "alive", "edited meanwhile", "launched again"])
+async def test_a_session_that_ends_at_start_is_said_and_not_resumed(db, tmp_path, monkeypatch, case):
+    """#3187: a slot is not left to resume a conversation that never began, and the operator is told."""
+    saved = "0b0f0000-0000-4000-8000-000000000001"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    resume = case == "resume ended"
+    preset = await agent_team_service.create_preset(db, AgentTeamPresetCreate(name="Team", slots=[AgentTeamSlotCreate(
+        display_name="One", provider="claude-code", repo_path=str(repo),
+        **({"launch_mode": "resume", "launch_options": {"session_id": saved}} if resume else {}))]))
+    slot_id = preset.slots[0].id
+    processes = {4242: (1, "77")}
+
+    async def wait():
+        assert not db.in_transaction()  # nothing is held while the session gets its time
+        if case != "alive":
+            processes[4242] = (1, "88") if resume else None  # gone, or its number has another process
+        if case == "edited meanwhile":
+            await db.execute(update(AgentTeamSlot).where(AgentTeamSlot.id == slot_id)
+                             .values(launch_options={"session_id": saved}))
+        if case == "launched again":
+            launch_id = await db.scalar(select(AgentTeamLaunchItem.launch_id))
+            db.add(AgentTeamLaunchItem(launch_id=launch_id, slot_id=slot_id, action="spawn", status="spawned"))
+        await db.commit()
+
+    monkeypatch.setattr("app.services.agent_team_service.wait_for_start", wait)
+    monkeypatch.setattr("app.services.agent_team_service.read_proc_stat", processes.get)
+    monkeypatch.setattr(agent_team_service, "_prepare_launch_workspace_trust", AsyncMock(return_value=False))
+    monkeypatch.setattr("app.services.agent_team_service.spawn_session", lambda *args, **kwargs: {
+        "session_name": "repo-abcd", "tmux_target": "repo-abcd:0.0", "pane_pid": 4242})
+
+    result = await agent_team_service.launch(db, preset.id, AgentTeamLaunchRequest(skip_plan_confirmation=True))
+
+    item = result.items[0]
+    slot = await db.get(AgentTeamSlot, slot_id, populate_existing=True)
+    notice = (await agent_team_service.get_preset(db, preset.id)).slots[0].last_start_notice
+    if case == "alive":
+        assert (result.status, item.status, slot.launch_mode, notice) == (
+            "completed", "pending_registration", "resume", None)
+        return
+    reason = ("The session ended right after it started, so it did not resume. "
+              "To start fresh, set Launch mode to plain." if resume else
+              "The session ended right after it started. Check the harness on this host, then launch again.")
+    assert (result.status, item.status, item.block_code, item.error, item.session_name, item.tmux_target) == (
+        "completed_with_errors", "failed", "session_ended_at_start", reason, None, None)
+    assert notice == (None if case == "launched again" else reason)
+    # Only an untouched first start goes back; a resume, a user's edit and a newer launch stand.
+    assert slot.launch_mode == ("plain" if case == "first start ended" else "resume")
+    if case != "launched again":  # there this launch's own session id stays
+        assert (slot.launch_options or {}).get("session_id") == (None if case == "first start ended" else saved)
+
+
 @pytest.mark.asyncio
 async def test_launch_writes_a_pane_binding_on_the_spawn_path(tmp_path_factory):
     cases = (

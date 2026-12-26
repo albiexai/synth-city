@@ -432,6 +432,8 @@ Use `confirm_plan_hash` after reviewing a plan. A Director can pass `skip_plan_c
 
 After launch, agents register through Agent Mail and receive team-slot role and charter context.
 
+A launch that starts sessions answers after a few seconds. A session that has already ended by then is `failed` with `block_code: session_ended_at_start` and a fixed reason, and the slot shows that reason as `last_start_notice` until its next launch. A first start that ended does not change the slot to `resume`. A resume that ended keeps the slot in `resume`; to start fresh, set its launch mode to `plain`. A session that ends later is not reported this way.
+
 ## Operator delivery policy and maintenance routes
 
 With sign-in on, updating delivery policy requires a Director of the target team, and reading delivery policy history requires a factory admin. The operator key also works on those routes and is required with sign-in off. See the [v4.5 authority inventory](/api/v4.5-authority#teams-and-factory-coordination) for the other maintenance routes. IDs in paths are placeholders. They grant no authority beyond each route's own checks and do not restart work, acknowledge Mail, reset budgets, merge or accept a milestone.

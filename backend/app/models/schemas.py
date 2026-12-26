@@ -2748,6 +2748,8 @@ class AgentTeamSlotResponse(BaseModel):
     capability_tier: CapabilityTier | None = None
     warnings: List[str] = Field(default_factory=list)
     workspace_trust_status: str | None = None
+    # Why the last start ended at once; left out when there is nothing to say (#3187).
+    last_start_notice: str | None = Field(default=None, exclude_if=lambda value: value is None)
     enabled: bool
     created_at: datetime
     updated_at: datetime
