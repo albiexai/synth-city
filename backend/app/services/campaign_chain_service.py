@@ -1,24 +1,24 @@
-"""Read the chain of a campaign from the database, one answer for all readers (#2713).
+"""Read the chain of a campaign from the database once for all readers (#2713), and answer each reader (#3123).
 
-The answer is not projected. ``chain`` and ``dependencies`` name issues of repositories that a reader may not see, so
-a caller shows them only through ``dependency_projection``. The caller also decides who may read the campaign.
+The reading is not projected. ``chain`` and ``dependencies`` name issues of repositories that a reader may not see, so
+only ``chain_response`` shows them, through ``dependency_projection``. The caller decides who may read the campaign.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Literal, get_args
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import factory_schemas as wire
 from app.models.database import AgentTeamSlot, Campaign, GithubWorkItem, TeamGithubScope
-from app.services.campaign_chain import Chain, ChainIssue, _judged, build_chain
+from app.services.campaign_chain import Chain, ChainIssue, ChainState, _judged, build_chain
 from app.services.delivery_records import PullFacts, pull_facts
-from app.services.dependency_projection import Reader
-from app.services.dependency_rules import from_json
+from app.services.dependency_projection import Reader, project_blocker
+from app.services.dependency_rules import BaseTarget, from_json
 from app.services.factory_audit_service import current_context_key
 from app.services.factory_projection_service import FactoryReadError, campaign_view, repository_query
 from app.services.issue_links_service import IssueLinks, load_links
@@ -111,7 +111,11 @@ def _with_states(
     return result
 
 
-async def read_chain(db: AsyncSession, campaign_id: int, scope_id: int | None) -> ChainReading:
+async def chain_scopes(db: AsyncSession, campaign_id: int, scope_id: int | None):
+    """The campaign and its team's scopes. An unknown campaign, a retired team and another team's scope are refused.
+
+    A caller with a cached reading calls this before the lookup.
+    """
     campaign = await db.get(Campaign, campaign_id)
     if campaign is None or await current_context_key(db, "team", campaign.preset_id) != campaign.team_context_key:
         raise FactoryReadError("resource_not_found", 404)
@@ -119,6 +123,11 @@ async def read_chain(db: AsyncSession, campaign_id: int, scope_id: int | None) -
     scopes = (await db.scalars(repository_query(team).order_by(TeamGithubScope.id))).all()
     if scope_id is not None and scope_id not in {scope.id for scope in scopes}:
         raise FactoryReadError("invalid_filter", 422)
+    return campaign, scopes
+
+
+async def read_chain(db: AsyncSession, campaign_id: int, scope_id: int | None) -> ChainReading:
+    campaign, scopes = await chain_scopes(db, campaign_id, scope_id)
     end = campaign.finished_at if campaign.status == "finished" else None
     joined = [scope for scope in scopes if end is None or scope.created_at <= end]
     scope = next((scope for scope in joined if scope.id == scope_id or (scope_id is None and len(joined) == 1)), None)
@@ -165,3 +174,94 @@ async def read_chain(db: AsyncSession, campaign_id: int, scope_id: int | None) -
         chain=build_chain(issues, lanes), issues={issue.key[1]: issue for issue in issues},
         items=items, pulls={number: pull for number, pull in pulls.items() if pull},
         dependencies=dependencies)
+
+
+_PROBLEM_TEXTS = {"links_unread": "Links not read", "blocker_unknown": "Blocked by an issue that cannot be read"}
+
+
+def _ordered(states) -> list[ChainState]:
+    return sorted(states, key=get_args(ChainState).index)
+
+
+def _cycle_text(numbers: tuple[int, ...]) -> str:
+    names = [f"#{number}" for number in numbers]
+    if len(names) == 1:
+        return f"{names[0]} waits for itself"
+    return f"{', '.join(names[:-1])} and {names[-1]} wait for each other"
+
+
+def chain_response(reading: ChainReading, generated_at: datetime, reader: Reader) -> wire.CampaignChainResponse:
+    """The reading as this reader may see it."""
+    head = dict(
+        generated_at=generated_at,
+        campaign=wire.ChainCampaign(id=reading.campaign_id, selector=reading.selector, status=reading.status),
+        repositories=[wire.ChainRepository(scope_id=key, repository=name) for key, name in reading.repositories],
+        scope_id=reading.scope_id, note=reading.note, observed_at=reading.observed_at,
+        links_read_at=reading.links_read_at)
+    chain = reading.chain
+    if chain is None:
+        return wire.CampaignChainResponse(
+            **head, lanes=[], stations=[], links=[], outside=[], problems=[], unplaced=[],
+            longest=wire.ChainLongest(issue_numbers=[], length=0, incomplete=False))
+
+    repository = dict(reading.repositories)[reading.scope_id]
+    target = BaseTarget(repository, None, "", None)  # of an outside blocker: only the repository counts
+    dependencies = replace(reading.dependencies, reader=reader)
+
+    def url(number: int, kind: str = "issues") -> str:
+        return f"https://github.com/{repository}/{kind}/{number}"
+
+    def waiting(issue: ChainIssue):
+        if issue.done:
+            return None
+        item = reading.items.get(issue.key[1])
+        # As on the Work page. A withdrawn item says nothing, so its issue speaks.
+        if item and item.dispatch_status != "cancelled":
+            return dependencies.of_item(item)
+        return dependencies.of_issue(reading.scope_id, issue.key[1])
+
+    # Visible blockers first. Hidden ones are ordered by what this reader sees of them, so that their order says
+    # nothing about their repository or number.
+    found = sorted(
+        ((each, project_blocker(each.blocker, each.reason, target, reader)) for each in chain.outside),
+        key=lambda pair: (True, pair[0].holds, pair[0].reason) if pair[1].hidden else (False, (), ""))
+    outside, ids = [], {}
+    for index, (each, shown) in enumerate(found, start=1):
+        ids[each.blocker.repository, each.blocker.number] = f"outside-{index}"
+        outside.append(wire.ChainOutside(
+            id=f"outside-{index}", hidden=shown.hidden, repository=shown.repository, issue_number=shown.number,
+            title=shown.title, url=shown.url, reason=shown.reason, holds=list(each.holds)))
+
+    stations = []
+    for station in chain.stations:
+        issue, number = station.issue, station.issue.key[1]
+        pull = reading.pulls.get(number)
+        stations.append(wire.ChainStation(
+            issue_number=number, title=issue.title, url=url(number), column=station.column, lane=station.lane,
+            row=station.row, state=station.state, states=_ordered(issue.states), delivery_note=issue.delivery_note,
+            owner=issue.owner, work_item_id=issue.work_item_id,
+            pull=pull and wire.ChainPull(number=pull.number, url=url(pull.number, "pull"), state=pull.state),
+            dependencies=waiting(issue), waits_for=list(station.waits_for),
+            outside=[name for key, name in ids.items() if key in station.outside]))
+
+    problems, cycle_of = [], {}
+    for index, problem in enumerate(chain.problems):
+        blocker = problem.blocker and project_blocker(problem.blocker, "blocker_cancelled", target, reader)
+        if problem.reason == "cycle":
+            text = _cycle_text(problem.numbers)
+            cycle_of.update(dict.fromkeys((*problem.numbers, *problem.behind), index))
+        else:
+            text = blocker.text if blocker else _PROBLEM_TEXTS[problem.reason]
+        problems.append(wire.ChainProblem(
+            reason=problem.reason, text=text, issue_numbers=list(problem.numbers), blocker=blocker))
+
+    return wire.CampaignChainResponse(
+        **head, lanes=list(chain.lanes), stations=stations, outside=outside, problems=problems,
+        links=[wire.ChainLink(from_issue=link.from_number, to_issue=link.to_number, longest=link.longest)
+               for link in chain.links],
+        longest=wire.ChainLongest(issue_numbers=list(chain.longest.numbers), length=chain.longest.length,
+                                  incomplete=chain.longest.incomplete),
+        unplaced=[wire.ChainUnplaced(
+            issue_number=number, title=reading.issues[number].title, url=url(number),
+            state=_ordered(reading.issues[number].states)[-1], states=_ordered(reading.issues[number].states),
+            problem=index) for number, index in sorted(cycle_of.items())])

@@ -1,4 +1,4 @@
-"""#2713: the chain of a campaign, read from the database for all readers. The route and its readers are #3123."""
+"""The chain of a campaign: read from the database for all readers (#2713), and served to each reader (#3123)."""
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -7,24 +7,34 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import delete, select
 
+from app.config import settings
+
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, Campaign, DependencyDisplayDecision, FactoryContextKey, GithubWorkItem,
     TeamGithubScope,
 )
+from app.services import campaign_chain_service, shared_read_cache
 from app.services import factory_audit_service as audit
 from app.services.campaign_chain_service import Pull, read_chain
+from app.services.dependency_projection import HIDDEN_TEXT
 from app.services.dependency_rules import BaseTarget, to_json
 from app.services.factory_projection_service import FactoryReadError
 from app.services.issue_links_service import Blocker, IssueLinks, store_links
 from tests.agent_teams.test_agent_team_campaign import store_readings
-from tests.agent_teams.test_dependency_rules import COMPLETED, ELSEWHERE, OPEN, REOPENED, judge
-from tests.factory.test_work_campaign_count import (  # noqa: F401  (fixtures and helpers of the Work page tests)
-    END, START, add, campaign_team, change, client, github_down, page, work,
+from tests.agent_teams.test_dependency_rules import COMPLETED, ELSEWHERE, NOT_PLANNED, OPEN, REOPENED, issue, judge
+from tests.auth_clients import agent, anonymous, member
+from tests.factory.test_factory_projection_reasons import (  # noqa: F401  (two teams, one with a private repository)
+    SECRETS, acting_for, decision, with_secrets, world,
 )
+from tests.factory.test_work_campaign_count import (  # noqa: F401  (fixtures and helpers of the Work page tests)
+    END, START, add, campaign_team, change, client, github_down, page, read, work,
+)
+from tests.users.test_users_api import refusal
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
 LABEL = "albiex-synth-city-ready"
+CHAIN = "/api/v1/factory/campaigns/{}/chain"
 
 
 def listed(number, *labels, closed=None, reason=None):
@@ -126,7 +136,7 @@ async def test_no_reading_yet(factory_store):
     assert result.chain.stations == ()
 
 
-async def test_never_calls_github(factory_store, github_down):
+async def test_never_calls_github(client, factory_store, github_down):
     ids = await campaign_team(factory_store, "one")
     await add(factory_store, work(ids.scopes["one"], 1, "dispatched", pr_number=21))
     await reading(factory_store, one=[listed(1), listed(2, LABEL)])
@@ -136,6 +146,7 @@ async def test_never_calls_github(factory_store, github_down):
 
     assert numbers(result) == [1, 2] and result.links_read_at == (START + timedelta(days=2)).replace(
         tzinfo=timezone.utc)  # the chain says how old its links are
+    assert (await client.get(CHAIN.format(ids.campaign))).status_code == 200
     github_down.assert_not_called()
 
 
@@ -306,3 +317,121 @@ async def test_scope_of_another_team(factory_store):
         key.retired_at = datetime.utcnow()
         await db.commit()
     assert await refusal(ids.campaign) == ("resource_not_found", 404)
+
+
+async def test_the_route_gives_the_chain(client, factory_store):
+    ids = await campaign_team(factory_store, "one", "two")
+    scope, url = ids.scopes["one"], CHAIN.format(ids.campaign)
+    await add(factory_store, work(scope, 1, "merged", pr_number=11, auto_merged_at=START + timedelta(hours=2)),
+              work(scope, 2, "dispatched", pr_number=22))
+    await reading(factory_store, one=[listed(1, closed="completed"), *(listed(n, LABEL) for n in range(2, 7))],
+                  two=[])
+    await linked(factory_store, {1: [], 2: [blocker(1, COMPLETED)], 3: [blocker(4)], 4: [blocker(3)],
+                                 5: [blocker(4)], 6: [blocker(2)]})
+
+    choice = (await client.get(url)).json()
+    body = (await client.get(url, params={"scope_id": scope})).json()
+
+    assert choice["repositories"] == [{"scope_id": each, "repository": f"acme/{name}"}
+                                      for name, each in ids.scopes.items()]
+    assert (choice["scope_id"], choice["stations"], choice["lanes"], choice["longest"]) == (
+        None, [], [], {"issue_numbers": [], "length": 0, "incomplete": False})
+    assert body["campaign"] == {"id": ids.campaign, "selector": "milestone:current", "status": "active"}
+    assert (body["scope_id"], body["lanes"], body["outside"]) == (scope, ["Other"], [])
+    work_item_id = body["stations"][1].pop("work_item_id")
+    assert work_item_id > 0 and body["stations"][1] == {
+        "issue_number": 2, "title": "Issue 2", "url": "https://github.com/acme/one/issues/2", "column": 1,
+        "lane": "Other", "row": 0, "state": "under_way", "states": ["under_way"], "owner": None,
+        "pull": {"number": 22, "url": "https://github.com/acme/one/pull/22", "state": "open"},
+        "waits_for": [], "outside": []}
+    assert body["links"] == [{"from": 1, "to": 2, "longest": False}, {"from": 2, "to": 6, "longest": True}]
+    assert body["longest"] == {"issue_numbers": [2, 6], "length": 2, "incomplete": True}
+    assert body["problems"][0] == {"reason": "cycle", "text": "#3 and #4 wait for each other", "issue_numbers": [3, 4]}
+    assert [(row["issue_number"], row["problem"]) for row in body["unplaced"]] == [(3, 0), (4, 0), (5, 0)]
+    assert body["unplaced"][0]["url"] == "https://github.com/acme/one/issues/3"
+
+
+async def test_hidden_outside_blocker(world, monkeypatch):
+    """The raw answer names no issue of a repository that the reader may not see: not in an id, a text or a list."""
+    gone = Blocker("o/other", 8, 2468, "hidden name", *NOT_PLANNED)  # sorts before #4321 by number
+    await with_secrets(world)
+    await add(world.store, work(world.scope, 3, **held(decision(3, gone, issue(OPEN)))))
+    await read(world.store, at=START + timedelta(days=2), r=[1, 2, 3])
+    monkeypatch.setattr(settings, "signin_required", True)
+    pane = acting_for(monkeypatch, world.team)
+
+    async with anonymous(world.app) as supervisor:
+        answer = await supervisor.get(CHAIN.format(world.campaign), headers=pane)
+
+    assert answer.status_code == 200, answer.text
+    assert not [secret for secret in (*SECRETS, "2468", "hidden name") if secret in answer.text]
+    body = answer.json()
+    assert body["outside"] == [
+        {"id": "outside-1", "hidden": False, "repository": "o/r", "issue_number": 5, "title": "issue 5",
+         "url": "https://github.com/o/r/issues/5", "reason": "blocked", "holds": [3]},
+        {"id": "outside-2", "hidden": True, "reason": "blocked", "holds": [1, 2]},
+        {"id": "outside-3", "hidden": True, "reason": "blocker_cancelled", "holds": [3]}]
+    stations = {station["issue_number"]: station for station in body["stations"]}
+    assert [stations[number]["outside"] for number in (1, 3)] == [["outside-2"], ["outside-1", "outside-3"]]
+    assert stations[1]["dependencies"]["text"] == HIDDEN_TEXT
+    cancelled, = [found for found in body["problems"] if found["reason"] == "blocker_cancelled"]
+    assert cancelled == {"reason": "blocker_cancelled", "text": HIDDEN_TEXT, "issue_numbers": [3],
+                         "blocker": {"reason": "blocker_cancelled", "text": HIDDEN_TEXT, "hidden": True}}
+
+
+@pytest.mark.parametrize("full_first", [True, False], ids=["full-first", "limited-first"])
+async def test_two_readers_in_both_orders(world, monkeypatch, full_first):
+    """One cached reading serves both, and each gets only its own view of it."""
+    await with_secrets(world)
+    monkeypatch.setattr(shared_read_cache, "READ_TTL_SECONDS", 600)
+    monkeypatch.setattr(settings, "signin_required", True)
+    reads = AsyncMock(wraps=campaign_chain_service.read_chain)
+    monkeypatch.setattr(campaign_chain_service, "read_chain", reads)
+    pane = acting_for(monkeypatch, world.team)
+
+    async with world.store.maker() as db, member(world.app, db) as full, anonymous(world.app) as limited:
+        for caller in ((full, limited) if full_first else (limited, full)) * 2:
+            answer = await caller.get(CHAIN.format(world.campaign), headers=pane if caller is limited else {})
+            assert answer.status_code == 200, answer.text
+            assert [secret in answer.text for secret in SECRETS] == [caller is full] * 3
+            assert answer.json()["outside"][0]["hidden"] is (caller is limited)
+    assert reads.await_count == 1
+
+
+async def test_authority(world, monkeypatch):
+    await with_secrets(world)
+    monkeypatch.setattr(shared_read_cache, "READ_TTL_SECONDS", 600)
+    monkeypatch.setattr(settings, "signin_required", True)
+    url = CHAIN.format(world.campaign)
+
+    async with world.store.maker() as db, world.store.maker() as other, member(world.app, db) as user, anonymous(
+            world.app) as nobody, agent(world.app, other, slot_id=world.slot) as mate:
+        assert (await user.get(url)).status_code == 200  # the reading is in the cache now
+        assert refusal(await nobody.get(url)) == (401, "signin_required")
+        assert (await mate.get(url)).status_code == 401
+        pane = acting_for(monkeypatch, world.other_team)
+        assert refusal(await nobody.get(url, headers=pane)) == (403, "supervisor_team_not_acting")
+
+
+async def test_route_refusals(world, monkeypatch):
+    """404 and 422, also while the reading of the campaign is in the cache."""
+    await with_secrets(world)
+    monkeypatch.setattr(shared_read_cache, "READ_TTL_SECONDS", 600)
+    url, chosen = CHAIN.format(world.campaign), {"scope_id": world.scope}
+
+    async with world.store.maker() as db, member(world.app, db) as user:
+        assert (await user.get(url, params=chosen)).status_code == 200
+        assert refusal(await user.get(url, params={"scope_id": world.other})) == (422, "invalid_filter")
+        assert refusal(await user.get(url, params={"scope_id": 0})) == (422, "invalid_filter")
+        assert refusal(await user.get(CHAIN.format(world.campaign + 100))) == (404, "resource_not_found")
+        assert refusal(await user.get(CHAIN.format(2**63))) == (422, "invalid_filter")
+
+        await change(world.store, TeamGithubScope, world.scope, preset_id=world.other_team)  # it moved away
+        assert refusal(await user.get(url, params=chosen)) == (422, "invalid_filter")
+        await change(world.store, TeamGithubScope, world.scope, preset_id=world.team)
+        async with world.store.maker() as other:  # the team is retired
+            key = await other.scalar(select(FactoryContextKey).where(
+                FactoryContextKey.key_kind == "team", FactoryContextKey.numeric_id == world.team))
+            key.retired_at = datetime.utcnow()
+            await other.commit()
+        assert refusal(await user.get(url, params=chosen)) == (404, "resource_not_found")
