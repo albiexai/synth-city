@@ -40,7 +40,7 @@ export function WorkPage() {
   // The team summary counts the work of all time and the not-started issues of the live campaign. No one read has both.
   // The API lists such issues only for these categories, and not for an owner or a harness.
   const dependency = params.get("dependency") === "true";
-  const withIssues = dependency && !campaignId && !owner && !params.get("provider") && ["all", "open"].includes(category);
+  const withIssues = dependency && !owner && !params.get("provider") && ["all", "open"].includes(category);
   const issues = new URLSearchParams(query);
   issues.set("campaign_id", activeId ?? "");
   issues.set("limit", "1");
@@ -115,7 +115,8 @@ export function WorkPage() {
       )}
       {canList && (
         <WorkResults key={query} query={query}
-          campaignQuery={withIssues ? campaignQuery : undefined}
+          withIssues={withIssues}
+          campaignQuery={withIssues && !campaignId ? campaignQuery : undefined}
           showCampaignTotal={!owner && !dependency && category === "all"}
           showOwnerQueue={Boolean(owner) && category === "queued"} />
       )}

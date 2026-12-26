@@ -341,38 +341,48 @@ describe("why work waits", () => { // invariant
   const repo = repositories.normal.response.repositories[0];
   const live = { campaigns: [{ id: 51, team: repo.team, selector: "milestone:v4.7" }], has_more: false };
   const withIssue = { ...work.empty.response, campaign: { id: 51, selector: "milestone:v4.7", in_scope: 1, done: 0, not_started: [issue()] } };
-  async function filtered(answer: (path: string) => Response | Promise<Response> | null, items: unknown[] = []) {
+  // An answer can be incomplete too: before the first reading, and with one repository unread.
+  const incomplete = (not_started?: unknown[]) => ({ ...withIssue, campaign: { ...withIssue.campaign, in_scope: null, not_started } });
+  async function filtered(answer: (path: string) => Response | Promise<Response> | null, items: unknown[] = [], scope = "&campaign_id=all") {
     fixtureFetch((path, query) => {
       if (path === "factory/repositories") return jsonResponse(repositories.normal.response);
       const special = path === "factory/campaigns" || query.has("campaign_id") ? answer(path) : null;
       return special ?? jsonResponse(path === "factory/campaigns" ? live : query.has("campaign_id")
         ? withIssue : { ...work.empty.response, items, total: items.length });
     });
-    renderRoute(<WorkPage />, `/work?team_id=${repo.team.id}&campaign_id=all&category=all&dependency=true`);
+    renderRoute(<WorkPage />, `/work?team_id=${repo.team.id}${scope}&category=all&dependency=true`);
     await settle();
   }
 
   it.each([
     ["factory/campaigns", "is slow", 0], ["factory/campaigns", "failed", 0], ["factory/campaigns", "failed", 1],
     ["factory/work-items", "is slow", 0], ["factory/work-items", "failed", 0], ["factory/work-items", "failed", 1],
+    ["factory/work-items", "is not read", 0], ["factory/work-items", "is partly read", 0], ["factory/work-items", "is partly read", 1],
   ])("says that issues are missing while %s %s beside %i items, and recovers", async (path, state, known) => {
     vi.useFakeTimers();
     let release = () => {};
     const slow = new Promise<void>((resolve) => { release = resolve; });
     let recovered = false;
     await filtered((read) => read !== path || recovered ? null : state === "failed"
-      ? jsonResponse({ detail: "No answer" }, 503)
+      ? jsonResponse({ detail: "No answer" }, 503) : state.endsWith("read")
+      ? jsonResponse(incomplete(state === "is not read" ? undefined : [issue()].slice(0, known)))
       : slow.then(() => jsonResponse(path === "factory/campaigns" ? live : withIssue)), first.items.slice(0, known));
     expect(screen.queryAllByRole("table")).toHaveLength(known);
     const items = known ? "1 item" : "0 items";
-    expect(screen.getByText(new RegExp(`^${items}, all time · not-started issues not read yet`))).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(`^${items}, all time${state === "is partly read" && known ? " · 1 not started" : ""} · not-started issues may be missing`))).toBeInTheDocument();
     expect(screen.queryByText(/No work matches/)).not.toBeInTheDocument();
     expect(screen.queryAllByRole("alert")).toHaveLength(state === "failed" ? 1 : 0);
     recovered = true;
     release();
-    if (state === "failed") await act(() => vi.advanceTimersByTimeAsync(60_000)); // the automatic retry
+    if (state !== "is slow") await act(() => vi.advanceTimersByTimeAsync(60_000)); // the next read
     await settle();
     expect(screen.getByText(new RegExp(`^${items}, all time · 1 not started`))).toBeInTheDocument();
+  });
+
+  it.each([["", 0], ["&provider=codex", 1]])("says it in the view of the campaign too, not with a harness (%s)", async (harness, empty) => {
+    await filtered(() => jsonResponse(incomplete()), [], `&campaign_id=51${harness}`);
+    expect(screen.getByText(`0 items in milestone:v4.7${empty ? "" : " · not-started issues may be missing"}`)).toBeInTheDocument();
+    expect(screen.queryAllByText(/No work matches/)).toHaveLength(empty);
   });
 
   it.each([
