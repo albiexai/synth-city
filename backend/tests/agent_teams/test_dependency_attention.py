@@ -101,12 +101,19 @@ async def test_problem_of_an_issue_without_a_work_item(world, person):  # noqa: 
 
 @pytest.mark.parametrize("waiting, text", [
     ("item", "#5 has no ready label and #1 waits for it"), ("issue", "#5 has no ready label and #2 waits for it"),
-    ("both", "#5 has no ready label and #1 and #2 wait for it")])
+    ("both", "#5 has no ready label and #1 and #2 wait for it"),
+    ("not-read", "#5 has no ready label and #1 waits for it"), ("mark", "#5 has no ready label and #1 waits for it"),
+    ("link", "#5 has no ready label and #1 waits for it")])
 async def test_unlabelled_blocker_without_work_is_named_once(world, person, waiting, text):  # noqa: F811
-    if waiting != "issue":
+    """``not-read``: a poll withdraws a queued item without the label. ``link``: it stays when the mark is replaced."""
+    if waiting in ("mark", "link"):
+        await add(world.store, stopped(world, mark=issue(OPEN)) if waiting == "mark" else stopped(
+            world, 1, issue(OPEN), mark=issue(OPEN, 8), event=6, first_brief_at=None))
+    elif waiting != "issue":
         await add(world.store, work(world.scope, 1, **held(decision(1, issue(OPEN)))))
     await world.shown(decision(2, issue(OPEN)), decision(5))
-    await read(world, {5: [], **({2: [READY]} if waiting != "item" else {})})
+    await read(world, {5: [], 2: [READY] if waiting in ("issue", "both") else [],
+                       **({} if waiting == "not-read" else {1: [READY]})})
 
     assert await named(person, world) == [{
         "scope_id": world.scope, "repository": "o/r", "reason": "label_missing", "issue_numbers": [5], "text": text,
@@ -114,16 +121,22 @@ async def test_unlabelled_blocker_without_work_is_named_once(world, person, wait
 
 
 @pytest.mark.parametrize("case", ["waits", "unknown", "labelled", "design", "has-work", "work-elsewhere",
-                                  "unlabelled-work"])
+                                  "unlabelled-issue", "unlabelled-item", "unlabelled-stopped", "stopped-not-read",
+                                  "replaced-mark"])
 async def test_unlabelled_blocker_that_waits_itself_is_quiet(world, person, case):  # noqa: F811
-    """Also one that nobody has decided about, and one that no labelled work waits for."""
+    """Also one that nobody has decided about, and one that no labelled work waits for now."""
     waiting = decision(1, issue(OPEN))
-    await add(world.store, *([] if case == "unlabelled-work" else [work(world.scope, 1, **held(waiting))]),
-              *([work(world.scope, 5)] if case == "has-work" else []))
+    if case in ("unlabelled-stopped", "stopped-not-read", "replaced-mark"):
+        await add(world.store, stopped(world, mark=issue(OPEN), event=6 if case == "replaced-mark" else 7))
+    elif case != "unlabelled-issue":
+        await add(world.store, work(world.scope, 1, **held(waiting)))
+    if case == "has-work":
+        await add(world.store, work(world.scope, 5))
     if case == "work-elsewhere":  # another team has the same repository
         await change(world.store, TeamGithubScope, world.other, repo_owner="O", repo_name="R")
         await add(world.store, work(world.other, 5))
-    await read(world, {1: [], 5: {"labelled": [READY], "design": [DESIGN]}.get(case, [])})
+    await read(world, {5: {"labelled": [READY], "design": [DESIGN]}.get(case, []),
+                       **({} if case == "stopped-not-read" else {1: [] if case.startswith("unlabelled") else [READY]})})
     async with world.store.maker() as db:  # the reading job of this test could not read the links
         await db.execute(delete(DependencyDisplayDecision))
         await db.commit()
