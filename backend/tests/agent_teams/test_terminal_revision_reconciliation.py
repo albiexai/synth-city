@@ -406,6 +406,7 @@ async def test_a_member_reads_the_terminal_revisions_and_only_an_admin_reconcile
                 await db.refresh(revision)
                 assert revision.status == "active"  # neither nobody nor a member changed it
                 report = await caller.get(root + "/terminal-revisions")
+                assert report.status_code == 200 and report.headers["cache-control"] == "no-store"
                 body["expected_context_sha256"] = report.json()["revisions"][0]["context_sha256"]
                 response = await caller.post(url, headers={"Origin": "http://localhost:5173"}, json=body)
                 assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
