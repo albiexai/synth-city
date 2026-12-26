@@ -306,7 +306,7 @@ def back(team, tmp_path, monkeypatch, capsys):  # noqa: F811
         team.github.db = None
         code = await asyncio.to_thread(cli.main, ["before-downgrade", "--json", *options], client=team.github.client)
         run.report = json.loads(capsys.readouterr().out)
-        entry = run.report["repositories"][-1]
+        entry = run.report.get("repositories", [{"problems": [run.report.get("error")], "left": []}])[-1]
         run.problems = entry["problems"]
         return code, {item["issue"]: item["kind"] for item in entry["left"]}
 
@@ -434,17 +434,28 @@ async def test_team_that_is_resumed_meanwhile_is_refused(team, back, options):  
 @pytest.mark.parametrize("model, change", [
     (TeamGithubScope, {"dispatch_label": "new-ready"}), (TeamGithubScope, {"base_ref": "origin/next"}),
     (AgentTeamPreset, {"backlog_milestone": "Next"})], ids=["label", "branch", "milestone"])
+@pytest.mark.parametrize("wal", ["there", "new", "new and gone"])  # the write-ahead log beside the database
 @pytest.mark.asyncio
-async def test_settings_that_change_meanwhile_are_never_safe(team, back, model, change, options):  # noqa: F811
+async def test_settings_that_change_meanwhile_are_never_safe(team, back, tmp_path, model, change, options, wal):  # noqa: F811
     """The answer is about the old settings. With the old label the item would be withdrawn; it has the new one."""
+    async def change_settings():
+        await team.change(model, row_id, **change)
+        if wal == "new and gone":
+            await team.store.kw["bind"].dispose()
     await back.set_state("paused")
     if options:
         await team.add(1)
         team.github.answers[f"{ISSUES}/1"] = team.github.issue(1, labels=("new-ready",))
     rows, row_id = await team.seen(), team.ids.scope if model is TeamGithubScope else team.ids.preset
-    team.github.during[ISSUES] = lambda: team.change(model, row_id, **change)
+    team.github.during[ISSUES] = change_settings
+    if wal != "there":
+        await team.store.kw["bind"].dispose()
+    assert (tmp_path / "names.db-wal").exists() == (wal == "there")
     assert (await back(*options))[0] == 2 and "changed" in back.problems[0]
     assert await team.seen() == rows
+    team.github.listed = {1: [team.github.blocker(40)]}
+    team.github.changes[1] = {"milestone": {"number": 2, "title": "Next"}, "labels": [{"name": READY}, {"name": "new-ready"}]}
+    assert await back() == (1, {1: "held"}), back.problems
 
 
 @pytest.mark.parametrize("change", ["made", "queued again"])

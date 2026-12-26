@@ -82,6 +82,12 @@ def _database(settings, *, write: bool = False) -> str | URL:
     return URL.create("sqlite+aiosqlite", database=str(file), query={} if wal else {"immutable": "1"})
 
 
+def _file_state(database: str | URL) -> tuple | None:
+    """An immutable reader never sees a new commit. So its answer counts only while its file stays the same."""
+    info = os.stat(database.database) if isinstance(database, URL) and "immutable" in database.query else None
+    return info and (info.st_ino, info.st_size, info.st_mtime_ns)
+
+
 def _team_state(scope_id: int | None = None):
     """Of each repository, or of one: is it on, is its dispatch paused, and what decides which issues belong to it."""
     from sqlalchemy import and_, select
@@ -91,8 +97,7 @@ def _team_state(scope_id: int | None = None):
     rows = select(TeamGithubScope.id, and_(TeamGithubScope.enabled, AgentTeamPreset.autonomy_enabled).label("on"),
                   AgentTeamPreset.dispatch_paused, TeamGithubScope.preset_id, TeamGithubScope.repo_owner,
                   TeamGithubScope.repo_name, TeamGithubScope.dispatch_label, TeamGithubScope.base_ref,
-                  AgentTeamPreset.backlog_milestone,
-                  ).join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id)
+                  AgentTeamPreset.backlog_milestone).join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id)
     return rows if scope_id is None else rows.where(TeamGithubScope.id == scope_id)
 
 
@@ -152,8 +157,7 @@ async def _items(db, scope_id: int) -> dict[int, Row]:
     """The current items of a repository by issue number. Named columns: a v4.6 database does not have the new ones."""
     from sqlalchemy import exists, or_, select
 
-    from app.models.database import GithubWorkItem as item
-    from app.models.database import GithubWorkspace
+    from app.models.database import GithubWorkItem as item, GithubWorkspace
 
     return {row.issue_number: row for row in await db.execute(select(
         item.id, item.issue_number, item.dispatch_status, item.attention_disposition, item.github_updated_at,
@@ -334,7 +338,7 @@ async def _run(database: str | URL, client, settings, back: bool, failed: dict[i
     from app.services.github_client import GithubClient
 
     client = client or GithubClient()
-    engine = _read_only_engine(database)
+    opened, engine = _file_state(database), _read_only_engine(database)
     sessions = async_sessionmaker(engine.execution_options(postgresql_readonly=True),
                                   autoflush=False, expire_on_commit=False)
     try:
@@ -365,6 +369,8 @@ async def _run(database: str | URL, client, settings, back: bool, failed: dict[i
                 after = {row.id: row for row in await db.execute(_team_state())}
                 # A paused team still polls: an item that waits again meanwhile was judged as a stopped one.
                 changed = {scope_id for scope_id, items in seen.items() if await _items(db, scope_id) != items}
+            if opened and (_file_state(database) != opened or os.path.exists(f"{database.database}-wal")):
+                raise _Refused("The database changed during the check. Run it again.")
             if after.keys() - before.keys():
                 raise _Refused("A repository was added during the check. Run it again.")
             for entry in entries:
