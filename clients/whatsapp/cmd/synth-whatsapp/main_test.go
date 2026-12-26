@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"synth.local/whatsapp/internal/config"
+	"synth.local/whatsapp/internal/setup"
 )
 
 // stopped is a context that has ended, so that run stops at once.
@@ -35,7 +36,7 @@ func TestCommands(t *testing.T) {
 	check := func(args []string, code int, stdoutHas, stderrHas string) {
 		t.Helper()
 		var stdout, stderr strings.Builder
-		got := run(stopped(), args, env, "", &stdout, &stderr)
+		got := run(stopped(), args, env, "", setup.Terminal{}, &stdout, &stderr)
 		if got != code || !strings.Contains(stdout.String(), stdoutHas) || !strings.Contains(stderr.String(), stderrHas) {
 			t.Errorf("run %q = %d, stdout %q, stderr %q; want %d, %q, %q",
 				args, got, stdout.String(), stderr.String(), code, stdoutHas, stderrHas)
@@ -44,7 +45,8 @@ func TestCommands(t *testing.T) {
 
 	check([]string{"version"}, 0, version, "")
 	check([]string{"run"}, 0, "", "run synth-whatsapp setup")
-	for _, command := range []string{"setup", "status", "unlink"} {
+	check([]string{"setup"}, 1, "", "needs a terminal")
+	for _, command := range []string{"status", "unlink"} {
 		check([]string{command}, 1, "", command+" is not available yet")
 	}
 	for _, args := range [][]string{nil, {"other"}, {"run", "extra"}} {
@@ -66,9 +68,9 @@ func TestSecondRunIsRefused(t *testing.T) {
 	if err := config.Prepare(state, os.Geteuid()); err != nil {
 		t.Fatal(err)
 	}
-	start := func() (int, string) {
+	start := func(command string) (int, string) {
 		var stderr strings.Builder
-		code := run(stopped(), []string{"run"}, stateIn(state), "", io.Discard, &stderr)
+		code := run(stopped(), []string{command}, stateIn(state), "", setup.Terminal{}, io.Discard, &stderr)
 		return code, stderr.String()
 	}
 
@@ -76,13 +78,16 @@ func TestSecondRunIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code, text := start(); code != 1 || !strings.Contains(text, "another synth-whatsapp") {
-		t.Fatalf("run under a held lock = %d, %q", code, text)
+	for _, command := range []string{"run", "setup"} {
+		code, text := start(command)
+		if code != 1 || !strings.Contains(text, "another synth-whatsapp") || !strings.Contains(text, "stop the service") {
+			t.Fatalf("%s under a held lock = %d, %q", command, code, text)
+		}
 	}
 	release()
 	// A run that ends gives the lock back.
 	for range 2 {
-		if code, text := start(); code != 0 {
+		if code, text := start("run"); code != 0 {
 			t.Fatalf("run = %d, %q", code, text)
 		}
 	}
@@ -95,7 +100,7 @@ func TestSecondRunIsRefused(t *testing.T) {
 	if err := os.Symlink(filepath.Join(t.TempDir(), "elsewhere"), lock); err != nil {
 		t.Fatal(err)
 	}
-	if code, text := start(); code != 1 || !strings.Contains(text, "symbolic link") {
+	if code, text := start("run"); code != 1 || !strings.Contains(text, "symbolic link") {
 		t.Fatalf("run with a linked lock file = %d, %q", code, text)
 	}
 }
@@ -107,7 +112,7 @@ func TestStandardLogIsDiscarded(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(before) })
 	log.SetOutput(&written)
 
-	run(stopped(), []string{"version"}, func(string) string { return "" }, "", io.Discard, io.Discard)
+	run(stopped(), []string{"version"}, func(string) string { return "" }, "", setup.Terminal{}, io.Discard, io.Discard)
 	log.Printf("zebra-marker")
 	slog.Error("zebra-marker")
 	if written.Len() != 0 {

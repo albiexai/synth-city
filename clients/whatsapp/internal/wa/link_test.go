@@ -128,6 +128,18 @@ func TestScanEndsWithoutTheLibrary(t *testing.T) {
 	}
 }
 
+// The limit is for the first code. A scan can take longer than that.
+func TestScanOutlastsTheLimitForTheFirstCode(t *testing.T) {
+	items := make(chan whatsmeow.QRChannelItem, 2)
+	items <- code("one")
+	err, _ := scan(t, context.Background(), 10*time.Millisecond, items, func(*session, string) {
+		time.AfterFunc(3*firstCodeLimit, func() { items <- whatsmeow.QRChannelSuccess })
+	})
+	if err != nil {
+		t.Error(err)
+	}
+}
+
 // The library asks for a new connection after the scan. Not confirmed by the trial.
 func TestScanWaitsForTheRequestForANewConnection(t *testing.T) {
 	scanned := codes(code("one"), whatsmeow.QRChannelSuccess)
