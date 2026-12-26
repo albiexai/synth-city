@@ -153,15 +153,19 @@ async def policy_state(maker):
 def before_the_lock(monkeypatch, write, action):
     """Run ``action`` once, after the route admitted the caller and before the write has the policy lock.
 
-    A new team is in its transaction before the lock, so there it runs just before that insert.
+    A new team is in its transaction before the lock, so there it runs just before that insert. A module that the
+    request imports for the first time keeps ``interrupted`` as its lock. A later call must only take the real lock:
+    the request then writes, and a second ``action`` would wait for that write (#3065).
     """
     owner, name = ((agent_team_service, "_ensure_preset_name_is_unique") if write == "create a team"
                    else (policy, "serialize_policy_write"))
     original = getattr(owner, name)
+    pending = [action]
 
     async def interrupted(*args, **options):
-        monkeypatch.setattr(owner, name, original)
-        await action()
+        if pending:
+            monkeypatch.setattr(owner, name, original)
+            await pending.pop()()
         return await original(*args, **options)
 
     monkeypatch.setattr(owner, name, interrupted)
@@ -199,18 +203,19 @@ async def test_a_caller_who_lost_access_during_the_wait(write, loss, refusal, re
         async with store.begin() as db:
             if loss == "session":
                 await revoke_user_sessions(db, CALLER, reason="fixture")
-                return
-            if loss == "role and team":
-                await db.execute(update(FactoryUser).where(FactoryUser.id == CALLER).values(role="member"))
-            await db.delete(await db.get_one(TeamDirector, (TEAM_ID, CALLER)))
-            if write == "remove a Director":  # So the rule on the last Director does not refuse first.
-                db.add(TeamDirector(preset_id=TEAM_ID, user_id=TARGET))
+            else:
+                if loss == "role and team":
+                    await db.execute(update(FactoryUser).where(FactoryUser.id == CALLER).values(role="member"))
+                await db.delete(await db.get_one(TeamDirector, (TEAM_ID, CALLER)))
+                if write == "remove a Director":  # So the rule on the last Director does not refuse first.
+                    db.add(TeamDirector(preset_id=TEAM_ID, user_id=TARGET))
         seen.append(await policy_state(store))
 
     seen = [await policy_state(store)]
     before_the_lock(monkeypatch, write, lose)
     with callers.gated_app(store) as app:
         response = await call(app, token, write)
+    assert len(seen) == 2  # The caller lost the access during the request.
     if refusal is None or not required:  # Without required sign-in the answer is the one of v4.6.1.
         assert response.status_code == WRITES[write][3], response.json()
         return
