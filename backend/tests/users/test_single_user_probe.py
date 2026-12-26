@@ -6,7 +6,6 @@ import json
 import re
 import subprocess
 import sys
-from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,6 +14,8 @@ import pytest
 from fastapi.routing import APIRoute
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests.users.external_effects import record_external_effects
 
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "single-user-probe.py"
 _CONFIGURED_KEY = "single-user-probe-fake-configured-key"
@@ -28,23 +29,6 @@ def _load_probe():
 
 
 probe = _load_probe()
-
-
-@contextmanager
-def _record_external_effects(calls: list):
-    # tmux, git and provider CLIs all start through subprocess; outbound HTTP goes through the httpx transports.
-    def effect(name):
-        def refuse(*_args, **_kwargs):
-            calls.append(name)
-            raise OSError(f"probe test refused {name}")
-        return refuse
-
-    with (
-        patch.object(subprocess, "Popen", effect("subprocess")),
-        patch.object(httpx.HTTPTransport, "handle_request", effect("httpx")),
-        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", effect("httpx")),
-    ):
-        yield
 
 
 async def _row_counts(engine) -> dict[str, int]:
@@ -87,7 +71,7 @@ async def _run(tmp_path, configured_key: str) -> dict:
         with (
             patch.object(settings, "operator_token", configured_key),
             patch.dict(app.dependency_overrides, {get_db: isolated_db}),
-            _record_external_effects(calls),
+            record_external_effects(calls),
         ):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost",
                                          event_hooks={"request": [remember]}) as client:

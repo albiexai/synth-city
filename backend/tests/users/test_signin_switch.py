@@ -43,6 +43,7 @@ def configure(monkeypatch):
         for name, value in values.items():
             monkeypatch.setattr(settings, name, value)
 
+    apply(signin_required=False)  # These tests compare both modes: each one starts with the switch off.
     return apply
 
 
