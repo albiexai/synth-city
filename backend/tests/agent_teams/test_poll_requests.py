@@ -4,13 +4,15 @@ No transaction is open during a request, and nothing that changed during it is o
 request inside a transaction. Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated, disposable database to run the same tests
 on PostgreSQL.
 """
+from datetime import datetime
 from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
 
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, GithubWorkItem, TeamGithubScope
-from app.services import factory_audit_service as audit, github_watcher_service as watcher_module
+from app.services import factory_audit_service as audit, github_end_stopped_item_service as ending
+from app.services import github_watcher_service as watcher_module
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_watcher_service import github_watcher_service
 from tests.agent_teams.test_dependency_poll import ISSUES, team  # noqa: F401 - the fixture
@@ -147,3 +149,30 @@ async def test_escalation_is_saved_before_the_next_item(team, monkeypatch):  # n
 
     assert failing.await_count == 2 and rows[2].dispatch_status == "dispatched"
     assert (rows[1].dispatch_status, rows[1].escalation_reason) == ("escalated", "dispatch_label_removed")
+
+
+async def test_item_that_a_faster_poll_writes_after_the_check_stays(team, monkeypatch, caplog):  # noqa: F811
+    """The answer of the late poll has the same second as the item. Its write asks again which of the two is newer."""
+    await team.change(AgentTeamPreset, team.ids.preset, backlog_milestone="V1")
+    second = datetime.fromisoformat(team.github.issue(1)["updated_at"]).replace(tzinfo=None)
+    item = await team.add(1, github_updated_at=second, updated_at=second)
+    team.github.listed = {1: []}
+    team.github.changes[1]["milestone"] = {"number": 2, "title": "V2"}
+    end_stopped_item = ending.end_stopped_item
+
+    async def after_the_faster_poll(db, *args, **options):
+        await db.commit()  # the check is over
+        await team.change(GithubWorkItem, item, updated_at=datetime.utcnow())
+        return await end_stopped_item(db, *args, **options)
+
+    async def poll():
+        async with team.store() as db:
+            await github_watcher_service.poll_scope(
+                db, await db.get(TeamGithubScope, team.ids.scope), team.github.client, dependencies=team.github.gate)
+        return (await team.seen())[1].dispatch_status
+
+    monkeypatch.setattr(ending, "end_stopped_item", after_the_faster_poll)
+    assert await poll() == "pending" and "end_stopped_item_context_changed" in caplog.text
+
+    monkeypatch.setattr(ending, "end_stopped_item", end_stopped_item)
+    assert await poll() == "cancelled"

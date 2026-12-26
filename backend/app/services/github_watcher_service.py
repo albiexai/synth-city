@@ -36,7 +36,7 @@ from app.services.github_work_item_disposition_service import deferral_facts
 from app.services.campaign_upgrade_service import resolve_upgrade_campaign
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
-from app.services.github_withdrawal_service import withdraw_absent, written_since
+from app.services.github_withdrawal_service import reading_is_newer, withdraw_absent
 from app.services.issue_links_service import IssueLinks
 from app.services.operations_health_service import operations_health_service, record_uncovered_notice
 from app.services.ready_list_service import ReadyList
@@ -445,7 +445,7 @@ async def milestone_predecessor(db, scope, item):
     return (previous.id, previous.dispatch_head_ref) if previous is not None else None
 
 
-async def defer_milestone_exit(db, scope, item, title, updated_at=None):
+async def defer_milestone_exit(db, scope, item, title, updated_at=None, *, only_if=()):
     from mcp_shim.work_remaining_protocol import public_generation
 
     from app.services import factory_audit_service as audit
@@ -459,7 +459,7 @@ async def defer_milestone_exit(db, scope, item, title, updated_at=None):
     try:
         await end_stopped_item(db, item, scope, request, allow_unstarted=True,
             actor=audit.derive_actor(actor_kind="scheduler", scheduler=_WATCHER_SCHEDULER),
-            observed_github_updated_at=_parse_gh_ts(updated_at) if updated_at else None)
+            observed_github_updated_at=_parse_gh_ts(updated_at) if updated_at else None, only_if=only_if)
     except ValueError as exc:
         if item.dispatch_status != "pending" or str(exc) != "item_not_stopped":
             raise
@@ -780,13 +780,12 @@ class GithubWatcherService:
 
     async def _defer_current(self, db, scope, item_id, issue, read_started_at):
         item = await db.get(GithubWorkItem, item_id, populate_existing=True)
-        observed = issue.get("updated_at")
-        if item is not None and item.dispatch_status in ("pending", *_RECOVERABLE_STATUSES) and (
-                observed is None or _parse_gh_ts(observed) >= item.github_updated_at):
-            if observed and _parse_gh_ts(observed) == item.github_updated_at and await db.scalar(
-                    select(GithubWorkItem.id).where(GithubWorkItem.id == item_id, written_since(read_started_at))):
-                return  # the next poll reads the issue again
-            await defer_milestone_exit(db, scope, item, milestone_title(issue), observed)
+        if item is None or item.dispatch_status not in ("pending", *_RECOVERABLE_STATUSES):
+            return
+        current = reading_is_newer(issue, read_started_at)
+        # The write asks the same again. Otherwise the next poll reads the issue again.
+        if await db.scalar(select(GithubWorkItem.id).where(GithubWorkItem.id == item_id, current)):
+            await defer_milestone_exit(db, scope, item, milestone_title(issue), issue["updated_at"], only_if=(current,))
 
     async def _reconcile_closed_issues(
         self,

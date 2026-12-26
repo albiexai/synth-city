@@ -96,8 +96,12 @@ async def end_pending_requests(db, item_id: int, *, now: datetime) -> None:
 
 async def end_stopped_item(
     db, item, scope, request, *, actor, before_commit=None, allow_unstarted=False, observed_github_updated_at=None,
+    only_if=(),
 ):
-    """Record the disposition and clear the same inspected acquisition in one transaction."""
+    """Record the disposition and clear the same inspected acquisition in one transaction.
+
+    ``only_if``: more conditions of the write.
+    """
     item_id, scope_id = item.id, item.scope_id
     operation_id = f"end_stopped_item:{request.operation_id}"
     request_sha = digest([item_id, scope_id, item.created_at.isoformat(), request.model_dump(mode="json")])
@@ -136,7 +140,7 @@ async def end_stopped_item(
         identity_fields += ("github_updated_at",)
     original_status = item.dispatch_status
     conditions = [GithubWorkItem.id == item_id, *(
-        getattr(GithubWorkItem, field) == getattr(item, field) for field in identity_fields)]
+        getattr(GithubWorkItem, field) == getattr(item, field) for field in identity_fields), *only_if]
     workspace = await github_workspace_service.get_leased_workspace(db, item_id)
     if unstarted and workspace is not None:
         raise ValueError("item_not_stopped")

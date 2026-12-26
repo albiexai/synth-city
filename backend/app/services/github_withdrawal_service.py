@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Literal
 
-from sqlalchemy import ColumnElement, exists, func, or_, select
+from sqlalchemy import ColumnElement, and_, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import AgentTeamPreset, GithubWorkItem, TeamGithubScope
@@ -51,6 +51,12 @@ def _still_as_read(scope: TeamGithubScope, issue: Mapping) -> Sequence[ColumnEle
     )
 
 
+def reading_is_newer(issue: Mapping, read_started_at: datetime) -> ColumnElement[bool]:
+    item, updated_at = GithubWorkItem, _updated_at(issue)
+    return or_(item.github_updated_at < updated_at,
+               and_(item.github_updated_at == updated_at, ~written_since(read_started_at)))
+
+
 async def withdraw_unstarted(
     db: AsyncSession, scope: TeamGithubScope, reservation: Reservation, *,
     issue: Mapping, observed_at: datetime, reason: Literal["label_removed", "issue_closed"],
@@ -74,9 +80,8 @@ async def withdraw_unstarted(
             scope_id=scope.id, item_id=reservation.item_id, action_outcome="applied", sanitized_reason=reason,
             before_values={"dispatch_status": "pending"}, after_values={"dispatch_status": "cancelled"})
 
-    newer = or_(GithubWorkItem.github_updated_at < _updated_at(issue), ~written_since(observed_at))
     withdrawn = await release_unstarted(
-        db, scope, reservation, audit=record, only_if=(*_still_as_read(scope, issue), newer),
+        db, scope, reservation, audit=record, only_if=(*_still_as_read(scope, issue), reading_is_newer(issue, observed_at)),
         then=dict(dispatch_status="cancelled", pending_reason=None, status_note=_NOTES[reason],
                   milestone_replaced_at=now))
     await db.commit()  # a refused release reads its rows again, and the caller can ask GitHub next
