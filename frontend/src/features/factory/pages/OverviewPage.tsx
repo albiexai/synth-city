@@ -128,7 +128,7 @@ export function OverviewPage() {
   liveTeams.forEach(({ preset, campaignId }, index) => {
     health[preset.id] = { campaignId, state: healthStates[index] };
   });
-  const rows = needsYouRows(matching, summaries, liveByTeam);
+  const rows = needsYouRows(matching, summaries, liveByTeam, needsFilter);
   const selectedTeam = teamId ? Number(teamId) : owningTeam;
   const campaignId = selectedTeam === undefined ? undefined : liveByTeam.get(selectedTeam);
   const tileQuery = new URLSearchParams(query);
