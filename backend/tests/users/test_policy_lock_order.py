@@ -335,7 +335,7 @@ async def test_a_mail_write_and_the_end_of_its_credential_take_turns(
     """The first one has the actor's row, and the other waits for its commit. Only a write that came first is stored."""
     signin_config.signin_required = True
     monkeypatch.setattr(settings, "signin_required", True)
-    # A check-in reads these after its commit, and the reads know only SQLite.
+    # A check-in reads these after its commit. They are not part of this case.
     monkeypatch.setattr(github_team_idle_service, "projection", AsyncMock(return_value=[]))
     monkeypatch.setattr(mail_request_stall_service, "projection", AsyncMock(
         return_value=UnansweredRequestView(items=[], complete=True)))
