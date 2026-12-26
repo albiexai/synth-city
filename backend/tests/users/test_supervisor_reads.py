@@ -9,10 +9,10 @@ from starlette.requests import HTTPConnection
 
 from app.api.v1 import deps, factory_maintenance
 from app.api.v1.read_authority import (
-    READ_AUTHORITY, SUPERVISOR_READS, ActorReadIdentity, require_user_or_legacy_operator,
+    READ_AUTHORITY, SUPERVISOR_READS, ActorReadIdentity, require_agent_or_user, require_user_or_legacy_operator,
 )
 from app.models.database import (
-    AgentTeamSlot, Campaign, GithubHeadReview, GithubWorkItem, GithubWorkspace, SupervisorSession, TeamDirector,
+    AgentTeamSlot, Campaign, GithubApprovalRequest, GithubHeadReview, GithubWorkItem, GithubWorkspace, SupervisorSession, TeamDirector,
 )
 from app.services import factory_projection_service as projections
 from app.services import supervisor_caller as caller
@@ -143,6 +143,22 @@ async def test_warm_admin_cache_not_served_to_supervisor(client, teams, user_sto
     assert again.status_code == 200 and again.headers["etag"] != warmed.headers["etag"]
 
 
+async def test_approval_history_is_redacted_and_the_coordination_request_refused(client, teams, user_store):
+    """A Supervisor cannot use the nonce, and the coordination request is not one of its reads. (#3250)"""
+    async with user_store.begin() as db:
+        db.add(GithubApprovalRequest(
+            work_item_id=teams[0]["item_id"], request_kind="initial_plan", approval_round=1, status="pending",
+            dispatch_nonce="synthetic-nonce", reason="synthetic-reason", request_fingerprint="fixture",
+            owner_member_id=teams[0]["member_id"], leader_member_id=teams[0]["member_id"]))
+    history, request = (API + "/agent-teams" + path for path in (
+        "/github-work-items/{item_id}/approval-requests", "/github-scopes/{scope_id}/coordination-request"))
+    response = await client.get(_on(history, teams[0]), headers=HEADERS)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    (row,) = response.json()
+    assert row["details_redacted"] is True and {"dispatch_nonce", "reason"}.isdisjoint(row)
+    assert refusal(await client.get(_on(request, teams[0]), headers=HEADERS)) == (401, "signin_required")
+
+
 async def test_after_stop_the_next_read_is_refused(client, teams, user_store):
     path = _on(API + "/agent-teams/presets/{preset_id}", teams[0])
     assert (await client.get(path, headers=HEADERS)).status_code == 200
@@ -181,6 +197,10 @@ async def test_only_a_marked_supervisor_read_passes_the_user_only_handlers(signi
     assert await deps.require_mail_session_or_operator(None, None, None, _marked(actor, supervisor_read=True)) is None
     with pytest.raises(HTTPException):
         await deps.require_mail_session_or_operator(None, None, None, _marked(actor, supervisor_read=False))
+    assert await require_agent_or_user(_marked(actor, supervisor_read=True), None, None, None) is actor
+    for unchecked in (actor, None):
+        with pytest.raises(HTTPException, match="signin_required"):
+            await require_agent_or_user(_marked(unchecked, supervisor_read=False), None, None, None)
 
 
 async def test_terminal_revisions_are_redacted_for_a_supervisor(monkeypatch):

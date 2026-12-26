@@ -98,7 +98,7 @@
   "GET /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/readiness": "read=admin_or_team_director targets=scope:scope_id",
   "POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release": "team_director targets=scope:scope_id,workspace:workspace_id",
   "POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/reprobe": "team_director targets=scope:scope_id,workspace:workspace_id",
-  "GET /api/v1/agent-teams/github-work-items/{item_id}/approval-requests": "read=agent_or_user supervisor=work_item:item_id",
+  "GET /api/v1/agent-teams/github-work-items/{item_id}/approval-requests": "read=agent_or_user agent_teams=work_item:item_id supervisor=work_item:item_id",
   "POST /api/v1/agent-teams/github-work-items/{item_id}/approval-requests/{request_id}/cancel": "team_director targets=work_item:item_id",
   "POST /api/v1/agent-teams/github-work-items/{item_id}/claim-continuation": "agent targets=work_item:item_id",
   "POST /api/v1/agent-teams/github-work-items/{item_id}/continuation-requests": "agent targets=work_item:item_id",
