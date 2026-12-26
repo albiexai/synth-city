@@ -32,6 +32,13 @@ final class _Transport implements FactoryTransport {
   void close() {}
 }
 
+/// One answer of a v4.7 wire fixture (DP-K1a).
+Map<String, dynamic> _v47(String name, String view) {
+  final file = File('../../backend/tests/fixtures/v47_wire/$name.json');
+  return (jsonDecode(file.readAsStringSync()) as Map<String, dynamic>)[view]
+      as Map<String, dynamic>;
+}
+
 void main() {
   final origin = Uri.parse('https://factory.example:8443');
   final work = origin.resolve('/api/v1/factory/work-items');
@@ -510,4 +517,41 @@ void main() {
       }
     },
   );
+
+  test('reads the v4.7 Work pages of one campaign', () async {
+    // In scope (null is unknown), done, and the state and category of each row.
+    for (final (name, inScope, done, rows) in [
+      ('unread_repository', null, 0, <(String, String)>[]),
+      ('before_first_reading', null, 0, [('dispatched', 'active')]),
+      (
+        'finished_with_uncertain',
+        2,
+        2,
+        [('merged', 'finished'), ('merged', 'finished')],
+      ),
+      ('held_item', 2, 0, [('pending', 'queued')]),
+      ('not_started_with_reason', 2, 0, <(String, String)>[]),
+    ]) {
+      final client = FactoryClient(
+        transport: _Transport(_json(_v47(name, 'work'))),
+      );
+      addTearDown(client.close);
+
+      final page = await client.workItems(
+        origin,
+        category: 'all',
+        campaignId: 1,
+      );
+      expect(
+        (page.campaign!.inScope, page.campaign!.done),
+        (inScope, done),
+        reason: name,
+      );
+      expect(
+        [for (final row in page.items) (row.state, row.category)],
+        rows,
+        reason: name,
+      );
+    }
+  });
 }
