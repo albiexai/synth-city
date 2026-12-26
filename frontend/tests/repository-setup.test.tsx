@@ -316,6 +316,33 @@ describe("guided repository setup", () => {
   });
 
   // invariant
+  it.each([
+    ["operator_token_not_required", true],
+    ["operator_token_configured", false],
+  ])("names the gaps and their remedies at Review, before saving, when the check says %s (#3195)", async (code, named) => {
+    mocks.apiClient.mockImplementation((endpoint: string) => Promise.resolve(endpoint.startsWith("factory/setup-preflight") ? {
+      status: "blocked", observed_at: "2026-10-05T00:00:00Z",
+      checks: {
+        operator_credential: { status: "ready", code, remedy: "No action is required for this check." },
+        labels: { status: "blocked", code: "selected_labels_missing", remedy: "Create the labels." },
+      },
+    } : { members: [] }));
+    render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+
+    fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
+    fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
+    fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review setup" }));
+
+    expect(screen.queryAllByText(/labels: blocked \(selected_labels_missing\)\. Remedy: Create the labels\./))
+      .toHaveLength(named ? 1 : 0);
+    expect(screen.queryByText(/operator_credential: ready/)).not.toBeInTheDocument();
+  });
+
   it("keeps activation blocked while shared readiness has gaps", async () => {
     const preflight = {
       status: "ready", observed_at: "2026-10-05T00:00:00Z", checked_at: "2026-10-05T00:00:00Z",
