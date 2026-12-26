@@ -17,10 +17,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.database import get_db
 from app.api.v1.deps import factory_read_visibility, operator_audit_actor, operator_write_context, require_operator
-from app.api.v1.read_authority import read_team_scope, require_user_or_legacy_operator
+from app.api.v1.read_authority import read_identity, read_team_scope, require_user_or_legacy_operator
 from app.config import settings
 from app.models import factory_schemas as wire
-from app.models.database import Campaign
+from app.models.database import Campaign, MailAgentSession
 from app.models.repository_test_suites import RepositoryTestSuite, TestDetector
 from app.models.schemas import (
     FactoryReviewAcceptanceDeclaration, SetupPreflightRequest, SetupPreflightResponse,
@@ -35,6 +35,7 @@ from app.services import campaign_snapshot_service as campaign_snapshots
 from app.services import factory_campaign_list_service as campaign_list_service
 from app.services import factory_projection_service as projections
 from app.services import milestone_state_service
+from app.services.dependency_projection import Reader, reader_for
 from app.services.principal import Principal
 from app.services.retro_bottleneck_service import CampaignBottleneckResponse
 from app.services.shared_read_cache import shared_read_cache
@@ -432,6 +433,22 @@ async def _shared_projection(request, db, visibility, query, model, load, *, ret
     )
 
 
+async def _dependency_reader(request: Request, db: AsyncSession, visibility: tuple) -> Reader:
+    """Whose issues the caller may see now. The cache key and the answer both use this one object.
+
+    So a caller who lost a repository gets another key at once, and never the answer from before. Its session ends
+    here: a cache hit and a waiting request hold no transaction.
+    """
+    principal = read_identity(request)
+    if principal is None:  # sign-in is off: only a credential that the visibility check has verified counts
+        if visibility[0] == "operator":
+            principal = "emergency_key"
+        elif visibility[0] == "member":
+            principal = MailAgentSession(team_preset_id=visibility[3])
+    async with async_sessionmaker(db.bind)() as session:
+        return await reader_for(session, principal)
+
+
 @router.get("/overview", response_model=wire.OverviewResponse)
 async def overview(request: Request, selected: wire.FactoryFilters = Depends(filters), db=Depends(get_db),
                    visibility: tuple = Depends(factory_read_visibility)):
@@ -448,10 +465,12 @@ async def work_items(
 ):
     # Key by field name: model_dump() omits unset optional filters, so positional values alone would
     # give owner_slot_id=N and issue_number=N the same shared-read key.
-    query = ("work-list", tuple(selected.model_dump().items()), limit, cursor)
+    reader = await _dependency_reader(request, db, visibility)
+    query = ("work-list", tuple(selected.model_dump().items()), limit, cursor, reader.key)
     team_ids = read_team_scope(request)
-    return await _shared_projection(request, db, visibility, query, wire.WorkListResponse,
-                                    lambda snapshot: projections.work_list(snapshot, selected, limit, cursor, team_ids))
+    return await _shared_projection(
+        request, db, visibility, query, wire.WorkListResponse,
+        lambda snapshot: projections.work_list(snapshot, selected, limit, cursor, team_ids, reader))
 
 
 @router.get("/work-items/{item_id}", response_model=wire.WorkDetailResponse)
@@ -459,8 +478,9 @@ async def work_item(item_id: int, request: Request, db=Depends(get_db),
                     visibility: tuple = Depends(factory_read_visibility)):
     if not 0 < item_id < 2**63:
         raise projections.FactoryReadError("invalid_filter", 422)
-    return await _shared_projection(request, db, visibility, ("work-detail", item_id), wire.WorkDetailResponse,
-                                    lambda snapshot: projections.work_detail(snapshot, item_id))
+    reader = await _dependency_reader(request, db, visibility)
+    return await _shared_projection(request, db, visibility, ("work-detail", item_id, reader.key), wire.WorkDetailResponse,
+                                    lambda snapshot: projections.work_detail(snapshot, item_id, reader))
 
 
 @router.get("/milestone-states", response_model=wire.MilestoneStatesResponse)

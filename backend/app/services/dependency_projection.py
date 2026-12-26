@@ -5,7 +5,7 @@ factory's GitHub access can read, so it never leaves the services as it is.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, get_args
 
@@ -22,6 +22,7 @@ from app.services.supervisor_ownership import teams_acting
 
 if TYPE_CHECKING:
     from app.api.v1.read_authority import ReadIdentity
+    from app.services.dependency_display_service import Cycle
 
 HIDDEN_TEXT = "Waiting for an issue in another repository"
 _TEXTS: dict[HoldReason, str] = {
@@ -51,6 +52,11 @@ class Reader:
     repositories: frozenset[str]
     # GitHub's number for each name that the factory knows. None: the name had two, so another repository has it now.
     numbers: Mapping[str, int | None] = field(default_factory=dict)
+
+    @property
+    def key(self) -> Hashable:
+        """All that decides what this reader sees. An answer for one key is never given to a reader with another."""
+        return self.repositories, frozenset(self.numbers.items())
 
     def sees(self, blocker: Blocker, target: BaseTarget) -> bool:
         """The numbers decide first. A name alone can belong to another repository than the one that a scope names."""
@@ -145,22 +151,27 @@ def project(evaluation: Evaluation, reader: Reader, *, held: bool) -> Dependency
     )
 
 
-def project_cycle(cycle: Sequence[IssueKey], reader: Reader) -> CycleInfo:
-    """Name the visible issues of a cycle. It says that others exist, but not how many."""
-    visible = [(repository, number) for repository, number in cycle if repository in reader.repositories]
-    hidden = len(visible) < len(cycle)
-    one_repository = len({repository for repository, _ in visible}) == 1
-    names = [f"#{number}" if one_repository else f"{repository}#{number}" for repository, number in visible]
+def project_cycle(cycle: Cycle, reader: Reader, target: BaseTarget) -> CycleInfo:
+    """Name the visible issues of a cycle, for an item of ``target``. It says that others exist, but not how many.
+
+    The rules are those of ``project``. An issue with two repository numbers is hidden: nobody knows which one is meant.
+    """
+    issues, names = [], []
+    for links in cycle.links:
+        numbers = {link.repository_id for link in links} - {None}
+        if len(numbers) > 1 or not all(reader.sees(link, target) for link in links):
+            continue
+        link = min(links, key=lambda link: link.repository)
+        issues.append(CycleIssue(
+            repository=link.repository, number=link.number, url=_url(link.repository, link.number)))
+        names.append(f"#{link.number}" if reader.is_own(link, target) else f"{link.repository}#{link.number}")
+    hidden = len(issues) < len(cycle.links)
     if hidden:
         names.append("an issue in another repository")
-    if not visible:
+    if not issues:
         text = HIDDEN_TEXT
     elif len(names) == 1:
         text = f"{names[0]} waits for itself"
     else:
         text = f"{', '.join(names[:-1])} and {names[-1]} wait for each other"
-    return CycleInfo(
-        text=text, hidden=hidden,
-        issues=[CycleIssue(repository=repository, number=number, url=_url(repository, number))
-                for repository, number in visible],
-    )
+    return CycleInfo(text=text, hidden=hidden, issues=issues)
