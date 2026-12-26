@@ -12,7 +12,7 @@ import type { AgentTeamPreset } from '../src/types/agentTeams'
 import type { CampaignRow, WorkProjection } from '../src/types/factory'
 import type { AgentProviderId } from '../src/types/providers'
 import { jsonResponse, settle } from './helpers/factory'
-import { fixtureFetch } from './helpers/authStatus'
+import { fixtureFetch, asMember } from './helpers/authStatus'
 import featureMap from '../e2e/feature-map.json'
 import catalogs from './fixtures/provider-operations/v1/catalog.json'
 
@@ -56,7 +56,7 @@ const optionsIn = (name: string) => {
 }
 const open = async () => { act(() => openSwitcher()); await settle(); await settle() }
 
-beforeEach(() => { resetFactoryReads(); localStorage.clear() })
+beforeEach(() => { asMember(); resetFactoryReads(); localStorage.clear() })
 afterEach(() => { cleanup(); resetFactoryReads(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
 describe('quick switcher', () => {
