@@ -13,20 +13,20 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import HTTPException, Request
 from sqlalchemy import delete, func, select, update
 
 from app.api.v1 import auth_github, auth_github_device
-from app.api.v1.router import router
 from app.config import Settings, settings
-from app.database import get_db
+from app.main import app
 from app.models.database import (
     AgentTeamPreset, FactoryAuditEvent, FactoryUser, SigninAttempt, TeamDirector, UserSession,
 )
 from app.services import github_device_signin, github_signin
 from app.services.github_client import github_client
 from app.services.github_offline import github_signin_http_client, warn_ignored_github_api_base
-from app.services.user_sessions import create_session, signin_enabled
+from app.services.user_sessions import create_session
+from tests.auth_clients import anonymous, gated_app, member
 from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team, seed_user, user_store as user_store
 
 pytestmark = pytest.mark.invariant
@@ -123,15 +123,6 @@ async def web(user_store, monkeypatch):
     }.items():
         monkeypatch.setattr(settings, name, val)
 
-    async def isolated_db():
-        async with user_store() as db:
-            try:
-                yield db
-                await db.commit()
-            except Exception:
-                await db.rollback()
-                raise
-
     provider = FakeGithub()
     transport = httpx.MockTransport(provider.handle)
     for oauth in (github_signin, github_device_signin):
@@ -139,15 +130,20 @@ async def web(user_store, monkeypatch):
             oauth, "github_http_client",
             lambda base_url, _: httpx.AsyncClient(transport=transport, base_url=base_url),
         )
-    app = FastAPI()
-    app.dependency_overrides[get_db] = isolated_db
-    app.include_router(router, prefix="/api/v1")
-    async with (
-        httpx.AsyncClient(transport=transport, base_url="https://api.github.test") as github,
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
-    ):
-        monkeypatch.setattr(github_client, "_http", github)
-        yield client, provider
+    with gated_app(user_store) as app:
+        async with (
+            httpx.AsyncClient(transport=transport, base_url="https://api.github.test") as github,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            monkeypatch.setattr(github_client, "_http", github)
+            yield client, provider
+
+
+async def listed_logins(user_store):
+    """The user list for a member, without that member."""
+    async with user_store() as db, member(app, db) as reader:
+        own_id = (await reader.get(AUTH_ME)).json()["user_id"]
+        return [row["github_login"] for row in (await reader.get(USERS)).json() if row["id"] != own_id]
 
 
 async def seed_pinned(user_store, *, login="fixture-member", user_id=51, role="member"):
@@ -609,17 +605,15 @@ async def test_device_requires_opt_in_and_signin_settings(web, user_store, monke
     status_path = "/api/v1/auth/status"
     status = (await client.get(status_path)).json()
     instance_id = status["instance_id"]
-    assert status == {"signin_enabled": True, "device_flow_enabled": False, "instance_id": instance_id}
+    expected = {"signin_enabled": True, "device_flow_enabled": False, "instance_id": instance_id,
+                "github_signin_available": True, "remembered_sessions": True, "local_signin_available": False}
+    assert status == expected
     assert refusal(await client.post(DEVICE_START)) == (404, "signin_not_configured")
     assert refusal(await device_poll(client, "x" * 43)) == (404, "signin_not_configured")
     monkeypatch.setattr(settings, "github_device_flow_enabled", True)
-    assert (await client.get(status_path)).json() == {
-        "signin_enabled": True, "device_flow_enabled": True, "instance_id": instance_id,
-    }
-    monkeypatch.setattr(settings, "operator_token", "")
-    assert (await client.get(status_path)).json() == {
-        "signin_enabled": False, "device_flow_enabled": False, "instance_id": instance_id,
-    }
+    assert (await client.get(status_path)).json() == expected | {"device_flow_enabled": True}
+    monkeypatch.setattr(settings, "github_oauth_client_secret", "")
+    assert (await client.get(status_path)).json() == expected | {"github_signin_available": False}
     assert refusal(await client.post(DEVICE_START)) == (404, "signin_not_configured")
     assert refusal(await device_poll(client, "x" * 43)) == (404, "signin_not_configured")
     assert provider.calls == []
@@ -942,10 +936,9 @@ async def test_startup_warns_once_with_missing_setting_names(monkeypatch, caplog
     async def stop_before_database_access():
         raise StopStartup
 
-    monkeypatch.setattr(settings, "github_oauth_client_id", "fixture-client")
+    monkeypatch.setattr(settings, "github_oauth_client_id", "")
     monkeypatch.setattr(settings, "github_oauth_client_secret", FAKE_SECRET)
-    monkeypatch.setattr(settings, "synth_city_public_url", "")
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
+    monkeypatch.setattr(settings, "synth_city_public_url", "http://factory.test")
     monkeypatch.setattr(settings, "operator_token", "fixture-key")
     monkeypatch.setattr(main, "init_db", stop_before_database_access)
 
@@ -955,21 +948,17 @@ async def test_startup_warns_once_with_missing_setting_names(monkeypatch, caplog
 
     warnings = [record.getMessage() for record in caplog.records if record.name == main.__name__]
     assert len(warnings) == 1
-    assert "synth_city_public_url" in warnings[0] and "mail_capability_tokens_required" in warnings[0]
-    assert all(value not in warnings[0] for value in ("fixture-client", "fixture-key", FAKE_SECRET))
+    assert warnings[0].endswith(" settings: github_oauth_client_id, synth_city_public_url")
+    assert all(value not in warnings[0] for value in ("factory.test", "fixture-key", FAKE_SECRET))
 
 
 @pytest.mark.asyncio
-async def test_routes_404_when_signin_off(monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "")
-    app = FastAPI()
-    app.include_router(router, prefix="/api/v1")
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test",
-    ) as client:
-        for method, path in (("POST", START), ("POST", COMPLETE), ("GET", f"{USERS}/github/fixture-member")):
-            response = await client.request(method, path, json={})
-            assert refusal(response) == (404, "signin_not_configured")
+async def test_web_routes_404_without_github_settings(user_store):
+    with gated_app(user_store) as app:
+        async with anonymous(app) as client:
+            for path in (START, COMPLETE):
+                assert refusal(await client.post(path, json={})) == (404, "signin_not_configured")
+            assert refusal(await client.get(f"{USERS}/github/fixture-member")) == (401, "signin_required")
 
 
 @pytest.mark.asyncio
@@ -1174,20 +1163,15 @@ async def test_signin_with_login_held_by_another_user_keeps_aliases(web, user_st
 
 
 @pytest.mark.asyncio
-async def test_web_flow_binds_existing_legacy_login_once(web, user_store, monkeypatch):
-    client, provider = web
-    with monkeypatch.context() as setting:
-        setting.setattr(settings, "github_oauth_client_id", "")
-        created = await client.post(USERS, headers=OPERATOR, json={
-            "github_login": "Fixture-Member", "display_name": "Legacy member", "role": "member",
-        })
-    assert created.status_code == 201
-    assert created.json()["github_user_id"] is None
-    assert not provider.calls
+async def test_web_flow_binds_existing_legacy_login_once(web, user_store):
+    client, _ = web
+    async with user_store.begin() as db:  # An upgraded database can hold a user without a GitHub ID.
+        legacy = await seed_user(db, "Fixture-Member")
+    assert legacy.github_user_id is None
     result = await sign_in(client)
-    assert result.json()["user"]["user_id"] == created.json()["id"]
+    assert result.json()["user"]["user_id"] == legacy.id
     async with user_store() as db:
-        assert (await db.get(FactoryUser, created.json()["id"])).github_user_id == 51
+        assert (await db.get(FactoryUser, legacy.id)).github_user_id == 51
 
 
 @pytest.mark.asyncio
@@ -1257,14 +1241,14 @@ def test_callback_query_not_logged(caplog):
 
 
 @pytest.mark.asyncio
-async def test_add_user_pins_numeric_id(web):
+async def test_add_user_pins_numeric_id(web, user_store):
     client, _ = web
     preview = await client.get(f"{USERS}/github/fixture-member", headers=OPERATOR)
     assert preview.json() == {
         "github_user_id": 51, "login": "fixture-member", "name": "Fixture Member",
         "avatar_url": "https://avatars.test/fixture", "created_at": "2024-01-02T03:04:05Z",
     }
-    assert len((await client.get(USERS)).json()) == 1
+    assert await listed_logins(user_store) == [None]  # Only the bootstrap user.
     added = await client.post(USERS, headers=OPERATOR, json={
         "github_login": "Fixture-Member", "github_user_id": 51, "role": "member",
     })
@@ -1274,7 +1258,7 @@ async def test_add_user_pins_numeric_id(web):
 
 
 @pytest.mark.asyncio
-async def test_add_user_refuses_changed_identity(web):
+async def test_add_user_refuses_changed_identity(web, user_store):
     client, provider = web
     provider.logins["fixture-member"] = profile(52)
     payload = {"github_login": "fixture-member", "github_user_id": 51, "role": "member"}
@@ -1282,7 +1266,7 @@ async def test_add_user_refuses_changed_identity(web):
     assert refusal(await client.post(USERS, headers=OPERATOR, json=payload | {"github_login": "missing"})) == (
         404, "github_login_not_found",
     )
-    assert (await client.get(USERS)).json() == []
+    assert await listed_logins(user_store) == [None]  # Only the bootstrap user.
 
 
 @pytest.mark.asyncio
@@ -1372,14 +1356,10 @@ async def test_second_bootstrap_claim_preserves_admin_and_session(web, user_stor
 
 
 @pytest.mark.asyncio
-async def test_legacy_bootstrap_claim_defers_lookup_until_signin(web, user_store, monkeypatch):
-    client, provider = web
-    with monkeypatch.context() as setting:
-        setting.setattr(settings, "github_oauth_client_id", "")
-        result = await client.post(CLAIM, headers=OPERATOR, json={"github_login": "Fixture-Member"})
-    assert result.status_code == 200
-    assert result.json()["github_user_id"] is None
-    assert not provider.calls
+async def test_legacy_bootstrap_claim_is_bound_at_signin(web, user_store):
+    client, _ = web
+    async with user_store.begin() as db:  # An upgraded database can hold a claim without a GitHub ID.
+        assert (await seed_user(db, "Fixture-Member", "admin", bootstrap=True)).github_user_id is None
 
     signed_in = await sign_in(client)
     assert signed_in.status_code == 200
