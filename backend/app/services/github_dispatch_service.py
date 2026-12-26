@@ -62,6 +62,7 @@ from app.services.github_dispatch_difficulty import (
     difficulty_from_labels, observe_issue_difficulty, tier_allows_difficulty, tier_allows_difficulty_sql,
 )
 from app.services.github_dispatch_priority import dispatch_order_key, priority_from_labels
+from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt
 from app.services.github_work_item_disposition_service import dependency_dispatch_allowed, pending_dispatch_allowed
 from app.services.session_recovery import recover_session
@@ -1678,7 +1679,15 @@ class GithubDispatchService:
                 if _what_is_polled(scope) != polled:
                     return  # the answer can be about an issue of another repository
                 if check.outcome != "start":
-                    await self._refuse_start(db, scope, item, waiting, check)
+                    scope_id = scope.id  # an error in the release expires `scope`
+                    try:
+                        await self._refuse_start(db, scope, item, waiting, check)
+                    except GithubRateLimited:
+                        raise
+                    except Exception as error:  # noqa: BLE001 - the item stays as it is, and the others can start
+                        logger.warning("The refusal for issue %s of scope %s could not be stored: %s",
+                                       waiting.issue_number, scope_id, type(error).__name__)
+                        await recover_session(db, error, discard=True)
                     continue
                 issue_details_by_number[item.issue_number] = check.issue  # for the brief
             # Claim before acquire/reset/configure. A second invocation cannot
