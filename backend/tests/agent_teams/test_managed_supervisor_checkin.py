@@ -15,6 +15,7 @@ from app.models.database import (
     ManagedSupervisorRun, SupervisorReportGrant,
 )
 from app.services.supervisor_runner import store
+from tests.agent_teams.conftest import direct
 from tests.agent_teams.test_agent_team_supervisor import (
     _supervisor_client, keyed_team, make_actor, make_team, put_supervisor,
     read_supervisor, supervisor_member,
@@ -87,6 +88,7 @@ async def test_reconnect_reports_as_the_same_actor_without_registering_or_rotati
     # No controller-side object or credential is carried across to the fresh request session.
     async with async_sessionmaker(db.bind, expire_on_commit=False)() as fresh_db:
         async with _supervisor_client(fresh_db, monkeypatch) as fresh_client:
+            await direct(fresh_db, run.team)
             before = await read_supervisor(fresh_client, run.team)
             assert (before["note"], before["run_id"]) == ("Before reconnect.", run.id)
             second = await checkin(fresh_client, run.team, run.token, run.id, "After reconnect.")
@@ -120,7 +122,7 @@ async def test_legacy_report_and_new_binding_do_not_reuse_managed_correlation(cl
 
 async def test_only_the_scoped_bearer_with_its_own_run_can_report(db, client, run):
     other = await reserve_bound(db, client, await make_team(client, "Other"),
-                                await make_actor(db, "synthetic-other-actor"))
+                                await make_actor(db, "synthetic-other-actor", owned=True))
     assert (await checkin(client, other.team, other.token, other.id)).status_code == 200
     assert (await checkin(client, run.team, run_id=run.id)).status_code == 401
     for token, run_id in [(ACTOR_TOKEN, run.id), (run.id, run.id), (other.token, run.id),

@@ -10,7 +10,6 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.config import settings
 from app.database import _repair_open_findings_index
 from app.models.database import (
     AgentTeamPreset, Campaign, CampaignSnapshot, MailExternalActor, MailMessage, OperationsFinding,
@@ -29,7 +28,6 @@ from app.services.operations_health_service import (
     operations_health_service, record_uncovered_notice, resolve_uncovered_notices,
 )
 from app.services.provider_refusal_notice_service import send_provider_refusal_notices
-from app.services.user_sessions import signin_enabled
 from app.services.wake_followup_service import wake_followup_service
 from tests.agent_teams.test_github_approval_service import _make_timed_attempt, monitor, request_plan
 from tests.agent_teams.test_leader_recovery import _cancel, _ready_attempt
@@ -185,10 +183,8 @@ async def test_recovery_notice_observes_binding_after_action_commit(db, tmp_path
     await _assert_notice_outcome(db, preset_id, "leader_recovery", None if binding_disappears else actor_id)
 
 
-async def test_uncovered_finding_is_deduplicated_with_signin_off(db, tmp_path, monkeypatch):
+async def test_uncovered_finding_is_deduplicated(db, tmp_path, monkeypatch):
     team = await _make_timed_attempt(db, monkeypatch, tmp_path)
-    monkeypatch.setattr(settings, "github_oauth_client_id", "")
-    assert not signin_enabled()
 
     await _verification(db, team, monkeypatch)
     await _verification(db, team, monkeypatch)
@@ -201,8 +197,6 @@ async def test_uncovered_finding_is_deduplicated_with_signin_off(db, tmp_path, m
 
 async def test_missed_notice_resolves_on_current_checkin_and_recurs_on_a_later_gap(db, tmp_path, monkeypatch):
     team = await _make_timed_attempt(db, monkeypatch, tmp_path)
-    monkeypatch.setattr(settings, "github_oauth_client_id", "")
-    assert not signin_enabled()
     monkeypatch.setattr(operations_health_service, "_session", async_sessionmaker(db.bind, expire_on_commit=False))
     preset_id = team.scope.preset_id
     actor = MailExternalActor(actor_key="s2b-restored", display_name="Supervisor", kind="supervisor", token_hash="fixture")
