@@ -369,7 +369,8 @@ async def _run(database: str | URL, client, settings, back: bool, failed: dict[i
                 after = {row.id: row for row in await db.execute(_team_state())}
                 # A paused team still polls: an item that waits again meanwhile was judged as a stopped one.
                 changed = {scope_id for scope_id, items in seen.items() if await _items(db, scope_id) != items}
-            if opened and (_file_state(database) != opened or os.path.exists(f"{database.database}-wal")):
+            # The log first: a writer that closes in between moves its commit from the log to the file.
+            if opened and (os.path.exists(f"{database.database}-wal") or _file_state(database) != opened):
                 raise _Refused("The database changed during the check. Run it again.")
             if after.keys() - before.keys():
                 raise _Refused("A repository was added during the check. Run it again.")
