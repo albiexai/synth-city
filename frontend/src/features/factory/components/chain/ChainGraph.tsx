@@ -28,7 +28,8 @@ function OutsideStation({ outside, x, y, repository, holds }: {
   // The controller's sentence about this blocker, as the station that it holds has it for this reader.
   const text = holds.flatMap((station) => station.dependencies?.blockers ?? []).find((blocker) =>
     outside.hidden ? blocker.hidden && blocker.reason === outside.reason : blocker.url === outside.url)?.text;
-  const name = outside.repository === repository ? `#${outside.issue_number}` : `${outside.repository}#${outside.issue_number}`;
+  const from = outside.repository === repository ? "" : outside.repository;
+  const name = `${from}#${outside.issue_number}`;
   // "Waiting for" the named issue says no more than the card. Each other reason shows its sentence.
   const plain = outside.reason === "blocked";
   const line = outside.hidden || !plain ? text ?? outside.title : outside.title;
@@ -40,7 +41,12 @@ function OutsideStation({ outside, x, y, repository, holds }: {
       style={{ left: x, top: y, width: OUTSIDE_WIDTH, height: STATION.height }}>
       {outside.hidden
         ? <span className="font-bold">Outside issue</span>
-        : <a className={cn(anchor, "truncate font-bold")} href={outside.url} target="_blank" rel="noreferrer" title={name}>{name}</a>}
+        : (
+          // A long repository name is cut; the issue number always shows.
+          <a className={cn(anchor, "flex font-bold")} href={outside.url} target="_blank" rel="noreferrer" title={name}>
+            <span className="truncate">{from}</span><span>#{outside.issue_number}</span>
+          </a>
+        )}
       <span className="line-clamp-2 leading-snug break-words" title={line}>{line}</span>
       <span className={cn("flex items-center gap-1 text-xs font-semibold", flag.text)}>
         <flag.icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
