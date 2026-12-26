@@ -152,7 +152,8 @@ their links again, for every configured repository. It does not rely on what the
 2. Run the check. Do the step that it names for each issue.
 3. Right before you stop the controller, run the check again, with dispatch still paused. Go on only at exit code 0.
 4. Stop the controller and go back. See [Rolling back](/guide/upgrades-and-backups#rolling-back-a-v4-x-upgrade).
-5. The pause stays in the database. When you are ready, resume dispatch in v4.6.1.
+5. The pause stays in the database. The answer is true only for the moment of the check. So look at the ready list of
+   each team once more, and only then resume the team in v4.6.1.
 
 | What is left | Kind | What to do |
 |---|---|---|
@@ -172,5 +173,5 @@ runs. A repository that is off must stay off until its list is empty. The check 
 |---|---|
 | 0 | Complete. Nothing is left to do. |
 | 1 | Complete. The list shows what is left. |
-| 2 | **Not safe.** A reading failed or was incomplete, a team that is on is not paused, or the database, work items or settings changed during the check. |
+| 2 | **Not safe.** A reading failed or was incomplete, a team that is on is not paused, or something changed in the database during the check. |
 | 3 | Wrong arguments. |

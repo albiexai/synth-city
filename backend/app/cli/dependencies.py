@@ -16,9 +16,9 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from sqlalchemy import Row, event
+from sqlalchemy import event
 from sqlalchemy.engine import URL
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.cli.doctor import _Parser, _read_only_engine
 
@@ -49,6 +49,15 @@ def _settings():
     return settings
 
 
+def _found(file: Path) -> bool:
+    """Only "not found" means that a file is not there. Any other failure ends the check."""
+    try:
+        os.stat(file)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _database(settings, *, write: bool = False) -> str | URL:
     """The address to open. Nothing here changes a file, and nothing may follow that would."""
     from app import upgrade_bootstrap as upgrade
@@ -71,21 +80,15 @@ def _database(settings, *, write: bool = False) -> str | URL:
     if url.get_backend_name() != "sqlite":
         return settings.database_url
     file = configured and _sqlite_file(configured, explicit=explicit)
-    if file is None or not file.is_file():
+    if file is None or not _found(file):
         raise _Refused(f"The factory's database was not found. {_SAME_FILES}")
     if write and file.stat().st_uid != os.geteuid():  # the files that a write makes would be closed to the controller
         raise _Refused(f"The factory's database belongs to another user. {_SAME_FILES}")
-    wal, shm = (Path(f"{file}{suffix}").exists() for suffix in ("-wal", "-shm"))
+    wal, shm = (_found(Path(f"{file}{suffix}")) for suffix in ("-wal", "-shm"))
     if wal and not shm:
         raise _Refused("The factory's database was not closed cleanly. Start the factory, then run this again.")
     # Even a read-only open of an idle WAL database creates both files and leaves them.
     return URL.create("sqlite+aiosqlite", database=str(file), query={} if wal else {"immutable": "1"})
-
-
-def _file_state(database: str | URL) -> tuple | None:
-    """An immutable reader never sees a new commit. So its answer counts only while its file stays the same."""
-    info = os.stat(database.database) if isinstance(database, URL) and "immutable" in database.query else None
-    return info and (info.st_ino, info.st_size, info.st_mtime_ns)
 
 
 def _team_state(scope_id: int | None = None):
@@ -97,8 +100,50 @@ def _team_state(scope_id: int | None = None):
     rows = select(TeamGithubScope.id, and_(TeamGithubScope.enabled, AgentTeamPreset.autonomy_enabled).label("on"),
                   AgentTeamPreset.dispatch_paused, TeamGithubScope.preset_id, TeamGithubScope.repo_owner,
                   TeamGithubScope.repo_name, TeamGithubScope.dispatch_label, TeamGithubScope.base_ref,
+                  TeamGithubScope.github_auth_mode, TeamGithubScope.github_app_installation_id,
                   AgentTeamPreset.backlog_milestone).join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id)
     return rows if scope_id is None else rows.where(TeamGithubScope.id == scope_id)
+
+
+async def _facts(settings) -> dict[str, object]:
+    """Every database fact that the way back rests on, as plain values, read through a new open of the database.
+
+    Two readings with the same facts say that nothing changed in between. A table that the check starts to read
+    belongs here too; a test compares them.
+    """
+    from sqlalchemy import select
+
+    from app.models.database import FactoryAuditEvent, GithubApprovalRequest, GithubWorkItem, GithubWorkspace
+    from app.services.delivery_records import _current_index
+    from app.services.github_work_item_disposition_service import deferral_facts
+    from app.services.repository_identity import known_names
+    from app.services.start_evidence import classify_start, read_start_evidence
+
+    item, workspace, approval, moved = GithubWorkItem, GithubWorkspace, GithubApprovalRequest, FactoryAuditEvent
+    engine = _read_only_engine(_database(settings))
+    try:
+        async with AsyncSession(engine.execution_options(postgresql_readonly=True)) as db:
+            async def rows(query) -> dict[int, tuple]:
+                return {row.id: tuple(row) for row in await db.execute(query)}
+
+            return {
+                "repositories": {row.id: row for row in await db.execute(_team_state())},
+                "items": await rows(select(
+                    item.id, item.scope_id, item.issue_number, item.dispatch_status, item.attention_disposition,
+                    item.github_updated_at, item.pr_number, item.active_scope_revision, item.retry_requested_at,
+                    item.milestone_replaced_at, item.dispatch_nonce, item.dispatch_head_ref, item.dispatch_base_ref)),
+                # With the Mail, the launches, the contacts and the pull requests that speak for a start.
+                "starts": {row.id: classify_start(row, found) for row, found in await read_start_evidence(db)},
+                "workspaces": await rows(select(workspace.id, workspace.leased_item_id)),
+                "approvals": await rows(select(approval.id, approval.work_item_id).where(approval.status == "pending")),
+                "moves": await rows(select(moved.id, moved.item_id).where(*deferral_facts())),
+                "deliveries": {name: value for name, value in vars(await _current_index(db)).items()
+                               if name not in ("last", "seen")},  # these two only say how far it was read
+                # Without the time of the last look at a name: the factory renews it every hour.
+                "names": {name: (row.repository_id, row.conflict) for name, row in (await known_names(db)).items()},
+            }
+    finally:
+        await engine.dispose()
 
 
 async def _withdraw(db, client, scope_id: int) -> None:
@@ -153,28 +198,13 @@ async def _withdraw_all(database: str | URL, client) -> dict[int, str]:
         await engine.dispose()
 
 
-async def _items(db, scope_id: int) -> dict[int, Row]:
-    """The current items of a repository by issue number. Named columns: a v4.6 database does not have the new ones."""
-    from sqlalchemy import exists, or_, select
-
-    from app.models.database import GithubWorkItem as item, GithubWorkspace
-
-    return {row.issue_number: row for row in await db.execute(select(
-        item.id, item.issue_number, item.dispatch_status, item.attention_disposition, item.github_updated_at,
-        item.pr_number, item.active_scope_revision, item.retry_requested_at,
-        or_(item.dispatch_nonce.is_not(None), item.dispatch_head_ref.is_not(None), item.dispatch_base_ref.is_not(None),
-            exists().where(GithubWorkspace.leased_item_id == item.id)).label("reserved"),
-    ).where(item.scope_id == scope_id, item.milestone_replaced_at.is_(None)))}
-
-
-async def _check_scope(db, client, scope, settings, back: bool, on: bool, seen: dict[int, dict[int, Row]]) -> dict:
+async def _check_scope(db, client, scope, settings, back: bool, on: bool) -> dict:
     """One configured repository, read and judged as the first poll of v4.7 will do it.
 
     ``back``: list what v4.6.1 would do otherwise. Its poll admits the same issues, but it ignores the links.
-    ``seen`` gets the items that this answer is about.
     """
     import httpx
-    from sqlalchemy import exists, func, select, true
+    from sqlalchemy import exists, func, or_, select, true
 
     from app.models.database import GithubApprovalRequest, GithubWorkItem, GithubWorkspace, TeamGithubScope
     from app.services.campaign_record_service import milestone_title
@@ -197,7 +227,13 @@ async def _check_scope(db, client, scope, settings, back: bool, on: bool, seen: 
     owner, repo = scope.repo_owner, scope.repo_name
     repository, problems = f"{owner}/{repo}".lower(), []
     item = GithubWorkItem
-    current = seen[scope.id] = await _items(db, scope.id)
+    # Named columns: a v4.6 database does not have the new ones.
+    current = {row.issue_number: row for row in await db.execute(select(
+        item.id, item.issue_number, item.dispatch_status, item.attention_disposition, item.github_updated_at,
+        item.pr_number, item.active_scope_revision, item.retry_requested_at,
+        or_(item.dispatch_nonce.is_not(None), item.dispatch_head_ref.is_not(None), item.dispatch_base_ref.is_not(None),
+            exists().where(GithubWorkspace.leased_item_id == item.id)).label("reserved"),
+    ).where(item.scope_id == scope.id, item.milestone_replaced_at.is_(None)))}
     # Read after the items, for each repository. So an item without an entry has a recorded start; it is not a new one.
     evidence = await read_start_evidence(db)
     started = {row.id: classify_start(row, found) for row, found in evidence}
@@ -331,57 +367,48 @@ async def _check_scope(db, client, scope, settings, back: bool, on: bool, seen: 
          "stopped": number not in pending} for number, mark in marks.items()]}
 
 
-async def _run(database: str | URL, client, settings, back: bool, failed: dict[int, str]) -> list[dict]:
+async def _run(client, settings, back: bool, failed: dict[int, str]) -> list[dict]:
     from sqlalchemy import select
 
     from app.models.database import TeamGithubScope
     from app.services.github_client import GithubClient
 
     client = client or GithubClient()
-    opened, engine = _file_state(database), _read_only_engine(database)
+    # Before the check chooses how it opens the database: what it reads then lies between the two readings.
+    facts = await _facts(settings) if back else {}
+    engine = _read_only_engine(_database(settings))
     sessions = async_sessionmaker(engine.execution_options(postgresql_readonly=True),
                                   autoflush=False, expire_on_commit=False)
     try:
         async with sessions() as db:
-            # Before the settings that the readings use, so that a change of them in between is seen too.
-            before = {row.id: row for row in await db.execute(_team_state())} if back else {}
             # Every one, also switched off: it may be switched on later.
             scopes = (await db.scalars(select(TeamGithubScope).order_by(TeamGithubScope.id))).all()
-        entries, seen = [], {}
+        entries = []
         for scope in scopes:
             entry = {"repository": f"{scope.repo_owner}/{scope.repo_name}", "scope_id": scope.id,
                      "team_id": scope.preset_id, "enabled": scope.enabled}
-            on = back and before[scope.id].on
-            if back:
-                entry["on"] = on
+            state = facts["repositories"].get(scope.id) if back else None
+            if state:
+                entry["on"] = state.on
             try:
                 async with sessions() as db:
-                    entry |= await _check_scope(db, client, scope, settings, back, on, seen)
+                    entry |= await _check_scope(db, client, scope, settings, back, bool(state and state.on))
             except Exception as exc:
                 # One repository that fails does not hide the others.
                 reason = str(exc) if isinstance(exc, _Refused) else f"it could not be read ({type(exc).__name__})"
                 entry |= {"problems": [reason]} | (
                     {"left": []} if back else {"held": [], "uncertain": [], "waiting_marks": []})
             entry["problems"] += [failed[scope.id]] if scope.id in failed else []
+            if state and state.on and not state.dispatch_paused:
+                entry["problems"].append("its team is on, and dispatch is not paused. Pause it first")
             entries.append(entry)
         if back:
-            async with sessions() as db:
-                after = {row.id: row for row in await db.execute(_team_state())}
-                # A paused team still polls: an item that waits again meanwhile was judged as a stopped one.
-                changed = {scope_id for scope_id, items in seen.items() if await _items(db, scope_id) != items}
-            # The log first: a writer that closes in between moves its commit from the log to the file.
-            if opened and (os.path.exists(f"{database.database}-wal") or _file_state(database) != opened):
-                raise _Refused("The database changed during the check. Run it again.")
-            if after.keys() - before.keys():
-                raise _Refused("A repository was added during the check. Run it again.")
-            for entry in entries:
-                if entry["scope_id"] in changed:
-                    entry["problems"].append("its work items changed during the check. Run it again")
-                now = after.get(entry["scope_id"])
-                if now != before[entry["scope_id"]]:
-                    entry["problems"].append("its settings or its team changed during the check. Run it again")
-                elif now.on and not now.dispatch_paused:
-                    entry["problems"].append("its team is on, and dispatch is not paused. Pause it first")
+            try:
+                same = await _facts(settings) == facts
+            except Exception:
+                same = False
+            if not same:
+                raise _Refused("Something changed while the check ran, or the second reading failed. Run it again.")
         return entries
     finally:
         await engine.dispose()
@@ -435,7 +462,7 @@ def main(argv: Sequence[str] | None = None, *, client=None) -> int:
     try:
         settings = _settings()
         failed = asyncio.run(_withdraw_all(_database(settings, write=True), client)) if args.withdraw else {}
-        entries = asyncio.run(_run(_database(settings), client, settings, back, failed))
+        entries = asyncio.run(_run(client, settings, back, failed))
         found = "left" if back else "held"
         code = 2 if any(e["problems"] for e in entries) else 1 if any(e[found] for e in entries) else 0
         report = {"repositories": entries}
