@@ -8,7 +8,10 @@ import (
 	"os"
 	"strings"
 
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
+
+	"synth.local/whatsapp/internal/factory"
 )
 
 // Terminal is the administrator's terminal.
@@ -18,7 +21,7 @@ type Terminal struct{ In, Out *os.File }
 // echoed, or the QR code, which links a device, would go into a file.
 func (t Terminal) check() error {
 	if !term.IsTerminal(int(t.In.Fd())) || !term.IsTerminal(int(t.Out.Fd())) {
-		return errors.New("setup needs a terminal for its input and output")
+		return errors.New("this command needs a terminal for its input and output")
 	}
 	return nil
 }
@@ -45,6 +48,57 @@ func (t Terminal) secret(ctx context.Context, question string) (string, error) {
 	return text, err
 }
 
+// token asks for a connector token with the hidden prompt, for setup and for
+// the token command. It refuses an empty token and pasted text with a line
+// break, and leaves none of that text for the shell.
+func (t Terminal) token(ctx context.Context, question string) (string, error) {
+	typed, err := t.secret(ctx, question)
+	if err != nil {
+		return "", err
+	}
+	more, err := t.discard()
+	if err != nil {
+		return "", err
+	}
+	token := strings.TrimSpace(typed)
+	if more || !factory.ValidToken(token) {
+		return "", errors.New("the token is empty or has a character that a token cannot have")
+	}
+	return token, nil
+}
+
+// discard drops the typed text that follows the line that was read, and says
+// that there was some: the shell would read it, and show it.
+func (t Terminal) discard() (bool, error) {
+	fd := int(t.In.Fd())
+	before, err := term.MakeRaw(fd) // so that a line without its end counts too
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = term.Restore(fd, before) }()
+	// The read of a stopped prompt still runs, and can take the text first. So
+	// the read here must not wait for more.
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return false, err
+	}
+	defer func() { _ = unix.SetNonblock(fd, false) }()
+	ready, part := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, make([]byte, 4096)
+	for more := false; ; {
+		// A moment, for the next part of a paste.
+		count, err := unix.Poll(ready, 100)
+		if err == nil && count > 0 {
+			count, err = unix.Read(fd, part)
+		}
+		if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) { // a new window size, or no text
+			continue
+		}
+		if err != nil || count == 0 {
+			return more, err
+		}
+		more = true
+	}
+}
+
 // ask writes the question and runs read. When ctx ends first, for a signal, it
 // gives the terminal its old settings back.
 func (t Terminal) ask(ctx context.Context, question string, read func() (string, error)) (string, error) {
@@ -66,6 +120,8 @@ func (t Terminal) ask(ctx context.Context, question string, read func() (string,
 	case r := <-done:
 		return r.text, r.err
 	case <-ctx.Done():
+		// Typed text without its Enter is unread, and the shell would show it.
+		_, _ = t.discard()
 		_ = term.Restore(int(t.In.Fd()), before)
 		return "", ctx.Err()
 	}

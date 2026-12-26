@@ -6,6 +6,7 @@ does not know is still never echoed.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -24,13 +25,13 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services import factory_projection_service as projection
-from app.services import shared_read_cache
+from app.services import shared_read_cache, work_dependencies
 from app.services.dependency_projection import HIDDEN_TEXT
 from app.services.dependency_rules import BaseTarget, HoldReason, to_json
 from app.services.github_dispatch_service import ESCALATION_REASONS
 from app.services.issue_links_service import Blocker
 from app.services.supervisor_caller import SESSION_HEADER, SupervisorCaller
-from tests.agent_teams.test_dependency_rules import OPEN, issue, judge
+from tests.agent_teams.test_dependency_rules import NOT_PLANNED, OPEN, issue, judge
 from tests.auth_clients import agent, anonymous, emergency_key, gated_app, member
 from tests.factory.test_dependency_projection import REASONS
 from tests.factory.test_work_campaign_count import END, START, add, campaign_team, change, numbers, page, read, work
@@ -66,6 +67,7 @@ def test_no_reason_or_an_unrecognized_one_is_the_fixed_generic_code():
 
 
 SECRET = Blocker("o/other", 8, 4321, "secret title", *OPEN)
+CANCELLED_SECRET = Blocker("o/other", 8, 4321, "secret title", *NOT_PLANNED)
 SECRETS = ("o/other", "4321", "secret title")
 WORK = "/api/v1/factory/work-items"
 
@@ -290,7 +292,8 @@ async def test_old_fields_are_unchanged(factory_client, factory_store, monkeypat
     monkeypatch.setattr(settings, "signin_required", False)
     recorded = json.loads((Path(__file__).parents[1] / "fixtures" / "v461_work_answers.json").read_text())
     before = {**recorded["list"], "items": recorded["items"]}
-    assert (await factory_client.get(WORK, params={"limit": 13})).json() == before
+    for params in ({}, {"dependency": "false"}):
+        assert (await factory_client.get(WORK, params={"limit": 13, **params})).json() == before
     escalated = factory_store.ids.by_status["escalated"]
     assert (await factory_client.get(f"{WORK}/{escalated}")).json() == recorded["detail"]
 
@@ -304,3 +307,143 @@ async def test_old_fields_are_unchanged(factory_client, factory_store, monkeypat
     assert after.pop("dependencies")["state"] == "held"
     assert after.pop("waiting")["reason_code"] == "dependency_hold" and row.pop("waiting")
     assert after == row
+
+
+async def with_conflict(world, name):
+    async with world.store.maker() as db:
+        await db.execute(update(GithubRepositoryName).where(GithubRepositoryName.name == name).values(conflict=True))
+        await db.commit()
+
+
+ATTENTION = {"blocker_unknown", "repository_unresolved", "blocker_cancelled", "blocker_reopened", "merge_unproven",
+             "merge_not_in_base"}
+
+
+async def problems(client, headers=None, **params):
+    answer = await client.get(WORK, params={"dependency": "true", **params}, headers=headers or {})
+    assert answer.status_code == 200, answer.text
+    return answer
+
+
+@pytest.mark.asyncio
+async def test_filter_reaches_every_problem(world, person):
+    """What someone must act on, and nothing that only waits, is only warned of or is finished."""
+    moment, reasons = START + timedelta(hours=2), dict(enumerate(get_args(HoldReason), 1))
+    marked = replace(because("links_unread", 27), results=judge(mark=issue(NOT_PLANNED), mark_event_id=1).results)
+    await add(world.store,
+              *(work(world.scope, number, **held(because(reason, number))) for number, reason in reasons.items()),
+              work(world.scope, 21, **held(decision(21, issue(OPEN, 22)))),  # #22 has no work item
+              work(world.scope, 23, "dispatched", first_brief_at=moment),
+              work(world.scope, 24, **held(decision(24, issue(OPEN, 23)))),
+              work(world.scope, 25, "dispatched", first_brief_at=moment),
+              work(world.scope, 26, "merged", first_brief_at=moment, auto_merged_at=moment,
+                   **held(decision(26, issue(NOT_PLANNED)))),
+              work(world.scope, 27, **held(marked)))
+    await world.shown(*(because(reason, 10 + number) for number, reason in reasons.items()),
+                      decision(22, issue(OPEN, 21)), decision(23, issue(OPEN, 24)),
+                      decision(25, issue(NOT_PLANNED)), decision(26, issue(NOT_PLANNED)))
+    await read(world.store, r=[*reasons, *(10 + number for number in reasons), *range(21, 28)])
+    acts = [number for number, reason in reasons.items() if reason in ATTENTION]
+    assert len(acts) == 6
+
+    whole, body = await page(person, world), await page(person, world, dependency="true")
+    assert numbers(body["items"]) == [*acts, 21, 23, 24, 27]
+    assert numbers(body["campaign"]["not_started"]) == [*(10 + number for number in acts), 22]
+    assert body["total"] == body["counts"]["total"] == len(body["items"]) and body["filters"]["dependency"] is True
+    for same in ("in_scope", "done", "counts"):
+        assert body["campaign"][same] == whole["campaign"][same], same
+    assert numbers((await problems(person, category="active")).json()["items"]) == [23]
+
+    await change(world.store, Campaign, world.campaign, status="finished", finished_at=END)
+    body = await page(person, world, dependency="true")
+    assert (body["items"], body["total"], body["campaign"]["not_started"]) == ([], 0, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["updated", "status", "priority", "queue"])
+async def test_filter_pages_while_an_item_changes(world, person, order):
+    """Between two pages the last item of the page and the next one are solved, and one that was shown is updated."""
+    await add(world.store, *(work(
+        world.scope, number, owner_slot_id=world.slot, dispatch_priority=number,
+        updated_at=START + timedelta(minutes=number),
+        **held(decision(number, issue(NOT_PLANNED if number % 2 else OPEN)))) for number in range(1, 12)))
+    params = {"limit": 2, **({"owner_slot_id": world.slot, "category": "queued"} if order == "queue" else
+                             {"sort": order})}
+
+    async def rest(cursor=None):
+        pages = []
+        while cursor or not pages:
+            body = (await problems(person, **params, **({"cursor": cursor} if cursor else {}))).json()
+            assert body["has_more"] is (body["next_cursor"] is not None) and body["items"]
+            pages.append(body)
+            cursor = body["next_cursor"]
+        assert len({body["total"] for body in pages}) == 1
+        return pages[0]["total"], [row["item"]["issue_number"] for body in pages for row in body["items"]]
+
+    total, shown = await rest()
+    assert total == 6 and sorted(shown) == [1, 3, 5, 7, 9, 11]
+    first = (await problems(person, **params)).json()
+    refused = await person.get(WORK, params={**params, "cursor": first["next_cursor"]})
+    assert (refused.status_code, refused.json()["detail"]["code"]) == (422, "invalid_cursor")
+
+    async with world.store.maker() as db:
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.issue_number.in_(shown[1:3])).values(
+            dependency_hold=None))
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.issue_number == shown[0]).values(
+            updated_at=START + timedelta(days=2)))
+        await db.commit()
+    if order == "queue":  # its cursor never crosses a changed queue
+        answer = await person.get(WORK, params={"dependency": "true", **params, "cursor": first["next_cursor"]})
+        assert (answer.status_code, answer.json()["detail"]["code"]) == (422, "invalid_cursor")
+    else:
+        assert await rest(first["next_cursor"]) == (4, shown[3:])
+    assert sorted((await rest())[1]) == sorted([shown[0], *shown[3:]])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_first", [True, False], ids=["full-first", "limited-first"])
+async def test_filter_shows_each_reader_only_their_own(world, monkeypatch, full_first):
+    """The other team's item is in no list, total or page of a limited Supervisor, and its issue has no name there."""
+    secrets = r"o/other|[#/]4321|secret title"
+    await with_secrets(world)
+    await add(world.store, work(world.scope, 3, **held(decision(3, CANCELLED_SECRET))), work(world.other, 4321, **held(replace(
+        judge(issue(OPEN, 2), target=BaseTarget("o/other", 8, "main", None)), issue=("o/other", 4321)))))
+    await read(world.store, at=START + timedelta(days=2), r=[1, 2, 3])  # a newer reading, with #3
+    monkeypatch.setattr(shared_read_cache, "READ_TTL_SECONDS", 600)
+    pane = acting_for(monkeypatch, world.team)
+    async with emergency_key(world.app) as full, anonymous(world.app) as limited:
+        for caller in ((full, limited) if full_first else (limited, full)) * 2:
+            headers = {} if caller is full else pane
+            every = await problems(caller, headers)
+            one = (await problems(caller, headers, limit=1)).json()
+            campaign = await problems(caller, headers, campaign_id=world.campaign)
+            expected = [3, 4321] if caller is full else [3]
+            assert numbers(every.json()["items"]) == expected
+            assert (every.json()["total"], one["total"]) == (len(expected),) * 2
+            assert (one["has_more"], one["next_cursor"] is None) == (caller is full, caller is limited)
+            assert numbers(campaign.json()["items"]) == [3]
+            assert numbers(campaign.json()["campaign"]["not_started"]) == [2]
+            for answer in (every, campaign):
+                found = re.search(secrets, answer.text)
+                assert bool(found) is (caller is full), found
+                assert (HIDDEN_TEXT in answer.text) is (caller is limited)
+        await with_conflict(world, "o/other")  # the same caller, and the answer from before is still in the cache
+        answer = await problems(full, campaign_id=world.campaign)
+        assert numbers(answer.json()["items"]) == [3] and HIDDEN_TEXT in answer.text
+        assert not re.search(secrets, answer.text)
+
+
+@pytest.mark.asyncio
+async def test_filter_follows_the_answer_of_the_reader(world, person, monkeypatch):
+    """The filter knows only what the answer says to this reader. An item without an answer is not listed or counted."""
+    await add(world.store, *(work(world.scope, number, **held(decision(number, blocker))) for number, blocker in (
+        (1, CANCELLED_SECRET), (2, issue(NOT_PLANNED)))))
+    assert numbers((await problems(person)).json()["items"]) == [1, 2]
+    project = work_dependencies.project
+
+    def silent(evaluation, reader, *, held):
+        return None if evaluation.issue[1] == 1 else project(evaluation, reader, held=held)
+
+    monkeypatch.setattr(work_dependencies, "project", silent)
+    body = (await problems(person)).json()
+    assert (numbers(body["items"]), body["total"]) == ([2], 1)

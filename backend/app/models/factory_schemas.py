@@ -38,6 +38,8 @@ class WorkFilters(FactoryFilters):
         default=None, exclude_if=lambda value: value is None)
     category: Literal["all", "open", "queued", "active", "review", "attention", "split", "waiting", "deferred", "finished", "unknown"] = "all"
     sort: Literal["updated", "status", "priority"] = Field(default="updated", exclude_if=lambda value: value == "updated")
+    # Only what dependency_projection.needs_attention lists. Not a category: released clients read that list.
+    dependency: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class FactoryCounts(FactoryModel):

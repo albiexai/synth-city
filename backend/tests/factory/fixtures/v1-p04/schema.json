@@ -6246,6 +6246,11 @@
               "title": "Category",
               "type": "string"
             },
+            "dependency": {
+              "default": false,
+              "title": "Dependency",
+              "type": "boolean"
+            },
             "issue_number": {
               "anyOf": [
                 {

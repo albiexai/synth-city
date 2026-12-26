@@ -53,6 +53,7 @@ The work list also accepts:
 - `owner_slot_id`: optional positive integer (1 to 2^63−1) scoping the list to one team slot
 - `issue_number`: optional positive integer (1 to 2^63−1) matching the exact GitHub issue number (not Factory work item ID); because issue numbers are local to a repository, more than one work item can match
 - `sort`: `updated` (default), `status`, or `priority`
+- `dependency`: `true` lists only the work whose links to other issues need someone to act (see [Dependency filter](#dependency-filter)). `false` is the same as no parameter
 
 Both lists accept `limit` from 1 to 100 (default 50) and optional `cursor`. Details accept their path ID, without list filters or pagination.
 
@@ -64,9 +65,24 @@ Treat the cursor as opaque; pass `next_cursor` back with the same filters, sort 
 GET /api/v1/factory/work-items?team_id=1&category=attention&limit=50
 GET /api/v1/factory/work-items?issue_number=1574&team_id=1
 GET /api/v1/factory/repositories?provider=codex-cli&limit=50
+GET /api/v1/factory/work-items?campaign_id=1&dependency=true
 ```
 
 The IDs in examples are synthetic. Repeated GitHub names and issues in different scopes remain independent records.
+
+### Dependency filter
+
+`dependency=true` lists the work that does not go on by itself because of what its issue is "blocked by" on GitHub:
+
+- Each issue of a cycle, also one whose work has started.
+- A held item with a blocker that was cancelled or reopened, that cannot be read, whose repository cannot be matched, whose merge cannot be proven, or whose merge is not in the base branch. One such blocker is enough, whatever the others are.
+
+These are not listed: an item that only waits for open work (`blocked`), links that could not be read (`links_unread`), and an item that started before the link was made and has only a warning. An issue without a stored decision is not known yet, so it is not listed either. An empty list does not prove that nothing is blocked.
+
+- **With the other filters:** `total`, `counts`, every order and the cursor are those of the filtered list. A cursor belongs to one value of `dependency`. In the queue of one owner the cursor ends when an item leaves the filter.
+- **Issues without a work item** are in `campaign.not_started`, so they need `campaign_id`. The filter narrows that list too, and leaves the campaign's own counts as they are. As without this filter, the list is absent when `category` is neither `all` nor `open`, or with an owner or a harness selected.
+- **A finished campaign** shows the state at its end. The decisions are those of today, so the filter lists nothing there.
+- **What the caller may see:** the filter uses the field `dependencies` as this caller gets it. A blocker in a repository that the caller may not see stays without a name. A Supervisor gets only the items of its teams, also in `total`.
 
 ## Response envelopes
 
