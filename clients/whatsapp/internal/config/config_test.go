@@ -1,8 +1,10 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -161,5 +163,39 @@ func TestSaveWritesPrivateFiles(t *testing.T) {
 	}
 	if err := Check(dir, os.Geteuid()); err != nil {
 		t.Errorf("the saved files are not private: %v", err)
+	}
+}
+
+func TestFailedSaveLeavesNoOldToken(t *testing.T) {
+	dir := stateFolder(t)
+	save := func(factory, token string) error { return Save(dir, Settings{Factory: factory}, token) }
+	read := func(name string) string {
+		data, _ := os.ReadFile(filepath.Join(dir, name))
+		return string(data)
+	}
+	if err := save("http://old", "old-token"); err != nil {
+		t.Fatal(err)
+	}
+	// The write of the token fails, after the write of the address.
+	t.Cleanup(func() { writeFile = os.WriteFile })
+	writeFile = func(name string, data []byte, mode os.FileMode) error {
+		if filepath.Base(name) == "token" {
+			return errors.New("disk full")
+		}
+		return os.WriteFile(name, data, mode)
+	}
+	err := save("http://new", "new-token")
+	if address, token := read("config.json"), read("token"); err == nil || !strings.Contains(address, "http://new") || token != "" {
+		t.Errorf("error %v, address %q, token %q", err, address, token)
+	}
+	// A token that cannot be removed stops the save before the address changes.
+	// A folder with a file in it stands for such a token.
+	writeFile = os.WriteFile
+	if err := os.MkdirAll(filepath.Join(dir, "token", "kept"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err = save("http://third", "third-token")
+	if address := read("config.json"); err == nil || !strings.Contains(address, "http://new") {
+		t.Errorf("error %v, address %q", err, address)
 	}
 }
