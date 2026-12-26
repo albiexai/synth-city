@@ -10,12 +10,9 @@ from datetime import timedelta
 
 import httpx
 import pytest
-import pytest_asyncio
 from sqlalchemy import delete, event, update
 
 from tests.agent_teams.first_snapshot import freeze_snapshot
-from app.database import get_db
-from app.main import app
 from app.models.database import (
     AgentTeamPreset,
     Campaign,
@@ -156,7 +153,7 @@ async def test_a_frozen_snapshot_beats_a_live_one(db, world):
     assert (row.in_scope.value, row.closed_without_delivery.value) == (1, 2)
 
 
-async def test_the_list_transfers_only_the_latest_final_snapshot(db, world, client):
+async def test_the_list_transfers_only_the_latest_final_snapshot(db, world, reader):
     campaign = await _start(db, world.team)
     snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
     payload = snapshot.model_dump(mode="json")
@@ -173,7 +170,7 @@ async def test_the_list_transfers_only_the_latest_final_snapshot(db, world, clie
                             payload={**payload, "campaign_id": ask_only.id}))
     await db.commit()
 
-    health = await client.get(f"/api/v1/factory/campaigns/{campaign.id}/health")
+    health = await reader.get(f"/api/v1/factory/campaigns/{campaign.id}/health")
     assert health.status_code == 200
     assert (health.json()["source"], health.json()["as_of"]) == ("frozen", AS_OF.isoformat())
 
@@ -486,29 +483,14 @@ async def test_a_scope_added_after_a_snapshot_with_an_explicit_empty_list_has_an
     assert _by_repo((await _list(db)).campaigns[0]) == {"o/new": (None, "repository_added_after_snapshot")}
 
 
-@pytest_asyncio.fixture
-async def client(db):
-    async def override():
-        yield db
-
-    previous = app.dependency_overrides.copy()
-    app.dependency_overrides[get_db] = override
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as http:
-            yield http
-    finally:
-        app.dependency_overrides.clear()
-        app.dependency_overrides.update(previous)
-
-
-async def test_the_route_answers_and_validates_its_filters(db, world, client):
+async def test_the_route_answers_and_validates_its_filters(db, world, reader):
     await _start(db, world.team)
-    answer = await client.get("/api/v1/factory/campaigns", params={"team_id": world.team})
+    answer = await reader.get("/api/v1/factory/campaigns", params={"team_id": world.team})
     assert answer.status_code == 200
     body = answer.json()
     assert body["schema_version"] == 1 and body["total"] == 1 and body["campaigns"][0]["team"]["name"] == "A"
-    assert (await client.get("/api/v1/factory/campaigns", params={"status": "other"})).status_code == 422
-    assert (await client.get("/api/v1/factory/campaigns", params={"scope_id": 999999})).status_code == 404
-    assert (await client.get("/api/v1/factory/campaigns", params={"limit": 0})).status_code == 422
-    mismatch = await client.get("/api/v1/factory/campaigns", params={"team_id": world.other, "scope_id": world.scopes["a1"]})
+    assert (await reader.get("/api/v1/factory/campaigns", params={"status": "other"})).status_code == 422
+    assert (await reader.get("/api/v1/factory/campaigns", params={"scope_id": 999999})).status_code == 404
+    assert (await reader.get("/api/v1/factory/campaigns", params={"limit": 0})).status_code == 422
+    mismatch = await reader.get("/api/v1/factory/campaigns", params={"team_id": world.other, "scope_id": world.scopes["a1"]})
     assert mismatch.status_code == 422

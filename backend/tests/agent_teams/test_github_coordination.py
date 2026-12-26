@@ -25,9 +25,11 @@ from app.services.github_coordination_service import (
 )
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.issue_links_service import Blocker
+from tests.agent_teams.conftest import app_on, bind_pane
 from tests.agent_teams.ready_round import dispatch_ready
 from tests.agent_teams.test_dependency_rules import OPEN, issue, judge
 from tests.agent_teams.test_github_verification_service import _database
+from tests.auth_clients import anonymous
 
 
 class Client:
@@ -461,18 +463,16 @@ async def test_disable_after_mail_commit_prevents_wake(db, team, monkeypatch):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_api_requires_operator_for_policy_and_exact_leader_for_receipt(db, team, monkeypatch):
-    from app.database import get_db
-    from app.main import app
+async def test_api_requires_operator_for_policy_and_exact_leader_for_receipt(db, team, reader, agent_token, monkeypatch):
+    teammate = await agent_token(team.preset.id)
+    bind_pane(db, team.leader)
+    await db.commit()
     monkeypatch.setattr(settings, "operator_token", "fixture-operator-token")
     monkeypatch.setattr("app.services.github_coordination_service.github_client", team.client)
-    async def fixture_db():
-        yield db
-    app.dependency_overrides[get_db] = fixture_db
     path = f"/api/v1/agent-teams/github-scopes/{team.scope_id}/coordination"
     leader_headers = {"X-Synth-City-Session-Token": "fixture-session-token"}
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
+    with app_on(db) as app:
+        async with anonymous(app) as client:
             policy = {"expected_version": 1, "enabled": True, "issue_numbers": [7, 8]}
             assert (await client.put(path + "-policy", json=policy)).status_code == 401
             refused = await client.put(path + "-policy", json=policy, headers=leader_headers)
@@ -485,6 +485,12 @@ async def test_api_requires_operator_for_policy_and_exact_leader_for_receipt(db,
             assert (await client.post(path + "-assessments", json=payload)).status_code == 401
             assert (await client.post(path + "-assessments", json=payload,
                 headers={"X-Synth-City-Operator-Token": "fixture-operator-token"})).status_code == 401
+            unchanged = (row.version, row.assessment_revision)
+            for refused in (await client.post(path + "-assessments", json=payload, headers=teammate),
+                            await client.get(path + "-request", headers=teammate)):
+                assert (refused.status_code, refused.json()["detail"]) == (403, "current_leader_required")
+            row = await service.state(db, team.scope_id)
+            assert (row.version, row.assessment_revision) == unchanged
             result = await client.post(path + "-assessments", json=payload, headers=leader_headers)
             assert result.status_code == 200, result.text
             assert result.json()["eligible_count"] == 1
@@ -495,12 +501,10 @@ async def test_api_requires_operator_for_policy_and_exact_leader_for_receipt(db,
             assert (await client.post(path + "-assessments", json=signed, headers=leader_headers)).status_code == 200
             signed["snapshot_token"] = "x" * 2049
             assert (await client.post(path + "-assessments", json=signed, headers=leader_headers)).status_code == 422
-            public = await client.get(path)
+            public = await reader.get(path)
             assert public.headers["cache-control"] == "no-store"
             for private in ("fixture-nonce", "fixture-lease", "fixture-session-token", "snapshot_hash", "leader_session_id", "snapshot_token", "last_assessment_token_hash"):
                 assert private not in public.text
-    finally:
-        app.dependency_overrides.pop(get_db, None)
 
 
 @pytest.mark.invariant
@@ -666,10 +670,10 @@ async def test_daily_cap_does_not_block_signed_publication_or_hide_current_asses
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_leader_read_says_what_an_issue_waits_for(db, team, monkeypatch):
+async def test_leader_read_says_what_an_issue_waits_for(db, team, nobody, monkeypatch):
     """#7 is a held item and #8 has none. The Leader's team does not have the repository of one blocker."""
-    from app.database import get_db
-    from app.main import app
+    bind_pane(db, team.leader)
+    await db.commit()
     held = judge(Blocker("o/other", 8, 4321, "secret title", *OPEN), issue(OPEN))
     team.item.dispatch_status, team.item.dependency_hold = "pending", to_json(replace(held, issue=("o/r", 7)))
     db.add_all([GithubRepositoryName(name="o/r", repository_id=7, checked_at=held.observed_at), DependencyDisplayDecision(
@@ -679,14 +683,9 @@ async def test_leader_read_says_what_an_issue_waits_for(db, team, monkeypatch):
     await service.reconcile(db, team.scope_id, team.client)
     monkeypatch.setattr("app.services.github_coordination_service.github_client", team.client)
 
-    async def fixture_db():
-        yield db
-    monkeypatch.setitem(app.dependency_overrides, get_db, fixture_db)
-
     async def read():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
-            answer = await client.get(f"/api/v1/agent-teams/github-scopes/{team.scope_id}/coordination-request",
-                                      headers={"X-Synth-City-Session-Token": "fixture-session-token"})
+        answer = await nobody.get(f"/api/v1/agent-teams/github-scopes/{team.scope_id}/coordination-request",
+                                  headers={"X-Synth-City-Session-Token": "fixture-session-token"})
         assert answer.status_code == 200 and answer.json()["snapshot_token"], answer.text
         assert not [word for word in ("o/other", "4321", "secret title", "dependency_hold") if word in answer.text]
         return [seen.get("dependencies") for seen in answer.json()["observations"]]
