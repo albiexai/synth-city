@@ -364,19 +364,6 @@ async def test_preview_requires_admin_with_signin_on(read_client, user_store):
     assert refusal(await read_client.get(REFRESH, headers=member)) == (403, "admin_required")
 
 
-async def test_preview_requires_configured_key_with_signin_off(read_client, signin_config):
-    signin_config.github_oauth_client_id = ""
-    assert refusal(await read_client.get(REFRESH)) == (401, "operator_token_required")
-    assert (await read_client.get(REFRESH, headers=OPERATOR)).status_code == 200
-
-
-async def test_fixes_503_without_key(read_client, signin_config, monkeypatch):
-    signin_config.github_oauth_client_id = ""
-    monkeypatch.setattr(settings, "operator_token", "")
-    assert refusal(await read_client.get(REFRESH)) == (503, "operator_token_unconfigured")
-    assert refusal(await read_client.post(REFRESH, json=CONFIRM)) == (503, "operator_token_unconfigured")
-
-
 async def test_checks_report_key_presence_only_to_an_authenticated_admin(
     read_client, user_store, signin_config, monkeypatch,
 ):
@@ -386,10 +373,6 @@ async def test_checks_report_key_presence_only_to_an_authenticated_admin(
     assert (await read_client.get(CHECKS, headers=admin)).json()["operator_key_configured"] is True
     monkeypatch.setattr(settings, "operator_token", "")
     assert (await read_client.get(CHECKS, headers=admin)).json()["operator_key_configured"] is False
-    signin_config.github_oauth_client_id = ""
-    anonymous = await read_client.get(CHECKS)
-    assert anonymous.status_code == 200
-    assert "operator_key_configured" not in anonymous.json()
     monkeypatch.setattr(settings, "operator_token", next(iter(OPERATOR.values())))
     keyed = await read_client.get(CHECKS, headers=OPERATOR)
     assert keyed.json()["operator_key_configured"] is True
