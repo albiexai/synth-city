@@ -116,7 +116,8 @@ async def store_decision(
 
 
 async def hold_unstarted(
-    db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, evaluation: Evaluation, *, source: Literal["start"],
+    db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, evaluation: Evaluation,
+    *, source: Literal["start", "assignment"],
 ) -> bool:
     """Store the hold and give back what the item had reserved, in one transaction. False: neither happened."""
     text = await hold_text(db, evaluation)
