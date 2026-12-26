@@ -136,19 +136,21 @@ describe("the chain graph", () => { // invariant
       // Reopened after its delivery: it is folded too.
       station(203, 2, { state: "needs_attention", states: ["delivered", "needs_attention"] }),
       station(204, 3), station(205, 1, { row: 1 }), station(207, 0, { row: 1 }),
+      station(209, 3, { row: 1 }),
     ], { links: [{ from: 201, to: 202, longest: true }, { from: 202, to: 203, longest: true },
       { from: 203, to: 204, longest: true }, { from: 201, to: 205, longest: false },
-      { from: 207, to: 202, longest: false }] })} />);
+      { from: 207, to: 202, longest: false }, { from: 202, to: 209, longest: false }] })} />);
     hide();
-    expect(shown()).toEqual(["201", "207", "205", "204"]);
-    // #207 joins the thick chain by a thin step, so its line stays thin.
-    expect(lines()).toEqual([["201-204", true, "2"], ["207-204", false, "2"], ["201-205", false, undefined]]);
+    expect(shown()).toEqual(["201", "207", "205", "204", "209"]);
+    // A line is thick only when each step that it passes is thick: #207 joins by a thin step, #209 leaves by one.
+    expect(lines()).toEqual([["201-204", true, "2"], ["207-204", false, "2"], ["201-205", false, undefined],
+      ["201-209", false, "1"], ["207-209", false, "1"]]);
     // The empty columns close up, and so does the row that a folded issue left.
     expect([...document.querySelectorAll<HTMLElement>("button[data-item]")].map((each) => [each.style.left, each.style.top]))
-      .toEqual([["8px", "26px"], ["8px", "130px"], ["236px", "26px"], ["464px", "26px"]]);
+      .toEqual([["8px", "26px"], ["8px", "130px"], ["236px", "26px"], ["464px", "26px"], ["464px", "130px"]]);
     hide();
-    expect(shown()).toHaveLength(6);
-    expect(lines().map((line) => line[2])).toEqual(Array(5).fill(undefined));
+    expect(shown()).toHaveLength(7);
+    expect(lines().map((line) => line[2])).toEqual(Array(6).fill(undefined));
   });
 
   it("opens again at the opening position when delivered issues are folded and shown", () => {
