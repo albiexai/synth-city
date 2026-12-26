@@ -44,7 +44,7 @@ from tests.test_bridge_terminal_authority import watch as watch
 from tests.users.test_github_signin import CHALLENGE, DEVICE_START, START, START_BODY, FakeGithub
 from tests.users.test_github_signin import complete as complete_web_signin
 from tests.users.test_github_signin import device_poll, device_start
-from tests.users.test_single_user_probe import _record_external_effects
+from tests.users.external_effects import record_external_effects
 from tests.users.test_user_sessions import issue_session
 from tests.users.test_user_sessions import previewed_user as previewed_user
 from tests.users.test_user_sessions import signin_config as signin_config
@@ -588,7 +588,7 @@ async def test_anonymous_read_401_everywhere_but_public(read_client, user_store,
         admin = await seed_user(db, "local-admin", "admin")
         local_session = {"X-Synth-City-User-Session": await create_session(db, admin.id, "browser", None, method="local")}
     effects = []
-    with _record_external_effects(effects):
+    with record_external_effects(effects):
         for (method, path), authority in READ_AUTHORITY.items():
             if authority in {"user", "admin", "admin_or_team_director", "agent_or_user"}:
                 url = re.sub(r"\{[^}]+\}", "0", path)
@@ -696,7 +696,7 @@ async def test_open_and_agent_writes_refuse_anonymous_with_signin_on(
     monkeypatch.setattr(agent_mail, "resolve_request_pane", lambda request: None)
     monkeypatch.setattr(github_device_signin, "monotonic", lambda: 100.0)
     effects = []
-    with _record_external_effects(effects):
+    with record_external_effects(effects):
         for (method, path), authority in ROUTE_AUTHORITY.items():
             if method in reads or (method, path) in public or authority.holder not in {"open", "agent"}:
                 continue
