@@ -82,11 +82,11 @@ export function needsYouRows(
       });
     }
     // One row for each unanswered-reminder signal. The wire is parsed defensively.
-    for (const row of parseReminders(summary.reminder_attention)) {
+    for (const row of [...parseReminders(summary.reminder_attention), ...parseReminders(summary.release_retries)]) {
       rows.push({
         key: `${preset.id}-reminder-${row.kind}-${row.workItemId ?? row.issueNumbers.join("-")}`,
         title: reminderSentence(row),
-        detail: `reminder ${Math.min(row.count, row.cap)} of ${row.cap}${row.elapsedSeconds !== null ? ` · waiting ${reminderAge(row.elapsedSeconds)}` : ""}`,
+        detail: `${row.count === 0 ? "no reminder was sent" : `reminder ${Math.min(row.count, row.cap)} of ${row.cap}`}${row.elapsedSeconds !== null ? ` · waiting ${reminderAge(row.elapsedSeconds)}` : ""}`,
         team: preset.name,
         href: row.kind === "workspace_release" && row.workItemId ? work(row.workItemId) : `/teams/${preset.id}`,
         cta: row.kind === "workspace_release" && row.issueNumber ? `Open #${row.issueNumber}` : "Open the team",

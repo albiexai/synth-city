@@ -313,6 +313,7 @@ class ReminderAttention(FactoryModel):
     waiting_since: Timestamp | None = None
     elapsed_seconds: int | None = Field(default=None, ge=0)
     notification_budget_resets_at: Timestamp | None = None
+    retries_by_itself: bool = False  # a failed release that the factory repeats: nobody has to act
 
 
 class OverviewResponse(FactoryEnvelope):
@@ -321,6 +322,8 @@ class OverviewResponse(FactoryEnvelope):
     automation: AutomationSummary
     reminder_attention: list[ReminderAttention] = Field(default_factory=list)
     reminder_attention_complete: bool = True
+    # Retries that no reminder can report. A separate list: released clients refuse a count below the cap above.
+    release_retries: list[ReminderAttention] = Field(default_factory=list)
 
 
 class CampaignCounts(FactoryModel):
@@ -640,6 +643,8 @@ class AgentTeamSummaryResponse(FactoryModel):
     required_ci_unreadable: list[TeamRequiredCIUnreadable] = Field(default_factory=list)
     reminder_attention: list[ReminderAttention] = Field(default_factory=list)
     reminder_attention_complete: bool = True
+    # Retries that no reminder can report. A separate list: released clients refuse a count below the cap above.
+    release_retries: list[ReminderAttention] = Field(default_factory=list)
     human_actions: list[TeamSummaryHumanAction]
     remaining_work: TeamRemainingWork
     next_actors: list[Literal["owner", "leader", "operator", "controller", "reviewer"]]
