@@ -197,7 +197,7 @@ class ConversationWorker:
                     provider=session.provider, holder_ref=holder_ref, progress=progress,
                     # A statement that is stopped in the middle keeps SQLite's write lock, and the end needs it.
                     reserve=lambda: to_the_end(self._reserve(message, session)),
-                    recheck=partial(self._recheck, message, session))
+                    recheck=lambda: to_the_end(self._recheck(message, session)))
         except Exception as error:
             # Only the type. The error of a database can quote the text.
             logger.error("Chat message %s: its delivery failed (%s)", message.id, type(error).__name__)
