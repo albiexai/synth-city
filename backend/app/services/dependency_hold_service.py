@@ -6,7 +6,7 @@ its mark and its scope are those that the round read, and only when no later rou
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal
 
@@ -16,9 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.services import github_coordination_service
 from app.services.dependency_projection import project, reader_for
-from app.services.dependency_rules import Evaluation, to_json
+from app.services.dependency_rules import BaseTarget, Evaluation, to_json
 from app.services.github_dispatch_service import (
-    _ATTEMPT_MARKERS, WORKSPACE_NOT_RELEASED, _identity_value_clause, _item_identity_clause,
+    _ATTEMPT_MARKERS, WORKSPACE_NOT_RELEASED, _identity_value_clause, _item_identity_clause, refused_workspace_is_kept,
 )
 from app.services.unstarted_release import Reservation, release_unstarted, reservation_of
 
@@ -107,7 +107,7 @@ async def store_decision(
     result = await db.execute(update(table).where(
         _item_identity_clause(item.reservation.identity),  # with its status, so only a pending row is written
         table.attention_disposition["audit_event_id"].as_integer().is_not_distinct_from(item.reservation.mark_event_id),
-        *_as_read(item), _no_later_decision(evaluation),
+        *_as_read(item), _no_later_decision(evaluation), ~refused_workspace_is_kept(),
     ).values(**values, dependency_checked_at=evaluation.observed_at,
              updated_at=case((same_text, table.updated_at), else_=datetime.utcnow()),
              ).execution_options(synchronize_session=False))
@@ -115,18 +115,31 @@ async def store_decision(
     return result.rowcount == 1
 
 
+def unjudged(scope: TeamGithubScope, evaluation: Evaluation) -> Evaluation:
+    """For the branch that the scope has now. What was found out about another one says nothing about it."""
+    return replace(
+        evaluation, target=BaseTarget(f"{scope.repo_owner}/{scope.repo_name}", None, scope.base_ref, None),
+        links=replace(evaluation.links, status="unread", complete=False, blockers=(), read_at=None), results=())
+
+
 async def hold_unstarted(
     db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, evaluation: Evaluation,
-    *, source: Literal["start", "assignment"],
+    *, source: Literal["start", "assignment", "workspace"], mark: dict | None = None,
 ) -> bool:
-    """Store the hold and give back what the item had reserved, in one transaction. False: neither happened."""
-    text = await hold_text(db, evaluation)
+    """Store the hold and give back what the item had reserved, in one transaction. False: neither happened.
+
+    A refused workspace gives back the ``mark`` that the claim took. It stores its hold also when the release fails:
+    before the attempt is prepared, nothing else shows that the builder is still taken.
+    """
+    text, table, refused = await hold_text(db, evaluation), GithubWorkItem, source == "workspace"
+    hold = {**to_json(evaluation), "source": source, "status_note": text}
     return await release_unstarted(
-        db, scope, item.reservation,
-        then=dict(dispatch_status="pending", pending_reason=None, status_note=text,
-                  dependency_hold={**to_json(evaluation), "source": source, "status_note": text},
-                  dependency_checked_at=evaluation.observed_at),
-        only_if=(*_as_read(item), _no_later_decision(evaluation)))
+        db, scope, item.reservation, only_if=(*_as_read(item), _no_later_decision(evaluation)),
+        then=dict(dispatch_status="pending", pending_reason=None, status_note=text, dependency_hold=hold,
+                  dependency_checked_at=evaluation.observed_at,
+                  attention_disposition=mark if refused else table.attention_disposition),
+        if_kept=dict(dependency_hold=hold, dependency_checked_at=evaluation.observed_at,
+                     attention_disposition=mark) if refused else None)
 
 
 async def release_held(db: AsyncSession, scope: TeamGithubScope, item: WaitingItem, evaluation: Evaluation) -> bool:
