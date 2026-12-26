@@ -143,6 +143,44 @@ def pending_effort_waits():
     return or_(open_wait, unrecorded_notice)
 
 
+async def item_wait_intervals(db: AsyncSession, item, *, since: datetime) -> list[tuple[datetime, datetime | None]]:
+    """#2623: the item's recorded decision waits that reach past ``since``, as ``(start, end or None)``.
+
+    Request, effort and ceiling waits name the item. A Mail request or an input wait names only who waits, so it
+    counts for the item when it started during this dispatch on the owner's slot.
+    """
+    named = ((STARTED, ENDED), (EFFORT_STARTED, EFFORT_ENDED), (CEILING_STARTED, CEILING_ENDED))
+    by_owner = ((MAIL_STARTED, MAIL_ENDED), (INPUT_STARTED, INPUT_ENDED))
+    kinds = dict(named + by_owner)
+    attempt_start = item.dispatched_at or item.ack_received_at
+    owner_members = select(MailTeamMember.id).where(MailTeamMember.team_slot_id == item.owner_slot_id)
+    matches = [and_(FactoryAuditEvent.fact_time >= attempt_start, or_(
+        and_(FactoryAuditEvent.event_kind == MAIL_STARTED,
+             FactoryAuditEvent.after_values["owner_member_id"].as_integer().in_(owner_members)),
+        and_(FactoryAuditEvent.event_kind == INPUT_STARTED, FactoryAuditEvent.team_slot_id == item.owner_slot_id)))]
+    item_key = await audit.current_context_key(db, "item", item.id)
+    if item_key is not None:
+        matches.append(and_(FactoryAuditEvent.item_context_key == item_key,
+                            FactoryAuditEvent.event_kind.in_([start for start, _ in named])))
+    starts = (await db.scalars(select(FactoryAuditEvent).where(or_(*matches)))).all()
+    if not starts:
+        return []
+    end_ids = {row.id: kinds[row.event_kind] + row.operation_id[len(row.event_kind):] for row in starts}
+    ended: dict[tuple[str, str | None], datetime] = {
+        (operation_id, key): at for operation_id, key, at in await db.execute(select(
+            FactoryAuditEvent.operation_id, FactoryAuditEvent.item_context_key, FactoryAuditEvent.fact_time,
+        ).where(FactoryAuditEvent.operation_id.in_(end_ids.values())))}
+    spans = ((row.fact_time, ended.get((end_ids[row.id], row.item_context_key))) for row in starts)
+    return [(start, end) for start, end in spans if end is None or end > since]
+
+
+async def open_input_wait_starts(db: AsyncSession, slot_id: int, *, since: datetime) -> list[datetime]:
+    """When the slot's input waits with no recorded end started, for episodes that began after ``since``."""
+    return list((await db.scalars(select(FactoryAuditEvent.fact_time).where(
+        FactoryAuditEvent.team_slot_id == slot_id, FactoryAuditEvent.fact_time >= since,
+        _open_wait_start(INPUT_STARTED, INPUT_ENDED)))).all())
+
+
 async def record_mail_wait_started(db: AsyncSession, message: MailMessage, *, source: str) -> None:
     """A pending Mail request waits on its recipient, unless it is the Mail side of a structured request."""
     if message.request_status != "pending" or (message.delivery_key or "").startswith(

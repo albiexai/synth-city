@@ -200,6 +200,9 @@ class SafeWorkItem(FactoryModel):
     # The accepted plan estimate and the scope's plan limit. Both are left out when the item has no estimate.
     plan_estimate_minutes: int | None = Field(default=None, exclude_if=lambda value: value is None)
     plan_limit_minutes: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    # The advisory ledger's minutes used and left, for an item with a limit. Both are approximate.
+    approximate_effort_used_minutes: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    approximate_effort_left_minutes: int | None = Field(default=None, exclude_if=lambda value: value is None)
     plan_refusal: PlanRefusal | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
