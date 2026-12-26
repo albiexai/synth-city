@@ -4,14 +4,13 @@ from inspect import getsource, getsourcefile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.database import get_db
-from app.main import app
 from app.models.schemas import AgentMailInstallStatus
 from app.services import agent_mail_install_service as install
+from tests.auth_clients import admin, gated_app
 
 
 def _supervisor_install_fakes(monkeypatch, *, present):
@@ -96,14 +95,9 @@ async def test_install_invariant_detects_removed_provider_refusal(monkeypatch):
 
 @pytest_asyncio.fixture
 async def client(db):
-    async def _override():
-        yield db
-
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c
-    app.dependency_overrides.clear()
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as gated:
+        async with admin(gated, db) as caller:  # The install routes need the settings permission.
+            yield caller
 
 
 def test_installed_codex_and_copilot_hooks_are_recognized(monkeypatch, tmp_path):

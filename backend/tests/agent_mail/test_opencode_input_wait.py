@@ -10,16 +10,16 @@ import asyncio
 import time
 from types import SimpleNamespace
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models.database  # noqa: F401
-from app.database import Base, get_db
+from app.database import Base
 from app.main import app
 from app.utils.peer_process import PeerPane
+from tests.auth_clients import anonymous, gated_app
 
 PANE = PeerPane(pane_pid=41000, pane_proc_start="27", tmux_target="%8", peer_pid=41010)
 ROUTE = "/api/v1/agent-mail/hooks/input-wait"
@@ -71,12 +71,8 @@ async def _team(maker, *, supervised=True):
 async def team(maker, monkeypatch):
     from app.services import opencode_version
 
-    async def override():
-        async with maker() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = override
     gate = {"ready": True, "pane": PANE}
+    monkeypatch.setattr("app.api.v1.agent_mail.resolve_request_pane", lambda _request: gate["pane"])
     monkeypatch.setattr("app.api.v1.agent_mail.resolve_request_pane_detailed",
                         lambda _request: SimpleNamespace(pane=gate["pane"], walked_pids=(41010, PANE.pane_pid)),
                         raising=False)
@@ -84,8 +80,8 @@ async def team(maker, monkeypatch):
         "ok" if gate["ready"] else "unsupported", "2.2.7" if gate["ready"] else "1.17.11", None))
     fixture = await _team(maker)
     fixture.gate = gate
-    yield fixture
-    app.dependency_overrides.pop(get_db, None)
+    with gated_app(maker):
+        yield fixture
 
 
 def _gen(offset=0):
@@ -95,7 +91,7 @@ def _gen(offset=0):
 async def _post(state, generation, **extra):
     body = {"provider": "opencode-cli", "session_id": "ses_member", "cwd": "/synthetic/project", "pid": 41010,
             "state": state, "kind": "question", "generation": generation, **extra}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with anonymous(app) as client:  # A hook sends no credential: its pane says who it is.
         return await client.post(ROUTE, json=body)
 
 
@@ -220,25 +216,19 @@ async def test_an_unsupervised_team_notifies_the_current_leader(maker, monkeypat
     from app.models.database import AgentTeamPreset, MailReceipt
     from app.services import opencode_version
 
-    async def override():
-        async with maker() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = override
+    monkeypatch.setattr("app.api.v1.agent_mail.resolve_request_pane", lambda _request: PANE)
     monkeypatch.setattr("app.api.v1.agent_mail.resolve_request_pane_detailed",
                         lambda _request: SimpleNamespace(pane=PANE, walked_pids=(41010, PANE.pane_pid)), raising=False)
     monkeypatch.setattr(opencode_version, "member_gate_for_peer",
                         lambda pane, walked: opencode_version.VersionGate("ok", "2.2.7", None))
-    try:
-        fixture = await _team(maker, supervised=False)
+    fixture = await _team(maker, supervised=False)
+    with gated_app(maker):
         await _post("open", _gen())
         notices = await _notices(maker)
         assert len(notices) == 1 and notices[0].recipient_member_id == fixture.leader_member_id
         async with maker() as db:
             assert await db.scalar(select(MailReceipt.id).where(MailReceipt.message_id == notices[0].id,
                                                                 MailReceipt.member_id == fixture.leader_member_id))
-    finally:
-        app.dependency_overrides.pop(get_db, None)
 
 
 @pytest.mark.asyncio
