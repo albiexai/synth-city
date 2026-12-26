@@ -29,7 +29,9 @@ confirmed how the library behaves.
 `run` takes the lock of the state folder, so a second `run` is refused. After a
 lost connection it tries again after 1, 2, 5, 15, 30, 60 and then 300 seconds,
 with up to a fifth more. A connection that lasts 60 seconds starts the waits
-again. A sign-in that takes more than 60 seconds is closed.
+again. A sign-in that is not finished 60 seconds after its attempt began is
+closed. The dial is part of those 60 seconds, and a dial that gets no answer
+ends after 30 seconds.
 
 In a final state, and without a link, `run` stays up without a connection. So
 the service manager does not start it again and again. Stop the service, correct

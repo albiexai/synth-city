@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -62,6 +63,11 @@ func newSession() *session {
 	return &session{state: Disconnected, changed: make(chan struct{}, 1), now: time.Now}
 }
 
+// dialLimit ends a dial that gets no answer. The library has no limit for the
+// answer to the WebSocket request, so Connect might never return. The limit is
+// for the dial only, and a connection lives longer. Tests shorten it.
+var dialLimit = 30 * time.Second
+
 // Open opens the session file at the absolute path, and makes a missing one. It
 // connects to nothing.
 func Open(ctx context.Context, path string, log *logx.Log) (Session, error) {
@@ -97,6 +103,11 @@ func open(ctx context.Context, db *sql.DB, log waLog.Logger) (*session, error) {
 	}
 	client := whatsmeow.NewClient(device, log)
 	quiet(client)
+	// The client of a linked device. The one for the QR link is not set here.
+	client.SetWebsocketHTTPClient(&http.Client{
+		Transport: http.DefaultTransport.(*http.Transport).Clone(),
+		Timeout:   dialLimit,
+	})
 	s := newSession()
 	s.client, s.db = client, db
 	s.linked = func() bool { return client.Store.ID != nil }
