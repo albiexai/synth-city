@@ -25,6 +25,11 @@ if TYPE_CHECKING:
     from app.services.dependency_display_service import Cycle
 
 HIDDEN_TEXT = "Waiting for an issue in another repository"
+# Not "blocked", which ends by itself, and not "links_unread", which is a health finding.
+ATTENTION_REASONS: frozenset[HoldReason] = frozenset({
+    "blocker_unknown", "repository_unresolved", "blocker_cancelled", "blocker_reopened", "merge_unproven",
+    "merge_not_in_base",
+})
 _TEXTS: dict[HoldReason, str] = {
     "links_unread": "Links not read",
     "blocker_unknown": "Blocked by an issue that cannot be read",
@@ -149,6 +154,20 @@ def project(evaluation: Evaluation, reader: Reader, *, held: bool) -> Dependency
         state="held" if held else "warning", reason=hold.reason,
         text=named.text if named else _TEXTS[hold.reason], blockers=blockers, read_at=evaluation.links.read_at,
     )
+
+
+def needs_attention(info: DependencyInfo | None) -> bool:
+    """Whether someone must act on what an item waits for. The filter of the work list uses it; #2707 adds its cases here.
+
+    It reads the answer for one reader, so a list or a count that it makes says nothing that this answer does not say.
+    A started item only has its warning, except in a cycle: that holds the others.
+    """
+    if info is None:
+        return False
+    if info.cycle is not None:
+        return True
+    return info.state == "held" and not ATTENTION_REASONS.isdisjoint(
+        {info.reason, *(blocker.reason for blocker in info.blockers)})
 
 
 def project_cycle(cycle: Cycle, reader: Reader, target: BaseTarget) -> CycleInfo:
