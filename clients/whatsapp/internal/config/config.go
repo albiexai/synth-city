@@ -4,6 +4,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -63,6 +64,24 @@ func Check(dir string, uid int) error {
 		}
 	}
 	return nil
+}
+
+// Settings is what setup writes to config.json.
+type Settings struct {
+	Factory   string `json:"factory"`
+	OwnNumber bool   `json:"own_number"`
+}
+
+// Save writes the settings and the factory token to a checked state folder.
+func Save(dir string, settings Settings, token string) error {
+	data, err := json.Marshal(settings)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "token"), []byte(token), 0o600)
 }
 
 // ErrLocked says that another process holds the lock of the state folder.
