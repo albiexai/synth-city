@@ -1,11 +1,11 @@
-"""Bring the owner's waiting messages into the Supervisor's terminal, one at a time (v4.7, #2750, #3045).
+"""Bring the owner's waiting messages into the Supervisor's terminal, one at a time (v4.7, #2750, #3045, #2751).
 
-These are the delivery rules of the v4.7 conversation plan. Nothing starts the worker before #2751.
+These are the delivery rules of the v4.7 conversation plan. ``conversation_lifespan`` starts and stops the worker.
 """
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -15,20 +15,28 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.models.database import ConversationMessage, SupervisorSession
+from app.models.database import ConversationMessage, SupervisorSession, SupervisorWriterReservation
+from app.services import factory_audit_service as audit
+from app.services.conversation import signals
 from app.services.conversation.authority import resolve_link
 from app.services.conversation.header import render
-from app.services.conversation.limits import WORKER_TICK
+from app.services.conversation.limits import ABANDONED_SWEEP_INTERVAL, DELIVERY_CLEAN_UP, WORKER_TICK
 from app.services.conversation.notices import notify
 from app.services.conversation.outbound import lock_transaction
+from app.services.conversation.sender import ConversationSender
 from app.services.conversation.states import end_delivery, move
 from app.services.conversation.store import next_waiting
+from app.services.conversation.tasks import stop_if_cancelled, to_the_end
+from app.services.supervisor_sessions import writer
 from app.services.supervisor_sessions.chat_delivery import DeliveryProgress, DeliveryResult, stopped
 from app.services.supervisor_sessions.chat_screen import CHAT_HARNESSES
 from app.services.supervisor_sessions.pane_hub import PaneHub, get_pane_hub
 
 _Result = TypeVar("_Result")
 logger = logging.getLogger(__name__)
+_pause = asyncio.sleep
+# At a shutdown a delivery cleans up its terminal first. Then it stores its end.
+_STOP_LIMIT = 2 * DELIVERY_CLEAN_UP
 
 # Only a session that was started with these chat rules gets chat. The charter (CV-D1) will own this number.
 CHAT_REVISION = 1
@@ -76,6 +84,12 @@ async def _first(db: AsyncSession, actor_id: int, now: datetime) -> _Next | None
     return message and await _judge(db, message, now)
 
 
+async def _actors_with_waiting(db: AsyncSession) -> list[int]:
+    table = ConversationMessage
+    return list(await db.scalars(select(table.actor_id).where(
+        table.direction == "in", table.state == "waiting").distinct()))
+
+
 async def _tell(
     db: AsyncSession, message: ConversationMessage, reason: str, now: datetime, detail: str | None = None,
 ) -> None:
@@ -85,21 +99,6 @@ async def _tell(
 
 async def _tell_nothing(*_) -> None:
     """The change is stored without its notice."""
-
-
-async def _to_the_end(work: Awaitable[_Result]) -> _Result:
-    """Wait for the work also when this task is cancelled meanwhile, and then pass the cancellation on."""
-    task, cancelled = asyncio.ensure_future(work), None
-    while not task.done():
-        try:
-            await asyncio.wait({task})
-        except asyncio.CancelledError as again:
-            cancelled = again
-    if cancelled:
-        if not task.cancelled():
-            task.exception()  # looked at, or asyncio logs it, and it can quote the text
-        raise cancelled
-    return task.result()
 
 
 class ConversationWorker:
@@ -133,12 +132,12 @@ class ConversationWorker:
                 woken.clear()
                 try:
                     await self.tick(actor_id)
-                    async with self._sessions() as db:
-                        left = await next_waiting(db, actor_id)
+                    left = await to_the_end(self._read(next_waiting, actor_id))
                     if left is None and not woken.is_set():
                         return
                 except Exception as error:
                     logger.error("Chat messages of Supervisor %s wait (%s)", actor_id, type(error).__name__)
+                    stop_if_cancelled()
                 with suppress(TimeoutError):
                     async with asyncio.timeout(WORKER_TICK.total_seconds()):
                         await woken.wait()
@@ -149,14 +148,18 @@ class ConversationWorker:
         """Bring the actor's messages on, until one must wait or none is left."""
         ended = True
         while ended:
-            async with self._sessions() as db:
-                found = await _first(db, actor_id, self._clock())
+            stop_if_cancelled()
+            found = await to_the_end(self._read(_first, actor_id, self._clock()))
             if found is None or found.state == "waiting" and found.reason in found.message.notified_reasons:
                 return
             if found.state == "delivering":
                 ended = await self._deliver(found.message, found.session)
             else:
-                ended = await self._with_notice(found.message.id, partial(self._settle, found.message))
+                ended = await to_the_end(self._with_notice(found.message.id, partial(self._settle, found.message)))
+
+    async def _read(self, look: Callable[..., Awaitable[_Result]], *args) -> _Result:
+        async with self._sessions() as db:
+            return await look(db, *args)
 
     async def _with_notice(self, message_id: int, change: Callable[..., Awaitable[bool]]) -> bool:
         """Store a change and its notice together. When that fails, store the change alone: it matters more."""
@@ -193,14 +196,14 @@ class ConversationWorker:
                 result = await hub.deliver_chat(
                     provider=session.provider, holder_ref=holder_ref, progress=progress,
                     # A statement that is stopped in the middle keeps SQLite's write lock, and the end needs it.
-                    reserve=lambda: _to_the_end(self._reserve(message, session)),
+                    reserve=lambda: to_the_end(self._reserve(message, session)),
                     recheck=partial(self._recheck, message, session))
         except Exception as error:
             # Only the type. The error of a database can quote the text.
             logger.error("Chat message %s: its delivery failed (%s)", message.id, type(error).__name__)
             result = stopped(progress, "error")
         finally:
-            ended = await _to_the_end(self._end(message, session, progress, result))
+            ended = await to_the_end(self._end(message, session, progress, result))
         return ended
 
     async def _reserve(self, message: ConversationMessage, session: SupervisorSession) -> str | None:
@@ -258,3 +261,98 @@ class ConversationWorker:
             return False
         finally:
             del self.running[message.id]
+
+    async def run(self) -> None:
+        """Look every 15 seconds, also when no message waits: for abandoned deliveries, and for a wake that was lost."""
+        while True:
+            try:
+                for actor_id in await to_the_end(self._read(_actors_with_waiting)):
+                    if actor_id not in self._woken:
+                        self.wake(actor_id)
+            except Exception as error:
+                logger.error("The chat worker could not look for messages (%s)", type(error).__name__)
+                stop_if_cancelled()
+            await _pause(ABANDONED_SWEEP_INTERVAL.total_seconds())
+            try:
+                await to_the_end(self.sweep())
+            except Exception as error:
+                logger.error("The chat worker could not sweep (%s)", type(error).__name__)
+
+    async def recover(self) -> None:
+        """After a start, every delivery is abandoned. Nobody knows how far it came, so it is not sent again."""
+        await self._end_abandoned(datetime.max)
+
+    async def sweep(self) -> None:
+        await self._end_abandoned(self._clock() - ABANDONED_SWEEP_INTERVAL)
+
+    async def _end_abandoned(self, before: datetime) -> None:
+        """End what is older and not in ``running``. One that fails does not stop the others."""
+        message, held = ConversationMessage, SupervisorWriterReservation
+        async with self._sessions() as db:
+            message_ids = (await db.scalars(select(message.id).where(
+                message.state == "delivering", message.state_changed_at < before).order_by(message.id))).all()
+            reservations = (await db.execute(select(held.id, held.supervisor_session_id, held.holder_ref).where(
+                held.holder_kind == "chat", held.released_at.is_(None), held.acquired_at < before))).all()
+        for message_id in message_ids:
+            try:
+                await self._with_notice(message_id, partial(self._abandon, message_id))
+            except Exception as error:
+                logger.error("Chat message %s: its end was not stored (%s)", message_id, type(error).__name__)
+        for number, session_id, holder_ref in reservations:
+            try:
+                await self._release(session_id, holder_ref)
+            except Exception as error:
+                logger.error("Chat reservation %s was not released (%s)", number, type(error).__name__)
+
+    async def _abandon(self, message_id: int, *, tell: Callable[..., Awaitable[None]]) -> bool:
+        async with self._sessions.begin() as db:
+            await lock_transaction(db)
+            row = await db.get_one(ConversationMessage, message_id)
+            # Under the lock: the message can have ended since the look, and even be in a new delivery.
+            if row.state != "delivering" or message_id in self.running:
+                return False
+            now = self._clock()
+            await end_delivery(db, message_id, delivered=False, paste_started=True, now=now)
+            await tell(db, row, "may_not_have_arrived", now)
+            return True
+
+    async def _release(self, session_id: int, holder_ref: str) -> None:
+        async with self._sessions() as db:
+            await lock_transaction(db)
+            if holder_ref not in self.running.values():
+                await writer.release_ref(db, session_id, holder_ref=holder_ref, reason="timeout", now=self._clock(),
+                                         actor=audit.derive_actor(actor_kind="system"))
+
+    async def stop(self, run: asyncio.Task) -> None:
+        """Stop ``run`` and the deliveries, which clean up and store their ends. ``recover`` ends what is left."""
+        await _cancel({run, *self._tasks})
+        for message_id in self.running:
+            logger.warning("Chat message %s: its end is left to the next start", message_id)
+
+
+async def _cancel(tasks: Collection[asyncio.Task]) -> None:
+    for task in tasks:
+        task.cancel()
+    await asyncio.wait(tasks, timeout=_STOP_LIMIT.total_seconds())
+
+
+@asynccontextmanager
+async def conversation_lifespan(session_factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[None]:
+    """Recover, then start the sweep, the worker and the sender. The caller starts the channels after that.
+
+    No channel has an adapter yet (CV-S2), so the sender sends nothing.
+    """
+    worker, sender = ConversationWorker(session_factory), ConversationSender(session_factory, {})
+    for recover in (worker.recover, sender.recover):
+        try:
+            await recover()
+        except Exception as error:  # Chat must not stop the controller. The sweep and the sender look again.
+            logger.error("Chat was not recovered after the start (%s)", type(error).__name__)
+    signals.register(worker=worker.wake, sender=sender.wake)
+    working, sending = asyncio.create_task(worker.run()), asyncio.create_task(sender.run())
+    try:
+        yield
+    finally:
+        signals.unregister()
+        await worker.stop(working)
+        await _cancel({sending})
