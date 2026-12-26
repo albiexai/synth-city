@@ -1,4 +1,1 @@
 # SI-C7: Terminals, operations, installation and Supervisors. Test files that still run with sign-in off. Paths are relative to backend/.
-tests/installation/test_acknowledgements.py
-tests/installation/test_health_integration.py
-tests/installation/test_installation_routes.py
