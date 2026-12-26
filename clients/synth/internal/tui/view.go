@@ -780,6 +780,7 @@ func helpRows(s screen, p ink) []string {
 	bind("m", "Choose a live agent terminal to attach")
 	bind("H", "Open the Overview: counts and active campaigns (read-only)")
 	bind("p", "View campaign progress · ↑/↓ Tab select · ←/→ campaign")
+	bind("p, Tab", "Needs you · Under way · Next · Longest chain")
 	bind("p, then", "Enter details · i issue · D PR · L agent · o browser")
 	bind("v", "Hide / show observed changes")
 	bind("o", "Open GitHub issue in browser")

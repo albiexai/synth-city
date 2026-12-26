@@ -17,6 +17,7 @@ func chosen(v string) string {
 	for line := range strings.SplitSeq(v, "\n") {
 		if _, after, ok := strings.Cut(line, "▶ "); ok {
 			pane, _, _ = strings.Cut(after, " ·")
+			pane, _, _ = strings.Cut(pane, " ━") // a title without a count
 		}
 		if _, after, ok := strings.Cut(line, "┃>"); ok {
 			row = after
@@ -236,6 +237,70 @@ func TestCampaignPageSwitchStartsANewSelection(t *testing.T) {
 	wantChosen(t, "new campaign", m.view(), "Under way", "Build 11")
 }
 
+func chainOn(scope int64, repo string, numbers ...int64) factory.Chain {
+	chain := factory.Chain{Scope: scope, Repository: repo}
+	for _, n := range numbers {
+		chain.Issues = append(chain.Issues, factory.ChainIssue{Number: n, Title: fmt.Sprintf("Link %d", n)})
+	}
+	return chain
+}
+
+func TestCampaignPageSelectsTheLongestChain(t *testing.T) {
+	m, lists, refresh := selectablePage(t)
+	read := func(step, pane, row string, numbers ...int64) {
+		t.Helper()
+		lists.chains = []factory.Chain{chainOn(3, "octo/app", numbers...)}
+		refresh()
+		wantChosen(t, step, m.view(), pane, row)
+	}
+	press := func(key, pane, row string) {
+		t.Helper()
+		m.key(key, epoch)
+		wantChosen(t, key+" to "+row, m.view(), pane, row)
+	}
+	read("arrived", "Needs you", "First need", 61, 62, 63)
+	press("shift+tab", "Longest chain left", "Link 61")
+	press("down", "Longest chain left", "Link 62")
+	read("moved", "Longest chain left", "Link 62", 60, 61, 62, 63)
+	read("left: the row at its place", "Longest chain left", "Link 63", 60, 61, 63)
+	read("a chain of one is no list", "Needs you", "First need", 63)
+	read("the list is back", "Longest chain left", "Link 63", 60, 61, 63)
+	press("tab", "Needs you", "First need")
+	press("shift+tab", "Longest chain left", "Link 63")
+}
+
+// The chain that has the focus never changes to the chain of another repository.
+func TestCampaignPageKeepsTheSelectedChainOfItsRepository(t *testing.T) {
+	m, lists, refresh := selectablePage(t)
+	need := func(scope int, title string) factory.InboxRow {
+		return factory.InboxRow{IssueNumber: int64(scope), Title: title, Key: fmt.Sprintf("1/%d/0/%d/0/review", scope, scope)}
+	}
+	app, docs := chainOn(3, "octo/app", 61, 62), chainOn(4, "octo/docs", 71, 72)
+	read := func(step, pane, row string, chains ...factory.Chain) {
+		t.Helper()
+		lists.chains = chains
+		refresh()
+		wantChosen(t, step, m.view(), pane, row)
+	}
+	press := func(key, pane, row string) {
+		t.Helper()
+		m.key(key, epoch)
+		wantChosen(t, key+" to "+row, m.view(), pane, row)
+	}
+	lists.inbox.Rows = []factory.InboxRow{need(3, "App need"), need(4, "Docs need")}
+	read("arrived", "Needs you", "App need", app, docs)
+	press("down", "Needs you", "Docs need")
+	press("shift+tab", "Longest chain left", "Link 71")
+	press("down", "Longest chain left", "Link 72")
+	lists.inbox.Rows = []factory.InboxRow{need(3, "App need")}
+	read("the row of its repository left", "Longest chain left", "Link 72", app, docs)
+	read("its chain left", "Needs you", "App need", app, chainOn(4, "octo/docs", 72))
+	assertText(t, m.view(), []string{"Longest chain left", "in octo/app"}, []string{"Link 72"})
+	read("its chain is back", "Longest chain left", "Link 72", app, docs)
+	read("gone again", "Needs you", "App need", app, chainOn(4, "octo/docs", 72))
+	press("shift+tab", "Longest chain left", "Link 61") // the chain that shows can be selected
+}
+
 func TestCampaignPageWithoutIssueRowsHasNoSelection(t *testing.T) {
 	m, c := testModel(t, 0)
 	m.width, m.height = 80, 30
@@ -278,7 +343,8 @@ func TestCampaignPageKeepsTheSelectedRowOnASmallTerminal(t *testing.T) {
 		m, _ := testModel(t, 0)
 		m.campaigns = s.campaigns
 		assertText(t, render(s), []string{"╭ Progress"}, []string{"#2634"})
-		m.key("shift+tab", epoch) // from Needs you to Next
+		m.key("shift+tab", epoch) // from Needs you to the chain
+		m.key("shift+tab", epoch) // and to Next
 		got := render(s)
 		wantChosen(t, fmt.Sprint(size), got, "Next", "#2634")
 		assertText(t, got, []string{"Needs you · 3", "╭ Progress"}, nil)
@@ -305,8 +371,13 @@ func TestCampaignPageShowsTheSelectedRowAtEveryHeight(t *testing.T) {
 			if height < 7 {
 				continue
 			}
-			for _, step := range []struct{ key, pane, row string }{{"tab", "Under way", "B1"}, {"tab", "Next", "#2634"}} {
-				m.key(step.key, epoch)
+			for _, step := range []struct {
+				key, pane, row string
+				presses        int
+			}{{"tab", "Under way", "B1", 1}, {"tab", "Next", "#2634", 1}, {"tab", "Longest chain left", "#2632", 1}, {"down", "Longest chain left", "#2671", 7}} {
+				for range step.presses {
+					m.key(step.key, epoch)
+				}
 				wantChosen(t, fmt.Sprintf("%s %dx%d", step.pane, width, height), render(s), step.pane, step.row)
 			}
 		}
