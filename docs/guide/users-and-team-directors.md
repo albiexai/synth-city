@@ -57,7 +57,7 @@ The absolute limit runs from sign-in, even while you are active. It defaults to 
 
 A mobile session lasts 30 days by default and has a seven-day idle limit. Set `MOBILE_SESSION_MAX_HOURS` and `MOBILE_SESSION_IDLE_MINUTES` to change those limits. Signing out or removing the user revokes the mobile session.
 
-Select **Sign out** in the header to clear the tab and revoke the session on the server. If the server cannot be reached, the tab still signs out and the remaining server session expires under its normal limits. If Synth City detects that your session expired or was revoked while you were working, it sends you to sign-in and offers to return you to that page after sign-in.
+Select **Sign out** in the header to clear the tab and revoke the session on the server. If the server cannot be reached, the tab still signs out and the remaining server session expires under its normal limits. With required sign-in on, the sign-in page then says whether the factory ended the session, refused the request or could not be reached. If Synth City detects that your session expired or was revoked while you were working, it sends you to sign-in and offers to return you to that page after sign-in.
 
 ## Roles and the first admin
 

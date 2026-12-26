@@ -49,6 +49,9 @@ function block(): void {
 }
 export const isBlocked = () => my.page.state === 'blocked'
 
+/** The page works with this session from now on. What the factory said about an earlier one does not count for it. */
+const takes = (session: string) => Object.assign(my, { lastSession: session, answered: null })
+
 /** From now on the page sends nothing: it is about to load again. */
 export function stopPage(): void {
   my.stopped = true
@@ -134,7 +137,8 @@ export function offerRemembered(offer: boolean): boolean {
   if (!offer) { become({ state: 'live' }); return false }
   if (my.page.state === 'decided') return rememberedChanged()
   const own = readOwn()
-  if (own && own.session !== my.answered?.session) my.lastSession = own.session
+  if (own?.session === null) my.lastSession = null
+  else if (own && own.session !== my.answered?.session) takes(own.session)
   if (!own || my.unconfirmed) { block(); return false }
   if (my.decidedBefore && !own.session && !own.key) return true
   my.decidedBefore = true
@@ -147,7 +151,7 @@ export function getUserSession(): string | null {
   const { page } = my
   const session = page.state === 'live' ? readLive('session')
     : page.state === 'decided' ? page.own.session ?? (isEmpty(page.own) ? page.remembered ?? null : null) : null
-  if (session && session !== my.answered?.session) Object.assign(my, { lastSession: session, answered: null })
+  if (session && session !== my.answered?.session) takes(session)
   else if (page.state === 'live' && session === null) my.lastSession = null
   return session ?? null
 }
@@ -184,7 +188,7 @@ export function rememberedChanged(): boolean {
 export function setUserSession(token: string): boolean {
   cancelRemember()
   if (my.page.state !== 'live') return change({ session: token })
-  my.lastSession = token  // The browser may refuse the next read.
+  takes(token)  // The browser may refuse the next read.
   changeLive('session', token)
   return true
 }
@@ -241,7 +245,8 @@ export async function rememberUserSession(token: string): Promise<Kept> {
   const once = (work: (token: string) => Kept) => {
     if (signal.aborted) return 'unused'
     // A page that blocks from here on can still end this session.
-    Object.assign(my, { waiting: null, lastSession: token, answered: null })
+    my.waiting = null
+    takes(token)
     const kept = work(token)
     if (kept !== 'blocked') my.stopped = true  // The page loads as the new person. Until then it sends nothing.
     return kept

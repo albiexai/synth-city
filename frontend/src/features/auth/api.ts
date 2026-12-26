@@ -12,17 +12,19 @@ export const fetchMe = () => apiClient<UserIdentity>('auth/me')
 export const fetchMeAs = (session: string) =>
   apiClient<UserIdentity>('auth/me', { headers: credentialHeaders({ kind: 'session', token: session }) })
 
-const ENDED_EVERYWHERE_KEY = 'synthCityEndedEverywhere'
-/** The factory confirmed a "Sign out everywhere". Only the next page of this tab may say so: an address proves nothing. */
-export function noteEndedEverywhere(): void {
-  try { window.sessionStorage.setItem(ENDED_EVERYWHERE_KEY, '1') } catch { /* Then the page says nothing. */ }
+// Two names: a page of an earlier version knows only the second, and must not take the first for it.
+const ENDED_KEYS = { session: 'synthCityEndedSession', everywhere: 'synthCityEndedEverywhere' }
+export type Ended = keyof typeof ENDED_KEYS
+/** The factory confirmed a sign-out. Only the next page of this tab may say so: an address proves nothing. */
+export function noteEnded(what: Ended): void {
+  try { window.sessionStorage.setItem(ENDED_KEYS[what], '1') } catch { /* Then the page says nothing. */ }
 }
 /** True once for each note. The note is gone before anybody reads the message. */
-export function takeEndedEverywhere(): boolean {
+export function takeEnded(what: Ended): boolean {
   try {
-    const noted = window.sessionStorage.getItem(ENDED_EVERYWHERE_KEY) !== null
-    window.sessionStorage.removeItem(ENDED_EVERYWHERE_KEY)
-    return noted && window.sessionStorage.getItem(ENDED_EVERYWHERE_KEY) === null
+    const noted = window.sessionStorage.getItem(ENDED_KEYS[what]) !== null
+    window.sessionStorage.removeItem(ENDED_KEYS[what])
+    return noted && window.sessionStorage.getItem(ENDED_KEYS[what]) === null
   } catch { return false }
 }
 
