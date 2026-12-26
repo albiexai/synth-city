@@ -19,6 +19,10 @@ import (
 // confirmLimit ends the wait for the link after the phone has scanned the code.
 const confirmLimit = 2 * time.Minute
 
+// deleteLimit ends the wait for the library to delete a refused link. Tests
+// shorten it.
+var deleteLimit = 10 * time.Second
+
 const ownNumberWarning = `
 Warning: Synth City is set to use your own number.
 - The session file on this computer gives access to your whole WhatsApp account.
@@ -101,8 +105,26 @@ func Run(ctx context.Context, o Options) error {
 	wait, stop := context.WithTimeout(ctx, confirmLimit)
 	defer stop()
 	if !wa.Confirm(wait, session, o.Log) {
+		if session.State() == wa.LoggedOut {
+			return refused(session)
+		}
 		return fmt.Errorf("the link is saved, but WhatsApp did not confirm it (%s); start the service and read its log", session.State())
 	}
 	term.say("WhatsApp is linked. Start the service.")
 	return nil
+}
+
+// refused waits until the link is gone. The library reports a refusal first and
+// deletes the link after it, with the context of the connection: to return at
+// once would cancel that context and keep a dead link. That WhatsApp answers in
+// this way is not confirmed by the trial.
+func refused(session wa.Session) error {
+	for end := time.After(deleteLimit); session.Linked(); time.Sleep(10 * time.Millisecond) {
+		select {
+		case <-end:
+			return errors.New("WhatsApp refused the link, but it is still saved; delete session.db in the state folder, then run setup again")
+		default:
+		}
+	}
+	return errors.New("WhatsApp refused the link; run setup again")
 }
