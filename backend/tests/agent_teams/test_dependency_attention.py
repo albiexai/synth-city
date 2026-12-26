@@ -127,7 +127,7 @@ async def test_unlabelled_blocker_that_waits_itself_is_quiet(world, person, case
     """Also one that nobody has decided about, and one that no labelled work waits for now."""
     waiting = decision(1, issue(OPEN))
     not_read = {"stopped-not-read": {}, "stopped-unbriefed": {"first_brief_at": None},
-                "started-again": {"status": "pending", "attention_disposition": None}}
+                "started-again": {"status": "pending"}}
     if case in ("unlabelled-stopped", "replaced-mark", *not_read):
         await add(world.store, stopped(world, 1, issue(OPEN), mark=issue(OPEN), **not_read.get(case, {}))
                   if case != "replaced-mark" else stopped(world, mark=issue(OPEN), event=6))
