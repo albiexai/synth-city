@@ -27,7 +27,7 @@ export function ChainStrip({ data }: { data: CampaignChainResponse }) {
       )}
       <p className="text-muted-foreground">
         This counts issues, not time.
-        {longest.length > 0 && stations.length > 0 && " The thick line in the graph is this chain."}
+        {data.links.some((link) => link.longest) && " The thick line in the graph is this chain."}
         {delivered.map((number) => ` #${number} is delivered and is not counted.`).join("")}
         {longest.length > 0 && longest.incomplete && (unplaced.length
           ? ` ${issues(unplaced.length)} ${unplaced.length === 1 ? "is" : "are"} not placed, so the chain can be longer.`
