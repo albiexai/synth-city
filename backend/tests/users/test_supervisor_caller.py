@@ -26,10 +26,11 @@ from app.services.mail_request_stall_service import mail_request_stall_service
 from app.services.principal import Principal, current_principal
 from app.utils.peer_process import PeerPane, PeerPaneResolution
 from tests.factory.test_factory_context_keys import add_team
+from tests.signin_required import required_signin as required_signin
 from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import refusal, user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
 API = settings.api_v1_prefix
 MAIL = API + "/external/agent-mail"
 HEADERS = {"X-Synth-City-Supervisor-Session": "101"}
@@ -138,14 +139,10 @@ async def test_pane_credential_cannot_be_combined(client, supervisor, header):
     assert supervisor.calls == 0
 
 
-async def test_remote_and_signin_disabled(client, supervisor, signin_config, user_store):
+async def test_remote_caller_is_refused(supervisor, user_store):
     async with user_store() as db:
         with pytest.raises(HTTPException, match="loopback_required"):
             await caller.resolve_supervisor_caller(request(host="192.0.2.1"), db)
-    signin_config.github_oauth_client_id = ""
-    assert refusal(await client.get(MAIL + "/actors/me", headers=HEADERS)) == (
-        409, "supervisor_identity_signin_required",
-    )
     assert supervisor.calls == 0
 
 
