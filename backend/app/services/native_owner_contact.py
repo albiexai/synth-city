@@ -15,6 +15,7 @@ from app.models.database import (
 from app.services import agent_activity_service as activity
 from app.services.factory_delivery_policy import effective_policy, owner_contact_windows
 from app.services.github_approval_service import github_approval_service
+from app.utils.json_columns import same_value
 
 _NATIVE_RESPONSE_SECONDS = 2.0
 
@@ -211,7 +212,7 @@ async def renew_native_owner_contact(db: AsyncSession, scope: TeamGithubScope,
         GithubWorkItem.dispatch_status == "dispatched", GithubWorkItem.dispatch_nonce == context[0],
         GithubWorkItem.owner_slot_id == context[1], GithubWorkItem.active_scope_revision == context[2],
         GithubWorkItem.attempt_phase == context[3], GithubWorkItem.delivery_policy_revision == context[4],
-        GithubWorkItem.delivery_policy == context[5],
+        same_value(GithubWorkItem.delivery_policy, context[5]),
         GithubWorkItem.continuation_activated_at == activated if revision is not None else GithubWorkItem.dispatched_at == activated,
         GithubWorkItem.ack_received_at == ack if revision is None else True,
         GithubWorkItem.continuation_nudged_at == nudge if revision is not None else GithubWorkItem.last_nudge_at == nudge,
@@ -226,7 +227,7 @@ async def renew_native_owner_contact(db: AsyncSession, scope: TeamGithubScope,
         exists(select(AgentTeamSlot.id).where(
             AgentTeamSlot.id == slot.id, AgentTeamSlot.preset_id == scope.preset_id,
             AgentTeamSlot.enabled.is_(True), AgentTeamSlot.provider == provider,
-            AgentTeamSlot.launch_options == slot_options,
+            same_value(AgentTeamSlot.launch_options, slot_options),
         )),
         exists(select(AgentPaneBinding.id).where(
             AgentPaneBinding.preset_id == scope.preset_id, AgentPaneBinding.slot_id == slot.id,
