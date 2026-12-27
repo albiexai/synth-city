@@ -5,8 +5,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
+import 'package:synth_mobile/supervisor_actions.dart';
 import 'package:synth_mobile/supervisor_card.dart';
 import 'package:synth_mobile/supervisor_launch.dart';
+import 'package:synth_mobile/supervisor_launch_words.dart';
 
 import 'golden_fonts.dart';
 
@@ -37,6 +39,8 @@ class _Factory implements FactoryTransport {
   bool olderChoices = false; // As a 4.6 controller answers.
   bool noRepository = false;
   String observed = 'absent'; // The status of the team's Supervisor.
+  String? source; // Who set it: 'team' or 'factory'.
+  var directed = [2];
   final posts = <Map<String, Object?>>[];
   int signIns = 0;
 
@@ -58,10 +62,13 @@ class _Factory implements FactoryTransport {
       final (status, body) = answer ?? (throw TimeoutException('post'));
       return FactoryResponse(status, utf8.encode(body));
     }
-    return switch (uri.path.replaceFirst('/api/v1/', '')) {
-      'auth/me' => reply({
-        'directed_preset_ids': [2],
-      }),
+    final path = uri.path.replaceFirst('/api/v1/', '');
+    // Each team has its own repositories and Supervisor.
+    final team = int.parse(
+      RegExp(r'presets/(\d+)').firstMatch(path)?[1] ?? '2',
+    );
+    return switch (path.replaceFirst('presets/$team', 'presets/2')) {
+      'auth/me' => reply({'directed_preset_ids': directed}),
       'agent-teams/presets' => reply({
         'presets': [
           for (final (id, name) in [(1, 'Watchers'), (2, 'Builders')])
@@ -77,16 +84,27 @@ class _Factory implements FactoryTransport {
       'agent-teams/presets/2/github-scopes' => reply({
         'scopes': [
           if (!noRepository)
-            {'id': 5, 'preset_id': 2, 'repo_owner': 'octo', 'repo_name': 'app'},
+            {
+              'id': 5,
+              'preset_id': team,
+              'repo_owner': 'octo',
+              'repo_name': 'app',
+            },
           if (!noRepository)
-            {'id': 6, 'preset_id': 2, 'repo_owner': 'octo', 'repo_name': 'web'},
+            {
+              'id': 6,
+              'preset_id': team,
+              'repo_owner': 'octo',
+              'repo_name': 'web',
+            },
         ],
       }),
       'agent-teams/presets/2/summary' => reply({
-        'preset_id': 2,
+        'preset_id': team,
+        'supervisor_source': source,
         'supervisor_observation': {
           'status': observed,
-          'actor_id': observed == 'none' ? null : 4,
+          'actor_id': observed == 'none' ? null : (team == 2 ? 4 : 5),
           'address': null,
           'checked_at': null,
           'next_check_at': null,
@@ -116,6 +134,8 @@ class _Factory implements FactoryTransport {
 final _origin = Uri.parse('http://127.0.0.1:8000');
 final _launch = find.widgetWithText(FilledButton, 'Launch');
 const _unconfirmed = 'The factory has not confirmed the launch.';
+const _other =
+    'This team has another Supervisor. Choose a team that has none of its own.';
 
 /// Shows the form. [refused] is the code of a refused restart of the first
 /// session.
@@ -159,6 +179,31 @@ Future<void> _show(
   await tester.pumpAndSettle();
 }
 
+/// Shows [child] as a part of a team page.
+Future<FactoryClient> _page(
+  WidgetTester tester,
+  _Factory factory,
+  Widget Function(FactoryClient, SupervisorSession?) child, {
+  bool? allowed = true,
+}) async {
+  final client = FactoryClient(
+    transport: factory,
+    credentialSource: (at) => PhoneSession(at, 'fake-phone-session'),
+  );
+  addTearDown(client.close);
+  final session = (await client.supervisorSessions(_origin)).firstOrNull;
+  await tester.pumpWidget(const SizedBox());
+  await tester.pumpWidget(
+    PhoneControl(
+      allowed: allowed,
+      signInAgain: () {},
+      child: MaterialApp(home: Scaffold(body: child(client, session))),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return client;
+}
+
 Future<void> _tap(WidgetTester tester, Finder target) async {
   await tester.ensureVisible(target);
   await tester.pumpAndSettle();
@@ -185,40 +230,190 @@ void main() {
   });
 
   testWidgets('says what a launch does to the Supervisor', (tester) async {
+    const mine = 'This team already uses your Supervisor.';
+    const after = 'After the launch, this team uses your Supervisor.';
     const unknown =
         "A launch may change this team's Supervisor. The factory does not "
         'replace one that is set directly for the team.';
-    // A session that is only watched does not make the Supervisor yours.
-    for (final (status, role, text) in [
-      ('absent', 'watch', unknown),
-      ('absent', 'type', 'This team already uses your Supervisor.'),
-      ('none', 'type', unknown),
+    // role: of a visible session of the team's own Supervisor.
+    for (final (source, role, status, text) in [
+      ('team', 'type', 'absent', mine),
+      ('factory', 'type', 'absent', mine),
+      ('team', 'watch', 'absent', _other),
+      ('factory', 'watch', 'absent', after),
+      (null, null, 'none', after),
+      (null, 'watch', 'absent', unknown),
+      ('team', null, 'absent', unknown),
+      ('elsewhere', 'watch', 'absent', unknown),
     ]) {
       final factory = _Factory()
+        ..source = source
         ..observed = status
         ..sessions = [
-          _session(8, more: {'my_role': role}),
+          _session(9, more: {'actor_id': 9}), // Own, of another actor.
+          if (role != null) _session(8, more: {'my_role': role}),
         ];
       await _show(tester, factory);
-      expect(find.text(text), findsOneWidget, reason: '$status $role');
+      final reason = '$source $role $status';
+      expect(find.text(text), findsOneWidget, reason: reason);
+      expect(_enabled(tester), text != _other, reason: reason);
     }
   });
 
-  testWidgets('a team with another Supervisor keeps Launch off', (
+  testWidgets('another Supervisor keeps Launch off for its team only', (
     tester,
   ) async {
+    for (final refused in [false, true]) {
+      final factory = _Factory()..directed = [1, 2];
+      if (refused) {
+        factory.answer = (409, '{"detail":"team_has_other_supervisor"}');
+      } else {
+        factory
+          ..source = 'team'
+          ..sessions = [
+            _session(8, more: {'my_role': 'watch'}),
+          ];
+      }
+      await _show(tester, factory);
+      if (refused) await _tap(tester, _launch);
+      final reason = find.text(
+        refused ? '$_other Nothing was changed.' : _other,
+      );
+      expect(reason, findsOneWidget);
+      await _choose(tester, 'Harness', 'Codex CLI');
+      expect(reason, findsOneWidget);
+      expect(_enabled(tester), false);
+      await _choose(tester, 'Team', 'Watchers');
+      expect(reason, findsNothing);
+      expect(_enabled(tester), true);
+    }
+  });
+
+  testWidgets('Launch is off while the own Supervisor of the team runs', (
+    tester,
+  ) async {
+    const stop = 'Stop the current Supervisor first.';
     final factory = _Factory()
-      ..answer = (409, '{"detail":"team_has_other_supervisor"}');
+      ..directed = [1, 2]
+      ..sessions = [
+        _session(8, more: {'state': 'running'}),
+      ];
     await _show(tester, factory);
-    await _tap(tester, _launch);
+    expect(find.text(stop), findsOneWidget);
+    expect(_enabled(tester), false);
+    await _choose(tester, 'Team', 'Watchers');
+    expect(find.text(stop), findsNothing);
+    expect(_enabled(tester), true);
+    factory.sessions = [
+      _session(8, more: {'state': 'running', 'my_role': 'watch'}),
+    ];
+    await _show(tester, factory);
+    expect(_enabled(tester), true);
+  });
+
+  testWidgets('chooses no team that the person does not direct', (
+    tester,
+  ) async {
+    await _show(tester, _Factory()..directed = [1]); // Opened from team 2.
     expect(
       find.text(
-        'This team has another Supervisor. Choose a team that has none of its '
-        'own. Nothing was changed.',
+        'You are not a Director of that team. Choose a team that you direct.',
       ),
       findsOneWidget,
     );
-    expect(_enabled(tester), false);
+    expect(_launch, findsNothing);
+    await _choose(tester, 'Team', 'Watchers');
+    expect(_enabled(tester), true);
+  });
+
+  testWidgets('offers Launch from a team when no own Supervisor runs', (
+    tester,
+  ) async {
+    final offer = find.text('Launch Supervisor');
+    var reads = 0;
+    Widget button(FactoryClient client, SupervisorSession? session) =>
+        SupervisorLaunchButton(
+          client: client,
+          origin: _origin,
+          teamId: 2,
+          session: session,
+          onChanged: () => reads++,
+          onSignInRequired: () {},
+        );
+    for (final (allowed, state, role, shown) in [
+      (false, null, 'type', false),
+      (null, null, 'type', false),
+      (true, 'running', 'type', false),
+      (true, 'stopping', 'type', false),
+      (true, 'running', 'watch', true),
+      (true, 'stopped', 'type', true),
+      (true, null, 'type', true),
+    ]) {
+      final factory = _Factory()
+        ..sessions = [
+          if (state != null)
+            _session(8, more: {'state': state, 'my_role': role}),
+        ];
+      await _page(tester, factory, button, allowed: allowed);
+      expect(
+        offer,
+        shown ? findsOneWidget : findsNothing,
+        reason: '$allowed $state $role',
+      );
+    }
+    await _tap(tester, offer);
+    expect(find.byType(SupervisorLaunchForm), findsOneWidget);
+    expect(find.text('Builders'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(reads, 1);
+  });
+
+  testWidgets('opens filled in after a refused restart', (tester) async {
+    for (final (code, opens) in [
+      ('supervisor_model_incompatible', true),
+      ('supervisor_restart_unbound', true),
+      ('supervisor_permission_mode_not_allowed', true),
+      ('supervisor_end_unproven', false),
+    ]) {
+      final factory = _Factory()
+        ..answer = (409, '{"detail":"$code"}')
+        ..sessions = [
+          _session(8, more: {'state': 'running', 'can_restart': true}),
+        ];
+      var reads = 0;
+      await _page(
+        tester,
+        factory,
+        (client, session) => SupervisorActions(
+          session: session!,
+          client: client,
+          origin: _origin,
+          onChanged: () => reads++,
+          onSignInRequired: () {},
+        ),
+      );
+      await _tap(tester, find.text('Restart Supervisor'));
+      await _tap(tester, find.text('Start fresh'));
+      expect(
+        find.byType(SupervisorLaunchForm),
+        opens ? findsOneWidget : findsNothing,
+        reason: code,
+      );
+      if (opens) {
+        expect(
+          find.text('The restart was refused. ${launchSolves[code]}'),
+          findsOneWidget,
+        );
+        expect(find.text('Stop the current Supervisor first.'), findsOneWidget);
+        expect(reads, 0, reason: code);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        // The team page says the same reason.
+        expect(find.text(launchSolves[code]!), findsOneWidget);
+      }
+      expect(reads, 1, reason: code);
+    }
   });
 
   testWidgets('says that a team has no repository', (tester) async {

@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import 'factory_client.dart';
 import 'supervisor_card.dart';
+import 'supervisor_launch.dart';
+import 'supervisor_launch_words.dart';
 
 /// Stop and restart of the owner's Supervisor. Each asks once.
 class SupervisorActions extends StatefulWidget {
@@ -116,8 +118,15 @@ class _SupervisorActionsState extends State<SupervisorActions> {
     });
     String? message;
     var refused = false;
+    String? solve; // A refusal that another launch can solve.
     try {
-      message = switch (await post()) {
+      final change = await post();
+      if (change case SupervisorRefused(
+        :final code,
+      ) when launchSolves.containsKey(code)) {
+        solve = code;
+      }
+      message = switch (change) {
         SupervisorChanged(state: SupervisorState.stopping) => _stillStopping,
         SupervisorChanged() => done,
         SupervisorRefused(:final code) => _why(code),
@@ -145,7 +154,18 @@ class _SupervisorActionsState extends State<SupervisorActions> {
       _message = message;
       _seen = null;
     });
-    widget.onChanged?.call();
+    final changed = widget.onChanged;
+    if (solve != null) {
+      await openSupervisorLaunch(
+        context,
+        client: widget.client,
+        origin: widget.origin,
+        onSignInRequired: widget.onSignInRequired,
+        from: session,
+        refusal: solve,
+      );
+    }
+    changed?.call();
   }
 
   /// App text for the controller's code. Its own text is never shown.
@@ -158,13 +178,10 @@ class _SupervisorActionsState extends State<SupervisorActions> {
       'The Supervisor is still stopping. Wait a minute, then try again.',
     'supervisor_resume_unverified' =>
       'The last conversation cannot be resumed. Choose Start fresh.',
-    'supervisor_restart_unbound' =>
-      'The team is no longer tied to this Supervisor. Launch it again from '
-          'the web app or the terminal client.',
     'supervisor_control_required' =>
       'This sign-in cannot control the Supervisor.',
     null => 'The controller refused the request.',
-    _ => 'The controller refused the request · $code',
+    _ => launchSolves[code] ?? 'The controller refused the request · $code',
   };
 
   @override
