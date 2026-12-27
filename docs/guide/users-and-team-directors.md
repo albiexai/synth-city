@@ -47,7 +47,7 @@ A factory that keeps its own database inside the old home folder gets this refus
 - **Device code.** If the factory's GitHub device flow is enabled and your client supports it, start sign-in in the client. Open its verification link in a browser, enter the displayed code, and approve with an admitted account. Leave the client open while it waits for approval. Start a fresh attempt if the code expires.
 - **Terminal app (TUI).** Run `synth sign in`, or press `I` on the workboard, and approve the device code. The TUI keeps one session for each factory and then ignores `SYNTH_CITY_OPERATOR_TOKEN`. `synth sign out`, or `O`, signs out.
 - **Android app.** The read-only app needs v4.6 or later, HTTPS and sign-in on. An admin shows a QR code under **Installation → Settings in force**; the app scans it, or takes a typed address, and asks you to confirm the factory. Sign-in uses the device flow, so the factory needs `GITHUB_DEVICE_FLOW_ENABLED=true`. The app keeps one read-only mobile session for each factory.
-- **Mobile session API.** A mobile client can request a read-only session by sending `{"client":"mobile"}` to `POST /api/v1/auth/github/device/start`. The factory binds that client type to the device attempt and lists the resulting session as `mobile`. Mobile sessions allow GET, HEAD, and `POST /api/v1/auth/sign-out`. The legacy terminal ticket routes allow only `purpose=readonly`, and the Supervisor terminal ticket route only `purpose=watch`, each subject to its usual access checks.
+- **Mobile session API.** A mobile client can request a read-only session by sending `{"client":"mobile"}` to `POST /api/v1/auth/github/device/start`. The factory binds that client type to the device attempt and lists the resulting session as `mobile`. Mobile sessions allow GET, HEAD, and `POST /api/v1/auth/sign-out`. The legacy terminal ticket routes allow only `purpose=readonly`, and the Supervisor terminal ticket route only `purpose=watch`, each subject to its usual access checks. A client that also sends `"supervisor_control": true` gets a session that may launch a Supervisor, and stop, restart and type to its user's own Supervisor. The factory fixes this at the start of the sign-in; the poll cannot change it, and an existing session cannot gain it. `GET /api/v1/auth/me` returns it as `supervisor_control`.
 
 ### Session expiry and sign-out
 
@@ -140,7 +140,9 @@ In the browser:
 | `too_many_signin_attempts`, `slow_down` | Wait before starting or completing sign-in again. Browser start and completion, device start and device polling are each rate-limited per client address. For a device client, follow the polling interval it returns. |
 | `expired_token`, `access_denied` | Start a new device-code attempt and approve it with an admitted account. |
 | `user_session_revoke_forbidden`, `user_session_not_found` | Members can revoke their own sessions. Refresh your sessions before selecting one, or ask an admin to revoke a different user's session. |
-| `read_only_session` | Mobile sessions support watching and signing out. Use an authorized browser session for other actions. |
+| `read_only_session` | Mobile sessions support watching and signing out, and control of your own Supervisor if you agreed to it at sign-in. Use an authorized browser session for other actions. |
+| `supervisor_control_required` | This phone signed in without control of your Supervisor. Sign in again on the phone and allow it. |
+| `mixed_credentials` | A phone sent another credential together with its session. Send the session alone. |
 | `operator_token_required`, `operator_token_invalid`, `operator_token_unconfigured` | Use a valid session where the action supports it. For key-only actions, ask the operator to check the setup or re-enter the correct key. |
 
 ### Teams, users, terminals and Mail

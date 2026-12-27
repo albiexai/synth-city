@@ -377,6 +377,62 @@ async def test_mobile_device_start_fixes_the_session_client(device, user_store):
     assert [entry["client"] for entry in sessions.json()] == ["mobile"]
 
 
+async def phone_sign_in(device, body, poll=None):
+    """Sign a phone in with this start body. Return what /auth/me says about control."""
+    client, provider = device
+    started = await client.post(DEVICE_START, json=body)
+    assert started.status_code == 200
+    provider.exchange_status, provider.exchange_body = 200, {"access_token": FAKE_ACCESS}
+    completed = await client.post(DEVICE_POLL, json={"handle": started.json()["handle"], **(poll or {})})
+    assert completed.status_code == 200
+    me = await client.get(AUTH_ME, headers={USER_SESSION: completed.json()["session_token"]})
+    return me.json()["supervisor_control"]
+
+
+@pytest.mark.asyncio
+async def test_control_goes_from_start_to_poll_to_auth_me(device, user_store):
+    await seed_pinned(user_store)
+    assert await phone_sign_in(device, {"client": "mobile", "supervisor_control": True}) is True
+    async with user_store() as db:
+        assert await db.scalar(select(SigninAttempt.supervisor_control)) is True
+        assert await db.scalar(select(UserSession.supervisor_control)) is True
+
+
+@pytest.mark.asyncio
+async def test_poll_cannot_add_control(device, user_store):
+    await seed_pinned(user_store)
+    for body in ({"client": "mobile"}, {"client": "mobile", "supervisor_control": False}):
+        assert await phone_sign_in(device, body, {"client": "mobile", "supervisor_control": True}) is False
+
+
+@pytest.mark.asyncio
+async def test_old_app_body_still_signs_in(device, user_store):
+    await seed_pinned(user_store)
+    assert await phone_sign_in(device, {"client": "mobile"}) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("body", "answer"), [
+    ({"client": "browser", "supervisor_control": True}, (422, "supervisor_control_mobile_only")),
+    ({"client": "device", "supervisor_control": True}, (422, "supervisor_control_mobile_only")),
+    ({"client": "device", "supervisor_control": False}, (422, "supervisor_control_mobile_only")),
+    ({"supervisor_control": True}, (422, "supervisor_control_mobile_only")),
+    ({"client": "mobile", "supervisor_control": "true"}, (400, "github_state_invalid")),
+    ({"client": "mobile", "supervisor_control": 1}, (400, "github_state_invalid")),
+    ({"client": "mobile", "supervisor_control": None}, (400, "github_state_invalid")),
+])
+async def test_browser_client_cannot_ask_for_control(device, user_store, body, answer):
+    client, provider = device
+    response = await client.post(DEVICE_START, json=body)
+    assert refusal(response) == answer and response.headers["cache-control"] == "no-store"
+    assert provider.calls == []
+    user_id = await seed_pinned(user_store)
+    async with user_store() as db:
+        for kind in ("browser", "device"):
+            with pytest.raises(ValueError, match="Only a mobile session"):
+                await create_session(db, user_id, kind, None, supervisor_control=True)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body", [b'{"client":"synthetic-invalid-client"}', b'synthetic-invalid-json'])
 async def test_device_start_rejects_invalid_input_without_echoing_it(device, body):
@@ -750,7 +806,7 @@ async def test_device_poll_cancelled_after_the_token_ends_the_attempt(device, us
     handle = (await device_start(client))["handle"]
     admitting = asyncio.Event()
 
-    async def stalled_admission(*_args):
+    async def stalled_admission(*_args, **_options):
         admitting.set()
         await asyncio.Event().wait()
 
