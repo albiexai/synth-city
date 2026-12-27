@@ -37,6 +37,7 @@ PANE_GONE_CODE = 4404
 PANE_GONE_REASON = "supervisor_pane_gone"
 _REFUSAL = "S5_BOUND_PANE_REFUSED"
 _READ_BYTES = 64 * 1024
+_SIZE = "#{pane_width} #{pane_height}"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # session-<id>-<16 hex> from 4.6.1, and the 4.6.0 mkdtemp form (8 of [a-z0-9_]) that an upgrade can find (#2568).
 _SESSION_NAME = re.compile(r"session-[0-9]+-(?:[0-9a-f]{16}|[a-z0-9_]{8})")
@@ -356,6 +357,18 @@ class _Stream:
 
 
 @dataclass(frozen=True)
+class _Screen:
+    """What the pane shows and the size it was drawn for (#3385)."""
+    size: tuple[int, int]
+    content: bytes
+
+    def frames(self) -> tuple[Frame, Frame]:
+        """The size comes right before the screen: a viewer that keeps another size puts later output in the wrong row."""
+        cols, rows = self.size
+        return {"type": "size", "cols": cols, "rows": rows}, self.content
+
+
+@dataclass(frozen=True)
 class _Pane:
     bound: BoundPane
     start: str
@@ -402,6 +415,17 @@ class _Pane:
     async def display(self, fmt: str) -> bytes:
         return await self.command(shlex.join(("display-message", "-p", "-t", self.bound.pane_id, fmt)))
 
+    async def numbers(self, fmt: str) -> list[int]:
+        """Read whole numbers from tmux. The last two are the size of the pane, which is never empty."""
+        answer = await self.display(f"{fmt} {_SIZE}".strip())
+        try:
+            values = [int(value) for value in answer.split()]
+        except ValueError:
+            raise PaneGone(PANE_GONE_REASON) from None
+        if len(values) != fmt.count("#{") + 2 or min(values[-2:]) < 1:
+            raise PaneGone(PANE_GONE_REASON)
+        return values
+
     async def copy_mode(self) -> bool:
         mode = (await self.display("#{pane_in_mode}")).strip()
         if mode not in {b"0", b"1"}:
@@ -417,16 +441,13 @@ class _Pane:
     async def stop_pipe(self) -> None:
         await self.command(shlex.join(("pipe-pane", "-t", self.bound.pane_id)))
 
-    async def snapshot(self) -> bytes:
-        position = await self.display("#{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag}")
-        try:
-            alternate, x, y, visible = map(int, position.split())
-        except ValueError:
-            raise PaneGone(PANE_GONE_REASON) from None
+    async def snapshot(self) -> _Screen:
+        alternate, x, y, visible, cols, rows = await self.numbers("#{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag}")
         screen = await self.command(shlex.join(("capture-pane", "-p", "-e", "-N", "-t", self.bound.pane_id)))
         start = b"\x1b[?1049h" if alternate else b""
         cursor = f"\x1b[{y + 1};{x + 1}H".encode() + (b"" if visible else b"\x1b[?25l")
-        return start + b"\x1b[0m\x1b[H\x1b[2J" + screen.rstrip(b"\n").replace(b"\n", b"\r\n") + b"\x1b[0m" + cursor
+        content = screen.rstrip(b"\n").replace(b"\n", b"\r\n")
+        return _Screen((cols, rows), start + b"\x1b[0m\x1b[H\x1b[2J" + content + b"\x1b[0m" + cursor)
 
 
 @dataclass(frozen=True)
@@ -462,6 +483,8 @@ class PaneHub:
         self.last_input_at = clock()
         # The output_unavailable frame in force for this stream, if any (#2568).
         self._unavailable: Frame | None = None
+        # The pane size that every viewer has (#3385).
+        self._size: tuple[int, int] | None = None
 
     async def subscribe(self, conn_id: str) -> Subscriber:
         async with self._lock:
@@ -494,7 +517,7 @@ class PaneHub:
                     await self._stop_stream()
                 raise
             subscriber = Subscriber(self._clock)
-            if not subscriber.offer(snapshot):
+            if not all(map(subscriber.offer, snapshot.frames())):
                 subscriber.close(1001, "snapshot_too_large")
                 await self._discard_stream(opened)
                 if not self._subscribers:
@@ -502,7 +525,11 @@ class PaneHub:
                 return subscriber
             if opened is not None:
                 self._stream, self._unavailable = opened, None
-                self._resume_viewers(snapshot)
+                # Earlier viewers missed output, so the current screen follows before any live bytes (#2588).
+                self._show(snapshot, self._subscribers, OUTPUT_AVAILABLE)
+            elif snapshot.size != self._size:
+                self._show(snapshot, self._subscribers)
+            self._size = snapshot.size
             self._subscribers[conn_id] = subscriber
             if self._unavailable is not None:
                 subscriber.offer(self._unavailable)
@@ -512,17 +539,22 @@ class PaneHub:
                 self._tasks += (asyncio.create_task(self._pump(opened)),)
             return subscriber
 
-    def _resume_viewers(self, snapshot: bytes) -> None:
-        """Tell each earlier viewer that output returned (#2588).
-
-        These viewers missed output, so the current screen follows before any live bytes.
-        """
-        frames = (OUTPUT_AVAILABLE, snapshot)
-        for conn_id, viewer in tuple(self._subscribers.items()):
+    def _show(self, screen: _Screen, viewers: dict[str, Subscriber], *notices: Frame) -> None:
+        """Send the notices, the size and the screen to these viewers. They stay together in this order."""
+        frames = (*notices, *screen.frames())
+        for conn_id, viewer in tuple(viewers.items()):
             if not all(map(viewer.offer, frames)):
                 viewer.discard()
                 if not all(map(viewer.offer, frames)):
                     self._subscribers.pop(conn_id).close(1001, "snapshot_too_large")
+
+    async def _refresh(self, viewers: dict[str, Subscriber]) -> None:
+        """Send the current screen to these viewers, and to all of them when the pane has a new size."""
+        screen = await self._pane.snapshot()
+        self._show(screen, viewers if screen.size == self._size else self._subscribers)
+        self._size = screen.size
+        if not self._subscribers:
+            await self._stop_stream()
 
     async def unsubscribe(self, conn_id: str) -> None:
         async with self._lock:
@@ -551,16 +583,11 @@ class PaneHub:
             stream.close()
 
     async def _distribute(self, frame: Frame) -> None:
-        slow = [(conn, sub) for conn, sub in self._subscribers.items() if not sub.offer(frame)]
+        slow = {conn: sub for conn, sub in self._subscribers.items() if not sub.offer(frame)}
         if slow:
-            for _, subscriber in slow:
+            for subscriber in slow.values():
                 subscriber.discard()
-            snapshot = await self._pane.snapshot()
-            for conn, subscriber in slow:
-                if not subscriber.offer(snapshot):
-                    self._subscribers.pop(conn).close(1001, "snapshot_too_large")
-            if not self._subscribers:
-                await self._stop_stream()
+            await self._refresh(slow)
 
     async def _pump(self, stream: _Stream) -> None:
         loop = asyncio.get_running_loop()
@@ -581,8 +608,10 @@ class PaneHub:
                     data = os.read(stream.reader, _READ_BYTES)
                     if not data:
                         raise PaneGone(PANE_GONE_REASON)
-                    await self._pane.display("#{pane_pid}")
+                    size = tuple(await self._pane.numbers(""))
                     await self._distribute(data)
+                    if size != self._size:
+                        await self._refresh(self._subscribers)
                 except BlockingIOError:
                     continue
                 except OSError:
@@ -601,11 +630,13 @@ class PaneHub:
                 await self._stop_stream()
                 return
             try:
-                pipe = (await self._pane.display("#{pane_pid} #{pane_pipe}")).split()[-1:]
+                pipe, *size = await self._pane.numbers("#{pane_pipe}")
                 # #2568: tmux closes the pipe when its process exits, for example when the agent cannot reach the FIFO.
-                if pipe == [b"0"] and self._stream is not None and self._unavailable is None:
+                if pipe == 0 and self._stream is not None and self._unavailable is None:
                     self._unavailable = OUTPUT_UNAVAILABLE
                     await self._distribute(OUTPUT_UNAVAILABLE)
+                if tuple(size) != self._size:
+                    await self._refresh(self._subscribers)
                 await self._distribute({"type": "ping"})
             except PaneGone:
                 await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
