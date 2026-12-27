@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/supervisor_card.dart';
+import 'package:synth_mobile/supervisor_keys.dart';
 import 'package:synth_mobile/supervisor_screen.dart';
 import 'package:synth_mobile/terminal_screen.dart';
 import 'package:xterm2/xterm.dart' as xterm;
@@ -51,6 +52,7 @@ Future<_Feeds> _watch(
   WidgetTester tester, {
   VoidCallback? signIn,
   Brightness mode = Brightness.light,
+  TerminalDesk? desk,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(390, 844);
@@ -66,6 +68,7 @@ Future<_Feeds> _watch(
       home: TerminalScreen(
         memberName: 'Supervisor',
         connect: () => keepWatching(feeds.call),
+        desk: desk,
         onSignInRequired: signIn ?? () => fail('Unexpected sign-in request.'),
       ),
     ),
@@ -351,6 +354,8 @@ void main() {
     expect(waiting.open, hasLength(1));
   });
 
+  _controlTests();
+
   for (final mode in Brightness.values) {
     for (final scale in [1.0, 2.0]) {
       testWidgets('watch screen golden, ${scale}x text in ${mode.name}', (
@@ -415,3 +420,112 @@ void main() {
 }
 
 void _unused(int id) {}
+
+/// The controls alone. Returns what they send.
+Future<List<List<int>>> _controls(WidgetTester tester) async {
+  final sent = <List<int>>[];
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: SupervisorControls(
+          onSend: (bytes) {
+            sent.add(bytes);
+            return true;
+          },
+        ),
+      ),
+    ),
+  );
+  return sent;
+}
+
+final class _Desk extends TerminalDesk {
+  @override
+  bool typing = false;
+
+  void grant() {
+    typing = true;
+    notifyListeners();
+  }
+
+  @override
+  Widget? controls({required bool fullscreen}) =>
+      SupervisorControls(onSend: typing ? (_) => true : null);
+}
+
+final _field = find.byType(TextField);
+Future<void> _tap(WidgetTester tester, Finder target) async {
+  await tester.ensureVisible(target);
+  await tester.pump();
+  await tester.tap(target);
+  await tester.pump();
+  await tester.pump();
+}
+
+void _controlTests() {
+  testWidgets('sends text without control characters, and each key', (
+    tester,
+  ) async {
+    final sent = await _controls(tester);
+    await _tap(tester, find.byTooltip('Send text'));
+    expect(sent, isEmpty);
+
+    await tester.enterText(_field, 'ls\t-a');
+    await _tap(tester, find.byTooltip('Send text'));
+    expect(sent, [typedBytes('ls-a')]);
+    expect(tester.widget<TextField>(_field).controller!.text, isEmpty);
+
+    await tester.enterText(_field, 'pwd');
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pump();
+    for (final key in SupervisorKey.values.reversed) {
+      await _tap(tester, find.text(key.label));
+    }
+    expect(sent.skip(1), [
+      typedBytes('pwd'),
+      for (final key in SupervisorKey.values.reversed) key.bytes,
+    ]);
+  });
+
+  testWidgets('the text field learns and keeps nothing', (tester) async {
+    await _controls(tester);
+
+    final field = tester.widget<TextField>(_field);
+    expect(field.autocorrect, isFalse);
+    expect(field.enableSuggestions, isFalse);
+    expect(field.enableIMEPersonalizedLearning, isFalse);
+    expect(field.restorationId, isNull);
+  });
+
+  testWidgets('waits after Esc before the next send', (tester) async {
+    final sent = await _controls(tester);
+
+    await _tap(tester, find.text('Esc'));
+    await tester.enterText(_field, 'q');
+    await _tap(tester, find.text('Enter'));
+    await _tap(tester, find.byTooltip('Send text'));
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    expect(sent, [SupervisorKey.escape.bytes]);
+    await tester.pump(const Duration(milliseconds: 150));
+    await _tap(tester, find.text('Enter'));
+    expect(sent.last, SupervisorKey.enter.bytes);
+    // Controls that go away during the wait leave no timer behind.
+    await _tap(tester, find.text('Esc'));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the screen shows what its desk offers', (tester) async {
+    final desk = _Desk();
+    final feeds = await _watch(tester, desk: desk);
+    await _send(tester, feeds, [_attached, _output]);
+    expect(find.text('Read-only'), findsOneWidget);
+    expect(_field, findsNothing);
+
+    desk.grant();
+    await tester.pump();
+
+    expect(find.text('Typing'), findsOneWidget);
+    expect(find.text('Read-only'), findsNothing);
+    expect(_field, findsOneWidget);
+  });
+}
