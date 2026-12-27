@@ -145,7 +145,7 @@ def make(file):
                 "github_workspaces": {"path": f"{OLD_PATH}/two", "leased_item_id": None}}.get(table.name)
             for each in [row] + ([row | second | {"id": 2}] if second else []):
                 db.execute(table.insert().values(**each))
-        db.exec_driver_sql("CREATE TABLE deck_compat_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
+        db.exec_driver_sql("CREATE TABLE deck_compat_migrations (name VARCHAR PRIMARY KEY, applied_at DATETIME NOT NULL)")
         assert db.exec_driver_sql("PRAGMA foreign_key_check").all() == []
     engine.dispose()
     return change(file, "PRAGMA journal_mode=WAL")
@@ -373,10 +373,14 @@ def other_schema(statement):
     (lambda copy: os.path.relpath(copy.configured), "configured"),
     (alias("symlink_to"), "configured"), (alias("hardlink_to"), "configured"),
     (other_schema("CREATE TABLE conversation_connectors (id INTEGER)"), "conversation_connectors"),
+    (other_schema("CREATE TABLE other_record (name VARCHAR PRIMARY KEY, applied_at DATETIME NOT NULL)"), "other_record"),
+    (lambda copy: change(change(copy.file, "DROP TABLE deck_compat_migrations"),
+                         "CREATE TABLE deck_compat_migrations (name TEXT, applied_at TEXT)"), "deck_compat_migrations"),
+    (other_schema("CREATE TABLE sqliteXnotes (body TEXT)"), "sqliteXnotes"),
     (other_schema("ALTER TABLE projects ADD COLUMN token TEXT"), "projects"),
     (other_schema("DROP TABLE conversation_parts"), "conversation_parts"),
     (lambda copy: copy.file.with_name("none.db"), "not found"),
-], ids=["same", "relative", "symlink", "hardlink", "new-table", "new-column", "old-schema", "missing"])
+], ids=["same", "relative", "symlink", "hardlink", "new-table", "like-the-ledger", "other-ledger", "like-internal", "new-column", "old-schema", "missing"])
 def test_a_wrong_file_is_refused_and_not_changed(copy, prepare, reason):
     database = prepare(copy)
     before = dump(copy.file), dump(copy.configured)
