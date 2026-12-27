@@ -12,7 +12,7 @@ from starlette.requests import HTTPConnection
 
 from app.config import settings
 from app.models.database import FactoryUser, MailExternalActor, SupervisorSession
-from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
+from app.services.user_sessions import USER_SESSION_HEADER
 
 SESSION_HEADER = "X-Synth-City-Supervisor-Session"
 SUPERVISOR_WRITES: frozenset[tuple[str, str]] = frozenset(
@@ -117,8 +117,6 @@ async def resolve_supervisor_caller(
     cached = getattr(request.state, "supervisor_caller", None)
     if cached is not None and not fresh:
         return cached
-    if not signin_enabled():
-        raise HTTPException(409, detail="supervisor_identity_signin_required")
     if not _is_loopback_request(request):
         raise HTTPException(403, detail="loopback_required")
     if not _is_direct(request):

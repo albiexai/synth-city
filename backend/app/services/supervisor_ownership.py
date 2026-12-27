@@ -9,7 +9,6 @@ from app.models.database import AgentTeamPreset, FactoryUser, MailExternalActor,
 from app.services import agent_team_supervisor_service as binding
 from app.services import factory_audit_service as audit
 from app.services.principal import Principal
-from app.services.user_sessions import signin_enabled
 
 
 class SupervisorOwnershipError(ValueError):
@@ -20,7 +19,7 @@ class SupervisorOwnershipError(ValueError):
 
 
 async def check_bind_owner(db, actor_id: int, preset_id: int, principal: Principal) -> None:
-    if principal.credential == "emergency_key" or not signin_enabled():
+    if principal.credential == "emergency_key":
         return
     actor = await db.get(MailExternalActor, actor_id, populate_existing=True)
     if actor is None:
