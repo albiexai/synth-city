@@ -11,7 +11,7 @@ from typing import Literal, NamedTuple
 
 import httpx
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
@@ -25,7 +25,6 @@ from app.api.v1.deps import (
     factory_read_visibility,
     mail_session,
     operator_audit_actor as _write_actor,
-    require_mail_session_or_operator,
     route_authority_identity,
     route_mail_session,
     route_principal,
@@ -45,7 +44,6 @@ from app.models.factory_schemas import AgentTeamSummaryResponse, GithubWorkItemL
 from app.services.agent_team_summary_service import TeamSummaryBusy, agent_team_summary_service
 from app.services.github_effort_limit_service import effort_limit_service
 from app.services.principal import Principal
-from app.services.user_sessions import signin_enabled
 from app.models.database import (
     AgentTeamSlot,
     AgentTeamPreset,
@@ -490,21 +488,20 @@ async def update_supervisor(preset_id: int, request: SupervisorBindingRequest, h
     from app.services.team_directors_service import serialize_policy_write
 
     try:
-        if signin_enabled():
-            principal = route_principal(http_request)
-            if principal.credential == "session":
-                # Finish the authentication touch before taking the user-policy lock.
-                await db.commit()
-            await serialize_policy_write(db)
-            current = (await db.execute(select(AgentTeamPreset.supervisor_actor_id).where(
-                AgentTeamPreset.id == preset_id,
-            ))).one_or_none()
-            if current is None:
-                raise ValueError("supervisor_team_missing")
-            if principal.credential == "session" and not await is_active_team_director(db, preset_id, principal.user_id):
-                raise HTTPException(status_code=403, detail={"code": "not_team_director"})
-            if request.actor_id is not None and request.actor_id != current.supervisor_actor_id:
-                await check_bind_owner(db, request.actor_id, preset_id, principal)
+        principal = route_principal(http_request)
+        if principal.credential == "session":
+            # Finish the authentication touch before taking the user-policy lock.
+            await db.commit()
+        await serialize_policy_write(db)
+        current = (await db.execute(select(AgentTeamPreset.supervisor_actor_id).where(
+            AgentTeamPreset.id == preset_id,
+        ))).one_or_none()
+        if current is None:
+            raise ValueError("supervisor_team_missing")
+        if principal.credential == "session" and not await is_active_team_director(db, preset_id, principal.user_id):
+            raise HTTPException(status_code=403, detail={"code": "not_team_director"})
+        if request.actor_id is not None and request.actor_id != current.supervisor_actor_id:
+            await check_bind_owner(db, request.actor_id, preset_id, principal)
         return await bind_supervisor(db, preset_id, actor_id=request.actor_id,
             grace_seconds=request.grace_seconds, set_grace="grace_seconds" in request.model_fields_set,
             expected_binding_version=request.expected_binding_version,
@@ -2015,29 +2012,16 @@ async def list_github_work_item_initial_approvals(
     return history
 
 
-async def _scope_revision_read_identity(
-    request: Request,
-    x_synth_city_session_token: str | None = Header(default=None),
-    x_synth_city_operator_token: str | None = Header(default=None),
-    db: AsyncSession = Depends(get_db),
-) -> ReadIdentity | None:
-    if signin_enabled():
-        return read_identity(request)
-    return await require_mail_session_or_operator(
-        x_synth_city_session_token, x_synth_city_operator_token, db,
-    )
-
-
 @router.get(
     "/github-work-items/{item_id}/scope-revisions",
     response_model=list[GithubScopeRevisionResponse],
 )
 async def list_github_work_item_scope_revisions(
     item_id: int,
-    principal: ReadIdentity | None = Depends(_scope_revision_read_identity),
+    principal: ReadIdentity | None = Depends(read_identity),
     db: AsyncSession = Depends(get_db),
 ):
-    if principal is None and signin_enabled():
+    if principal is None:
         raise HTTPException(401, detail="signin_required")
     mail_principal = principal if isinstance(principal, MailAgentSession) else None
     member_read = isinstance(principal, ActorReadIdentity) or (
@@ -3371,8 +3355,7 @@ async def get_github_workspace_readiness(
 ):
     from app.services.supervisor_ownership import is_active_team_director
 
-    if signin_enabled():
-        response.headers["Cache-Control"] = "no-store"
+    response.headers["Cache-Control"] = "no-store"
     scope = await db.get(TeamGithubScope, scope_id)
     if scope is None:
         raise HTTPException(status_code=404, detail="GitHub scope not found")

@@ -12,6 +12,7 @@ from sqlalchemy import literal, select, update
 
 from app.api.v1 import agent_teams, deps, factory_maintenance, mobile_session_authority
 from app.api.v1.route_authority import ROUTE_AUTHORITY
+from app.config import settings
 from app.main import app
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, Campaign, CampaignPaceRequest, CampaignSnapshot, FactoryAuditEvent,
@@ -338,6 +339,48 @@ async def test_supervisor_inbox_and_shim_reads_are_scoped(client, teams, user_st
     for target in teams:
         response = await client.get(TEAMS + f"/presets/{target['preset_id']}/github-work-items", headers=HEADERS)
         assert response.status_code == (200 if target is teams[0] else 403), response.text
+
+
+@pytest.mark.parametrize("key", ["", auth_clients.EMERGENCY_KEY], ids=["no-key", "key"])
+@pytest.mark.parametrize("credential", ["pane", "token"])
+async def test_a_supervisor_reads_mail_only_through_its_own_teams(client, teams, user_store, monkeypatch, credential, key):
+    monkeypatch.setattr(settings, "operator_token", key)
+    token = "synthetic-supervisor-token"
+    async with user_store.begin() as db:
+        (await db.get(MailExternalActor, 41)).token_hash = external_agent_mail_service._hash_token(token)
+        roots = [MailMessage(kind="context_request", sender_actor_id=41, sender_type="external_actor",
+                             recipient_member_id=team["member_id"], request_status="pending",
+                             body_markdown=f"Fixture text {team['preset_id']}.") for team in teams]
+        db.add_all(roots)
+        await db.flush()
+        threads = [root.id for root in roots]
+        slot_id = await db.scalar(select(AgentTeamSlot.id).where(AgentTeamSlot.preset_id == 11))
+    headers = HEADERS if credential == "pane" else {"Authorization": f"Bearer {token}"}
+
+    # The factory's own Mail pages are for people and agents. The answer does not depend on a configured key.
+    for path in ("/team?sync=false", *(f"/messages/{thread}/thread" for thread in threads)):
+        response = await client.get(f"{API}/agent-mail{path}", headers=headers)
+        assert refusal(response) == (401, "operator_token_required"), path
+        assert "Fixture text" not in response.text
+
+    # Its own route opens the thread of the team it acts for, and no other.
+    answers = [await client.get(f"{MAIL}/threads/{thread}", headers=headers) for thread in threads]
+    assert [answer.status_code for answer in answers] == [200, 404, 404]
+    assert answers[0].json()["root"]["body_markdown"] == "Fixture text 11."
+
+    # A signed-in person reads every thread, and a team's agent reads its own.
+    _, _, person = await issue_session(user_store, "mail-reader")
+    for thread in threads:
+        assert (await client.get(f"{API}/agent-mail/messages/{thread}/thread", headers=person)).status_code == 200
+    async with user_store() as db, auth_clients.agent(app, db, slot_id=slot_id) as agent:
+        answers = [await agent.get(f"{API}/agent-mail/messages/{thread}/thread") for thread in threads]
+    assert [answer.status_code for answer in answers] == [200, 403, 403]
+
+    # The install pages stay with the admin, also without a key.
+    _, _, admin = await issue_session(user_store, "install-reader", role="admin")
+    snippets = f"{API}/agent-mail/install/snippets"
+    assert (await client.get(snippets, headers=admin)).status_code == 200
+    assert refusal(await client.get(snippets, headers=person)) == (403, "admin_required")
 
 
 async def dispatch_pause(client, headers):

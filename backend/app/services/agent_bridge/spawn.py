@@ -22,7 +22,6 @@ from app.services.providers.pi_cli import pi_launch_model
 from app.services.providers.platform_env import build_platform_env
 from app.services.supervisor_sessions.tmux import SUPERVISOR_SESSION_PREFIX, supervisor_tmux_command
 from app.services.team_workspace_trust import prepare_workspace_trust
-from app.services.user_sessions import signin_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -170,16 +169,14 @@ def spawn_session(
     elif not supervisor and provider.id in {"codex-cli", "muse-cli"}:
         from app.services.agent_mail_install_service import MCP_SERVER_NAME, TEAM_MAIL_ENV_NAMES, TEAM_MAIL_SOURCE_ENV
 
-        # Sign-in off must keep the original registration behavior, even
-        # before the pane binding exists. Do not remove context from pane hooks.
         team_env = extra_env or {}
-        mail_team_context = signin_enabled() and all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)
+        mail_team_context = all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)
         if provider.id == "codex-cli":
             if mail_team_context:
                 command[1:1] = ["--config", f"mcp_servers.{MCP_SERVER_NAME}.env_vars={json.dumps(TEAM_MAIL_ENV_NAMES)}"]
         else:
             # Only the managed Mail config expands these aliases. Explicit
-            # empty values prevent inherited context on ordinary or sign-in-off launches.
+            # empty values prevent inherited context on ordinary launches.
             extra_env = {
                 **team_env,
                 **{source: team_env.get(name, "") if mail_team_context else ""
