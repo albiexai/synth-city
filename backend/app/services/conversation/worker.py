@@ -19,7 +19,7 @@ from app.models.database import (
     ConversationConfirmation, ConversationMessage, SupervisorSession, SupervisorWriterReservation,
 )
 from app.services import factory_audit_service as audit
-from app.services.conversation import signals
+from app.services.conversation import retention, signals
 from app.services.conversation.authority import resolve_link
 from app.services.conversation.claims import expire_unclaimed
 from app.services.conversation.confirmations import evaluate
@@ -118,6 +118,7 @@ class ConversationWorker:
         self.running: dict[int, str] = {}
         self._woken: dict[int, asyncio.Event] = {}  # one for each actor that has a task
         self._tasks: set[asyncio.Task] = set()
+        self._deleted_at: datetime | None = None  # the last run of the clean-up after 30 days
 
     def wake(self, actor_id: int) -> None:
         if actor_id in self._woken:
@@ -289,8 +290,12 @@ class ConversationWorker:
             del self.running[message.id]
 
     async def run(self) -> None:
-        """Look every 15 seconds, also when no message waits: for abandoned deliveries, and for a wake that was lost."""
+        """Look every 15 seconds, also when no message waits: for abandoned deliveries, and for a wake that was lost.
+
+        The first round, and then one round each hour, also deletes what is older than 30 days.
+        """
         while True:
+            await self._delete_old()
             try:
                 for actor_id in await to_the_end(self._read(_actors_with_waiting)):
                     if actor_id not in self._woken:
@@ -303,6 +308,17 @@ class ConversationWorker:
                 await to_the_end(self.sweep())
             except Exception as error:
                 logger.error("The chat worker could not sweep (%s)", type(error).__name__)
+
+    async def _delete_old(self) -> None:
+        now = self._clock()
+        if self._deleted_at is not None and now - self._deleted_at < retention.INTERVAL:
+            return
+        self._deleted_at = now  # also after a failure: the next try is one hour later
+        try:
+            await retention.delete_old(self._sessions, now=now)
+        except Exception as error:
+            logger.error("Old chat messages were not deleted (%s)", type(error).__name__)
+            stop_if_cancelled()
 
     async def recover(self) -> None:
         """After a start, every delivery is abandoned. Nobody knows how far it came, so it is not sent again."""
