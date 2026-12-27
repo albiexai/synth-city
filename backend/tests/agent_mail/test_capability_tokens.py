@@ -730,10 +730,13 @@ async def test_first_registration_requires_bound_pane_with_signin_on(client, db,
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_unteamed_registration_refused_with_signin_on(client, tmp_path, pane_resolver):
-    pane_resolver(None)
-    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path))
-    assert (response.status_code, response.json()["detail"]) == (409, "bind_unverifiable")
+async def test_unteamed_registration_refused_with_signin_on(client, db, tmp_path, pane_resolver):
+    for pane in (None, _pane()):
+        pane_resolver(pane)
+        response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path))
+        assert (response.status_code, response.json()["detail"]) == (409, "bind_unverifiable")
+    for model in (MailAgentSession, MailTeamMember):
+        assert (await db.scalars(select(model))).all() == []
 
 
 @pytest.mark.asyncio
