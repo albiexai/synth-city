@@ -25,6 +25,8 @@ final class DeviceTransport implements FactoryTransport {
   FutureOr<FactoryResponse> Function()? start, poll;
   int starts = 0, polls = 0;
   bool valid = true;
+  Set<String> startKeys = {};
+  Object? asked;
 
   @override
   Future<FactoryResponse> request(
@@ -32,15 +34,17 @@ final class DeviceTransport implements FactoryTransport {
     String? session,
     Map<String, Object?>? post,
   }) async {
-    if (session != null || post?.length != 1) valid = false;
+    if (session != null) valid = false;
     if (uri == deviceOrigin.resolve(AuthPost.start.path)) {
       starts++;
+      startKeys = {...?post?.keys};
+      asked = post?['supervisor_control'];
       if (post?['client'] != 'mobile') valid = false;
       return start?.call() ?? deviceStart();
     }
     if (uri == deviceOrigin.resolve(AuthPost.poll.path)) {
       polls++;
-      if (post?['handle'] != _handle) valid = false;
+      if (post?.length != 1 || post?['handle'] != _handle) valid = false;
       return poll?.call() ??
           FactoryResponse(202, '{"status":"pending"}'.codeUnits);
     }
