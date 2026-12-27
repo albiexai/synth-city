@@ -42,14 +42,26 @@ void pushTerminal(BuildContext context, TerminalScreen screen) {
   );
 }
 
+/// What a terminal that can also take input adds to this screen. The output
+/// view itself stays read-only.
+abstract class TerminalDesk extends ChangeNotifier {
+  /// True when the pane is this phone's to type in.
+  bool get typing;
+
+  /// The controls under the terminal, or null for none.
+  Widget? controls({required bool fullscreen});
+}
+
 class TerminalScreen extends StatefulWidget {
   const TerminalScreen({
     super.key,
     required this.memberName,
     required this.connect,
     required this.onSignInRequired,
+    this.desk,
   });
 
+  final TerminalDesk? desk;
   final String memberName;
   // Deliberately a stream, not a WebSocket: the view has no path back to a PTY.
   final Stream<TerminalWatchEvent> Function() connect;
@@ -104,7 +116,10 @@ class _TerminalScreenState extends State<TerminalScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.desk?.addListener(_deskChanged);
   }
+
+  void _deskChanged() => setState(() {});
 
   @override
   void didChangeDependencies() {
@@ -265,6 +280,7 @@ class _TerminalScreenState extends State<TerminalScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.desk?.removeListener(_deskChanged);
     _stop();
     _noFocus.dispose();
     _pointerPolicy.dispose();
@@ -274,6 +290,7 @@ class _TerminalScreenState extends State<TerminalScreen>
   @override
   Widget build(BuildContext context) {
     final terminal = _terminal;
+    final typing = widget.desk?.typing ?? false;
     final canReconnect =
         !_over && (_status == _Status.ended || _status == _Status.failed);
     final landscape =
@@ -335,9 +352,11 @@ class _TerminalScreenState extends State<TerminalScreen>
                   runSpacing: 4,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    const StatusChip(
-                      label: 'Read-only',
-                      icon: Icons.visibility_outlined,
+                    StatusChip(
+                      label: typing ? 'Typing' : 'Read-only',
+                      icon: typing
+                          ? Icons.keyboard_outlined
+                          : Icons.visibility_outlined,
                     ),
                     Semantics(
                       liveRegion: true,
@@ -405,6 +424,11 @@ class _TerminalScreenState extends State<TerminalScreen>
                       ),
                     ),
             ),
+            // Only a feed that is open can take a request to type.
+            if (_feed != null)
+              if (widget.desk?.controls(fullscreen: fullscreen)
+                  case final controls?)
+                controls,
           ],
         ),
       ),
