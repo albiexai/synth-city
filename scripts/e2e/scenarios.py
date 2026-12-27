@@ -728,6 +728,9 @@ def bind_mail_sessions(s: Seeder, root: Path) -> None:
             "WHERE source = 'mcp' AND team_slot_id = ?",
             (pane_pid, stat[1], slot_id),
         )
+        # With sign-in required, a session is accepted only when the binding of its pane names its team and slot.
+        s.insert("agent_pane_bindings", pane_pid=pane_pid, pane_proc_start=stat[1], slot_id=slot_id,
+                 preset_id=RELEASE_TEAM, tmux_target=target, created_at=at(days=1))
     s.conn.commit()
 
 
