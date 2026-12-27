@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { BrowserRouter, Routes, Route, Navigate, useLocation, useParams } from 'react-router-dom'
 import { Toaster } from 'sonner'
 import { ProjectProvider } from './contexts/ProjectContext'
@@ -26,17 +27,24 @@ import { SupervisorPage } from './features/supervisor/SupervisorPage'
 import { NotFoundPage } from './components/shared/NotFoundPage'
 import { SignInPage, UnlessBlocked } from './features/auth/SignInPage'
 import { AuthCallbackPage } from './features/auth/AuthCallbackPage'
-import { useSessionGate, useSharedSessionPending } from './features/auth/useSession'
+import { useAuthState, useSessionGate, useSharedSessionPending } from './features/auth/useSession'
 import { PermissionsProvider } from './features/auth/usePermissions'
 import { UsersPage } from './features/users/UsersPage'
 
 function HarnessSummaryAlias() { const { providerId } = useParams(); const { search, hash } = useLocation(); return <Navigate replace to={`/harnesses/${encodeURIComponent(providerId ?? '')}${search}${hash}`} /> }
 function TeamsAlias() { const { search, hash } = useLocation(); return <Navigate replace to={`/teams${search}${hash}`} /> }
 
-// #2088: reads whether sign-in is on and sends a person without a credential to /sign-in. With sign-in off it changes nothing.
+// #2088: reads /auth/status and sends a person without a credential to /sign-in.
 function SessionGate() { useSessionGate(); return null }
 // #2643: the pages, once it is known whose requests they send. The sign-in pages do not wait.
 function Pages() { return useSharedSessionPending() ? null : <MainLayout /> }
+
+// #3301: a controller older than v4.7 can say that sign-in is off. These pages have no mode for that.
+function CurrentController({ children }: { children: ReactNode }) {
+  const { status } = useAuthState()
+  if (status && !status.signin_enabled) return <p role="alert" className="p-6">This controller is older than this page. Reload.</p>
+  return children
+}
 
 function App() {
   return (
@@ -44,6 +52,7 @@ function App() {
     <BrowserRouter>
       {/* #2220 (R3): one place that says what this tab may do; it gates nothing yet. */}
       <PermissionsProvider>
+      <CurrentController>
       <ProjectProvider>
         <ProviderProvider>
 
@@ -109,6 +118,7 @@ function App() {
 
         </ProviderProvider>
       </ProjectProvider>
+      </CurrentController>
       </PermissionsProvider>
     </BrowserRouter>
     </UnlessBlocked>

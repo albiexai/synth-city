@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button'
 import { ApiHttpError } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useObservation } from '@/features/factory/reads'
-import { useDirectorCredential, usePermissions } from '@/features/auth/usePermissions'
+import { usePermissions } from '@/features/auth/usePermissions'
 import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import { useAuthState } from '@/features/auth/useSession'
@@ -16,8 +16,6 @@ import { SettingsInForce } from './components/SettingsInForce'
 import { StateBanners } from './components/StateBanners'
 import { ageText, DOCTOR_COMMAND, minutesSince, refreshChecks } from './api'
 import type { CheckFix, InstallationChecks, InstallationSettings } from './types'
-
-const KEYLESS = 'Set an operator key in backend/.env to enable one-click fixes. Printed commands still work.'
 
 const TABS = [['checks', 'Checks'], ['settings', 'Settings in force']] as const
 const MODES = { quick_start: 'Quick start', dedicated: 'Dedicated' } as const
@@ -69,8 +67,7 @@ export function InstallationPage() {
   const [params, setParams] = useSearchParams()
   const tab = params.get('tab') === 'settings' ? 'settings' : 'checks'
   const permissions = usePermissions()
-  const credential = useDirectorCredential()
-  // H8: with sign-in on, the page is for admins. A known member sees one line and the page reads nothing. Only a
+  // H8: the page is for admins. A known member sees one line and the page reads nothing. Only a
   // stored session can be a member, so with one the page waits until who it is is known before it reads.
   const member = permissions.mode === 'session' && permissions.role === 'member'
   const access = useTeamAction('settings')
@@ -89,7 +86,7 @@ export function InstallationPage() {
   const now = useNow()
   const keyFlow = useOperatorTokenFlow('to read the installation checks')
 
-  /** #2285: with sign-in off and a key configured, a tab with no (or a rejected) key enters one here, then reads again. */
+  /** #2285: a tab with no (or a rejected) key enters one here, then reads again. */
   async function enterKey(refusal: 'operator_token_invalid' | 'operator_token_required') {
     const rejected = refusal === 'operator_token_invalid'
     if (rejected) keyFlow.clearStoredToken()
@@ -118,10 +115,7 @@ export function InstallationPage() {
   const unverified = checks.error !== null || expired
   const data = checks.data && !refused(checks.error) ? (unverified ? withoutPasses(checks.data) : checks.data) : null
   const where = data?.layout.source === 'file' ? `layout file ${data.layout.path}` : 'derived layout'
-  // Keyless Quick start: with sign-in off a configured key guards every checks read, so a read that succeeded with no
-  // stored key means no key is configured, and a one-click fix would be refused. An admin session needs no key.
-  const keyless = data !== null && !checks.error && permissions.mode === 'signin_off' && credential === null
-  const actions: FixActions = { open: (fix) => access.run(() => setFixing(fix)), blocked: keyless ? KEYLESS : access.reason }
+  const actions: FixActions = { open: (fix) => access.run(() => setFixing(fix)), blocked: access.reason }
 
   if (member) {
     return (
@@ -177,12 +171,6 @@ export function InstallationPage() {
                     />
                   )}
                   <StateBanners checks={data} onCheck={checkNow} busy={busy} />
-                  {keyless && (
-                    <div role="note" aria-label="Fixes need a key" className="rounded-md border bg-muted/50 p-3 text-sm">
-                      <p className="font-semibold">Keyless Quick start: fixes need a key</p>
-                      <p className="text-muted-foreground">{KEYLESS}</p>
-                    </div>
-                  )}
                   <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
                     <Count label="Required failing" value={data.counts.required_failing} tone={data.counts.required_failing > 0 ? 'text-destructive' : undefined} />
                     <Count label="Unknown" value={data.counts.unknown} />

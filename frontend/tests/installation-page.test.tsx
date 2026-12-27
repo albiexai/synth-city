@@ -548,7 +548,7 @@ describe("the Installation page with sign-in on (H8)", () => { // invariant
     });
 });
 
-// #2285: with sign-in off and a key configured, a tab with no key must be able to enter one. A refresh round of the
+// #2285: with a key configured, a tab with no key must be able to enter one. A refresh round of the
 // auth state must not blank the page or close an open fix.
 describe("the Director key prompt and the auth refresh (#2285)", () => {
   it.each([

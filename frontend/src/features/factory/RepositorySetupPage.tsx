@@ -357,8 +357,9 @@ export function RepositorySetupPage() {
     onChange={(charter) => { setConfirmSave(false); setSlotRouting((current) => ({ ...current, [key]: { areaLabels: current[key]?.areaLabels ?? "", expertise: current[key]?.expertise ?? "", charter } })); }} />;
   const currentSaveIntent = useRef(saveIntentKey);
   currentSaveIntent.current = saveIntentKey;
-  const canReadAdvisories = permissions.mode !== "signed_out"
-    && (permissions.mode !== "session" || permissions.role === "admin");
+  // Unknown is not denied (#3301): the server decides who gets them. A known member does not see them. Without a held
+  // credential nothing matches below.
+  const canReadAdvisories = permissions.role !== "member";
   const currentAdvisories = installationReadiness && installationReadiness.scopeId === scope?.id
     && installationReadiness.presetId === team?.id && installationReadiness.intent === saveIntentKey
     && canReadAdvisories && sameCredential(directorCredential, installationReadiness.credential)
