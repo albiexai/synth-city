@@ -140,12 +140,21 @@ def test_change_of_our_own_message_is_dropped(report):
     assert events.read(report) is None
 
 
-@pytest.mark.parametrize("kind", ["channel", "group", "mpim", "app_home", None])
+@pytest.mark.parametrize("kind", ["channel", "group", "mpim", "app_home"])
 def test_group_message_is_ignored(kind):
     assert events.read(payload(channel_type=kind)) is None
     assert events.read(payload(channel_type=kind, subtype="me_message")) is None
-    if kind:
-        assert events.read(later("message_deleted", deleted_ts=ID, previous_message=GONE, channel_type=kind)) is None
+    assert events.read(later("message_deleted", deleted_ts=ID, previous_message=GONE, channel_type=kind)) is None
+
+
+def test_message_without_a_chat_type_is_never_text():
+    """It can come from a group. So it cannot link a chat or be a "yes", and it is not silent."""
+    event, change = events.read(payload(channel_type=None))
+    assert (change, event.content_kind, event.external_message_id) == (None, "other", ID)
+
+
+def test_message_can_arrive_edited():
+    assert events.read(payload(edited={"user": "U1", "ts": LATER}))[0].edited
 
 
 def test_slack_connect_user_is_ignored():
@@ -186,9 +195,11 @@ async def test_events_reach_the_queue(sessions):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("between", [
     lambda time: reaction(at=time), lambda time: payload(subtype="me_message", ts=time, event_ts=time),
+    lambda time: payload(subtype="me_message", ts=time, channel_type=None),
+    lambda time: payload(text="no, wait", ts=time, channel_type=None),
     lambda time: payload(subtype="thread_broadcast", ts=time, event_ts=time),
     lambda time: payload(subtype="a_subtype_of_next_year", ts=ts(5), event_ts=time),
-], ids=["reaction", "me", "broadcast", "unknown"])
+], ids=["reaction", "me", "me without a type", "text without a type", "broadcast", "unknown"])
 async def test_reaction_between_request_and_yes(sessions, monkeypatch, between):
     monkeypatch.setattr(channels, "_connected_since", {"slack": lambda: at(-1)})
     async with sessions.begin() as db:
