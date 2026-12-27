@@ -38,6 +38,8 @@ import {
   renderRoute,
   settle,
 } from "./helpers/factory";
+
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
 vi.mock("../src/contexts/ProjectContext", () => ({ useProjectContext: () => ({ projects: [], activeProject: null, knownFolders: [], pageFolders: [], setProjectPath: () => undefined, addProject: async () => undefined }) }))
 vi.mock("../src/features/config/ConfigViewerPage", () => ({
   ConfigViewerPage: function Config() {

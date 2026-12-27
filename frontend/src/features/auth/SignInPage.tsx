@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { OperatorTokenDialog } from '@/features/agent-teams/OperatorTokenDialog'
 import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
@@ -165,9 +165,6 @@ export function SignInPage() {
   // #2202: while this tab signs out, no request may start, so the page waits with its buttons off.
   const signingOut = useSyncExternalStore(subscribeSigningOut, signOutRunning, () => false)
 
-  // With sign-in off there is nothing to sign in to: every page works as before.
-  if (status && !status.signin_enabled) return <Navigate replace to={returnTo} />
-
   const github = async (selectAccount = false) => {
     localSignIn.current?.cancel()
     setStarting(true)
@@ -201,7 +198,7 @@ export function SignInPage() {
   }
 
   const ready = status?.signin_enabled === true && !signingOut
-  // Without the field, sign-in means GitHub: an older controller, or one that does not require sign-in.
+  // Without the field, sign-in means GitHub: an older controller.
   const withGitHub = status?.github_signin_available ?? status?.signin_enabled
   const local = status?.local_signin_available === true
   const githubBox = withGitHub && status?.remembered_sessions === true && (

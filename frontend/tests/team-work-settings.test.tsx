@@ -3,6 +3,8 @@ import { expect, it, vi } from 'vitest'
 import { TeamWorkSettingsEditor } from '@/features/agent-teams/EditTeamPanel'
 import type { TeamWorkSettingsResponse } from '@/types/agentTeams'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 it('edits only changed overrides, including explicit false, and clears a timeout', async () => { // invariant
   let data: TeamWorkSettingsResponse = {
     defaults: {

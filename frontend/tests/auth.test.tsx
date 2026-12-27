@@ -3,6 +3,8 @@ import { useEffect } from 'react'
 import userEvent from '@testing-library/user-event'
 import { BrowserRouter, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import App from '../src/App'
+import { ThemeProvider } from '../src/contexts/ThemeContext'
 import { AuthCallbackPage } from '../src/features/auth/AuthCallbackPage'
 import { SessionHeader } from '../src/features/auth/SessionHeader'
 import { PermissionsProvider } from '../src/features/auth/usePermissions'
@@ -170,6 +172,18 @@ function renderAt(path: string, routes: React.ReactNode = <Route path="*" elemen
     </MemoryRouter>,
   )
 }
+
+describe('a controller older than v4.7 (#3301)', () => {
+  it.each(['/users', '/sign-in'])('says to reload, in place of the page at %s', async (path) => {
+    window.history.replaceState(null, '', path)
+    fakeBackend({ 'auth/status': { body: { signin_enabled: false, device_flow_enabled: false } } })
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }))
+    vi.stubGlobal('APP_VERSION', 'test') // The pages draw their footer before the status answers.
+    render(<ThemeProvider><App /></ThemeProvider>)
+    expect(await screen.findByRole('alert')).toHaveTextContent('This controller is older than this page. Reload.')
+    expect(screen.queryByRole('heading')).not.toBeInTheDocument()
+  })
+})
 
 describe('the session gate and the header', () => {
   it('a 401 signin_required from /auth/me ends the session and redirects to /sign-in', async () => {
