@@ -17,7 +17,7 @@ it('preserves a structured 409 message and block code, and explains why an activ
     detail: 'scope_identity_in_use',
   }), { status: 409, headers: { 'Content-Type': 'application/json' } }))
 
-  await expect(apiClient('/test')).rejects.toThrow('This repo has active work.')
+  await expect(apiClient('/test')).rejects.toThrow(/^This repo has active work\..*After a rename on GitHub, its new name is accepted while issues only wait/)
   second.mockRestore()
 })
 

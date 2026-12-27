@@ -64,3 +64,6 @@ export const SIGNED_IN_SPECS = [
   'workflows/providers.spec.ts',
   'workflows/sessions.spec.ts',
 ].map((spec) => `**/e2e/${spec}`)
+
+// #3225: these run in both projects, because the header differs with a session. SI-C11 removes this list with the old project.
+export const BOTH_PROJECTS_SPECS = ['g1/header-layout.spec.ts'].map((spec) => `**/e2e/${spec}`)

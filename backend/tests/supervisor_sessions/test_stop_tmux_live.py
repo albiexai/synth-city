@@ -14,6 +14,7 @@ import pytest
 from app.models.database import SupervisorSession
 from app.services.supervisor_sessions import service, tmux
 from app.services.supervisor_sessions.tmux import PaneProbe
+from tests.signin_required import required_signin as required_signin
 from tests.supervisor_sessions.test_launch import _launch, env as env  # noqa: F401 (env is a fixture)
 from tests.users.test_user_sessions import signin_config as signin_config  # noqa: F401 (env needs it)
 
@@ -21,6 +22,7 @@ pytestmark = [
     pytest.mark.tmux_live,
     pytest.mark.skipif(os.environ.get("SYNTH_CITY_RUN_TMUX_LIVE") != "1", reason="opt-in private tmux check"),
     pytest.mark.asyncio,
+    pytest.mark.usefixtures("required_signin"),
 ]
 
 _IDLE = "import time\nwhile True:\n    time.sleep(60)\n"
