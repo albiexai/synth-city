@@ -17,9 +17,9 @@ The factory connects out to Slack. You do not have to open a port, and Slack doe
 
 Each factory needs its own Slack app. With two factories in one workspace, give the two apps different names.
 
-1. Copy [`docs/guide/slack-app-manifest.yaml`](https://github.com/albiexai/synth-city/blob/master/docs/guide/slack-app-manifest.yaml). Change the two names in it.
-2. Open [api.slack.com/apps](https://api.slack.com/apps). Choose **Create New App**, then **From a manifest**. Choose the workspace and paste the file.
-3. Under **Install App**, install the app to the workspace. Copy the **bot token**. It starts with `xoxb-`.
+1. Copy [`docs/guide/slack-app-manifest.yaml`](https://github.com/albiexai/synth-city/blob/master/docs/guide/slack-app-manifest.yaml). Change the two names in it. The same file is `docs/guide/slack-app-manifest.yaml` in your checkout. Use that one while the release is not yet on `master`.
+2. Open [api.slack.com/apps](https://api.slack.com/apps). Choose **Create New App**, then **From a manifest**. Choose the workspace. Select the **YAML** tab first, then paste the file. The page opens on the JSON tab, and it cannot switch YAML that you pasted there.
+3. Under **Install App**, install the app to the workspace. Copy the **bot token**. It starts with `xoxb-`. You also find it under **OAuth & Permissions**, as **Bot User OAuth Token**.
 4. Under **Basic Information**, in **App-Level Tokens**, generate a token with the scope `connections:write`. Copy it. It starts with `xapp-`. A manifest cannot ask for this scope.
 5. On the factory's computer, add both tokens to `backend/.env`:
 
@@ -45,9 +45,9 @@ Open **Installation → Checks** and look at the **Channels** card. The [Slack c
 Each person does this for their own chat.
 
 1. Open **Supervisor** in the factory. In the **Chat** section, select **Link a chat**.
-2. Choose the **Chat app**. If you have more than one Supervisor, choose the one for this chat.
-3. Read the two warnings in the dialog. Then select **Show the code**. The code starts with `link-`. It works once, for 10 minutes.
-4. In Slack, open your direct message with the factory's app. You find it under **Apps**, by the name that you gave it.
+2. Choose the **Chat app**.
+3. Read the two warnings in the dialog. Then select **Show the code**. If you have more than one Supervisor, the dialog now asks you to choose one. Each choice shows the teams that it serves. Choose the Supervisor for this chat, and select **Show the code** again. The code starts with `link-`. It works once, for 10 minutes.
+4. The code goes into Slack, not into the factory's page. Open your workspace in Slack. Find the factory's app under **Apps** on the left, or search for the name that you gave it. Open its **Messages** tab.
 5. Send the code alone, as a new message. A forwarded or edited message does not work.
 6. Wait on the page. It says `Your Slack chat is linked.`
 
@@ -62,6 +62,7 @@ If the page says **Chat needs a fresh start**, select **Start fresh**. A Supervi
 Write an ordinary message in the same Slack chat, for example `What is the team doing?` The Supervisor answers there.
 
 - Send typed text. Files, images, voice messages and reactions are not delivered. You get a notice.
+- A plain answer in a thread is delivered as text. The Supervisor's reply comes in the main chat. If you also select **Also send to …**, you get a notice instead.
 - Slack runs a message that starts with `/` as a command of Slack. The Supervisor does not get it. A `/me` message gets a notice.
 
 ## Remove a chat
