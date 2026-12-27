@@ -36,7 +36,8 @@ class ChannelAdapter(Protocol):
 
     async def send(self, link: ConversationLink, part: OutboundPart) -> Sent | Retry | Unclear | Refused: ...
 
-    async def find_sent(self, link: ConversationLink, part: OutboundPart) -> Sent | None: ...
+    async def find_sent(self, link: ConversationLink, part: OutboundPart) -> Sent | Retry | None:
+        """``Retry``: the channel cannot look yet. The part is not sent again in the meantime."""
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,10 @@ _connected_since: dict[str, Callable[[], datetime | None]] = {}
 
 def register(channel: str, connected_since: Callable[[], datetime | None]) -> None:
     _connected_since[channel] = connected_since
+
+
+def unregister(channel: str) -> None:
+    _connected_since.pop(channel, None)
 
 
 def is_set_up(channel: str) -> bool:

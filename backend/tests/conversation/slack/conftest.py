@@ -2,12 +2,15 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from urllib.parse import parse_qsl
 
 import pytest_asyncio
 from websockets.asyncio.server import serve
 from websockets.protocol import State
 
+from app.services.conversation import sender
+from app.services.conversation.slack import socket as slack_socket
 from app.services.conversation.slack.client import SlackClient
 
 BOT_TOKEN, APP_TOKEN = "xoxb-invented-bot", "xapp-invented-app"
@@ -20,7 +23,8 @@ class FakeSlack:
         self.answers = {
             "auth.test": {"ok": True, "team_id": "T1", "user_id": "UBOT", "bot_id": "B1"},
             "apps.connections.open": {"ok": True, "url": ADDRESS},
-        }  # a body, or (status, headers, body), or a list of them in order, or None: never an answer
+        }  # a body, or (status, headers, body), or a list of them in order, or None: never an
+        # answer. A function makes one of these from the form.
         self.calls: list[tuple[str, str, dict]] = []
         self.opened: asyncio.Queue = asyncio.Queue()
         self.open_before: list[int] = []  # at each new connection, the number of older ones still open
@@ -35,6 +39,7 @@ class FakeSlack:
             self.calls.append((method, headers["authorization"], form))
             answer = self.answers[method]
             answer = answer.pop(0) if isinstance(answer, list) else answer
+            answer = answer(form) if callable(answer) else answer
             if answer is None:
                 await reader.read()  # until the client gives up
                 return
@@ -63,6 +68,56 @@ class FakeSlack:
 
     def client(self) -> SlackClient:
         return SlackClient(BOT_TOKEN, APP_TOKEN, api_url=self.api_url)
+
+    async def connect(self, _):
+        return await slack_socket.connect(self.socket_url)
+
+
+def ts(at: datetime) -> str:
+    return f"{(at - datetime(1970, 1, 1)) // timedelta(seconds=1)}.{at.microsecond:06}"
+
+
+def served_links(monkeypatch) -> asyncio.Queue:
+    """It gets the number of each link for which the sender has nothing left."""
+    served, serve = asyncio.Queue(), sender.ConversationSender._serve
+
+    async def serve_and_tell(this, link_id):
+        await serve(this, link_id)
+        served.put_nowait(link_id)
+
+    monkeypatch.setattr(sender.ConversationSender, "_serve", serve_and_tell)
+    return served
+
+
+class Chats:
+    """The direct messages of the workspace. Slack lets a bot only into its own ones."""
+
+    def __init__(self, slack: FakeSlack, now, **bots: str):
+        self.slack, self.now, self.bots, self.posts = slack, now, {"D1": "B1", "D2": "B1", **bots}, []
+        self.lose_answers, self.posted = False, asyncio.Queue()
+        slack.answers |= {"chat.postMessage": self._post, "conversations.history": self._history}
+
+    def _is_in(self, form):
+        return self.bots.get(form["channel"]) == self.slack.answers["auth.test"]["bot_id"]
+
+    def _post(self, form):
+        if not self._is_in(form):
+            return {"ok": False, "error": "channel_not_found"}
+        self.posts.append({"channel": form["channel"], "text": form["text"], "metadata": json.loads(form["metadata"]),
+                           "bot_id": self.bots[form["channel"]],
+                           "ts": ts(self.now() + timedelta(microseconds=len(self.posts) + 1))})
+        self.posted.put_nowait(form["channel"])
+        return None if self.lose_answers else {"ok": True, "ts": self.posts[-1]["ts"]}
+
+    def _history(self, form):
+        if not self._is_in(form):
+            return {"ok": False, "error": "channel_not_found"}
+        return {"ok": True, "messages": [
+            post for post in self.posts if post["channel"] == form["channel"] and post["ts"] >= form["oldest"]]}
+
+    @property
+    def calls(self) -> list[tuple[str, str]]:
+        return [(method, form["channel"]) for method, _, form in self.slack.calls if "channel" in form]
 
 
 @pytest_asyncio.fixture
