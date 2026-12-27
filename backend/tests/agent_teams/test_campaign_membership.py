@@ -1,13 +1,13 @@
 """DP-C3a: one rule for which departed issues are in a campaign again, and one end date for its deliveries."""
 from __future__ import annotations
 
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
 
-from app.models.database import GithubWorkItem, TeamGithubScope
+from app.models.database import GithubRepositoryName, GithubWorkItem, TeamGithubScope
 from app.services import campaign_progress_service as progress
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
@@ -26,6 +26,7 @@ from tests.agent_teams.test_campaign_snapshot import (  # noqa: F401  (recorders
     OPERATOR,
     SYSTEM,
     T0,
+    _client,
     _close_undelivered,
     _deliver,
     _measures,
@@ -137,3 +138,125 @@ async def test_delivery_after_the_end_does_not_count(db, world):
     assert await evidence() == ({("o/a1", 2), ("o/a2", 3)}, issues, True)
     # a1#2's work row is dated by its last update, which is after the end; its recorded delivery still counts it.
     assert await evidence(until=end.replace(tzinfo=UTC)) == ({("o/a1", 2)}, {("o/a1", 1)}, False)
+
+
+# #3285: o/a2 was o/old when its closed issue 3 was delivered, and no work row is left.
+RENAMED = ("o/a2", 3)
+SAME = {"o/old": (2, False), "o/a2": (2, False)}
+
+
+async def _know(db, names):
+    for name, (number, conflict) in names.items():
+        await db.merge(GithubRepositoryName(
+            name=name, repository_id=number, conflict=conflict, checked_at=datetime.utcnow()))
+    await db.commit()
+
+
+async def _delivered_as_old(db, world, *, at=LEFT, issue=True):
+    scope, item = await db.get(TeamGithubScope, world.scopes["a2"]), await db.get(GithubWorkItem, world.items[("a2", 3)])
+    scope.repo_name = "old"
+    await db.commit()
+    if issue:
+        await _deliver(db, item.id, at)
+    else:
+        await audit.record_event(
+            db, event_kind="delivery_evidence", source="test", occurred_at=at, actor=SYSTEM, scope_id=scope.id,
+            delivery_outcome="delivered", action_outcome="applied")
+    scope.repo_name = "a2"
+    await db.delete(item)
+    await db.commit()
+    return await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+
+
+async def _snapshot_counts(db, campaign, **options):
+    """The issues with and without a delivery: of the whole campaign and of the renamed repository."""
+    found = []
+    for repository in (None, "o/a2"):
+        measures = _measures(await snapshots.build_snapshot(
+            db, campaign, _client(), as_of=AS_OF, repository=repository, **options))
+        found.append((measures["merged"].value, measures["closed_without_delivery"].value))
+    return found
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names, watched, counts", [
+    (SAME, "a2", True),
+    ({}, "a2", False),
+    ({**SAME, "o/old": (1, False)}, "a2", False),
+    ({**SAME, "o/old": (None, False), "o/a2": (None, False)}, "a2", False),
+    ({**SAME, "o/old": (2, True)}, "a2", False),
+    ({**SAME, "o/a2": (2, True)}, "a2", False),
+    ({**SAME, "o/a3": (2, False)}, "a3", False),  # two watched names: nobody can say whose delivery it is
+    ({**SAME, "o/a3": (3, False)}, "a3", True),
+], ids=["same", "unknown", "other", "unread", "old_conflict", "new_conflict", "two_watched", "other_watched"])
+async def test_a_delivery_under_an_earlier_name_counts_in_every_view(db, world, names, watched, counts):
+    if watched not in world.scopes:
+        db.add(TeamGithubScope(preset_id=world.team, repo_owner="o", repo_name=watched, repo_path="/private/x", enabled=True))
+    await _know(db, names)
+    campaign = await _delivered_as_old(db, world)
+    assert await progress.earlier_names(db, campaign.team_context_key) == ({"o/old": "o/a2"} if counts else {})
+    for repositories in ({"o/a1", "o/a2", "o/a3"}, {"o/a2"}):  # the team, and one repository of it
+        recorded, done_work, unplaced = await progress.delivery_evidence(
+            db, campaign.team_context_key, {RENAMED}, repositories)
+        assert (recorded, done_work, unplaced) == ({RENAMED: LEFT} if counts else {}, {}, False)
+    assert await _snapshot_counts(db, campaign, cached=False) == ([(1, 1), (1, 0)] if counts else [(0, 2), (0, 1)])
+
+
+@pytest.mark.asyncio
+async def test_deliveries_under_both_names_are_one_issue(db, world):
+    await _know(db, SAME)
+    campaign = await _delivered_as_old(db, world)
+
+    async def item_time():
+        return (await snapshots.build_snapshot(
+            db, campaign, _client(), as_of=AS_OF, cached=False, repository="o/a2")).item_time
+
+    # The pull request statistics do not have the merge under the earlier name, and say so.
+    assert "delivery_history_missing" in (await item_time()).unknown_reasons
+    again = GithubWorkItem(scope_id=world.scopes["a2"], issue_number=3, issue_title="Again", issue_url="https://x/a2/3",
+                           github_updated_at=T0, dispatch_status="pending")
+    db.add(again)
+    await db.commit()
+    await _deliver(db, again.id, AFTER)
+    recorded, _, _ = await progress.delivery_evidence(db, campaign.team_context_key, {RENAMED}, {"o/a2"})
+    assert recorded == {RENAMED: AFTER}
+    assert "delivery_history_missing" not in (await item_time()).unknown_reasons
+    assert await _snapshot_counts(db, campaign, cached=False) == [(1, 1), (1, 0)]
+
+
+@pytest.mark.asyncio
+async def test_the_end_of_a_campaign_holds_for_an_earlier_name(db, world):
+    await _know(db, SAME)
+    campaign = await _delivered_as_old(db, world, at=AFTER)
+
+    async def evidence(**until):
+        return (await progress.delivery_evidence(db, campaign.team_context_key, {RENAMED}, {"o/a2"}, **until))[0]
+
+    assert await evidence(until=AFTER) == {RENAMED: AFTER}
+    assert await evidence(until=AFTER - timedelta(seconds=1)) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_under_an_earlier_name_without_an_issue_is_unplaced(db, world):
+    campaign = await _delivered_as_old(db, world, issue=False)
+
+    async def unplaced():
+        view = _measures(await snapshots.build_snapshot(
+            db, campaign, _client(), as_of=AS_OF, cached=False, repository="o/a2"))["closed_without_delivery"]
+        return ((await progress.delivery_evidence(db, campaign.team_context_key, {RENAMED}, {"o/a2"}))[2],
+                view.unknown_count == 1)
+
+    assert await unplaced() == (False, False)
+    await _know(db, SAME)
+    assert await unplaced() == (True, True)
+
+
+@pytest.mark.asyncio
+async def test_a_cached_snapshot_is_built_again_when_a_name_is_learned(db, world):
+    """GitHub's number of a name comes without an audit event."""
+    campaign = await _delivered_as_old(db, world)
+    assert await _snapshot_counts(db, campaign) == [(0, 2), (0, 1)]
+    await _know(db, SAME)
+    assert await _snapshot_counts(db, campaign) == [(1, 1), (1, 0)]
+    await _know(db, {"o/old": (2, True)})
+    assert await _snapshot_counts(db, campaign) == [(0, 2), (0, 1)]
