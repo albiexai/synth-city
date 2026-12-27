@@ -34,7 +34,157 @@ final class _RecordingTransport implements FactoryTransport {
   void close() => closed = true;
 }
 
+Map<String, Object?> _supervisor(int id, {int actor = 4, String state = 'running'}) =>
+    {'id': id, 'actor_id': actor, 'preset_id': 2, 'state': state, 'my_role': 'type'};
+
+/// Keeps each request. A POST gets [posted], or no answer when that is null.
+final class _Changes implements FactoryTransport {
+  final posts = <({String path, Map<String, Object?> body})>[];
+  int reads = 0;
+  FactoryResponse? posted;
+  List<Object?>? rows = [];
+
+  @override
+  Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
+    if (post == null) {
+      reads++;
+      return rows == null ? throw TimeoutException('read') : _json(rows);
+    }
+    posts.add((path: uri.path, body: post));
+    return posted ?? (throw TimeoutException('post'));
+  }
+
+  @override
+  void close() {}
+}
+
+void _supervisorChanges() {
+  final origin = Uri.parse('http://127.0.0.1:8000');
+  late _Changes wire;
+  late FactoryClient client;
+  late SupervisorSession old;
+
+  setUp(() async {
+    wire = _Changes()..rows = [_supervisor(7)];
+    client = FactoryClient(
+      transport: wire,
+      credentialSource: (at) => PhoneSession(at, 'fake-phone-session'),
+    );
+    addTearDown(client.close);
+    [old] = await client.supervisorSessions(origin);
+    wire.reads = 0;
+  });
+
+  test('only the three paths can be posted', () async {
+    wire.posted = _json({});
+    for (final action in SupervisorPost.values) {
+      await client.postSupervisor(origin, action, id: 7);
+    }
+    expect(wire.posts.map((p) => p.path), [
+      '/api/v1/supervisor-sessions',
+      '/api/v1/supervisor-sessions/7/stop',
+      '/api/v1/supervisor-sessions/7/restart',
+    ]);
+    await expectLater(
+      client.postSupervisor(origin, SupervisorPost.stop, id: 0),
+      throwsA(isA<FactoryReadException>()),
+    );
+    expect(wire.posts, hasLength(3));
+  });
+
+  test('a stop and a restart say what they ask', () async {
+    wire.posted = _json({});
+    expect(await client.stopSupervisor(origin, old), isA<SupervisorChanged>());
+    await client.restartSupervisor(origin, old, resume: true);
+    await client.restartSupervisor(origin, old, resume: false);
+    expect(wire.posts.map((p) => p.body), [
+      <String, Object?>{},
+      {'mode': 'resume'},
+      {'mode': 'plain'},
+    ]);
+  });
+
+  test('a timeout reads and does not post again', () async {
+    final result = await client.stopSupervisor(origin, old);
+    expect((result as SupervisorUnconfirmed).found?.id, 7);
+    expect(wire.posts, hasLength(1));
+    expect(wire.reads, 1);
+
+    wire.rows = null;
+    final blind = await client.stopSupervisor(origin, old);
+    expect((blind as SupervisorUnconfirmed).found, isNull);
+  });
+
+  test('a timeout after the server committed finds the new session', () async {
+    // Newest first: another Supervisor, then this one's new and old sessions.
+    wire.rows = [_supervisor(10, actor: 5), _supervisor(9), _supervisor(7, state: 'stopped')];
+    final result = await client.restartSupervisor(origin, old, resume: false);
+    expect((result as SupervisorUnconfirmed).found?.id, 9);
+  });
+
+  test('a server error is not an answer, and another refusal is', () async {
+    wire.posted = const FactoryResponse(HttpStatus.badGateway, []);
+    expect(await client.stopSupervisor(origin, old), isA<SupervisorUnconfirmed>());
+    wire.posted = const FactoryResponse(HttpStatus.notFound, []);
+    expect(await client.stopSupervisor(origin, old), isA<SupervisorRefused>());
+  });
+
+  test('a request that was not sent is not looked up', () async {
+    client = FactoryClient(
+      transport: wire,
+      credentialSource: (_) => throw const FileSystemException('store'),
+    );
+    addTearDown(client.close);
+    await expectLater(client.stopSupervisor(origin, old), throwsA(isA<FactoryReadException>()));
+    expect(wire.posts, isEmpty);
+    expect(wire.reads, 0);
+  });
+
+  test('reads what a restart can do', () async {
+    wire.rows = [
+      {..._supervisor(7), 'can_restart': true, 'can_resume': true},
+      _supervisor(6),
+    ];
+    final [newer, older] = await client.supervisorSessions(origin);
+    expect((newer.canRestart, newer.canResume), (true, true));
+    expect((older.canRestart, older.canResume), (false, false));
+  });
+
+  for (final (name, status, body, check) in [
+    ('a 201 body is read', HttpStatus.created, '{"id":9}',
+        (FactoryResponse r) => expect(utf8.decode(r.body), '{"id":9}')),
+    ('a 409 body names the reason', HttpStatus.conflict, '{"detail":"supervisor_end_unproven"}',
+        (FactoryResponse r) => expect(r.detailCode, 'supervisor_end_unproven')),
+    ('a 422 body names the reason', HttpStatus.unprocessableEntity, '{"detail":"supervisor_effort_unknown"}',
+        (FactoryResponse r) => expect(r.detailCode, 'supervisor_effort_unknown')),
+    ('an oversized refusal is ignored', HttpStatus.conflict, '{"detail":"x","pad":"${'x' * 9000}"}',
+        (FactoryResponse r) => expect(r.body, isEmpty)),
+  ]) {
+    test(name, () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        await request.drain<void>();
+        request.response
+          ..statusCode = status
+          ..write(body);
+        await request.response.close();
+      });
+      final real = FactoryClient(credentialSource: (at) => PhoneSession(at, 'fake-phone-session'));
+      addTearDown(real.close);
+      final response = await real.postSupervisor(
+        Uri.parse('http://127.0.0.1:${server.port}'),
+        SupervisorPost.restart,
+        id: 7,
+      );
+      expect(response.statusCode, status);
+      check(response);
+    });
+  }
+}
+
 void main() {
+  _supervisorChanges();
   final origin = Uri.parse('https://factory.example:8443');
   final endpoint = origin.resolve('/api/v1/factory/overview');
   const marker = 'synthetic-test-value';
