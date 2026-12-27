@@ -313,7 +313,6 @@ async def test_cannot_issue_session_for_removed_user(user_store):
 
 
 async def test_removed_user_session_refused_everywhere(client, admin_client, user_store, previewed_user, monkeypatch):
-    from app import database
     from app.services.agent_bridge import discovery, terminal_access
     monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: "fixture")
 
@@ -327,7 +326,6 @@ async def test_removed_user_session_refused_everywhere(client, admin_client, use
     ticket_query = {"target": "fixture-pane", "purpose": "interactive"}
     readonly_query = {"target": "fixture-pane", "purpose": "readonly"}
     read = "/api/v1/users"
-    monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as mounted:
         assert (await mounted.get(read, headers=headers)).status_code == 200
         assert (await mounted.get(ticket, headers=headers, params=readonly_query)).status_code == 200
