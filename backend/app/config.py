@@ -10,6 +10,9 @@ from app.services.agent_config_settings import AgentConfigSettings, load_agent_c
 DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com"
 # What an unset limit means for a session that is not remembered. See user_sessions.browser_session_limits.
 BUILT_IN_SESSION_LIMITS = {"user_session_max_hours": 168, "user_session_idle_minutes": 720}
+# Settings of an older version that nothing reads now. They stay fields, because an unknown line in .env stops the
+# controller. Each is a string or None, so that any value is accepted. Do not delete one before v4.8.
+RETIRED_SETTINGS = ("signin_required",)
 
 
 class Settings(BaseSettings):
@@ -104,8 +107,8 @@ class Settings(BaseSettings):
     mail_capability_tokens_required: bool = True
     operator_token: str = Field(default="", repr=False)
 
-    # v4.7: every person signs in. A value set here is ignored: loading the settings always turns it on.
-    signin_required: bool = True
+    # Retired in v4.7: every person signs in. See RETIRED_SETTINGS.
+    signin_required: str | None = Field(default=None, repr=False)
 
     # User session lifetimes
     github_oauth_client_id: str = ""
@@ -144,8 +147,7 @@ class Settings(BaseSettings):
     test_instance_token: str = Field(default="", repr=False)
 
     @model_validator(mode="after")
-    def _sign_in_and_mail_tokens_are_always_required(self) -> Self:
-        self.signin_required = True
+    def _mail_tokens_are_always_required(self) -> Self:
         self.mail_capability_tokens_required = True
         return self
 

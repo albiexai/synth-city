@@ -47,7 +47,6 @@ from .harness_scope import router as harness_scope_router
 from app.config import settings
 from app.database import commit_before_answer
 from app.services.heavy_read_admission import heavy_read_admission
-from app.services.user_sessions import signin_enabled
 
 # Apply the table once at each protected router's mount. Harness scope remains
 # separate from the authority decision.
@@ -71,14 +70,13 @@ async def health_check():
     # 'health' (ok or degraded), the reason codes and the count of open findings.
     from app.services.operations_health_service import operations_health_service
     findings = await operations_health_service.health()
-    body = {"status": "ok", **findings}
-    if signin_enabled():
-        body.update(
-            name=settings.app_name,
-            version=settings.app_version,
-            read_admission=asdict(heavy_read_admission.health_limits(findings["reasons"])),
-        )
-    return body
+    return {
+        "status": "ok",
+        **findings,
+        "name": settings.app_name,
+        "version": settings.app_version,
+        "read_admission": asdict(heavy_read_admission.health_limits(findings["reasons"])),
+    }
 
 
 # Include sub-routers
