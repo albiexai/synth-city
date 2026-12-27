@@ -924,7 +924,8 @@ class _Owned implements FactoryTransport {
     'can_restart': true,
     'can_resume': true,
   };
-  (int, String)? answer = (200, '{}'); // Null: no answer comes.
+  // Null: no answer comes. 'done': the state that the request asks for.
+  (int, String)? answer = (200, 'done');
   Completer<void>? hold; // A POST waits for it.
   int changed = 0, signIns = 0;
 
@@ -939,7 +940,11 @@ class _Owned implements FactoryTransport {
     posts.add('${uri.pathSegments.last} ${post['mode'] ?? ''}'.trim());
     await hold?.future;
     final (status, body) = answer ?? (throw TimeoutException('post'));
-    return FactoryResponse(status, utf8.encode(body));
+    final state = uri.pathSegments.last == 'stop' ? 'stopped' : 'running';
+    return FactoryResponse(
+      status,
+      utf8.encode(body == 'done' ? '{"state":"$state"}' : body),
+    );
   }
 
   @override
@@ -1108,12 +1113,26 @@ void _actionTests() {
     expect(find.text('Sign in again to control it'), findsNothing);
   });
 
+  testWidgets('a 200 claims only what it says', (tester) async {
+    final owned = _Owned()..answer = (200, '{"state":"stopping"}');
+    await owned.show(tester);
+    await _choose(tester, _stop, 'Stop');
+    expect(find.textContaining('still stopping'), findsOneWidget);
+    expect(find.text('Your Supervisor stopped.'), findsNothing);
+    owned.answer = (200, 'not json');
+    await _choose(tester, _stop, 'Stop');
+    expect(find.textContaining('No clear answer came.'), findsOneWidget);
+    expect(find.text('Your Supervisor stopped.'), findsNothing);
+  });
+
   testWidgets('no answer shows what the list says', (tester) async {
     final owned = _Owned()..answer = null;
     await owned.show(tester);
     await _choose(tester, _stop, 'Stop');
     expect(
-      find.text('No answer came. The list shows the same session: running.'),
+      find.text(
+        'No clear answer came. The list shows the same session: running.',
+      ),
       findsOneWidget,
     );
     owned.row['id'] = 9;

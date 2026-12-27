@@ -92,8 +92,28 @@ void _supervisorChanges() {
     expect(wire.posts, hasLength(3));
   });
 
+  test('a 200 says only what its state says', () async {
+    for (final (stop, body, said) in [
+      (true, '{"state":"stopped"}', SupervisorState.stopped),
+      (true, '{"state":"stopping"}', SupervisorState.stopping),
+      (true, '{"state":"running"}', null),
+      (true, '{}', null),
+      (true, 'not json', null),
+      (false, '{"state":"running"}', SupervisorState.running),
+      (false, '{"state":"stopping"}', null),
+    ]) {
+      wire.posted = FactoryResponse(HttpStatus.ok, utf8.encode(body));
+      final result = stop
+          ? await client.stopSupervisor(origin, old)
+          : await client.restartSupervisor(origin, old, resume: false);
+      final claimed = result is SupervisorChanged ? result.state : null;
+      expect(claimed, said, reason: '$stop $body');
+      if (said == null) expect(result, isA<SupervisorUnconfirmed>());
+    }
+  });
+
   test('a stop and a restart say what they ask', () async {
-    wire.posted = _json({});
+    wire.posted = _json({'state': 'stopped'});
     expect(await client.stopSupervisor(origin, old), isA<SupervisorChanged>());
     await client.restartSupervisor(origin, old, resume: true);
     await client.restartSupervisor(origin, old, resume: false);

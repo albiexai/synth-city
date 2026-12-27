@@ -15,9 +15,10 @@ sealed class SupervisorChange {
   const SupervisorChange();
 }
 
-/// The controller said that it did it.
+/// The controller answered with the state that the session has now.
 final class SupervisorChanged extends SupervisorChange {
-  const SupervisorChanged();
+  const SupervisorChanged(this.state);
+  final SupervisorState state;
 }
 
 /// The controller refused. The code is null when it could not be read.
@@ -26,7 +27,7 @@ final class SupervisorRefused extends SupervisorChange {
   final String? code;
 }
 
-/// No answer says what happened. [found] is the newest session of the same
+/// No clear answer says what happened. [found] is the newest session of the same
 /// Supervisor, or null when the list could not be read.
 final class SupervisorUnconfirmed extends SupervisorChange {
   const SupervisorUnconfirmed(this.found);
@@ -84,9 +85,16 @@ extension SupervisorControl on FactoryClient {
       );
       final status = response.statusCode;
       if (status == HttpStatus.ok || status == HttpStatus.created) {
-        return const SupervisorChanged();
-      }
-      if (status >= 400 && status < 500) {
+        // A stop can answer while the pane still runs. Only these states say
+        // what happened. Any other answer is looked up.
+        final state = _answeredState(response.body);
+        if (action == SupervisorPost.stop
+            ? state == SupervisorState.stopped ||
+                  state == SupervisorState.stopping
+            : state == SupervisorState.running) {
+          return SupervisorChanged(state!);
+        }
+      } else if (status >= 400 && status < 500) {
         return SupervisorRefused(response.detailCode);
       }
     } on SignInRequired {
@@ -111,4 +119,15 @@ extension SupervisorControl on FactoryClient {
       return const SupervisorUnconfirmed(null);
     }
   }
+}
+
+SupervisorState? _answeredState(List<int> body) {
+  try {
+    if (jsonDecode(utf8.decode(body)) case {'state': final String state}) {
+      return SupervisorState.values.asNameMap()[state];
+    }
+  } on FormatException {
+    // An unreadable answer says nothing.
+  }
+  return null;
 }
