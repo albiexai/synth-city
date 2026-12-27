@@ -256,6 +256,29 @@ async def test_a_session_that_ends_during_the_github_read_links_nothing(factory,
     assert await people(factory) == before
 
 
+async def test_the_database_is_free_while_github_is_asked(session_maker, github):  # noqa: F811
+    # The first admin does not exist yet, so the check of the emergency key creates it. That takes the writer lock.
+    # A session would not show a missing release: the route's guard already commits the last use of a session.
+    names = select(FactoryUser.display_name).order_by(FactoryUser.id)
+    seen = []
+
+    async def write():
+        # Another connection. It sees only what is committed, and it needs the writer lock too.
+        async with session_maker.begin() as db:
+            seen.extend(await db.scalars(names))
+            db.add(FactoryUser(display_name="Second writer", role="member", github_login="second"))
+
+    github.during = write
+    async with session_maker() as db:
+        assert (await db.scalars(names)).all() == []
+    with callers.gated_app(session_maker) as app:
+        async with callers.emergency_key(app) as key:
+            answer = await key.get(f"{USERS}/github/octo")
+    assert (answer.status_code, seen, github.reads) == (200, ["Director"], 1)
+    async with session_maker() as db:
+        assert (await db.scalars(names)).all() == ["Director", "Second writer"]
+
+
 @pytest.mark.parametrize("method", ["POST", "DELETE"])
 async def test_a_session_that_expires_while_it_waits_for_a_lock_changes_nothing(
     factory, github, local, monkeypatch, method,
