@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import type { Page, Request } from '@playwright/test'
 import { useTheme } from '../support/contrast'
 import { CREDENTIAL_HEADERS, expect, test } from '../support/guard'
+import { signOut } from '../support/person'
 
 // #2202 (S2-d2): sign in with GitHub, see the Teams page and sign out, on a factory with sign-in on. GitHub is the
 // same-origin fake from #2200 (scripts/e2e/fake_github.py), so nothing leaves the instance.
@@ -95,9 +96,7 @@ async function signInAndOut(page: Page, account: 'E2E Admin' | 'E2E Member', log
   await expect(page.getByRole('heading', { name: 'Teams', exact: true })).toBeVisible()
   await expect(page.getByRole('group', { name: `Signed in as ${login}, ${role}` })).toBeVisible()
   await checkTeams?.()
-  await page.getByRole('button', { name: 'Sign out options' }).click()
-  await page.getByRole('menuitem', { name: 'Sign out', exact: true }).click()
-  await expect(page).toHaveURL(/\/sign-in$/)
+  await signOut(page)
   await expect(page.getByRole('heading', { name: 'Sign in to Albiex Synth City' })).toBeVisible()
   expect(credentials.length).toBeGreaterThan(0)
   expect(credentials.filter(names => names.length > 1), 'a request carried more than one credential').toEqual([])
