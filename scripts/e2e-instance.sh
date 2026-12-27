@@ -289,7 +289,6 @@ if [[ "$SIGNIN" == 1 ]]; then
     "GITHUB_DEVICE_FLOW_ENABLED=1"
   )
 fi
-CLEAN_ENV+=("SIGNIN_REQUIRED=1")
 # The sign-in command with the backend's own environment and folder. scripts/synth-city would read the checkout's
 # .env. The values are in the file, because the arguments of a process are not private.
 SIGNIN_COMMAND="$RUN_DIR/sign-in"

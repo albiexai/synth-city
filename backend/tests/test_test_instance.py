@@ -17,6 +17,7 @@ from app.config import Settings, settings
 from app.services import github_app_auth_service, github_client
 from app.services.cc_bridge import pty_relay
 from app.services.github_offline import OFFLINE_MESSAGE, OfflineGithubTransport, github_http_client
+from app.services.operations_health_service import operations_health_service
 
 
 @pytest.fixture
@@ -230,16 +231,15 @@ async def test_health_is_unchanged_on_a_normal_installation(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("test_instance", [False, True])
-async def test_health_up_down_only_with_signin_on(monkeypatch, test_instance):
-    assert settings.signin_required
+async def test_health_tells_only_that_the_controller_runs(monkeypatch, test_instance):
     monkeypatch.setattr(settings, "test_instance", test_instance)
     monkeypatch.setattr(settings, "test_instance_root", "/tmp/deck-e2e.synthetic")
     monkeypatch.setattr(settings, "test_instance_token", "synthetic-run-token-0001")
 
     async def unexpected_health():
-        pytest.fail("Public liveness should not read operations diagnostics when sign-in is on")
+        pytest.fail("Public liveness should not read operations diagnostics ")
 
-    monkeypatch.setattr(main.operations_health_service, "health", unexpected_health)
+    monkeypatch.setattr(operations_health_service, "health", unexpected_health)
     response = await main.health()
     expected = {"status": "running"}
     if test_instance:
