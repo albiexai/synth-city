@@ -210,12 +210,17 @@ func TestSupervisorLifecycleCallsEachRouteOnceWithItsBody(t *testing.T) {
 	if err := c.StopSupervisor(t.Context(), 12); err != nil {
 		t.Fatal(err)
 	}
+	// Without a mode the body has no permission_mode key, so the factory default applies.
+	if _, err := c.LaunchSupervisor(t.Context(), SupervisorLaunch{PresetID: 3, ScopeID: 5, Provider: "claude-code"}); err != nil {
+		t.Fatal(err)
+	}
 	if id, err = c.RestartSupervisor(t.Context(), 12, "resume"); err != nil || id != 12 {
 		t.Fatalf("restart: %d %v", id, err)
 	}
 	want := []string{
 		`POST /api/v1/supervisor-sessions {"preset_id":3,"scope_id":5,"provider":"codex-cli","model":"m1","permission_mode":"ask","confirm_external_stopped":true}`,
 		`POST /api/v1/supervisor-sessions/12/stop {}`,
+		`POST /api/v1/supervisor-sessions {"preset_id":3,"scope_id":5,"provider":"claude-code","confirm_external_stopped":false}`,
 		`POST /api/v1/supervisor-sessions/12/restart {"mode":"resume"}`,
 	}
 	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
@@ -230,7 +235,7 @@ func TestSupervisorLifecycleCallsEachRouteOnceWithItsBody(t *testing.T) {
 			t.Error("an invalid request was sent")
 		}
 	}
-	if len(calls) != 3 {
+	if len(calls) != 4 {
 		t.Errorf("an invalid request reached the controller: %d calls", len(calls))
 	}
 }
