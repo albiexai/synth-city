@@ -23,8 +23,8 @@ function parsePort(name: string, value: string): number {
   return port
 }
 
-/** The ports of the two instances and of the isolation probes: overrides, or free ports that differ. */
-export async function resolvePorts(env: NodeJS.ProcessEnv): Promise<{ port: number; isolationPort: number; signedInPort: number }> {
+/** The ports of the run's instance and of the isolation probes: overrides, or free ports that differ. */
+export async function resolvePorts(env: NodeJS.ProcessEnv): Promise<{ port: number; isolationPort: number }> {
   const taken: number[] = []
   const choose = async (name: string) => {
     let port = env[name] ? parsePort(name, env[name]) : await freePort()
@@ -35,6 +35,5 @@ export async function resolvePorts(env: NodeJS.ProcessEnv): Promise<{ port: numb
   return {
     port: await choose('E2E_PORT'),
     isolationPort: await choose('E2E_ISOLATION_PORT'),
-    signedInPort: await choose('E2E_SIGNED_IN_PORT'),
   }
 }

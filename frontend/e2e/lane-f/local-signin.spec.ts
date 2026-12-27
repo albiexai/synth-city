@@ -6,7 +6,7 @@ import { ForeignInstanceError, verifyInstance } from '../support/instance-identi
 // Sign in with the one-time code of `synth-city sign-in`, on an instance without any GitHub setting. The code must not
 // reach a trace, a report or a message: no step below has it in its title, and no assertion compares a text that holds it.
 
-const origin = `http://localhost:${process.env.E2E_SIGNED_IN_PORT}`
+const origin = `http://localhost:${process.env.E2E_PORT}`
 // The printed link names localhost.
 test.use({ baseURL: origin, person: 'nobody', trace: 'off', screenshot: 'off' })
 
