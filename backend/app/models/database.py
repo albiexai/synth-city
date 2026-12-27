@@ -1184,6 +1184,8 @@ class UserSession(Base):
     user_agent: Mapped[str | None] = mapped_column(String(200))
     sign_in_method: Mapped[str] = mapped_column(String, default="github", server_default="github", nullable=False)
     remembered: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
+    # #2731: the owner of this phone agreed at sign-in that it may control their own Supervisor.
+    supervisor_control: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
 
 
 class SigninAttempt(Base):
@@ -1200,6 +1202,7 @@ class SigninAttempt(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime)
     last_polled_at: Mapped[datetime | None] = mapped_column(DateTime)
+    supervisor_control: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
 
 
 class TeamDirector(Base):

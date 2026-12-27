@@ -50,6 +50,8 @@ class AuthenticatedFactoryIdentity(UserIdentity):
     factory_name: str | None
     # #2402: signed-in clients compare their version with this one; the public /health omits it with sign-in on.
     controller_version: str
+    # Whether this request's own phone session may control its user's Supervisor. False for every other credential.
+    supervisor_control: bool
     # Only for a session, and left out while SIGNIN_REQUIRED is off.
     sign_in_method: SignInMethod | None = None
 
@@ -123,11 +125,15 @@ async def auth_me(principal: UserPrincipal, db: Database) -> AuthenticatedFactor
     if user is None:
         raise HTTPException(401, detail="user_session_invalid")
     identity = await read_user_identity(db, user, principal.credential)
+    supervisor_control = await db.scalar(
+        select(UserSession.supervisor_control).where(UserSession.id == principal.session_id)
+    )
     return AuthenticatedFactoryIdentity(
         **identity.model_dump(),
         instance_id=await read_factory_instance_id(db),
         factory_name=configured_factory_name(),
         controller_version=settings.app_version,
+        supervisor_control=bool(supervisor_control),
         sign_in_method=principal.sign_in_method if required_signin() else None,
     )
 

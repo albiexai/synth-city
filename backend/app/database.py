@@ -1740,6 +1740,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(text("ALTER TABLE user_sessions ADD COLUMN sign_in_method VARCHAR NOT NULL DEFAULT 'github'"))
     if session_columns and "remembered" not in session_columns:
         await conn.execute(text("ALTER TABLE user_sessions ADD COLUMN remembered BOOLEAN NOT NULL DEFAULT 0"))
+    for table in ("user_sessions", "signin_attempts"):
+        columns = await _sqlite_columns(conn, table)
+        if columns and "supervisor_control" not in columns:
+            await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN supervisor_control BOOLEAN NOT NULL DEFAULT 0"))
     await _sqlite_migrate_wait_repositories(conn)
     await _sqlite_migrate_snapshot_versions(conn)
     finding_columns = await _sqlite_columns(conn, "campaign_design_findings")
@@ -1820,7 +1824,12 @@ async def init_db() -> None:
                 await conn.execute(text(
                     "ALTER TABLE user_sessions "
                     "ADD COLUMN IF NOT EXISTS sign_in_method VARCHAR NOT NULL DEFAULT 'github', "
-                    "ADD COLUMN IF NOT EXISTS remembered BOOLEAN NOT NULL DEFAULT FALSE"
+                    "ADD COLUMN IF NOT EXISTS remembered BOOLEAN NOT NULL DEFAULT FALSE, "
+                    "ADD COLUMN IF NOT EXISTS supervisor_control BOOLEAN NOT NULL DEFAULT FALSE"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE signin_attempts "
+                    "ADD COLUMN IF NOT EXISTS supervisor_control BOOLEAN NOT NULL DEFAULT FALSE"
                 ))
                 await conn.execute(text(
                     "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
