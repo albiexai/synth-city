@@ -40,7 +40,9 @@ class _SupervisorActionsState extends State<SupervisorActions> {
   bool _refused = false; // This sign-in cannot control.
   String? _message;
 
-  /// The session and state of the first new read after the result.
+  /// The session and state of the first new read after the result. After a
+  /// refusal that opens the form, those from before the request: a launch in
+  /// the form can give the first read a new session.
   (int, SupervisorState)? _seen;
 
   @override
@@ -119,6 +121,7 @@ class _SupervisorActionsState extends State<SupervisorActions> {
     String? message;
     var refused = false;
     String? solve; // A refusal that another launch can solve.
+    final before = (widget.session.id, widget.session.state);
     try {
       final change = await post();
       if (change case SupervisorRefused(
@@ -152,7 +155,7 @@ class _SupervisorActionsState extends State<SupervisorActions> {
       _busy = false;
       _refused = refused;
       _message = message;
-      _seen = null;
+      _seen = solve == null ? null : before;
     });
     final changed = widget.onChanged;
     if (solve != null) {
@@ -178,6 +181,8 @@ class _SupervisorActionsState extends State<SupervisorActions> {
       'The Supervisor is still stopping. Wait a minute, then try again.',
     'supervisor_resume_unverified' =>
       'The last conversation cannot be resumed. Choose Start fresh.',
+    'supervisor_launch_context_changed' =>
+      'Your teams changed. The Supervisor was not restarted. Refresh the page.',
     'supervisor_control_required' =>
       'This sign-in cannot control the Supervisor.',
     null => 'The controller refused the request.',
