@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/widgets.dart'
+    show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 
 import 'controller_version.dart';
 
@@ -288,7 +290,7 @@ final class FactoryClient {
   final DateTime Function() now;
   final _retryAt = <Uri, DateTime>{};
   final _watches = <_TerminalWatch>{};
-  final _supervisorWatches = <_SupervisorWatch>{};
+  final _supervisorWatches = <_SupervisorConnection>{};
   bool _closed = false;
 
   static PhoneSession? _noCredential(Uri _) => null;
@@ -602,7 +604,23 @@ final class FactoryClient {
     Uri origin,
     int id, {
     Duration silence = const Duration(seconds: 60),
-  }) => _SupervisorWatch(this, origin, id, silence).events.stream;
+  }) => _SupervisorConnection(
+    this,
+    origin,
+    id,
+    SupervisorPurpose.watch,
+    silence,
+  ).events.stream;
+
+  /// Type to a Supervisor, on a new socket with its own one-use ticket. It
+  /// starts when its events have a listener. Cancel that to stop typing.
+  SupervisorTyping typeSupervisor(
+    Uri origin,
+    int id, {
+    Duration silence = const Duration(seconds: 60),
+  }) => SupervisorTyping._(
+    _SupervisorConnection(this, origin, id, SupervisorPurpose.type, silence),
+  );
 
   void _endSupervisorWatches() {
     for (final watch in _supervisorWatches.toList()) {
