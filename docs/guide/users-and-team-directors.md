@@ -18,6 +18,8 @@ From v4.7, every person signs in. Follow the [upgrade procedure](/guide/upgrades
 2. Finish the sign-in in the tab that started it. Synth City checks the callback against that tab's sign-in and uses PKCE to protect the code exchange. Each sign-in can complete once: a repeated or expired callback is refused with `github_state_invalid`, so start a fresh sign-in. It clears the callback code from the address bar and keeps the session without a cookie.
 3. By default, the session belongs to the tab. In a new tab, sign in again. With **Keep me signed in on this computer**, all tabs of the browser share the session. It is full access with your account on that computer.
 
+If you close or reload the page before the sign-in answer arrives, the session that the factory has just made stays unused. Nobody can use it. It ends at its normal limit, or earlier with **Sign out everywhere**.
+
 If you see **This GitHub account is not admitted**, ask an admin to add the account on **Users**, then start again. Choose **Sign in with a different account** if you picked the wrong account.
 
 ### From the factory's own computer
@@ -165,7 +167,7 @@ In the browser:
 | `bootstrap_user_fixed` | The bootstrap admin's role and membership are fixed. To unlink its login, use **Undo claim** with the emergency key. |
 | `last_team_director` | Add another Director on each affected team before retrying. |
 | `emergency_key_required`, `bootstrap_already_claimed` | Use a link session or the emergency key to manage the bootstrap claim. Check the existing claim before undoing it and linking another account. |
-| `user_exists`, `github_login_not_found`, `github_identity_changed`, `github_user_id_required`, `display_name_required` | Check the account and display name. Open the existing user for a duplicate, or check the account again and confirm the current identity. |
+| `user_exists`, `github_login_not_found`, `github_identity_changed`, `github_user_id_required` | Check the account. Open the existing user for a duplicate, or check the account again and confirm the current identity. |
 | `User not found`, `Team not found`, `Director assignment not found` | Refresh the Users or Directors list and choose a current entry. |
 | `local_request_required` | Register the outside tool on the factory's computer, or through an SSH tunnel. |
 | `bind_unverifiable`, `bind_pending` | Only an agent of a team can register for Agent Mail. Launch it from its team. |
