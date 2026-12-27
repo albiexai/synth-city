@@ -6,13 +6,11 @@ from datetime import datetime, timezone
 
 import pytest
 import pytest_asyncio
-from fastapi import Depends, Header, Request
+from fastapi import Header, Request
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import factory_read_visibility
 from app.config import settings
-from app.database import get_db
 from app import main
 from app.main import app
 from app.models.database import GithubWorkItem, MailAgentSession, OperationsFinding
@@ -117,12 +115,10 @@ async def test_shared_results_separate_verified_visibility(
     async def partition(
         request: Request,
         operator: str | None = Header(None, alias="X-Synth-City-Operator-Token"),
-        session: str | None = Header(None, alias="X-Synth-City-Session-Token"),
-        db: AsyncSession = Depends(get_db),
     ):
         # Model fixture views independently of the cache key returned by the real dependency.
         current_view.set("operator view" if operator else user_views[request.headers[USER_SESSION_HEADER]])
-        return await factory_read_visibility(operator, session, db, request)
+        return await factory_read_visibility(request)
 
     monkeypatch.setitem(app.dependency_overrides, factory_read_visibility, partition)
     monkeypatch.setattr(projection, "work_list", load)

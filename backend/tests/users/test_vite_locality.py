@@ -18,11 +18,10 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from app.config import settings
-from app.main import app as real_app
+from tests.auth_clients import emergency_key
 from tests.test_auth_clients import session_maker as session_maker
 from tests.test_local_terminal_tickets import CONSUMERS, HERE, REFUSED, get_ticket, served, signed_in_admin
 from tests.test_local_terminal_tickets import reached as reached
-from tests.users import test_switch_off_is_v461 as v461
 
 FRONTEND = Path(__file__).resolve().parents[3] / "frontend"
 VITE, NODE = FRONTEND / "node_modules/vite/dist/node/index.js", shutil.which("node")
@@ -46,8 +45,6 @@ await server.listen()
 console.log(JSON.stringify(server.httpServer.address()))
 process.stdin.resume().on('end', () => process.exit())
 """
-# A network request of the test itself. v461 forbids those of the product by replacing the method.
-_send = httpx.AsyncHTTPTransport.handle_async_request
 
 
 def _own_address():
@@ -130,18 +127,11 @@ async def test_local_terminal_works_only_from_this_computer(address, added, sess
 
 
 @pytest.mark.parametrize("address", [elsewhere])
-async def test_the_mark_changes_no_answer_with_the_switch_off(address, monkeypatch, tmp_path):
-    class ThroughVite(httpx.AsyncHTTPTransport):
-        async def handle_async_request(self, request):
-            host, port = address, vite.port
-            if not request.url.path.startswith("/api/"):  # Vite forwards only these; /health goes straight.
-                host, port = HERE, int(vite.controller.rpartition(":")[2])
-            request.url = request.url.copy_with(host=host, port=port)  # The Host header stays localhost.
-            return await _send(self, request)
-
-    async with behind_vite(real_app, address, tmp_path) as vite:
-        answers = await v461._ask_everything(monkeypatch, tmp_path, 5, ThroughVite())
-    columns, recorded = v461._load(5)
-    assert v461._differences(recorded, v461._without_new_columns(answers, columns), 5) == []
-    straight = [request for request in v461.REQUESTS if request[2] == "health"]
-    assert vite.marks == [[]] * len(straight) + [[b"1"]] * (len(v461.REQUESTS) - len(straight))
+async def test_a_github_session_and_the_key_work_from_another_computer(address, session_maker, tmp_path):  # noqa: F811
+    async with signed_in_admin(session_maker, "github") as (app, person), emergency_key(app) as key, \
+            behind_vite(app, address, tmp_path) as vite:
+        for headers in (person.headers, key.headers):
+            async with httpx.AsyncClient(base_url=f"http://{address}:{vite.port}", headers=headers) as browser:
+                answer = await browser.get(f"{settings.api_v1_prefix}/auth/me")
+            assert (answer.status_code, answer.json()["role"]) == (200, "admin")
+    assert vite.marks == [[b"1"]] * 2
