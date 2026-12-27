@@ -29,7 +29,6 @@ type Observation = {
   result: WorkspaceReadiness;
   credential: DirectorCredential;
   fullView: boolean;
-  legacyKey: boolean;
 };
 
 const workspaceStates = { free: "Free", leased: "Leased", blocked: "Blocked", missing: "Missing" };
@@ -48,18 +47,16 @@ const ACCESS_CHANGED = "Your access changed or could not be checked. Load the wo
 export function RepositoryWorkspaces({ scopeId, presetId }: { scopeId: number; presetId: number }) {
   const { hash } = useLocation();
   const card = useRef<HTMLElement>(null);
-  const { mode, role } = usePermissions();
+  const { role } = usePermissions();
   const rolePending = useRolePending();
   const access = useTeamAction(role === "admin" ? "admin" : "team_director", presetId);
   const { directorCredential, withOperatorToken, tokenDialog } = useOperatorTokenFlow("to read workspace status");
   const [observation, setObservation] = useState<Observation | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  // With sign-in off, the key authorizes the fetch. Later changes to the saved key leave its result visible.
-  const legacyView = mode === "signin_off" && observation?.legacyKey === true;
-  const fullView = role === "admin" || directorCredential?.kind === "key" || legacyView;
-  const matchesCredential = legacyView || (observation?.legacyKey === false
-    && observation.credential.kind === directorCredential?.kind && observation.credential.token === directorCredential.token);
+  const fullView = role === "admin" || directorCredential?.kind === "key";
+  const matchesCredential = observation !== null
+    && observation.credential.kind === directorCredential?.kind && observation.credential.token === directorCredential.token;
   const data = access.allowed && observation?.result.scope_id === scopeId && observation.fullView === fullView
     && matchesCredential ? observation.result : null;
 
@@ -85,11 +82,10 @@ export function RepositoryWorkspaces({ scopeId, presetId }: { scopeId: number; p
     try {
       const read = await withOperatorToken(async (credential) => {
         access.assertAllowed();
-        const legacyKey = mode === "signin_off" && credential.kind === "key";
         const result = await apiClient<WorkspaceReadiness>(`agent-teams/github-scopes/${scopeId}/workspaces/readiness`, {
           headers: operatorHeaders(credential),
         });
-        return { result, credential, legacyKey, fullView: role === "admin" || credential.kind === "key" };
+        return { result, credential, fullView: role === "admin" || credential.kind === "key" };
       });
       if (read.result.scope_id !== scopeId) throw new Error("Workspace status scope changed");
       if (access.isAllowed()) setObservation(read);

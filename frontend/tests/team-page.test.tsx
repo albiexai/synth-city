@@ -159,7 +159,7 @@ describe('shared OS user warning', () => { // invariant
     expect(requests.some(({ path }) => path === 'harness-scope')).toBe(false)
   })
 
-  it.each(['shared', 'separate'] as const)('follows the install in the Kill dialog, which asks for the key with sign-in off (%s)', async (mode) => {
+  it.each(['shared', 'separate'] as const)('follows the install in the Kill dialog, which asks for the key when none is held (%s)', async (mode) => {
     clearUserSession()
     const installationSearch = { controller_user: 'controller', agent_user: mode === 'shared' ? null : 'agent', path: '' }
     fixtureFetch((path) => path === 'providers'

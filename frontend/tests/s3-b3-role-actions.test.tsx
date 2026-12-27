@@ -11,7 +11,7 @@ import { ThreadDialog } from '@/features/agent-mail/ThreadDialog'
 import { registerExternalActor } from '@/features/agent-mail/api'
 import { HarnessMailSetup } from '@/features/agent-mail/HarnessMailSetup'
 import { useAgentMailSetup } from '@/features/agent-mail/useAgentMailSetup'
-import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { PermissionsProvider } from '@/features/auth/usePermissions'
 import { refreshAuth, resetAuthState } from '@/features/auth/useSession'
@@ -33,6 +33,8 @@ import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 import type { MailMemberResponse, MailMessageResponse } from '@/types/agentMail'
 import type { WorkProjection } from '@/types/factory'
 import { fixtureFetch, jsonResponse } from './helpers/factory'
+
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
 
 const SESSION = 'synthetic-signed-in-user'
 const ADMIN_NOTICE = 'Only an admin can do this.'
@@ -177,7 +179,7 @@ describe('S3-b3 role actions', () => {
       renderPage(<RepositoryWorkspaces scopeId={3} presetId={1} />)
       return {
         refresh: () => act(async () => { void refreshAuth() }),
-        status: (code = 200, on = true) => answer('auth/status', { signin_enabled: on, device_flow_enabled: false }, code),
+        status: (code = 200) => answer('auth/status', { signin_enabled: true, device_flow_enabled: false }, code),
         identity: (role: 'admin' | 'member', code = 200, directed = [1]) => answer('auth/me', {
           user_id: 1, github_login: 'fixture', display_name: 'Fixture', role, credential: 'session', directed_preset_ids: directed,
         }, code),
@@ -295,17 +297,6 @@ describe('S3-b3 role actions', () => {
       await page.workspaces(PATH)
       expect(screen.queryByText(PATH)).toBeNull()
       expect(screen.getByRole('alert')).toHaveTextContent(CHANGED)
-    })
-
-    // invariant
-    it('keeps a result that the key loaded with sign-in off after the key is forgotten', async () => {
-      setOperatorToken('synthetic-stored-key')
-      const page = heldReads()
-      await page.status(200, false)
-      await load()
-      await page.workspaces(PATH)
-      act(() => clearOperatorToken())
-      expect(screen.getByText(PATH)).toBeVisible()
     })
 
     // invariant

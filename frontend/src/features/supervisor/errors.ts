@@ -11,7 +11,7 @@ export const SUPERVISOR_ERRORS: Record<string, ErrorText> = {
   supervisor_resume_unverified: { title: 'The last conversation cannot be resumed', detail: 'The factory could not confirm which conversation it was. Start fresh instead.' },
   supervisor_writer_busy: { title: 'Someone else is typing', detail: 'Wait until they stop, then try again. Nothing was sent.' },
   supervisor_terminal_not_allowed: { title: 'You can watch this Supervisor but not type', detail: '' },
-  supervisor_sessions_require_signin: { title: 'Supervisor sessions need sign-in', detail: 'This factory runs without sign-in. An admin can turn it on from the Installation page.' },
+  supervisor_sessions_require_signin: { title: 'Supervisor sessions need sign-in', detail: 'Sign in with your own account. The Director key cannot own a Supervisor.' },
   supervisor_pane_fenced: { title: "The Supervisor's terminal is closed to input", detail: 'The factory is checking it again after a restart. Watch it, and try again in a minute.' },
   supervisor_stop_pending: { title: 'The Supervisor is still stopping', detail: 'Wait a minute, then try again.' },
   supervisor_launch_failed: { title: 'The Supervisor did not start', detail: 'Try again. If it fails again, ask an admin to look at the factory.' },

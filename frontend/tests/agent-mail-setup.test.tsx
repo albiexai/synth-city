@@ -33,6 +33,8 @@ vi.mock('@/features/agent-mail/api', async (importOriginal) => {
 })
 import { fetchAgentMailAuthenticationStatus, fetchAgentMailInstallStatus, fetchAgentMailMessages, fetchAgentMailSnippets, fetchAgentMailTeam } from '@/features/agent-mail/api'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 beforeEach(() => {
   setOperatorToken('test-director-key')
   vi.mocked(fetchAgentMailAuthenticationStatus).mockResolvedValue({ director_key_configured: true })

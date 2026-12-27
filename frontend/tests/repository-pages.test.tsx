@@ -11,6 +11,8 @@ import { fixtureFetch, jsonResponse, renderRoute, settle } from "./helpers/facto
 import repositories from "./fixtures/factory/v1-p04/repositories.json";
 import repository from "./fixtures/factory/v1-p04/repository.json";
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 beforeEach(() => {
   resetFactoryReads();
   clearOperatorToken();
