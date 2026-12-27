@@ -267,6 +267,10 @@ async def test_a_projects_folder_that_cannot_be_read_is_not_finished(stopped, mo
     monkeypatch.setattr(command.os, "listdir", refuse)
     code, text = await stopped.run()
     assert (code, "cannot be read" in text) == (1, True)
+    # A step to do, or each further run says the same: who gets which access, and until when.
+    for words in (f"the user {pwd.getpwuid(os.geteuid()).pw_name} access to list and pass through this folder",
+                  "pass through the folders above it", "run this command again", "Remove that access"):
+        assert words in text
 
 
 async def test_second_run_changes_nothing(stopped):
