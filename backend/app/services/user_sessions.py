@@ -32,6 +32,7 @@ class ResolvedSession:
     user: FactoryUser
     session_id: int
     method: SignInMethod
+    supervisor_control: bool
 
 
 def required_signin() -> bool:
@@ -110,12 +111,14 @@ def _token_digest(token: str, method: SignInMethod) -> str:
 
 async def create_session(
     db: AsyncSession, user_id: int, client: SessionClient, user_agent: str | None,
-    *, method: SignInMethod = "github", remember: bool = False,
+    *, method: SignInMethod = "github", remember: bool = False, supervisor_control: bool = False,
 ) -> str:
     """Create the row and return the newly generated token once."""
     remember = remember and required_signin()
     if remember and client != "browser":
         raise ValueError("Only a browser session can be remembered")
+    if supervisor_control and client != "mobile":
+        raise ValueError("Only a mobile session records control of a Supervisor")
     token = token_urlsafe(32)
     now = _utc_now()
     hours = settings.mobile_session_max_hours if client == "mobile" else browser_session_limits(remember, method)[0]
@@ -127,10 +130,11 @@ async def create_session(
         FactoryUser.id, literal(_token_digest(token, method)), literal(client),
         literal(now), literal(now), literal(now + timedelta(hours=hours)),
         literal(user_agent[:200] if user_agent is not None else None), literal(method), literal(remember),
+        literal(supervisor_control),
     ).where(FactoryUser.id == user_id, FactoryUser.removed_at.is_(None)).with_for_update()
     created = await db.scalar(insert(UserSession).from_select(
         ["user_id", "token_sha256", "client", "created_at", "last_used_at", "expires_at", "user_agent",
-         "sign_in_method", "remembered"], values,
+         "sign_in_method", "remembered", "supervisor_control"], values,
     ).returning(UserSession.id))
     if created is None:
         raise ValueError("Cannot create a session for an inactive user")
@@ -152,7 +156,7 @@ async def resolve_session_identity(
     methods: tuple[SignInMethod, ...] = ("github", "local") if required_signin() else ("github",)
     method_of = {_token_digest(token, method): method for method in methods}
     statement = (
-        select(FactoryUser, UserSession.id, UserSession.token_sha256, *SESSION_END_COLUMNS)
+        select(FactoryUser, UserSession.id, UserSession.token_sha256, UserSession.supervisor_control, *SESSION_END_COLUMNS)
         .join(UserSession, UserSession.user_id == FactoryUser.id)
         .where(UserSession.token_sha256.in_(method_of), FactoryUser.removed_at.is_(None))
     )
@@ -175,7 +179,7 @@ async def resolve_session_identity(
                 UserSession.last_used_at <= touch_cutoff,
             ).values(last_used_at=now)
         )
-    return ResolvedSession(match.FactoryUser, match.id, method)
+    return ResolvedSession(match.FactoryUser, match.id, method, match.supervisor_control)
 
 
 async def resolve_mobile_session_identity(db: AsyncSession, token: str) -> ResolvedSession | None:

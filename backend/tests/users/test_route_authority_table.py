@@ -6,7 +6,6 @@ from app.api.v1.deps import (
     require_mail_session_or_operator,
     require_operator,
     require_operator_for_file_access,
-    require_operator_for_writes,
     require_route_authority,
 )
 from app.api.v1.route_authority import (
@@ -26,7 +25,6 @@ LEGACY_USER_GUARDS = {
     require_mail_session_or_operator,
     require_operator,
     require_operator_for_file_access,
-    require_operator_for_writes,
 }
 
 # The design assigns these factory-level routes to admins explicitly. An admin

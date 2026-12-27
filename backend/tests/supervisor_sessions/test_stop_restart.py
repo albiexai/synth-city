@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from httpx import ASGITransport, AsyncClient
 import pytest
+import pytest_asyncio
 from sqlalchemy import select
 
 from app import database
@@ -22,13 +23,16 @@ from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryAuditEven
 from app.services.agent_bridge import spawn
 from app.services.providers.base import SpawnCommandOptions
 from app.services.supervisor_sessions import service
-from app.services.user_sessions import create_session
+from app.services.user_sessions import USER_SESSION_HEADER, create_session
+from tests.auth_clients import gated_app
 from tests.signin_required import required_signin as required_signin
 from tests.supervisor_sessions.test_launch import _launch, _model_slot, env as env
+from tests.users.test_mobile_sessions import mobile_config as mobile_config
 from tests.users.test_user_sessions import signin_config as signin_config
 
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("required_signin")]
+SESSIONS = "/api/v1/supervisor-sessions"
 
 
 class FakePaneProbe:
@@ -318,6 +322,80 @@ async def test_api_stop_is_owner_only_with_emergency_exception(env, monkeypatch,
     async with env.sessions() as db:
         evidence = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "supervisor_session.stop"))
         assert evidence.sanitized_reason == "break_glass"
+
+
+@pytest_asyncio.fixture
+async def phones(env, mobile_config, monkeypatch):
+    """The real app, the owner's and an admin's consenting phones, and a fake process behind the session service."""
+    runtime = SimpleNamespace(probe=None)
+
+    def with_fakes(call, *names):
+        async def faked(*args, **given):  # a restart calls launch with its own spawner
+            fakes = {"spawner": env.spawner, **{name: getattr(runtime, name) for name in names}}
+            return await call(*args, **{**fakes, **given})
+        return faked
+
+    monkeypatch.setattr(service, "launch", with_fakes(service.launch))
+    monkeypatch.setattr(service, "stop", with_fakes(service.stop, "probe"))
+    monkeypatch.setattr(service, "restart", with_fakes(service.restart, "probe"))
+    async with env.sessions() as db:
+        tokens = [await create_session(db, user, "mobile", None, supervisor_control=True) for user in (1, 2)]
+        await db.commit()
+    with gated_app(env.sessions) as gated:
+        async with AsyncClient(transport=ASGITransport(app=gated), base_url="http://test") as client:
+            yield client, *({USER_SESSION_HEADER: token} for token in tokens), runtime
+
+
+async def _launch_from(phones, env, monkeypatch):
+    client, owner, _, runtime = phones
+    response = await client.post(SESSIONS, headers=owner, json=env.payload.model_dump())
+    assert response.status_code == 201, response.text
+    return await _run_as(runtime, env, monkeypatch, response.json()["id"])
+
+
+async def _run_as(runtime, env, monkeypatch, session_id):
+    async with env.sessions() as db:
+        row = await db.get(SupervisorSession, session_id)
+    assert (row.owner_user_id, row.state) == (1, "running")
+    runtime.probe = _fake_runtime(env, row, monkeypatch)
+    return row
+
+
+async def test_consenting_phone_launches_stops_restarts_its_own(phones, env, monkeypatch):
+    client, owner, _, runtime = phones
+    first = await _launch_from(phones, env, monkeypatch)
+    response = await client.post(f"{SESSIONS}/{first.id}/restart", headers=owner, json={"mode": "plain"})
+    assert response.status_code == 200 and response.json()["id"] != first.id
+    second = await _run_as(runtime, env, monkeypatch, response.json()["id"])
+    response = await client.post(f"{SESSIONS}/{second.id}/stop", headers=owner)
+    assert response.status_code == 200 and response.json()["state"] == "stopped"
+    assert env.spawner.kills == [(first.tmux_session, True), (second.tmux_session, True)]
+
+
+async def test_consenting_phone_cannot_stop_another_users_supervisor(phones, env, monkeypatch):
+    client, _, admin, _ = phones
+    row = await _launch_from(phones, env, monkeypatch)
+    for action, body in (("stop", None), ("restart", {"mode": "plain"})):
+        response = await client.post(f"{SESSIONS}/{row.id}/{action}", headers=admin, json=body)
+        assert (response.status_code, response.json()["detail"]) == (403, "supervisor_session_not_owner")
+    assert not env.spawner.kills
+
+
+async def test_control_with_an_operator_key_is_refused(phones, env, monkeypatch, signin_config):
+    client, _, admin, _ = phones
+    row = await _launch_from(phones, env, monkeypatch)
+    key = {"X-Synth-City-Operator-Token": signin_config.operator_token}
+    async with env.sessions() as db:
+        old = {USER_SESSION_HEADER: await create_session(db, 2, "mobile", None)}
+        await db.commit()
+    for phone in (admin, old):
+        response = await client.post(f"{SESSIONS}/{row.id}/stop", headers={**phone, **key})
+        assert (response.status_code, response.json()["detail"]) == (403, "mixed_credentials")
+    assert not env.spawner.kills
+    async with env.sessions() as db:
+        assert (await db.get(SupervisorSession, row.id)).state == "running"
+    # The key alone keeps its emergency stop.
+    assert (await client.post(f"{SESSIONS}/{row.id}/stop", headers=key)).status_code == 200
 
 
 async def _assert_owner_matching_emergency_restart_denied(env, monkeypatch):

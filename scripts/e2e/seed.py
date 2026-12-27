@@ -131,7 +131,8 @@ def seed_people(s: Seeder) -> None:
     for user_id, session in ((admin_id, ADMIN_SESSION), (member_id, MEMBER_SESSION)):
         s.insert("user_sessions", user_id=user_id, token_sha256=_token_digest(session, "github"), client="browser",
                  created_at=now.isoformat(sep=" "), last_used_at=now.isoformat(sep=" "),
-                 expires_at=(now + timedelta(days=7)).isoformat(sep=" "), sign_in_method="github", remembered=False)
+                 expires_at=(now + timedelta(days=7)).isoformat(sep=" "), sign_in_method="github", remembered=False,
+                 supervisor_control=False)
 
 
 def main() -> int:

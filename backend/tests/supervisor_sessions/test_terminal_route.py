@@ -445,4 +445,24 @@ async def test_ticket_role_and_mobile_limits(env, terminal_client):
     identity = {USER_SESSION_HEADER: mobile}
     issue(client, identity)
     response = client.get(path, params={"purpose": "type"}, headers=identity)
-    assert response.status_code == 403 and response.json() == {"detail": "read_only_session"}
+    assert response.status_code == 403 and response.json() == {"detail": "supervisor_control_required"}
+
+
+async def test_type_ticket_needs_control(env, terminal_client):
+    client, hub = terminal_client
+    async with env.sessions() as db:
+        phones = {user: {USER_SESSION_HEADER: await create_session(db, user, "mobile", None, supervisor_control=True)}
+                  for user in (OWNER, ADMIN)}
+        await db.commit()
+    with connect(client, issue(client, phones[OWNER], "type"), "type") as socket:
+        assert socket.receive_bytes() == b"fixture snapshot"
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        socket.send_bytes(b"fixture input")
+        assert socket.receive_json() == {"type": "fixture_written"}
+    assert hub.writes == [("text", "fixture input")]
+    for identity, detail in (
+        (phones[ADMIN], "supervisor_terminal_not_allowed"),  # control reaches only the owner's own Supervisor
+        ({**phones[OWNER], "X-Synth-City-Operator-Token": env.signin.operator_token}, "mixed_credentials"),
+    ):
+        response = client.get(f"{PATH}/1/terminal-ticket", params={"purpose": "type"}, headers=identity)
+        assert response.status_code == 403 and response.json() == {"detail": detail}
