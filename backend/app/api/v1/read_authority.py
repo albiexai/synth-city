@@ -190,6 +190,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/config/settings/{scope}",
         "/context/active",
         "/context/{project_folder}/{session_id}",
+        "/conversation/activity",
         "/external/agent-mail/actors",
         "/external/agent-mail/actors/unowned-supervisors",
         "/factory/context-keys",
