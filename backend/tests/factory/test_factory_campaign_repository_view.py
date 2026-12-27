@@ -1,17 +1,13 @@
 """#1254 part 1: the per-repository snapshot read behind the campaign page's repository picker."""
 import asyncio
-from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
 from sqlalchemy import func, select
 
 from tests.agent_teams.first_snapshot import freeze_snapshot
 from app.api.v1 import factory as factory_api
-from app.database import get_db
-from app.main import app
 from app.models.database import (
     AgentTeamLaunch, Campaign, CampaignSnapshot, FactoryContextKey, GithubRequiredCheckWatch, GithubWorkItem,
 )
@@ -23,6 +19,7 @@ from tests.agent_teams.test_campaign_snapshot import (  # noqa: F401  (the two-r
     AS_OF, SYSTEM, T0, _campaign, _ci_campaign, _ci_run, _client, _record_merge_fixture,
 )
 from tests.agent_teams.test_retro_attempt_collector import _dispatch
+from tests.factory.test_factory_campaign_bottlenecks import member_reading
 from tests.factory.test_factory_campaign_health import _snapshot, client, fresh_cache  # noqa: F401  (fixtures and helper)
 
 pytestmark = pytest.mark.asyncio
@@ -42,20 +39,6 @@ def github(monkeypatch):
 def _counts(data):
     by_name = {m["name"]: m for m in data["snapshot"]["metrics"]}
     return tuple(by_name[name]["value"] for name in ("issues_in_scope", "merged", "closed_without_delivery"))
-
-
-@asynccontextmanager
-async def _client_for(session):
-    """An HTTP client of its own on ``session``, as the ``client`` fixture gives each test."""
-    async def use_session():
-        yield session
-
-    app.dependency_overrides[get_db] = use_session
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            yield client
-    finally:
-        app.dependency_overrides.pop(get_db, None)
 
 
 async def _read(client, campaign, repository=None):
@@ -494,7 +477,7 @@ async def test_a_frozen_list_with_a_malformed_repository_name_never_refuses_a_na
         async with fresh_world(tmp_path, f"v{n}") as (db, world):
             with monkeypatch.context() as mp:
                 mp.setattr(factory_api, "github_client", _client())
-                async with _client_for(db) as client:
+                async with member_reading(db) as client:
                     try:
                         await case(db, world, client, name)
                     except Exception as error:  # any failure, including a 404 read whose body has no "source"

@@ -157,7 +157,7 @@ With sign-in on, Synth City refuses a request that has no valid session, comes f
 
 - **Cause:** A work item ended abnormally or a pane exited while holding a dispatch workspace lease (the automatic stale-lease backstop `GITHUB_STALE_LEASE_BACKSTOP_SECONDS` defaults to 6 hours).
 - **Fix:**
-  - Inspect the workspace under **Repositories → `<scope>`** (with sign-in off, workspace status and release actions require the Director key; with sign-in on, workspace status requires an admin and release requires a Director of the scope's team, or the emergency key).
+  - Inspect the workspace under **Repositories → `<scope>`** (with sign-in off, workspace status and release actions require the Director key; with sign-in on, an admin or the emergency key reads the full workspace status, an active Director of the scope's team reads a limited view without workspace paths, and release requires a Director of the scope's team, or the emergency key).
   - Operator release: `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release` (send `{"force": true, "expected_leased_at": "...", "reason": "..."}` using `expected_leased_at` from the workspace record and `X-Synth-City-Operator-Token`, or with sign-in on a Team Director's session).
   - Leader recovery release: `POST /api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace` (from the current Leader's session).
 

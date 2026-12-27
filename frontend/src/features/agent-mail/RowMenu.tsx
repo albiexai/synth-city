@@ -77,7 +77,7 @@ export function RowMenu({ label, items, children, className = 'p-1.5' }: { label
                 setOpen(false)
                 item.onSelect()
               }}
-              className="block w-full rounded px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-hidden disabled:opacity-50 aria-disabled:opacity-50"
+              className={`block w-full rounded px-2 py-1.5 text-left text-sm focus-visible:bg-accent focus-visible:outline-hidden disabled:opacity-50 aria-disabled:opacity-50 ${item.reason ? 'cursor-not-allowed' : 'hover:bg-accent'}`}
             >
               {item.label}
             </button>

@@ -283,14 +283,14 @@ async def test_start_refuses_future_times_invalid_selectors_and_open_campaigns(c
     assert (await client.get(_path(team))).status_code == 409
 
 
-async def test_concurrent_starts_create_one_campaign(client, db, maker, team, monkeypatch):
+async def test_concurrent_starts_create_one_campaign(client, db, maker, team):
     await _finish_previous(db, team)
 
     async def separate_db():
         async with maker() as session:
             yield session
 
-    monkeypatch.setitem(app.dependency_overrides, get_db, separate_db)
+    app.dependency_overrides[get_db] = separate_db  # The client fixture removes it. monkeypatch would put an old one back.
     create = _path(team).removesuffix("/start")
     responses = await asyncio.gather(*(client.post(create, json={"selector": "label:next", "confirm": "START"})
                                        for _ in range(2)))
