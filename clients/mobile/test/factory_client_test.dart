@@ -203,8 +203,82 @@ void _supervisorChanges() {
   }
 }
 
+/// A real local server, so the transport reads the answer.
+Future<(HttpServer, Uri, FactoryClient)> _local(
+  void Function(HttpRequest request) answer,
+) async {
+  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  addTearDown(() => server.close(force: true));
+  server.listen(answer);
+  final client = FactoryClient(
+    credentialSource: (at) => PhoneSession(at, 'fake-phone-session'),
+  );
+  addTearDown(client.close);
+  return (server, Uri.parse('http://127.0.0.1:${server.port}'), client);
+}
+
+void _transportFaults() {
+  test('a 409 on a session read asks for sign-in', () async {
+    var padding = '';
+    final (_, at, client) = await _local((request) async {
+      request.response
+        ..statusCode = HttpStatus.conflict
+        ..write(
+          '{"detail":"supervisor_sessions_require_signin","pad":"$padding"}',
+        );
+      await request.response.close();
+    });
+    final reads = [
+      () => client.supervisorSessions(at),
+      () => client.supervisorSession(at, 7),
+      () => client.supervisorTicket(at, 7, purpose: SupervisorPurpose.watch),
+    ];
+    for (final read in reads) {
+      await expectLater(read(), throwsA(isA<SupervisorNeedsSignIn>()));
+    }
+    padding = 'x' * 9000;
+    for (final read in reads) {
+      await expectLater(
+        read(),
+        throwsA(
+          allOf(
+            isA<FactoryReadException>(),
+            isNot(isA<SupervisorNeedsSignIn>()),
+          ),
+        ),
+      );
+    }
+  });
+
+  test('closing while bodies arrive ends each request', () async {
+    final started = <Future<void>>[];
+    final (_, at, client) = await _local((request) {
+      request.response
+        ..contentLength = 100
+        ..write('[');
+      started.add(request.response.flush());
+    });
+    final reads = [
+      for (var i = 0; i < 3; i++)
+        expectLater(
+          client.supervisorSessions(at),
+          throwsA(isA<FactoryReadException>()),
+        ),
+    ];
+    while (started.length < 3) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await Future.wait(started);
+    // Let the client read the headers and start on each body.
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    client.close();
+    await Future.wait(reads).timeout(const Duration(seconds: 3));
+  });
+}
+
 void main() {
   _supervisorChanges();
+  _transportFaults();
   final origin = Uri.parse('https://factory.example:8443');
   final endpoint = origin.resolve('/api/v1/factory/overview');
   const marker = 'synthetic-test-value';
