@@ -35,6 +35,7 @@ pytestmark = pytest.mark.invariant
 BACKEND = Path(__file__).resolve().parents[1]
 PYTHONPATH = os.pathsep.join(filter(None, (str(BACKEND), os.environ.get("PYTHONPATH"))))
 ON = "SIGNIN_REQUIRED=true\n"
+OLD_VALUE = "synthetic-value-of-an-old-setting"
 START_FIRST = "Start the controller of this version first"
 LINK = re.compile(r"^http://localhost:(\d+)/sign-in#code=([A-Za-z0-9_-]{32})$", re.M)
 START = """
@@ -173,13 +174,16 @@ def printed_code(result):
 @pytest.mark.parametrize(("extra", "args", "port"), [
     ("", (), str(settings.port)), ("PORT=8123\n", (), "8123"), ("PORT=8123\n", ("--port", "5173"), "5173"),
     # An old line in .env, and no GitHub setting.
-    ("SIGNIN_REQUIRED=false\n", (), str(settings.port)),
+    ("SIGNIN_REQUIRED=false\n", (), str(settings.port)), (f"SIGNIN_REQUIRED={OLD_VALUE}\n", (), str(settings.port)),
 ])
 async def test_the_printed_code_signs_in_the_first_admin(factory, maker, extra, args, port):
     # DEBUG logs every SQL statement: the code must not be in that log either.
     factory.configure(f"DEBUG=true\n{extra}")
-    shown_port, code = printed_code(factory.run(*args))
+    result = factory.run(*args)
+    shown_port, code = printed_code(result)
     assert shown_port == port
+    old_value_shown = OLD_VALUE in result[1] + result[2]
+    assert not old_value_shown
     async with maker() as db:
         _, user = await local_signin.redeem_local_code(db, code, "browser", False, "fixture")
     assert user.is_bootstrap
