@@ -446,7 +446,7 @@ async def test_the_loader_applies_the_gates_to_the_stored_facts(factory_store, c
 
 
 @pytest.mark.asyncio
-async def test_the_work_page_names_the_owner_for_the_2125_shape(factory_client, factory_store):
+async def test_the_work_page_names_the_owner_for_the_2125_shape(member_client, factory_store):
     async with factory_store.maker() as db:
         world = await _world(factory_store, db)
         world.item.updated_at = NOW
@@ -454,7 +454,7 @@ async def test_the_work_page_names_the_owner_for_the_2125_shape(factory_client, 
         db.add(_review(world, "changes_required"))
         await db.commit()
         item_id = world.item.id
-    response = await factory_client.get(f"/api/v1/factory/work-items/{item_id}")
+    response = await member_client.get(f"/api/v1/factory/work-items/{item_id}")
     assert response.status_code == 200, response.text
     waiting = response.json()["work_item"]["waiting"]
     assert (waiting["actor"], waiting["reason_code"]) == ("owner", "changes_requested")
@@ -462,19 +462,19 @@ async def test_the_work_page_names_the_owner_for_the_2125_shape(factory_client, 
 
 
 @pytest.mark.asyncio
-async def test_the_work_page_names_the_bound_verifier(factory_client, factory_store):
+async def test_the_work_page_names_the_bound_verifier(member_client, factory_store):
     async with factory_store.maker() as db:
         world = await _world(factory_store, db)
         world.watch.observed_at = projection.utc_now().replace(tzinfo=None)
         await db.commit()
         item_id = world.item.id
-    waiting = (await factory_client.get(f"/api/v1/factory/work-items/{item_id}")).json()["work_item"]["waiting"]
+    waiting = (await member_client.get(f"/api/v1/factory/work-items/{item_id}")).json()["work_item"]["waiting"]
     assert (waiting["actor"], waiting["reason_code"], waiting["name"]) == ("verifier", "verifier_acceptance_missing", "Verifier 1")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_security", [False, True])
-async def test_work_views_list_only_the_active_review_facts_of_the_current_head(factory_client, factory_store, with_security):
+async def test_work_views_list_only_the_active_review_facts_of_the_current_head(member_client, factory_store, with_security):
     async with factory_store.maker() as db:
         world = await _world(factory_store, db)
         world.watch.observed_at = projection.utc_now().replace(tzinfo=None)
@@ -494,8 +494,8 @@ async def test_work_views_list_only_the_active_review_facts_of_the_current_head(
                              "reviewer_name": "Verifier 2", "verdict": "accepted"})
         item_id, number = world.item.id, world.item.issue_number
         await db.commit()
-    detail = await factory_client.get(f"/api/v1/factory/work-items/{item_id}")
-    listing = await factory_client.get(f"/api/v1/factory/work-items?issue_number={number}")
+    detail = await member_client.get(f"/api/v1/factory/work-items/{item_id}")
+    listing = await member_client.get(f"/api/v1/factory/work-items?issue_number={number}")
     assert detail.status_code == listing.status_code == 200
     work = detail.json()["work_item"]
     row = next(projection for projection in listing.json()["items"] if projection["item"]["id"] == item_id)
@@ -505,7 +505,7 @@ async def test_work_views_list_only_the_active_review_facts_of_the_current_head(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("security_last", [True, False], ids=["security-last", "general-last"])
-async def test_work_waiting_uses_the_latest_verdict_across_review_kinds(factory_client, factory_store, security_last):
+async def test_work_waiting_uses_the_latest_verdict_across_review_kinds(member_client, factory_store, security_last):
     async with factory_store.maker() as db:
         world = await _world(factory_store, db)
         world.watch.observed_at = projection.utc_now().replace(tzinfo=None)
@@ -515,7 +515,7 @@ async def test_work_waiting_uses_the_latest_verdict_across_review_kinds(factory_
         item_id = world.item.id
         await db.commit()
 
-    response = await factory_client.get(f"/api/v1/factory/work-items/{item_id}")
+    response = await member_client.get(f"/api/v1/factory/work-items/{item_id}")
     assert response.status_code == 200
     work = response.json()["work_item"]
     assert len(work["review_facts"]) == 2
@@ -528,7 +528,7 @@ async def test_work_waiting_uses_the_latest_verdict_across_review_kinds(factory_
 @pytest.mark.parametrize("checks", [
     [GREEN[0], {**GREEN[1], "result": ["success"]}], {"backend": "success"}, "success", [GREEN[0], {"name": ["e2e"], "app_slug": 1, "result": None}],
 ], ids=["a result that is an array", "checks that are an object", "checks that are a string", "a row with values of the wrong types"])
-async def test_malformed_stored_checks_never_make_the_work_item_unavailable(factory_client, factory_store, checks):
+async def test_malformed_stored_checks_never_make_the_work_item_unavailable(member_client, factory_store, checks):
     async with factory_store.maker() as db:
         world = await _world(factory_store, db)
         world.watch.observed_at = projection.utc_now().replace(tzinfo=None)
@@ -536,9 +536,9 @@ async def test_malformed_stored_checks_never_make_the_work_item_unavailable(fact
         await db.commit()
         item_id = world.item.id
     for path in (f"/api/v1/factory/work-items/{item_id}", "/api/v1/factory/work-items?category=active"):
-        response = await factory_client.get(path)
+        response = await member_client.get(path)
         assert response.status_code == 200, (path, response.text)
-    waiting = (await factory_client.get(f"/api/v1/factory/work-items/{item_id}")).json()["work_item"]["waiting"]
+    waiting = (await member_client.get(f"/api/v1/factory/work-items/{item_id}")).json()["work_item"]["waiting"]
     assert waiting["actor"] == "unknown" and waiting["reason_code"] in {"checks_incomplete", "checks_not_observed"}
 
 
