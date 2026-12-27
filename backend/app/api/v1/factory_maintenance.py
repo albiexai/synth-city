@@ -28,7 +28,7 @@ from app.services.maintenance_operations import digest
 from app.services.principal import Principal
 from app.services.supervisor_caller import resolve_supervisor_caller
 from app.services.team_directors_service import serialize_policy_write
-from app.services.user_sessions import USER_SESSION_HEADER, resolve_session_identity, signin_enabled
+from app.services.user_sessions import USER_SESSION_HEADER, resolve_session_identity
 from typing import Literal
 
 router = APIRouter()
@@ -84,7 +84,7 @@ async def check_recovery_caller(
     await db.scalar(select(UserSession.id).where(UserSession.id == principal.session_id).with_for_update())
     token = request.headers.get(USER_SESSION_HEADER, "")
     identity = await resolve_session_identity(db, token, datetime.now(timezone.utc), touch=False)
-    if not signin_enabled() or identity is None:
+    if identity is None:
         raise HTTPException(401, detail="user_session_invalid")
     user = identity.user
     await db.refresh(user, attribute_names=["role"])

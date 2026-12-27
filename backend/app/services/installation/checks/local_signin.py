@@ -49,7 +49,7 @@ async def _read_status(url: str) -> dict | None:
 
 async def _local_not_public(ctx: CheckContext) -> Reading | list[Reading]:
     address = public_https_url(ctx.settings.synth_city_public_url)
-    if not ctx.settings.signin_required or address is None:
+    if address is None:
         return []
     instance_id = await read_database(ctx, read_factory_instance_id)
     if instance_id is None:
