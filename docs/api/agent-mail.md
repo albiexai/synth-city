@@ -270,6 +270,8 @@ With sign-in on, a tab actor follows the current authority of its recorded user.
 
 The bound Supervisor of a team uses `supervisor-checkin` and `supervisor-inbox`. A check-in has `preset_id`, `next_check_at` (a future time, at most 24 hours ahead) and an optional `note`. It returns the supervisor observation of the team. The inbox returns up to `limit` messages (default 50) for the bound actor, with lease values redacted. Any other actor gets 403 `supervisor_actor_not_bound`. A changed binding returns 409 `supervisor_binding_changed`, and another refused check-in returns 400 with its code. See [Teams](/features/agent-teams) for the binding.
 
+A Supervisor that the factory started answers its owner's chat with the tool `synth_city_reply_to_owner`, which calls `POST /api/v1/conversation/replies`. Only its own terminal can call the route; every other credential gets 403. The arguments are `body`, `kind` (`progress`, `final`, `unprompted` or `confirmation_request`), `idempotency_key`, and `reference`, the message that it answers. `action` and `target` belong to `confirmation_request`, which answers 409 `conversation_confirmation_off` while confirmation by chat is off. The route chooses the chat. The answer has `reply_reference`, `state` (`queued`, `sent` or `failed`), `parts_sent`, `parts_total` and `failure`. The same key with the same arguments never sends twice and reads the state again. With other arguments it is refused with 409 `conversation_key_reused`.
+
 External broadcasts require `audience_type` and `audience_id`. Supported scoped audiences are `team_preset` (preset ID), `repository` (the `repo_id` from the members response), and `work_item` (GitHub work-item ID). For example:
 
 ```json

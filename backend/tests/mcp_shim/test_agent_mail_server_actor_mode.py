@@ -40,7 +40,7 @@ def test_actor_send_uses_pane_identity_and_no_token(actor_transport):
     }
 
 
-@pytest.mark.parametrize("prefix", ["agent-mail", "agent-teams", "external/agent-mail"])
+@pytest.mark.parametrize("prefix", ["agent-mail", "agent-teams", "conversation", "external/agent-mail"])
 def test_actor_transport_limits_credentials_to_pane_header(actor_transport, prefix):
     shim._synth_city_request("GET", prefix, "/example", headers={"authorization": "fixture-ignored"})
     assert actor_transport[0][2]["headers"] == {"X-Synth-City-Supervisor-Session": "17"}
@@ -55,6 +55,31 @@ def test_actor_checkin_uses_the_same_credential_free_transport(actor_transport):
     assert shim.synth_city_supervisor_checkin(3, "2026-12-15T21:00:00Z")["ok"]
     assert actor_transport[0][1].endswith("/external/agent-mail/supervisor-checkin")
     assert actor_transport[0][2]["headers"] == {"X-Synth-City-Supervisor-Session": "17"}
+
+
+def test_reply_to_owner_sends_every_argument_by_pane_identity(actor_transport):
+    fields = {"body": "Done.", "kind": "confirmation_request", "idempotency_key": "synthetic-key",
+              "reference": "ABCDEF", "action": "publish", "target": "v1"}
+    assert shim.synth_city_reply_to_owner(**fields)["ok"]
+    [(method, url, options)] = actor_transport
+    assert (method, options["json"]) == ("POST", fields) and url.endswith("/api/v1/conversation/replies")
+    assert options["headers"] == {"X-Synth-City-Supervisor-Session": "17"}
+
+
+def test_reply_with_an_unknown_outcome_can_be_repeated(actor_transport, monkeypatch):
+    def lost(*_args, **_kwargs):
+        raise httpx.ReadTimeout("fixture")
+
+    monkeypatch.setattr(shim.httpx, "request", lost)
+    result = shim.synth_city_reply_to_owner("Done.", "unprompted", "synthetic-key")
+    assert result["outcome"] == "unknown" and "same idempotency_key" in result["suggestion"]
+
+
+def test_tool_is_refused_outside_a_supervisor_pane(actor_transport, monkeypatch):
+    monkeypatch.setattr(shim, "_SUPERVISOR_SESSION", None)
+    assert shim.synth_city_reply_to_owner("Done.", "unprompted", "synthetic-key") == {
+        "ok": False, "error": {"code": "supervisor_session_required"}}
+    assert actor_transport == []
 
 
 def test_actor_mail_direct_transport_ignores_environment(actor_transport):
