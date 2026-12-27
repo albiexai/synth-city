@@ -9,6 +9,8 @@ import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/read_components.dart';
 import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
+import 'package:synth_mobile/supervisor_card.dart' show PhoneControl;
+import 'package:synth_mobile/supervisor_launch.dart' show SupervisorLaunchButton;
 import 'package:synth_mobile/terminal_screen.dart';
 import 'package:synth_mobile/teams_screen.dart';
 
@@ -131,10 +133,14 @@ Future<void> _open(
   VoidCallback? onAuth,
   double textScale = 1,
   ThemeData? theme,
+  bool control = false,
 }) async {
   final client = FactoryClient(transport: wire, now: t.binding.clock.now);
+  Widget phone(Widget app) => control
+      ? PhoneControl(allowed: true, signInAgain: () {}, child: app)
+      : app;
   await t.pumpWidget(
-    MaterialApp(
+    phone(MaterialApp(
       theme: theme,
       builder: (context, child) => MediaQuery(
         data: MediaQuery.of(
@@ -163,7 +169,7 @@ Future<void> _open(
           ),
         ),
       ),
-    ),
+    )),
   );
   await t.tap(find.text('Open roster'));
   await t.pump();
@@ -423,6 +429,14 @@ void main() {
     expect(find.text(stale), findsOneWidget);
     expect(find.text('Check-in: Healthy'), findsOneWidget);
     expect(wire.visits.map((u) => u.path), [_path, '$_path/1/summary', '$_path/1']);
+  });
+
+  testWidgets('a team page offers to launch a Supervisor for its team', (t) async {
+    final wire = _Wire()..replies.addAll([_roster, _summary(2, _observation())]);
+    await _open(t, wire, control: true);
+    await _detail(t, 2);
+    expect(t.widget<SupervisorLaunchButton>(find.byType(SupervisorLaunchButton)).teamId, 2);
+    expect(find.text('Launch Supervisor'), findsOneWidget);
   });
 
   testWidgets('one selected summary drives the campaign headline and Supervisor', (t) async {

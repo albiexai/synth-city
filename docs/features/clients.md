@@ -109,6 +109,13 @@ The bottom navigation bar switches between four read-only tabs while preserving 
 
 **Read-only live terminal viewer:** From **Teams → Team members** or an assigned work item's details, tap **Watch terminal** to open a read-only `80×24` terminal stream (landscape full-screen supported, toolbar text-size zoom with horizontal/vertical panning and **Fit terminal to width**, never resizes the agent's terminal or sends input). Leaving the screen or backgrounding the app disconnects the stream.
 
+**Your Supervisor:** With a 4.7 factory and a sign-in that allows control, a team page offers **Launch Supervisor**, **Stop Supervisor** and **Restart Supervisor**.
+
+- The launch form lists only teams that you direct. You choose the repository, harness, model, effort and permission mode. The phone never offers **Full access**: use the web app for it.
+- The form says what the phone knows about the team's Supervisor. **Launch** is off while your Supervisor of that team runs, and for a team with another person's Supervisor.
+- If no clear answer comes, the form says so and offers **Check again**. It does not send the launch a second time by itself.
+- If the factory refuses a restart and a new launch can solve that, the form opens filled in, with the reason.
+
 ### Security and transport behavior (`clients/mobile`)
 
 - **Cleartext policy:** Release builds forbid all cleartext HTTP (`cleartextTrafficPermitted="false"`). Debug builds allow cleartext HTTP **only** for `127.0.0.1` (`android/app/src/debug/res/xml/network_security_config.xml`); any other host requires HTTPS with a trusted certificate.
