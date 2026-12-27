@@ -36,9 +36,17 @@ export interface TerminalControl {
 interface TicketedTerminal {
   fetchTicket: () => Promise<{ token: string }>
   url: string
+  /** The pane keeps its own size. The terminal takes it from `size` frames and never fits itself to its box (#3385). */
   noResize: boolean
   onControl: (message: TerminalControl) => void
   onClose: (code: number, reason: string) => void
+}
+
+// tmux allows no window larger than this.
+const MAX_PANE_SIDE = 10_000
+
+function isPaneSide(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_PANE_SIDE
 }
 
 function isLeaderPrefix(event: KeyboardEvent): boolean {
@@ -205,7 +213,7 @@ export function useTerminal(
       // WebGL not available, canvas fallback is fine
     }
 
-    fitAddon.fit()
+    if (!ticketedRef.current?.noResize) fitAddon.fit()
     termRef.current = term
     fitAddonRef.current = fitAddon
   }, [armLeader, containerRef, disarmLeader, emitLeaderPrefix])
@@ -233,10 +241,10 @@ export function useTerminal(
     ws.onopen = () => {
       if (wsRef.current !== ws) return
       setConnected(true)
+      if (ticketed?.noResize) return
       requestAnimationFrame(() => {
         if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return
         fitAddonRef.current?.fit()
-        if (ticketed?.noResize) return
         const dims = fitAddonRef.current?.proposeDimensions()
         if (dims) {
           ws.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows: dims.rows }))
@@ -261,6 +269,9 @@ export function useTerminal(
       if (ticketed && typeof msg?.type === 'string') {
         if (msg.type === 'closed' && typeof msg.code === 'number') {
           remoteClose = { code: msg.code, reason: typeof msg.reason === 'string' ? msg.reason : '' }
+        }
+        if (msg.type === 'size' && ticketed.noResize && isPaneSide(msg.cols) && isPaneSide(msg.rows)) {
+          term.resize(msg.cols, msg.rows)
         }
         if (msg.type === 'mode' && typeof msg.readOnly === 'boolean') {
           setSocketReadOnly(msg.readOnly || canInteract.current?.() === false)
@@ -389,11 +400,11 @@ export function useTerminal(
     const observer = new ResizeObserver(() => {
       if (rafId) cancelAnimationFrame(rafId)
       rafId = requestAnimationFrame(() => {
-        if (!fitAddonRef.current) return
+        if (!fitAddonRef.current || ticketedRef.current?.noResize) return
         fitAddonRef.current.fit()
         // Sync new dimensions to backend
         const dims = fitAddonRef.current.proposeDimensions()
-        if (dims && !ticketedRef.current?.noResize && wsRef.current?.readyState === WebSocket.OPEN) {
+        if (dims && wsRef.current?.readyState === WebSocket.OPEN) {
           wsRef.current.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows: dims.rows }))
         }
       })
