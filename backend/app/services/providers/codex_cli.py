@@ -119,7 +119,13 @@ class CodexCliProvider(AgentProvider):
             command.append("--search")
         if options.no_alt_screen:
             command.append("--no-alt-screen")
-        if options.dangerously_bypass_approvals_and_sandbox:
+        if options.unattended is not None:
+            command += [
+                "--ask-for-approval", "never", "--sandbox", "workspace-write",
+                "--config", "sandbox_workspace_write.network_access=true",
+                "--config", "sandbox_workspace_write.writable_roots=[]",
+            ]
+        elif options.dangerously_bypass_approvals_and_sandbox:
             command.append("--dangerously-bypass-approvals-and-sandbox")
 
         if options.mode in {"resume", "fork"}:

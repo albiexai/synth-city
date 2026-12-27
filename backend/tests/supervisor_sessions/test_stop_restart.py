@@ -23,6 +23,7 @@ from app.database import get_db
 from app.main import app
 from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, OperationsFinding, SupervisorSession, TeamDirector
 from app.services.agent_bridge import spawn
+from app.services.providers import get_provider
 from app.services.providers.base import SpawnCommandOptions
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
@@ -278,9 +279,10 @@ async def test_resume_only_for_exact_recorded_session(env, monkeypatch, provider
         records.claude_session_exists.assert_not_called()
 
 
-@pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
-async def test_verified_resume_reaches_real_launcher_with_exact_argv(env, monkeypatch, provider):
-    row = await _launch(env, payload=env.payload.model_copy(update={"provider": provider}))
+async def _resumed_command(env, monkeypatch, provider, mode="ask"):
+    """Launch, then resume through the real launcher. Returns the command that reaches tmux, and the session id."""
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,unattended,full_access")
+    row = await _launch(env, payload=env.payload.model_copy(update={"provider": provider, "permission_mode": mode}))
     probe = _fake_runtime(env, row, monkeypatch)
     session_id = row.harness_session_id or str(uuid4())
     records = Mock(spec=service.HarnessRecords)
@@ -299,12 +301,31 @@ async def test_verified_resume_reaches_real_launcher_with_exact_argv(env, monkey
     run.assert_called_once()
     argv = run.call_args.args[0]
     assert argv[:3] == ["tmux", "--supervisor-server", "new-session"]
-    command = shlex.split(argv[-1])
+    return shlex.split(argv[-1]), session_id
+
+
+@pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+async def test_verified_resume_reaches_real_launcher_with_exact_argv(env, monkeypatch, provider):
+    command, session_id = await _resumed_command(env, monkeypatch, provider)
     expected = ["claude", "--resume", session_id] if provider == "claude-code" else [
         "codex", "--config", 'mcp_servers.albiex-synth-city-mail.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]',
         "--cd", str(env.path), "resume", session_id,
     ]
     assert command == expected
+
+
+@pytest.mark.parametrize("mode", ["unattended", "full_access"])
+@pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+async def test_resume_keeps_the_mode_options(env, monkeypatch, provider, mode):
+    command, session_id = await _resumed_command(env, monkeypatch, provider, mode)
+    first = get_provider(provider).build_spawn_command(env.spawner.calls[0][1])
+    if provider == "claude-code":
+        # The first launch names a new session; a resume names the same one. Everything after it is equal.
+        assert first[:3] == ["claude", "--session-id", session_id] and len(first) > 3
+        assert command == ["claude", "--resume", session_id, *first[3:]]
+    else:
+        assert first[:3] == ["codex", "--cd", str(env.path)] and len(first) > 3
+        assert command[3:] == [*first[1:], "resume", session_id]
 
 
 @pytest.mark.parametrize("mode,session_id,use_last", [

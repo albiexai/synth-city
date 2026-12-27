@@ -504,6 +504,11 @@ async def _check_create_slot_rejects_unknown_launch_option(db, tmp_path):
     assert "Unsupported launch_options for codex-cli" in str(exc_info.value)
     assert "reasoning_efort" in str(exc_info.value)
 
+    # The limits of an unattended Supervisor are never an option of a team slot, not even of a stored one.
+    slot = AgentTeamSlot(provider="codex-cli", repo_path=str(repo), launch_options={"unattended": True, "model": "gpt-6"})
+    options = agent_team_service._spawn_options_for_slot(slot, prompt=None)
+    assert options.model == "gpt-6" and options.unattended is None
+
 
 async def _check_create_slot_rejects_provider_launch_mode_mismatch(db, tmp_path):
     repo = tmp_path / "repo"
