@@ -234,6 +234,7 @@
   "GET /api/v1/context/active": "read=admin",
   "GET /api/v1/context/{project_folder}/{session_id}": "read=admin",
   "POST /api/v1/conversation/link-codes": "any_user",
+  "GET /api/v1/conversation/activity": "read=admin",
   "GET /api/v1/conversation/channels": "read=user",
   "GET /api/v1/conversation/links": "read=user",
   "DELETE /api/v1/conversation/links/{link_id}": "any_user",

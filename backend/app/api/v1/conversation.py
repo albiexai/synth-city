@@ -3,7 +3,7 @@ import json
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,7 +12,7 @@ from app.api.v1.deps import route_principal
 from app.api.v1.read_authority import read_identity
 from app.config import settings, slack_set_up
 from app.database import get_db
-from app.models.database import AgentTeamPreset, ConversationLink
+from app.models.database import AgentTeamPreset, ConversationLink, ConversationMessage
 from app.models.factory_schemas import Timestamp
 from app.services.conversation import channels, links
 from app.services.conversation.authority import DeliveryTarget, resolve_link
@@ -24,6 +24,7 @@ from app.services.team_directors_service import UserPolicyError, serialize_for_c
 _NO_STORE = {"Cache-Control": "no-store"}
 _BODY_MAX_BYTES = 1024
 _MAX_ID = 2**31 - 1
+_ACTIVITY_PAGE = 50
 _STATUS = {"conversation_link_missing": 404, "conversation_code_limit": 429}  # every other LinkError is a 409
 
 
@@ -51,6 +52,17 @@ class LinkRead(BaseModel):
     serves_team: bool
     # Only for a member, who sees no links but their own. Left out for an admin.
     chat_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class ActivityRead(BaseModel):
+    """That a message was sent, and when. Never add its text, its reference, its chat id or its length."""
+
+    owner_user_id: int
+    channel: str
+    direction: str
+    kind: str
+    state: str
+    created_at: Timestamp
 
 
 class LinkCodeRead(BaseModel):
@@ -142,6 +154,17 @@ async def list_links(request: Request, db: Database) -> list[LinkRead]:
         query = query.where(ConversationLink.owner_user_id == identity.user_id)
     now = datetime.utcnow()
     return [await _read(db, link, now, admin=admin) for link in (await db.scalars(query)).all()]
+
+
+@router.get("/activity")
+async def list_activity(db: Database, page: Annotated[int, Query(ge=1, le=_MAX_ID)] = 1) -> list[ActivityRead]:
+    """Everyone's messages of the last 30 days, the newest first. For admins."""
+    message, link = ConversationMessage, ConversationLink
+    rows = await db.execute(
+        select(link.owner_user_id, message.channel, message.direction, message.kind, message.state, message.created_at)
+        .join(link, link.id == message.link_id).order_by(message.created_at.desc(), message.id.desc())
+        .offset((page - 1) * _ACTIVITY_PAGE).limit(_ACTIVITY_PAGE))
+    return [ActivityRead(**row._mapping) for row in rows]
 
 
 @router.post("/link-codes", status_code=201)
