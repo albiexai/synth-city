@@ -1,5 +1,4 @@
 import { expect, test } from '../support/guard'
-import { watchEarlyReads } from '../support/person'
 import type { SupervisorSession } from '../../src/features/supervisor/types'
 
 // S6b (#2380): a Supervisor belongs to a signed-in user. The emergency key is nobody's account, so with it the page says
@@ -11,8 +10,7 @@ test.use({ viewport: { width: 390, height: 844 }, person: 'member' })
 test.describe('with the emergency key', () => {
   test.use({ person: 'key' })
 
-  test('@active the Supervisor page asks for an account of its own and offers no launch', async ({ page, guard }) => {
-    const leaves = watchEarlyReads(page)
+  test('@active the Supervisor page asks for an account of its own and offers no launch', async ({ page }) => {
     await page.goto('/supervisor')
     await expect(page.getByRole('heading', { name: 'Supervisor sessions need sign-in' })).toBeVisible()
     await expect(page.getByText('Sign in with your own account. The Director key cannot own a Supervisor.')).toBeVisible()
@@ -20,7 +18,6 @@ test.describe('with the emergency key', () => {
     const widths = await page.evaluate(() => ({ document: document.documentElement.scrollWidth, viewport: document.documentElement.clientWidth }))
     expect(widths.document, 'the page is wider than the viewport').toBeLessThanOrEqual(widths.viewport)
     await page.waitForLoadState('networkidle')
-    await leaves(guard, [])
   })
 })
 

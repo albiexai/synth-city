@@ -1,6 +1,6 @@
 """Application configuration using pydantic-settings."""
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.agent_config_settings import AgentConfigSettings, load_agent_config_settings
@@ -12,6 +12,13 @@ BUILT_IN_SESSION_LIMITS = {"user_session_max_hours": 168, "user_session_idle_min
 # Settings of an older version that nothing reads now. They stay fields, because an unknown line in .env stops the
 # controller. Each is a string or None, so that any value is accepted. Do not delete one before v4.8.
 RETIRED_SETTINGS = ("signin_required", "mail_capability_tokens_required")
+# The modes an admin can allow. "unattended" is known, but no harness can run with it yet.
+ALLOWABLE_PERMISSION_MODES = ("ask", "full_access")
+
+
+def listed_permission_modes(value: str) -> list[str]:
+    """The entries of `supervisor_permission_modes` in order. The first one is the default."""
+    return list(dict.fromkeys(entry.strip() for entry in value.split(",")))
 
 
 class Settings(BaseSettings):
@@ -110,6 +117,9 @@ class Settings(BaseSettings):
     # Retired in v4.7: an agent always needs its Mail token.
     mail_capability_tokens_required: str | None = Field(default=None, repr=False)
 
+    # How a managed Supervisor may ask for permission: a comma-separated list. The first entry is the default.
+    supervisor_permission_modes: str = "ask"
+
     # User session lifetimes
     github_oauth_client_id: str = ""
     github_oauth_client_secret: str = Field(default="", repr=False)
@@ -145,6 +155,13 @@ class Settings(BaseSettings):
     # a server that belongs to another run. Ignored unless test_instance is set.
     test_instance_root: str = Field(default="", repr=False)
     test_instance_token: str = Field(default="", repr=False)
+
+    @field_validator("supervisor_permission_modes")
+    @classmethod
+    def _only_known_permission_modes(cls, value: str) -> str:
+        if not set(listed_permission_modes(value)) <= set(ALLOWABLE_PERMISSION_MODES):
+            raise ValueError(f"must list one or more of: {', '.join(ALLOWABLE_PERMISSION_MODES)}")
+        return value
 
 
 # Global settings instance

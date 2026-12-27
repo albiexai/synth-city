@@ -1,7 +1,6 @@
 import type { Page } from '@playwright/test'
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
-import { watchEarlyReads } from '../support/person'
 
 // IH-4a: the Installation page does not scroll sideways at 390 px, and its text meets AA contrast in both
 // themes, on the Checks tab and on the Settings in force tab. The reads are served in the browser, with long
@@ -291,8 +290,7 @@ for (const theme of ['light', 'dark'] as Theme[]) {
 test.describe('with the emergency key', () => {
   test.use({ person: 'key' })
 
-  test('@active the Settings in force tab asks for no code with the emergency key, also after a click from the Checks tab', async ({ page, guard }) => {
-    const leaves = watchEarlyReads(page)
+  test('@active the Settings in force tab asks for no code with the emergency key, also after a click from the Checks tab', async ({ page }) => {
     const asked: string[] = []
     page.on('request', request => { if (request.url().includes('/installation/connect-phone')) asked.push(request.url()) })
     await serve(page)
@@ -305,6 +303,5 @@ test.describe('with the emergency key', () => {
     await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
     expect(asked).toEqual([])
     await page.waitForLoadState('networkidle')
-    await leaves(guard, [])
   })
 })

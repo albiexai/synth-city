@@ -8,7 +8,7 @@ import {
 } from '../src/features/auth/usePermissions'
 import { refreshCredentials, resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import {
-  apiClient, notifyApiWrite, PERMISSIONS_REFRESH_EVENT, resetRequestTracking, setSigninEnabled, signedIn,
+  apiClient, notifyApiWrite, PERMISSIONS_REFRESH_EVENT, resetRequestTracking, signedIn,
 } from '../src/lib/api'
 import { clearUserSession, getUserSession as getUserSessionNow, setUserSession } from '../src/lib/authHeaders'
 
@@ -67,14 +67,12 @@ const allAllowed = () => allHolders.every(([holder, presetId]) => current.canAct
 
 beforeEach(() => {
   resetRequestTracking()
-  setSigninEnabled(null)
   clearUserSession()
   clearOperatorToken()
   resetAuthState()
 })
 afterEach(() => {
   vi.unstubAllGlobals()
-  setSigninEnabled(null)
   clearUserSession()
   clearOperatorToken()
   resetAuthState()

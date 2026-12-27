@@ -118,11 +118,10 @@ describe('T-S1: actual localStorage and sessionStorage consumers', () => { // in
     })
   }
 
-  it('keeps the migrated operator token usable on a real frontend write without re-entry', async () => {
+  it('keeps the migrated operator token usable on a real frontend request without re-entry', async () => {
     sessionStorage.setItem(keys.operator[0], 'synthetic-operator')
-    const { operatorWriteHeaders } = await import('@/lib/api')
-    expect(operatorWriteHeaders('POST')).toEqual({ 'X-Synth-City-Operator-Token': 'synthetic-operator' })
-    expect(operatorWriteHeaders('GET')).toEqual({})
+    const { storedCredential } = await import('@/lib/authHeaders')
+    expect(storedCredential()).toEqual({ kind: 'key', token: 'synthetic-operator' })
   })
 
   it('copies operator bytes verbatim while retaining the existing trimmed read behavior', async () => {
@@ -261,7 +260,7 @@ describe('T-S1: actual localStorage and sessionStorage consumers', () => { // in
     expect(auth.getOperatorToken()).toBeNull()
     vi.resetModules()
     expect(await readOperator()).toBeNull()
-    expect((await import('@/lib/api')).operatorWriteHeaders('POST')).toEqual({})
+    expect((await import('@/lib/authHeaders')).storedCredential()).toBeNull()
   })
 
   for (const reset of ['token', 'identity'] as const) {
