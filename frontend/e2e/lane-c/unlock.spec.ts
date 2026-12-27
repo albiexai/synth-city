@@ -35,6 +35,7 @@ test.describe('with no credential', () => {
     await expect(page.getByRole('group', { name: 'Using the emergency key' })).toBeVisible()
     await expect(page.getByTestId('audit-feed-row').first()).toBeVisible()
     await expect(page.getByRole('dialog')).toHaveCount(0)
+    await page.waitForLoadState('networkidle')
     await leaves(guard, [])
   })
 
@@ -69,6 +70,7 @@ test.describe('with no credential', () => {
     await expect(page).toHaveURL(url => url.pathname === '/sign-in')
     expect(await storedKey(page)).toBeNull()
     await expectNoEvents(page)
+    await page.waitForLoadState('networkidle')
     await leaves(guard, [])
   })
 })
@@ -82,6 +84,7 @@ test.describe('with a stored key', () => {
     await expect(page.getByRole('group', { name: 'Using the emergency key' })).toBeVisible()
     await expect(page.getByRole('dialog')).toHaveCount(0)
     await expect(page.locator('main').getByText(/continuation|refused|request/i).first()).toBeVisible()
+    await page.waitForLoadState('networkidle')
     await leaves(guard, [])
   })
 })

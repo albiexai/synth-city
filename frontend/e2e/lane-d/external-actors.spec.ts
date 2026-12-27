@@ -17,7 +17,7 @@ test('@active an external actor credential can be revoked and a rejected change 
 
   await page.goto('/agent-mail/external-actors')
   await expect(page.getByRole('heading', { name: 'External actors' })).toBeVisible()
-  await page.getByRole('button', { name: 'Load external actors' }).click()
+  // With a stored credential the list loads by itself.
   const row = page.getByRole('listitem').filter({ has: page.getByRole('heading', { name: displayName }) })
   await expect(row.getByText('Active', { exact: true })).toBeVisible()
 
