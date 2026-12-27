@@ -38,8 +38,9 @@ from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
 from app.services.github_withdrawal_service import reading_is_newer, withdraw_absent
 from app.services.issue_links_service import IssueLinks
-from app.services.operations_health_service import operations_health_service, record_uncovered_notice
+from app.services.operations_health_service import is_redirect, operations_health_service, record_uncovered_notice
 from app.services.ready_list_service import ReadyList
+from app.services.repository_identity import refresh_names
 from app.services.session_recovery import recover_session
 
 _ACTIVE_STATUSES = ("dispatched", "verifying", "awaiting_human_review")
@@ -526,6 +527,8 @@ class GithubWatcherService:
             # Only new work stops. The other stages of this scope and the other scopes go on.
             logger.warning("The ready list of scope %s could not be read: %s", scope_id, type(error).__name__)
             await operations_health_service.record_ready_list(scope_id, error)
+            # A rename makes every reading fail, so a failed one asks for the names too (#3267).
+            await refresh_names(db, client, first=f"{polled_owner}/{polled_name}" if is_redirect(error) else None)
             return None
         await operations_health_service.record_ready_list(scope_id, None)
         open_labeled = dict(ready.listed)
