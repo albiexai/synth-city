@@ -43,7 +43,7 @@ from app.services.team_directors_service import (
     serialize_policy_write,
 )
 from app.services.user_sessions import (
-    SESSION_END_COLUMNS, live_session_method, required_signin, session_has_ended, signin_enabled,
+    SESSION_END_COLUMNS, live_session_method, session_has_ended,
 )
 
 ACTOR_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{2,80}$")
@@ -92,7 +92,7 @@ class ExternalAgentMailService:
     def _stored_hash(self, token: str, *, browser: bool) -> str:
         """The stored form of a token. v4.6 compares 64 hex characters, so it never matches a browser's token."""
         digest = self._hash_token(token)
-        return f"browser:{digest}" if browser and required_signin() else digest
+        return f"browser:{digest}" if browser else digest
 
     def actor_response(self, actor: MailExternalActor) -> MailExternalActorResponse:
         return MailExternalActorResponse(
@@ -379,7 +379,7 @@ class ExternalAgentMailService:
         browser = match is not None and is_browser_actor(match)
         hashed = stored[browser]
         allowed = match is not None and hmac.compare_digest(match.token_hash, hashed)
-        if allowed and browser and required_signin():
+        if allowed and browser:
             method = await live_session_method(db, match.browser_session_id, match.browser_user_id)
             allowed = method is not None and (local or method != "local")
         if allowed:
@@ -555,15 +555,11 @@ class ExternalAgentMailService:
         try:
             await self._lookup_thread(db, actor, root_id)
         except (PermissionError, ValueError, OverflowError) as exc:
-            if isinstance(exc, PermissionError) and not signin_enabled():
-                raise
             send_scope = await agent_mail_service.lock_actor_send_scope(db, actor.id, credential)
             await db.rollback()
-            if send_scope is not None:
-                if isinstance(exc, (ExternalThreadUnavailable, ExternalThreadMissing)):
-                    raise ExternalThreadUnavailable(send_scope.refusal_code) from None
-                raise ActorSendScopeError(send_scope.refusal_code) from None
-            raise
+            if isinstance(exc, (ExternalThreadUnavailable, ExternalThreadMissing)):
+                raise ExternalThreadUnavailable(send_scope.refusal_code) from None
+            raise ActorSendScopeError(send_scope.refusal_code) from None
         return await self.send_message(
             db,
             actor,
@@ -651,7 +647,7 @@ class ExternalAgentMailService:
         async def read() -> ExternalAgentMailRequestStatus:
             status = await self.request_status(db, actor, message_id)
             # After each read, so that an answer never follows the end of the session.
-            if is_browser_actor(actor) and required_signin() and await credential.session_ended(db):
+            if is_browser_actor(actor) and await credential.session_ended(db):
                 raise PermissionError("external_actor_credential_changed")
             return status
 
@@ -672,9 +668,7 @@ class ExternalAgentMailService:
         return status
 
     async def _lock_request(self, db: AsyncSession, root_id: int, credential: ActorCredential) -> MailMessage:
-        """The last lock before an acknowledgement. Without required sign-in this is only a read, as in v4.6."""
-        if not required_signin():
-            return await db.get(MailMessage, root_id)
+        """The last lock before an acknowledgement."""
         root = await db.get(MailMessage, root_id, populate_existing=True, with_for_update=True)
         await agent_mail_service.require_live_session(db, credential)
         return root

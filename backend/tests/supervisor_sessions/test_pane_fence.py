@@ -108,7 +108,7 @@ def test_legacy_routes_refuse_supervisor_and_missing_targets(bridge, target, key
         ("POST", "/1/paste", {"json": {}}),
         ("DELETE", "/1", {}),
     ):
-        ticket = agent._terminal_tokens.issue(target, "attachment")
+        ticket = agent._terminal_tokens.issue(target, "attachment", principal=TicketPrincipal(1, None, True))
         response = bridge.request(method, attachments + suffix, **kwargs,
                                   headers={**headers, "X-Synth-City-Terminal-Token": ticket})
         assert response.status_code == 403
