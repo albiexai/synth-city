@@ -2,7 +2,7 @@ import { randomBytes } from 'crypto'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { defineConfig, devices } from '@playwright/test'
-import { SIGNED_IN_SPECS } from './e2e/signed-in-specs'
+import { BOTH_PROJECTS_SPECS, SIGNED_IN_SPECS } from './e2e/signed-in-specs'
 import type { Person } from './e2e/support/person'
 import { resolvePorts } from './e2e/support/ports'
 import { E2E_LOCALE, E2E_TIMEZONE } from './e2e/support/time'
@@ -64,10 +64,10 @@ export default defineConfig<{ person: Person }>({
     screenshot: 'only-on-failure',
     serviceWorkers: 'block',
   },
-  // Beside each other until SI-C11: a spec runs in one of the two projects.
+  // Beside each other until SI-C11: a spec runs in one of the two projects, or in both when it is listed for both.
   projects: [
     { name: 'chromium', testIgnore: SIGNED_IN_SPECS, use: { ...desktop, baseURL: origin(ports.port) } },
-    { name: 'signed-in', testMatch: SIGNED_IN_SPECS, use: { ...desktop, baseURL: origin(ports.signedInPort), person: 'admin' } },
+    { name: 'signed-in', testMatch: [...SIGNED_IN_SPECS, ...BOTH_PROJECTS_SPECS], use: { ...desktop, baseURL: origin(ports.signedInPort), person: 'admin' } },
   ],
   webServer: [
     instance(ports.port, { E2E_SIGNIN: process.env.E2E_SIGNIN ?? '0', E2E_SIGNIN_REQUIRED: '0' }),
