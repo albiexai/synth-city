@@ -53,7 +53,7 @@ from app.models.schemas import (
 )
 from app.services import decision_wait_service as decision_waits
 from app.services.agent_bridge.discovery import discover_agent_sessions
-from app.services.user_sessions import live_session_method, required_signin, signin_enabled
+from app.services.user_sessions import live_session_method
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
 from app.utils.tmux_text import literal_send_commands
@@ -1270,12 +1270,6 @@ class AgentMailService:
             owned_teams = await teams_acting(db, external_actor_id)
             bound_teams = select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == external_actor_id)
             roster_scope = MailTeamMember.team_preset_id.in_(bound_teams if owned_teams is None else owned_teams)
-            if owned_teams is None and not signin_enabled():
-                never_bound = select(MailExternalActor.id).where(
-                    MailExternalActor.id == external_actor_id,
-                    MailExternalActor.was_bound_as_supervisor.is_(False),
-                ).exists() & ~bound_teams.exists()
-                roster_scope = or_(roster_scope, never_bound)
             team_filters.append(roster_scope)
         if team_filters:
             member_query = member_query.where(*team_filters)
@@ -1809,7 +1803,7 @@ class AgentMailService:
         # For another user, a new tab or an audit event needs this row last, for its foreign key. A key-share lock lets
         # that check pass, and a role change or a removal still waits.
         # A sign-out waits for the commit or comes before it.
-        if required_signin() and credential is not None:
+        if credential is not None:
             await self._lock_browser_session(db, credential)
         # An update takes a SQLite write lock and also serializes PostgreSQL writes
         # with changes to this actor's credential and bindings until the commit.
@@ -1831,11 +1825,6 @@ class AgentMailService:
         self, db: AsyncSession, actor_id: int, credential: ActorCredential | None,
     ) -> None:
         """Lock the authority of an actor's write that is not a send. An ended credential writes nothing."""
-        if not required_signin():
-            from app.services import supervisor_ownership
-
-            await supervisor_ownership.lock_owned_actor(db, actor_id)  # as in v4.6
-            return
         actor = await self._lock_actor(db, actor_id, credential)
         if actor is None or not self._still_let_in(actor, credential):
             await db.rollback()
@@ -1845,14 +1834,14 @@ class AgentMailService:
     @staticmethod
     async def require_live_session(db: AsyncSession, credential: ActorCredential) -> None:
         """A tab's session can expire while its request waits for a lock, so call this after the last one."""
-        if required_signin() and credential.session_id is not None and await credential.session_ended(db):
+        if credential.session_id is not None and await credential.session_ended(db):
             await db.rollback()
             raise ActorCredentialChanged
 
     async def lock_actor_send_scope(
         self, db: AsyncSession, actor_id: int, credential: ActorCredential | None = None,
-    ) -> ActorSendScope | None:
-        """Lock the send authority through receipt creation. None preserves legacy sends."""
+    ) -> ActorSendScope:
+        """Lock the send authority through receipt creation."""
         from app.services.supervisor_ownership import teams_acting
 
         actor = await self._lock_actor(db, actor_id, credential)
@@ -1860,7 +1849,7 @@ class AgentMailService:
         browser_refusal = "external_actor_send_forbidden"
         if actor is None:
             return ActorSendScope(set(), supervisor_refusal)
-        if required_signin() and not self._still_let_in(actor, credential):
+        if not self._still_let_in(actor, credential):
             return ActorSendScope(set(), browser_refusal)
         bound_teams = set(await db.scalars(
             select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
@@ -1871,8 +1860,6 @@ class AgentMailService:
             bound_teams &= owned_teams
         tool_scope = (ActorSendScope(bound_teams, supervisor_refusal)
                       if owned_teams is not None or actor.was_bound_as_supervisor or bound_teams else None)
-        if not signin_enabled():
-            return tool_scope
         if actor.browser_user_id is None:
             return tool_scope or ActorSendScope(set(), browser_refusal)
         role = await db.scalar(select(FactoryUser.role).where(
@@ -2020,7 +2007,7 @@ class AgentMailService:
                 )
 
         # The session can expire while the send waits for its locks, so this comes after them and before the first write.
-        if (required_signin() and sender_credential is not None and sender_credential.session_id is not None
+        if (sender_credential is not None and sender_credential.session_id is not None
                 and await sender_credential.session_ended(db)):
             raise ActorSendScopeError(send_scope.refusal_code)
         message = MailMessage(

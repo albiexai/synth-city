@@ -1,5 +1,6 @@
 """Hook ingest endpoints: register, inject, heartbeat, fail soft."""
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -133,6 +134,8 @@ async def test_signin_unbound_hooks_return_mail_free_fallbacks(
     client, db, signin_config, bound_hook_session, monkeypatch, with_capability,
 ):
     monkeypatch.setattr(agent_mail, "resolve_request_pane", lambda request: None)
+    wake = AsyncMock()
+    monkeypatch.setattr(agent_mail_service, "wake_members_with_results", wake)
     headers = {}
     expected_sessions = []
     if with_capability:
@@ -146,7 +149,7 @@ async def test_signin_unbound_hooks_return_mail_free_fallbacks(
         async def unexpected_capability_lookup(*args):
             pytest.fail("A native hook consulted capability auth without a verified pane")
 
-        monkeypatch.setattr(agent_mail, "_content_hook_session", unexpected_capability_lookup)
+        monkeypatch.setattr(agent_mail, "mail_session", unexpected_capability_lookup)
 
     payload = {"session_id": "unbound-fixture", "cwd": "/fixture", "tool_name": "Edit", "team_slot_id": 1}
     for hook, expected in (
@@ -161,6 +164,7 @@ async def test_signin_unbound_hooks_return_mail_free_fallbacks(
         assert (response.status_code, response.json()) == (200, expected)
     assert (await db.scalars(select(MailAgentSession))).all() == expected_sessions
     assert (await db.scalars(select(MailTeamMember.id))).all() == [bound_hook_session.member_id]
+    wake.assert_not_awaited()
 
 
 def _hook_row(mcp, key, **values):

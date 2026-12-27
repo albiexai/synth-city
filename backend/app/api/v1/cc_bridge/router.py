@@ -19,7 +19,6 @@ from app.services.agent_bridge.terminal_access import (
     discovered_pane,
     require_preview_pane_id,
 )
-from app.services.user_sessions import signin_enabled
 from app.services.cc_bridge.discovery import discover_cc_sessions, capture_pane_preview
 from app.services.cc_bridge.pty_relay import PtyRelay
 from app.services.bridge_terminal_tokens import (
@@ -71,10 +70,8 @@ async def get_terminal_token(
 ):
     if purpose == "interactive":
         await authorize_admin(request, db)
-    principal = None
-    if purpose in ("readonly", "interactive") and signin_enabled():
-        # Sign-in-on tickets require a discovered session and the caller's authority to watch it.
-        principal = await authorize_terminal_ticket(request, db, target)
+    # A ticket requires a discovered session and the caller's authority to watch it.
+    principal = await authorize_terminal_ticket(request, db, target)
     response.headers["Cache-Control"] = "no-store"
     return {"token": _terminal_tokens.issue(target, purpose, principal=principal)}
 
@@ -129,23 +126,18 @@ async def session_terminal(
         return
 
     read_only = mode != "interactive"
-    attach_target = None
-    pane_pid = None
-    if signin_enabled():
-        if not await allow_legacy_terminal(websocket, target):
-            return
-        # With sign-in on, attach uses the current discovered pane after checking a member's team authority.
-        pane = discovered_pane(target)
-        if pane is None:
-            await websocket.close(code=4404, reason="Session not found")
-            return
-        attach_target = pane.pane_id
-        pane_pid = pane.pid
-    if not await access_revocation.terminal_grant_allowed(grant, pane_pid):
+    if not await allow_legacy_terminal(websocket, target):
+        return
+    # Attach uses the current discovered pane after checking a member's team authority.
+    pane = discovered_pane(target)
+    if pane is None:
+        await websocket.close(code=4404, reason="Session not found")
+        return
+    if not await access_revocation.terminal_grant_allowed(grant, pane.pid):
         await websocket.close(code=access_revocation.AUTHORITY_ENDED, reason="access_ended")
         return
-    relay = PtyRelay(target=target, read_only=read_only, attach_target=attach_target,
-                     principal=grant.principal, pane_pid=pane_pid)
+    relay = PtyRelay(target=target, read_only=read_only, attach_target=pane.pane_id,
+                     principal=grant.principal, pane_pid=pane.pid)
     await relay.run(websocket, subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
 
 
