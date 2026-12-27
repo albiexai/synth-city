@@ -24,7 +24,7 @@ from app.services.conversation.states import move
 from app.services.conversation.store import READABLE_ALPHABET
 from app.services.supervisor_caller import SupervisorCaller
 
-CONFIRMATION_REQUESTS_ON = False  # CV-S2 turns them on.
+CONFIRMATION_REQUESTS_ON = True
 ReplyKind = Literal["progress", "final", "confirmation_request", "unprompted"]
 
 _KEY = re.compile(limits.IDEMPOTENCY_KEY_PATTERN)

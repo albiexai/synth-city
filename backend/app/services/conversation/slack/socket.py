@@ -2,6 +2,7 @@
 
 The two tokens can belong to different apps by mistake. `hello` names the app of the app-level token. An event names
 the bot for which Slack sends it. Only when that is the bot of the bot token are both tokens proved to be of one app.
+The adapter has a second proof, for sending only.
 """
 import asyncio
 import json
@@ -82,6 +83,11 @@ class SlackSocket:
         A planned change to a new connection does not move it.
         """
         return self.status.since if self.status.state == "connected" else None
+
+    @property
+    def account(self) -> tuple[SlackIdentity, str] | None:
+        """The bot and the app. After each change it is another object, also when the first account comes back."""
+        return self._account
 
     @property
     def account_key(self) -> str | None:
