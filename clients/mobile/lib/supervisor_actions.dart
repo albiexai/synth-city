@@ -1,0 +1,174 @@
+import 'package:flutter/material.dart';
+
+import 'factory_client.dart';
+import 'supervisor_card.dart';
+
+/// Stop and restart of the owner's Supervisor. Each asks once.
+class SupervisorActions extends StatefulWidget {
+  const SupervisorActions({
+    super.key,
+    required this.session,
+    required this.client,
+    required this.origin,
+    required this.onChanged,
+    required this.onSignInRequired,
+  });
+  final SupervisorSession session;
+  final FactoryClient client;
+  final Uri origin;
+
+  /// Reads the page again. Null while the page is stale: nothing is offered.
+  final VoidCallback? onChanged;
+  final VoidCallback onSignInRequired;
+
+  @override
+  State<SupervisorActions> createState() => _SupervisorActionsState();
+}
+
+class _SupervisorActionsState extends State<SupervisorActions> {
+  bool _busy = false;
+  bool _refused = false; // This sign-in cannot control.
+  String? _message;
+
+  Future<T?> _ask<T>(String title, Map<String, T> answers) => showDialog<T>(
+    context: context,
+    builder: (context) => AlertDialog(
+      scrollable: true,
+      title: Text(title),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        for (final MapEntry(:key, :value) in answers.entries)
+          TextButton(
+            onPressed: () => Navigator.pop(context, value),
+            child: Text(key),
+          ),
+      ],
+    ),
+  );
+
+  Future<void> _stop() async {
+    final session = widget.session;
+    final yes = await _ask('Stop your Supervisor?', {'Stop': true});
+    if (yes == null) return;
+    await _run(
+      session,
+      () => widget.client.stopSupervisor(widget.origin, session),
+      'Your Supervisor stopped.',
+    );
+  }
+
+  Future<void> _restart() async {
+    final session = widget.session;
+    final resume = await _ask('Restart your Supervisor?', {
+      if (session.canResume) 'Resume the last conversation': true,
+      'Start fresh': false,
+    });
+    if (resume == null) return;
+    await _run(
+      session,
+      () => widget.client.restartSupervisor(
+        widget.origin,
+        session,
+        resume: resume,
+      ),
+      'Your Supervisor restarted.',
+    );
+  }
+
+  Future<void> _run(
+    SupervisorSession session,
+    Future<SupervisorChange> Function() post,
+    String done,
+  ) async {
+    if (!mounted) return;
+    setState(() {
+      _busy = true;
+      _refused = false;
+      _message = null;
+    });
+    String? message;
+    var refused = false;
+    try {
+      message = switch (await post()) {
+        SupervisorChanged() => done,
+        SupervisorRefused(:final code) => _why(code),
+        SupervisorUnconfirmed(found: null) =>
+          'No answer came. Refresh to see what happened.',
+        SupervisorUnconfirmed(:final found?) =>
+          'No answer came. The list shows '
+              '${found.id == session.id ? 'the same' : 'a new'} session: '
+              '${found.state.name}.',
+      };
+    } on SignInRequired {
+      widget.onSignInRequired();
+    } on ReadForbidden catch (error) {
+      refused = error.code == 'supervisor_control_required';
+      message = _why(error.code);
+    } on FactoryRateLimited {
+      message = 'The controller asks you to wait. Nothing was changed.';
+    } on FactoryReadException {
+      message = 'The request was not sent. Check the connection.';
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _refused = refused;
+      _message = message;
+    });
+    widget.onChanged?.call();
+  }
+
+  /// App text for the controller's code. Its own text is never shown.
+  static String _why(String? code) => switch (code) {
+    'supervisor_end_unproven' =>
+      'The old Supervisor may still run. The controller could not confirm '
+          'that its process ended. Nothing was started. Wait a minute, then '
+          'try again.',
+    'supervisor_stop_pending' =>
+      'The Supervisor is still stopping. Wait a minute, then try again.',
+    'supervisor_resume_unverified' =>
+      'The last conversation cannot be resumed. Choose Start fresh.',
+    'supervisor_restart_unbound' =>
+      'The team is no longer tied to this Supervisor. Launch it again from '
+          'the web app or the terminal client.',
+    'supervisor_control_required' =>
+      'This sign-in cannot control the Supervisor.',
+    null => 'The controller refused the request.',
+    _ => 'The controller refused the request · $code',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = !_busy && widget.onChanged != null;
+    final control = context.getInheritedWidgetOfExactType<PhoneControl>();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (widget.session.state == SupervisorState.running)
+          TextButton.icon(
+            onPressed: enabled ? _stop : null,
+            icon: const Icon(Icons.stop_circle_outlined),
+            label: const Text('Stop Supervisor'),
+          ),
+        if (widget.session.canRestart)
+          TextButton.icon(
+            onPressed: enabled ? _restart : null,
+            icon: const Icon(Icons.restart_alt),
+            label: const Text('Restart Supervisor'),
+          ),
+        if (_busy) const Text('Asking the controller…'),
+        if (_message case final message?)
+          Semantics(liveRegion: true, child: Text(message)),
+        if (_refused)
+          TextButton.icon(
+            onPressed: control?.signInAgain,
+            icon: const Icon(Icons.login),
+            label: const Text('Sign in again to control it'),
+          ),
+      ],
+    );
+  }
+}

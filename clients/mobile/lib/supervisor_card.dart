@@ -51,16 +51,24 @@ class PhoneControl extends InheritedWidget {
 }
 
 class SupervisorCard extends StatelessWidget {
-  const SupervisorCard({super.key, required this.look, required this.onWatch});
+  const SupervisorCard({
+    super.key,
+    required this.look,
+    required this.onWatch,
+    this.actions,
+  });
   final SupervisorLook look;
+
+  /// Stop and restart, for the owner whose phone session allows control.
+  final Widget Function(SupervisorSession)? actions;
 
   /// Gets a running session.
   final ValueChanged<SupervisorSession> onWatch;
 
   @override
   Widget build(BuildContext context) {
-    final card = _session(context);
     final control = context.dependOnInheritedWidgetOfExactType<PhoneControl>();
+    final card = _session(context, control?.allowed == true);
     if (control == null || control.allowed == true) return card;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -80,7 +88,7 @@ class SupervisorCard extends StatelessWidget {
     );
   }
 
-  Widget _session(BuildContext context) {
+  Widget _session(BuildContext context, bool allowed) {
     if (look.failure case final failure?) {
       final signIn = failure is SupervisorNeedsSignIn;
       return ReadNotice(
@@ -141,16 +149,19 @@ class SupervisorCard extends StatelessWidget {
         ),
       ),
     );
-    if (session.state != SupervisorState.running) return card;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         card,
-        TextButton.icon(
-          onPressed: () => onWatch(session),
-          icon: const Icon(Icons.visibility_outlined),
-          label: const Text('Watch terminal'),
-        ),
+        if (session.state == SupervisorState.running)
+          TextButton.icon(
+            onPressed: () => onWatch(session),
+            icon: const Icon(Icons.visibility_outlined),
+            label: const Text('Watch terminal'),
+          ),
+        if (actions case final actions?
+            when allowed && session.role == SupervisorRole.type)
+          actions(session),
       ],
     );
   }
