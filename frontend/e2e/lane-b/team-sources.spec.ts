@@ -1,6 +1,5 @@
 import type { Page, Request } from '@playwright/test'
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
-import { enterDirectorKey } from '../support/director-key'
 import { expect, test, type Guard } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
 
@@ -37,7 +36,6 @@ async function interceptCreates(page: Page, guard: Guard): Promise<{ bodies: unk
 async function openDialog(page: Page, source: 'From Bridge' | 'From Mail') {
   await page.goto('/teams')
   await page.getByRole('button', { name: source, exact: true }).click()
-  if (source === 'From Mail') await enterDirectorKey(page)
   const dialog = page.getByRole('dialog')
   await expect(dialog).toBeVisible()
   return dialog
@@ -63,7 +61,6 @@ test('@active From Bridge creates a team from exactly the selected session', asy
   const create = dialog.getByRole('button', { name: /^Create team with/ })
   await expect(create).toHaveText('Create team with 1 member')
   await create.click()
-  await enterDirectorKey(page)
   await expect.poll(() => seen.bodies.length, 'one create request').toBe(1)
   const body = seen.bodies[0] as { name?: string; slots?: unknown[] }
   expect(body.name).toBe('E2E picked team')

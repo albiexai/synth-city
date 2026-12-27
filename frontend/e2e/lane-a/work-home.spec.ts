@@ -1,5 +1,6 @@
 import type { Page, Request } from '@playwright/test'
 import { attachGuard, expect, test } from '../support/guard'
+import { AS_ADMIN } from '../support/person'
 import { localTimeText, seedAgo } from '../support/time'
 
 // #533: the Work item page is the single home of a work item. Item actions
@@ -86,7 +87,9 @@ test('@active other screens link to Work with a filter instead of listing work i
 
   // #1938: Work keeps its filters for the tab when you return through the sidebar. The seed has no split items,
   // so the Overview answers with two; the tile is the way into the filter.
-  const overview = await (await page.request.get('/api/v1/factory/overview')).json()
+  const overviewRead = await page.request.get('/api/v1/factory/overview', AS_ADMIN)
+  expect(overviewRead.ok()).toBe(true)
+  const overview = await overviewRead.json()
   overview.counts = { ...overview.counts, split: 2 }
   await page.route(/\/api\/v1\/factory\/overview(\?|$)/, route => route.fulfill({ json: overview }))
   const sidebar = page.getByRole('navigation', { name: 'Main navigation' })
