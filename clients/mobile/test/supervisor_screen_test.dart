@@ -928,6 +928,7 @@ class _Owned implements FactoryTransport {
   (int, String)? answer = (200, 'done');
   Completer<void>? hold; // A POST waits for it.
   int changed = 0, signIns = 0;
+  SupervisorSession? _read; // The session of the last read.
 
   @override
   Future<FactoryResponse> request(
@@ -955,6 +956,7 @@ class _Owned implements FactoryTransport {
     bool? allowed = true,
     Brightness mode = Brightness.light,
     bool stale = false,
+    bool sameRead = false, // A rebuild of the page without a new read.
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(390, 844);
@@ -965,7 +967,9 @@ class _Owned implements FactoryTransport {
       credentialSource: (at) => PhoneSession(at, 'fake-phone-session'),
     );
     addTearDown(client.close);
-    final [session] = await client.supervisorSessions(origin);
+    final session = sameRead
+        ? _read!
+        : _read = (await client.supervisorSessions(origin)).single;
     await tester.pumpWidget(
       MaterialApp(
         debugShowCheckedModeBanner: false,
@@ -1123,6 +1127,83 @@ void _actionTests() {
     await _choose(tester, _stop, 'Stop');
     expect(find.textContaining('No clear answer came.'), findsOneWidget);
     expect(find.text('Your Supervisor stopped.'), findsNothing);
+  });
+
+  testWidgets('a later read of another state drops the result', (tester) async {
+    final owned = _Owned();
+    await owned.show(tester);
+    await _choose(tester, _stop, 'Stop');
+    final done = find.text('Your Supervisor stopped.');
+    await owned.show(
+      tester,
+      sameRead: true,
+    ); // No read: the old state is still on the page.
+    owned.row['state'] = 'stopped';
+    await owned.show(tester); // The read directly after the stop.
+    await owned.show(tester);
+    expect(done, findsOneWidget);
+    owned.row['state'] = 'running';
+    await owned.show(tester);
+    expect(done, findsNothing);
+    // A new result starts again from its own first read.
+    await _choose(tester, _restart, 'Start fresh');
+    await owned.show(tester);
+    expect(find.text('Your Supervisor restarted.'), findsOneWidget);
+  });
+
+  testWidgets('another session drops the result of a restart', (tester) async {
+    final owned = _Owned();
+    await owned.show(tester);
+    await _choose(tester, _restart, 'Start fresh');
+    final done = find.text('Your Supervisor restarted.');
+    owned.row['id'] = 8;
+    await owned.show(tester);
+    await owned.show(tester);
+    expect(done, findsOneWidget);
+    owned.row['id'] = 9;
+    await owned.show(tester);
+    expect(done, findsNothing);
+  });
+
+  testWidgets('still stopping goes when a read shows the end', (tester) async {
+    for (final reads in [
+      ['stopping', 'stopped'],
+      ['stopped'],
+      ['lost'],
+      ['failed'],
+    ]) {
+      await tester.pumpWidget(const SizedBox());
+      final owned = _Owned()..answer = (200, '{"state":"stopping"}');
+      await owned.show(tester);
+      await _choose(tester, _stop, 'Stop');
+      for (final state in reads) {
+        expect(find.textContaining('still stopping'), findsOneWidget);
+        owned.row['state'] = state;
+        await owned.show(tester);
+      }
+      expect(
+        find.textContaining('still stopping'),
+        findsNothing,
+        reason: '$reads',
+      );
+    }
+  });
+
+  testWidgets('a refusal goes with the state, the sign-in offer stays', (
+    tester,
+  ) async {
+    final owned = _Owned()
+      ..answer = (403, '{"detail":"supervisor_control_required"}');
+    await owned.show(tester);
+    await _choose(tester, _stop, 'Stop');
+    final refusal = find.text('This sign-in cannot control the Supervisor.');
+    await owned.show(tester);
+    await owned.show(tester);
+    expect(refusal, findsOneWidget);
+    owned.row['state'] = 'stopped';
+    await owned.show(tester);
+    expect(refusal, findsNothing);
+    expect(find.text('Sign in again to control it'), findsOneWidget);
   });
 
   testWidgets('no answer shows what the list says', (tester) async {
