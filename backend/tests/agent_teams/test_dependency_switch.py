@@ -68,7 +68,8 @@ async def test_failed_ready_list_keeps_monitoring_and_verification(team, caplog,
     rows = await team.poll()
 
     assert team.stages == STAGES and states(rows) == {1: "pending", 3: "pending"}
-    assert rows[1].dependency_checked_at is None and team.github.sent == [ISSUES]
+    # The name was never asked, so it is due. A failed list asks for it too, because a rename makes every list fail.
+    assert rows[1].dependency_checked_at is None and team.github.sent == [ISSUES, "/repos/acme/app"]
     assert "could not be read" in caplog.text and "private text" not in caplog.text
 
     team.github.changes[2].pop("title", None)
