@@ -22,10 +22,11 @@ from app.services.cc_bridge import pty_relay
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.principal import Principal
 from app.utils import peer_process
+from tests.signin_required import required_signin as required_signin
 from tests.users.test_user_sessions import AUTH, USER_SESSION, client, signin_config, user_store  # noqa: F401
 from tests.users.test_users_api import seed_directed_team, seed_user
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("required_signin")]
 
 
 @pytest.fixture
