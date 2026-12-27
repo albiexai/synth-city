@@ -14,7 +14,6 @@ from app.models.database import (
 )
 from app.services.agent_mail_service import agent_mail_service
 from app.services.conversation import limits, replies
-from app.services.conversation.confirmations import create_request
 from app.services.conversation.split import split
 from app.services.conversation.store import add_message
 from app.services.supervisor_caller import SESSION_HEADER
@@ -27,6 +26,7 @@ REPLIES = f"{settings.api_v1_prefix}/conversation/replies"
 OTHER_ACTOR = 8
 SESSION, OTHER_SESSION = 101, 102
 MARK = "zq-synthetic-mark"
+ASK = {"kind": "confirmation_request", "action": "publish the release", "target": "v1.2.3"}
 MISSING = (404, "conversation_reference_missing")
 NOT_BOUND = (403, "supervisor_pane_not_bound")
 
@@ -71,12 +71,14 @@ async def heard(sessions, state="delivered", link_id=2) -> str:
         return message.reference
 
 
-def call(reference, **fields) -> dict:
-    return {"kind": "final", "body": "Done.", "reference": reference, "idempotency_key": "synthetic-key", **fields}
+def call(reference=None, **fields) -> dict:
+    return {"kind": "unprompted" if reference is None else "final", "body": "Done.", "reference": reference,
+            "idempotency_key": "synthetic-key", **fields}
 
 
 def said(response) -> tuple[int, str]:
-    return response.status_code, response.json()["detail"]
+    detail = response.json()["detail"]
+    return response.status_code, detail["code"] if isinstance(detail, dict) else detail
 
 
 async def sent(sessions) -> list[tuple[int, str]]:
@@ -92,8 +94,12 @@ async def change(sessions, model, key, **values):
         await db.execute(update(model).where(model.id == key).values(**values))
 
 
+async def choose(sessions, link_id):
+    await change(sessions, ConversationLink, link_id, receives_unprompted=True)
+
+
 async def test_reply_goes_to_the_linked_chat_only(pane, sessions):
-    await change(sessions, ConversationLink, 1, receives_unprompted=True)
+    await choose(sessions, 1)
     answer = await pane.post(REPLIES, json=call(await heard(sessions), body="One\x07\r\ntwo\x1b[0m\tthree"))
     assert answer.status_code == 200 and answer.headers["cache-control"] == "no-store", answer.text
     assert await sent(sessions) == [(2, "final")]  # the link of the message, not the chosen one
@@ -117,6 +123,16 @@ async def test_other_supervisors_reference_is_unknown(app, pane, sessions):
 async def test_guessed_reference_of_a_waiting_message_is_unknown(pane, sessions, state):
     assert said(await pane.post(REPLIES, json=call(await heard(sessions, state)))) == MISSING
     assert await sent(sessions) == []
+
+
+async def test_unprompted_uses_the_chosen_chat(pane, sessions):
+    assert said(await pane.post(REPLIES, json=call())) == (409, "conversation_no_unprompted_chat")
+    await choose(sessions, 1)
+    assert (await pane.post(REPLIES, json=call())).status_code == 200
+    await change(sessions, ConversationLink, 1, removed_at=datetime.utcnow())
+    assert said(await pane.post(REPLIES, json=call(idempotency_key="synthetic-key-2"))) == (
+        409, "conversation_no_unprompted_chat")
+    assert await sent(sessions) == [(1, "unprompted")]
 
 
 async def test_removed_link_gets_nothing(pane, sessions):
@@ -172,13 +188,15 @@ async def test_state_can_be_read_after_the_last_retry(pane, sessions):
         "failed", 1, 2, "attempts_used")
 
 
-async def test_same_key_with_other_arguments_is_refused(app, pane, sessions):
+async def test_same_key_with_another_target_is_refused(app, pane, sessions, monkeypatch):
+    monkeypatch.setattr(replies, "CONFIRMATION_REQUESTS_ON", True)
     reference = await heard(sessions)
-    fields = call(reference)
+    fields = call(reference, **ASK)
     assert (await pane.post(REPLIES, json=fields)).status_code == 200
-    for other in ({"body": "Other"}, {"reference": None}, {"reference": await heard(sessions)}, {"kind": "progress"}):
+    for other in ({"target": "v9"}, {"action": "delete the release"}, {"body": "Other"}, {"reference": None},
+                  {"kind": "final", "action": None, "target": None}):
         assert said(await pane.post(REPLIES, json=fields | other)) == (409, "conversation_key_reused")
-    assert await sent(sessions) == [(2, "final")]
+    assert await sent(sessions) == [(2, "confirmation_request")]
     async with sessions() as db, callers.supervisor(app, db, session_id=OTHER_SESSION) as other:
         # The key belongs to its Supervisor.
         assert (await other.post(REPLIES, json=call(await heard(sessions, link_id=3)))).status_code == 200
@@ -224,6 +242,39 @@ async def test_what_ends_while_the_call_waits_for_the_lock_is_refused(
     assert await sent(sessions) == []
 
 
+async def test_seventh_unprompted_in_an_hour(pane, sessions, monkeypatch):
+    monkeypatch.setattr(replies, "CONFIRMATION_REQUESTS_ON", True)
+    await choose(sessions, 1)
+    async with sessions.begin() as db:  # neither of these counts
+        for link_id, kind, minutes in ((1, "unprompted", 61), (3, "unprompted", 1), (1, "progress", 1)):
+            await add_message(db, await db.get_one(ConversationLink, link_id), direction="out", speaker="supervisor",
+                              kind=kind, state="sent", now=datetime.utcnow() - timedelta(minutes=minutes))
+    for number in range(6):
+        fields = call(idempotency_key=f"started-{number}", **(ASK if number % 2 else {}))
+        assert (await pane.post(REPLIES, json=fields)).status_code == 200
+    for fields in ({}, ASK):
+        refused = await pane.post(REPLIES, json=call(**fields))
+        assert said(refused) == (429, "conversation_unprompted_limit")
+        assert 3_500 < refused.json()["detail"]["retry_after_seconds"] <= 3_600
+    # An answer to the owner is never limited, and a repeat is not a new message.
+    assert (await pane.post(REPLIES, json=call(await heard(sessions), **ASK))).status_code == 200
+    assert (await pane.post(REPLIES, json=call(idempotency_key="started-0"))).status_code == 200
+
+
+async def test_thirty_first_unprompted_in_a_day(pane, sessions):
+    await choose(sessions, 1)
+    async with sessions.begin() as db:
+        for hours in range(23, 1, -1):
+            await add_message(db, await db.get_one(ConversationLink, 1), direction="out", speaker="supervisor",
+                              kind="unprompted", state="sent", now=datetime.utcnow() - timedelta(hours=hours))
+        for _ in range(limits.UNPROMPTED_PER_DAY - 22):
+            await add_message(db, await db.get_one(ConversationLink, 1), direction="out", speaker="supervisor",
+                              kind="unprompted", state="sent", now=datetime.utcnow() - timedelta(hours=2))
+    refused = await pane.post(REPLIES, json=call())
+    assert said(refused) == (429, "conversation_unprompted_limit")
+    assert 3_500 < refused.json()["detail"]["retry_after_seconds"] <= 3_600
+
+
 def body_of(parts: int) -> str:
     """A code block with long marks. Each part repeats them, so it has little room for the text."""
     return next(body for body in ("`" * 1_600 + "\n" + "x" * size for size in range(2_000, 10_000, 20))
@@ -241,14 +292,21 @@ async def test_more_than_twenty_parts_are_refused(pane, sessions):
     assert (answer.status_code, answer.json()["parts_total"]) == (200, 20)
 
 
-async def test_another_reply_ends_the_open_request(pane, sessions):
-    async with sessions.begin() as db:
-        await create_request(
-            db, await db.get_one(ConversationLink, 2), body="Ready.", action="publish", target="v1",
-            now=datetime.utcnow(), idempotency_key=None, request_sha256=None, in_reply_to=None)
-    assert (await pane.post(REPLIES, json=call(await heard(sessions), kind="progress"))).status_code == 200
+async def test_confirmation_requests_are_off(pane, sessions):
+    fields = call(await heard(sessions), **ASK)
+    assert said(await pane.post(REPLIES, json=fields)) == (409, "conversation_confirmation_off")
+    assert (await pane.post(REPLIES, json=call(fields["reference"]))).status_code == 200
+
+
+async def test_another_reply_ends_the_open_request(pane, sessions, monkeypatch):
+    monkeypatch.setattr(replies, "CONFIRMATION_REQUESTS_ON", True)
+    reference = await heard(sessions)
+    assert (await pane.post(REPLIES, json=call(reference, **ASK))).status_code == 200
+    assert (await pane.post(REPLIES, json=call(
+        reference, kind="progress", idempotency_key="synthetic-key-2"))).status_code == 200
     async with sessions() as db:
         request = await db.scalar(select(ConversationConfirmation))
+        assert (request.action, request.target) == (ASK["action"], ASK["target"])
         assert (request.state, request.cancel_reason) == ("cancelled", "later_reply")
 
 
@@ -327,10 +385,16 @@ async def test_mixed_credentials_are_refused(pane, sessions, header):
     ({"reference": MARK}, MISSING),
     ({"reference": [MARK]}, (400, "conversation_request_invalid")),
     ({"reference": None}, (422, "conversation_reference_required")),
-    ({"kind": "unprompted", "reference": None}, (400, "conversation_request_invalid")),
+    ({"kind": "unprompted", "body": MARK}, (422, "conversation_reference_not_allowed")),
+    ({"action": MARK}, (400, "conversation_request_invalid")),
+    ({"target": MARK}, (400, "conversation_request_invalid")),
+    ({"kind": "confirmation_request", "action": MARK + "\n", "target": "x"}, (422, "conversation_action_invalid")),
+    ({"kind": "confirmation_request", "action": "x", "target": MARK * 20}, (422, "conversation_target_invalid")),
+    ({"kind": "confirmation_request", "body": MARK}, (422, "conversation_action_invalid")),
     ({MARK: MARK}, (400, "conversation_request_invalid")),
 ])
-async def test_no_refusal_repeats_the_input(pane, sessions, caplog, fields, expected):
+async def test_no_refusal_repeats_the_input(pane, sessions, monkeypatch, caplog, fields, expected):
+    monkeypatch.setattr(replies, "CONFIRMATION_REQUESTS_ON", True)
     answer = await pane.post(REPLIES, json=call(await heard(sessions)) | fields)
     assert said(answer) == expected
     assert MARK not in answer.text + caplog.text and await sent(sessions) == []
