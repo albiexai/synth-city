@@ -18,8 +18,9 @@ The Google scanner may download on first use. You can type the address during th
 The app requests no camera permission. It accepts factory codes only through its scanner.
 
 Before confirmation, the app reads only the public sign-in status from the new address.
-It refuses an identity mismatch, a missing status endpoint or a factory with sign-in off.
+It refuses an identity mismatch, a missing status endpoint or a v4.6 factory with sign-in off.
 Only the debug loopback controller can use anonymous access.
+A v4.7 controller needs sign-in, so it gives no data to it.
 If phone sign-in is disabled, the app saves the address and shows **Sign-in from a phone is not enabled**.
 
 If a known factory reports a new address, the app saves a separate signed-out entry.
@@ -140,8 +141,8 @@ When you sign in or restore a session, the app verifies the factory identity fro
 About and Overview use `controller_version` from that response.
 If the field is missing or invalid, About shows **Unknown** and Overview shows no version warning.
 
-The anonymous debug connection still reads the public version from `GET /health`.
-Factories with sign-in enabled omit the public version.
+The anonymous debug connection reads the public version from `GET /health`.
+A v4.7 factory gives no version there.
 
 The app's version check accepts its own minor release and the previous one within the same major version: for example, app 4.6 shows no version warning for controllers 4.5 and 4.6. Signing in with a phone session needs a 4.6 or later controller. Overview explains when to update the controller or the app. A version warning leaves readable data available. An unversioned development build cannot determine the supported range.
 
