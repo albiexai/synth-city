@@ -188,8 +188,7 @@ async def test_state_can_be_read_after_the_last_retry(pane, sessions):
         "failed", 1, 2, "attempts_used")
 
 
-async def test_same_key_with_another_target_is_refused(app, pane, sessions, monkeypatch):
-    monkeypatch.setattr(replies, "CONFIRMATION_REQUESTS_ON", True)
+async def test_same_key_with_another_target_is_refused(app, pane, sessions):
     reference = await heard(sessions)
     fields = call(reference, **ASK)
     assert (await pane.post(REPLIES, json=fields)).status_code == 200
@@ -242,8 +241,7 @@ async def test_what_ends_while_the_call_waits_for_the_lock_is_refused(
     assert await sent(sessions) == []
 
 
-async def test_seventh_unprompted_in_an_hour(pane, sessions, monkeypatch):
-    monkeypatch.setattr(replies, "CONFIRMATION_REQUESTS_ON", True)
+async def test_seventh_unprompted_in_an_hour(pane, sessions):
     await choose(sessions, 1)
     async with sessions.begin() as db:  # neither of these counts
         for link_id, kind, minutes in ((1, "unprompted", 61), (3, "unprompted", 1), (1, "progress", 1)):
@@ -292,14 +290,14 @@ async def test_more_than_twenty_parts_are_refused(pane, sessions):
     assert (answer.status_code, answer.json()["parts_total"]) == (200, 20)
 
 
-async def test_confirmation_is_refused_while_off(pane, sessions):
+async def test_confirmation_is_refused_while_off(pane, sessions, monkeypatch):
+    monkeypatch.setattr(replies, "CONFIRMATION_REQUESTS_ON", False)
     fields = call(await heard(sessions), **ASK)
     assert said(await pane.post(REPLIES, json=fields)) == (409, "conversation_confirmation_off")
     assert (await pane.post(REPLIES, json=call(fields["reference"]))).status_code == 200
 
 
-async def test_another_reply_ends_the_open_request(pane, sessions, monkeypatch):
-    monkeypatch.setattr(replies, "CONFIRMATION_REQUESTS_ON", True)
+async def test_another_reply_ends_the_open_request(pane, sessions):
     reference = await heard(sessions)
     assert (await pane.post(REPLIES, json=call(reference, **ASK))).status_code == 200
     assert (await pane.post(REPLIES, json=call(
@@ -395,8 +393,7 @@ async def test_mixed_credentials_are_refused(pane, sessions, header):
     ({"kind": "confirmation_request", "body": MARK}, (422, "conversation_action_invalid")),
     ({MARK: MARK}, (400, "conversation_request_invalid")),
 ])
-async def test_no_refusal_repeats_the_input(pane, sessions, monkeypatch, caplog, fields, expected):
-    monkeypatch.setattr(replies, "CONFIRMATION_REQUESTS_ON", True)
+async def test_no_refusal_repeats_the_input(pane, sessions, caplog, fields, expected):
     answer = await pane.post(REPLIES, json=call(await heard(sessions)) | fields)
     assert said(answer) == expected
     assert MARK not in answer.text + caplog.text and await sent(sessions) == []
