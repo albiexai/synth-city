@@ -71,6 +71,10 @@ async def told(sessions) -> list[str]:
     return [row.body[12:27] for row in await rows(sessions, ConversationMessage) if row.kind == "notice"]
 
 
+# The first words of the notice for each way that the owner takes a waiting message back.
+TAKEN_BACK = {"edited": "You changed the", "deleted": "You deleted the"}
+
+
 async def set_state(sessions, **values):
     await change(sessions, update(ConversationMessage).where(ConversationMessage.direction == "in").values(**values))
 
@@ -185,7 +189,7 @@ async def test_edit_before_delivery_cancels(chats, woken, how):
     for _ in range(2):
         await edit(chats, message(text="other words"), how)
     assert await states(chats) == [("failed", how), ("waiting", None)]
-    assert await told(chats) == ["You changed the"] and woken == [ACTOR] * 3
+    assert await told(chats) == [TAKEN_BACK[how]] and woken == [ACTOR] * 3
 
 
 async def test_edit_during_delivery_asks_to_cancel(chats, woken):
@@ -217,7 +221,7 @@ async def comes_before_the_original(chats, how, age):
     [row] = await inbound(chats)
     assert (row.state, row.state_reason, row.body, row.sent_at) == ("failed", how, None, original.sent_at)
     # For an old message it is not true that the change cancelled it.
-    assert await told(chats) == ["You changed the"] * (age < limits.MESSAGE_EXPIRY)
+    assert await told(chats) == [TAKEN_BACK[how]] * (age < limits.MESSAGE_EXPIRY)
 
 
 @pytest.mark.parametrize("age", [MINUTE, limits.MESSAGE_EXPIRY])
@@ -244,7 +248,7 @@ async def test_code_that_arrives_after_its_change(chats, how, works):
     assert (code.used_at, code.cancelled_at) == (None, NOW if works else None)
     [row] = await inbound(chats)
     assert (row.kind, row.state, row.state_reason, row.body) == ("text", "failed", how, None)
-    assert await told(chats) == ["You changed the"] and await live(chats) == before and not links._attempts
+    assert await told(chats) == [TAKEN_BACK[how]] and await live(chats) == before and not links._attempts
 
 
 @pytest.mark.parametrize("columns, how", [({}, "edited"), ({}, "deleted"), ({"content_kind": "image"}, None)])
