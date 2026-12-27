@@ -105,7 +105,7 @@ GitHub sign-in is available when the client ID and the client secret are not bla
 | `MOBILE_SESSION_IDLE_MINUTES` | `int` | `10080` | `>= 15`; a mobile session expires after this much inactivity (seven days) |
 | `SLACK_APP_TOKEN` | `str` | `""` | App-level token of the Slack app (`xapp-…`); hidden from `repr`. Nothing connects to Slack yet. Read from `backend/.env` only: when this variable or `SLACK_BOT_TOKEN` is exported, the backend removes it from its environment at the start and keeps Slack off. Remove the exported variable and restart the backend. Until then, the operating system still shows it for the backend process |
 | `SLACK_BOT_TOKEN` | `str` | `""` | Bot token of the Slack app (`xoxb-…`); hidden from `repr`. The same rules as for `SLACK_APP_TOKEN`. Slack is off unless both are set |
-| `SUPERVISOR_PERMISSION_MODES` | `str` | `"ask"` | Comma-separated list of the permission modes a Supervisor launch may use: `unattended`, `ask`, `full_access`. The first entry is the default. The backend does not start with any other entry. The mode is recorded with the session. `unattended` refuses what is not allowed, without a question; `ask` stops at each prompt; `full_access` refuses nothing |
+| `SUPERVISOR_PERMISSION_MODES` | `str` | `"unattended,ask"` | Comma-separated list of the permission modes a Supervisor launch may use: `unattended`, `ask`, `full_access`. The first entry is the default. The backend does not start with any other entry. The mode is recorded with the session. `unattended` refuses what is not allowed, without a question; `ask` stops at each prompt; `full_access` refuses nothing |
 
 ### GitHub integration and autonomous dispatch
 

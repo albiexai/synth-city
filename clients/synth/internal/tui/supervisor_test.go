@@ -488,14 +488,15 @@ type restartCall struct {
 // actionScript adds the Supervisor actions to a console script. Each failure it holds answers one action.
 type actionScript struct {
 	*consoleScript
-	launches []factory.SupervisorLaunch
-	stops    []int64
-	restarts []restartCall
-	failures []error
-	repos    []factory.SupervisorRepository
-	reposErr error
-	team     *factory.SupervisorOptions // what a controller that knows the team's settings gives for claude-code
-	modes    []string                   // the permission modes the controller lists; none is an older controller
+	launches  []factory.SupervisorLaunch
+	stops     []int64
+	restarts  []restartCall
+	failures  []error
+	repos     []factory.SupervisorRepository
+	reposErr  error
+	team      *factory.SupervisorOptions // what a controller that knows the team's settings gives for claude-code
+	modes     []string                   // the permission modes the controller lists; none is an older controller
+	stopState string                     // the state the stop answer carries
 }
 
 func (r *actionScript) fail() error {
@@ -512,9 +513,9 @@ func (r *actionScript) LaunchSupervisor(_ context.Context, req factory.Superviso
 	return 12, r.fail()
 }
 
-func (r *actionScript) StopSupervisor(_ context.Context, id int64) error {
+func (r *actionScript) StopSupervisor(_ context.Context, id int64) (string, error) {
 	r.stops = append(r.stops, id)
-	return r.fail()
+	return r.stopState, r.fail()
 }
 
 func (r *actionScript) RestartSupervisor(_ context.Context, id int64, mode string) (int64, error) {
@@ -693,6 +694,7 @@ func TestSupervisorExternalRefusalAsksOnceThenResends(t *testing.T) {
 
 func TestSupervisorStopAndRestartAskFirstAndSendOnce(t *testing.T) {
 	m, r := actionModel(t, console(7, "type"))
+	r.stopState = "stopped"
 	press(m, "X")
 	if !strings.Contains(render(m.screen(epoch)), "Stop your Supervisor? (y/N)") || len(r.stops) != 0 {
 		t.Fatal("stop did not ask")
@@ -714,6 +716,25 @@ func TestSupervisorStopAndRestartAskFirstAndSendOnce(t *testing.T) {
 	press(m, "x") // any other key cancels
 	if want := []restartCall{{7, "resume"}, {7, "plain"}}; len(r.restarts) != 2 || r.restarts[0] != want[0] || r.restarts[1] != want[1] {
 		t.Fatalf("restarts: %+v", r.restarts)
+	}
+}
+
+// The controller accepts a stop before the Supervisor has ended. Only "stopped" says that it ended.
+func TestSupervisorStopClaimsOnlyWhatTheFactoryAnswers(t *testing.T) {
+	for state, want := range map[string]string{
+		"stopped":  "Supervisor stopped",
+		"stopping": "The Supervisor is still stopping · Press r to read again",
+		"":         "The factory did not confirm the stop · Press r to read again",
+		"running":  "The factory did not confirm the stop · Press r to read again",
+	} {
+		m, r := actionModel(t, console(7, "type"))
+		r.stopState = state
+		press(m, "X")
+		press(m, "y")
+		view := render(m.screen(epoch))
+		if !strings.Contains(view, want) || state != "stopped" && strings.Contains(view, "Supervisor stopped") {
+			t.Errorf("%q: %s", state, view)
+		}
 	}
 }
 

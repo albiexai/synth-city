@@ -199,6 +199,10 @@ func TestSupervisorLifecycleCallsEachRouteOnceWithItsBody(t *testing.T) {
 			t.Errorf("credentials on %s: %v", r.URL.Path, r.Header)
 		}
 		calls = append(calls, r.Method+" "+r.URL.Path+" "+string(body))
+		if strings.HasSuffix(r.URL.Path, "/stop") {
+			io.WriteString(w, `{"id":12,"state":"stopping"}`)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		io.WriteString(w, `{"id":12,"state":"running"}`)
 	})
@@ -207,8 +211,9 @@ func TestSupervisorLifecycleCallsEachRouteOnceWithItsBody(t *testing.T) {
 	if err != nil || id != 12 {
 		t.Fatalf("launch: %d %v", id, err)
 	}
-	if err := c.StopSupervisor(t.Context(), 12); err != nil {
-		t.Fatal(err)
+	// The answer's state says whether the Supervisor has stopped.
+	if state, err := c.StopSupervisor(t.Context(), 12); err != nil || state != "stopping" {
+		t.Fatalf("stop: %q %v", state, err)
 	}
 	// Without a mode the body has no permission_mode key, so the factory default applies.
 	if _, err := c.LaunchSupervisor(t.Context(), SupervisorLaunch{PresetID: 3, ScopeID: 5, Provider: "claude-code"}); err != nil {
@@ -228,7 +233,7 @@ func TestSupervisorLifecycleCallsEachRouteOnceWithItsBody(t *testing.T) {
 	}
 	for _, bad := range []func() error{
 		func() error { _, err := c.LaunchSupervisor(t.Context(), SupervisorLaunch{PresetID: 3}); return err },
-		func() error { return c.StopSupervisor(t.Context(), 0) },
+		func() error { _, err := c.StopSupervisor(t.Context(), 0); return err },
 		func() error { _, err := c.RestartSupervisor(t.Context(), 12, "now"); return err },
 	} {
 		if bad() == nil {
@@ -237,6 +242,17 @@ func TestSupervisorLifecycleCallsEachRouteOnceWithItsBody(t *testing.T) {
 	}
 	if len(calls) != 4 {
 		t.Errorf("an invalid request reached the controller: %d calls", len(calls))
+	}
+}
+
+// An accepted stop with an answer that cannot be read is no error and claims no state.
+func TestSupervisorStopWithoutAReadableState(t *testing.T) {
+	for _, body := range []string{"", "[]", `{"id":4}`, `{"id":4,"state":5}`} {
+		c := serve(t, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, body) })
+		signedIn(t, c)
+		if state, err := c.StopSupervisor(t.Context(), 4); err != nil || state != "" {
+			t.Errorf("%q: %q %v", body, state, err)
+		}
 	}
 }
 
@@ -252,7 +268,7 @@ func TestSupervisorRefusalsKeepOnlyTheirCode(t *testing.T) {
 			io.WriteString(w, `{"detail":"`+code+`"}`)
 		})
 		signedIn(t, c2)
-		err := c2.StopSupervisor(t.Context(), 4)
+		_, err := c2.StopSupervisor(t.Context(), 4)
 		text, ok := SupervisorRefusalText(err)
 		if !ok || text != supervisorRefusals[code] {
 			t.Errorf("%s: %q %v", code, text, err)
@@ -264,7 +280,7 @@ func TestSupervisorRefusalsKeepOnlyTheirCode(t *testing.T) {
 		io.WriteString(w, `{"detail":"secret internal text"}`)
 	})
 	signedIn(t, c3)
-	err := c3.StopSupervisor(t.Context(), 4)
+	_, err := c3.StopSupervisor(t.Context(), 4)
 	var he *HTTPError
 	if _, ok := SupervisorRefusalText(err); ok || !errors.As(err, &he) || he.Code != "" || strings.Contains(err.Error(), "secret") {
 		t.Errorf("unknown code: %v", err)

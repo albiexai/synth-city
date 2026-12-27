@@ -302,13 +302,22 @@ func (c *Client) LaunchSupervisor(ctx context.Context, req SupervisorLaunch) (in
 	return supervisorSessionID(raw)
 }
 
-// StopSupervisor stops one of the user's Supervisors.
-func (c *Client) StopSupervisor(ctx context.Context, id int64) error {
+// StopSupervisor asks to stop one of the user's Supervisors and returns the state in the
+// answer. An accepted request can leave the Supervisor "stopping", so only the state says
+// that it stopped. It is empty when the answer has no readable state.
+func (c *Client) StopSupervisor(ctx context.Context, id int64) (string, error) {
 	if id <= 0 {
-		return errors.New("Supervisor session ID must be positive")
+		return "", errors.New("Supervisor session ID must be positive")
 	}
-	_, _, err := c.postJSON(ctx, fmt.Sprintf("%s/%d/stop", supervisorSessionsPath, id), struct{}{}, true)
-	return err
+	raw, _, err := c.postJSON(ctx, fmt.Sprintf("%s/%d/stop", supervisorSessionsPath, id), struct{}{}, true)
+	if err != nil {
+		return "", err
+	}
+	var view struct{ State string }
+	if json.Unmarshal(raw, &view) != nil {
+		return "", nil
+	}
+	return view.State, nil
 }
 
 // RestartSupervisor stops and launches again. Mode is plain or resume. It returns the new session ID.
