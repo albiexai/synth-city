@@ -113,7 +113,7 @@ class Chats:
         if not self._is_in(form):
             return {"ok": False, "error": "channel_not_found"}
         return {"ok": True, "messages": [
-            post for post in self.posts if post["channel"] == form["channel"] and post["ts"] >= form["oldest"]]}
+            post for post in self.posts if post["channel"] == form["channel"] and post["ts"] >= form.get("oldest", "")]}
 
     @property
     def calls(self) -> list[tuple[str, str]]:
