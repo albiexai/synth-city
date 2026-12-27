@@ -172,7 +172,7 @@ async def test_github_user_preview_is_an_admin_read(read_client, user_store, mon
     assert (await read_client.get(f"{API}/users", headers=member)).status_code == 200
     for headers in (admin, OPERATOR):
         response = await read_client.get(url, headers=headers)
-        assert response.status_code == 200
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
         assert response.json()["github_user_id"] == 91
 
 
