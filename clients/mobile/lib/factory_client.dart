@@ -911,8 +911,10 @@ final class _IoTransport implements FactoryTransport {
       final response = await _send(client, uri, session, post).timeout(_readTimeout);
       final remaining = _readTimeout - elapsed.elapsed;
       final status = response.statusCode;
-      // A Supervisor change can answer 201, and its refusal names a reason.
-      final change = post != null && uri.path.startsWith(_supervisorPath);
+      // A Supervisor change can answer 201. A refused Supervisor read or
+      // change names a reason.
+      final supervisor = uri.path.startsWith(_supervisorPath);
+      final change = post != null && supervisor;
       if (status == HttpStatus.ok || (change && status == HttpStatus.created)) {
         final body = await _body(response, _maxResponseBytes).timeout(remaining);
         return FactoryResponse(status, body);
@@ -925,9 +927,8 @@ final class _IoTransport implements FactoryTransport {
       final needsBody = status == HttpStatus.accepted ||
           status == HttpStatus.badRequest ||
           status == HttpStatus.forbidden ||
-          (change &&
-              (status == HttpStatus.conflict ||
-                  status == HttpStatus.unprocessableEntity)) ||
+          (supervisor && status == HttpStatus.conflict) ||
+          (change && status == HttpStatus.unprocessableEntity) ||
           (limited && post != null);
       if (needsBody && remaining > Duration.zero) {
         final budget = remaining < _controlBodyTimeout ? remaining : _controlBodyTimeout;
@@ -995,7 +996,8 @@ final class _IoTransport implements FactoryTransport {
 
   @override
   void close() {
-    for (final client in _active) {
+    // A closed request removes itself from the set, so go through a copy.
+    for (final client in _active.toList()) {
       client.close(force: true);
     }
   }
