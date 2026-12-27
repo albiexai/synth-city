@@ -70,13 +70,17 @@ Returns the signed-in caller and this factory. It refuses an anonymous caller wi
   "github_avatar_url": "https://avatars.githubusercontent.com/u/7",
   "instance_id": "1f0c6a52-6d0e-4f7a-9a53-2b8c1e4d5f60",
   "factory_name": null,
-  "controller_version": "4.5.0"
+  "controller_version": "4.7.0",
+  "supervisor_control": false,
+  "sign_in_method": "github"
 }
 ```
 
 - `role` is `admin` and `directed_preset_ids` is `"all"` when the caller uses the emergency key (`credential: "emergency_key"`).
 - `instance_id` is this factory's stable ID, also shown by the public `GET /api/v1/auth/status`. `factory_name` is the configured `SYNTH_CITY_INSTANCE_NAME`, or `null`.
 - `controller_version` is the configured `app_version` setting as-is, which matches the repository `VERSION` file. There is no separate development value. Clients compare it with their own version; the public `/health` leaves it out.
+- `supervisor_control` is `true` only for a phone session whose owner allowed control of their own Supervisor at sign-in.
+- `sign_in_method` is `github` or `local`. The emergency key has no such field.
 
 ### Operations Findings
 
@@ -84,7 +88,7 @@ Returns the signed-in caller and this factory. It refuses an anonymous caller wi
 GET /api/v1/health/findings?limit=50
 ```
 
-Public-safe, read-only detail behind the health reason codes. With sign-in on, it requires a signed-in user. `limit` accepts `1` to `200` (default `50`). Open findings appear first (newest first), followed by the most recently resolved findings. Findings contain identifiers and counts only — never prompts, tokens, or raw error text.
+Read-only detail behind the health reason codes for any signed-in user. `limit` accepts `1` to `200` (default `50`). Open findings appear first (newest first), followed by the most recently resolved findings. Findings contain identifiers and counts only — never prompts, tokens, or raw error text.
 
 Returns:
 
@@ -114,7 +118,7 @@ GET /api/v1/health/memory-diagnostics
 X-Synth-City-Operator-Token: <operator_token>
 ```
 
-Operator-protected (`require_operator`; with sign-in on, a signed-in admin or the emergency key) diagnostic stream returning newline-delimited JSON (`Content-Type: application/x-ndjson`, `Cache-Control: no-store`) of recorded process memory diagnostic samples when `MEMORY_DIAGNOSTICS_ENABLED=true`. Returns `503 operator_token_unconfigured` if `OPERATOR_TOKEN` is unset, or `401` if missing/invalid.
+Diagnostic stream for a signed-in admin or the emergency key, returning newline-delimited JSON (`Content-Type: application/x-ndjson`, `Cache-Control: no-store`) of recorded process memory diagnostic samples when `MEMORY_DIAGNOSTICS_ENABLED=true`. Without a credential it returns `401 signin_required`. A request that sends a key gets `401 operator_token_invalid` if it is wrong, or `503 operator_token_unconfigured` if `OPERATOR_TOKEN` is unset.
 
 ## System Status
 
@@ -124,7 +128,7 @@ Operator-protected (`require_operator`; with sign-in on, a signed-in admin or th
 GET /api/v1/status
 ```
 
-Read endpoint used by the UI header indicators. Unauthenticated with sign-in off; with sign-in on, it requires a signed-in user. Returns `SystemStatusResponse`:
+Read endpoint used by the UI header indicators. It requires a signed-in user. Returns `SystemStatusResponse`:
 
 - `claude_code_version`: detected Claude Code CLI version (cached in-process for 5 minutes), or `null`
 - `active_sessions`: integer counter (currently returns `0`; use [Agent Bridge](/api/agent-bridge) for live session counts)
@@ -140,7 +144,7 @@ Read endpoint used by the UI header indicators. Unauthenticated with sign-in off
 GET /api/v1/harness-scope
 ```
 
-Read endpoint (unauthenticated with sign-in off; admin with sign-in on) returning the OS users whose global `~/.claude` directory can be viewed on Harness pages, plus which user is the default:
+Admin read endpoint returning the OS users whose global `~/.claude` directory can be viewed on Harness pages, plus which user is the default:
 
 ```json
 {
