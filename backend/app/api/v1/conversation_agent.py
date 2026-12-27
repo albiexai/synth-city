@@ -9,7 +9,7 @@ from app.api.v1.quiet_json import INVALID, read_quiet_json
 from app.database import get_db
 from app.services.conversation import limits
 from app.services.conversation.replies import Reply, ReplyKind, ReplyRefused, ReplyState, send_reply
-from app.services.supervisor_caller import SupervisorCaller, resolve_supervisor_caller
+from app.services.supervisor_caller import OTHER_CREDENTIALS, SupervisorCaller, resolve_supervisor_caller
 
 _NO_STORE = {"Cache-Control": "no-store"}
 # JSON writes a character in at most 12 bytes. The rest is for the short fields and the names.
@@ -39,7 +39,10 @@ async def require_replying_supervisor(request: Request, db: Database) -> Supervi
     """The table has these routes as inline, so each one must have this check. No other credential passes."""
     caller = await resolve_supervisor_caller(request, db)
     if caller is None:
-        raise HTTPException(403, detail="supervisor_session_required", headers=_NO_STORE)
+        # As on every other route of the app, nobody at all gets 401.
+        status, code = (403, "supervisor_session_required") if any(
+            header in request.headers for header in OTHER_CREDENTIALS) else (401, "signin_required")
+        raise HTTPException(status, detail=code, headers=_NO_STORE)
     if not caller.teams:
         raise HTTPException(403, detail="supervisor_team_not_acting", headers=_NO_STORE)
     return caller

@@ -43,7 +43,7 @@ _MAIL_ROUTES = frozenset(
     )
 )
 _CONVERSATION_ROUTES = frozenset({("POST", settings.api_v1_prefix + "/conversation/replies")})
-_OTHER_CREDENTIALS = ("authorization", "x-synth-city-operator-token", USER_SESSION_HEADER,
+OTHER_CREDENTIALS = ("authorization", "x-synth-city-operator-token", USER_SESSION_HEADER,
                       "x-synth-city-session-token", "x-synth-city-proposed-session-token")
 
 
@@ -122,7 +122,7 @@ async def resolve_supervisor_caller(
         raise HTTPException(403, detail="loopback_required")
     if not _is_direct(request):
         raise HTTPException(403, detail="supervisor_request_not_direct")
-    if any(header in request.headers for header in _OTHER_CREDENTIALS):
+    if any(header in request.headers for header in OTHER_CREDENTIALS):
         raise HTTPException(400, detail="supervisor_mixed_credentials")
 
     pane = resolve_request_pane_detailed(request, max_parent_walk=16, supervisor_server=True).pane
