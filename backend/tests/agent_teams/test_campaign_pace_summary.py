@@ -133,12 +133,8 @@ async def test_a_session_that_expires_in_the_last_wait_submits_nothing(db, team,
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("required", [True, False], ids=["sign-in required", "sign-in not required"])
 @pytest.mark.parametrize("change", ["revoke", "rotate"])
-async def test_a_credential_that_ends_in_flight_submits_only_without_required_sign_in(
-    change, required, db, team, monkeypatch,
-):
-    monkeypatch.setattr(settings, "signin_required", required)
+async def test_a_credential_that_ends_in_flight_submits_nothing(change, db, team, monkeypatch):
     campaign_id, actor_id = team.campaign.id, team.actor.id
     request_id = await _asked(db, team, monkeypatch)
     sessions = async_sessionmaker(db.bind, expire_on_commit=False)
@@ -152,16 +148,14 @@ async def test_a_credential_that_ends_in_flight_submits_only_without_required_si
                         other, actor_id, during, {"actor_kind": "operator", "actor_reference": "fixture"})
             return await submit_supervisor_campaign_pace(request_id, _submission(), actor=actor, db=mine)
 
-    if required:
-        with pytest.raises(HTTPException) as refused:
-            await submit(change)
-        assert (refused.value.status_code, refused.value.detail["code"]) == (403, "campaign_summary_wrong_author")
-        assert (await pace.read(db, campaign_id))["pace_summary"] is None
-        if change == "revoke":
-            async with sessions.begin() as other:
-                (await other.get(MailExternalActor, actor_id)).revoked_at = None
-        change = None
-    assert (await submit(change))["author_role"] == "supervisor"
+    with pytest.raises(HTTPException) as refused:
+        await submit(change)
+    assert (refused.value.status_code, refused.value.detail["code"]) == (403, "campaign_summary_wrong_author")
+    assert (await pace.read(db, campaign_id))["pace_summary"] is None
+    if change == "revoke":
+        async with sessions.begin() as other:
+            (await other.get(MailExternalActor, actor_id)).revoked_at = None
+    assert (await submit())["author_role"] == "supervisor"
 
 
 @pytest.mark.invariant

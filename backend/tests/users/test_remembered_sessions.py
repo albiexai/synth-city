@@ -108,33 +108,6 @@ async def test_a_configured_limit_never_lengthens_a_remembered_session(configure
     await assert_ends_after(works, token, timedelta(days=7))
 
 
-async def test_remember_is_ignored_with_the_switch_off(configure, issue, works, user_store, device):  # noqa: F811
-    ticked, _ = await issue(remember=True)
-    local, _ = await issue(method="local", remember=True)
-    configure(signin_required=False)
-    # A row that was remembered while the switch was on follows the old rule again. A local one is not accepted.
-    await assert_ends_after(works, ticked, timedelta(hours=12))
-    assert not await works(local, START)
-    for client, age in (("browser", timedelta(hours=12)), ("device", timedelta(hours=12)), ("mobile", timedelta(days=7))):
-        token, session_id = await issue(client=client, remember=True)
-        await assert_ends_after(works, token, age)
-        async with user_store() as db:
-            assert not (await db.get(UserSession, session_id)).remembered
-
-    http, _ = device
-    await seed_pinned(user_store)
-    assert (await http.post(DEVICE_START, json={"client": "device", "remember": True})).status_code == 200
-    poll = await http.post(DEVICE_POLL, json={"handle": "synthetic-unknown-handle", "remember": True})
-    assert refusal(poll) == (400, "github_state_invalid")
-    signed_in = await http.post(COMPLETE, json={
-        "code": FAKE_CODE, "state": (await start(http))["state"], "code_verifier": VERIFIER, "remember": True,
-    })
-    sessions = await http.get(f"{AUTH}/sessions", headers={USER_SESSION: signed_in.json()["session_token"]})
-    assert set(sessions.json()[0]) == {
-        "id", "client", "created_at", "last_used_at", "expires_at", "revoked_at", "user_agent",
-    }
-
-
 @pytest.mark.parametrize(("sent", "remembered"), [(True, True), (False, False), ("true", False), (1, False), (None, False)])
 async def test_web_sign_in_remembers_only_a_ticked_box(configure, web, user_store, sent, remembered):  # noqa: F811
     http, _ = web

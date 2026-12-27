@@ -39,7 +39,6 @@ from app.services.principal import Principal
 from app.services.user_sessions import USER_SESSION_HEADER, _utc_now, create_session, revoke_user_sessions
 from tests import auth_clients as callers
 from tests.test_auth_clients import TEAM_ID, session_maker as session_maker
-from tests.users.test_user_sessions import signin_config as signin_config
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
@@ -57,19 +56,6 @@ WRITES = {
 needs_postgres = pytest.mark.skipif(
     not POSTGRES, reason="Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated PostgreSQL database")
 ENDED = (401, {"detail": "user_session_invalid"})
-
-
-@pytest.fixture(params=[True, False], ids=["required", "switch-off"])
-def required(request, signin_config, monkeypatch):
-    """Sign-in is on in both cases. ``False`` is a v4.6 factory with GitHub sign-in."""
-    signin_config.signin_required = request.param
-    monkeypatch.setattr(settings, "signin_required", request.param)
-    return request.param
-
-
-def mode_id(value):
-    """The id of a ``required`` value that is in one table with other names."""
-    return ("required" if value else "switch-off") if isinstance(value, bool) else None
 
 
 async def seed(maker):
@@ -191,7 +177,7 @@ async def test_policy_lock_lets_a_foreign_key_check_pass():
     assert " ".join(sql.split()).endswith("FOR NO KEY UPDATE")
 
 
-# What the caller loses, and the answer with required sign-in. None: this write needs only what is left.
+# What the caller loses, and the answer. None: this write needs only what is left.
 LOSSES = [
     *((write, "session", ENDED) for write in WRITES),
     *((write, "role and team", (403, {"detail": {"code": "admin_required"}}))
@@ -203,11 +189,8 @@ LOSSES = [
 ]
 
 
-# With no refusal the answer is the same in both modes, so that case runs once, with required sign-in.
-@pytest.mark.parametrize("required, write, loss, refusal", [
-    (mode, *case) for case in LOSSES for mode in (True, False) if mode or case[2]
-], indirect=["required"], ids=mode_id)
-async def test_a_caller_who_lost_access_during_the_wait(write, loss, refusal, required, store, monkeypatch):
+@pytest.mark.parametrize("write, loss, refusal", LOSSES)
+async def test_a_caller_who_lost_access_during_the_wait(write, loss, refusal, store, monkeypatch):
     token = await sign_in(store, CALLER)
 
     async def lose():
@@ -227,15 +210,14 @@ async def test_a_caller_who_lost_access_during_the_wait(write, loss, refusal, re
     with callers.gated_app(store) as app:
         response = await call(app, token, write)
     assert len(seen) == 2  # The caller lost the access during the request.
-    if refusal is None or not required:  # Without required sign-in the answer is the one of v4.6.1.
+    if refusal is None:
         assert response.status_code == WRITES[write][3], response.json()
         return
     assert (response.status_code, response.json()) == refusal
     assert await policy_state(store) == seen[-1]
 
 
-@pytest.mark.parametrize("required", [True], indirect=True, ids=mode_id)
-async def test_only_the_last_use_is_saved_before_the_handler_works(required, store, monkeypatch):
+async def test_only_the_last_use_is_saved_before_the_handler_works(store, monkeypatch):
     """The session's own write is over before the handler starts, and a late failure takes back only the handler's."""
     token = await sign_in(store, CALLER, renews=True)
     before, state = await last_use(store), await policy_state(store)
@@ -261,15 +243,12 @@ async def test_only_the_last_use_is_saved_before_the_handler_works(required, sto
 
 @needs_postgres
 @pytest.mark.parametrize("renews", [True, False], ids=["renewed", "fresh"])
-# A tab's rotate and revoke have the same assertions in both modes, so they run once, with required sign-in.
-@pytest.mark.parametrize("required, request_name", [
-    (True, "rotate"), (True, "revoke"), *((mode, write) for write in WRITES for mode in (True, False)),
-], indirect=["required"], ids=mode_id)
+@pytest.mark.parametrize("request_name", ["rotate", "revoke", *WRITES])
 @pytest.mark.parametrize("ending, user_id", [
     ("all access", OLDEST), ("all access", CALLER), ("undo claim", OLDEST), ("removal", CALLER),
 ])
 async def test_ending_access_never_deadlocks_with_a_request_of_that_person(
-    ending, user_id, request_name, renews, required, postgres, monkeypatch,
+    ending, user_id, request_name, renews, postgres, monkeypatch,
 ):
     """The end of access has the policy lock when the request arrives. Both finish, and no access is left."""
     if request_name == "remove a Director" and user_id == OLDEST:
@@ -308,10 +287,8 @@ async def test_ending_access_never_deadlocks_with_a_request_of_that_person(
     monkeypatch.setattr(policy, "serialize_policy_write", hold)
     with callers.gated_app(postgres) as app:  # A deadlock is an exception here, in one or the other.
         _, response = await asyncio.wait_for(asyncio.gather(end(), request(app)), 20)
-    if request_name in WRITES and required:
+    if request_name in WRITES:
         assert (response.status_code, response.json()) == ENDED
-    elif response.status_code == 400:  # As in v4.6.1: the creator of a team was removed first.
-        assert (request_name, ending, response.json()) == ("create a team", "removal", {"detail": "User not found"})
     else:  # The request finished first, or it found the credential already ended.
         assert response.status_code in {200, 201, 204, 404, 409}, response.json()
     async with postgres() as db:
@@ -350,11 +327,9 @@ async def issue_in_triage(db, monkeypatch):
     ("actor-ack", (403, "external_actor_credential_changed")), ("check-in", (403, "supervisor_actor_not_bound")),
     ("difficulty", (403, "supervisor_actor_not_bound"))])
 async def test_a_mail_write_and_the_end_of_its_credential_take_turns(
-    write, refusal, change, first, store, signin_config, monkeypatch,
+    write, refusal, change, first, store, monkeypatch,
 ):
     """The first one has the actor's row, and the other waits for its commit. Only a write that came first is stored."""
-    signin_config.signin_required = True
-    monkeypatch.setattr(settings, "signin_required", True)
     # A check-in reads these after its commit. They are not part of this case.
     monkeypatch.setattr(github_team_idle_service, "projection", AsyncMock(return_value=[]))
     monkeypatch.setattr(mail_request_stall_service, "projection", AsyncMock(
@@ -438,12 +413,8 @@ async def test_a_mail_write_and_the_end_of_its_credential_take_turns(
 
 
 @needs_postgres
-async def test_a_difficulty_change_never_deadlocks_with_a_send_about_the_same_issue(
-    postgres, signin_config, monkeypatch,
-):
+async def test_a_difficulty_change_never_deadlocks_with_a_send_about_the_same_issue(postgres, monkeypatch):
     """A send locks its actor and then the issue's scope. A deadlock is an exception here, in one or the other."""
-    signin_config.signin_required = True
-    monkeypatch.setattr(settings, "signin_required", True)
     async with postgres() as db:
         tool = await external_mail.create_actor(
             db, MailExternalActorCreate(actor_key="fixture-tool", display_name="Tool"))

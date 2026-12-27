@@ -43,7 +43,8 @@ from app.services.operations_health_service import operations_health_service
 from app.services.user_sessions import create_session
 from app.utils import peer_process
 
-pytestmark = pytest.mark.invariant
+# Sign-in is always required since SI-D1, so no factory gives these answers. The cleanup deletes this file.
+pytestmark = [pytest.mark.invariant, pytest.mark.skip(reason="the mode without sign-in is gone (SI-D1)")]
 
 ANSWERS = Path(__file__).resolve().parents[1] / "fixtures" / "v461_answers.json"
 KEY = "synthetic-v461-operator-key"
