@@ -852,12 +852,55 @@ func TestLaunchSendsPermissionMode(t *testing.T) {
 	press(m, "right")
 	says("Mode ‹ Full access ›", "Nothing is refused.")
 	press(m, "enter")
+	press(m, "L")
+	press(m, "up") // the mode
+	press(m, "right")
+	says("Mode ‹ Ask in the terminal ›")
+	for range 3 {
+		press(m, "up") // the harness
+	}
+	press(m, "right")
+	says("Mode ‹ Work without asking ›") // a new harness starts at the first mode again
+	press(m, "esc")
+	r.modes = []string{"plan_first"} // a mode this client does not know
+	press(m, "L")
+	says("Mode ‹ plan_first ›", "https://albiex.org/docs/guide/supervisor-guide")
+	press(m, "esc")
 	want := []factory.SupervisorLaunch{
 		{PresetID: 3, ScopeID: 5, Provider: "claude-code", PermissionMode: "unattended"},
 		{PresetID: 3, ScopeID: 5, Provider: "codex-cli", PermissionMode: "full_access"},
 	}
 	if !slices.Equal(r.launches, want) {
 		t.Fatalf("launches: %+v", r.launches)
+	}
+}
+
+func TestShortLaunchFormScrollsToTheModeLimits(t *testing.T) {
+	m, r := actionModel(t)
+	r.modes = []string{"unattended", "ask"}
+	m.width, m.height = 80, 10
+	view := func() string { return render(m.screen(epoch)) }
+	press(m, "end") // the screen behind the form is scrolled
+	press(m, "L")
+	assertGolden(t, "supervisor_launch_form_short", view()) // the form opens at its top
+	top := view()
+	press(m, "pgdown")
+	if got := strings.Join(strings.Fields(view()), " "); !strings.Contains(got, "can start other programs. Limits: https://albiex.org/docs/guide/supervisor-guide") {
+		t.Fatalf("the end of the limits is not shown:\n%s", view())
+	}
+	press(m, "pgup")
+	if view() != top {
+		t.Fatalf("PgUp did not return to the top:\n%s", view())
+	}
+	press(m, "pgdown")
+	press(m, "esc")
+	press(m, "L")
+	if view() != top {
+		t.Fatalf("the form did not open at its top again:\n%s", view())
+	}
+	m.width = 30 // a narrow terminal cuts the end of the command bar, not the page hint
+	if got := view(); !strings.Contains(got, "PgUp/PgDn page") {
+		t.Fatalf("the page hint is cut:\n%s", got)
 	}
 }
 
