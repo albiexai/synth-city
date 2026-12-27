@@ -99,7 +99,7 @@ Hooks are stored in `settings.json` under the `hooks` key, organized by event:
 | `~/.claude/settings.json` | User hooks |
 | `<project>/.claude/settings.json` | Project hooks |
 
-- **Director key:** Because hooks execute commands, creating, updating, or deleting hooks requires the Director key (`X-Synth-City-Operator-Token`) whenever one is configured. With sign-in on, it requires a signed-in admin or the emergency key.
+- **Access:** Hooks execute commands. Reading, creating, updating and deleting them need a [signed-in admin](/guide/users-and-team-directors#roles-and-the-first-admin) or the [emergency key](/guide/users-and-team-directors#the-emergency-operator-key).
 - **Global scope:** User-scope hooks follow the **Global scope of** selector (`X-Harness-Scope-User`) on two-user installs.
 
 ## Tips
