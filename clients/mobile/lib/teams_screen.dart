@@ -139,11 +139,11 @@ class TeamsScreen extends StatelessWidget {
                       const SizedBox(height: 10),
                       SupervisorCard(
                         look: value.session,
-                        onWatch: (id) => openSupervisorWatch(
+                        onWatch: (session) => openSupervisorWatch(
                           context,
                           client: client,
                           origin: origin,
-                          sessionId: id,
+                          session: session,
                           onSignInRequired: onSignInRequired,
                         ),
                       ),
