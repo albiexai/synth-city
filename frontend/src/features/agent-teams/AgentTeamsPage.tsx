@@ -36,6 +36,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { TEAM_SLOT_COLOR_OPTIONS } from '@/lib/agentTeamColors'
+import { MODAL_SIZES } from '@/lib/constants'
 import { cn } from '@/lib/utils'
 import { autonomousLeaderSlotId } from './leaderSlot'
 import { fetchCCSessions } from '@/features/cc-bridge/api'
@@ -767,6 +768,9 @@ function SlotDialog({
   )
 }
 
+/** The result comes below the members, so scroll to it once when it appears. */
+const showLaunchResult = (result: HTMLElement | null) => result?.scrollIntoView?.({ block: 'start' })
+
 function LaunchPlanDialog({
   plan,
   result,
@@ -790,7 +794,7 @@ function LaunchPlanDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-4xl">
+      <DialogContent className={cn(MODAL_SIZES.LG, 'flex flex-col')}>
         <DialogHeader>
           <DialogTitle>Launch Plan</DialogTitle>
           {plan && (
@@ -800,66 +804,76 @@ function LaunchPlanDialog({
           )}
         </DialogHeader>
         {loading && <div className="py-8 text-sm text-muted-foreground">Planning launch...</div>}
-        {plan && (
-          <div className="space-y-3">
-            {plan.items.map((item) => (
-              <div key={item.slot_id} className="rounded-lg border p-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <p className="font-semibold">{item.slot_name}</p>
-                      <Badge variant="outline" className={actionBadgeClass(item.action)}>
-                        {item.action}
-                      </Badge>
-                      <Badge variant="secondary">{item.provider}</Badge>
+        {(plan || result) && (
+          // Only this part scrolls, so the title and the buttons stay in view with a long roster.
+          <div
+            role="region"
+            aria-label="Launch plan members"
+            tabIndex={0}
+            className="min-h-0 space-y-3 overflow-y-auto rounded-lg outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {plan && (
+              <div className="space-y-3">
+                {plan.items.map((item) => (
+                  <div key={item.slot_id} className="rounded-lg border p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-semibold">{item.slot_name}</p>
+                          <Badge variant="outline" className={actionBadgeClass(item.action)}>
+                            {item.action}
+                          </Badge>
+                          <Badge variant="secondary">{item.provider}</Badge>
+                        </div>
+                        <p className="mt-1 text-sm text-muted-foreground">{item.repo_path}</p>
+                        {(item.model || item.reasoning_effort) && (
+                          <p className="mt-1 text-sm text-muted-foreground [overflow-wrap:anywhere]">
+                            {`Model: ${[item.model || 'default', item.reasoning_effort ? `${item.reasoning_effort} effort` : null].filter(Boolean).join(' · ')}`}
+                          </p>
+                        )}
+                      </div>
+                      <p className="text-sm text-muted-foreground">{item.status}</p>
                     </div>
-                    <p className="mt-1 text-sm text-muted-foreground">{item.repo_path}</p>
-                    {(item.model || item.reasoning_effort) && (
-                      <p className="mt-1 text-sm text-muted-foreground [overflow-wrap:anywhere]">
-                        {`Model: ${[item.model || 'default', item.reasoning_effort ? `${item.reasoning_effort} effort` : null].filter(Boolean).join(' · ')}`}
+                    {item.reasons.length > 0 && (
+                      <p className="mt-3 text-sm text-muted-foreground">{item.reasons.join('; ')}</p>
+                    )}
+                    {(item.action === 'adopt' || item.block_code === 'unbound_pane_requires_operator_adoption') && (
+                      <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">
+                        Unbound pane: {String(item.matching_session?.tmux_target ?? 'unknown')} (PID {String(item.matching_session?.pid ?? 'unknown')}).
+                        Its current prompt and authority were not created by this roster.
                       </p>
                     )}
+                    {item.warnings && item.warnings.length > 0 && (
+                      <div className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-sm text-amber-800 dark:text-amber-300">
+                        {item.warnings.join('; ')}
+                      </div>
+                    )}
                   </div>
-                  <p className="text-sm text-muted-foreground">{item.status}</p>
-                </div>
-                {item.reasons.length > 0 && (
-                  <p className="mt-3 text-sm text-muted-foreground">{item.reasons.join('; ')}</p>
-                )}
-                {(item.action === 'adopt' || item.block_code === 'unbound_pane_requires_operator_adoption') && (
-                  <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">
-                    Unbound pane: {String(item.matching_session?.tmux_target ?? 'unknown')} (PID {String(item.matching_session?.pid ?? 'unknown')}).
-                    Its current prompt and authority were not created by this roster.
-                  </p>
-                )}
-                {item.warnings && item.warnings.length > 0 && (
-                  <div className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-sm text-amber-800 dark:text-amber-300">
-                    {item.warnings.join('; ')}
+                ))}
+              </div>
+            )}
+            {result && (
+              <div key={result.launch_id} ref={showLaunchResult} className="space-y-3 border-t pt-4">
+                <p className="text-sm font-medium">Launch #{result.launch_id}: {result.status}</p>
+                {result.items.map((item) => (
+                  <div key={`${item.slot_id}-${item.status}`} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3">
+                    <div>
+                      <p className="font-medium">{item.slot_name}</p>
+                      <p className="text-sm text-muted-foreground">
+                        {item.tmux_target ?? item.session_name ?? item.error ?? item.repo_path}
+                      </p>
+                      {item.message && <p className="mt-1 text-sm">{item.message}</p>}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {item.workspace_trust_changed && <Badge variant="secondary">Workspace trust changed</Badge>}
+                      <Badge variant={item.status === 'failed' ? 'destructive' : 'outline'}>
+                        {item.status}
+                      </Badge>
+                    </div>
                   </div>
-                )}
+                ))}
               </div>
-            ))}
-          </div>
-        )}
-        {result && (
-          <div className="space-y-3 border-t pt-4">
-            <p className="text-sm font-medium">Launch #{result.launch_id}: {result.status}</p>
-            {result.items.map((item) => (
-              <div key={`${item.slot_id}-${item.status}`} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3">
-                <div>
-                  <p className="font-medium">{item.slot_name}</p>
-                  <p className="text-sm text-muted-foreground">
-                    {item.tmux_target ?? item.session_name ?? item.error ?? item.repo_path}
-                  </p>
-                  {item.message && <p className="mt-1 text-sm">{item.message}</p>}
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  {item.workspace_trust_changed && <Badge variant="secondary">Workspace trust changed</Badge>}
-                  <Badge variant={item.status === 'failed' ? 'destructive' : 'outline'}>
-                    {item.status}
-                  </Badge>
-                </div>
-              </div>
-            ))}
+            )}
           </div>
         )}
         <DialogFooter>
