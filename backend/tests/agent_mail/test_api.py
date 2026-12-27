@@ -475,7 +475,6 @@ async def _director_wake_world(db, monkeypatch):
     monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client")
     monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
     monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     own, other = AgentTeamPreset(name="Woken team"), AgentTeamPreset(name="Other team")
     db.add_all([own, other])
     await db.flush()
@@ -833,7 +832,6 @@ def _continuation_request_body(item):
 async def test_continuation_request_and_explicit_leader_decision_are_idempotent(
     client, db, monkeypatch, provider
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _scope, members, tokens, _workspace = await _continuation_approval_fixture(
         db, provider
     )
@@ -1006,7 +1004,6 @@ async def test_continuation_request_and_explicit_leader_decision_are_idempotent(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pi_distinct_leader_and_read_but_unacked_owner_wakes_are_exact(client, db, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _scope, members, tokens, _workspace = await _continuation_approval_fixture(db, "pi-cli")
     _stub_continuation_github(monkeypatch)
     sessions = (await db.execute(select(MailAgentSession).where(MailAgentSession.source == "mcp"))).scalars().all()
@@ -1054,7 +1051,6 @@ async def test_pi_distinct_leader_and_read_but_unacked_owner_wakes_are_exact(cli
 async def test_recovery_checkpoint_requires_operator_release_before_decision_and_ack(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(settings, "operator_token", "checkpoint-operator-token")
     item, scope, members, tokens, _workspace = await _continuation_approval_fixture(db)
     monkeypatch.setattr(settings, "github_recovery_only_attempt", (
@@ -1216,7 +1212,6 @@ async def test_recovery_checkpoint_requires_operator_release_before_decision_and
 async def test_recovery_checkpoint_release_refuses_stale_authority(
     client, db, monkeypatch, changed
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(settings, "operator_token", "checkpoint-operator-token")
     item, scope, _members, tokens, workspace = await _continuation_approval_fixture(db)
     monkeypatch.setattr(settings, "github_recovery_only_attempt", (
@@ -1276,7 +1271,6 @@ async def test_recovery_checkpoint_release_refuses_stale_authority(
 async def test_recovery_checkpoint_release_rechecks_lease_at_conditional_write(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(settings, "operator_token", "checkpoint-operator-token")
     item, scope, _members, tokens, workspace = await _continuation_approval_fixture(db)
     monkeypatch.setattr(settings, "github_recovery_only_attempt", (
@@ -1342,7 +1336,6 @@ async def test_recovery_checkpoint_release_rechecks_lease_at_conditional_write(
 async def test_recovery_only_attempt_refuses_other_item_proposals(
     client, db, monkeypatch, selector_field
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, scope, _members, tokens, _workspace = await _continuation_approval_fixture(db)
     selector_scope_id = scope.id + 1 if selector_field == "scope" else scope.id
     selector_item_id = item.id + 1 if selector_field == "item" else item.id
@@ -1371,7 +1364,6 @@ async def test_recovery_only_attempt_refuses_other_item_proposals(
 async def test_continuation_decision_refuses_initial_plan_authority(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, tokens = await _dispatch_approval_fixture(db)
     requested = await client.post(
         "/api/v1/agent-mail/approval-requests",
@@ -1406,7 +1398,6 @@ async def test_continuation_decision_cannot_approve_expired_revision(
     db,
     monkeypatch,
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _scope, _members, tokens, _workspace = (
         await _continuation_approval_fixture(db)
     )
@@ -1454,7 +1445,6 @@ async def test_continuation_decision_cannot_approve_expired_revision(
 async def test_continuation_requester_cancels_without_operator_impersonation(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _scope, _members, tokens, _workspace = (
         await _continuation_approval_fixture(db)
     )
@@ -1499,7 +1489,6 @@ async def test_continuation_requester_cancels_without_operator_impersonation(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["plan", "continuation"])
 async def test_a_rejection_wakes_the_owner_for_exactly_its_message(client, db, monkeypatch, kind):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     if kind == "plan":
         item, members, tokens = await _dispatch_approval_fixture(db)
         approval = await client.post(
@@ -1529,7 +1518,6 @@ async def test_a_rejection_wakes_the_owner_for_exactly_its_message(client, db, m
 async def test_continuation_decision_guard_uses_database_current_escalation(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _scope, _members, tokens, _workspace = (
         await _continuation_approval_fixture(db)
     )
@@ -1577,7 +1565,6 @@ async def test_continuation_decision_guard_uses_database_current_escalation(
 async def test_continuation_decision_guard_uses_database_current_leader(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, scope, members, tokens, _workspace = await _continuation_approval_fixture(db)
     _stub_continuation_github(monkeypatch)
     replacement_slot = AgentTeamSlot(
@@ -1661,7 +1648,6 @@ async def test_continuation_decision_guard_uses_database_current_leader(
 async def test_continuation_ack_rejects_wrong_acquisition_and_changed_head(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _scope, _members, tokens, workspace = (
         await _continuation_approval_fixture(db)
     )
@@ -1733,7 +1719,6 @@ async def test_continuation_ack_rechecks_pr_head_after_snapshot(
     db,
     monkeypatch,
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _scope, _members, tokens, workspace = (
         await _continuation_approval_fixture(db)
     )
@@ -1955,7 +1940,6 @@ async def test_normalized_initial_request_supersedes_stale_attempt_identity(db):
 async def test_cancel_synchronizes_request_revision_and_mail_root(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, members, tokens = await _dispatch_approval_fixture(db)
     response = await client.post(
         "/api/v1/agent-mail/approval-requests",
@@ -2067,7 +2051,6 @@ async def test_normalized_initial_request_derives_current_owner_and_leader(db):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_refused_plan_limit_is_recorded_without_approval_then_cleared_on_admission(client, db, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, tokens = await _dispatch_approval_fixture(db)
     item_id, nonce = item.id, item.dispatch_nonce
     scope = await db.get(TeamGithubScope, item.scope_id)
@@ -2127,7 +2110,6 @@ async def test_refused_plan_limit_is_recorded_without_approval_then_cleared_on_a
 async def test_refused_plan_limit_keeps_history_hidden_when_plan_is_already_admitted(
     client, db, monkeypatch, approval_status
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, tokens = await _dispatch_approval_fixture(db)
     item_id, scope_id, nonce = item.id, item.scope_id, item.dispatch_nonce
     scope = await db.get(TeamGithubScope, scope_id)
@@ -2187,7 +2169,6 @@ async def test_refused_plan_limit_keeps_history_hidden_when_plan_is_already_admi
 async def test_explicit_initial_approval_route_commits_authority_then_links_mail(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, members, tokens = await _dispatch_approval_fixture(db)
     observed_linkage = []
 
@@ -2229,7 +2210,6 @@ async def test_explicit_initial_approval_route_commits_authority_then_links_mail
 async def test_approval_request_route_returns_stable_delivery_integrity_error(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, tokens = await _dispatch_approval_fixture(db)
 
     async def fail_delivery(*_args, **_kwargs):
@@ -2255,7 +2235,6 @@ async def test_approval_request_route_returns_stable_delivery_integrity_error(
 async def test_cancel_between_request_delivery_and_link_supersedes_mail(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, members, tokens = await _dispatch_approval_fixture(db)
     original_send = agent_mail_service.send_message
     nudges = []
@@ -2305,7 +2284,6 @@ async def test_cancel_between_request_delivery_and_link_supersedes_mail(
 async def test_explicit_initial_approval_route_repairs_durable_boundaries(
     client, db, monkeypatch, stage
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, members, tokens = await _dispatch_approval_fixture(db)
     approval, _created = await github_approval_service.create_initial_request(
         db,
@@ -2364,7 +2342,6 @@ async def test_explicit_initial_approval_route_repairs_durable_boundaries(
 async def test_migrated_keyless_approval_root_replays_without_redelivery(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, members, tokens = await _dispatch_approval_fixture(db)
     approval, _created = await github_approval_service.create_initial_request(
         db,
@@ -2417,7 +2394,6 @@ async def test_migrated_keyless_approval_root_replays_without_redelivery(
 async def test_generic_context_request_creates_no_approval_authority(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, members, tokens = await _dispatch_approval_fixture(db)
 
     response = await client.post(
@@ -2444,7 +2420,6 @@ async def test_generic_context_request_creates_no_approval_authority(
 async def test_explicit_leader_decision_is_linked_to_current_round(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, members, tokens = await _dispatch_approval_fixture(db)
     leader, owner = members
     request = await client.post(
@@ -2506,7 +2481,6 @@ async def test_explicit_leader_decision_is_linked_to_current_round(
 async def test_terminal_approval_request_replay_cannot_replace_approved_evidence(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, tokens = await _dispatch_approval_fixture(db)
     original = await client.post(
         "/api/v1/agent-mail/approval-requests",
@@ -2565,7 +2539,6 @@ async def test_terminal_approval_request_replay_cannot_replace_approved_evidence
 async def test_decision_route_returns_stable_delivery_integrity_error(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, tokens = await _dispatch_approval_fixture(db)
     approval = await client.post(
         "/api/v1/agent-mail/approval-requests",
@@ -2602,7 +2575,6 @@ async def test_decision_route_returns_stable_delivery_integrity_error(
 
 
 async def _escalated_initial_approval(client, db, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, tokens = await _dispatch_approval_fixture(db)
     headers = [{"X-Synth-City-Session-Token": token} for token in tokens]
     approval = await client.post("/api/v1/agent-mail/approval-requests", headers=headers[1], json={
@@ -2750,7 +2722,6 @@ async def test_escalated_initial_rejection_preserves_stops_and_current_authority
 async def test_decision_update_refuses_database_current_escalation(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, members, tokens = await _dispatch_approval_fixture(db)
     approval_response = await client.post(
         "/api/v1/agent-mail/approval-requests",
@@ -2796,7 +2767,6 @@ async def test_decision_update_refuses_database_current_escalation(
 async def test_decision_integration_refuses_attempt_drift_after_authority_commit(
     client, db, monkeypatch, drift, expected_detail
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, tokens = await _dispatch_approval_fixture(db)
     approval_response = await client.post(
         "/api/v1/agent-mail/approval-requests",
@@ -2851,7 +2821,6 @@ async def test_decision_integration_refuses_attempt_drift_after_authority_commit
 async def test_identical_rejection_replay_does_not_advance_twice(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, tokens = await _dispatch_approval_fixture(db)
     approval_request = await client.post(
         "/api/v1/agent-mail/approval-requests",
@@ -2906,7 +2875,6 @@ async def test_identical_rejection_replay_does_not_advance_twice(
 async def test_decision_route_recovers_committed_authority(
     client, db, monkeypatch, stage
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, members, tokens = await _dispatch_approval_fixture(db)
     approval_response = await client.post(
         "/api/v1/agent-mail/approval-requests",
@@ -2981,7 +2949,6 @@ async def test_decision_route_recovers_committed_authority(
 async def test_approved_decision_replay_reapplies_item_integration(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, members, tokens = await _dispatch_approval_fixture(db)
     approval_response = await client.post(
         "/api/v1/agent-mail/approval-requests",
@@ -3087,7 +3054,6 @@ async def test_approved_decision_replay_reapplies_item_integration(
 async def test_rejection_opens_next_round_and_clears_old_ack(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, members, tokens = await _dispatch_approval_fixture(db)
     leader, owner = members
     item.ack_received_at = datetime.utcnow()
@@ -3135,7 +3101,6 @@ async def test_rejection_opens_next_round_and_clears_old_ack(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_decision_route_requires_a_session_token(client, db, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, _tokens = await _dispatch_approval_fixture(db)
 
     response = await client.post(
@@ -3159,7 +3124,6 @@ async def test_decision_route_requires_a_session_token(client, db, monkeypatch):
 async def test_decision_route_requires_stable_approval_request_id(
     client, db, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, tokens = await _dispatch_approval_fixture(db)
 
     response = await client.post(
@@ -3182,7 +3146,6 @@ async def test_decision_route_requires_stable_approval_request_id(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stale_leader_token_cannot_record_a_decision(client, db, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, members, tokens = await _dispatch_approval_fixture(db)
     leader, owner = members
     request = await client.post(
@@ -3223,7 +3186,6 @@ async def test_stale_leader_token_cannot_record_a_decision(client, db, monkeypat
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_decision_route_refuses_the_owner_as_approver(client, db, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, tokens = await _dispatch_approval_fixture(db)
     approval_request = await client.post(
         "/api/v1/agent-mail/approval-requests",
@@ -3258,7 +3220,6 @@ async def test_decision_route_refuses_the_owner_as_approver(client, db, monkeypa
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_decision_route_ignores_generic_context_roots(client, db, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _members, tokens = await _dispatch_approval_fixture(db)
     payload = {
         "work_item_id": item.id,
@@ -3435,50 +3396,12 @@ async def test_inbox_read_ack_endpoints(client, db):
     assert resp.status_code == 200
 
 
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_explicit_opt_out_inbox_refreshes_stale_mcp_session(client, db, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    member = await _member(db, "ra", "alpha")
-    stale_seen_at = datetime.utcnow() - timedelta(hours=3)
-    session = MailAgentSession(
-        member_id=member.id,
-        provider="codex-cli",
-        source="mcp",
-        session_key="mcp:abc",
-        cwd=member.repo_path,
-        mailbox_status="offline",
-        last_seen_at=stale_seen_at,
-        capability_token_hash=agent_mail_service.hash_capability_token("stale-token"),
-    )
-    db.add(session)
-    await seat(db, session)
-    await db.refresh(session)
-
-    resp = await client.get(
-        "/api/v1/agent-mail/agent/inbox",
-        headers={"X-Synth-City-Session-Token": "stale-token"},
-    )
-
-    assert resp.status_code == 200
-    await db.refresh(session)
-    assert session.mailbox_status == "connected"
-    assert session.last_seen_at > stale_seen_at
-
-    async with signed_in_member(app, db) as person:
-        resp = await person.get("/api/v1/agent-mail/team?sync=false")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["members"][0]["status"] == "connected"
-
-
 DIRECTOR_HEADERS = {"X-Synth-City-Operator-Token": "test-director-key"}
 
 
 @pytest_asyncio.fixture
 async def auth_client(db, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", "test-director-key")
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr("app.services.agent_mail_service.discover_agent_sessions", lambda: [])
     external_agent_mail_service._send_windows.clear()
     async with app_client(db) as auth_client:
@@ -3498,7 +3421,6 @@ async def _fresh_client(db, mp, *, auth=False):
     """The ``client`` fixture (or, with ``auth``, ``auth_client``) for one variant, with its patches on ``mp``."""
     mp.setattr(settings, "operator_token", "test-director-key")
     if auth:
-        mp.setattr(settings, "mail_capability_tokens_required", True)
         mp.setattr("app.services.agent_mail_service.discover_agent_sessions", lambda: [])
         external_agent_mail_service._send_windows.clear()
     async with app_client(db) as fresh:
@@ -3705,15 +3627,8 @@ async def test_actor_ack_obeys_its_thread_access_and_preserves_receipts(auth_cli
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_install_status_reports_the_actual_authentication_mode(monkeypatch):
-    # Scenario: strict, then opt-out, each with its own patches (was 2 parametrized cases).
-    await _run_variants(monkeypatch, _case_install_status_reports_the_actual_authentication_mode,
-                        [{"required": required} for required in [True, False]])
-
-
-async def _case_install_status_reports_the_actual_authentication_mode(monkeypatch, required):
     from app.services import agent_mail_install_service as install
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", required)
     monkeypatch.setattr("app.services.pi_mail_readiness.pi_mail_readiness", lambda: (False, "test"))
     monkeypatch.setattr(install.mcp_service, "get_server", AsyncMock(return_value=None))
     for name in ("_installed_mail_hooks", "installed_codex_hooks", "installed_copilot_hooks",
@@ -3723,7 +3638,7 @@ async def _case_install_status_reports_the_actual_authentication_mode(monkeypatc
                  "copilot_mcp_installed", "opencode_cli_available", "opencode_mcp_installed"):
         monkeypatch.setattr(install, name, lambda: False)
     status = await install.get_install_status()
-    assert status.mail_capability_tokens_required is required
+    assert status.mail_capability_tokens_required is True
 
 
 @pytest.mark.invariant
@@ -3739,16 +3654,15 @@ async def test_session_reads_work_without_a_configured_director_key(auth_client,
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_opt_out_still_refuses_supplied_invalid_credentials(monkeypatch):
+async def test_invalid_credentials_are_refused_on_reads(monkeypatch):
     # Scenario: each supplied invalid credential, each on its own database and client (was 4 parametrized cases).
-    await _run_variants(monkeypatch, _case_opt_out_still_refuses_supplied_invalid_credentials, [
+    await _run_variants(monkeypatch, _case_invalid_credentials_are_refused_on_reads, [
         {"headers": headers}
         for headers in [{"X-Synth-City-Operator-Token": "wrong"}, {"X-Synth-City-Session-Token": "wrong"},
                         {"X-Synth-City-Operator-Token": ""}, {"X-Synth-City-Session-Token": ""}]])
 
 
-async def _case_opt_out_still_refuses_supplied_invalid_credentials(auth_client, monkeypatch, headers):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
+async def _case_invalid_credentials_are_refused_on_reads(auth_client, headers):
     for endpoint in ("team?sync=false", "messages", "messages/1/thread"):
         response = await auth_client.get(f"/api/v1/agent-mail/{endpoint}", headers=headers)
         assert response.status_code == 401
@@ -3775,14 +3689,7 @@ async def test_broadcast_receipt_grants_thread_access_only_to_its_recipient(auth
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_member_metadata_changes_require_the_director(monkeypatch):
-    # Scenario: strict, then opt-out, each on its own database and client (was 2 parametrized cases).
-    await _run_variants(monkeypatch, _case_member_metadata_changes_require_the_director,
-                        [{"required": required} for required in [True, False]])
-
-
-async def _case_member_metadata_changes_require_the_director(auth_client, db, monkeypatch, required):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", required)
+async def test_member_metadata_changes_require_the_director(auth_client, db):
     owner = await member(db, "metadata-owner")
     session = await session_headers(db, owner)
     endpoint = f"/api/v1/agent-mail/members/{owner.id}"
@@ -3828,8 +3735,6 @@ async def _case_install_reads_use_the_director_key_in_strict_mode(auth_client, d
         response = await auth_client.get(endpoint, headers=headers)
         assert response.status_code == 401
     assert (await auth_client.get(endpoint, headers=DIRECTOR_HEADERS)).status_code == 200
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    assert (await auth_client.get(endpoint, headers={"X-Synth-City-Operator-Token": "wrong"})).status_code == 401
 
 
 @pytest.mark.invariant
@@ -3912,23 +3817,19 @@ async def test_actor_replies_apply_the_same_thread_gate_as_reads(auth_client, db
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_opt_out_preserves_legacy_session_liveness(monkeypatch):
+async def test_a_session_without_a_live_pane_is_refused(monkeypatch):
     # Scenario: an offline session and a dead pane, each on its own database, client and patches.
-    await _run_variants(monkeypatch, _case_opt_out_preserves_legacy_session_liveness,
+    await _run_variants(monkeypatch, _case_a_session_without_a_live_pane_is_refused,
                         [{"state": state} for state in ["offline", "dead-pane"]])
 
 
-async def _case_opt_out_preserves_legacy_session_liveness(auth_client, db, monkeypatch, state):
+async def _case_a_session_without_a_live_pane_is_refused(auth_client, db, monkeypatch, state):
     from app.utils import peer_process
 
     owner = await member(db, "liveness-owner")
     headers = await session_headers(db, owner, status="offline" if state == "offline" else "connected")
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_: False)
     assert (await auth_client.get("/api/v1/agent-mail/agent/inbox", headers=headers)).status_code == 401
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    response = await auth_client.get("/api/v1/agent-mail/agent/inbox", headers=headers)
-    assert response.status_code == 200
-    assert response.json()["member_id"] == owner.id
 
 
 @pytest.mark.invariant
@@ -3948,14 +3849,7 @@ async def _case_no_content_hooks_keep_the_native_fail_soft_exception(auth_client
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_mail_reads_validate_every_supplied_credential(monkeypatch):
-    # Scenario: strict, then opt-out, each on its own database and client (was 2 parametrized cases).
-    await _run_variants(monkeypatch, _case_mail_reads_validate_every_supplied_credential,
-                        [{"required": required} for required in [True, False]])
-
-
-async def _case_mail_reads_validate_every_supplied_credential(auth_client, db, monkeypatch, required):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", required)
+async def test_mail_reads_validate_every_supplied_credential(auth_client, db):
     owner = await member(db, "combined-credentials")
     session = await session_headers(db, owner)
     for headers in ({**session, "X-Synth-City-Operator-Token": "wrong"},
@@ -3968,16 +3862,14 @@ async def _case_mail_reads_validate_every_supplied_credential(auth_client, db, m
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kinds", [("message",), ("context_request", "handoff")], ids=["message", "request"])
 async def test_member_thread_writes_require_participation(monkeypatch, kinds):
-    # Scenario: every kind of the group through HTTP and the service, strict and opt-out, each on its own database
+    # Scenario: every kind of the group through HTTP and the service, each on its own database
     # and client. The groups stay apart: a message's participant follow-up differs from a request's
-    # (was 12 parametrized cases).
+    # (was 12 parametrized cases, with the opt-out rows).
     await _run_variants(monkeypatch, _case_member_thread_writes_require_participation, [
-        {"required": required, "path": path, "kind": kind}
-        for kind in kinds for path in ["http", "service"] for required in [True, False]])
+        {"path": path, "kind": kind} for kind in kinds for path in ["http", "service"]])
 
 
-async def _case_member_thread_writes_require_participation(auth_client, db, monkeypatch, required, path, kind):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", required)
+async def _case_member_thread_writes_require_participation(auth_client, db, path, kind):
     sender, recipient, outsider, root, _ = await request_thread(db)
     headers = await session_headers(db, outsider)
     before_messages = (await db.execute(select(MailMessage.id, MailMessage.request_status))).all()
@@ -4020,10 +3912,10 @@ async def _case_member_thread_writes_require_participation(auth_client, db, monk
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_install_writes_require_a_configured_director_key(monkeypatch):
-    # Scenario: every harness's apply and uninstall, strict and opt-out, each on its own database, client and patches
-    # (was 16 parametrized cases).
+    # Scenario: every harness's apply and uninstall, each on its own database, client and patches
+    # (was 16 parametrized cases, with the opt-out rows).
     await _run_variants(monkeypatch, _case_install_writes_require_a_configured_director_key, [
-        {"required": required, "harness": harness, "action": action, "service": service}
+        {"harness": harness, "action": action, "service": service}
         for harness, action, service in [
             ("claude-code", "apply", "apply_claude_code_install"),
             ("claude-code", "uninstall", "uninstall_claude_code"),
@@ -4033,15 +3925,13 @@ async def test_install_writes_require_a_configured_director_key(monkeypatch):
             ("copilot", "uninstall", "uninstall_copilot"),
             ("opencode", "apply", "apply_opencode_install"),
             ("opencode", "uninstall", "uninstall_opencode"),
-        ]
-        for required in [True, False]])
+        ]])
 
 
-async def _case_install_writes_require_a_configured_director_key(auth_client, monkeypatch, required, harness, action, service):
+async def _case_install_writes_require_a_configured_director_key(auth_client, monkeypatch, harness, action, service):
     from app.models.schemas import AgentMailInstallStatus
     from app.services import agent_mail_install_service as install
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", required)
     status = AgentMailInstallStatus(claude_code_hooks=[], claude_code_hooks_missing=[],
         claude_code_mcp_installed=False, codex_cli_available=False, codex_mcp_installed=False,
         curl_available=False, shim_path="test-shim", python_path="test-python", synth_city_url="http://test")
@@ -4097,6 +3987,15 @@ async def test_required_check_watch_requires_current_member_auth_and_explicit_co
     monkeypatch.setattr(github_ci_watch_service,'register',private_failure)
     response=await client.post(path,json=payload,headers=headers)
     assert response.status_code==409 and 'private-fixture' not in response.text
+def _verified_pane(monkeypatch):
+    """A caller in the pane of team slot 1. A registration needs one before the OpenCode gate."""
+    async def slot_binding(_db, _pane):
+        return SimpleNamespace(slot_id=1, preset_id=1)
+
+    monkeypatch.setattr("app.api.v1.agent_mail.agent_mail_service.resolve_pane_binding", slot_binding)
+    return peer_process.PeerPane(pane_pid=10, pane_proc_start="500", tmux_target="%1", peer_pid=30)
+
+
 def _register_body(provider="opencode-cli"):
     return {"provider": provider, "cwd": "/tmp/opencode-version-fixture", "session_key": f"{provider}:version-fixture", "pid": 4242, "source": "mcp",
             "team_preset_id": 1, "team_slot_id": 1}
@@ -4114,9 +4013,8 @@ async def test_register_refuses_opencode_below_2_or_unknown(monkeypatch):
 async def _case_register_refuses_opencode_below_2_or_unknown(client, monkeypatch, state):
     from app.services import opencode_version
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    resolution = SimpleNamespace(pane=None, walked_pids=(31, 30))
-    monkeypatch.setattr("app.api.v1.agent_mail.resolve_request_pane", lambda _request: None)
+    pane = _verified_pane(monkeypatch)
+    resolution = SimpleNamespace(pane=pane, walked_pids=(31, 30))
     monkeypatch.setattr("app.api.v1.agent_mail.resolve_request_pane_detailed", lambda _request: resolution)
     seen = []
 
@@ -4129,7 +4027,7 @@ async def _case_register_refuses_opencode_below_2_or_unknown(client, monkeypatch
     assert response.status_code == 409
     assert response.json()["detail"] == opencode_version.BLOCK_CODE
     # The gate saw the kernel-derived chain, not the claimed pid in the body.
-    assert seen == [(None, (31, 30))]
+    assert seen == [(pane, (31, 30))]
 
 
 @pytest.mark.invariant
@@ -4137,9 +4035,8 @@ async def _case_register_refuses_opencode_below_2_or_unknown(client, monkeypatch
 async def test_register_accepts_opencode_running_the_trusted_v2_binary(client, monkeypatch):
     from app.services import opencode_version
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    monkeypatch.setattr("app.api.v1.agent_mail.resolve_request_pane", lambda _request: None)
-    monkeypatch.setattr("app.api.v1.agent_mail.resolve_request_pane_detailed", lambda _request: SimpleNamespace(pane=None, walked_pids=(31,)))
+    resolution = SimpleNamespace(pane=_verified_pane(monkeypatch), walked_pids=(31,))
+    monkeypatch.setattr("app.api.v1.agent_mail.resolve_request_pane_detailed", lambda _request: resolution)
     monkeypatch.setattr(opencode_version, "member_gate_for_peer", lambda pane, walked: opencode_version.VersionGate("ok", "2.0.29", None))
     response = await client.post("/api/v1/agent-mail/agent/register", json=_register_body())
     assert response.status_code == 200, response.text
@@ -4151,8 +4048,8 @@ async def test_register_accepts_opencode_running_the_trusted_v2_binary(client, m
 async def test_register_gate_applies_only_to_opencode(client, monkeypatch):
     from app.services import opencode_version
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    monkeypatch.setattr("app.api.v1.agent_mail.resolve_request_pane", lambda _request: None)
+    pane = _verified_pane(monkeypatch)
+    monkeypatch.setattr("app.api.v1.agent_mail.resolve_request_pane", lambda _request: pane)
 
     def forbidden(*_args, **_kwargs):
         raise AssertionError("the OpenCode gate ran for another provider")
@@ -4168,7 +4065,6 @@ async def test_register_gates_and_binds_the_same_resolved_pane(client, monkeypat
     from app.utils import peer_process
     from app.services import opencode_version
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
     pane = peer_process.PeerPane(pane_pid=10, pane_proc_start="500", tmux_target="%1", peer_pid=30)
     resolutions = []
 

@@ -106,13 +106,11 @@ async def test_two_agents_at_once_keep_their_own_slots(session_maker):  # noqa: 
     assert [[message["body_markdown"] for message in inbox] for inbox in inboxes] == [[], ["For the second"]]
 
 
-@pytest.mark.parametrize("tokens_required", [True, False])
 @pytest.mark.parametrize("missing", ["team_preset_id", "team_slot_id"])
 async def test_a_later_check_in_a_request_refuses_a_session_that_lost_its_team_or_slot(
-    missing, tokens_required, session_maker, monkeypatch,  # noqa: F811
+    missing, session_maker, monkeypatch,  # noqa: F811
 ):
     """These checks have no database, so they do not see the binding. The rule must hold without it."""
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", tokens_required)
     with callers.gated_app(session_maker) as app:
         async with session_maker() as db, callers.agent(app, db, slot_id=SLOT_ID):
             session = await db.scalar(select(MailAgentSession))
