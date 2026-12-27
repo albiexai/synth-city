@@ -1,4 +1,4 @@
-"""The four calls to Slack's Web API that the chat needs.
+"""The calls to Slack's Web API that the chat needs.
 
 An error carries a fixed code: no token, no address and no text of an answer.
 """
@@ -125,6 +125,17 @@ class SlackClient:
             return Unclear() if error.code in _UNCLEAR else Refused(error.code)
         sent_at = _time_of(body.get("ts"))
         return Sent(body["ts"], sent_at) if sent_at else Unclear()
+
+    async def can_read(self, channel: str) -> bool | Retry:
+        """Whether the bot is in this chat: Slack lets it read no other one. What it read is not used.
+
+        ``Retry``: Slack did not say.
+        """
+        try:
+            await self._call("conversations.history", self._bot_token, channel=channel, limit="1")
+        except SlackError as error:
+            return Retry(error.after_seconds) if error.code in _NOT_ACCEPTED | _UNCLEAR else False
+        return True
 
     async def find_part(self, channel: str, part_key: str, *, since: datetime) -> Sent | None:
         """The part, if Slack has it from our own bot. None also when Slack does not tell."""

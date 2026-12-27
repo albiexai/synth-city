@@ -65,7 +65,7 @@ async def controller(desk, monkeypatch):
     monkeypatch.setattr(signals, "_wake", {})
     monkeypatch.setattr(worker, "_pause", pause)
     monkeypatch.setattr(worker, "ConversationWorker", lambda sessions: desk.worker)
-    async with worker.conversation_lifespan(desk.sessions):
+    async with worker.conversation_lifespan(desk.sessions, {}):
         await asyncio.wait_for(looked.get(), 20)
         yield sweep
 
@@ -197,7 +197,7 @@ async def test_recover_comes_before_the_channels(desk, monkeypatch):
     async with desk.sessions.begin() as db:
         db.add(reservation(1))
     monkeypatch.setattr(signals, "_wake", {})
-    async with worker.conversation_lifespan(desk.sessions):
+    async with worker.conversation_lifespan(desk.sessions, {}):
         assert await desk.end() == ABANDONED
 
 
@@ -275,8 +275,12 @@ async def test_shutdown_ends_a_running_delivery(desk, monkeypatch, caplog, hangs
     assert await desk.end() == ABANDONED and "Enter" not in desk.terminal.steps
 
 
-@pytest.mark.parametrize("test_instance", [False, True])
-async def test_test_instance_starts_no_worker(sessions, monkeypatch, test_instance):
+@pytest.mark.parametrize(("test_instance", "tokens", "expected"), [
+    (False, ("xapp-invented", "xoxb-invented"), ["start slack", "socket", "socket stops", "stop"]),
+    (False, ("xapp-invented", ""), ["start nothing", "stop"]), (True, ("xapp-invented", "xoxb-invented"), []),
+], ids=["slack", "no slack", "test instance"])
+async def test_chat_starts_before_the_socket(sessions, monkeypatch, test_instance, tokens, expected):
+    """The sender has its adapters before ``recover``, and the socket starts after it. A test instance has neither."""
     from app import main
     from app.services import provider_upgrade
     from app.services.cc_bridge import pty_relay
@@ -284,12 +288,22 @@ async def test_test_instance_starts_no_worker(sessions, monkeypatch, test_instan
     calls = []
 
     @asynccontextmanager
-    async def observe(factory):
+    async def observe(factory, adapters):
         assert factory is sessions
-        calls.append("start")
+        calls.append(f"start {' '.join(adapters) or 'nothing'}")
         yield
         calls.append("stop")
 
+    @asynccontextmanager
+    async def socket(self, factory):
+        assert factory is sessions
+        calls.append("socket")
+        yield
+        calls.append("socket stops")
+
+    monkeypatch.setattr(main.SlackChannel, "running", socket)
+    for name, token in zip(("slack_app_token", "slack_bot_token"), tokens):
+        monkeypatch.setattr(main.settings, name, token)
     monkeypatch.setattr(main.settings, "test_instance", test_instance)
     monkeypatch.setattr(main, "AsyncSessionLocal", sessions)
     monkeypatch.setattr(main, "engine", SimpleNamespace(dispose=AsyncMock()))
@@ -309,5 +323,5 @@ async def test_test_instance_starts_no_worker(sessions, monkeypatch, test_instan
     monkeypatch.setattr(pty_relay, "close_all_relays", AsyncMock())
     monkeypatch.setattr(main, "conversation_lifespan", observe)
     async with main.lifespan(main.app):
-        assert calls == ([] if test_instance else ["start"])
-    assert calls == ([] if test_instance else ["start", "stop"])
+        assert calls == expected[:len(expected) // 2]
+    assert calls == expected
