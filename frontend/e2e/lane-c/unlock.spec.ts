@@ -103,13 +103,17 @@ test('@active a redirect to another origin receives no credential', async ({ bro
   const elsewhere = `${await listen(other)}/`
   // The controller's stand-in: it passes each request to the instance, and redirects the audit events elsewhere.
   let redirected = 0
+  let allowed = 0
+  // Host and port are the instance's alone: the request line of an incoming request gives only the path.
+  const { hostname, port } = new URL(baseURL!)
   const front = createServer((incoming, outgoing) => {
     if (incoming.url!.startsWith('/api/v1/factory/audit-events')) {
       redirected += 1
       outgoing.writeHead(307, { location: elsewhere }).end()
       return
     }
-    incoming.pipe(request(new URL(incoming.url!, baseURL), { method: incoming.method, headers: incoming.headers }, (answer) => {
+    incoming.pipe(request({ hostname, port, path: incoming.url, method: incoming.method, headers: incoming.headers }, (answer) => {
+      if (incoming.headers['x-synth-city-operator-token'] === DIRECTOR_KEY && answer.statusCode === 200) allowed += 1
       outgoing.writeHead(answer.statusCode!, answer.headers)
       answer.pipe(outgoing)
     }))
@@ -121,6 +125,7 @@ test('@active a redirect to another origin receives no credential', async ({ bro
     await context.addInitScript(([name, key]) => { if (location.protocol === 'http:') sessionStorage.setItem(name, key) }, [KEY_STORAGE, DIRECTOR_KEY])
     const page = await context.newPage()
     await page.goto(`${origin}/insights/audit`)
+    await expect.poll(() => allowed).toBeGreaterThan(0)  // The key does reach its own controller.
     await expect.poll(() => redirected).toBeGreaterThan(0)
     // Soft: when the redirect is followed, this text is missing and the next line shows what arrived.
     await expect.soft(page.getByText('Events are not shown. The read was refused or failed.')).toBeVisible()
