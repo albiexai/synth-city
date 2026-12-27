@@ -381,7 +381,7 @@ void main() {
           } else if (screen == 'about') {
             await tap(find.byTooltip('More options'));
             await tap(find.text('About'));
-            expect(find.text('Read-only prototype'), findsOneWidget);
+            expect(find.text('Read-only by default'), findsOneWidget);
             expect(find.text('Controller version 4.5.0'), findsOneWidget);
           } else if (screen == 'controller_old' || screen == 'controller_new') {
             expect(find.text('Overview unavailable'), findsNothing);

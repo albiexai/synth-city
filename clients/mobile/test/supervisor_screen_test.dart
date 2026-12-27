@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
+import 'package:synth_mobile/supervisor_card.dart';
 import 'package:synth_mobile/supervisor_screen.dart';
 import 'package:synth_mobile/terminal_screen.dart';
 import 'package:xterm2/xterm.dart' as xterm;
@@ -369,4 +370,48 @@ void main() {
       });
     }
   }
+
+  for (final mode in Brightness.values) {
+    for (final scale in [1.0, 2.0]) {
+      testWidgets('control offer golden, ${scale}x text in ${mode.name}', (
+        tester,
+      ) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 420);
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.view.reset);
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        var asked = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            debugShowCheckedModeBanner: false,
+            theme: blueHourTheme(mode),
+            home: PhoneControl(
+              allowed: false,
+              signInAgain: () => asked++,
+              child: const Scaffold(
+                body: SingleChildScrollView(
+                  padding: EdgeInsets.all(20),
+                  child: SupervisorCard(
+                    look: (session: null, failure: null),
+                    onWatch: _unused,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final suffix = scale == 1.0 ? '' : '_200pct';
+        await expectLater(
+          find.byType(MaterialApp),
+          matchesGoldenFile('goldens/control_offer_${mode.name}$suffix.png'),
+        );
+        await tester.tap(find.text('Sign in again to control it'));
+        expect(asked, 1);
+      });
+    }
+  }
 }
+
+void _unused(int id) {}

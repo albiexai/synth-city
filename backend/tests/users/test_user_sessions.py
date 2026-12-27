@@ -40,7 +40,6 @@ def signin_config(monkeypatch):
         github_oauth_client_secret=FIXTURE_SECRET,
         synth_city_public_url="https://factory.invalid",
         github_device_flow_enabled=False,
-        mail_capability_tokens_required=True,
         operator_token=OPERATOR["X-Synth-City-Operator-Token"],
         user_session_idle_minutes=720,
         user_session_max_hours=168,

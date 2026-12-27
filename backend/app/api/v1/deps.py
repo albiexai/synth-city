@@ -68,8 +68,6 @@ def require_current_mail_session(session: MailAgentSession) -> None:
         raise HTTPException(status_code=401, detail="session_token_closed")
     if _lost_its_slot(session):
         raise HTTPException(status_code=401, detail="session_token_stale")
-    if not settings.mail_capability_tokens_required:
-        return
     if session.mailbox_status == "offline":
         raise HTTPException(status_code=401, detail="session_token_stale")
     if session.team_slot_id is None:
@@ -111,12 +109,10 @@ async def _pane_is_bound_to_its_slot(db: AsyncSession, session: MailAgentSession
 async def mail_session(
     x_synth_city_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
-) -> Optional[MailAgentSession]:
+) -> MailAgentSession:
     """Resolve the calling session from its capability token."""
     if not x_synth_city_session_token:
-        if settings.mail_capability_tokens_required:
-            raise HTTPException(status_code=401, detail="session_token_required")
-        return None
+        raise HTTPException(status_code=401, detail="session_token_required")
 
     session = await _session_for_capability(db, x_synth_city_session_token)
     if session is not None:
@@ -241,9 +237,8 @@ SessionProblem = Literal["invalid", "closed", "stale"]
 def _attribution_session_problem(session: MailAgentSession) -> SessionProblem | None:
     """Why this session is not fresh enough to be named in an audit event, or None if it is. (#945)
 
-    The strict rules, whatever ``mail_capability_tokens_required`` says: the session is not closed, its mailbox is not
-    offline, and a role-bearing (slot-bound) session has a recorded pane that is alive. With sign-in required, a session
-    without a slot is stale too (#2641). A person's write that carries such a session is refused (#1292).
+    A fresh session is not closed, its mailbox is not offline, and it has a slot (#2641) and a recorded pane that is
+    alive. A person's write that carries such a session is refused (#1292).
     This does not change ``require_current_mail_session`` or any Mail authentication.
     """
     if session.closed_at is not None:
