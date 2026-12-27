@@ -1,6 +1,7 @@
 import type { Page } from '@playwright/test'
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
+import { watchEarlyReads } from '../support/person'
 
 // IH-4a: the Installation page does not scroll sideways at 390 px, and its text meets AA contrast in both
 // themes, on the Checks tab and on the Settings in force tab. The reads are served in the browser, with long
@@ -287,15 +288,23 @@ for (const theme of ['light', 'dark'] as Theme[]) {
   })
 }
 
-test('@active the Settings in force tab asks for no code with sign-in off, also after a click from the Checks tab', async ({ page }) => {
-  const asked: string[] = []
-  page.on('request', request => { if (request.url().includes('/installation/connect-phone')) asked.push(request.url()) })
-  await serve(page)
-  await page.goto('/installation?tab=settings')
-  await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
-  await expect(page.getByRole('region', { name: 'Connect a phone' })).toHaveCount(0)
-  await page.getByRole('tab', { name: 'Checks' }).click()
-  await page.getByRole('tab', { name: 'Settings in force' }).click()
-  await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
-  expect(asked).toEqual([])
+test.describe('with the emergency key', () => {
+  test.use({ person: 'key' })
+
+  test('@active the Settings in force tab asks for no code with the emergency key, also after a click from the Checks tab', async ({ page, guard }) => {
+    const leaves = watchEarlyReads(page)
+    const asked: string[] = []
+    page.on('request', request => { if (request.url().includes('/installation/connect-phone')) asked.push(request.url()) })
+    await serve(page)
+    await page.goto('/installation?tab=settings')
+    await expect(page.getByRole('group', { name: 'Using the emergency key' })).toBeVisible()
+    await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Connect a phone' })).toHaveCount(0)
+    await page.getByRole('tab', { name: 'Checks' }).click()
+    await page.getByRole('tab', { name: 'Settings in force' }).click()
+    await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
+    expect(asked).toEqual([])
+    await page.waitForLoadState('networkidle')
+    await leaves(guard, [])
+  })
 })

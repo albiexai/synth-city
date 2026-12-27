@@ -6,9 +6,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Locator, Page, Request } from '@playwright/test'
 import { useTheme } from '../support/contrast'
-import { enterDirectorKey, expectDirectorKeyDialog } from '../support/director-key'
+import { submitKeyOnSignIn } from '../support/director-key'
 import { CREDENTIAL_HEADERS, expect, test, type Guard } from '../support/guard'
 import { verifyInstance } from '../support/instance-identity'
+import { watchEarlyReads } from '../support/person'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
 const signInOrigin = 'http://127.0.0.1:' + process.env.E2E_ISOLATION_PORT
@@ -323,27 +324,36 @@ for (const width of [1440, 390]) {
       })
     })
 
-    test('@active sign-in off uses the Director key at ' + width + 'px in ' + theme, async ({ page, guard }) => {
-      await page.setViewportSize(viewport)
-      await useTheme(page, theme)
-      const seen = recordCredentials(page, guard)
-      // Docs crew is seeded and has no active campaign.
-      await page.goto(campaigns)
-      await selectCampaignTeam(page, 5)
-      await expect(page.getByRole('link', { name: 'Users', exact: true, includeHidden: true })).toHaveCount(0)
-      await page.getByRole('button', { name: 'Start a campaign', exact: true }).click()
-      await expectDirectorKeyDialog(page)
-      const preview = waitForResponse(page, 'GET', '/api/v1/agent-teams/5/campaign/start')
-      await enterDirectorKey(page)
-      const response = await preview
-      expect(response.status()).toBe(200)
-      expect(credentialNames(response.request())).toEqual([keyHeader])
-      const dialog = page.getByRole('dialog', { name: 'Start a campaign' })
-      await expect(dialog).toBeVisible()
-      await fitsViewport(page)
-      await dialog.getByRole('button', { name: 'Cancel' }).click()
-      await expect(dialog).toBeHidden()
-      seen.expectSingle()
+    test.describe('with the emergency key at ' + width + 'px in ' + theme, () => {
+      test.use({ viewport, person: 'nobody' })
+
+      test('@active the campaign preview uses only the key entered on the sign-in page', async ({ page, guard }) => {
+        const leaves = watchEarlyReads(page)
+        // Not useTheme(): its script also runs on the about:blank page that ends watchEarlyReads, which has no storage.
+        await page.addInitScript((value) => { if (location.protocol === 'http:') localStorage.setItem('theme', value) }, theme)
+        const seen = recordCredentials(page, guard)
+        await page.goto('/sign-in?returnTo=' + encodeURIComponent(campaigns))
+        await submitKeyOnSignIn(page)
+        await expect(page).toHaveURL((url) => url.pathname === campaigns)
+        // Docs crew is seeded and has no active campaign.
+        await selectCampaignTeam(page, 5)
+        const preview = waitForResponse(page, 'GET', '/api/v1/agent-teams/5/campaign/start')
+        await page.getByRole('button', { name: 'Start a campaign', exact: true }).click()
+        const response = await preview
+        expect(response.status()).toBe(200)
+        expect(credentialNames(response.request())).toEqual([keyHeader])
+        // The key is known: the page does not ask for it a second time.
+        await expect(page.getByRole('dialog', { name: 'Director key' })).toHaveCount(0)
+        const dialog = page.getByRole('dialog', { name: 'Start a campaign' })
+        await expect(dialog).toBeVisible()
+        await fitsViewport(page)
+        await expect(page.locator('html')).toHaveClass(theme)
+        await dialog.getByRole('button', { name: 'Cancel' }).click()
+        await expect(dialog).toBeHidden()
+        seen.expectSingle()
+        await page.waitForLoadState('networkidle')
+        await leaves(guard, [])
+      })
     })
   }
 }
