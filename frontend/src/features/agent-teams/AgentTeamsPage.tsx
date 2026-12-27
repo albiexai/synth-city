@@ -925,6 +925,12 @@ export function AgentTeamsPage() {
   const [autonomyLoading, setAutonomyLoading] = useState(false)
   const [autonomyRefreshing, setAutonomyRefreshing] = useState(false)
   const [autonomyTab, setAutonomyTab] = useState<'roster' | 'autonomy'>(requestedTab === 'autonomy' ? 'autonomy' : 'roster')
+  // #3284: true once the person has opened a tab of this team. A read then no longer picks the tab.
+  const tabChosenRef = useRef(false)
+  const chooseTab = (tab: 'roster' | 'autonomy') => {
+    tabChosenRef.current = true
+    setAutonomyTab(tab)
+  }
   const [autonomyLastRefreshedAt, setAutonomyLastRefreshedAt] = useState<Date | null>(null)
   const [autonomyLoadError, setAutonomyLoadError] = useState<string | null>(null)
   const [autonomyDataPresetId, setAutonomyDataPresetId] = useState<number | null>(null)
@@ -950,6 +956,9 @@ export function AgentTeamsPage() {
       tokenPromiseRef.current = null
     }
   }, [selectedPresetId, contextParams])
+
+  // Another team starts with its own first tab.
+  useLayoutEffect(() => () => { tabChosenRef.current = false }, [selectedPresetId])
 
   useEffect(() => () => {
     tokenResolverRef.current?.(null)
@@ -1034,7 +1043,7 @@ export function AgentTeamsPage() {
         if (initial) {
           try {
             const scopes = await fetchTeamGithubScopes(initial)
-            if (requestId === presetRequestIdRef.current) setAutonomyTab(scopes.scopes.length ? 'autonomy' : 'roster')
+            if (requestId === presetRequestIdRef.current && !tabChosenRef.current) setAutonomyTab(scopes.scopes.length ? 'autonomy' : 'roster')
           } catch { /* Keep roster usable when the scope read is unavailable. */ }
         }
       }
@@ -1282,7 +1291,7 @@ export function AgentTeamsPage() {
 
   // The switch, its confirmation and the Director key stay in the Autonomy tab. The header button opens it there.
   const openAutonomySwitch = () => {
-    setAutonomyTab('autonomy')
+    chooseTab('autonomy')
     window.setTimeout(() => document.getElementById('autonomy-enabled')?.focus(), 50)
   }
 
@@ -1559,11 +1568,12 @@ export function AgentTeamsPage() {
                 />}
               />
 
-              <HumanActionSummary key={selectedPreset.id} presetId={selectedPreset.id} onInspectAutonomy={() => setAutonomyTab('autonomy')} />
-              <Tabs value={autonomyTab} onValueChange={(value) => setAutonomyTab(value as 'roster' | 'autonomy')} className="border-t pt-5">
+              <HumanActionSummary key={selectedPreset.id} presetId={selectedPreset.id} onInspectAutonomy={() => chooseTab('autonomy')} />
+              <Tabs value={autonomyTab} onValueChange={(value) => chooseTab(value as 'roster' | 'autonomy')} className="border-t pt-5">
                 <TabsList>
-                  <TabsTrigger value="roster">Members</TabsTrigger>
-                  <TabsTrigger value="autonomy">Autonomy</TabsTrigger>
+                  {/* onClick too: a click on the tab that is open already is a choice, but no change of value. */}
+                  <TabsTrigger value="roster" onClick={() => chooseTab('roster')}>Members</TabsTrigger>
+                  <TabsTrigger value="autonomy" onClick={() => chooseTab('autonomy')}>Autonomy</TabsTrigger>
                 </TabsList>
                 <TabsContent value="roster" className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-3">
