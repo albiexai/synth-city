@@ -1,19 +1,27 @@
 import { expect, test } from '../support/guard'
+import { watchEarlyReads } from '../support/person'
 import type { SupervisorSession } from '../../src/features/supervisor/types'
 
-// S6b (#2380): a Supervisor belongs to a signed-in user. On a factory with sign-in off, which is how the e2e instance
-// runs, Supervisor is not in the navigation, and the route says why. The page fits a phone, with no sideways scroll.
+// S6b (#2380): a Supervisor belongs to a signed-in user. The emergency key is nobody's account, so with it the page says
+// what it needs and offers no launch. The page fits a phone, with no sideways scroll.
 // The signed-in launch journey uses synthetic responses and never starts a real Supervisor.
 
 test.use({ viewport: { width: 390, height: 844 }, person: 'member' })
 
-test('@active with sign-in off, Supervisor is not in the navigation and its route says it needs sign-in', async ({ page }) => {
-  await page.goto('/supervisor')
-  await expect(page.getByRole('heading', { name: 'Supervisor sessions need sign-in' })).toBeVisible()
-  await expect(page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Supervisor' })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Launch' })).toHaveCount(0)
-  const widths = await page.evaluate(() => ({ document: document.documentElement.scrollWidth, viewport: document.documentElement.clientWidth }))
-  expect(widths.document, 'the page is wider than the viewport').toBeLessThanOrEqual(widths.viewport)
+test.describe('with the emergency key', () => {
+  test.use({ person: 'key' })
+
+  test('@active the Supervisor page asks for an account of its own and offers no launch', async ({ page, guard }) => {
+    const leaves = watchEarlyReads(page)
+    await page.goto('/supervisor')
+    await expect(page.getByRole('heading', { name: 'Supervisor sessions need sign-in' })).toBeVisible()
+    await expect(page.getByText('Sign in with your own account. The Director key cannot own a Supervisor.')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Launch' })).toHaveCount(0)
+    const widths = await page.evaluate(() => ({ document: document.documentElement.scrollWidth, viewport: document.documentElement.clientWidth }))
+    expect(widths.document, 'the page is wider than the viewport').toBeLessThanOrEqual(widths.viewport)
+    await page.waitForLoadState('networkidle')
+    await leaves(guard, [])
+  })
 })
 
 test('@active Supervisor launch shows the selected team and harness model choices', async ({ page, guard }) => {
