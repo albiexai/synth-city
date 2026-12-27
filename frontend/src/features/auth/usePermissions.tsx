@@ -14,6 +14,8 @@ export type PermissionsMode = 'emergency_key' | 'session' | 'signed_out'
 export interface Permissions {
   mode: PermissionsMode
   role: 'admin' | 'member' | null
+  /** A stored session whose role is still being read for the first time. A read that failed ends it. */
+  rolePending?: boolean
   canAct(holder: Holder, presetId?: number): boolean
   /** One plain sentence saying why not, or null when the action is allowed. */
   whyNot(holder: Holder, presetId?: number): string | null
@@ -58,7 +60,7 @@ const writtenPath = (endpoint: string) => endpoint.replace(/^\/+/, '').replace(/
 
 /** Holds the permissions for the whole app, and reads them again on focus, on a 403, and after a users or Directors write. */
 export function PermissionsProvider({ children }: { children: ReactNode }) {
-  const { me, session, key, known } = useAuthState()
+  const { status, statusFailed, me, session, key, known, identityReadFinished } = useAuthState()
   useEffect(() => {
     const refresh = () => { void requestAuthRefresh() }
     // A 403 is told apart from a change, so a refusal of the refresh's own read never starts another round.
@@ -74,14 +76,16 @@ export function PermissionsProvider({ children }: { children: ReactNode }) {
   }, [])
   const value = useMemo<Permissions>(() => {
     const mode: PermissionsMode = session ? 'session' : key ? 'emergency_key' : 'signed_out'
+    const rolePending = session && !usable(me) && !identityReadFinished && !(status === null && statusFailed)
     return {
       mode,
+      rolePending,
       role: (mode === 'session' || mode === 'emergency_key') && usable(me) ? me.role : null,
       canAct: (holder, presetId) => reason(mode, known, me, holder, presetId) === null,
       whyNot: (holder, presetId) => reason(mode, known, me, holder, presetId),
       refresh: refreshAuth,
     }
-  }, [session, key, me, known])
+  }, [status, statusFailed, session, key, me, known, identityReadFinished])
   return <PermissionsContext.Provider value={value}>{children}</PermissionsContext.Provider>
 }
 

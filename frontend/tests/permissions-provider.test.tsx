@@ -6,6 +6,7 @@ import type { UserIdentity } from '../src/features/auth/types'
 import {
   type Holder, type Permissions, PermissionsProvider, useDirectorCredential, usePermissions,
 } from '../src/features/auth/usePermissions'
+import { SupervisorPage } from '../src/features/supervisor/SupervisorPage'
 import { refreshCredentials, resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import {
   apiClient, notifyApiWrite, PERMISSIONS_REFRESH_EVENT, resetRequestTracking, signedIn,
@@ -266,6 +267,28 @@ describe('the permissions are read again', () => {
     await act(async () => { notifyApiWrite('POST', 'agent-teams/presets/7') })
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
     expect(meReads()).toHaveLength(1)
+  })
+})
+
+// #3301: a stored session counts from the first render. The Supervisor page reads only once the role is read, or an
+// admin would get the typing terminal of a member for a moment.
+describe('the Supervisor page and a role still being read', () => {
+  const sessionReads = () => sent.filter((request) => request.path === 'supervisor-sessions')
+  const renderPage = () => render(<MemoryRouter><PermissionsProvider><Probe seen={() => undefined} /><SupervisorPage /></PermissionsProvider></MemoryRouter>)
+
+  it.each([
+    ['answers', identity('member', [7])()],
+    ['fails', { status: 500 }],
+  ])('reads no Supervisor until the role read %s', async (_name, answer) => {
+    const me = held<{ status?: number; body?: unknown }>()
+    setUserSession('sess-1')
+    fakeFetch(on, () => me.promise, () => ({ body: [] }))
+    renderPage()
+    await waitFor(() => expect(meReads()).toHaveLength(1))
+    await settle()
+    expect(sessionReads()).toHaveLength(0)
+    me.release(answer)
+    await waitFor(() => expect(sessionReads()).not.toHaveLength(0))
   })
 })
 

@@ -37,7 +37,8 @@ export function SupervisorPage() {
   const permissions = usePermissions()
   const session = permissions.mode === 'session'
   const isAdmin = session && permissions.role === 'admin'
-  const { own, watchable, rows, waiting, loaded, error, refresh } = useSupervisorSessions(session)
+  // Read once the role is known, or an admin would get a member's typing terminal for a moment (#3301).
+  const { own, watchable, rows, waiting, loaded, error, refresh } = useSupervisorSessions(session && !permissions.rolePending)
   const [watchId, setWatchId] = useState<number | null>(null)
   const [personalTerminal, setPersonalTerminal] = useState(false)
   const visible = isAdmin ? rows.filter((row) => row.state === 'running') : watchable
