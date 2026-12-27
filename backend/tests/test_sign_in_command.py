@@ -219,7 +219,7 @@ def test_the_script_lists_the_command(new_factory):
 
 
 @pytest.mark.parametrize("args", [(), ("--end-all",)])
-@pytest.mark.parametrize("case", ["another user", "no database", "no table", "no column", "no admin",
+@pytest.mark.parametrize("case", ["another user", "no database", "no table", "no column", "early v4.7", "no admin",
                                   "log without its index", "current under the old name"])
 def test_a_refusal_changes_nothing(factory, case, args):
     first, message = None, START_FIRST
@@ -232,6 +232,8 @@ def test_a_refusal_changes_nothing(factory, case, args):
         factory.rows("DROP TABLE signin_attempts")
     elif case == "no column":
         factory.rows("ALTER TABLE user_sessions DROP COLUMN remembered")
+    elif case == "early v4.7":  # a build of v4.7 from before a phone could control a Supervisor
+        factory.rows("ALTER TABLE user_sessions DROP COLUMN supervisor_control")
     elif case == "no admin":
         factory.rows("UPDATE factory_users SET is_bootstrap = 0")
     elif case == "log without its index":

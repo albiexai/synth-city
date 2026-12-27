@@ -2530,7 +2530,7 @@ class MailExternalActorCreate(BaseModel):
     display_name: str
     kind: str = "external_tool"
     description: Optional[str] = None
-    # Not validated here: only a session with SIGNIN_REQUIRED uses it, and v4.6 ignores any value (v4.7 SI-A5c).
+    # Not validated here: only a user session uses it, and v4.6 ignores any value (v4.7 SI-A5c).
     register_external: Any = Field(default=False, json_schema_extra={"type": "boolean"})
 
 
@@ -3836,7 +3836,7 @@ class FactoryAuditEventRead(BaseModel):
     fact_time: datetime | None = None
     actor_kind: str
     actor_reference: str | None = None
-    # Left out when there is none, and while required sign-in is off.
+    # Left out when there is none.
     actor_credential: str | None = Field(default=None, exclude_if=lambda value: value is None)
     team_preset_id: int | None = None
     team_slot_id: int | None = None

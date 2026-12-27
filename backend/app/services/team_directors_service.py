@@ -17,7 +17,7 @@ from app.services.github_client import GithubUserProfile
 from app.services.supervisor_ownership import (
     is_active_admin, is_active_team_director, unbind_teams_no_longer_directed,
 )
-from app.services.user_sessions import SESSION_END_COLUMNS, required_signin, revoke_user_sessions, session_has_ended
+from app.services.user_sessions import SESSION_END_COLUMNS, revoke_user_sessions, session_has_ended
 
 if TYPE_CHECKING:
     from app.services.principal import Principal
@@ -241,9 +241,8 @@ async def assign_preset_creator(db: AsyncSession, preset: AgentTeamPreset, princ
     from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
 
     await serialize_policy_write(db)
-    if required_signin():
-        # No commit here: the new team is already in this transaction, and a refusal must take it back.
-        await _check_live_session(db, principal)
+    # No commit here: the new team is already in this transaction, and a refusal must take it back.
+    await _check_live_session(db, principal)
     creator = await _active_user(db, principal.user_id)
     preset.created_by_user_id = creator.id
     db.add(TeamDirector(preset_id=preset.id, user_id=creator.id, added_by_user_id=creator.id))
@@ -341,11 +340,8 @@ async def create_user(
     db: AsyncSession, principal: "Principal", *, github_login: str,
     display_name: str, role: str, profile: GithubUserProfile | None = None,
 ) -> FactoryUser:
-    if required_signin():
-        # The request to GitHub held no lock, so the caller can have lost the right to do this.
-        await _serialize_for_admin(db, principal)
-    else:
-        await serialize_policy_write(db)
+    # The request to GitHub held no lock, so the caller can have lost the right to do this.
+    await _serialize_for_admin(db, principal)
     if await db.scalar(select(FactoryUser.id).where(_active_login(github_login)).limit(1)) is not None:
         raise UserPolicyError(409, "user_exists")
 
@@ -413,10 +409,7 @@ async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
                       role: str | None, display_name: str | None) -> FactoryUser:
     from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
 
-    if required_signin():
-        await _serialize_for_admin(db, principal)
-    else:
-        await serialize_policy_write(db)
+    await _serialize_for_admin(db, principal)
     user = await _active_user(db, user_id)
     changes = {}
     if display_name is not None and display_name != user.display_name:
@@ -459,10 +452,7 @@ async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) ->
     from app.services.factory_supervisor import sync_factory_supervisor
 
     # Take the user-policy lock, then actors by ID, then team rows by ID.
-    if required_signin():
-        await _serialize_for_admin(db, principal)
-    else:
-        await serialize_policy_write(db)
+    await _serialize_for_admin(db, principal)
     user = await _active_user(db, user_id)
     directorships = select(TeamDirector.preset_id).where(TeamDirector.user_id == user_id)
     await _lock_teams_for_role_removal(db, user_id, AgentTeamPreset.id.in_(directorships))
@@ -528,10 +518,7 @@ async def list_directors(db: AsyncSession, preset_id: int) -> dict:
 async def add_director(db: AsyncSession, principal: "Principal", preset_id: int, user_id: int) -> dict:
     from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
 
-    if required_signin():
-        await _serialize_for_director(db, principal, preset_id, or_admin=True)
-    else:
-        await serialize_policy_write(db)
+    await _serialize_for_director(db, principal, preset_id, or_admin=True)
     await lock_registered_actor(db)
     await _team(db, preset_id, for_update=True)
     user = await _active_user(db, user_id)
@@ -549,10 +536,7 @@ async def remove_director(db: AsyncSession, principal: "Principal", preset_id: i
     from app.services.factory_supervisor import sync_factory_supervisor
 
     # Take the user-policy lock, then actors by ID, then team rows by ID.
-    if required_signin():
-        await _serialize_for_director(db, principal, preset_id)
-    else:
-        await serialize_policy_write(db)
+    await _serialize_for_director(db, principal, preset_id)
     await _lock_teams_for_role_removal(db, user_id, AgentTeamPreset.id == preset_id)
     await _team(db, preset_id)
     active_count = (
