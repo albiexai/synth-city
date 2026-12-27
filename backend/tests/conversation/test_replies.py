@@ -292,7 +292,7 @@ async def test_more_than_twenty_parts_are_refused(pane, sessions):
     assert (answer.status_code, answer.json()["parts_total"]) == (200, 20)
 
 
-async def test_confirmation_requests_are_off(pane, sessions):
+async def test_confirmation_is_refused_while_off(pane, sessions):
     fields = call(await heard(sessions), **ASK)
     assert said(await pane.post(REPLIES, json=fields)) == (409, "conversation_confirmation_off")
     assert (await pane.post(REPLIES, json=call(fields["reference"]))).status_code == 200

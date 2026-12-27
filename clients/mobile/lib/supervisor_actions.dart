@@ -26,9 +26,34 @@ class SupervisorActions extends StatefulWidget {
 }
 
 class _SupervisorActionsState extends State<SupervisorActions> {
+  static const _stillStopping =
+      'Your Supervisor is still stopping. Refresh to see when it stopped.';
+  static const _ended = {
+    SupervisorState.stopped,
+    SupervisorState.lost,
+    SupervisorState.failed,
+  };
+
   bool _busy = false;
   bool _refused = false; // This sign-in cannot control.
   String? _message;
+
+  /// The session and state of the first new read after the result.
+  (int, SupervisorState)? _seen;
+
+  @override
+  void didUpdateWidget(SupervisorActions oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final session = widget.session;
+    // A rebuild gives the same object. Only a read gives a new one.
+    if (_message == null || identical(session, oldWidget.session)) return;
+    final read = (session.id, session.state);
+    // "Still stopping" is old as soon as a read shows an end.
+    if (_message == _stillStopping && _ended.contains(session.state) ||
+        (_seen ??= read) != read) {
+      _message = null;
+    }
+  }
 
   Future<T?> _ask<T>(String title, Map<String, T> answers) => showDialog<T>(
     context: context,
@@ -93,8 +118,7 @@ class _SupervisorActionsState extends State<SupervisorActions> {
     var refused = false;
     try {
       message = switch (await post()) {
-        SupervisorChanged(state: SupervisorState.stopping) =>
-          'Your Supervisor is still stopping. Refresh to see when it stopped.',
+        SupervisorChanged(state: SupervisorState.stopping) => _stillStopping,
         SupervisorChanged() => done,
         SupervisorRefused(:final code) => _why(code),
         SupervisorUnconfirmed(found: null) =>
@@ -119,6 +143,7 @@ class _SupervisorActionsState extends State<SupervisorActions> {
       _busy = false;
       _refused = refused;
       _message = message;
+      _seen = null;
     });
     widget.onChanged?.call();
   }

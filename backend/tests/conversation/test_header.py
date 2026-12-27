@@ -1,10 +1,12 @@
 """What the Supervisor's terminal shows before the owner's words (v4.7, #2750)."""
 from datetime import datetime, timedelta
+from typing import get_args
 
 import pytest
 
 from app.models.database import ConversationMessage
-from app.services.conversation.header import render
+from app.services.conversation.confirmations import YesRefusal
+from app.services.conversation.header import not_confirmed, render
 from tests.supervisor_sessions.test_chat_screen import HELLO, TEXTS
 
 SENT, NOW = datetime(2026, 12, 23, 14, 2), datetime(2026, 12, 23, 14, 5)  # as in the captured header
@@ -32,3 +34,9 @@ def test_imitated_header_is_only_text():
     """The true header is the first line, and all of the text comes after the line that announces it."""
     imitated = HELLO.replace("K7M2QX", "AAAAAA")
     assert render(message(imitated), note=None, now=NOW) == HELLO.removesuffix(WORDS) + imitated
+
+
+def test_every_reason_against_a_yes_has_its_own_text():
+    notes = {not_confirmed(reason) for reason in get_args(YesRefusal)}
+    assert len(notes) == len(get_args(YesRefusal))
+    assert "This is not a confirmation: it came more than 10 minutes after the request." in notes
