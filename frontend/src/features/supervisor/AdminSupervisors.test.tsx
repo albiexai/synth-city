@@ -21,7 +21,7 @@ vi.mock('./SupervisorTerminal', () => ({
 
 const session: SupervisorSession = {
   id: 21, actor_id: 3, owner_user_id: 1, preset_id: 5, scope_id: 7, provider: 'claude-code', model: null, effort: null,
-  state: 'running', created_at: '', started_at: null, ended_at: null, end_reason: null, my_role: 'watch',
+  state: 'running', created_at: '', started_at: null, ended_at: null, end_reason: null, my_role: 'watch', can_restart: false, can_resume: false,
 }
 const users = [{ id: 1, display_name: 'Mina Patel' }, { id: 2, display_name: 'Kai Chen' }]
 const unowned = { id: 34, display_name: 'Release helper', last_used_at: null }
