@@ -24,6 +24,7 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", SECRET)
     monkeypatch.setattr(settings, "github_token", "")
     monkeypatch.setattr(settings, "github_oauth_client_secret", "")
+    monkeypatch.setattr(settings, "_exported_slack_names", ())
     monkeypatch.setattr(secrets_env, "_controller_environment", lambda: {})
     monkeypatch.setattr(checks.shutil, "which", lambda binary: str(tmp_path / "bin/tmux"))
     return CheckContext(LayoutResult(layout, "file", None, []), settings, datetime.now(UTC), None, True)
@@ -230,3 +231,40 @@ async def test_hidden_tmux_entries_are_checked(context, monkeypatch, scope):
     [result] = await results(context)
     assert result.state == "fail"
     assert result.subject == ("tmux:global" if scope == "global" else "tmux:s2")
+
+
+@pytest.mark.asyncio
+async def test_exported_token_is_reported(context, monkeypatch):
+    # The name is gone from the environment by now. Another credential there stays in the same row.
+    monkeypatch.setattr(settings, "_exported_slack_names", ("SLACK_BOT_TOKEN",))
+    for environment, variables in (({}, "SLACK_BOT_TOKEN"), ({"GH_TOKEN": SECRET}, "GH_TOKEN, SLACK_BOT_TOKEN")):
+        monkeypatch.setattr(secrets_env, "_controller_environment", lambda: environment)
+        tmux_env(monkeypatch)
+        [result] = await results(context)
+        assert (result.state, result.severity, result.subject) == ("fail", "required", "controller")
+        assert result.evidence == {"variables": variables, "slack": "off"}
+        assert "backend/.env" in result.fix.text and "restart" in result.fix.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["SLACK_APP_TOKEN", "SLACK_BOT_TOKEN"])
+async def test_slack_tokens_are_looked_for_in_tmux(context, monkeypatch, name):
+    monkeypatch.setattr(settings, name.lower(), SECRET[::-1])
+    monkeypatch.setattr(settings, "slack_app_token", settings.slack_app_token or "xapp-invented")
+    monkeypatch.setattr(settings, "slack_bot_token", settings.slack_bot_token or "xoxb-invented")
+    tmux_env(monkeypatch, sessions={"s1": f'{name}="another-invented-value"; export {name};\n', "s2": f'ALIAS="{SECRET[::-1]}"; export ALIAS;\n'})
+    rows = await results(context)
+    assert [(row.state, row.subject, row.evidence["variables"]) for row in rows] == [
+        ("fail", "tmux:s1", name), ("fail", "tmux:s2", "ALIAS")]
+    assert SECRET[::-1] not in "".join(row.model_dump_json() for row in rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("present, missing", [("slack_app_token", "SLACK_BOT_TOKEN"), ("slack_bot_token", "SLACK_APP_TOKEN")])
+async def test_one_slack_token_only_is_a_warning(context, monkeypatch, present, missing):
+    monkeypatch.setattr(settings, present, "invented-slack-token-value")
+    tmux_env(monkeypatch)
+    exposures, slack = await results(context)
+    assert exposures.state == "pass"
+    assert (slack.state, slack.subject, slack.evidence) == ("warn", "slack", {"missing": missing})
+    assert "invented-slack" not in slack.model_dump_json()
