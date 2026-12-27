@@ -690,15 +690,19 @@ async def _check_a_note_never_overwrites_a_new_attempt_that_replaced_the_item_du
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer", ["draft", "changed_head", "ready"])
+@pytest.mark.parametrize("answer", ["draft", "changed_head", "ready", "other_base", "ready_other_policy"])
 async def test_a_new_attempt_made_during_the_fresh_pr_read_is_saved_at_once_and_kept(twin, answer):
     """No write is open while GitHub answers (#3266), so a second connection can replace the attempt. The comparison
-    under the terminal writer then refuses the promotion, and also the draft and head-changed notes."""
+    under the terminal writer then refuses the promotion, a failure, and also the draft and head-changed notes."""
     db, maker = twin
     case = await settled_case(db)
     item_id, original, reads = case.item.id, case.client.get_pull, 0
     new_attempt = {"dispatch_nonce": "a-newer-attempt", "dispatch_status": "dispatched",
-                   "status_note": "The new attempt is healthy.", "last_verified_sha": None}
+                   "status_note": "The new attempt is healthy.", "last_verified_sha": None, "retry_count": 0}
+    if answer == "ready_other_policy":
+        new_attempt = {"dispatch_status": case.item.dispatch_status, "delivery_policy_revision": 7}
+    if answer == "other_base":  # Only the revision changes. A failure would be charged to the item.
+        new_attempt = {name: getattr(case.item, name) for name in new_attempt}
 
     async def replacing(owner, repo, number):
         nonlocal reads
@@ -707,11 +711,16 @@ async def test_a_new_attempt_made_during_the_fresh_pr_read_is_saved_at_once_and_
         if reads == 2:  # The fresh read of the promotion. A write that is still open would refuse this one.
             async with maker() as other:
                 await other.execute(_update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(**new_attempt))
+                if answer == "other_base":
+                    await other.execute(_update(GithubAttemptScopeRevision).where(
+                        GithubAttemptScopeRevision.id == case.revision.id).values(status="superseded"))
                 await other.commit()
             if answer == "draft":
                 pull["draft"] = True
             elif answer == "changed_head":
                 pull["head"] = dict(pull["head"], sha=OTHER)
+            elif answer == "other_base":
+                pull["base"] = dict(pull["base"], ref="another")
         return pull
 
     case.client.get_pull = replacing
