@@ -17,6 +17,37 @@ The [Supervisor report runner (not enabled)](https://github.com/albiexai/synth-c
 
 A Supervisor works within its recorded delegation. If an action is not delegated, ask the Director first.
 
+## The charter of a Supervisor that the factory starts
+
+The factory gives each Supervisor that it starts a charter: how it talks to its owner by chat, which actions need the owner's confirmation, and what its permission mode cannot do. The charter is an option of the launch command, so other processes on the factory's computer can read it. It holds no secret. An external Supervisor does not get it.
+
+Chat needs both the tools and the charter. The session answer of the API has `chat_ready`, which is true when the session was started with the current chat rules.
+
+| Start | Tools | Charter and chat |
+|---|---|---|
+| Fresh start | The current tools | The current charter. The Supervisor can have chat. |
+| Resume of a conversation | The current tools | Claude Code keeps the charter that the conversation was started with. So chat depends on that start, with Codex too: a conversation from before v4.7 gets no chat. |
+| A Supervisor that keeps running through an upgrade | The tools from its start | The charter from its start. |
+
+So after an upgrade, start a Supervisor fresh when it needs new tools and chat.
+
+### Reserved actions
+
+Before one of these actions, the Supervisor sends its owner a `confirmation_request`, waits for the "yes", and claims it with `synth_city_claim_confirmation`. The "yes" counts once, for that action on that target.
+
+1. Publish, tag or delete a release, or announce one.
+2. Merge into the default branch, or change its protection. Merges that the team's policy makes in a release branch are not reserved.
+3. Merge by the recovery path on a team that merges by hand. The factory refuses this to a Supervisor; the owner does it.
+4. Change the roster, a model, a budget or an effort limit, a merge policy or a campaign's scope.
+5. Start, finish or cancel a campaign.
+6. Upgrade, restart, back up or restore the factory, or change its settings.
+7. Create, change or show a credential, a user, a Director or a link.
+8. Close an issue or a pull request as not wanted, delete a branch with unmerged work, or rewrite shared history.
+9. Send anything to people outside the factory, in the owner's or the project's name.
+10. Spend money.
+
+Items 4 to 7 are for a Director or an admin. A "yes" does not let a Supervisor use their routes: it does the part that it may do, or hands the step to its owner. A confirmation never replaces a check of the factory. The list is a rule for the Supervisor, not a barrier: the factory cannot stop it from using GitHub directly.
+
 ## Safety rules
 
 Follow these rules in every step of this guide.
