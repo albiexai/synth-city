@@ -2,17 +2,22 @@
 import asyncio
 import json
 import sqlite3
-from datetime import datetime
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app import database
-from app.models.database import GithubCheckRunHistory
+from app.models.database import (
+    GithubAttemptScopeRevision, GithubCheckRunHistory, GithubWorkItem, MailMessage,
+)
+from app.services import github_accepted_delivery_service, github_verification_service as verification_module
+from app.services.agent_mail_service import agent_mail_service
 from app.services.github_check_history_service import _persist_rows
 from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_client import GithubClient
@@ -20,7 +25,7 @@ from app.services.github_verification_service import github_verification_service
 from tests.agent_teams.test_github_check_observation import API, SHA, check, job, observe, run
 from tests.agent_teams.test_github_verification_service import (
     _database,
-    _diagnostic_revision, _item, _owner, _reported_client, _scope,
+    _diagnostic_revision, _implementation_revision, _item, _owner, _reported_client, _scope,
 )
 
 CREATED = "2026-11-25T12:00:00Z"
@@ -464,3 +469,348 @@ async def test_commit_status_pagination_cannot_switch_heads(db, monkeypatch):
     assert await status_history(db) == []
     assert set(await history(db)) == {200}
     assert item.last_verified_sha == SHA
+
+
+# --- #3266: no write stays open while a poll reads checks or asks GitHub -----------------------------------------
+
+
+class PollFile:
+    """A database file with the factory's session settings, and a second connection that tries to write."""
+
+    def __init__(self, path, maker):
+        self.path, self.maker, self.reads, self.blocked = path, maker, [], []
+
+    def write_is_open(self):
+        other = sqlite3.connect(self.path, timeout=0, isolation_level=None)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("ROLLBACK")
+            return False
+        except sqlite3.OperationalError:
+            return True
+        finally:
+            other.close()
+
+    def note(self, name):
+        self.reads.append(name)
+        if self.write_is_open():
+            self.blocked.append(name)
+
+    def watch(self, monkeypatch, client):
+        """Note each check read and each GitHub request that starts while a write is open."""
+        def noted(name, real):
+            async def call(*args, **kwargs):
+                self.note(name)
+                return await real(*args, **kwargs)
+            return call
+
+        for name in ("get_pull", "get_repository", "get_issue", "list_check_runs_for_ref",
+                     "get_combined_status_for_ref", "merge_pull"):
+            if hasattr(client, name):
+                monkeypatch.setattr(client, name, noted(name, getattr(client, name)))
+        for module in (verification_module, github_accepted_delivery_service):
+            monkeypatch.setattr(module, "observe_tracked_checks", noted("observe", module.observe_tracked_checks))
+
+
+@asynccontextmanager
+async def poll_file(tmp_path):
+    path = tmp_path / "poll.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    event.listen(engine.sync_engine, "connect",
+                 lambda connection, _: database.configure_sqlite_connection(connection, busy_timeout_ms=300))
+    async with engine.begin() as connection:
+        await connection.run_sync(database.Base.metadata.create_all)
+    maker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+    try:
+        async with maker() as db:
+            yield db, PollFile(path, maker)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["ordinary", "scope_revision", "diagnostic", "diagnostic_without_owner"])
+async def test_a_known_failed_head_leaves_no_write_open_for_the_next_item(tmp_path, monkeypatch, caplog, kind):
+    heads = {5: "a" * 40, 6: "b" * 40}
+    poll = 0
+
+    def github(request):
+        if request.url.path.endswith("/actions/runs"):
+            return httpx.Response(200, json={"total_count": 0, "workflow_runs": []})
+        if not request.url.path.endswith("/check-runs"):
+            return httpx.Response(200, json=[])
+        head = request.url.path.split("/commits/")[1].split("/")[0]
+        number = next(number for number, sha in heads.items() if sha == head)
+        # Each poll sees a rerun that failed again on the same head.
+        row = {**check(100 * poll + number, app=23, conclusion="failure"), "head_sha": head}
+        return httpx.Response(200, json={"total_count": 1, "check_runs": [row]})
+
+    async with poll_file(tmp_path) as (db, file), httpx.AsyncClient(
+            transport=httpx.MockTransport(github), base_url="https://api.github.com") as http:
+        scope = await _scope(db, repo_owner="owner", repo_name="repo", max_continuation_failed_heads=9, delivery_policy={
+            "required_checks": [{"name": "CI", "app_slug": "external"}]})
+        slot, member = await _owner(db, scope)
+        pulls = {}
+        for number, head in heads.items():
+            item = await _item(
+                db, scope, issue_number=number, pr_number=number, dispatch_status="verifying", owner_slot_id=slot.id,
+                dispatch_nonce=f"attempt-{number}", dispatch_head_ref=f"deck/slot-1/issue-{number}/attempt")
+            pulls[number] = _reported_client(scope, item, number).pull
+            pulls[number]["head"]["sha"] = head
+            if kind != "ordinary":
+                item.active_scope_revision = 1
+                if kind == "scope_revision":
+                    await _implementation_revision(db, scope, item, slot, member, max_failed_heads=9)
+                else:
+                    item.dispatch_status, item.attempt_phase = "dispatched", "diagnostic"
+                    await _diagnostic_revision(db, scope, item, slot, member, max_failed_heads=9)
+        if kind == "diagnostic_without_owner":
+            member.team_slot_id = None
+        await db.commit()
+        client = GithubClient(http=http, token="polling-token")
+        monkeypatch.setattr(client, "get_pull", AsyncMock(side_effect=lambda _owner, _repo, number: pulls[number]))
+        file.watch(monkeypatch, client)
+
+        for poll in (1, 2, 3):
+            if kind == "scope_revision":  # The owner submits the same head again.
+                for item in (await db.scalars(select(GithubWorkItem))).all():
+                    item.dispatch_status = "verifying"
+                    revision = await db.scalar(select(GithubAttemptScopeRevision).where(
+                        GithubAttemptScopeRevision.work_item_id == item.id))
+                    revision.status, revision.submitted_head_sha = "submitted", heads[item.pr_number]
+                await db.commit()
+            await github_verification_service.process_scope(db, scope, client)
+            assert not file.write_is_open(), f"poll {poll} ended with an open write"
+            notes = (await db.scalars(select(GithubWorkItem.status_note))).all()
+            assert len(notes) == 2 and all("fail" in note for note in notes)
+
+        assert file.reads.count("observe") == 6 and file.blocked == []
+        assert set(await history(db)) == {105, 106, 205, 206, 305, 306}
+        assert "sqlite_busy" not in caplog.text
+        if kind in ("scope_revision", "diagnostic"):  # The repeated notice is still one message for each item.
+            assert len((await db.scalars(select(MailMessage))).all()) == 2
+
+
+async def _poll_case(db, monkeypatch, tmp_path, path):
+    """One item that takes the named path, its client, and the step that runs the path."""
+    from tests.agent_teams.test_merged_item_settlement import _accepted
+    from tests.agent_teams.test_merge_attempts import _enable_ordinary_merge, _ordinary
+    from tests.agent_teams.test_settled_revision_promotion import settled_case
+
+    verification = github_verification_service
+    if path == "accepted_delivery":
+        _, client, deliver = await _accepted(db, monkeypatch, tmp_path)
+        return client, deliver
+    if path == "merge_wait":
+        _enable_ordinary_merge(monkeypatch)
+        scope, _, client = await _ordinary(db)
+    elif path.startswith("settled"):
+        monkeypatch.setattr(database.settings, "mail_capability_tokens_required", True)
+        case = await settled_case(db, draft=path == "settled_draft")
+        scope, client = case.scope, case.client
+        if path == "settled_draft":  # The second poll finds its note unchanged and has nothing to write.
+            await verification.process_scope(db, scope, client)
+    else:
+        green = [{**check(200, app=23), "head_sha": "sha"}]
+        policy = {} if path == "commit_status" else {"required_checks": [{"name": "CI", "app_slug": "external"}]}
+        scope = await _scope(db, base_ref="origin/HEAD", delivery_policy=policy,
+                             merge_policy="auto" if path == "stall_fallback" else "human")
+        item = await _item(db, scope, pr_number=5, dispatch_base_ref="origin/HEAD", dispatch_status="verifying")
+        client = _reported_client(scope, item, 5)
+        client.pull["draft"] = False
+        client.check_runs = [] if path == "commit_status" else green
+        client.combined_status = {"state": "success", "statuses": [{"context": "ci", "state": "success"}], "total_count": 1}
+        client.get_repository = AsyncMock(return_value={"default_branch": "master"})
+        if path in ("human_review", "stall_fallback"):
+            item.dispatch_status, item.last_verified_sha = "ready_for_review", "sha"
+        if path == "stall_fallback":
+            item.dispatch_status, item.merge_wait_head_sha = "awaiting_human_review", "sha"
+            item.status_note = "Auto-merge blocked: GitHub checks stalled for 60 minutes on head sha."
+        await db.commit()
+    return client, lambda: verification.process_scope(db, scope, client)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", [
+    "verify", "commit_status", "human_review", "merge_wait", "stall_fallback", "accepted_delivery", "settled_promotion",
+    "settled_draft",
+])
+async def test_no_write_is_open_when_a_poll_path_asks_github(tmp_path, monkeypatch, path):
+    async with poll_file(tmp_path) as (db, file):
+        client, run_path = await _poll_case(db, monkeypatch, tmp_path, path)
+        assert not file.write_is_open()
+        file.watch(monkeypatch, client)
+        await run_path()
+        assert "get_pull" in file.reads and ("observe" in file.reads or path == "settled_draft")
+        # The merge call of an accepted delivery keeps its write on purpose: its authority holds until GitHub answers.
+        assert file.blocked == (["merge_pull"] if path == "accepted_delivery" else [])
+        assert not file.write_is_open()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_name", ["get_pull", "get_combined_status_for_ref"])
+@pytest.mark.parametrize("decision", [
+    "cancelled", "other_pull_request", "other_policy", "withdrawn_revision", "other_submitted_head",
+    "same_head_again", "other_verification_head",
+])
+async def test_a_decision_made_while_github_answers_a_promotion_stays(tmp_path, monkeypatch, request_name, decision):
+    async with poll_file(tmp_path) as (db, file):
+        policy = {} if request_name != "get_pull" else {"required_checks": [{"name": "CI", "app_slug": "external"}]}
+        scope = await _scope(db, delivery_policy=policy)
+        slot, member = await _owner(db, scope)
+        item = await _item(db, scope, pr_number=5, dispatch_status="verifying", owner_slot_id=slot.id,
+                           dispatch_nonce="attempt-1", active_scope_revision=1)
+        revision, _ = await _implementation_revision(db, scope, item, slot, member)
+        item_id = item.id  # A refused promotion rolls back and expires the loaded rows.
+        client = _reported_client(scope, item, 5)
+        client.pull["draft"] = False
+        client.check_runs = [] if policy == {} else [{**check(200, app=23), "head_sha": "sha"}]
+        client.combined_status = {"state": "success", "statuses": [{"context": "ci", "state": "success"}], "total_count": 1}
+        change = {
+            "cancelled": (GithubWorkItem, item.id, {"dispatch_status": "cancelled", "status_note": "Stopped."}),
+            "other_pull_request": (GithubWorkItem, item.id, {"pr_number": 9, "status_note": "Reported again."}),
+            "other_policy": (GithubWorkItem, item.id, {"delivery_policy_revision": 7}),
+            "withdrawn_revision": (GithubAttemptScopeRevision, revision.id, {"status": "cancelled"}),
+            "other_submitted_head": (GithubAttemptScopeRevision, revision.id, {"submitted_head_sha": "newer"}),
+            "same_head_again": (GithubAttemptScopeRevision, revision.id, {"submitted_at": datetime(2030, 1, 1)}),
+            "other_verification_head": (GithubWorkItem, item.id, {"verification_head_sha": "newer"}),
+        }[decision]
+        real, calls = getattr(client, request_name), 0
+        # The first pull request read comes before the checks. The later one belongs to the promotion.
+        decided_at = 2 if request_name == "get_pull" else 1
+
+        async def answer(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == decided_at:
+                async with file.maker() as other:
+                    model, key, values = change
+                    row = await other.get(model, key)
+                    for name, value in values.items():
+                        setattr(row, name, value)
+                    await other.commit()
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(client, request_name, answer)
+        await github_verification_service.process_scope(db, scope, client)
+
+        assert calls >= decided_at
+        async with file.maker() as fresh:
+            model, key, values = change
+            row = await fresh.get(model, key)
+            assert {name: getattr(row, name) for name in values} == values
+            saved = await fresh.get(GithubWorkItem, item_id)
+            assert saved.dispatch_status == values.get("dispatch_status", "verifying")
+            assert saved.last_verified_sha is None
+        assert not file.write_is_open()
+
+
+# A late answer: the request that brings it, which call of that request, and whether it charges a failure.
+_LATE_ANSWERS = {
+    "status_failed": ("get_combined_status_for_ref", 1, True), "status_pending": ("get_combined_status_for_ref", 1, False),
+    "status_empty": ("get_combined_status_for_ref", 1, False), "status_never": ("get_combined_status_for_ref", 1, True),
+    "status_timeout": ("get_combined_status_for_ref", 1, False), "checks_failed": ("list_check_runs_for_ref", 1, True),
+    "checks_pending": ("list_check_runs_for_ref", 1, False), "checks_unreadable": ("list_check_runs_for_ref", 1, False),
+    "first_pull_other_base": ("get_pull", 1, True), "first_pull_other_head": ("get_pull", 1, False),
+    "first_pull_closed": ("get_pull", 1, False), "pull_other_base": ("get_pull", 2, True),
+    "pull_timeout": ("get_pull", 2, False),
+}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer", ["submitted_head", "attempt", None])
+@pytest.mark.parametrize("answer", _LATE_ANSWERS)
+async def test_a_late_answer_changes_nothing_that_is_newer_than_its_request(tmp_path, monkeypatch, answer, newer):
+    request_name, late_call, charges = _LATE_ANSWERS[answer]
+    async with poll_file(tmp_path) as (db, file):
+        scope = await _scope(db)
+        slot, member = await _owner(db, scope)
+        item = await _item(db, scope, pr_number=5, dispatch_status="verifying", owner_slot_id=slot.id,
+                           dispatch_nonce="attempt-1", active_scope_revision=1, verification_head_sha="sha",
+                           verification_started_at=datetime.utcnow(), status_note="Verifying.")
+        revision, _ = await _implementation_revision(db, scope, item, slot, member)
+        revision.submitted_at = datetime.utcnow() - timedelta(days=answer == "status_never")
+        await db.commit()
+        item_id, revision_id = item.id, revision.id
+        client = _reported_client(scope, item, 5)
+        client.pull["draft"] = False
+        client.combined_status = {"state": "success", "statuses": [{"context": "ci", "state": "success"}], "total_count": 1}
+        file.watch(monkeypatch, client)
+        real, calls = getattr(client, request_name), 0
+
+        async def stored():
+            async with file.maker() as fresh:
+                return [{column.name: getattr(row, column.name) for column in row.__table__.columns}
+                        for row in (await fresh.get(GithubWorkItem, item_id),
+                                    await fresh.get(GithubAttemptScopeRevision, revision_id))]
+
+        before = None
+
+        async def late(*args, **kwargs):
+            nonlocal before, calls
+            calls += 1
+            value = await real(*args, **kwargs)
+            if calls != late_call:
+                return value
+            async with file.maker() as other:
+                row, submitted = await other.get(GithubWorkItem, item_id), await other.get(GithubAttemptScopeRevision, revision_id)
+                if newer == "submitted_head":
+                    submitted.submitted_head_sha, submitted.submitted_at = "newer", datetime.utcnow()
+                    row.status_note = "The newer head is submitted."
+                elif newer == "attempt":
+                    row.dispatch_nonce, row.dispatch_status = "attempt-2", "dispatched"
+                    row.status_note = "The new attempt is healthy."
+                await other.commit()
+            before = await stored()
+            if answer.endswith("timeout"):
+                raise httpx.ReadTimeout("GitHub did not answer in time")
+            if answer == "checks_unreadable":
+                raise GithubCheckObservationError("The checks could not be read.")
+            if answer.startswith("checks"):
+                return [{**check(200, app=23, conclusion="failure" if charges else None), "head_sha": "sha"}]
+            if answer == "status_failed" or answer == "status_pending":
+                return {"state": "failure" if charges else "pending", "statuses": [{"context": "ci"}]}
+            if answer.startswith("status"):
+                return {"state": "pending", "statuses": []}
+            changed = {"base": {**value["base"], "ref": "another"}} if answer.endswith("base") else (
+                {"head": {**value["head"], "sha": "newer"}} if answer.endswith("head") else {"state": "closed"})
+            return {**value, **changed}
+
+        monkeypatch.setattr(client, request_name, late)
+        await github_verification_service.process_scope(db, scope, client)
+
+        assert calls >= late_call and file.blocked == [] and not file.write_is_open()
+        after = await stored()
+        if newer is not None:
+            assert after == before
+        else:  # The same answer about the current head still counts, or says why the item waits.
+            assert after[0]["status_note"] != before[0]["status_note"]
+            assert after[1]["failed_head_count"] == int(charges)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit", [True, False])
+async def test_a_repeated_delivery_commits_only_on_request_and_wakes_nobody(tmp_path, monkeypatch, commit):
+    async with poll_file(tmp_path) as (db, file):
+        scope = await _scope(db)
+        _, member = await _owner(db, scope)
+        await db.commit()
+        wake = AsyncMock(return_value=[])
+        monkeypatch.setattr(agent_mail_service, "auto_nudge_members", wake)
+        mail = verification_module.MailMessageCreate(recipient_member_id=member.id, subject="Checks", body_markdown="Failed")
+        first = await agent_mail_service.send_message(db, mail, delivery_key="one")
+        assert wake.await_count == 1
+
+        scope.repo_path = "/changed/by/the/caller"
+        again = await agent_mail_service.send_message(db, mail, delivery_key="one", commit=commit)
+
+        assert again.id == first.id and wake.await_count == 1
+        assert file.write_is_open() is not commit
+        async with file.maker() as other:
+            saved = await other.get(type(scope), scope.id)
+            assert (saved.repo_path == "/changed/by/the/caller") is commit

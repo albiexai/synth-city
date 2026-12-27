@@ -1,11 +1,11 @@
-import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
+import { AS_ADMIN } from '../support/person'
 
 test('@active an external actor credential can be revoked and a rejected change is visible', async ({ page, request, guard }) => {
   const actors = '/api/v1/external/agent-mail/actors'
   const displayName = 'Credential journey actor'
   const seeded = await request.post(actors, {
-    headers: { 'X-Synth-City-Operator-Token': DIRECTOR_KEY },
+    ...AS_ADMIN,
     data: { actor_key: 'e2e-credential-journey', display_name: displayName },
   })
   expect(seeded.ok()).toBe(true)
@@ -17,8 +17,7 @@ test('@active an external actor credential can be revoked and a rejected change 
 
   await page.goto('/agent-mail/external-actors')
   await expect(page.getByRole('heading', { name: 'External actors' })).toBeVisible()
-  await page.getByRole('button', { name: 'Load external actors' }).click()
-  await enterDirectorKey(page)
+  // With a stored credential the list loads by itself.
   const row = page.getByRole('listitem').filter({ has: page.getByRole('heading', { name: displayName }) })
   await expect(row.getByText('Active', { exact: true })).toBeVisible()
 

@@ -1,4 +1,3 @@
-import { chooseUnlockEvents, enterDirectorKey, expectDirectorKeyDialog } from '../support/director-key'
 import { expect, test } from '../support/guard'
 
 // Gate G0: every Director route loads with no console error, no unexpected
@@ -97,20 +96,15 @@ test('@active Team lanes shows the release crew', async ({ page }) => {
 
 test('@active Agent Mail shows unacknowledged messages', async ({ page }) => {
   await page.goto('/agent-mail')
-  await enterDirectorKey(page)
   await expect(page.getByRole('heading', heading('Agent Mail'))).toBeVisible()
   await expect(page.getByText(/\d+ unread/).first()).toBeVisible()
 })
 
-test('@active Audit log is locked, then opens with the Director key', async ({ page }) => {
+test('@active Audit log opens with its events and asks for no key', async ({ page }) => {
   await page.goto('/insights/audit')
   await expect(page.getByRole('heading', heading('Audit coverage and delivery metrics'))).toBeVisible()
-  // #515: the page opens locked with no dialog. The key is asked for only through Unlock events.
-  await expect(page.getByRole('dialog')).toHaveCount(0)
-  await chooseUnlockEvents(page)
-  await expectDirectorKeyDialog(page)
-  await enterDirectorKey(page)
   await expect(page.getByText(/Delivery in this window/).first()).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
 })
 
 test('@active Harnesses lists the providers', async ({ page }) => {

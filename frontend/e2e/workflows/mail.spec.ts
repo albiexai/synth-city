@@ -1,12 +1,12 @@
 import { withFailedRequest } from '../settings/support'
-import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
+import { AS_ADMIN } from '../support/person'
 import { atDesktopAndPhone } from './support'
 
 test('@active replies to a seeded Mail thread and handles a rejected reply', async ({ page, guard }) => {
   const actorKey = `e2e-release-review-${Date.now()}`
   const provision = await page.request.post('/api/v1/external/agent-mail/actors', {
-    headers: { 'X-Synth-City-Operator-Token': DIRECTOR_KEY },
+    ...AS_ADMIN,
     data: { actor_key: actorKey, display_name: 'Release review fixture', kind: 'external_tool' },
   })
   expect(provision.ok()).toBe(true)
@@ -30,7 +30,6 @@ test('@active replies to a seeded Mail thread and handles a rejected reply', asy
 
   await atDesktopAndPhone(page, async viewport => {
     await page.goto('/agent-mail')
-    if (viewport === 'desktop') await enterDirectorKey(page)
     await expect(page.getByRole('heading', { name: 'Agent Mail', exact: true })).toBeVisible()
     await page.getByRole('tab', { name: 'Conversations', exact: true }).click()
     const row = page.getByTestId('conversation-row').filter({ hasText: subject })
