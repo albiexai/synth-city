@@ -13,7 +13,7 @@ import { LaunchDialog } from './LaunchDialog'
 import { StateBadge, SupervisorStatusCard } from './SupervisorStatusCard'
 import { SupervisorTerminal } from './SupervisorTerminal'
 import { UnownedSupervisors } from './UnownedSupervisors'
-import { hasEnded, providerLabel, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail } from './types'
+import { hasEnded, modeOf, providerLabel, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail } from './types'
 import { useSupervisorSessions } from './useSupervisorSessions'
 
 const LEDE = 'Your Supervisor works on the teams you direct. Watch it, type to it when it needs you, and stop or restart it here.'
@@ -30,7 +30,7 @@ function Refusal({ text, action }: { text: ErrorText; action?: ReactNode }) {
 
 const launchRequestOf = (session: SupervisorSession): SupervisorLaunchRequest => ({
   preset_id: session.preset_id, scope_id: session.scope_id, provider: session.provider as SupervisorLaunchRequest['provider'],
-  model: session.model, effort: session.effort,
+  model: session.model, effort: session.effort, permission_mode: modeOf(session),
 })
 
 export function SupervisorPage() {
