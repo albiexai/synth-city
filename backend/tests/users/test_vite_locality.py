@@ -19,6 +19,7 @@ from websockets.exceptions import ConnectionClosed
 
 from app.config import settings
 from app.main import app as real_app
+from tests.auth_clients import emergency_key
 from tests.test_auth_clients import session_maker as session_maker
 from tests.test_local_terminal_tickets import CONSUMERS, HERE, REFUSED, get_ticket, served, signed_in_admin
 from tests.test_local_terminal_tickets import reached as reached
@@ -127,6 +128,18 @@ async def test_local_terminal_works_only_from_this_computer(address, added, sess
         assert (end[0], reached, vite.marks) == (1000, ["terminal"], [[]])
     else:
         assert (end, reached, vite.marks) == ((4403, REFUSED), [], [[b"1"]])
+
+
+@pytest.mark.parametrize("address", [elsewhere])
+async def test_a_github_session_and_the_key_work_from_another_computer(address, session_maker, tmp_path):  # noqa: F811
+    """With sign-in required, the mark refuses a local session only."""
+    async with signed_in_admin(session_maker, "github") as (app, person), emergency_key(app) as key, \
+            behind_vite(app, address, tmp_path) as vite:
+        for headers, credential in ((person.headers, "session"), (key.headers, "emergency_key")):
+            async with httpx.AsyncClient(base_url=f"http://{address}:{vite.port}", headers=headers) as browser:
+                answer = await browser.get(f"{settings.api_v1_prefix}/auth/me")
+            assert (answer.status_code, answer.json()["role"], answer.json()["credential"]) == (200, "admin", credential)
+    assert vite.marks == [[b"1"]] * 2
 
 
 @pytest.mark.parametrize("address", [elsewhere])
