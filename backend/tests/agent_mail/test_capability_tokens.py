@@ -8,7 +8,7 @@ import pytest_asyncio
 from sqlalchemy import select, text
 
 import app.api.v1.agent_mail as agent_mail_routes
-from app.config import Settings
+from app.config import Settings, settings
 from app.main import app
 from app.models.database import (
     AgentPaneBinding,
@@ -20,7 +20,7 @@ from app.models.database import (
     MailTeamMember,
 )
 from app.models.schemas import MailAgentRegisterRequest
-from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_mail_service import MailAuthorityError, agent_mail_service
 from app.utils import peer_process
 from app.utils.peer_process import PeerPane
 from app.utils.repo_utils import derive_repo_identity
@@ -173,11 +173,9 @@ async def _bound_slot_session(db, slot, token):
 
 
 @pytest.mark.invariant
-def test_capability_token_settings_default_to_strict_mode():
-    """Use declared defaults without loading private installation values."""
-    fields = Settings.model_fields
-    assert fields["mail_capability_tokens_required"].default is True
-    assert fields["operator_token"].default == ""
+def test_there_is_no_emergency_key_by_default():
+    """Use the declared default without loading private installation values."""
+    assert Settings.model_fields["operator_token"].default == ""
 
 
 @pytest.mark.invariant
@@ -271,7 +269,7 @@ async def test_ensure_capability_token_does_not_rotate(db, tmp_path):
     _member, session = await agent_mail_service.register_session(db, _register(str(tmp_path)))
     first = await agent_mail_service.ensure_capability_token(db, session)
 
-    _member, again = await agent_mail_service.register_session(db, _register(str(tmp_path)))
+    _member, again = await agent_mail_service.register_session(db, _register(str(tmp_path)), capability_token=first)
     assert again.id == session.id
     second = await agent_mail_service.ensure_capability_token(db, again)
 
@@ -385,6 +383,89 @@ async def test_hashed_rebind_requires_the_existing_token_under_enforcement(
     after = await db.get(MailAgentSession, session_id)
     assert (after.member_id, after.cwd, after.pid, after.capability_token_hash) == before_values
     assert agent_mail_service.hash_capability_token(token) == after.capability_token_hash
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("old_switch", [None, "false", "synthetic-value-of-an-old-setting"])
+async def test_the_old_switch_opens_nothing(client, db, monkeypatch, slot, agent_pane, old_switch):
+    """#2671: nothing reads the setting. A caller without a token is refused, whatever its value."""
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", old_switch)
+    body = _body(slot.repo_path, session_key="mcp:old-switch", **agent_pane)
+    first = await client.post("/api/v1/agent-mail/agent/register", json=body)
+    assert first.status_code == 200, first.text
+    inbox = "/api/v1/agent-mail/agent/inbox"
+    accepted = await client.get(inbox, headers={"X-Synth-City-Session-Token": first.json()["capability_token"]})
+    assert accepted.status_code == 200, accepted.text
+
+    async with signed_in_member(app, db) as person:  # past the read gate, so the route itself decides
+        nobody = await person.get(inbox)
+    rebind = await client.post("/api/v1/agent-mail/agent/register", json=body)
+    assert (nobody.status_code, nobody.json()["detail"]) == (401, "session_token_required")
+    assert (rebind.status_code, rebind.json()["detail"]) == (409, "token_required_for_rebind")
+
+    session = await db.get(MailAgentSession, first.json()["session"]["id"])
+    session.mailbox_status = "offline"
+    await db.commit()
+    offline = await client.get(inbox, headers={"X-Synth-City-Session-Token": first.json()["capability_token"]})
+    assert (offline.status_code, offline.json()["detail"]) == (401, "session_token_stale")
+
+
+REBINDS = [
+    pytest.param({}, 409, "token_required_for_rebind", id="no-token"),
+    pytest.param({"X-Synth-City-Session-Token": "wrong-token"}, 401, "session_token_invalid", id="wrong-token"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("headers,status,detail", REBINDS)
+async def test_the_route_refuses_a_rebind_before_the_service(
+    client, monkeypatch, slot, agent_pane, headers, status, detail):
+    body = _body(slot.repo_path, session_key="mcp:route-only", **agent_pane)
+    assert (await client.post("/api/v1/agent-mail/agent/register", json=body)).status_code == 200
+    reached = []
+
+    async def register_session(*_args, **_kwargs):
+        reached.append(True)
+        raise MailAuthorityError("the_service_was_reached", status_code=418)
+
+    monkeypatch.setattr(agent_mail_service, "register_session", register_session)
+    refused = await client.post("/api/v1/agent-mail/agent/register", json=body, headers=headers)
+    assert (refused.status_code, refused.json()["detail"], reached) == (status, detail, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("headers,status,detail", REBINDS)
+async def test_the_service_refuses_a_session_that_appeared_meanwhile(
+    client, db, monkeypatch, slot, agent_pane, headers, status, detail):
+    """Another request registers the key after the route looked. Only the service can see that row."""
+    body = _body(slot.repo_path, session_key="mcp:service-only", **agent_pane)
+    first = await client.post("/api/v1/agent-mail/agent/register", json=body)
+    assert first.status_code == 200, first.text
+
+    async def nothing_yet(*_args):
+        return None
+
+    monkeypatch.setattr(agent_mail_service, "peek_session_by_key", nothing_yet)
+    refused = await client.post("/api/v1/agent-mail/agent/register", json=body, headers=headers)
+    assert (refused.status_code, refused.json()["detail"]) == (status, detail)
+
+    # The same without the route, and with the right token from another pane.
+    request = MailAgentRegisterRequest(**body)
+    for given, code in (
+        ({"pane": _pane(start="mail-seat-0"), "capability_token": next(iter(headers.values()), None)}, detail),
+        ({"pane": _pane(pid=4000, start="222"), "capability_token": first.json()["capability_token"]},
+         "session_token_stale"),
+    ):
+        with pytest.raises(MailAuthorityError) as refusal:
+            await agent_mail_service.register_session(db, request, **given)
+        assert refusal.value.detail == code
+    db.expire_all()
+    [row] = await db.scalars(select(MailAgentSession).where(MailAgentSession.session_key == "mcp:service-only"))
+    assert row.capability_token_hash == agent_mail_service.hash_capability_token(first.json()["capability_token"])
+    assert (row.bound_pane_pid, row.bound_pane_proc_start) == (3000, "mail-seat-0")
 
 
 @pytest.mark.asyncio

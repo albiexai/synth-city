@@ -106,7 +106,6 @@ jobs:
           OPERATOR_TOKEN=synthetic-ci-operator
           GITHUB_APP_ID=123
           GITHUB_APP_PRIVATE_KEY_PATH=/synthetic/ci-private-key.pem
-          MAIL_CAPABILITY_TOKENS_REQUIRED=true
           DEBUG=invalid
           EOF
       - name: Check out the shard planner of the pull request base
@@ -228,7 +227,6 @@ jobs:
           OPERATOR_TOKEN=synthetic-ci-operator
           GITHUB_APP_ID=123
           GITHUB_APP_PRIVATE_KEY_PATH=/synthetic/ci-private-key.pem
-          MAIL_CAPABILITY_TOKENS_REQUIRED=true
           DEBUG=invalid
           EOF
       - uses: actions/download-artifact@v5

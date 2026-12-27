@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
+import 'package:synth_mobile/supervisor_keys.dart';
 import 'package:synth_mobile/supervisor_screen.dart';
 
 /// A loopback controller: Supervisor reads, tickets and a real WebSocket.
@@ -144,7 +146,14 @@ void main() {
   Stream<SupervisorTerminalEvent> watch() =>
       controller.client.watchSupervisor(controller.origin, 7);
 
-  setUp(() async => controller = await _Controller.start());
+  // The Type connection follows the app's lifecycle. The binding would refuse
+  // real HTTP, which these tests use.
+  final app = TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() async {
+    HttpOverrides.global = null;
+    app.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    controller = await _Controller.start();
+  });
 
   test('answers ping', () async {
     final answers = <Object?>[];
@@ -512,4 +521,241 @@ void main() {
       if (leave != 'leaving the screen') await done.future;
     });
   }
+
+  const ask = '{"type":"mode","readOnly":false}';
+  const giveBack = '{"type":"mode","readOnly":true}';
+  const granted = '{"type":"mode","readOnly":false}';
+
+  // Everything that the controller receives on the Type socket, in order.
+  Future<
+    ({List<Object?> received, Future<WebSocket> socket, Future<void> closed})
+  >
+  serveType() async {
+    final received = <Object?>[];
+    final socket = Completer<WebSocket>();
+    final closed = Completer<void>();
+    controller.serve = (server) async {
+      server.listen(received.add, onDone: closed.complete);
+      socket.complete(server);
+    };
+    return (received: received, socket: socket.future, closed: closed.future);
+  }
+
+  Future<void> settle() =>
+      Future<void>.delayed(const Duration(milliseconds: 100));
+
+  SupervisorTyping type() =>
+      controller.client.typeSupervisor(controller.origin, 7);
+
+  test('opens a new socket for typing', () async {
+    final server = await serveType();
+    final watching = watch().listen((_) {});
+    await server.socket;
+    final second = await serveType();
+    final typing = type();
+    typing.events.listen((_) {});
+    await second.socket;
+    await settle();
+
+    expect(controller.reads.map((r) => r.uri.query), [
+      'purpose=watch',
+      'purpose=type',
+    ]);
+    expect(controller.upgrades.map((r) => r.uri.query), [
+      'purpose=watch',
+      'purpose=type',
+    ]);
+    expect(
+      controller.upgrades.last.headers.value('sec-websocket-protocol'),
+      'deck-terminal.ticket-2',
+    );
+    expect(second.received, [ask]);
+    await watching.cancel();
+    typing.release();
+  });
+
+  test('sends nothing before the mode is granted', () async {
+    final server = await serveType();
+    final typing = type();
+    final events = <SupervisorTerminalEvent>[];
+    typing.events.listen(events.add);
+    final socket = await server.socket;
+    await settle();
+
+    expect(typing.send([0x61]), isFalse);
+    // Neither an answer of "read only" nor a word that is not a bool grants it.
+    socket.add('{"type":"mode","readOnly":"false"}');
+    await settle();
+    expect(typing.send([0x61]), isFalse);
+    expect(events.whereType<SupervisorGranted>(), isEmpty);
+  });
+
+  test(
+    'sends typed bytes as binary after the grant, and gives the pane back',
+    () async {
+      final server = await serveType();
+      final typing = type();
+      final events = <SupervisorTerminalEvent>[];
+      final done = Completer<void>();
+      typing.events.listen(events.add, onDone: done.complete);
+      final socket = await server.socket;
+      socket.add(granted);
+      await settle();
+
+      expect(events.whereType<SupervisorGranted>(), hasLength(1));
+      // Text that looks like a control frame stays input.
+      expect(typing.send(utf8.encode(giveBack)), isTrue);
+      typing.release();
+      expect(typing.send([0x61]), isFalse);
+      await server.closed;
+      await done.future;
+      expect(server.received, [ask, utf8.encode(giveBack), giveBack]);
+    },
+  );
+
+  for (final (name, frame) in [
+    ('a refused grant', '{"type":"mode","readOnly":true}'),
+    ('a busy writer', '{"type":"writer_busy","holder":"a paste"}'),
+    ('a lost writer', '{"type":"writer_lost"}'),
+  ]) {
+    test('$name ends typing and drops input', () async {
+      final server = await serveType();
+      final typing = type();
+      final events = <SupervisorTerminalEvent>[];
+      final done = Completer<void>();
+      typing.events.listen(events.add, onDone: done.complete);
+      final socket = await server.socket;
+      if (name == 'a lost writer') socket.add(granted);
+      socket.add(frame);
+      await done.future.timeout(const Duration(seconds: 2));
+
+      expect(typing.send([0x61]), isFalse);
+      expect(events.whereType<SupervisorNotice>(), hasLength(1));
+      await server.closed;
+      expect(server.received, [ask, giveBack]);
+    });
+  }
+
+  for (final leave in [
+    'sign-out',
+    'a factory change',
+    'background',
+    'leaving the screen',
+  ]) {
+    test('$leave releases the pane', () async {
+      final server = await serveType();
+      final typing = type();
+      final feed = typing.events.listen((_) {});
+      final socket = await server.socket;
+      socket.add(granted);
+      await settle();
+      expect(typing.send([0x61]), isTrue);
+
+      switch (leave) {
+        case 'sign-out':
+          signOut();
+        case 'a factory change':
+          controller.client.selectAccess((_) => null);
+        case 'background':
+          app.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        default:
+          await feed.cancel();
+      }
+
+      expect(typing.send([0x62]), isFalse);
+      await server.closed.timeout(const Duration(seconds: 2));
+      expect(server.received, [
+        ask,
+        [0x61],
+        giveBack,
+      ]);
+    });
+  }
+
+  test('a grant that arrives in the background is released', () async {
+    final server = await serveType();
+    final typing = type();
+    final events = <SupervisorTerminalEvent>[];
+    typing.events.listen(events.add);
+    final socket = await server.socket;
+    await settle();
+
+    app.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    socket.add(granted);
+    await server.closed.timeout(const Duration(seconds: 2));
+
+    expect(events.whereType<SupervisorGranted>(), isEmpty);
+    expect(typing.send([0x61]), isFalse);
+    expect(server.received, [ask, giveBack]);
+  });
+
+  test('a ticket that arrives in the background opens no socket', () async {
+    final asked = Completer<HttpRequest>();
+    final answered = Completer<void>();
+    controller.read = (request) async {
+      asked.complete(request);
+      await answered.future;
+      await _Controller.reply(request, {'token': 'late-ticket'});
+    };
+    final events = type().events.toList();
+    await asked.future;
+
+    app.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    answered.complete();
+
+    expect(await events, isEmpty);
+    await settle();
+    expect(controller.upgrades, isEmpty);
+  });
+
+  test('typing does not start in the background', () async {
+    app.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+
+    expect(await type().events.toList(), isEmpty);
+    expect(controller.reads, isEmpty);
+  });
+
+  test('typing that was released never starts', () async {
+    final typing = type()..release();
+
+    expect(await typing.events.toList(), isEmpty);
+    await settle();
+    expect(controller.reads, isEmpty);
+  });
+
+  test('each key sends its known bytes', () {
+    final table = File(
+      '../../backend/app/services/supervisor_sessions/pane_input.py',
+    ).readAsStringSync();
+    // Each key, its bytes, and the line of the controller's table that reads them.
+    final keys = {
+      SupervisorKey.escape: (
+        [0x1b],
+        'return [("key", "Escape")] if lone_escape',
+      ),
+      SupervisorKey.tab: ([0x09], '0x09: "Tab"'),
+      SupervisorKey.up: ([0x1b, 0x5b, 0x41], r'b"\x1b[A": "Up"'),
+      SupervisorKey.down: ([0x1b, 0x5b, 0x42], r'b"\x1b[B": "Down"'),
+      SupervisorKey.right: ([0x1b, 0x5b, 0x43], r'b"\x1b[C": "Right"'),
+      SupervisorKey.left: ([0x1b, 0x5b, 0x44], r'b"\x1b[D": "Left"'),
+      SupervisorKey.enter: ([0x0d], '0x0D: "Enter"'),
+      // C-c is code 3 of the control keys.
+      SupervisorKey.interrupt: (
+        [0x03],
+        'f"C-{chr(code + 96)}" for code in range(1, 27)',
+      ),
+    };
+    expect(keys.keys, SupervisorKey.values);
+    for (final MapEntry(key: key, value: (bytes, line)) in keys.entries) {
+      expect(key.bytes, bytes, reason: key.label);
+      expect(table, contains(line), reason: key.label);
+    }
+  });
+
+  test('typed text cannot act as a key', () {
+    expect(
+      typedBytes('a b\n\r\t\x1b[A\x03\x7f\u009bé€'),
+      utf8.encode('a b[Aé€'),
+    );
+  });
 }

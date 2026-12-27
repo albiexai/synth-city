@@ -1337,8 +1337,6 @@ async def report_dispatch_status(
     item = await db.get(GithubWorkItem, report.work_item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="work item not found")
-    if not settings.mail_capability_tokens_required:
-        raise HTTPException(status_code=409, detail="tokens_not_enforced")
     if report.status == "revision_requested":
         raise HTTPException(status_code=409, detail="use_synth_city_approve_work_item")
     scope = await db.get(TeamGithubScope, item.scope_id)
@@ -2356,8 +2354,6 @@ async def claim_github_work_item_continuation(
     session: MailAgentSession | None = Depends(mail_session),
     db: AsyncSession = Depends(get_db),
 ):
-    if not settings.mail_capability_tokens_required:
-        raise HTTPException(status_code=409, detail="tokens_not_enforced")
     if session is None:
         raise HTTPException(status_code=401, detail="session_token_required")
     slot_id = require_session_slot(session)
@@ -3743,8 +3739,7 @@ async def retry_github_work_item(
             else None
         )
         if (
-            not settings.mail_capability_tokens_required
-            or principal.source != "mcp"
+            principal.source != "mcp"
             or principal.mailbox_status != "connected"
             or leader is None
             or leader_member is None
@@ -3952,11 +3947,7 @@ def _require_safe_agent_launch(
 ) -> None:
     if principal is None:
         return
-    if (
-        not settings.mail_capability_tokens_required
-        or principal.source != "mcp"
-        or principal.mailbox_status != "connected"
-    ):
+    if principal.source != "mcp" or principal.mailbox_status != "connected":
         raise HTTPException(status_code=403, detail="authenticated_mcp_session_required")
     if request is not None and (
         request.slot_prompt_overrides is not None
@@ -4074,11 +4065,6 @@ async def evaluate_activation_readiness(scope_id: int, db: AsyncSession):
         raise HTTPException(status_code=404, detail="GitHub scope not found")
     preset = await db.get(AgentTeamPreset, scope.preset_id)
     blockers: list[dict[str, object]] = []
-    # Stored capability hashes do not prove enforcement remains enabled.
-    from app.config import settings as app_settings
-    if not app_settings.mail_capability_tokens_required:
-        blockers.append({"code": "capability_tokens_not_required",
-                         "message": "Mail capability-token enforcement must be enabled."})
     observed_at = datetime.now(timezone.utc).isoformat()
 
     # Bounded roster query first: nothing hydrates before this bound.

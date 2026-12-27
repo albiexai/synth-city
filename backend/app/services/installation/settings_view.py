@@ -32,7 +32,7 @@ SECRET_SETTINGS: frozenset[str] = frozenset({
     "github_app_token_refresh_margin_seconds",
     "github_recovery_only_attempt",
     "github_coordination_hold_paths",
-    "mail_capability_tokens_required",
+    "mail_capability_tokens_required",  # retired: it can hold anything
     "operator_token",
     "signin_required",  # retired: it can hold anything
     "slack_app_token",
@@ -118,14 +118,11 @@ class SettingRow(BaseModel):
     restart_needed: bool
     pending_value: str | None = None  # a non-secret whose .env value differs from the value in force
     pending_change: bool = False  # a secret whose .env value differs; the value is never shown
-    forced_by: str | None = None  # what decides this value, whatever .env says; left out when nothing does
     no_longer_used: bool = False  # a retired setting that is still set; left out for every other setting
 
     @model_serializer(mode="wrap")
-    def _leave_out_unused_notes(self, handler):
+    def _leave_out_an_unused_note(self, handler):
         row = handler(self)
-        if self.forced_by is None:
-            del row["forced_by"]
         if not self.no_longer_used:
             del row["no_longer_used"]
         return row
@@ -279,7 +276,7 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
         row = SettingRow(
             name=name, env_name=env_name, env_line=_env_line(env_name, value), secret=secret, value=value,
             is_set=retired or current not in (None, "", [], {}), source=source, restart_needed=False,
-            forced_by="required sign-in" if name == "mail_capability_tokens_required" else None, no_longer_used=retired,
+            no_longer_used=retired,
         )
         # One exported Slack token keeps both off, at the next start too.
         kept_off = bool(exported_slack) and name in SLACK_SETTINGS

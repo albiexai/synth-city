@@ -281,7 +281,6 @@ if [[ "$SIGNIN" == 1 ]]; then
   APP_ARGS=(fake_github:create_app --factory --app-dir "$REPO_ROOT/scripts/e2e")
   CLEAN_ENV+=(
     "SYNTH_CITY_PUBLIC_URL=$INSTANCE_URL"
-    "MAIL_CAPABILITY_TOKENS_REQUIRED=1"
     "GITHUB_OAUTH_CLIENT_ID=e2e-github-client"
     "GITHUB_OAUTH_CLIENT_SECRET=e2e-github-secret"
     "GITHUB_OAUTH_BASE_URL=$INSTANCE_URL/_e2e_github"
