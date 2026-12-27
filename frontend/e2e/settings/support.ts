@@ -1,5 +1,4 @@
 import type { Locator, Page, Route } from '@playwright/test'
-import { chooseUnlockEvents, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 
 const viewports = [
@@ -17,10 +16,6 @@ export async function atDesktopAndPhone(
   surface: Surface,
   exercise: (viewport: Viewport) => Promise<void>,
 ) {
-  await page.goto('/insights/audit')
-  await chooseUnlockEvents(page)
-  await enterDirectorKey(page)
-
   for (const { name, width, height } of viewports) {
     await test.step(`${name} (${width}px)`, async () => {
       await page.setViewportSize({ width, height })
