@@ -100,6 +100,12 @@ def isolated_settings(monkeypatch):
         monkeypatch.setattr(settings, name, copy.deepcopy(getattr(defaults, name)))
 
 
+@pytest.fixture
+def real_startup(monkeypatch):
+    """The suite builds every Settings without a .env file. With this fixture a test gets the model's own startup."""
+    monkeypatch.setattr(Settings, "__init__", BaseSettings.__init__)
+
+
 @pytest.fixture(autouse=True)
 def isolated_supervisor_stream_layout(monkeypatch, request):
     """Keep the Supervisor cleanup and hub away from the installation layout."""
