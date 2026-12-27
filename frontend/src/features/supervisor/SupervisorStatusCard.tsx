@@ -42,9 +42,10 @@ export interface StatusActions {
 }
 
 /** The status of one Supervisor: its badge, its facts and, for its owner, the lifecycle controls. */
-export function SupervisorStatusCard({ session, teamName, waiting, name, mine, busy, actions }: {
+export function SupervisorStatusCard({ session, teamName, waiting, name, mine, busy, actions, notice }: {
   session: SupervisorSession; teamName: string | null; waiting: boolean; name: string; mine: boolean; busy: boolean
   actions?: StatusActions
+  notice?: ReactNode
 }) {
   const owner = mine && session.my_role === 'type'
   const button = (label: string, icon: ReactNode, onClick: () => void, primary = false) => (
@@ -80,6 +81,7 @@ export function SupervisorStatusCard({ session, teamName, waiting, name, mine, b
         </div>
         {controls && <div className="flex flex-wrap gap-2">{controls}</div>}
       </div>
+      {notice}
       <dl className="grid grid-cols-2 gap-x-8 gap-y-2.5 md:grid-cols-[repeat(auto-fit,minmax(150px,max-content))]">
         {facts.map(([term, value]) => (
           <div key={term} className="flex min-w-0 flex-col gap-0.5">
