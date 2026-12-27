@@ -450,6 +450,60 @@ describe('S3-b3 role actions', () => {
   })
 })
 
+// #3301: unknown is not denied. The server decides who gets the advisories, so an answer it gave is shown.
+describe('installation advisories while the sign-in status is not known', () => {
+  const team = {
+    id: 12, name: 'Synthetic team', autonomy_enabled: false, leader_slot_id: 101, updated_at: STARTED,
+    slots: ['Leader', 'Worker'].map((role, index) => ({
+      id: 101 + index, display_name: role, enabled: true, provider: 'codex-cli', role, repo_path: '/synthetic/checkout',
+      area_labels: [], expertise: null, charter: null, sort_order: index,
+    })),
+  }
+  const scope = {
+    id: 55, preset_id: 12, repo_owner: 'example', repo_name: 'synthetic-product', repo_path: '/synthetic/checkout',
+    dispatch_label: 'albiex-synth-city-ready', design_label: 'albiex-synth-city-design', base_ref: 'origin/HEAD',
+    github_auth_mode: 'ambient', github_auth_configured: true, github_poll_token_configured: true, enabled: false,
+  }
+
+  it.each(['pending', 'failed'] as const)('shows them to a stored session while the status read is %s', async (status) => {
+    const served = fixtureFetch(path => {
+      if (path === 'auth/status') return status === 'failed' ? jsonResponse({}, 500) : new Promise<Response>(() => {})
+      if (path === 'agent-teams/presets') return jsonResponse({ presets: [team] })
+      if (path === 'agent-teams/presets/12/github-scopes') return jsonResponse({ scopes: [scope] })
+      if (path === 'factory/setup-preflight') return jsonResponse({ status: 'ready', observed_at: STARTED, checks: {} })
+      if (path === 'agent-teams/configuration-observation') {
+        return jsonResponse({ observed_at: STARTED, complete: true, presets: [team], scopes: [scope] })
+      }
+      if (path === 'agent-teams/github-scopes/55/activation-readiness') return jsonResponse({
+        status: 'ready', observed_at: STARTED, blockers: [], cache_state: 'fresh', warnings: [],
+        would_block: [{ code: 'github.ci_on_base', state: 'fail', summary: 'CI should run on the base', checked_at: null }],
+      })
+      return jsonResponse(scope)
+    })
+    setUserSession(SESSION)
+    void refreshAuth() // the app's session gate starts this read
+    renderPage(<RepositorySetupPage />)
+    for (const [label, value] of [
+      ['Repository owner', 'example'], ['Repository name', 'synthetic-product'], ['Primary checkout path', '/synthetic/checkout'],
+    ]) fireEvent.change(screen.getByLabelText(label), { target: { value } })
+    fireEvent.click(screen.getByRole('button', { name: 'Check access and labels' }))
+    const next = screen.getByRole('button', { name: 'Continue to configuration' })
+    await waitFor(() => expect(next).toBeEnabled())
+    fireEvent.click(next)
+    fireEvent.change(screen.getByLabelText('Team setup'), { target: { value: 'existing' } })
+    await screen.findByRole('option', { name: /Synthetic team/ })
+    fireEvent.change(screen.getByLabelText('Team'), { target: { value: '12' } })
+    for (const name of ['Continue', 'Continue', 'Review setup']) fireEvent.click(screen.getByRole('button', { name }))
+    fireEvent.click(screen.getByLabelText(/Save configuration only/))
+    fireEvent.click(screen.getByRole('button', { name: 'Save configuration' }))
+    await screen.findByText(/Saved configuration/)
+    fireEvent.click(screen.getByRole('button', { name: 'Review current activation and overlap' }))
+
+    expect(await screen.findByText('CI should run on the base')).toBeVisible()
+    expect(served.requests.filter(request => request.path.endsWith('/activation-readiness'))).toHaveLength(1)
+  })
+})
+
 describe('SI-A11 register an outside tool', () => {
   const ACTORS = 'external/agent-mail/actors'
   const REQUIRED = { remembered_sessions: true }
