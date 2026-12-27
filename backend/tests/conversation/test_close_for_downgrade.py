@@ -92,11 +92,11 @@ async def stopped(factory, tmp_path, monkeypatch, capsys, caplog):  # noqa: F811
 
 
 def start_a_controller(stopped) -> subprocess.CompletedProcess:
-    """The real start of another process, up to a database that is ready."""
-    environment = {name: value for name, value in os.environ.items() if name in ("PATH", "PYTHONPATH", "LANG")}
+    """The real start of another process, up to a database that is ready. Not in backend/: a .env there is not ours."""
+    environment = {name: value for name, value in os.environ.items() if name in ("PATH", "LANG")}
     return subprocess.run(
-        [sys.executable, "-B", "-c", START], cwd=BACKEND, capture_output=True, text=True, timeout=60,
-        env=environment | {"HOME": str(stopped.home), "DATABASE_URL": settings.database_url})
+        [sys.executable, "-B", "-c", START], cwd=stopped.home, capture_output=True, text=True, timeout=60,
+        env=environment | {"HOME": str(stopped.home), "PYTHONPATH": str(BACKEND), "DATABASE_URL": settings.database_url})
 
 
 async def test_everything_is_ended_in_one_transaction(factory, stopped, monkeypatch):  # noqa: F811
@@ -227,7 +227,9 @@ async def test_a_controller_cannot_start_during_the_clean_up(stopped, monkeypatc
     monkeypatch.setattr(private_folders, "forget_cached_summaries", forget_and_start)
     monkeypatch.setattr(command, "_move", move_and_start)
     assert (await stopped.run())[0] == 0
-    assert [(start.returncode, "upgrade in progress" in start.stderr) for start in starts] == [(1, True), (1, True)]
+    for start in starts:
+        assert (start.returncode, "upgrade in progress" in start.stderr) == (1, True), start.stderr[-300:]
+    assert len(starts) == 2
     assert start_a_controller(stopped).returncode == 0
 
 
