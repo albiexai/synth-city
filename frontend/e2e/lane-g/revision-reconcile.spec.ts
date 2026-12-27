@@ -1,4 +1,5 @@
 import { expect, test } from '../support/guard'
+import { AS_ADMIN } from '../support/person'
 
 // #535: a merged item keeps no active continuation revision, and the metrics
 // report active_revisions 0 when all items with revisions are finished.
@@ -25,6 +26,7 @@ test('@active finished work reports no active continuation revision', async ({ r
   const end = new Date()
   const start = new Date(end.getTime() - 7 * 24 * 3600 * 1000)
   const response = await request.get('/api/v1/factory/metrics', {
+    ...AS_ADMIN,
     params: { window_start: start.toISOString(), window_end: end.toISOString(), filter_scope: 'all' },
   })
   expect(response.ok()).toBe(true)

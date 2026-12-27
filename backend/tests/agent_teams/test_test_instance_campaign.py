@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -17,7 +18,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.config import Settings
+from app.api.v1.deps import mail_session
+from app.config import Settings, settings
 from app.database import Base
 from app.models.database import AgentTeamPreset, Campaign, CampaignUpgradeBackfill, TeamDirector, TeamGithubScope
 from app.services import campaign_reading_service as readings
@@ -367,6 +369,31 @@ async def test_seed_creates_an_admin_and_a_member_and_stores_only_session_digest
         teams = set(await db.scalars(select(AgentTeamPreset.id)))
         directed = (await db.execute(select(TeamDirector.preset_id, TeamDirector.user_id))).all()
         assert set(directed) == {(team, people["admin"].id) for team in teams}
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_seeded_mail_agents_are_accepted_with_sign_in_required(tmp_path, monkeypatch):
+    """With sign-in required a session needs the binding of its live pane, not only the pane's process."""
+    root, database = await asyncio.to_thread(_run_seed, tmp_path)
+    repo = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(repo / "scripts/e2e"))
+    import scenarios
+    from seed import Seeder
+
+    # No tmux here: each pane lookup answers with a live process, this one or its parent.
+    pids = {"deck-e2e-1:0.0": os.getppid(), "deck-e2e-5:0.0": os.getpid()}
+    monkeypatch.setattr(scenarios, "subprocess",
+                        SimpleNamespace(check_output=lambda command, **kwargs: f"{pids[command[-2]]}\n"))
+    with sqlite3.connect(database) as conn:
+        scenarios.bind_mail_sessions(Seeder(conn), root)
+    monkeypatch.setattr(settings, "signin_required", True)
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
+    async with async_sessionmaker(engine)() as db:
+        accepted = [await mail_session(token, db) for token in ("e2e-seed-idle-agent", "e2e-mail-leader")]
+        assert [session.team_slot_id for session in accepted] == [5, 1]
     await engine.dispose()
 
 
