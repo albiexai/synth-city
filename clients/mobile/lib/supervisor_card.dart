@@ -31,6 +31,25 @@ Future<SupervisorLook> lookAtSupervisor(
   }
 }
 
+/// What the selected phone session may do. Without it (no session) the card
+/// offers nothing.
+class PhoneControl extends InheritedWidget {
+  const PhoneControl({
+    super.key,
+    required this.allowed,
+    required this.signInAgain,
+    required super.child,
+  });
+
+  /// The factory's answer for the session. Null: the factory is older than 4.7.
+  final bool? allowed;
+  final VoidCallback signInAgain;
+
+  @override
+  bool updateShouldNotify(PhoneControl oldWidget) =>
+      oldWidget.allowed != allowed || oldWidget.signInAgain != signInAgain;
+}
+
 class SupervisorCard extends StatelessWidget {
   const SupervisorCard({super.key, required this.look, required this.onWatch});
   final SupervisorLook look;
@@ -40,6 +59,28 @@ class SupervisorCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final card = _session(context);
+    final control = context.dependOnInheritedWidgetOfExactType<PhoneControl>();
+    if (control == null || control.allowed == true) return card;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        card,
+        if (control.allowed == null)
+          const Text(
+            'Control from a phone needs a factory with version 4.7 or later.',
+          )
+        else
+          TextButton.icon(
+            onPressed: control.signInAgain,
+            icon: const Icon(Icons.login),
+            label: const Text('Sign in again to control it'),
+          ),
+      ],
+    );
+  }
+
+  Widget _session(BuildContext context) {
     if (look.failure case final failure?) {
       final signIn = failure is SupervisorNeedsSignIn;
       return ReadNotice(

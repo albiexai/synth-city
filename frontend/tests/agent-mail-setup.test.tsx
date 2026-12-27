@@ -44,7 +44,6 @@ const FULL_HOOKS = ['SessionStart', 'UserPromptSubmit', 'SessionEnd', 'PostToolU
 
 function status(overrides: Partial<AgentMailInstallStatus> = {}): AgentMailInstallStatus {
   return {
-    mail_capability_tokens_required: true,
     pi_cli_available: true,
     pi_mail_ready: true,
     claude_code_hooks: FULL_HOOKS,

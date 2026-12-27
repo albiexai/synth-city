@@ -79,7 +79,9 @@ async def test_registering_stores_the_reported_fingerprint_and_a_later_one_repla
                                        pid=os.getpid(), tool_catalog=OLD)
     _member, session = await agent_mail_service.register_session(db, request)
     assert session.tool_catalog == OLD
-    _member, session = await agent_mail_service.register_session(db, request.model_copy(update={"tool_catalog": CURRENT}))
+    token = await agent_mail_service.ensure_capability_token(db, session)
+    _member, session = await agent_mail_service.register_session(
+        db, request.model_copy(update={"tool_catalog": CURRENT}), capability_token=token)
     assert session.tool_catalog == CURRENT
 
 

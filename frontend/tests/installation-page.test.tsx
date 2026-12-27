@@ -253,13 +253,6 @@ describe("Settings in force", () => { // invariant
     expect(screen.getByText(/Showing 1 of 4 settings/)).toBeInTheDocument();
   });
 
-  it("says what forces a value", async () => {
-    open({ settings: { ...SETTINGS, rows: [
-      { ...SETTINGS.rows[1], name: "mail_capability_tokens_required", is_set: true, forced_by: "required sign-in" },
-    ] } }, "/installation?tab=settings");
-    expect(await screen.findByText("Forced to true by required sign-in")).toBeInTheDocument();
-  });
-
   it("says that a retired setting is no longer used, and offers no line to copy", async () => {
     open({ settings: { ...SETTINGS, rows: [
       { ...SETTINGS.rows[1], name: "signin_required", env_name: "SIGNIN_REQUIRED", is_set: true, no_longer_used: true },
