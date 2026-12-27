@@ -93,12 +93,14 @@ class _SupervisorActionsState extends State<SupervisorActions> {
     var refused = false;
     try {
       message = switch (await post()) {
+        SupervisorChanged(state: SupervisorState.stopping) =>
+          'Your Supervisor is still stopping. Refresh to see when it stopped.',
         SupervisorChanged() => done,
         SupervisorRefused(:final code) => _why(code),
         SupervisorUnconfirmed(found: null) =>
-          'No answer came. Refresh to see what happened.',
+          'No clear answer came. Refresh to see what happened.',
         SupervisorUnconfirmed(:final found?) =>
-          'No answer came. The list shows '
+          'No clear answer came. The list shows '
               '${found.id == session.id ? 'the same' : 'a new'} session: '
               '${found.state.name}.',
       };
