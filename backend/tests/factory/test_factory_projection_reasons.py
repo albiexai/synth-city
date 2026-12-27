@@ -69,7 +69,10 @@ def test_no_reason_or_an_unrecognized_one_is_the_fixed_generic_code():
 
 SECRET = Blocker("o/other", 8, 4321, "secret title", *OPEN)
 CANCELLED_SECRET = Blocker("o/other", 8, 4321, "secret title", *NOT_PLANNED)
-SECRETS = ("o/other", "4321", "secret title")
+SECRETS = ("o/other", "4321", "secret title")  # plain text: other test files search for these
+# The number of the hidden issue as a whole word: the microseconds of a time can hold the same four digits.
+HIDDEN_NUMBER = r"\b4321\b"
+PATTERNS = ("o/other", HIDDEN_NUMBER, "secret title")  # SECRETS, for re.search
 WORK = "/api/v1/factory/work-items"
 
 
@@ -196,6 +199,17 @@ async def with_secrets(world):
     return WORK + f"?campaign_id={world.campaign}", f"{WORK}/{item}"
 
 
+@pytest.mark.parametrize("answer, shown", [
+    ({"number": 4321}, True),
+    ({"cycle": [3, 4321]}, True),
+    ({"text": "o/other#4321 and #2 wait for each other"}, True),
+    ({"url": "https://github.com/o/other/issues/4321"}, True),
+    ({"updated_at": "2026-09-01T13:00:00.432100Z", "read_at": "2026-09-01T13:00:00.043210Z"}, False),
+])
+def test_the_hidden_number_is_found_only_as_a_number(answer, shown):
+    assert bool(re.search(HIDDEN_NUMBER, json.dumps(answer))) is shown
+
+
 def acting_for(monkeypatch, *teams):
     """The read gate finds a live Supervisor pane that acts for these teams."""
     caller = SupervisorCaller(101, 41, 31, frozenset(teams))
@@ -222,7 +236,7 @@ async def test_two_readers_in_both_orders(world, monkeypatch, kind, full_first):
                     assert (answer.status_code, answer.json()) == (401, {"detail": refusal})
                     continue
                 assert answer.status_code == 200, answer.text
-                shown = [secret in answer.text for secret in SECRETS]
+                shown = [bool(re.search(secret, answer.text)) for secret in PATTERNS]
                 assert shown == [caller is full] * 3, (path, shown)
                 assert (HIDDEN_TEXT in answer.text) is (caller is limited)
                 if path == paths[0]:
@@ -245,7 +259,7 @@ async def test_scope_change_ends_the_cached_answer(world, monkeypatch, change_of
         for path in paths:
             for caller, headers in callers:
                 answer = await caller.get(path, headers=headers)
-                assert all(secret in answer.text for secret in SECRETS), answer.text
+                assert all(re.search(secret, answer.text) for secret in PATTERNS), answer.text
                 before[path, caller] = answer.headers["etag"]
                 again = await caller.get(path, headers=headers | {"If-None-Match": answer.headers["etag"]})
                 assert again.status_code == 304
@@ -259,7 +273,7 @@ async def test_scope_change_ends_the_cached_answer(world, monkeypatch, change_of
         await db.commit()
         for (path, caller), tag in before.items():
             answer = await caller.get(path, headers=dict(callers)[caller] | {"If-None-Match": tag})
-            assert answer.status_code == 200 and not [secret for secret in SECRETS if secret in answer.text]
+            assert answer.status_code == 200 and not [each for each in PATTERNS if re.search(each, answer.text)]
             assert HIDDEN_TEXT in answer.text
 
 
@@ -287,7 +301,7 @@ async def test_finished_campaign_says_nothing_of_today(world, person):
     body = await page(person, world)
     assert numbers(body["items"]) == [1] and numbers(body["campaign"]["not_started"]) == [2]
     assert body["items"][0]["waiting"]["reason_code"] == "work_queued"
-    assert not [word for word in ("dependencies", *SECRETS) if word in json.dumps(body)]
+    assert not [word for word in ("dependencies", *PATTERNS) if re.search(word, json.dumps(body))]
 
 
 @pytest.mark.asyncio
@@ -470,8 +484,8 @@ async def test_mail_answer_hides_an_outside_blocker(world, monkeypatch):
 
     tool = shim.synth_city_list_work_items(status="pending")
 
-    assert all(secret in json.dumps(everything) for secret in SECRETS)
+    assert all(re.search(secret, json.dumps(everything)) for secret in PATTERNS)
     raw = json.dumps([answer, tool])
-    assert not [secret for secret in (*SECRETS, "dependency_hold") if secret in raw]
+    assert not [secret for secret in (*PATTERNS, "dependency_hold") if re.search(secret, raw)]
     assert {row["issue_number"]: row["dependencies"]["text"] for row in tool["items"]} == {
         1: HIDDEN_TEXT, 3: "Waiting for #5"}
