@@ -22,14 +22,13 @@ from app.services.installation import layout as installation_layout
 from app.services.installation.checks import layout_checks
 from app.services.installation.layout import InstallationLayout, LayoutResult
 from app.services.supervisor_sessions import pane_hub, reconcile, writer
-from tests.signin_required import required_signin as required_signin
 from tests.supervisor_sessions.test_launch import _launch, env as env
 from tests.supervisor_sessions.test_pane_tmux import FakePane, allows_write
 from tests.supervisor_sessions.test_stop_restart import FakePaneProbe as ReconcileProbe
 from tests.users.test_user_sessions import signin_config as signin_config
 
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("required_signin")]
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("signin_config")]
 
 
 class FakeProbe:

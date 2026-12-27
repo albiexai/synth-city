@@ -11,14 +11,13 @@ from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser,
 from app.services import agent_team_supervisor_service as binding
 from app.services.user_bootstrap import bootstrap_user_id
 from tests.agent_teams.test_agent_team_supervisor import make_actor, supervisor_member
-from tests.signin_required import required_signin as required_signin
 from tests.users.test_read_authority import read_client as read_client
 from tests.users.test_user_sessions import issue_session
 from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team
 from tests.users.test_users_api import user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 
 
 def binding_path(team_id):

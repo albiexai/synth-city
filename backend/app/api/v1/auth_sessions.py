@@ -17,7 +17,7 @@ from app.services.principal import Principal
 from app.services.request_locality import is_local_request
 from app.services.team_directors_service import UserPolicyError, list_directed_preset_ids, sign_out_everywhere
 from app.services.user_sessions import (
-    USER_SESSION_HEADER, SessionClient, SignInMethod, device_flow_enabled, github_signin_available, required_signin,
+    USER_SESSION_HEADER, SessionClient, SignInMethod, device_flow_enabled, github_signin_available,
     resolve_mobile_session_identity, revoke_session, signin_enabled,
 )
 
@@ -52,7 +52,7 @@ class AuthenticatedFactoryIdentity(UserIdentity):
     controller_version: str
     # Whether this request's own phone session may control its user's Supervisor. False for every other credential.
     supervisor_control: bool
-    # Only for a session, and left out while SIGNIN_REQUIRED is off.
+    # Only for a session: left out for the emergency key.
     sign_in_method: SignInMethod | None = None
 
     @model_serializer(mode="wrap")
@@ -67,11 +67,10 @@ class AuthStatus(BaseModel):
     signin_enabled: bool
     device_flow_enabled: bool
     instance_id: UUID4
-    # Left out while SIGNIN_REQUIRED is off.
-    github_signin_available: bool | None = None
-    remembered_sessions: bool | None = None
+    github_signin_available: bool
+    remembered_sessions: bool
     # Whether this request may redeem a one-time code: it comes from the factory's own computer.
-    local_signin_available: bool | None = None
+    local_signin_available: bool
 
 
 async def read_user_identity(
@@ -99,23 +98,16 @@ class SessionRead(BaseModel):
     sign_in_method: SignInMethod
     remembered: bool
 
-    @model_serializer(mode="wrap")
-    def _as_v46_with_the_switch_off(self, handler):
-        row = handler(self)
-        if not required_signin():
-            del row["sign_in_method"], row["remembered"]
-        return row
 
-
-@router.get("/status", response_model_exclude_none=True)
+@router.get("/status")
 async def auth_status(request: Request, db: Database) -> AuthStatus:
     return AuthStatus(
         signin_enabled=signin_enabled(),
         device_flow_enabled=device_flow_enabled(),
         instance_id=await read_factory_instance_id(db),
-        github_signin_available=github_signin_available() if required_signin() else None,
-        remembered_sessions=True if required_signin() else None,
-        local_signin_available=is_local_request(request) if required_signin() else None,
+        github_signin_available=github_signin_available(),
+        remembered_sessions=True,
+        local_signin_available=is_local_request(request),
     )
 
 
@@ -134,7 +126,7 @@ async def auth_me(principal: UserPrincipal, db: Database) -> AuthenticatedFactor
         factory_name=configured_factory_name(),
         controller_version=settings.app_version,
         supervisor_control=bool(supervisor_control),
-        sign_in_method=principal.sign_in_method if required_signin() else None,
+        sign_in_method=principal.sign_in_method,
     )
 
 

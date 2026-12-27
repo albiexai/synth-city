@@ -28,7 +28,6 @@ from app.services.cc_bridge.pty_relay import PtyRelay
 from app.services.bridge_terminal_tokens import TerminalGrant, TicketPrincipal
 from app.utils import peer_process
 from tests.auth_clients import admin, agent, director, gated_app, member
-from tests.signin_required import required_signin as required_signin
 from tests.users.test_team_directors_api import seed_directed_team
 from tests.users.test_users_api import OPERATOR, refusal, seed_user, user_store as user_store
 from tests.users.test_user_sessions import USER_SESSION, issue_session, signin_config as signin_config
@@ -541,7 +540,7 @@ UNBOUND_CASES = ["no_binding", "slot_null", "slot_deleted", "preset_mismatch", "
 
 
 @pytest_asyncio.fixture
-async def watch(required_signin, user_store, discovered, monkeypatch):
+async def watch(signin_config, user_store, discovered, monkeypatch):
     world = WatchWorld(user_store, monkeypatch, discovered)
     await world.bind()
     return world
