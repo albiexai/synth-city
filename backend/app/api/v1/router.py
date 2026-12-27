@@ -23,6 +23,7 @@ from .agent_mail import router as agent_mail_router
 from .agent_teams import router as agent_teams_router
 from .campaign_asks import router as campaign_asks_router
 from .campaigns import router as campaigns_router
+from .conversation import router as conversation_router
 from .operations import router as operations_router
 from .installation import router as installation_router
 from .factory import router as factory_router
@@ -117,6 +118,7 @@ router.include_router(
     supervisor_sessions.router, prefix="/supervisor-sessions", tags=["Supervisor Sessions"],
     dependencies=[Depends(supervisor_sessions.require_signin), *ROUTE_GUARD],
 )
+router.include_router(conversation_router, prefix="/conversation", tags=["Conversation"], dependencies=ROUTE_GUARD)
 router.include_router(github_coordination_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
 router.include_router(github_work_progress_router, prefix="/agent-teams", tags=["Agent Teams"])
 router.include_router(external_agent_mail_router, prefix="/external/agent-mail", tags=["External Agent Mail"], dependencies=ROUTE_GUARD)
