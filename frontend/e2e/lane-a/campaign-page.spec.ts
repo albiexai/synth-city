@@ -1,9 +1,9 @@
 import askListRoute from '../../tests/fixtures/factory/campaign-asks-route.json' with { type: 'json' }
 import askCreateRoute from '../../tests/fixtures/factory/campaign-ask-create-route.json' with { type: 'json' }
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
-import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
+import { AS_ADMIN, SESSIONS } from '../support/person'
 import v44 from '../../tests/fixtures/campaign/v44-campaign-page.json' with { type: 'json' }
 import growth from '../../tests/fixtures/campaign/suite-growth.json' with { type: 'json' }
 import type { SnapshotReviews, SnapshotReviewStats } from '../../src/types/factory'
@@ -13,6 +13,13 @@ import type { SnapshotReviews, SnapshotReviewStats } from '../../src/types/facto
 const ASK_LIST = `**${askListRoute.path.replace('{campaign_id}', '41')}`
 
 test.beforeEach(async ({ page }) => {
+  // The campaigns here belong to teams 9 and 901, which the seed does not have. The admin directs them too.
+  const response = await page.request.get('/api/v1/auth/me', AS_ADMIN)
+  expect(response.ok()).toBe(true)
+  const me = await response.json() as { directed_preset_ids: number[] }
+  await page.route('**/api/v1/auth/me', route => route.fulfill({
+    json: { ...me, directed_preset_ids: [...me.directed_preset_ids, 9, 901] },
+  }))
   await page.route(url => url.pathname === '/api/v1/agent-teams/campaigns/41/pace-summary', route => {
     if (route.request().method() !== 'GET') return route.fallback()
     return route.fulfill({ json: { status: 'not_requested', author_role: null, pace_summary: null } })
@@ -56,9 +63,9 @@ const open = async (page: import('@playwright/test').Page, width: number, theme:
   })
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: body }))
   await page.route(ASK_LIST, route => route.fulfill({ json: [] }))
-  // #1535: with a Director key the page reads the team summary for the Supervisor binding. Unknown here: no Supervisor Ask.
+  // #1535: the page reads the team summary for the Supervisor binding. Unknown here: no Supervisor Ask.
   await page.route('**/api/v1/agent-teams/presets/*/summary', route => route.fulfill({ json: { preset_id: 9, supervisor_observation: null } }))
-  // #1536: with a Director key the page reads the Mail roster, the scopes and the slots for the verifiers. None here: no verifier Ask.
+  // #1536: the page reads the Mail roster, the scopes and the slots for the verifiers. None here: no verifier Ask.
   await page.route('**/api/v1/agent-mail/team*', route => route.fulfill({ json: { members: [] } }))
   await page.route('**/api/v1/agent-teams/presets/*/github-scopes*', route => route.fulfill({ json: { scopes: [] } }))
   await page.route('**/api/v1/agent-teams/presets/*', route => route.fulfill({ json: { id: 9, slots: [] } }))
@@ -111,7 +118,7 @@ const WITH_CI = { ...SNAPSHOT, snapshot: { ...SNAPSHOT.snapshot, ci: {
   queue_under_load: { quiet_queue_seconds: ciMetric('quiet', 20), loaded_queue_seconds: ciMetric('loaded', 140) },
 } } }
 
-test('@active the page shows the header, the five tiles and the top three bottlenecks, and without the Director key no Ask or Finish control', async ({ page }) => {
+test('@active the page shows the header, the five tiles and the top three bottlenecks', async ({ page }) => {
   await open(page, 1440, 'light', WITH_CI)
   await expect(page.getByRole('heading', { name: /label:release-candidate/ })).toBeVisible()
   // #1637 part A: an active campaign of a team has one Adjust start action in the header.
@@ -127,10 +134,11 @@ test('@active the page shows the header, the five tiles and the top three bottle
   await expect(top.getByRole('article')).toHaveCount(3)
   await expect(top.getByRole('article').first()).toContainText('Waiting for the Leader')
   await expect(top).toContainText('Also above the thresholds: Review: V1')
-  await expect(page.getByRole('button', { name: /ask|finish/i })).toHaveCount(0)
   await tabLink(page, 'Lessons').click()
   await expect(page).toHaveURL(/\?tab=lessons$/)
-  await expect(page.getByRole('region', { name: "Agents' views" })).toContainText('No asks are available to display.')
+  const views = page.getByRole('region', { name: "Agents' views" })
+  await expect(views).toContainText('Not asked yet')
+  await expect(views.getByRole('button', { name: 'Ask the Leader' })).toBeVisible()
   await page.goBack()
   await expect(tabLink(page, 'Analysis')).toHaveAttribute('aria-current', 'page')
   await tabLink(page, 'Quality').click()
@@ -214,7 +222,7 @@ for (const [width, theme, role] of [[1280, 'light', 'leader'], [1280, 'dark', 's
       list = [{ ...ask, status: 'answered', reply: { id: 19, body: 'Batch the decision waits.', created_at: PIN_CUTOFF, snapshot_version_id: 7 } }]
       return route.fulfill({ status: 201, json: ask })
     })
-    await enterDirectorKey(page)
+    await page.reload()
     const card = page.getByRole('region', { name: 'Top bottlenecks' }).getByRole('article').first()
     await expect(card.getByRole('button', { name: /about this$/ })).toHaveCount(3)
     await fits(page, card)
@@ -249,7 +257,6 @@ for (const width of [1280, 390]) {
       await page.route(ASK_LIST, route => route.fulfill({ json: [PINNED_ASK] }))
       await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: SNAPSHOT }))
       await page.route(PIN_READ, route => route.fulfill({ json: PIN }))
-      await enterDirectorKey(page)
       const headline = page.getByRole('group', { name: 'Headline' })
       await expect(headline.getByText('17', { exact: true })).toBeVisible()
       await page.getByRole('button', { name: 'Refresh' }).click()
@@ -311,13 +318,11 @@ const routeFinish = async (page: import('@playwright/test').Page, post: (route: 
 test('@active the Director finishes early: the confirmation lists the open issues, frozen as open', async ({ page }) => {
   await open(page, 1440, 'light', READY)
   await expect(page.getByRole('status', { name: 'Ready to finish' })).toContainText('Every member issue is merged, closed, deferred or superseded.')
-  await expect(page.getByRole('button', { name: /^Finish campaign/ })).toHaveCount(0)
   let posted: unknown = null
   await routeFinish(page, async (route) => {
     posted = route.request().postDataJSON()
     await route.fulfill({ json: { campaign_id: 41, status: 'finishing', open_issues: OPEN_ISSUES, staged_snapshot_id: 5 } })
   })
-  await enterDirectorKey(page)
   await page.getByRole('button', { name: 'Finish campaign…' }).click()
   const dialog = page.getByRole('alertdialog', { name: 'Finish the campaign?' })
   await expect(dialog).toContainText('2 issues are still open. They are frozen as open, not as deferred.')
@@ -333,7 +338,6 @@ test('@active a refused Finish shows the server\'s reason', async ({ page, guard
   guard.expectStatus('POST', FINISH, 403)
   await routeFinish(page, route => route.fulfill({ status: 403,
     json: { detail: { code: 'director_action_not_via_mail', message: 'Director actions are not available through Mail.' } } }))
-  await enterDirectorKey(page)
   await page.getByRole('button', { name: 'Finish campaign…' }).click()
   await page.getByRole('alertdialog').getByRole('button', { name: 'Finish campaign' }).click()
   await expect(page.getByRole('alert').filter({ hasText: 'Finish was refused' }))
@@ -382,7 +386,6 @@ test('@active a design finding blocks Finish until the Director accepts it with 
       design_review_notes: [legacyNote, acceptedDelivery] },
   } : READY }))
 
-  await enterDirectorKey(page)
   await page.getByRole('button', { name: 'Finish campaign…' }).click()
   const dialog = page.getByRole('alertdialog', { name: 'Finish the campaign?' })
   const blocked = dialog.getByRole('region', { name: 'Design review blockers' })
@@ -441,7 +444,7 @@ test('@active the Director starts the next campaign from Retrospectives', async 
       counts: { live: posted ? 1 : 0, finished: 1 }, has_more: false } })
   })
   await page.route('**/api/v1/agent-teams/901/campaign/start', async (route) => {
-    expect(route.request().headers()['x-synth-city-operator-token']).toBe(DIRECTOR_KEY)
+    expect(route.request().headers()['x-synth-city-user-session']).toBe(SESSIONS.admin)
     if (route.request().method() === 'PATCH') {
       adjusted = route.request().postDataJSON()
       await route.fulfill({ json: { campaign_id: live.id, status: 'active', started_at: (adjusted as { started_at: string }).started_at } })
@@ -453,7 +456,7 @@ test('@active the Director starts the next campaign from Retrospectives', async 
   })
   await page.route('**/api/v1/agent-teams/901/campaign', async (route) => {
     expect(route.request().method()).toBe('POST')
-    expect(route.request().headers()['x-synth-city-operator-token']).toBe(DIRECTOR_KEY)
+    expect(route.request().headers()['x-synth-city-user-session']).toBe(SESSIONS.admin)
     posted = route.request().postDataJSON()
     await route.fulfill({ status: 201, json: { campaign_id: live.id, status: 'active' } })
   })
@@ -461,7 +464,6 @@ test('@active the Director starts the next campaign from Retrospectives', async 
   await page.goto('/insights/retrospectives?status=finished')
   await expect(page.getByRole('row', { name: /Example 1\.0/ })).toContainText('Finished')
   await page.getByRole('button', { name: 'Start a campaign' }).click()
-  await enterDirectorKey(page)
   const dialog = page.getByRole('dialog', { name: 'Start a campaign' })
   await expect(dialog.getByLabel('GitHub selector')).toHaveValue('milestone:Example 2.0')
   const startTime = dialog.getByLabel('Start time (local)')
@@ -506,16 +508,15 @@ test('@active with a repository chosen whose snapshot fails, no whole-campaign F
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: { ...READY, snapshot: { ...READY.snapshot, repositories } } }))
   await page.route(REPOSITORY, route => route.fulfill({ status: 503, json: { detail: 'unavailable' } }))
   await page.route(ASK_LIST, route => route.fulfill({ json: [] }))
-  // #1535: with a Director key the page reads the team summary for the Supervisor binding. Unknown here: no Supervisor Ask.
+  // #1535: the page reads the team summary for the Supervisor binding. Unknown here: no Supervisor Ask.
   await page.route('**/api/v1/agent-teams/presets/*/summary', route => route.fulfill({ json: { preset_id: 9, supervisor_observation: null } }))
-  // #1536: with a Director key the page reads the Mail roster, the scopes and the slots for the verifiers. None here: no verifier Ask.
+  // #1536: the page reads the Mail roster, the scopes and the slots for the verifiers. None here: no verifier Ask.
   await page.route('**/api/v1/agent-mail/team*', route => route.fulfill({ json: { members: [] } }))
   await page.route('**/api/v1/agent-teams/presets/*/github-scopes*', route => route.fulfill({ json: { scopes: [] } }))
   await page.route('**/api/v1/agent-teams/presets/*', route => route.fulfill({ json: { id: 9, slots: [] } }))
   await page.goto('/insights/retrospectives/41')
-  await enterDirectorKey(page)
   await expect(page.getByRole('button', { name: 'Finish campaign…' })).toBeVisible()
-  // The key stays stored in this tab; the repository view still offers no Finish.
+  // The repository view offers no Finish.
   await page.goto('/insights/retrospectives/41?repository=o/app')
   await expect(page.getByRole('alert').filter({ hasText: 'The snapshot of o/app could not be read' })).toBeVisible()
   await expect(page.getByRole('button', { name: /^Finish campaign/ })).toHaveCount(0)
@@ -670,7 +671,6 @@ for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [
   test(`@active the finish prompt and its confirmation fit ${width} px in the ${theme} theme`, async ({ page }) => {
     await open(page, width, theme, READY)
     await routeFinish(page, route => route.abort())
-    await enterDirectorKey(page)
     await expect(page.getByRole('status', { name: 'Ready to finish' })).toBeVisible()
     await fits(page, page.locator('main'))
     await page.getByRole('button', { name: 'Finish campaign…' }).click()
@@ -717,20 +717,18 @@ test('@active the Director freezes a finishing campaign at once, after the statu
   await expect(status).toContainText('2 of 4 views received. The page freezes when Supervisor and the-release-candidate-integration-reviewer-long-name answer, or at')
   await expect(status.getByRole('listitem')).toHaveText(['L1 (Leader): answered', 'Supervisor (Supervisor): pending',
     'V1 (Verifier): answered', 'the-release-candidate-integration-reviewer-long-name (Verifier): pending'])
-  await expect(page.getByRole('button', { name: /^Freeze now/ })).toHaveCount(0)
-  let key: string | null = null
+  let session: string | null = null
   await page.route(FREEZE, async (route) => {
-    key = route.request().headers()['x-synth-city-operator-token'] ?? null
+    session = route.request().headers()['x-synth-city-user-session'] ?? null
     await route.fulfill({ json: { campaign_id: 41 } })
   })
-  await enterDirectorKey(page)
   await page.getByRole('button', { name: 'Freeze now…' }).click()
   const dialog = page.getByRole('alertdialog', { name: 'Freeze now?' })
   await expect(dialog).toContainText('The snapshot freezes at once. 2 requests unanswered: Supervisor and the-release-candidate-integration-reviewer-long-name.')
-  expect(key).toBeNull()
+  expect(session).toBeNull()
   await dialog.getByRole('button', { name: 'Freeze now' }).click()
   await expect(page.getByRole('status', { name: 'Freeze now', exact: true })).toContainText('Frozen: the snapshot is final.')
-  expect(key).toBe(DIRECTOR_KEY)
+  expect(session).toBe(SESSIONS.admin)
 })
 
 test('@active a refused Freeze now shows the server\'s reason', async ({ page, guard }) => {
@@ -738,7 +736,6 @@ test('@active a refused Freeze now shows the server\'s reason', async ({ page, g
   guard.expectStatus('POST', FREEZE, 403)
   await page.route(FREEZE, route => route.fulfill({ status: 403,
     json: { detail: { code: 'director_action_not_via_mail', message: 'Director actions are not available through Mail.' } } }))
-  await enterDirectorKey(page)
   await page.getByRole('button', { name: 'Freeze now…' }).click()
   await page.getByRole('alertdialog').getByRole('button', { name: 'Freeze now' }).click()
   await expect(page.getByRole('alert').filter({ hasText: 'Freeze now was refused' }))
@@ -749,7 +746,6 @@ for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [
   test(`@active the finishing status and the Freeze now confirmation fit ${width} px in the ${theme} theme`, async ({ page }) => {
     await open(page, width, theme, FINISHING)
     await page.route(FREEZE, route => route.abort())
-    await enterDirectorKey(page)
     await expect(page.getByRole('status', { name: 'Finishing' })).toBeVisible()
     await fits(page, page.locator('main'))
     await page.getByRole('button', { name: 'Freeze now…' }).click()
@@ -775,13 +771,12 @@ test('@active the Director records a lesson from an answered ask, and the card s
   await open(page, 1280, 'light', SNAPSHOT, 'lessons')
   let list = [answered()]
   await withAsks(page, () => list)
-  let sent: { body: unknown; key: string | null } | null = null
+  let sent: { body: unknown; session: string | null } | null = null
   await page.route(LESSON, async (route) => {
-    sent = { body: route.request().postDataJSON(), key: route.request().headers()['x-synth-city-operator-token'] ?? null }
+    sent = { body: route.request().postDataJSON(), session: route.request().headers()['x-synth-city-user-session'] ?? null }
     list = [answered({ lesson: { id: 2001, text: 'Split the e2e queue.', created_at: '2026-11-29T14:30:00', snapshot_version_id: 7 } })]
     await route.fulfill({ json: list[0] })
   })
-  await enterDirectorKey(page)
   const card = page.getByRole('article', { name: `${LONG}'s view` })
   await card.getByRole('button', { name: 'Record a lesson…' }).click()
   const dialog = page.getByRole('dialog', { name: 'Record a lesson' })
@@ -792,7 +787,7 @@ test('@active the Director records a lesson from an answered ask, and the card s
   await expect(card).toContainText('Lesson recorded')
   await expect(card).toContainText('Split the e2e queue.')
   await expect(card.getByRole('button', { name: 'Record a lesson…' })).toHaveCount(0)
-  expect(sent).toEqual({ body: { text: 'Split the e2e queue.' }, key: DIRECTOR_KEY })
+  expect(sent).toEqual({ body: { text: 'Split the e2e queue.' }, session: SESSIONS.admin })
 })
 
 test('@active a frozen page lists the recorded lesson and offers no Record a lesson', async ({ page }) => {
@@ -800,9 +795,8 @@ test('@active a frozen page lists the recorded lesson and offers no Record a les
     campaign: { ...SNAPSHOT.campaign, status: 'finished', finished_at: '2026-11-29T15:00:00' },
     snapshot: { ...SNAPSHOT.snapshot, calculation_version: 'campaign-snapshot-v13', lessons: { changes: [], change_coverage: 'full',
       timing_coverage: 'full', timing_unknown_reasons: [], unacted_suggestions: [{ id: 2001, text: 'Split the e2e queue.' }], views: [] } } }
-  // The key is entered on the live page: a frozen page offers no key entry. The next read is the frozen one.
+  // The page opens live. The next read is the frozen one.
   await open(page, 1280, 'dark', SNAPSHOT, 'lessons')
-  await enterDirectorKey(page)
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: FROZEN }))
   await withAsks(page, () => [answered()])
   await expect(page.getByRole('region', { name: 'Lessons' })).toContainText('Split the e2e queue.')
@@ -815,7 +809,6 @@ for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [
     await open(page, width, theme, SNAPSHOT, 'lessons')
     await withAsks(page, () => [answered()])
     await page.route(LESSON, route => route.abort())
-    await enterDirectorKey(page)
     const region = page.getByRole('region', { name: "Agents' views" })
     await region.getByRole('button', { name: 'Record a lesson…' }).click()
     const dialog = page.getByRole('dialog', { name: 'Record a lesson' })
@@ -869,7 +862,6 @@ for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [
     await page.route('**/api/v1/agent-teams/presets/*/github-scopes*', route => route.fulfill({ json: { scopes: [] } }))
     await page.route('**/api/v1/agent-teams/presets/*', route => route.fulfill({ json: { id: 9, slots: [{ id: 3, role: 'verifier', enabled: true }, { id: 4, role: 'verifier', enabled: true }] } }))
     await page.goto('/insights/retrospectives/41?tab=lessons')
-    await enterDirectorKey(page)
     const again = page.getByRole('button', { name: `Ask ${LONG_VERIFIER} again`, exact: true })
     await expect(again).toBeVisible()
     await expect(page.getByRole('button', { name: 'Ask V1 Short', exact: true })).toBeVisible()

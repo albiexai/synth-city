@@ -6,10 +6,11 @@ import { AgentTeamsPage } from '../src/features/agent-teams/AgentTeamsPage'
 import { OperatorTokenDialog } from '../src/features/agent-teams/OperatorTokenDialog'
 import { PermissionsProvider } from '../src/features/auth/usePermissions'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
+import { KillSessionDialog } from '../src/features/cc-bridge/KillSessionDialog'
 import { clearUserSession, setUserSession } from '../src/lib/authHeaders'
 import { setSigninEnabled } from '../src/lib/api'
 import { fetchProviderLaunchOptions } from '../src/hooks/useProviders'
-import { ProviderProvider } from '../src/contexts/ProviderContext'
+import { ProviderProvider, useProviderContext } from '../src/contexts/ProviderContext'
 import {
   deleteAgentTeamPreset, deleteAgentTeamSlot, duplicateAgentTeamPreset, fetchAgentTeamPresets, fetchGithubRecoveryGateActive,
   planAgentTeamLaunch, reorderAgentTeamSlots, updateAgentTeamLeader, updateAgentTeamPreset, updateAgentTeamSlot,
@@ -120,6 +121,11 @@ function open(path = '/teams/1?tab=roster') {
   )
 }
 
+/** Says when the install is known: before that no dialog shows a warning. */
+function InstallRead() {
+  return useProviderContext().installationSearch ? <p>install read</p> : null
+}
+
 describe('shared OS user warning', () => { // invariant
   it.each(['shared', 'separate', 'unknown'] as const)('uses existing evidence on Teams and in the key prompt (%s)', async (mode) => {
     const installationSearch = mode === 'unknown' ? undefined : {
@@ -153,6 +159,30 @@ describe('shared OS user warning', () => { // invariant
     else expect(within(dialog).queryByText(unknown)).not.toBeInTheDocument()
     expect(requests.filter(({ path }) => path === 'providers')).toHaveLength(1)
     expect(requests.some(({ path }) => path === 'harness-scope')).toBe(false)
+  })
+
+  it.each(['shared', 'separate'] as const)('follows the install in the Kill dialog, which asks for the key with sign-in off (%s)', async (mode) => {
+    clearUserSession()
+    setSigninEnabled(false)
+    const installationSearch = { controller_user: 'controller', agent_user: mode === 'shared' ? null : 'agent', path: '' }
+    fixtureFetch((path) => path === 'providers'
+      ? jsonResponse({ providers: [], count: 0, installation_search: installationSearch })
+      : jsonResponse({ detail: 'not needed by this test' }, 404))
+    render(
+      <MemoryRouter>
+        <ProviderProvider>
+          <InstallRead />
+          <KillSessionDialog open onOpenChange={vi.fn()} session={{ session_name: 'deck:1' } as never} isWorktreeSession={false} onKilled={vi.fn()} />
+        </ProviderProvider>
+      </MemoryRouter>,
+    )
+    expect(await screen.findByText('install read')).toBeInTheDocument()
+    const dialog = screen.getByRole('dialog', { name: /^Kill deck:1/ })
+    expect(within(dialog).getByLabelText('Director key')).toBeVisible()
+    const warning = within(dialog).queryByText(/agents running as the controller can read the Director key/i)
+    if (mode === 'shared') expect(warning).toBeVisible()
+    else expect(warning).not.toBeInTheDocument()
+    expect(within(dialog).queryByText(/could not verify whether/i)).not.toBeInTheDocument()
   })
 })
 

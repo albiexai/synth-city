@@ -1,20 +1,19 @@
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
-import { enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
 
-// #537: the setup wizard asks for the Director key only when it is needed,
-// step 1 can be completed without typing a path or a branch name, and a
-// cancelled key dialog leaves a clear way to enter the key later.
+// #537: the setup wizard asks a signed-in person for no key, and step 1 can be
+// completed without typing a path or a branch name.
 // The seed's team folders (sample-app, quiet-lib) are the choices for step 1.
 // Design reference: screen 09 (add a repository).
 // Active since #537.
 
-test('@active opening the wizard shows no dialog', async ({ page }) => {
+test('@active opening the wizard shows no dialog and asks for no key', async ({ page }) => {
   await page.goto('/repositories/new')
   await expect(page.locator('main').getByText(/^(Set up|Add) a repository$/i).first()).toBeVisible()
   await page.waitForLoadState('networkidle').catch(() => undefined)
   await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.locator('main').getByText(/Director key|Enter key/i)).toHaveCount(0)
 })
 
 test('@active repository setup saves a disabled scope and reports a rejected submission', async ({ page, guard }) => {
@@ -53,7 +52,6 @@ test('@active repository setup saves a disabled scope and reports a rejected sub
   }
 
   await fillSetup('setup-accepted')
-  await enterDirectorKey(page)
   await expect(main.getByRole('heading', { name: 'Saved configuration' })).toBeVisible()
   await expect(main.getByText(`Repository record #${savedId} is disabled.`, { exact: false })).toBeVisible()
 
@@ -64,16 +62,6 @@ test('@active repository setup saves a disabled scope and reports a rejected sub
     { repo_name: 'setup-accepted', enabled: false },
     { repo_name: 'setup-rejected', enabled: false },
   ])
-})
-
-test('@active a cancelled key dialog leaves a clear way to enter the key later', async ({ page }) => {
-  await page.goto('/repositories/new')
-  const main = page.locator('main')
-  const askForKey = main.getByRole('button', { name: /Director key|unlock|enter (the )?key/i }).first()
-  await askForKey.click()
-  await page.getByRole('dialog').getByRole('button', { name: /cancel/i }).click()
-  await expect(page.getByRole('dialog')).toHaveCount(0)
-  await expect(main.getByRole('button', { name: /Director key|unlock|enter (the )?key/i }).first()).toBeVisible()
 })
 
 for (const theme of ['light', 'dark'] as Theme[]) {

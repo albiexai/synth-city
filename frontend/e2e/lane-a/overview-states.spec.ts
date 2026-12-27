@@ -1,5 +1,6 @@
 import type { Page, Route } from '@playwright/test'
 import { expect, test } from '../support/guard'
+import { AS_ADMIN } from '../support/person'
 
 // #1800 (#1647 part 6): the three states of the Overview, one after the other, at desktop and phone width. The page answers three
 // questions: is anything waiting for me, is anything broken, what is each team doing. Each test serves the page the real answers of
@@ -13,7 +14,7 @@ type Json = Record<string, unknown>
 const VIEWPORTS = [{ name: 'desktop', width: 1440, height: 900 }, { name: 'phone', width: 390, height: 844 }] as const
 
 async function read(page: Page, path: string): Promise<Json> {
-  const response = await page.request.get(path)
+  const response = await page.request.get(path, AS_ADMIN)
   expect(response.ok(), `GET ${path}`).toBe(true)
   return await response.json() as Json
 }
