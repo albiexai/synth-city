@@ -64,7 +64,7 @@ export function ChatLinks({ userId, isAdmin, ownerNames, freshStartActor, busy, 
           {channels.data?.filter((row) => !row.set_up).map((row) =>
             <p key={row.channel} className="text-sm text-muted-foreground">{channelLabel(row.channel)} is not set up on this factory. An admin can set it up.</p>)}
         </div>
-        {setUp.length > 0 && <Button type="button" size="sm" variant="outline" onClick={() => setLinking(setUp[0].channel)}><MessageSquare />Link a chat</Button>}
+        {setUp.length > 0 && <Button type="button" size="sm" variant="outline" onClick={() => setLinking(setUp[0].channel)}><MessageSquare className="mr-2 size-4" />Link a chat</Button>}
       </div>
       {problem && <div role="alert" className="mx-4 mb-3 rounded-md border border-destructive/60 bg-destructive/10 p-3 text-sm">
         <p className="font-semibold text-destructive">{problem.title}</p>
