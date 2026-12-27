@@ -49,8 +49,6 @@ export interface SettingRow {
   restart_needed: boolean
   pending_value: string | null
   pending_change: boolean
-  /** What decides this value, whatever .env says. */
-  forced_by?: string
   /** A setting of an older version that is still set. Nothing reads it. */
   no_longer_used?: boolean
 }

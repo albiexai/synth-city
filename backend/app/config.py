@@ -1,8 +1,8 @@
 """Application configuration using pydantic-settings."""
 import os
-from typing import Any, Self
+from typing import Any
 
-from pydantic import Field, PrivateAttr, field_validator, model_validator
+from pydantic import Field, PrivateAttr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.agent_config_settings import AgentConfigSettings, load_agent_config_settings
@@ -13,7 +13,7 @@ DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com"
 BUILT_IN_SESSION_LIMITS = {"user_session_max_hours": 168, "user_session_idle_minutes": 720}
 # Settings of an older version that nothing reads now. They stay fields, because an unknown line in .env stops the
 # controller. Each is a string or None, so that any value is accepted. Do not delete one before v4.8.
-RETIRED_SETTINGS = ("signin_required",)
+RETIRED_SETTINGS = ("signin_required", "mail_capability_tokens_required")
 # These come from backend/.env only. An exported one turns Slack off. See load_settings.
 SLACK_SETTINGS = ("slack_app_token", "slack_bot_token")
 # The modes an admin can allow. "unattended" is known, but no harness can run with it yet.
@@ -113,12 +113,13 @@ class Settings(BaseSettings):
     # exposed to agents or public coordination responses. Unreadable paths halt work.
     github_coordination_hold_paths: list[str] = Field(default_factory=list, repr=False)
 
-    # Agent Mail identity settings
-    mail_capability_tokens_required: bool = True
+    # The emergency key
     operator_token: str = Field(default="", repr=False)
 
     # Retired in v4.7: every person signs in. See RETIRED_SETTINGS.
     signin_required: str | None = Field(default=None, repr=False)
+    # Retired in v4.7: an agent always needs its Mail token.
+    mail_capability_tokens_required: str | None = Field(default=None, repr=False)
 
     # How a managed Supervisor may ask for permission: a comma-separated list. The first entry is the default.
     supervisor_permission_modes: str = "ask"
@@ -175,11 +176,6 @@ class Settings(BaseSettings):
         if not set(listed_permission_modes(value)) <= set(ALLOWABLE_PERMISSION_MODES):
             raise ValueError(f"must list one or more of: {', '.join(ALLOWABLE_PERMISSION_MODES)}")
         return value
-
-    @model_validator(mode="after")
-    def _mail_tokens_are_always_required(self) -> Self:
-        self.mail_capability_tokens_required = True
-        return self
 
 
 def slack_set_up(config: Settings) -> bool:

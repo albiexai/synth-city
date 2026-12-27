@@ -3120,7 +3120,7 @@ async def test_readiness_collection_growth_keeps_bounds_and_refuses_partial_stat
         "owner_binding_ambiguous", "owner_binding_missing",
         "leader_binding_stale", "leader_binding_missing",
         "leader_binding_ambiguous", "provider_mail_not_ready",
-        "capability_tokens_not_required", "readiness_context_limit",
+        "readiness_context_limit",
     } for blocker in body["blockers"])
 
 
