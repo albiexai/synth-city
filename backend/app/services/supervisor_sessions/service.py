@@ -33,7 +33,6 @@ from app.services.providers.platform_env import build_platform_env
 from app.services.supervisor_ownership import is_active_team_director
 from app.services.supervisor_sessions import writer
 from app.services.team_directors_service import serialize_policy_write
-from app.services.user_sessions import signin_enabled
 from app.utils.path_utils import resolve_scope_user
 from app.utils.peer_process import read_proc_stat
 
@@ -87,11 +86,6 @@ class SupervisorSessionError(ValueError):
 class Spawner(Protocol):
     def spawn_session(self, provider_id: str, options: SpawnCommandOptions, **kwargs: Any) -> dict: ...
     def kill_session(self, session_name: str, *, supervisor: bool) -> dict: ...
-
-
-def require_signin() -> None:
-    if not signin_enabled():
-        raise SupervisorSessionError("supervisor_sessions_require_signin")
 
 
 def require_user(principal: Principal | None) -> Principal:
@@ -376,7 +370,6 @@ async def launch(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, *, spawner: Spawner = spawn,
     replacement_actor_id: int | None = None, resume_id: str | None = None, resume_checkout: str | None = None,
 ) -> SupervisorSession:
-    require_signin()
     require_user(principal)
     actor = audit.derive_actor(actor_kind="operator")
     try:
@@ -577,7 +570,6 @@ async def stop(
     db: AsyncSession, principal: Principal, session_id: int, *,
     probe: PaneProbe = PaneProbe(), spawner: Spawner = spawn,
 ) -> SupervisorSession:
-    require_signin()
     record = await _owned_session(db, principal, session_id, allow_emergency=True)
     reason = "break_glass" if principal.credential == "emergency_key" else "owner_stop"
     actor = audit.derive_actor(actor_kind="operator", via=principal.via)
@@ -602,7 +594,6 @@ async def restart(
     db: AsyncSession, principal: Principal, session_id: int, request: SupervisorRestart, *,
     probe: PaneProbe = PaneProbe(), spawner: Spawner = spawn, records: HarnessRecords = HarnessRecords(),
 ) -> SupervisorSession:
-    require_signin()
     record = await _owned_session(db, principal, session_id)
     payload = SupervisorLaunch(
         preset_id=record.preset_id, scope_id=record.scope_id, provider=record.provider,
