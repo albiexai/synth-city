@@ -591,13 +591,11 @@ async def test_v1_registration_revalidates_leader_session_after_pull_read(tmp_pa
 async def _check_v1_registration_revalidates_leader_session_after_pull_read(db, monkeypatch, stale_during_read):
     from app.models.database import MailAgentSession
     from app.api.v1.deps import require_current_mail_session
-    from app.config import settings
     from app.utils import peer_process
     team,scope,item,members,policy=await seed(db);svc=service(monkeypatch,[])
     session=MailAgentSession(member_id=members[0].id,source='mcp',provider='codex-cli',session_key='v1-current-leader',team_preset_id=team.id,team_slot_id=members[0].team_slot_id,capability_token_hash='synthetic-hash',bound_pane_pid=123,bound_pane_proc_start='start',mailbox_status='connected')
     db.add(session);await db.commit()
     alive=[True]
-    monkeypatch.setattr(settings,'mail_capability_tokens_required',True)
     monkeypatch.setattr(peer_process,'pane_is_alive',lambda *args:alive[0])
     require_current_mail_session(session)
     original=svc._read_pull

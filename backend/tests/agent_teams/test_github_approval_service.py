@@ -44,7 +44,6 @@ async def _make_timed_attempt(db, monkeypatch, tmp_path):
     monkeypatch.setattr(Clock, "value", START)
     monkeypatch.setattr(importlib.import_module("app.services.github_dispatch_service"), "datetime", Clock)
     monkeypatch.setattr(importlib.import_module("app.services.github_approval_service"), "datetime", Clock)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(settings, "github_leader_ack_timeout_seconds", 300)
     monkeypatch.setattr(settings, "github_nudge_grace_seconds", 120)
     monkeypatch.setattr(settings, "github_owner_idle_timeout_seconds", 1800)

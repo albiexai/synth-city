@@ -25,7 +25,6 @@ OFF = {
     "github_device_flow_enabled": False,
     "operator_token": "",
     "synth_city_public_url": "",
-    "mail_capability_tokens_required": False,
     "test_instance": True,
     "signin_required": False,
 }
@@ -35,7 +34,6 @@ SIGNIN = {
     "github_oauth_client_secret": "fake-oauth-secret",
     "operator_token": "fake-operator-key",
     "synth_city_public_url": "https://factory.example",
-    "mail_capability_tokens_required": True,
 }
 
 
@@ -161,7 +159,6 @@ async def test_signin_off_by_default_passes(check_database, operator_token):
     ("github_oauth_client_secret", "", "OAuth secret"),
     ("operator_token", "", "operator key"),
     ("synth_city_public_url", "", "public URL"),
-    ("mail_capability_tokens_required", False, "Mail capability tokens"),
 ])
 async def test_partial_oauth_config_fails_naming_missing_part(check_database, field, missing, label):
     _, ctx = check_database

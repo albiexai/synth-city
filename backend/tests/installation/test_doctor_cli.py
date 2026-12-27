@@ -194,7 +194,6 @@ def test_doctor_launcher_loads_backend_dotenv_from_tmp(tmp_path):
 GITHUB = {
     "github_oauth_client_id": "synthetic-client", "github_oauth_client_secret": "synthetic-oauth-secret",
     "synth_city_public_url": "https://factory.invalid", "operator_token": "synthetic-operator-key",
-    "mail_capability_tokens_required": True,
 }
 
 

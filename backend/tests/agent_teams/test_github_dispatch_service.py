@@ -1375,7 +1375,6 @@ async def test_report_ack_received_records_approved_leader_evidence(
     db, monkeypatch
 ):
     preset, slots, scope = await _team(db)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     leader_member = await _create_registered_slot_member(db, slots[0])
     owner_member = await _create_registered_slot_member(db, slots[1])
     item = GithubWorkItem(
@@ -1501,7 +1500,6 @@ async def test_ack_evidence_refusal_matrix(rows):
 
 async def _check_ack_evidence_refusal_matrix(db, monkeypatch, case, expected_reason):
     _preset, slots, scope = await _team(db)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     leader_member = (
         None
         if case == "no_leader"

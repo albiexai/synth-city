@@ -48,11 +48,6 @@ DEFAULT_TOKEN = "default-owner-token"
 
 
 @pytest.fixture(autouse=True)
-def require_capabilities(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-
-
-@pytest.fixture(autouse=True)
 def live_slot_session_bindings(monkeypatch):
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: True)
 
@@ -366,54 +361,6 @@ def _statuses_the_route_accepts() -> set[str]:
         and isinstance(node.comparators[0], ast.Constant)
         and isinstance(node.comparators[0].value, str)
     }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status", "extra"),
-    [
-        ("triaging", {"note": "n"}),
-        ("revision_requested", {}),
-        ("handoff_initiated", {"reassign_to_slot_id": 2}),
-        ("handoff_accepted", {}),
-        ("handoff_withdrawn", {}),
-        ("blocked", {"note": "n"}),
-        ("ack_received", {}),
-        ("pr_opened", {"pr_number": 7, "lease_token": "lease"}),
-        ("pr_ready", {"head_ref": "deck/test-attempt", "lease_token": "lease"}),
-        ("diagnostic_completed", {}),
-        ("in_progress", {}),
-        ("workspace_released", {"lease_token": "lease"}),
-    ],
-)
-@pytest.mark.invariant
-async def test_grace_mode_refuses_every_dispatch_write(
-    client_and_db, monkeypatch, status, extra
-):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    ac, maker = client_and_db
-    item_id = await _seed_item(maker, approval_round_count=1)
-    async with maker() as db:
-        item = await db.get(GithubWorkItem, item_id)
-        before = {
-            column.name: getattr(item, column.name)
-            for column in GithubWorkItem.__table__.columns
-        }
-
-    response = await ac.post(
-        "/api/v1/agent-teams/dispatch-status",
-        json={"work_item_id": item_id, "status": status, **extra},
-    )
-
-    assert response.status_code == 409
-    assert response.json()["detail"] == "tokens_not_enforced"
-    async with maker() as db:
-        item = await db.get(GithubWorkItem, item_id)
-        after = {
-            column.name: getattr(item, column.name)
-            for column in GithubWorkItem.__table__.columns
-        }
-    assert after == before
 
 
 @pytest.mark.asyncio
