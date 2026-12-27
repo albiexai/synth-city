@@ -11,7 +11,7 @@ import { ThreadDialog } from '@/features/agent-mail/ThreadDialog'
 import { registerExternalActor } from '@/features/agent-mail/api'
 import { HarnessMailSetup } from '@/features/agent-mail/HarnessMailSetup'
 import { useAgentMailSetup } from '@/features/agent-mail/useAgentMailSetup'
-import { setOperatorToken } from '@/features/agent-teams/operatorAuth'
+import { clearOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { PermissionsProvider } from '@/features/auth/usePermissions'
 import { refreshAuth, resetAuthState } from '@/features/auth/useSession'
@@ -161,6 +161,163 @@ describe('S3-b3 role actions', () => {
     await changeRole('member', [1])
     expect(screen.queryByText(workspacePath)).toBeNull()
     expect(screen.getByRole('button', { name: 'Load workspace status' })).not.toHaveAttribute('aria-disabled')
+  })
+
+  describe('workspace status while the access is not settled', () => {
+    const LOAD = 'Load workspace status'
+    const CHANGED = 'Your access changed or could not be checked. Load the workspace status again.'
+    const PATH = '/fixture/private-workspace'
+
+    /** A page whose status, identity and workspace reads each answer when the test says so. */
+    function heldReads() {
+      const waiting: Record<string, (response: Response) => void> = {}
+      const { requests } = fixtureFetch(path => new Promise<Response>(resolve => { waiting[path] = resolve }))
+      const answer = (path: string, body: object, status = 200) => act(async () => { waiting[path](jsonResponse(body, status)) })
+      void refreshAuth() // the app's session gate starts this read
+      renderPage(<RepositoryWorkspaces scopeId={3} presetId={1} />)
+      return {
+        refresh: () => act(async () => { void refreshAuth() }),
+        status: (code = 200, on = true) => answer('auth/status', { signin_enabled: on, device_flow_enabled: false }, code),
+        identity: (role: 'admin' | 'member', code = 200, directed = [1]) => answer('auth/me', {
+          user_id: 1, github_login: 'fixture', display_name: 'Fixture', role, credential: 'session', directed_preset_ids: directed,
+        }, code),
+        workspaces: (path: string | null) => answer(WORKSPACE, { scope_id: 3, workspaces: [{
+          workspace_id: 8, path, state: 'free', reason: null, leased_issue_number: null,
+        }], waiting_items: [] }),
+        reads: () => requests.filter(request => request.path === WORKSPACE).length,
+      }
+    }
+    const click = () => activate(screen.getByRole('button', { name: LOAD }))
+    const load = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: LOAD })) })
+
+    // invariant
+    it('waits for the role, and then shows the result of one request', async () => {
+      setUserSession(SESSION)
+      const page = heldReads()
+      await click()
+      expect(page.reads()).toBe(0)
+      expect(screen.getByRole('status')).toHaveTextContent('Checking your access…')
+      await page.status()
+      await click()
+      expect(page.reads()).toBe(0)
+      await page.identity('admin')
+      expect(screen.queryByRole('status')).toBeNull()
+      await load()
+      await page.workspaces(PATH)
+      expect(screen.getByText(PATH)).toBeVisible()
+      expect(page.reads()).toBe(1)
+    })
+
+    // invariant
+    it('waits with a stored key until the factory says whether sign-in is on', async () => {
+      setOperatorToken('synthetic-stored-key')
+      const page = heldReads()
+      await click()
+      expect(page.reads()).toBe(0)
+      await page.status()
+      await load()
+      await page.workspaces(PATH)
+      expect(screen.getByText(PATH)).toBeVisible()
+    })
+
+    // invariant
+    it.each(['before', 'after'])('says what to do when a role that could not be read arrives %s the answer', async (order) => {
+      setUserSession(SESSION)
+      const page = heldReads()
+      await page.status()
+      await page.identity('admin', 500)
+      await load()
+      if (order === 'after') {
+        await page.workspaces(null)
+        expect(screen.getByText('Workspace #8')).toBeVisible()
+      }
+      await page.refresh()
+      await page.status()
+      await page.identity('admin')
+      if (order === 'before') await page.workspaces(null)
+      expect(screen.getByRole('alert')).toHaveTextContent(CHANGED)
+      expect(screen.queryByText('Workspace #8')).toBeNull()
+      expect(screen.getByRole('button', { name: LOAD })).toBeEnabled()
+    })
+
+    // invariant
+    it('never shows an admin result to a person who is no longer an admin', async () => {
+      setUserSession(SESSION)
+      const page = heldReads()
+      await page.status()
+      await page.identity('admin')
+      await load()
+      await page.refresh()
+      await page.status()
+      await page.identity('member')
+      await page.workspaces(PATH)
+      expect(screen.queryByText(PATH)).toBeNull()
+      expect(screen.queryByText('Workspace #8')).toBeNull()
+      expect(screen.getByRole('alert')).toHaveTextContent(CHANGED)
+      await load()
+      expect(screen.queryByRole('alert')).toBeNull()
+      await page.workspaces(null)
+      expect(screen.getByText('Workspace #8')).toBeVisible()
+    })
+
+    // invariant
+    it('says what to do after the person stops directing the team during the request, and directs it again', async () => {
+      setUserSession(SESSION)
+      const page = heldReads()
+      await page.status()
+      await page.identity('member')
+      await load()
+      await page.refresh()
+      await page.status()
+      await page.identity('member', 200, [])
+      await page.workspaces(null)
+      expect(screen.getByText(TEAM_NOTICE)).toBeVisible()
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.queryByText('Workspace #8')).toBeNull()
+      await page.refresh()
+      await page.status()
+      await page.identity('member')
+      expect(screen.getByRole('alert')).toHaveTextContent(CHANGED)
+      expect(screen.queryByText('Workspace #8')).toBeNull()
+    })
+
+    // invariant
+    it('never shows the result of one admin to the next one', async () => {
+      setUserSession(SESSION)
+      const page = heldReads()
+      await page.status()
+      await page.identity('admin')
+      await load()
+      setUserSession('synthetic-next-user')
+      await page.refresh()
+      await page.status()
+      await page.identity('admin')
+      await page.workspaces(PATH)
+      expect(screen.queryByText(PATH)).toBeNull()
+      expect(screen.getByRole('alert')).toHaveTextContent(CHANGED)
+    })
+
+    // invariant
+    it('keeps a result that the key loaded with sign-in off after the key is forgotten', async () => {
+      setOperatorToken('synthetic-stored-key')
+      const page = heldReads()
+      await page.status(200, false)
+      await load()
+      await page.workspaces(PATH)
+      act(() => clearOperatorToken())
+      expect(screen.getByText(PATH)).toBeVisible()
+    })
+
+    // invariant
+    it('does not keep the button waiting when the first status read fails', async () => {
+      setUserSession(SESSION)
+      const page = heldReads()
+      expect(screen.getByRole('button', { name: LOAD })).toBeDisabled()
+      await page.status(500)
+      await load()
+      await page.workspaces(null)
+      expect(screen.getByText('Workspace #8')).toBeVisible()
+    })
   })
 
   it('guards campaign start previews across teams and enables an admin after self-add refresh', async () => {

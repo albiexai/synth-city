@@ -29,6 +29,7 @@ from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.principal import Principal
 from app.services.supervisor_sessions import pane_hub, writer
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
+from tests.signin_required import required_signin as required_signin
 from tests.supervisor_sessions.test_pane_hub import FakeProbe, FakeTmux, layout
 from tests.supervisor_sessions.test_terminal_authority import ADMIN, BOTH, OWNER, PID, START, env, signin_config
 from tests.supervisor_sessions.test_terminal_route import (
@@ -37,7 +38,7 @@ from tests.supervisor_sessions.test_terminal_route import (
 )
 from tests.test_agent_bridge_attachments import PNG_BYTES
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
 ATTACHMENTS = f"{PATH}/1/attachments"
 
 

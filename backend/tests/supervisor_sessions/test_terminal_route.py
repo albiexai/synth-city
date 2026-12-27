@@ -23,10 +23,11 @@ from app.services.supervisor_caller import supervisor_header_gate
 from app.services.supervisor_sessions import pane_hub, writer
 from app.services.team_directors_service import remove_director
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
+from tests.signin_required import required_signin as required_signin
 from tests.supervisor_sessions.test_terminal_authority import ADMIN, BOTH, ONE, OWNER, env, signin_config
 from tests.users.test_mobile_sessions import mobile_config
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
 PATH = "/api/v1/supervisor-sessions"
 
 

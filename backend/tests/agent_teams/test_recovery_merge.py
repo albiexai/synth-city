@@ -28,10 +28,11 @@ from tests.agent_mail.test_api import _dispatch_approval_fixture
 from tests.agent_teams.test_github_verification_service import db as db
 from tests.agent_teams.test_merged_item_settlement import stopped_accepted_delivery
 from tests.agent_teams.test_scope_amendments import green_runs
+from tests.signin_required import required_signin as required_signin
 from tests.users.test_user_sessions import issue_session, signin_config as signin_config
 
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
 MERGE_SHA = "e" * 40
 REASON = "Deliver the independently accepted changes."
 FINDING = "recovery_merge_parent_mismatch"
