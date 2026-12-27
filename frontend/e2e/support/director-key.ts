@@ -28,6 +28,9 @@ export async function enterDirectorKey(page: Page, key: string = DIRECTOR_KEY): 
   await expect(dialog).toBeHidden()
 }
 
+/** A refused key is stored while it is checked, so these reads go out with it too. */
+export const REFUSED_KEY_READS = /\/api\/v1\/(auth\/me|projects|providers|agent-teams\/presets)$/
+
 /** On the sign-in page, choose the emergency key and submit it. A refused key leaves the dialog open. */
 export async function submitKeyOnSignIn(page: Page, key: string = DIRECTOR_KEY): Promise<void> {
   await page.getByRole('button', { name: 'Use the emergency key' }).click()
