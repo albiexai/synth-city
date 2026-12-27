@@ -129,6 +129,19 @@
     "title": "synth_city_check_inboxArguments",
     "type": "object"
   },
+  "synth_city_claim_confirmation": {
+    "properties": {
+      "request_reference": {
+        "title": "Request Reference",
+        "type": "string"
+      }
+    },
+    "required": [
+      "request_reference"
+    ],
+    "title": "synth_city_claim_confirmationArguments",
+    "type": "object"
+  },
   "synth_city_create_handoff": {
     "properties": {
       "files": {
