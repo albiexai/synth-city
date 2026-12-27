@@ -35,6 +35,8 @@ class _Factory implements FactoryTransport {
   bool listFails = false;
   int choicesStatus = 200;
   bool olderChoices = false; // As a 4.6 controller answers.
+  bool noRepository = false;
+  String observed = 'absent'; // The status of the team's Supervisor.
   final posts = <Map<String, Object?>>[];
   int signIns = 0;
 
@@ -74,16 +76,18 @@ class _Factory implements FactoryTransport {
       }),
       'agent-teams/presets/2/github-scopes' => reply({
         'scopes': [
-          {'id': 5, 'preset_id': 2, 'repo_owner': 'octo', 'repo_name': 'app'},
-          {'id': 6, 'preset_id': 2, 'repo_owner': 'octo', 'repo_name': 'web'},
+          if (!noRepository)
+            {'id': 5, 'preset_id': 2, 'repo_owner': 'octo', 'repo_name': 'app'},
+          if (!noRepository)
+            {'id': 6, 'preset_id': 2, 'repo_owner': 'octo', 'repo_name': 'web'},
         ],
       }),
       'agent-teams/presets/2/summary' => reply({
         'preset_id': 2,
         'supervisor_observation': {
-          'status': 'absent',
-          'actor_id': 4,
-          'address': {'actor_id': 4, 'display_name': 'Ada'},
+          'status': observed,
+          'actor_id': observed == 'none' ? null : 4,
+          'address': null,
           'checked_at': null,
           'next_check_at': null,
           'note': null,
@@ -178,13 +182,49 @@ void main() {
     await _tap(tester, find.byKey(const ValueKey('launch-Team')));
     expect(find.text('Builders'), findsWidgets);
     expect(find.text('Watchers'), findsNothing);
-    await _tap(tester, find.text('Builders').last);
+  });
+
+  testWidgets('says what a launch does to the Supervisor', (tester) async {
+    const unknown =
+        "A launch may change this team's Supervisor. The factory does not "
+        'replace one that is set directly for the team.';
+    // A session that is only watched does not make the Supervisor yours.
+    for (final (status, role, text) in [
+      ('absent', 'watch', unknown),
+      ('absent', 'type', 'This team already uses your Supervisor.'),
+      ('none', 'type', unknown),
+    ]) {
+      final factory = _Factory()
+        ..observed = status
+        ..sessions = [
+          _session(8, more: {'my_role': role}),
+        ];
+      await _show(tester, factory);
+      expect(find.text(text), findsOneWidget, reason: '$status $role');
+    }
+  });
+
+  testWidgets('a team with another Supervisor keeps Launch off', (
+    tester,
+  ) async {
+    final factory = _Factory()
+      ..answer = (409, '{"detail":"team_has_other_supervisor"}');
+    await _show(tester, factory);
+    await _tap(tester, _launch);
     expect(
       find.text(
-        'The Supervisor of this team is now Ada. A launch changes it to yours.',
+        'This team has another Supervisor. Choose a team that has none of its '
+        'own. Nothing was changed.',
       ),
       findsOneWidget,
     );
+    expect(_enabled(tester), false);
+  });
+
+  testWidgets('says that a team has no repository', (tester) async {
+    await _show(tester, _Factory()..noRepository = true);
+    expect(find.text('This team has no repository.'), findsOneWidget);
+    expect(_enabled(tester), false);
   });
 
   testWidgets('takes the defaults from the last own session', (tester) async {
@@ -245,6 +285,15 @@ void main() {
     await tester.tap(_launch);
     await tester.tap(_launch);
     await tester.pump();
+    // The choices are fixed while the launch is on its way.
+    final ask = find.text('Ask in the terminal');
+    await tester.ensureVisible(ask);
+    await tester.tap(ask);
+    await tester.pump();
+    final modes = tester.widget<RadioGroup<String>>(
+      find.byType(RadioGroup<String>),
+    );
+    expect(modes.groupValue, 'unattended');
     factory.hold!.complete();
     await tester.pumpAndSettle();
     expect(factory.posts.length, 1);
