@@ -18,6 +18,9 @@ export interface SupervisorSession {
   end_reason: string | null
   /** What the caller may do in the terminal: the owner types, a watcher only watches. */
   my_role: 'type' | 'watch'
+  /** Hints for the owner. The restart itself checks again and can still refuse. */
+  can_restart: boolean
+  can_resume: boolean
 }
 
 export interface SupervisorSessionDetail extends SupervisorSession {
@@ -43,6 +46,9 @@ export type RestartMode = 'resume' | 'plain'
 
 export const PROVIDER_LABELS: Record<string, string> = { 'claude-code': 'Claude Code', 'codex-cli': 'Codex CLI' }
 export const providerLabel = (provider: string) => PROVIDER_LABELS[provider] ?? 'Unknown harness'
+
+/** The session is over: it was stopped, it was lost, or it never started. */
+export const hasEnded = ({ state }: SupervisorSession) => state === 'stopped' || state === 'lost' || state === 'failed'
 
 export type Look = { label: string; tone: 'ok' | 'info' | 'warn' | 'mute' | 'bad' }
 /** The badge of a session. A running session that waits for input shows that instead. */

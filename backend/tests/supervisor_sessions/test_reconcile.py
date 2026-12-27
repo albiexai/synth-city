@@ -86,9 +86,13 @@ async def test_stale_start_detects_orphan_and_never_touches_team_panes(env, has_
             assert finding is not None
             outcome = await reconcile.reconcile_all(db, probe=probe, now=now + timedelta(seconds=2), spawner=env.spawner)
             assert outcome["released"] == 0 and starting.ended_at is None, "A visible orphan must keep its reservation"
+            assert not service.prove_ended(starting, probe=probe)
             probe.rows.pop(row.tmux_session)
+            assert not service.prove_ended(starting, probe=probe), "Only the reconciler releases an orphan"
             outcome = await reconcile.reconcile_all(db, probe=probe, now=now + timedelta(seconds=3), spawner=env.spawner)
             assert outcome["released"] == 1 and starting.ended_at == now + timedelta(seconds=3)
+            starting.pane_pid = starting.pane_proc_start = starting.boot_id = None  # an orphan has no recorded pane
+            assert service.prove_ended(starting, probe=probe)
             await db.refresh(finding)
             assert finding.status == "resolved"
         else:

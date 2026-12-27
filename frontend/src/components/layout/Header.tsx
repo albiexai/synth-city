@@ -43,7 +43,7 @@ export function Header() {
           <img
             src={theme === "light" ? "/albiex-logo-compact.svg" : "/albiex-logo-compact-dark.svg"}
             alt="Albiex Synth City"
-            // #3225: a session takes room, so a phone gets a smaller logo then. With sign-in off nothing changes.
+            // #3225: a session takes room, so a phone gets a smaller logo then. Signed out, nothing changes.
             className="h-10 w-auto shrink-0 max-sm:group-has-[[data-session-controls]]/header:h-8"
           />
           <p className="hidden text-xs text-muted-foreground sm:block">Self-directing AI product teams</p>

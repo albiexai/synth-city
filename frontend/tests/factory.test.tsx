@@ -37,6 +37,8 @@ import detail from "./fixtures/factory/v1-p04/work-item.json";
 import overview from "./fixtures/factory/v1-p04/overview.json";
 import repositories from "./fixtures/factory/v1-p04/repositories.json";
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 beforeEach(async () => {
   resetFactoryReads();
   clearOperatorToken();

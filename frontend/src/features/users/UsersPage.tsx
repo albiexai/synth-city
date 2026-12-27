@@ -281,7 +281,7 @@ export function UsersPage() {
   // #2284: the denial names a known non-admin. While the status or the identity is still being read the page waits,
   // and when either read failed it fails open, so that the server answers the users read (#2221: unknown is not denied).
   const waiting = status === null ? !statusFailed : holdsCredential && role === null && !identityReadFinished
-  const known = role === 'member' || (status !== null && (!status.signin_enabled || mode === 'signed_out'))
+  const known = role === 'member' || (status !== null && mode === 'signed_out')
   if (role === 'admin' || (!waiting && !known)) {
     return <AdminUsers emergency={mode === 'emergency_key'} local={mode === 'session' && me?.sign_in_method === 'local'}
       canAdd={status?.github_signin_available !== false} canReadHistory={role === 'admin'} />

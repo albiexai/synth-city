@@ -115,7 +115,7 @@ async function socketAt(index = 0) {
 
 const session: SupervisorSession = {
   id: 21, actor_id: 3, owner_user_id: 1, preset_id: 5, scope_id: 7, provider: 'claude-code', model: null, effort: null,
-  state: 'running', created_at: '', started_at: null, ended_at: null, end_reason: null, my_role: 'type',
+  state: 'running', created_at: '', started_at: null, ended_at: null, end_reason: null, my_role: 'type', can_restart: false, can_resume: false,
 }
 
 it('uses only the writer reference of the connected Type terminal for screenshot paste', async () => {
