@@ -44,6 +44,7 @@ from app.services.team_directors_service import serialize_policy_write
 from app.utils.path_utils import resolve_scope_user
 from app.utils.peer_process import read_proc_stat
 
+from .charter import CHAT_REVISION, charter
 from .private_folders import claude_project_folder
 from .store import ENDED_WITHOUT_STOP, active_for_actor, ended_without_stop
 from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX, supervisor_tmux_command
@@ -59,6 +60,8 @@ _LOGGABLE_CODES = frozenset({
 PermissionMode = Literal["unattended", "ask", "full_access"]
 OLD_SESSION_MODE: PermissionMode = "ask"  # a session from before v4.7 has no recorded mode
 _UNKNOWN_CHOICE = "unknown"
+# The factory's API in a Supervisor's own terminal. The charter names it, and the unattended mode allows only this form.
+SUPERVISOR_API_COMMAND = f"{sys.executable} {Path(shim_path()).with_name('supervisor_api.py')}"
 # All that Claude Code may use in the unattended mode; it refuses the rest without a question. This is not a sandbox:
 # an allowed git or gh command can start other programs. Add a rule only for a step that failed in a live trial.
 CLAUDE_UNATTENDED_TOOLS = (
@@ -67,7 +70,7 @@ CLAUDE_UNATTENDED_TOOLS = (
     "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)", "Bash(git fetch *)",
     "Bash(git switch *)", "Bash(git add *)", "Bash(git commit *)", "Bash(git push *)", "Bash(git tag *)",
     "Bash(gh issue *)", "Bash(gh pr *)", "Bash(gh run *)", "Bash(gh release *)",
-    f"Bash({sys.executable} {Path(shim_path()).with_name('supervisor_api.py')} *)",
+    f"Bash({SUPERVISOR_API_COMMAND} *)",
 )
 
 
@@ -167,7 +170,7 @@ def _still_bound(team: AgentTeamPreset, actor: MailExternalActor | None, user_id
 
 async def _reserve(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, recording_actor: dict,
-    *, replacement_actor_id: int | None, resume_id: str | None, proven: set[tuple],
+    *, replacement_actor_id: int | None, resume_id: str | None, resume_revision: int | None, proven: set[tuple],
 ) -> tuple[SupervisorSession, TeamGithubScope, str, int | None]:
     await serialize_policy_write(db)
     scope = await _authorized_scope(db, principal, request)
@@ -196,6 +199,8 @@ async def _reserve(
         actor_id=actor.id, owner_user_id=principal.user_id, preset_id=request.preset_id,
         scope_id=request.scope_id, provider=request.provider, model=request.model, effort=request.effort,
         permission_mode=mode,
+        # A resumed conversation keeps the rules it was started with, so it also keeps their number, or none.
+        chat_revision=CHAT_REVISION if resume_id is None else resume_revision,
     )
     db.add(record)
     try:
@@ -387,6 +392,7 @@ async def _launch_options(db: AsyncSession, record: SupervisorSession, directory
         aws_region=configured.get("aws_region"),
         aws_profile=configured.get("aws_profile"),
         bedrock_model=configured.get("bedrock_model") if not record.model and not configured.get("model") else None,
+        instructions=charter(record.provider, record.permission_mode, SUPERVISOR_API_COMMAND),
         **_mode_options(record.provider, record.permission_mode, directory),
     )
 
@@ -468,14 +474,15 @@ def _loggable_code(exc: Exception) -> str:
 async def launch(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, *, spawner: Spawner = spawn,
     probe: PaneProbe = PaneProbe(), replacement_actor_id: int | None = None, resume_id: str | None = None,
-    resume_checkout: str | None = None,
+    resume_checkout: str | None = None, resume_revision: int | None = None,
 ) -> SupervisorSession:
     require_user(principal)
     actor = audit.derive_actor(actor_kind="operator")
     try:
         proven = await _proven_ends(db, principal.user_id, probe)
         record, scope, display_name, version = await _reserve(
-            db, principal, request, actor, replacement_actor_id=replacement_actor_id, resume_id=resume_id, proven=proven,
+            db, principal, request, actor, replacement_actor_id=replacement_actor_id, resume_id=resume_id,
+            resume_revision=resume_revision, proven=proven,
         )
     except Exception:
         await db.rollback()
@@ -793,7 +800,7 @@ async def restart(
             "supervisor_launch_context_changed" if record.ended_at is None else "supervisor_restart_unbound")
     resume_id = await asyncio.to_thread(_verified_resume, record, records) if request.mode == "resume" else None
     actor = audit.derive_actor(actor_kind="operator", via=principal.via)
-    actor_id, checkout = record.actor_id, record.checkout_path
+    actor_id, checkout, revision = record.actor_id, record.checkout_path, record.chat_revision
     if record.state in ENDED_WITHOUT_STOP:
         # Nothing is stopped here, so no lock is needed. The launch checks and proves everything again.
         await db.commit()
@@ -806,7 +813,7 @@ async def restart(
     # Release the lock also when restarting a previously stopped record.
     await db.commit()
     return await launch(db, principal, payload, spawner=spawner, probe=probe, replacement_actor_id=actor_id,
-                        resume_id=resume_id, resume_checkout=checkout)
+                        resume_id=resume_id, resume_checkout=checkout, resume_revision=revision)
 
 
 async def mark_lost(

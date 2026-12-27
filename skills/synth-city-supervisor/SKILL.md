@@ -55,6 +55,10 @@ Read the campaign brief, current parent issue and protected installation record.
 
 The playbook is the process reference. Load the relevant linked API or maintenance contract for the operation in progress. Keep installation credentials, private launch settings and account details out of messages, GitHub artifacts and documentation.
 
+## Follow your charter
+
+A Supervisor that the factory started has a charter in its instructions. It covers the owner's chat, the reserved actions and the limits of the permission mode. This skill does not replace it. When the two differ, follow the charter. The [Supervisor guide](../../docs/guide/supervisor-guide.md#reserved-actions) has the same list of reserved actions. Each needs a claimed confirmation of the owner first.
+
 ## Select the work
 
 - **Prepare:** Reconcile existing issues. Record completion conditions, branches, dependencies, permissions and limits. Provision the smallest useful roster and isolated writing workspaces. Check actual native startup, authenticated Mail, database and durable supervision before authorized activation. Confirm Synth City's Claude team prompt block and launch trust results. Check first-turn Claude identity and the Codex restart condition. Give each member a supervisor channel and an escalation order before activation.
