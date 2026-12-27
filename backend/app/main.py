@@ -212,15 +212,17 @@ async def spa_not_found_exception_handler(request, exc):
     )
 
 
-if os.path.exists(frontend_path):
-    app.mount("/", FrontendFiles(directory=frontend_path, html=True), name="frontend")
-    app.add_exception_handler(404, spa_not_found_exception_handler)
-else:
-    @app.get("/", dependencies=[Depends(supervisor_header_gate)])
-    async def root():
-        """Root endpoint fallback when frontend is not built."""
-        return {
-            "name": settings.app_name,
-            "version": settings.app_version,
-            "message": "Frontend not found. Please build the frontend."
-        }
+async def root():
+    """Root endpoint fallback when frontend is not built. Everyone can read it, so it names no version."""
+    return {"name": settings.app_name, "message": "Frontend not found. Please build the frontend."}
+
+
+def serve_start_page(target: FastAPI, build: str) -> None:
+    if os.path.exists(build):
+        target.mount("/", FrontendFiles(directory=build, html=True), name="frontend")
+        target.add_exception_handler(404, spa_not_found_exception_handler)
+    else:
+        target.add_api_route("/", root, methods=["GET"], dependencies=[Depends(supervisor_header_gate)])
+
+
+serve_start_page(app, frontend_path)

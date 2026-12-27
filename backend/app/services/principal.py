@@ -15,7 +15,7 @@ from app.models.database import FactoryUser
 from app.services import supervisor_caller
 from app.services.request_locality import is_local_request
 from app.services.user_bootstrap import bootstrap_user_id
-from app.services.user_sessions import USER_SESSION_HEADER, SignInMethod, resolve_session_identity, signin_enabled
+from app.services.user_sessions import USER_SESSION_HEADER, SignInMethod, resolve_session_identity
 
 
 @dataclass(frozen=True)
@@ -51,7 +51,7 @@ async def operator_key_source(request: Request, db: AsyncSession) -> Principal |
 
 async def user_session_source(request: Request, db: AsyncSession) -> Principal | None:
     token = request.headers.get(USER_SESSION_HEADER)
-    if token is None or not signin_enabled():
+    if token is None:
         return None
     is_local = is_local_request(request)
     # Some refusals are recorded, and that commits. So the refused request must not renew the session first.
@@ -97,7 +97,7 @@ async def resolve_principal(
 
     via = context["via"]
     operator_token = request.headers.get(_OPERATOR_HEADER)
-    session_supplied = USER_SESSION_HEADER in request.headers and signin_enabled()
+    session_supplied = USER_SESSION_HEADER in request.headers
     if session_supplied:
         await validate_supplied_operator_key(operator_token)
 
@@ -118,7 +118,7 @@ async def resolve_principal(
         if principal is not None:
             return replace(principal, via=via)
 
-    if operator_token is None and signin_enabled():
+    if operator_token is None:
         raise HTTPException(401, detail="signin_required")
     await require_operator(operator_token)
     raise RuntimeError("The configured principal sources did not resolve the valid operator key")

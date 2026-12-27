@@ -18,7 +18,7 @@ from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot
 from app.services.agent_mail_service import agent_mail_service
 from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
 from app.services.team_targets import team_for_route
-from app.services.user_sessions import USER_SESSION_HEADER, required_signin, signin_enabled
+from app.services.user_sessions import USER_SESSION_HEADER, required_signin
 from app.utils import peer_process
 from app.utils.path_utils import resolve_scope_user, set_scope_home, _scope_home
 
@@ -216,43 +216,23 @@ _PRESET_PATH_ID = TypeAdapter(int)
 _MEMBER_PATH_ID = TypeAdapter(Annotated[int, Field(ge=1, le=2**63 - 1)])
 
 
-async def factory_read_visibility(
-    x_synth_city_operator_token: str | None = Header(default=None),
-    x_synth_city_session_token: str | None = Header(default=None),
-    db: AsyncSession = Depends(get_db),
-    request: Request = None,
-) -> tuple:
-    """Partition shared reads by verified visibility without changing public read access."""
-    if request is not None and signin_enabled():
-        from app.api.v1.read_authority import ActorReadIdentity, read_identity
-        from app.services.principal import Principal
+async def factory_read_visibility(request: Request) -> tuple:
+    """Partition shared reads by the identity that the read gate checked."""
+    from app.api.v1.read_authority import ActorReadIdentity, read_identity
+    from app.services.principal import Principal
 
-        identity = read_identity(request)
-        if identity == "emergency_key":
+    identity = read_identity(request)
+    if identity == "emergency_key":
+        return ("operator",)
+    if isinstance(identity, Principal):
+        if identity.role == "admin":
             return ("operator",)
-        if isinstance(identity, Principal):
-            if identity.role == "admin":
-                return ("operator",)
-            return ("user", identity.user_id, identity.role)
-        if isinstance(identity, ActorReadIdentity):
-            return ("actor", identity.actor_id, tuple(sorted(identity.team_ids)))
-        if isinstance(identity, MailAgentSession):
-            return ("member", identity.id, identity.member_id, identity.team_preset_id, identity.team_slot_id)
-    if x_synth_city_operator_token:
-        try:
-            await require_operator(x_synth_city_operator_token)
-        except HTTPException:
-            pass
-        else:
-            return ("operator",)
-    if x_synth_city_session_token:
-        try:
-            session = await mail_session(x_synth_city_session_token, db)
-        except HTTPException:
-            pass
-        else:
-            return ("member", session.id, session.member_id, session.team_preset_id, session.team_slot_id)
-    return ("public",)
+        return ("user", identity.user_id, identity.role)
+    if isinstance(identity, ActorReadIdentity):
+        return ("actor", identity.actor_id, tuple(sorted(identity.team_ids)))
+    if isinstance(identity, MailAgentSession):
+        return ("member", identity.id, identity.member_id, identity.team_preset_id, identity.team_slot_id)
+    raise HTTPException(401, detail="signin_required")
 
 
 SessionProblem = Literal["invalid", "closed", "stale"]
@@ -398,21 +378,15 @@ async def _authorize_user_route(
     from app.services.principal import resolve_principal, validate_supplied_operator_key
 
     holder = authority.holder
-    if authority.allow_user_session and signin_enabled() and USER_SESSION_HEADER in request.headers:
+    if authority.allow_user_session and USER_SESSION_HEADER in request.headers:
         holder = "any_user"
     session_token = request.headers.get("x-synth-city-session-token")
     source = f"director_action.{request.scope['route'].name}"
     is_write = request.method not in _READ_METHODS
-    if holder == "settings" and not settings.operator_token and not required_signin():
-        if is_write and session_token:
-            context = context or await operator_write_context(
-                origin=request.headers.get("origin"), x_synth_city_session_token=session_token, db=db)
-            await _refuse_unusable_mail_token(db, context, None, source=source)
-        return None
     if SESSION_HEADER not in request.headers and session_token and (
         holder == "agent_or_team_director" or authority.allow_mail_session
     ):
-        session_supplied = USER_SESSION_HEADER in request.headers and signin_enabled()
+        session_supplied = USER_SESSION_HEADER in request.headers
         if session_supplied:
             await validate_supplied_operator_key(request.headers.get("x-synth-city-operator-token"))
         mail_identity = await mail_session(session_token, db)
@@ -555,7 +529,7 @@ def _wake_precheck(request: Request) -> None:
     mail, key = "x-synth-city-session-token" in headers, "x-synth-city-operator-token" in headers
     if mail and key:
         raise HTTPException(status_code=400, detail="wake_principal_ambiguous")
-    if not mail and not key and not (signin_enabled() and USER_SESSION_HEADER in headers):
+    if not mail and not key and USER_SESSION_HEADER not in headers:
         raise HTTPException(status_code=401, detail="wake_auth_required")
 
 
@@ -573,7 +547,7 @@ async def _record_wake_refusal(request: Request, db: AsyncSession, exc: HTTPExce
         actor_type, source = "session_unverified", "manual_session"
     elif key:
         actor_type, source = "operator_unverified", "manual_operator"
-    elif signin_enabled() and USER_SESSION_HEADER in headers:
+    elif USER_SESSION_HEADER in headers:
         actor_type, source = "director_unverified", "manual_director"
     else:
         actor_type, source = "anonymous", "manual_anonymous"
@@ -643,12 +617,9 @@ async def require_operator_for_file_access(
     """Guard the routes that return or change the content of a file the caller names (config viewer, memory editor).
 
     Codebase audit 2026-11-30, WS-3 CRIT-1: unlike other settings reads, these return file content, and the API process
-    can read every file on the machine. When a Director key is configured, every method needs it, reads included. An
-    install without a key keeps working as before, like require_operator_for_writes. The path allowlist
-    (app.utils.safe_paths) applies in both cases.
+    can read every file on the machine. Every method needs an admin's session or the emergency key, reads included. The
+    path allowlist (app.utils.safe_paths) applies too.
     """
-    if not settings.operator_token:
-        return
     await require_operator(x_synth_city_operator_token, request=request)
 
 
