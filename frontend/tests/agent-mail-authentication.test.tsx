@@ -19,6 +19,8 @@ vi.mock('@/features/agent-mail/api', async (importOriginal) => ({
 import { applyCodexAgentMailInstall, fetchAgentMailAuthenticationStatus, fetchAgentMailInstallStatus, fetchAgentMailMessages, fetchAgentMailTeam,
   fetchAgentMailThread, sendAgentMailMessage } from '@/features/agent-mail/api'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 const status = () => ({
   claude_code_hooks: [], claude_code_hooks_missing: [], claude_code_mcp_installed: false,
   codex_mcp_installed: false, codex_hooks: [], codex_hooks_missing: [],

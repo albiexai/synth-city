@@ -7,6 +7,8 @@ import { clearOperatorToken, setOperatorToken } from '../src/features/agent-team
 import { fetchScopeSettings, updateTeamGithubScope } from '../src/features/agent-teams/api'
 import type { TeamGithubScope } from '../src/types/agentTeams'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 // #1297 part A: the editors for the review hold label and the effort ceiling, with the server's ranges and history.
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/features/agent-teams/api')>()),

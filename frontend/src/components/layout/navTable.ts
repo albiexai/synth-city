@@ -4,7 +4,7 @@ import { cn } from '@/lib/utils'
 import type { AgentTeamPreset } from '@/types/agentTeams'
 import type { AgentProviderId } from '@/types/providers'
 
-/** Who is looking at the nav. ``null`` is an unknown role, or a factory without sign-in. */
+/** Who is looking at the nav. ``null`` is an unknown role. */
 export type NavViewer = { role: 'admin' | 'member' | null }
 /** Absent means shown. A predicate decides what ``null`` means for its own entry. */
 export type NavVisible = (viewer: NavViewer) => boolean
@@ -32,7 +32,7 @@ export const navTable: NavEntry[] = [
   { label: 'Repositories', href: '/repositories', icon: FolderGit2 },
   { label: 'Teams', href: '/teams', icon: UsersRound, children: 'teams' },
   { label: 'Live sessions', href: '/agent-bridge', icon: MonitorPlay },
-  // S6b: a Supervisor belongs to a signed-in user, so with sign-in off (no role) the page is not in the navigation.
+  // S6b: a Supervisor belongs to a signed-in user, so with no role the page is not in the navigation.
   { label: 'Supervisor', href: '/supervisor', icon: Bot, visible: (viewer) => viewer.role !== null },
   { label: 'Harnesses', href: '/harnesses', icon: Settings, children: 'harnesses' },
   { label: 'Agent Mail', href: '/agent-mail', icon: Mail, children: [
@@ -41,7 +41,7 @@ export const navTable: NavEntry[] = [
     { label: 'External actors', href: '/agent-mail/external-actors' },
   ] },
   { label: 'Insights', href: '/insights', icon: ScrollText, children: 'insights' },
-  // H8: with sign-in on, admins only. With sign-in off, or while the role is unknown, it shows like other pages.
+  // H8: admins only. While the role is unknown, it shows like other pages.
   { label: 'Installation', href: '/installation', icon: ShieldCheck, visible: (viewer) => viewer.role !== 'member' },
   { label: 'Users', href: '/users', icon: Users, visible: (viewer) => viewer.role === 'admin' },
   { label: 'Add repository', href: '/repositories/new', icon: FolderGit2, switcherOnly: true },

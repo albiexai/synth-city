@@ -12,6 +12,8 @@ import { resetFactoryReads } from '../src/features/factory/reads'
 import type { AgentTeamPreset, SupervisorObservation } from '../src/types/agentTeams'
 import { fixtureFetch, jsonResponse, settle } from './helpers/factory'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 // #1298: bind, change the grace and remove the supervisor of a team, with the history of each change.
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/features/agent-teams/api')>()),

@@ -23,6 +23,8 @@ import { ProtectedRemedies } from '../src/features/factory/components/ProtectedR
 import { ApiHttpError, apiClient, keyWasRefused, resetRequestTracking } from '../src/lib/api'
 import { clearUserSession, setUserSession } from '../src/lib/authHeaders'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 // #2089 (S3-b1a, V2 review 274): one failing test per Director-credential guard outside the shared key flow. Each case
 // runs with a session and a stored Director key present, unless it says otherwise, and drives the real page or function
 // with fetch faked. Session first: the session header alone is sent and the key is kept. A refused session: the key is

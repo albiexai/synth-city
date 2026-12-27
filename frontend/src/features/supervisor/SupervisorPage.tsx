@@ -13,7 +13,7 @@ import { LaunchDialog } from './LaunchDialog'
 import { StateBadge, SupervisorStatusCard } from './SupervisorStatusCard'
 import { SupervisorTerminal } from './SupervisorTerminal'
 import { UnownedSupervisors } from './UnownedSupervisors'
-import { providerLabel, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail } from './types'
+import { hasEnded, providerLabel, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail } from './types'
 import { useSupervisorSessions } from './useSupervisorSessions'
 
 const LEDE = 'Your Supervisor works on the teams you direct. Watch it, type to it when it needs you, and stop or restart it here.'
@@ -35,10 +35,10 @@ const launchRequestOf = (session: SupervisorSession): SupervisorLaunchRequest =>
 
 export function SupervisorPage() {
   const permissions = usePermissions()
-  const signinOff = permissions.mode === 'signin_off'
   const session = permissions.mode === 'session'
   const isAdmin = session && permissions.role === 'admin'
-  const { own, watchable, rows, waiting, loaded, error, refresh } = useSupervisorSessions(session)
+  // Read once the role is known, or an admin would get a member's typing terminal for a moment (#3301).
+  const { own, watchable, rows, waiting, loaded, error, refresh } = useSupervisorSessions(session && !permissions.rolePending)
   const [watchId, setWatchId] = useState<number | null>(null)
   const [personalTerminal, setPersonalTerminal] = useState(false)
   const visible = isAdmin ? rows.filter((row) => row.state === 'running') : watchable
@@ -101,21 +101,21 @@ export function SupervisorPage() {
     })
   }
 
+  const openOtherSettings = () => { if (own !== null) setDialog({ initial: launchRequestOf(own) }) }
   const lifecycle = own === null ? undefined : {
     stop: () => void act(() => stopSupervisor(own.id)),
     restart: (mode: RestartMode) => void act(() => restartSupervisor(own.id, mode)),
-    relaunch: () => { void launch(launchRequestOf(own)).then((failure) => { if (failure) setNotice(failure) }) },
+    launchOther: openOtherSettings,
   }
-  const openOtherSettings = () => { if (own !== null) setDialog({ initial: launchRequestOf(own) }) }
 
-  if (signinOff || !session) {
+  if (!session) {
     return (
       <section className="space-y-4">
         <h1 className="text-2xl font-semibold">Supervisor</h1>
         <div className="space-y-2 rounded-lg border bg-card p-6">
           <h2 className="text-lg font-semibold">{SUPERVISOR_ERRORS.supervisor_sessions_require_signin.title}</h2>
           <p className="max-w-prose text-muted-foreground">
-            {signinOff ? SUPERVISOR_ERRORS.supervisor_sessions_require_signin.detail : 'Sign in with your own account. The Director key cannot own a Supervisor.'}
+            {SUPERVISOR_ERRORS.supervisor_sessions_require_signin.detail}
           </p>
         </div>
       </section>
@@ -158,7 +158,7 @@ export function SupervisorPage() {
       )}
       {!watched && own?.state === 'running' && (!isAdmin || personalTerminal) &&
         <SupervisorTerminal key={own.id} session={own} waiting={waiting} />}
-      {own !== null && !resumeRefused && (own.state === 'stopped' || own.state === 'lost' || own.state === 'failed') && (
+      {own?.can_restart && !resumeRefused && hasEnded(own) && (
         <Button type="button" variant="outline" disabled={busy} onClick={openOtherSettings}>Launch with other settings</Button>
       )}
       {(isAdmin || visible.length > 0) && (

@@ -72,7 +72,7 @@ test('@active a stopped Supervisor can launch with another compatible model', as
   const previous: SupervisorSession = {
     id: 21, actor_id: 3, owner_user_id: 1, preset_id: 5, scope_id: 16, provider: 'codex-cli', model: 'fixture-incompatible',
     effort: 'high', created_at: '2026-12-16T07:40:00Z', started_at: '2026-12-16T07:42:00Z', ended_at: '2026-12-16T08:00:00Z',
-    end_reason: 'stopped', my_role: 'type', state: 'stopped',
+    end_reason: 'stopped', my_role: 'type', state: 'stopped', can_restart: true, can_resume: true,
   }
   let rows = [previous]
   await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {

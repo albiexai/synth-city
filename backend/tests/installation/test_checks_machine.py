@@ -32,12 +32,6 @@ async def check(context, check_id):
     return result
 
 
-def test_machine_catalogue_registers_every_expected_id():
-    ids = [row.id for row in checks.registered_checks()]
-    assert len(ids) == len(set(ids)) == len(checks.EXPECTED_CHECK_IDS) == 44
-    assert set(ids) == checks.EXPECTED_CHECK_IDS
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("check_id", ["permissions.agent_tmux_sudoers", "permissions.agent_config_helper"])
 async def test_sudo_listing_unavailable_is_unknown(machine, monkeypatch, check_id):

@@ -1,6 +1,7 @@
 """Supervisor lifecycle decisions with synthetic process and harness boundaries."""
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
@@ -21,7 +22,9 @@ from app import database
 from app.config import settings
 from app.database import get_db
 from app.main import app
-from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, OperationsFinding, SupervisorSession, TeamDirector
+from app.models.database import (
+    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, OperationsFinding, SupervisorSession, TeamDirector,
+)
 from app.services.agent_bridge import spawn
 from app.services.providers import get_provider
 from app.services.providers.base import SpawnCommandOptions
@@ -29,7 +32,7 @@ from app.services.supervisor_sessions import service
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from tests.auth_clients import gated_app
 from tests.signin_required import required_signin as required_signin
-from tests.supervisor_sessions.test_launch import _api, _launch, _model_slot, env as env
+from tests.supervisor_sessions.test_launch import _api, _launch, _model_slot, _owned_binding, env as env
 from tests.users.test_mobile_sessions import mobile_config as mobile_config
 from tests.users.test_user_sessions import signin_config as signin_config
 
@@ -215,6 +218,201 @@ async def test_restart_with_a_mode_no_longer_allowed_stops_nothing(env, monkeypa
     async with env.sessions() as db:
         current = await db.get(SupervisorSession, row.id)
         assert current.state == "running" and current.ended_at is None
+
+
+async def _ended(env, monkeypatch, state="lost", *, gone=True, **changes):
+    """A session that ended without a stop, and a probe that sees its pane and process, or neither."""
+    row = await _launch(env)
+    probe = _fake_runtime(env, row, monkeypatch)
+    if gone:
+        probe.rows.clear()
+        probe.starts.clear()
+    await _change(env, row, state=state, **{"ended_at": datetime.utcnow(), **changes})
+    return row, probe
+
+
+async def _refused(env, code, action, *, launches=1):
+    """The action is refused with this code. It kills nothing, starts nothing and adds no session."""
+    with pytest.raises(service.SupervisorSessionError, match=f"^{code}$") as caught:
+        await action
+    assert not env.spawner.kills and len(env.spawner.calls) == launches
+    async with env.sessions() as db:
+        assert len((await db.scalars(select(SupervisorSession))).all()) == launches
+    return caught.value.status
+
+
+async def _move_binding(env):
+    async with env.sessions() as db:
+        other = await service.external_agent_mail_service.stage_owned_actor(db, owner_user_id=2)
+        (await db.get(AgentTeamPreset, 1)).supervisor_actor_id = other.id
+        await db.commit()
+
+
+@pytest.mark.parametrize("state", ["lost", "failed"])
+async def test_restart_after_lost_with_pane_gone(env, monkeypatch, state):
+    row, probe = await _ended(env, monkeypatch, state)
+    new = await _restart(env, row, probe)
+    assert new.id != row.id and new.state == "running"
+    assert (new.actor_id, new.scope_id, new.provider, new.permission_mode) == (
+        row.actor_id, row.scope_id, row.provider, row.permission_mode)
+    assert not env.spawner.kills
+    async with env.sessions() as db:
+        assert (await db.get(SupervisorSession, row.id)).state == state
+
+
+@pytest.mark.parametrize("gone, proven, steps", [(False, True, 1), (True, False, 4), (True, True, 5)])
+async def test_restart_proves_the_end_before_the_reservation_and_the_mail_server_before_the_start(
+    env, monkeypatch, gone, proven, steps,
+):
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,unattended")
+    env.payload = env.payload.model_copy(update={"provider": "codex-cli", "permission_mode": "unattended"})
+    row, probe = await _ended(env, monkeypatch, gone=gone)
+    env.mail_check.return_value.returncode, seen = 10 if proven else 1, []
+    for target, name in ((service, "_has_ended"), (service, "_reserve"), (env, "mail_check"),
+                         (env.spawner, "spawn_session")):
+        def noted(*args, real=getattr(target, name), step=name, **options):
+            seen.append(step)
+            return real(*args, **options)
+        monkeypatch.setattr(*((service.subprocess, "run") if name == "mail_check" else (target, name)), noted)
+    with nullcontext() if steps == 5 else pytest.raises(service.SupervisorSessionError, match="_unproven$"):
+        await _restart(env, row, probe)
+    assert seen == ["_has_ended", "_has_ended", "_reserve", "mail_check", "spawn_session"][:steps]
+
+
+async def test_restart_after_host_reboot(env, monkeypatch):
+    # The new boot can give the same PID and start time to another process, and tmux may not run yet.
+    row, probe = await _ended(env, monkeypatch, gone=False)
+    probe.boot = "next-boot"
+    probe.panes = Mock(side_effect=OSError("Fixture tmux unavailable"))
+    assert (await _restart(env, row, probe)).state == "running"
+
+
+@pytest.mark.parametrize("evidence", ["pane", "process"])
+async def test_restart_refused_while_the_old_process_lives(env, monkeypatch, evidence):
+    row, probe = await _ended(env, monkeypatch, gone=False)
+    if evidence == "pane":
+        probe.starts.clear()
+    else:
+        probe.rows.clear()
+    assert await _refused(env, "supervisor_end_unproven", _restart(env, row, probe)) == 409
+
+
+@pytest.mark.parametrize("reading", ["panes", "boot_id", "process_matches"])
+async def test_restart_refused_when_tmux_cannot_answer(env, monkeypatch, reading):
+    row, probe = await _ended(env, monkeypatch)
+    setattr(probe, reading, Mock(side_effect=OSError("Fixture observation unavailable")))
+    await _refused(env, "supervisor_end_unproven", _restart(env, row, probe))
+
+
+async def test_reused_pid_with_another_start_time_counts_as_ended(env, monkeypatch):
+    row, probe = await _ended(env, monkeypatch)
+    probe.starts[row.pane_pid] = "9999"
+    assert (await _restart(env, row, probe)).state == "running"
+
+
+@pytest.mark.parametrize("state", ["lost", "failed", "stopped"])
+async def test_restart_refused_after_binding_moved(env, monkeypatch, state):
+    row, probe = await _ended(env, monkeypatch, state)
+    await _move_binding(env)
+    assert await _refused(env, "supervisor_restart_unbound", _restart(env, row, probe)) == 409
+
+
+async def test_restart_refused_for_a_former_director(env, monkeypatch):
+    row, probe = await _ended(env, monkeypatch)
+    async with env.sessions() as db:
+        await db.delete(await db.scalar(select(TeamDirector).where(TeamDirector.user_id == 1)))
+        await db.commit()
+    assert await _refused(env, "not_team_director", _restart(env, row, probe)) == 403
+
+
+async def _failed_launch(env):
+    env.spawner.failure = RuntimeError("Fixture launch failure")
+    with pytest.raises(service.SupervisorSessionError, match="^supervisor_launch_failed$"):
+        await _launch(env)
+    env.spawner.failure = None
+    async with env.sessions() as db:
+        row = await db.scalar(select(SupervisorSession))
+        assert (row.state, row.pane_pid, row.boot_id) == ("failed", None, None) and row.ended_at
+        return row, FakePaneProbe(row)
+
+
+async def test_failed_later_launch_without_a_pane_restarts(env):
+    await _owned_binding(env)
+    row, probe = await _failed_launch(env)
+    probe.boot = "current-boot"
+    await _refused(env, "supervisor_end_unproven", _restart(env, row, probe))  # a pane with its name is there
+    probe.rows.clear()
+    assert (await _restart(env, row, probe)).state == "running"
+
+
+async def test_failed_first_launch_without_a_binding_is_refused(env):
+    row, probe = await _failed_launch(env)
+    probe.rows.clear()
+    await _refused(env, "supervisor_restart_unbound", _restart(env, row, probe))
+
+
+async def test_lost_without_ended_at_is_refused(env, monkeypatch):
+    row, probe = await _ended(env, monkeypatch, ended_at=None)
+    await _refused(env, "supervisor_end_unproven", _restart(env, row, probe))
+
+
+async def test_ordinary_launch_is_refused_while_the_old_process_lives(env, monkeypatch):
+    row, probe = await _ended(env, monkeypatch, gone=False)
+    assert await _refused(env, "supervisor_end_unproven", _launch(env, probe=probe)) == 409
+    probe.rows.clear()
+    probe.starts.clear()
+    assert (await _launch(env, probe=probe)).actor_id == row.actor_id
+
+
+async def test_session_that_is_lost_after_the_probe_is_refused(env, monkeypatch):
+    row, probe = await _ended(env, monkeypatch, state="running", gone=False, ended_at=None)
+    take_lock, probed = service.serialize_policy_write, []
+
+    async def lost_before_the_lock(db):
+        if not probed:  # the launch has probed; the reconciler gives the session up now, and its process still runs
+            probed.append(True)
+            await _change(env, row, state="lost", ended_at=datetime.utcnow())
+        await take_lock(db)
+
+    monkeypatch.setattr(service, "serialize_policy_write", lost_before_the_lock)
+    await _refused(env, "supervisor_end_unproven", _launch(env, probe=probe))
+    assert probed
+
+
+async def test_restart_with_a_moved_binding_stops_nothing(env, monkeypatch):
+    row = await _launch(env)
+    probe = _fake_runtime(env, row, monkeypatch)
+    await _move_binding(env)
+    await _refused(env, "supervisor_launch_context_changed", _restart(env, row, probe))
+    async with env.sessions() as db:
+        assert (await db.get(SupervisorSession, row.id)).state == "running"
+
+
+async def test_restart_hints_are_for_the_owner_and_never_ask_tmux(env, monkeypatch):
+    row = await _launch(env)
+    monkeypatch.setattr(service.PaneProbe, "_run", Mock(side_effect=AssertionError("A read asked tmux")))
+
+    async def hints(client, headers):
+        [listed] = (await client.get(SESSIONS, headers=headers)).json()
+        detail = (await client.get(f"{SESSIONS}/{row.id}", headers=headers)).json()
+        assert [listed[name] for name in ("can_restart", "can_resume")] == [
+            detail[name] for name in ("can_restart", "can_resume")]
+        return listed["can_restart"], listed["can_resume"]
+
+    async with _api(env, monkeypatch) as (client, owner, admin, _):
+        assert await hints(client, owner) == (True, False)
+        await _change(env, row, harness_session_id=str(uuid4()))
+        for state, ended_at, expected in (
+            ("running", None, True), ("starting", None, False), ("stopping", None, False), ("lost", None, False),
+            ("lost", datetime.utcnow(), True), ("failed", datetime.utcnow(), True), ("stopped", datetime.utcnow(), True),
+        ):
+            await _change(env, row, state=state, ended_at=ended_at)
+            assert await hints(client, owner) == (expected, expected)
+        assert await hints(client, admin) == (False, False)
+        await _change(env, row, checkout_path=None)  # a launch that failed before it had a checkout
+        assert await hints(client, owner) == (True, False)
+        await _move_binding(env)
+        assert await hints(client, owner) == (False, False)
 
 
 async def test_old_session_reads_as_ask(env, monkeypatch):

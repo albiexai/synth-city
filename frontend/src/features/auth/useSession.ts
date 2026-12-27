@@ -12,7 +12,7 @@ import { loadPage } from '@/lib/pageLoad'
 import { fetchAuthStatus, fetchMe, sameOriginPath } from './api'
 import type { AuthStatus, UserIdentity } from './types'
 
-// #2088 (S2-d1): what the page knows about sign-in. With sign-in off nothing here changes a page or adds a header.
+// #2088 (S2-d1): what the page knows about sign-in.
 // #2220 (V1 review 1038): `credential` names the exact credential held, so replacing one of the same kind is a change;
 // `known` is whether the permissions read for that credential has finished and succeeded. Until then nothing is known.
 // #2221: `statusFailed` is whether the first /auth/status read ended with an error or a malformed reply. An answer sets `status`.
@@ -333,7 +333,7 @@ export function signInPath(returnTo: string, reason?: 'signed_out'): string {
 /**
  * Read whether sign-in is on, once per page load, and send a person with no credential to the sign-in page. A request
  * that answers 401 signin_required (or an ended session) sends them there too, with "You've been signed out" when
- * they had a session. With sign-in off this only reads /auth/status.
+ * they had a session.
  */
 export function useSessionGate(): void {
   const navigate = useNavigate()

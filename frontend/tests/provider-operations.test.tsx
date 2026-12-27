@@ -13,6 +13,8 @@ import fixture from './fixtures/provider-operations/v1/catalog.json'
 import { jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
 import { fixtureFetch, asAdmin } from './helpers/authStatus'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 vi.mock('../src/features/config/ConfigViewerPage', () => ({ ConfigViewerPage: function Editor() {
   const { selectedProviderId } = useProviderContext()
   const [setting,setSetting] = useState('')
