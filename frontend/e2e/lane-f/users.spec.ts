@@ -14,8 +14,11 @@ for (const width of [1440, 390]) {
     test(`@active Users fits ${width} px in ${theme} and opens a verified duplicate`, async ({ page, guard }) => {
       await page.setViewportSize({ width, height: 900 })
       await useTheme(page, theme)
-      await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-users-fixture-session'))
-      await page.route('**/api/v1/auth/status', (route) => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
+      // The instance has no GitHub sign-in, and without it nobody can be added.
+      await page.route('**/api/v1/auth/status', async (route) => {
+        const response = await route.fetch()
+        await route.fulfill({ response, json: { ...await response.json(), github_signin_available: true } })
+      })
       await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: { ...admin, user_id: admin.id, credential: 'session' } }))
       await page.route('**/api/v1/users/github/kchen-dev', (route) => route.fulfill({ json: candidate }))
       await page.route('**/api/v1/users/history', (route) => route.fulfill({ json: {

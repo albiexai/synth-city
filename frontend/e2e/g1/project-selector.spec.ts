@@ -1,4 +1,5 @@
 import { expect, test } from '../support/guard'
+import { becomePerson } from '../support/person'
 
 // #545: a project-scoped Harness page points at a team member's folder without
 // typing a path. The choice lives in the page URL. It is not shared with
@@ -32,6 +33,7 @@ test.describe('Project selector on a Harness page', () => {
     // Another browser opens the same page and sees no project.
     const other = await browser.newContext({ baseURL })
     try {
+      await becomePerson(other, 'admin', baseURL!)
       const otherPage = await other.newPage()
       await otherPage.goto('/harnesses/claude-code/config')
       await expect(otherPage.getByLabel('Project', { exact: true })).toHaveValue('')

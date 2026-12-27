@@ -40,7 +40,7 @@ async function waitForHealth(url: string, deadlineMs: number): Promise<void> {
 }
 
 test.describe.configure({ mode: 'serial' })
-test.use({ baseURL: origin })
+test.use({ baseURL: origin, person: 'nobody' })
 
 test.beforeAll(async () => {
   test.setTimeout(120_000)
@@ -48,7 +48,7 @@ test.beforeAll(async () => {
   const env: NodeJS.ProcessEnv = {}
   for (const [key, value] of Object.entries(process.env)) if (!key.startsWith('SYNTH_CITY_')) env[key] = value
   instance = spawn('bash', [script], {
-    env: { ...env, E2E_PORT: String(port), E2E_ROOT: root, E2E_SIGNIN: '1', E2E_SKIP_BUILD: '1', E2E_NO_TMUX: '1' },
+    env: { ...env, E2E_PORT: String(port), E2E_ROOT: root, E2E_SIGNIN: '1', E2E_SIGNIN_REQUIRED: '1', E2E_SKIP_BUILD: '1', E2E_NO_TMUX: '1' },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   let stderr = ''
@@ -95,7 +95,8 @@ async function signInAndOut(page: Page, account: 'E2E Admin' | 'E2E Member', log
   await expect(page.getByRole('heading', { name: 'Teams', exact: true })).toBeVisible()
   await expect(page.getByRole('group', { name: `Signed in as ${login}, ${role}` })).toBeVisible()
   await checkTeams?.()
-  await page.getByRole('button', { name: 'Sign out' }).click()
+  await page.getByRole('button', { name: 'Sign out options' }).click()
+  await page.getByRole('menuitem', { name: 'Sign out', exact: true }).click()
   await expect(page).toHaveURL(/\/sign-in$/)
   await expect(page.getByRole('heading', { name: 'Sign in to Albiex Synth City' })).toBeVisible()
   expect(credentials.length).toBeGreaterThan(0)
