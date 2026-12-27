@@ -32,7 +32,6 @@ export function FreshStart({ busy, onStart }: { busy: boolean; onStart: () => vo
  * so it is gone when the dialog closes.
  */
 export function LinkChatDialog({ channels, initialChannel, userId, freshStartActor, busy, onStartFresh, onLinked, onClose }: {
-  /** The channels that are set up. */
   channels: ChatChannel[]
   initialChannel: string
   userId: number
@@ -51,10 +50,13 @@ export function LinkChatDialog({ channels, initialChannel, userId, freshStartAct
   const [asking, setAsking] = useState(false)
   const [copied, setCopied] = useState(false)
   const [refusal, setRefusal] = useState<ErrorText | null>(null)
-  // The links from before the first code. Only another one is the new chat.
+  // The links from before the first code of this choice. Only another one is the new chat.
   const known = useRef<Set<number> | null>(null)
   const open = useRef(true)
   useEffect(() => { open.current = true; return () => { open.current = false } }, [])
+
+  /** Another choice waits for another chat, so the links are read again before its code. */
+  const choiceChanged = () => { known.current = null; setPhase('before') }
 
   async function showCode() {
     setAsking(true)
@@ -72,7 +74,7 @@ export function LinkChatDialog({ channels, initialChannel, userId, freshStartAct
       setPhase('code')
     } catch (problem) {
       const offered = supervisorChoices(problem)
-      if (offered) { setChoices(offered); setActorId(offered[0]?.actor_id ?? null) } else setRefusal(supervisorErrorText(problem))
+      if (offered) { setChoices(offered); setActorId(offered[0]?.actor_id ?? null); choiceChanged() } else setRefusal(supervisorErrorText(problem))
     } finally { setAsking(false) }
   }
 
@@ -81,9 +83,8 @@ export function LinkChatDialog({ channels, initialChannel, userId, freshStartAct
     if (endsAt === undefined) return undefined
     const timer = window.setInterval(() => {
       const left = endsAt - Date.now()
-      if (left > 0) { setCode((shown) => shown && { ...shown, left }); return }
-      setCode(null)
-      setPhase('expired')
+      if (left > 0) setCode((shown) => shown && { ...shown, left })
+      else { setCode(null); setPhase('expired') }
     }, 1000)
     return () => window.clearInterval(timer)
   }, [endsAt])
@@ -92,21 +93,23 @@ export function LinkChatDialog({ channels, initialChannel, userId, freshStartAct
   const waiting = phase === 'code' || phase === 'expired'
   useEffect(() => {
     if (!waiting) return undefined
+    let stopped = false
     const timer = window.setInterval(() => {
       listChatLinks().then((links) => {
-        if (!open.current || !links.some((link) => link.owner_user_id === userId && link.channel === channel && !known.current?.has(link.id))) return
+        const linked = links.some((link) => link.owner_user_id === userId && link.channel === channel
+          && (actorId === null || link.actor_id === actorId) && !known.current?.has(link.id))
+        if (stopped || !linked) return
         setCode(null)
         setPhase('linked')
         onLinked()
       }, () => undefined)  // the next check asks again
     }, CHECK_MS)
-    return () => window.clearInterval(timer)
-  }, [waiting, channel, userId, onLinked])
+    return () => { stopped = true; window.clearInterval(timer) }
+  }, [waiting, channel, actorId, userId, onLinked])
 
   const copy = () => code && navigator.clipboard.writeText(code.text).then(() => setCopied(true), () => setCopied(false))
   const seconds = Math.ceil((code?.left ?? 0) / 1000)
   const label = channelLabel(channel)
-  const connected = channels.find((row) => row.channel === channel)?.connected
   const needsFreshStart = freshStartActor !== null && (actorId === null || actorId === freshStartActor)
   return (
     <Dialog open onOpenChange={(next) => { if (!next) onClose() }}>
@@ -118,13 +121,13 @@ export function LinkChatDialog({ channels, initialChannel, userId, freshStartAct
         {phase === 'linked' ? <p role="status" className="font-semibold">Your {label} chat is linked.</p> : <>
           {phase !== 'code' && <div className="space-y-3 text-sm font-medium">
             <label className="block">Chat app
-              <select className={FIELD} value={channel} disabled={asking} onChange={(event) => setChannel(event.target.value)}>
+              <select className={FIELD} value={channel} disabled={asking} onChange={(event) => { setChannel(event.target.value); choiceChanged() }}>
                 {channels.map((row) => <option key={row.channel} value={row.channel}>{channelLabel(row.channel)}</option>)}
               </select>
             </label>
             {choices && <p role="status" className="font-normal">You have more than one Supervisor. Choose the one for this chat.</p>}
             {choices && <label className="block">Supervisor
-              <select className={FIELD} value={actorId ?? ''} disabled={asking} onChange={(event) => setActorId(Number(event.target.value))}>
+              <select className={FIELD} value={actorId ?? ''} disabled={asking} onChange={(event) => { setActorId(Number(event.target.value)); choiceChanged() }}>
                 {choices.map((choice) => <option key={choice.actor_id} value={choice.actor_id}>Serves {choice.teams.map((team) => team.name).join(', ')}</option>)}
               </select>
             </label>}
@@ -134,7 +137,7 @@ export function LinkChatDialog({ channels, initialChannel, userId, freshStartAct
             <p>This link does not expire. Signing out everywhere does not remove it.</p>
           </div>
           {needsFreshStart && <FreshStart busy={busy} onStart={() => { setRefusal(null); void onStartFresh().then(setRefusal) }} />}
-          {connected === false && <p className="text-sm">{label} is not connected right now. A code works only while it is connected.</p>}
+          {channels.some((row) => row.channel === channel && !row.connected) && <p className="text-sm">{label} is not connected right now. A code works only while it is connected.</p>}
           {phase === 'expired' && <p role="status" className="text-sm font-semibold">That code has expired.</p>}
           {code && <div className="space-y-3 rounded-md border bg-muted/40 p-4 text-sm">
             <div className="flex flex-wrap items-center gap-3">
