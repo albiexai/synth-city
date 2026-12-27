@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Request
 from pydantic import UUID4, BaseModel, ConfigDict, model_serializer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,32 +21,18 @@ from app.services.user_sessions import (
     resolve_mobile_session_identity, revoke_session, signin_enabled,
 )
 
-router = APIRouter(prefix="/auth")
 Database = Annotated[AsyncSession, Depends(get_db)]
 UserPrincipal = Annotated[Principal, Depends(route_principal)]
 SessionId = Annotated[int, Path(alias="id", ge=1, le=2**63 - 1)]
 
 
-def require_signin_configured(response: Response) -> None:
-    if not signin_enabled():
-        raise HTTPException(404, detail="signin_not_configured")
-    response.headers["Cache-Control"] = "no-store"
-
-
-def require_github_signin(response: Response) -> None:
+def require_github_signin() -> None:
     if not github_signin_available():
         raise HTTPException(404, detail="signin_not_configured")
-    response.headers["Cache-Control"] = "no-store"
 
 
-def require_v47_signin(response: Response) -> None:
-    if not required_signin():
-        raise HTTPException(404, detail="signin_not_configured", headers={"Cache-Control": "no-store"})
-    response.headers["Cache-Control"] = "no-store"
-
-
-protected = APIRouter(dependencies=[Depends(require_signin_configured), Depends(require_route_authority)])
-v47_protected = APIRouter(dependencies=[Depends(require_v47_signin), Depends(require_route_authority)])
+router = APIRouter(prefix="/auth")
+protected = APIRouter(dependencies=[Depends(require_route_authority)])
 
 
 class UserIdentity(BaseModel):
@@ -64,6 +50,8 @@ class AuthenticatedFactoryIdentity(UserIdentity):
     factory_name: str | None
     # #2402: signed-in clients compare their version with this one; the public /health omits it with sign-in on.
     controller_version: str
+    # Whether this request's own phone session may control its user's Supervisor. False for every other credential.
+    supervisor_control: bool
     # Only for a session, and left out while SIGNIN_REQUIRED is off.
     sign_in_method: SignInMethod | None = None
 
@@ -120,9 +108,7 @@ class SessionRead(BaseModel):
 
 
 @router.get("/status", response_model_exclude_none=True)
-async def auth_status(request: Request, response: Response, db: Database) -> AuthStatus:
-    if required_signin():
-        response.headers["Cache-Control"] = "no-store"  # The answer depends on the caller.
+async def auth_status(request: Request, db: Database) -> AuthStatus:
     return AuthStatus(
         signin_enabled=signin_enabled(),
         device_flow_enabled=device_flow_enabled(),
@@ -139,11 +125,15 @@ async def auth_me(principal: UserPrincipal, db: Database) -> AuthenticatedFactor
     if user is None:
         raise HTTPException(401, detail="user_session_invalid")
     identity = await read_user_identity(db, user, principal.credential)
+    supervisor_control = await db.scalar(
+        select(UserSession.supervisor_control).where(UserSession.id == principal.session_id)
+    )
     return AuthenticatedFactoryIdentity(
         **identity.model_dump(),
         instance_id=await read_factory_instance_id(db),
         factory_name=configured_factory_name(),
         controller_version=settings.app_version,
+        supervisor_control=bool(supervisor_control),
         sign_in_method=principal.sign_in_method if required_signin() else None,
     )
 
@@ -165,13 +155,13 @@ class SignedOutEverywhere(BaseModel):
     ended_sessions: int
 
 
-@v47_protected.post("/sign-out-everywhere")
+@protected.post("/sign-out-everywhere")
 async def sign_out_of_everything(principal: UserPrincipal, db: Database) -> SignedOutEverywhere:
     """End every session, browser Mail credential and live terminal of the caller's own user."""
     try:
         return SignedOutEverywhere(ended_sessions=await sign_out_everywhere(db, principal))
     except UserPolicyError as exc:
-        raise HTTPException(exc.status, detail=exc.detail, headers={"Cache-Control": "no-store"}) from exc
+        raise HTTPException(exc.status, detail=exc.detail) from exc
 
 
 @protected.get("/sessions", response_model=list[SessionRead])
@@ -194,4 +184,3 @@ async def delete_session(session_id: SessionId, principal: UserPrincipal, db: Da
 
 
 router.include_router(protected)
-router.include_router(v47_protected)

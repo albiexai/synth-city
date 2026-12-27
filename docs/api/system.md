@@ -57,7 +57,7 @@ When operational findings are open, cannot be read (`findings_unreadable`), or G
 GET /api/v1/auth/me
 ```
 
-Returns the signed-in caller and this factory. It answers only with sign-in on (`404 signin_not_configured` otherwise) and refuses an anonymous caller with `401 signin_required`. The response is sent with `Cache-Control: no-store`.
+Returns the signed-in caller and this factory. It refuses an anonymous caller with `401 signin_required`. The response is sent with `Cache-Control: no-store`.
 
 ```json
 {

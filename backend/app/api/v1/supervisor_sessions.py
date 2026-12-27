@@ -42,13 +42,6 @@ from app.services.supervisor_sessions.terminal_authority import supervisor_termi
 from app.services.team_directors_service import serialize_policy_write
 
 
-def require_signin() -> None:
-    try:
-        service.require_signin()
-    except service.SupervisorSessionError as exc:
-        raise HTTPException(exc.status, detail=exc.code) from exc
-
-
 def _launch_refusal(exc: service.SupervisorSessionError) -> JSONResponse:
     """`detail` stays the code older clients know; `failure_code` names the failed launch step (#2564)."""
     if exc.failure_code is None:
@@ -189,7 +182,6 @@ async def restart(
 async def _attachment_session(
     db: AsyncSession, session_id: int, identity: ReadIdentity | None,
 ) -> tuple[SupervisorSession, TicketPrincipal]:
-    require_signin()
     if identity != "emergency_key" and (
         not isinstance(identity, Principal) or identity.credential not in {"session", "emergency_key"}
     ):
@@ -216,7 +208,6 @@ async def upload_attachment(
     template: str | None = Form(default=None), prompt: str | None = Form(default=None),
     db: AsyncSession = Depends(get_db),
 ):
-    require_signin()
     identity = route_principal(request)
     content = await file.read(settings.bridge_attachment_max_bytes + 1)
     # Serialize the quota decision and creation with other policy writes.
@@ -243,7 +234,6 @@ async def list_attachments(session_id: int, request: Request, db: AsyncSession =
 
 @router.delete("/{session_id}/attachments/{attachment_id}", response_model=BridgeAttachmentDeleteResponse)
 async def delete_attachment(session_id: int, attachment_id: int, request: Request, db: AsyncSession = Depends(get_db)):
-    require_signin()
     identity = route_principal(request)
     await db.commit()
     await serialize_policy_write(db)
@@ -266,7 +256,6 @@ async def terminal_ticket(
     session_id: int, request: Request, response: Response, purpose: Literal["watch", "type"] = "watch",
     db: AsyncSession = Depends(get_db),
 ):
-    require_signin()
     session = await db.get(SupervisorSession, session_id)
     identity = await _authenticate_read(request, allow_mail=False)
     if session is None or session.state != "running" or not session.pane_id or (
