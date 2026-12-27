@@ -1,0 +1,37 @@
+# The Slack app of your factory, for private chats with your Supervisor.
+#
+# 1. Change both names below. With two factories in one workspace, each one needs its own app with its own name.
+# 2. On https://api.slack.com/apps choose "Create New App", then "From a manifest". Choose the workspace and paste
+#    this file.
+# 3. Under "Install App", install it to the workspace. Copy the bot token (xoxb-).
+# 4. Under "Basic Information", in "App-Level Tokens", generate a token with the scope connections:write. Copy it
+#    (xapp-). A manifest cannot ask for this scope, because it belongs to that token and not to the bot.
+# 5. Put both tokens in backend/.env, as SLACK_BOT_TOKEN and SLACK_APP_TOKEN. Never export them in a shell. Then
+#    restart the controller.
+display_information:
+  name: Synth City  # change this
+  description: Private chats with your Supervisor
+features:
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false  # false lets people write to the app
+  bot_user:
+    display_name: Synth City  # change this
+    always_online: false
+oauth_config:
+  scopes:
+    bot:
+      - chat:write  # send the replies
+      - im:history  # read the direct messages with the app
+      - reactions:read  # see a reaction, which is not an answer
+settings:
+  event_subscriptions:
+    bot_events:
+      - message.im
+      - reaction_added
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

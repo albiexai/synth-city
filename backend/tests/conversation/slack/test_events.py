@@ -1,0 +1,233 @@
+"""What each event of Slack becomes, and what the factory stores of it (v4.7, #2764). Every id is invented."""
+import asyncio
+from datetime import datetime, timedelta
+
+import pytest
+from sqlalchemy import select
+
+from app.models.database import ConversationLink, ConversationMessage
+from app.services.conversation import channels, intake
+from app.services.conversation.confirmations import evaluate
+from app.services.conversation.slack import events
+from tests.conversation.conftest import NOW
+from tests.conversation.test_confirmations import ask, at
+
+WORDS = "synthetic words of the owner"
+ID = "1766577600.000200"
+LATER = "1766577660.000300"
+GONE = {"type": "message", "user": "U1", "text": WORDS, "ts": ID}
+
+
+def ts(seconds: float) -> str:
+    return f"{(at(seconds) - datetime(1970, 1, 1)) // timedelta(seconds=1)}.{at(seconds).microsecond:06}"
+
+
+def payload(**event) -> dict:
+    """A message in the owner's direct message. A field with None is left out."""
+    event = {"type": "message", "channel": "D1", "channel_type": "im", "user": "U1", "text": WORDS, "ts": ID, **event}
+    return {"team_id": "T1", "api_app_id": "A1", "event": {k: v for k, v in event.items() if v is not None}}
+
+
+def later(subtype, **event) -> dict:
+    """Slack's report about an older message. Its own id and time are not those of that message."""
+    return payload(subtype=subtype, user=None, text=None, hidden=True, ts=LATER, event_ts=LATER, **event)
+
+
+def edited(new=WORDS, old=WORDS, **message) -> dict:
+    message = {**GONE, "text": new, "edited": {"user": "U1", "ts": LATER}, **message}
+    return later("message_changed", message={k: v for k, v in message.items() if v is not None},
+                 previous_message=None if old is None else {**GONE, "text": old})
+
+
+def reaction(channel="D1", at=LATER, item="message", **event) -> dict:
+    return payload(type="reaction_added", reaction="thumbsup", item={"type": item, "channel": channel, "ts": ID},
+                   event_ts=at, **{"channel": None, "channel_type": None, "text": None, "ts": None, **event})
+
+
+def test_text_message():
+    event, change = events.read(payload())
+    assert change is None and event == intake.InboundEvent(
+        channel="slack", account_key="T1:A1", chat_key="D1", sender_key="U1", sender_alt_key=None,
+        external_message_id=ID, sent_at=datetime(2025, 12, 24, 12, 0, 0, 200), content_kind="text",
+        entry_method="typed", text=WORDS)
+
+
+def test_message_time_keeps_order_within_a_second():
+    times = [events.read(payload(ts=f"1766577600.{micros:06}"))[0].sent_at for micros in (1, 2, 999_999)]
+    assert [time.microsecond for time in times] == [1, 2, 999_999] and times == sorted(times)
+
+
+@pytest.mark.parametrize("sent, shown", [
+    ("a &lt;b&gt; &amp;amp; c", "a <b> &amp; c"),
+    ("&lt;@U2&gt;", "<@U2>"),
+    ("<@U2> <@U2|sam> <#C2|general> <#C2|> <#C2>", "@U2 @sam #general #C2 #C2"),
+    ("<!here> <!subteam^S2|@builders> <!subteam^S2> <!date^1^{date}|1 January>", "@here @builders @S2 1 January"),
+    ("<https://a.example/?x=1&amp;y=2>", "https://a.example/?x=1&y=2"),
+    ("<http://a.example|a.example> <mailto:sam@a.example|sam@a.example>", "a.example sam@a.example"),
+    ("<https://b.example|a.example>", "a.example (https://b.example)"),
+])
+def test_text_is_what_the_owner_sees(sent, shown):
+    assert events.read(payload(text=sent))[0].text == shown
+
+
+@pytest.mark.parametrize("mark", ["is_share", "is_msg_unfurl"])
+def test_forwarded_message(mark):
+    assert events.read(payload(attachments=[{"text": "other"}, {mark: True}]))[0].forwarded
+    assert not events.read(payload(attachments=[{"text": "other"}]))[0].forwarded
+
+
+@pytest.mark.parametrize("subtype", ["file_share", None])
+@pytest.mark.parametrize("files, kind", [
+    ([{"mimetype": "image/png"}], "image"), ([{"mimetype": "audio/mp4"}], "voice"),
+    ([{"mimetype": "video/mp4", "subtype": "slack_audio"}], "voice"), ([{"mimetype": "application/pdf"}], "other"),
+    ([{"mimetype": "image/png"}, {"mimetype": "audio/mp4"}], "other"), ([{}], "other"),
+])
+def test_file_is_not_text(subtype, files, kind):
+    assert events.read(payload(subtype=subtype, files=files))[0].content_kind == kind
+
+
+@pytest.mark.parametrize("old", ["synthetic words", None])  # Slack does not promise the old text
+def test_edit_names_the_original(old):
+    event, change = events.read(edited("a &amp; b", old))
+    assert (change, event.external_message_id, event.sender_key, event.text) == ("edited", ID, "U1", "a & b")
+    assert event.sent_at == events.read(payload())[0].sent_at
+
+
+@pytest.mark.parametrize("report", [
+    edited(attachments=[{"title": "A page"}]),  # it was edited before, and now Slack adds the preview
+    edited("other words", edited=None),
+])
+def test_preview_is_not_an_edit(report):
+    assert events.read(report) is None
+
+
+@pytest.mark.parametrize("report, sender", [
+    (later("message_deleted", deleted_ts=ID, previous_message=GONE), "U1"),
+    (later("message_deleted", deleted_ts=ID, previous_message=GONE, channel_type=None), "U1"),
+    (later("message_deleted", deleted_ts=ID), ""),  # Slack does not promise to say whose it was
+    (later("message_changed", message={"subtype": "tombstone", "user": "USLACKBOT", "ts": ID}, previous_message=GONE),
+     "U1"),  # it has answers in a thread
+])
+def test_deletion_names_the_original(report, sender):
+    event, change = events.read(report)
+    assert (change, event.external_message_id, event.sender_key) == ("deleted", ID, sender)
+
+
+@pytest.mark.parametrize("subtype", ["me_message", "thread_broadcast", "a_subtype_of_next_year"])
+def test_unknown_subtype_is_other(subtype):
+    event, change = events.read(payload(subtype=subtype, event_ts=ID))
+    assert (change, event.content_kind, event.external_message_id) == (None, "other", ID)
+    # A report about an older message has a time of its own, and must not count as a repeat of that message.
+    event, _ = events.read(payload(subtype=subtype, event_ts=LATER))
+    assert (event.external_message_id, event.sent_at) == (f"other:{LATER}", datetime(2025, 12, 24, 12, 1, 0, 300))
+
+
+@pytest.mark.parametrize("fields", [
+    {"bot_id": "B2"}, {"bot_id": "B1", "user": "UBOT"}, {"subtype": "bot_message", "bot_id": "B2", "user": None},
+    {"subtype": "a_subtype_of_next_year", "user": None}, {"subtype": "me_message", "bot_id": "B2"}, {"user": None},
+    {"type": "app_home_opened"},
+    {"type": "reaction_added", "user": None, "item": {"type": "message", "channel": "D1", "ts": ID}, "event_ts": LATER},
+])
+def test_message_without_a_person_is_dropped(fields):
+    assert events.read(payload(**fields)) is None
+
+
+@pytest.mark.parametrize("report", [
+    edited("other words", bot_id="B1"),
+    later("message_deleted", deleted_ts=ID, previous_message={**GONE, "bot_id": "B1"}),
+])
+def test_change_of_our_own_message_is_dropped(report):
+    assert events.read(report) is None
+
+
+@pytest.mark.parametrize("kind", ["channel", "group", "mpim", "app_home", None])
+def test_group_message_is_ignored(kind):
+    assert events.read(payload(channel_type=kind)) is None
+    assert events.read(payload(channel_type=kind, subtype="me_message")) is None
+    if kind:
+        assert events.read(later("message_deleted", deleted_ts=ID, previous_message=GONE, channel_type=kind)) is None
+
+
+def test_slack_connect_user_is_ignored():
+    assert events.read(payload(user_team="T1"))
+    assert events.read(payload(user_team="T2")) is None
+    assert events.read(payload(user_team="T2", subtype="me_message")) is None
+    assert events.read(edited("other words", user_team="T2")) is None
+
+
+@pytest.mark.parametrize("broken", [
+    payload(ts="1766577600.0002"), payload(ts=None), payload(channel=None), payload(subtype="me_message", ts=None),
+    later("message_deleted"), later("message_changed"), reaction(at=None),
+])
+def test_unreadable_event_is_an_error(broken):
+    """The socket then sees a gap, so a later "yes" does not count. The error has no text of the event."""
+    with pytest.raises(ValueError, match="^slack_event_unreadable$"):
+        events.read(broken)
+
+
+async def store(sessions, *payloads) -> list[tuple]:
+    """What is stored after these events: the state, its reason, the kind and whether the text is kept."""
+    for number, each in enumerate(payloads):
+        await events.store(sessions, each, clock=lambda number=number: NOW + timedelta(minutes=2, seconds=number))
+    row = ConversationMessage
+    async with sessions() as db:
+        return [tuple(found) for found in await db.execute(select(
+            row.state, row.state_reason, row.content_kind, row.body).where(row.direction == "in").order_by(row.id))]
+
+
+@pytest.mark.asyncio
+async def test_events_reach_the_queue(sessions):
+    sent = payload(ts=ts(60))
+    assert await store(sessions, sent, sent) == [("waiting", None, "text", WORDS)]
+    gone = later("message_deleted", deleted_ts=ts(60))
+    assert await store(sessions, gone) == [("failed", "deleted", "text", WORDS)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("between", [
+    lambda time: reaction(at=time), lambda time: payload(subtype="me_message", ts=time, event_ts=time),
+    lambda time: payload(subtype="thread_broadcast", ts=time, event_ts=time),
+    lambda time: payload(subtype="a_subtype_of_next_year", ts=ts(5), event_ts=time),
+], ids=["reaction", "me", "broadcast", "unknown"])
+async def test_reaction_between_request_and_yes(sessions, monkeypatch, between):
+    monkeypatch.setattr(channels, "_connected_since", {"slack": lambda: at(-1)})
+    async with sessions.begin() as db:
+        await ask(db)
+    stored = await store(sessions, between(ts(30)), payload(text="yes", ts=ts(60)))
+    assert stored == [("failed", "not_text", "other", None), ("waiting", None, "text", "yes")]
+    async with sessions() as db:
+        row = ConversationMessage
+        yes = await db.scalar(select(row).where(row.body == "yes"))
+        assert await evaluate(db, yes, now=at(130)) == "other_message"
+        assert "Only typed text works" in await db.scalar(select(row.body).where(row.kind == "notice"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", [
+    reaction("C1", ts(30)), reaction(at=ts(30), user="U2"), reaction(at=ts(30), item="file"),
+    payload(channel="D9", ts=ts(30)), payload(user="U2", subtype="me_message", ts=ts(30)),
+], ids=["channel", "other person", "file", "no link", "other sender"])
+async def test_reaction_in_a_channel_is_dropped(sessions, event):
+    assert await store(sessions, event) == []
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_the_commit(sessions, monkeypatch):
+    """The socket stops in the middle of the work. The message is stored, and no lock stays."""
+    entered, go, receive = asyncio.Event(), asyncio.Event(), intake.receive
+
+    async def slow(*args, **kwargs):
+        entered.set()
+        await go.wait()
+        return await receive(*args, **kwargs)
+
+    monkeypatch.setattr(intake, "receive", slow)
+    task = asyncio.create_task(events.store(sessions, payload(ts=ts(60)), clock=lambda: at(120)))
+    await asyncio.wait_for(entered.wait(), 5)
+    task.cancel()
+    go.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    async with sessions.begin() as db:
+        assert await db.scalar(select(ConversationMessage.state)) == "waiting"
+        (await db.get_one(ConversationLink, 1)).receives_unprompted = True
