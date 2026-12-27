@@ -305,9 +305,10 @@ async function peekError(response: Response): Promise<ApiError | null> {
 }
 
 /**
- * How a request with a credential is sent (#2672): to the configured controller only, also after a redirect, which
- * would take the credential headers with it. A controller on the page's own origin may redirect within that origin. One
- * on another origin (VITE_API_URL) may not redirect at all: the browser cannot check where it would go.
+ * How a request with a credential is sent (#2672), in a header or in a sign-in's body: to the configured controller only,
+ * also after a redirect, which would take the credential with it. A controller on the page's own origin may redirect
+ * within that origin. One on another origin (VITE_API_URL) may not redirect at all: the browser cannot check where it
+ * would go.
  */
 export const CONTROLLER_ONLY: Pick<RequestInit, 'mode' | 'redirect'> =
   new URL(API_BASE_URL, window.location.href).origin === window.location.origin ? { mode: 'same-origin' } : { redirect: 'error' }
@@ -417,6 +418,7 @@ export function revokeSession(session: string, signal?: AbortSignal, init?: Requ
     headers: { 'Content-Type': 'application/json', ...credentialHeaders({ kind: 'session', token: session }) },
     signal,
     ...init,
+    ...CONTROLLER_ONLY,
   })
 }
 
@@ -424,6 +426,7 @@ export function revokeSession(session: string, signal?: AbortSignal, init?: Requ
 export function revokeEverywhere(session: string, signal: AbortSignal): Promise<Response> {
   return fetch(`${API_BASE_URL}auth/sign-out-everywhere`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...credentialHeaders({ kind: 'session', token: session }) }, signal,
+    ...CONTROLLER_ONLY,
   })
 }
 
@@ -563,7 +566,7 @@ async function sendAnonymously<T>(endpoint: string, options?: Pick<RequestInit, 
   if (signingOut) throw new SignedOutError()
   assertMaySend()
   const generation = sessionGeneration
-  const response = await fetch(`${API_BASE_URL}${endpoint}`, { ...options, headers: { 'Content-Type': 'application/json' } })
+  const response = await fetch(`${API_BASE_URL}${endpoint}`, { ...options, headers: { 'Content-Type': 'application/json' }, ...CONTROLLER_ONLY })
   if (!response.ok) throw await errorFromResponse(response)
   const answer = await response.json()
   if (!maySend() || (options?.method === 'POST' && generation !== sessionGeneration)) {
