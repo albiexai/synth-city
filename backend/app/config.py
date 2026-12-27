@@ -1,7 +1,8 @@
 """Application configuration using pydantic-settings."""
-from typing import Self
+import os
+from typing import Any, Self
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.agent_config_settings import AgentConfigSettings, load_agent_config_settings
@@ -13,6 +14,8 @@ BUILT_IN_SESSION_LIMITS = {"user_session_max_hours": 168, "user_session_idle_min
 # Settings of an older version that nothing reads now. They stay fields, because an unknown line in .env stops the
 # controller. Each is a string or None, so that any value is accepted. Do not delete one before v4.8.
 RETIRED_SETTINGS = ("signin_required",)
+# These come from backend/.env only. An exported one turns Slack off. See load_settings.
+SLACK_SETTINGS = ("slack_app_token", "slack_bot_token")
 # The modes an admin can allow.
 ALLOWABLE_PERMISSION_MODES = ("unattended", "ask", "full_access")
 
@@ -120,6 +123,11 @@ class Settings(BaseSettings):
     # How a managed Supervisor may ask for permission: a comma-separated list. The first entry is the default.
     supervisor_permission_modes: str = "ask"
 
+    # The two tokens of the Slack app: app-level (xapp-) and bot (xoxb-). Slack is set up only with both.
+    slack_app_token: str = Field(default="", repr=False)
+    slack_bot_token: str = Field(default="", repr=False)
+    _exported_slack_names: tuple[str, ...] = PrivateAttr(default=())
+
     # User session lifetimes
     github_oauth_client_id: str = ""
     github_oauth_client_secret: str = Field(default="", repr=False)
@@ -156,6 +164,11 @@ class Settings(BaseSettings):
     test_instance_root: str = Field(default="", repr=False)
     test_instance_token: str = Field(default="", repr=False)
 
+    @property
+    def exported_slack_names(self) -> tuple[str, ...]:
+        """The Slack variables that load_settings removed from the process environment. Never their values."""
+        return self._exported_slack_names
+
     @field_validator("supervisor_permission_modes")
     @classmethod
     def _only_known_permission_modes(cls, value: str) -> str:
@@ -169,5 +182,25 @@ class Settings(BaseSettings):
         return self
 
 
+def slack_set_up(config: Settings) -> bool:
+    return all(getattr(config, name).strip() for name in SLACK_SETTINGS)
+
+
+def load_settings(**values: Any) -> Settings:
+    """Build the settings of this process. An exported Slack token turns Slack off.
+
+    Every process that the controller starts would inherit it. So it leaves the environment here, before anything
+    else can start a process, and only its name is kept for the installation check.
+    """
+    exported = tuple(sorted(name for name in os.environ if name.lower() in SLACK_SETTINGS))
+    for name in exported:
+        del os.environ[name]
+    loaded = Settings(**values)
+    if exported:
+        loaded.slack_app_token = loaded.slack_bot_token = ""
+        loaded._exported_slack_names = exported
+    return loaded
+
+
 # Global settings instance
-settings = Settings()
+settings = load_settings()

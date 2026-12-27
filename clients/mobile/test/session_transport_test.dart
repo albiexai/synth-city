@@ -40,6 +40,29 @@ Future<Uri> _incompleteResponse(int status, {required bool stall}) async {
 }
 
 void main() {
+  test('only the exact word of the factory gives a session control', () async {
+    for (final (sent, control) in [
+      (true, true),
+      (false, false),
+      (null, null),
+      ('true', null),
+      (1, null),
+    ]) {
+      final base = await _server((request) async {
+        request.response.write(jsonEncode({'supervisor_control': ?sent}));
+      });
+      final client = FactoryClient();
+      addTearDown(client.close);
+      final candidate = PhoneSession(base, _marker);
+      final identity = await client.authMe(candidate);
+      expect(identity.supervisorControl, control, reason: '$sent');
+      final kept = candidate.withControl(identity.supervisorControl);
+      expect(kept.control, control);
+      expect(kept.tokenFor(base), _marker);
+      expect(candidate.control, isNull);
+    }
+  });
+
   test('session binding uses scheme, host and effective port', () {
     final session = PhoneSession(Uri.parse('https://ONE.invalid:443/'), _marker);
     expect(session.tokenFor(Uri.parse('https://one.invalid/x?q=1')), _marker);
