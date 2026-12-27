@@ -339,6 +339,24 @@ def synth_city_reply_to_owner(
     return result
 
 
+@mcp.tool()
+def synth_city_claim_confirmation(request_reference: str) -> dict:
+    """Claim the owner's yes once, right before you act. A refusal means: do not act.
+
+    Only a managed Supervisor can call this, from its own terminal. request_reference is the reference of your
+    confirmation_request. The answer has the exact action and target: do only that, once. A yes can be claimed for 30
+    minutes. If the outcome is unknown, do not act; call again.
+    """
+    if not _actor_mode():
+        return {"ok": False, "error": {"code": "supervisor_session_required"}}
+    result = _synth_city_request("POST", "conversation", f"/confirmations/{quote(request_reference, safe='')}/claim")
+    if result.get("outcome") == "unknown":
+        result["suggestion"] = (
+            "Do not act. Call again: act only if that claim succeeds. If it answers "
+            "conversation_confirmation_claimed, look whether the action happened, then ask your owner again.")
+    return result
+
+
 def _bridge_request(method: str, path: str, **kwargs) -> dict:
     return _synth_city_request(method, "agent-bridge", path, **kwargs)
 

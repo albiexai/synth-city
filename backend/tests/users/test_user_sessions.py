@@ -24,11 +24,10 @@ from app.main import app
 from app.services import user_sessions
 from app.services.github_client import GithubUserProfile, github_client
 from tests.auth_clients import agent, gated_app
-from tests.signin_required import required_signin as required_signin
 from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team, seed_slot, seed_user
 from tests.users.test_users_api import admin_client as admin_client, user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 AUTH = "/api/v1/auth"
 USER_SESSION = "X-Synth-City-User-Session"
 FIXTURE_SECRET = "synthetic-fixture-oauth-secret"
@@ -41,7 +40,6 @@ def signin_config(monkeypatch):
         github_oauth_client_secret=FIXTURE_SECRET,
         synth_city_public_url="https://factory.invalid",
         github_device_flow_enabled=False,
-        signin_required=False,
         operator_token=OPERATOR["X-Synth-City-Operator-Token"],
         user_session_idle_minutes=720,
         user_session_max_hours=168,

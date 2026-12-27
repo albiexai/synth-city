@@ -150,6 +150,23 @@ export const manifest = [
     }
   },
   {
+    "name": "synth_city_claim_confirmation",
+    "description": "Claim the owner's yes once, right before you act. A refusal means: do not act.\n\n    Only a managed Supervisor can call this, from its own terminal. request_reference is the reference of your\n    confirmation_request. The answer has the exact action and target: do only that, once. A yes can be claimed for 30\n    minutes. If the outcome is unknown, do not act; call again.\n    ",
+    "inputSchema": {
+      "properties": {
+        "request_reference": {
+          "title": "Request Reference",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_reference"
+      ],
+      "title": "synth_city_claim_confirmationArguments",
+      "type": "object"
+    }
+  },
+  {
     "name": "synth_city_create_handoff",
     "description": "Hand work over to another Agent Mail participant with a summary, touched files, and next\n    steps. The recipient acknowledges it to accept the handoff.",
     "inputSchema": {

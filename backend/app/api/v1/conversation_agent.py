@@ -1,4 +1,4 @@
-"""What a managed Supervisor sends to its owner's chat, from its own pane (v4.7, #2752)."""
+"""What a managed Supervisor sends to its owner's chat and claims from it, from its own pane (v4.7, #2752, #2754)."""
 from datetime import datetime
 from typing import Annotated, get_args
 
@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.quiet_json import INVALID, read_quiet_json
 from app.database import get_db
 from app.services.conversation import limits
+from app.services.conversation.claims import Claim, ClaimRefused, claim
 from app.services.conversation.replies import Reply, ReplyKind, ReplyRefused, ReplyState, send_reply
 from app.services.supervisor_caller import OTHER_CREDENTIALS, SupervisorCaller, resolve_supervisor_caller
 
@@ -19,12 +20,12 @@ _REPLY_FIELDS = {"body": str, "kind": str, "idempotency_key": str, "reference": 
 _STATUS = {
     INVALID: 400,
     "supervisor_pane_not_bound": 403,
-    "conversation_reference_missing": 404,
+    "conversation_reference_missing": 404, "conversation_confirmation_missing": 404,
     "conversation_reference_required": 422, "conversation_reference_not_allowed": 422,
     "conversation_body_empty": 422, "conversation_body_too_long": 422, "conversation_key_invalid": 422,
     "conversation_action_invalid": 422, "conversation_target_invalid": 422,
     "conversation_unprompted_limit": 429,
-}  # every other ReplyRefused is a 409
+}  # every other ReplyRefused or ClaimRefused is a 409
 
 
 def _no_store(response: Response) -> None:
@@ -63,3 +64,16 @@ async def reply_to_owner(caller: ReplyingSupervisor, request: Request, db: Datab
         code, wait = refusal.code, refusal.retry_after_seconds
         detail = code if wait is None else {"code": code, "retry_after_seconds": wait}
         raise HTTPException(_STATUS.get(code, 409), detail=detail, headers=_NO_STORE) from None
+
+
+@router.post("/confirmations/{reference}/claim")
+async def claim_confirmation(reference: str, caller: ReplyingSupervisor, db: Database) -> Claim:
+    """Take the owner's "yes" once. Every refusal means that the Supervisor must not act."""
+    try:
+        claimed = await claim(db, caller, reference, clock=datetime.utcnow)
+    except ClaimRefused as refusal:
+        code = str(refusal)
+        raise HTTPException(_STATUS.get(code, 409), detail=code, headers=_NO_STORE) from None
+    # Before the answer: the Supervisor must not act on a claim that is not stored.
+    await db.commit()
+    return claimed

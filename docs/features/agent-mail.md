@@ -50,7 +50,7 @@ See [Work](/features/work) and [Teams](/features/agent-teams). Existing install,
 
 Claude Code gets both MCP tools and command hooks:
 
-- The MCP server exposes 57 `synth_city_*` tools covering core messaging (`synth_city_whoami`, `synth_city_list_team`, `synth_city_check_inbox`, `synth_city_send_message`, `synth_city_reply`, `synth_city_ack_message`, `synth_city_request_context`, `synth_city_create_handoff`) as well as plan approvals, continuations, scope amendments, exact-head reviews, effort limits, issue difficulty, team launch planning, bridge image attachments, backlog coordination, campaign design reviews, and a managed Supervisor's messages to its owner's chat (`synth_city_reply_to_owner`). See the [Agent Mail API](/api/agent-mail).
+- The MCP server exposes 58 `synth_city_*` tools covering core messaging (`synth_city_whoami`, `synth_city_list_team`, `synth_city_check_inbox`, `synth_city_send_message`, `synth_city_reply`, `synth_city_ack_message`, `synth_city_request_context`, `synth_city_create_handoff`) as well as plan approvals, continuations, scope amendments, exact-head reviews, effort limits, issue difficulty, team launch planning, bridge image attachments, backlog coordination, campaign design reviews, and a managed Supervisor's messages to its owner's chat and its claim of the owner's "yes" (`synth_city_reply_to_owner`, `synth_city_claim_confirmation`). See the [Agent Mail API](/api/agent-mail).
 - Session and prompt hooks inject state-based mailbox context into the agent conversation.
 - Hook failures are soft, so a Synth City outage should not break an agent session.
 - In team sessions a `PreToolUse` hook also guards edits while unread stop or hold Mail waits (see below).

@@ -21,6 +21,7 @@ from app.models.database import (
 from app.services import factory_audit_service as audit
 from app.services.conversation import signals
 from app.services.conversation.authority import resolve_link
+from app.services.conversation.claims import expire_unclaimed
 from app.services.conversation.confirmations import evaluate
 from app.services.conversation.header import confirmed, not_confirmed, render
 from app.services.conversation.limits import ABANDONED_SWEEP_INTERVAL, DELIVERY_CLEAN_UP, WORKER_TICK
@@ -309,6 +310,7 @@ class ConversationWorker:
 
     async def sweep(self) -> None:
         await self._end_abandoned(self._clock() - ABANDONED_SWEEP_INTERVAL)
+        await expire_unclaimed(self._sessions, clock=self._clock)
 
     async def _end_abandoned(self, before: datetime) -> None:
         """End what is older and not in ``running``. One that fails does not stop the others."""

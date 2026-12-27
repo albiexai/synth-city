@@ -48,7 +48,7 @@ _SUFFIXES = {
     "list_campaign_design_reviews", "record_campaign_design_verdict", "submit_campaign_summary",
     "extend_effort_limit", "render_pull_summary", "publish_pull_summary",
     "leader_cancel_revision", "leader_end_stopped", "leader_finalize_merged", "leader_release_workspace",
-    "reply_to_owner",
+    "reply_to_owner", "claim_confirmation",
 }
 
 
