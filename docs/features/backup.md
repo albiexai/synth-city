@@ -16,6 +16,8 @@ sqlite3 backend/synth_city.db ".backup /path/to/synth_city-$(date +%Y%m%d).db"
 
 The **Backup & Restore** UI page is available for **Claude Code only** (`/harnesses/claude-code/backup`). It creates ZIP archives of Claude Code user and/or project configuration, inspects restore plans and external dependencies, and restores allowlisted Claude configuration files.
 
+These archives are not backups of the Synth City database. A [backup of the database](/guide/upgrades-and-backups) holds Supervisor chat messages of up to 30 days until you delete it.
+
 **Codex CLI** does not have a Backup UI page; redacted Codex exports are **API-only** (`POST /api/v1/backup/create` with `"scope": "codex"`), and automatic restore into `$CODEX_HOME` is always refused.
 
 ## How to Use (Claude Code)

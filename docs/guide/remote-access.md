@@ -140,7 +140,9 @@ The Android app requires v4.6 or later, HTTPS with a valid certificate, GitHub s
 3. Tap **Scan QR code** (or type `https://factory.example-tailnet.ts.net` and tap **Check address**), check the full address on **Add this factory?**, and tap **Add**.
 4. Tap **Sign in**, open `https://github.com/login/device`, enter the code shown on your phone and approve with an admitted GitHub account.
 
-The app keeps one read-only mobile session per factory, encrypted with the Android Keystore on an unlocked Android 9+ device (30 days absolute and 7 days idle by default; configurable with `MOBILE_SESSION_MAX_HOURS` and `MOBILE_SESSION_IDLE_MINUTES`). See [Security model — Managed Supervisors and phone sessions](/guide/security#managed-supervisors-and-phone-sessions) and [Client previews](/features/clients).
+The app keeps one mobile session per factory. It is read-only unless you choose **Allow control** at sign-in, which lets it start, stop, restart and type to your own Supervisor. The session is encrypted with the Android Keystore on an unlocked Android 9+ device (30 days absolute and 7 days idle by default; configurable with `MOBILE_SESSION_MAX_HOURS` and `MOBILE_SESSION_IDLE_MINUTES`). See [Security model — Managed Supervisors and phone sessions](/guide/security#managed-supervisors-and-phone-sessions) and [Client previews](/features/clients).
+
+To write to your Supervisor in Slack from your phone, you need no remote access: the factory connects out to Slack. See [Connect Slack](/guide/connect-slack).
 
 ## What not to do
 

@@ -70,6 +70,7 @@ v4.7 changes what a factory needs. Read this section before you upgrade.
 - **Agent Mail is for team agents only.** An agent registers only from a pane that its team launched, so launch each agent from its team. Outside tools keep their own tokens.
 - **Every person signs in.** On the factory's computer, the first admin signs in with a [link](/guide/users-and-team-directors#from-the-factory-s-own-computer). The link works only on that computer or through an SSH tunnel. For any address other than `localhost`, turn on GitHub sign-in or use a tunnel.
 - **Upgrade `synth` with the factory.**
+- **Chat with a Supervisor is new, and optional.** To use it, see [Connect Slack](/guide/connect-slack). A Supervisor from before the upgrade has no chat until you start it fresh once; the Supervisor page and the chat say so. A conversation that you open again inside the harness may not know the chat rules.
 
 The emergency key (`OPERATOR_TOKEN`) is now optional. The setting `SIGNIN_REQUIRED` does nothing: a line that sets it can stay.
 
@@ -101,7 +102,7 @@ Finish the work before you upgrade. A factory that already has all five v4.6 sig
    - `dependencies before-upgrade` lists what v4.7 will hold. See [Check before upgrading](/guide/dependencies#check-before-upgrading).
    - If you cannot go on, check out your old version again, install it, start it, and end what the check names.
 
-6. Start v4.7 and sign in. Launch each agent again, and check that it has Mail and its team slot. Only then enable the repositories and autonomy, and put the labels back.
+6. Start v4.7 and sign in. Launch each agent again, and check that it has Mail and its team slot. Start each Supervisor fresh. Only then enable the repositories and autonomy, and put the labels back.
 
 An upgrade in the same folder needs no new installation of the harness hooks. After a move to another folder, install them again.
 
@@ -179,7 +180,7 @@ Startup schema migrations are forward-only; Synth City does not downgrade a migr
 ::: warning From v4.7 to v4.6.1
 Use [Going back from v4.7 to v4.6.1](#going-back-from-v4-7-to-v4-6-1), which keeps your data. v4.6.1 ignores "blocked by" links and starts every ready issue. If you restore a backup instead, it brings back its own pause setting: if dispatch was not paused when you took it, v4.6.1 starts work at once.
 
-With a restored backup too, first close every way in from outside. Without all five sign-in settings, v4.6.1 runs without sign-in, for example when the emergency key was removed under v4.7. Open the network again only after the check in step 7 of that section.
+With a restored backup too, first close every way in from outside. Without all five sign-in settings, v4.6.1 runs without sign-in, for example when the emergency key was removed under v4.7. Open the network again only after the check in step 8 of that section.
 :::
 
 1. **Stop Synth City completely** (`./scripts/dev.sh stop` or your service unit).
@@ -214,20 +215,30 @@ Any work items, Agent Mail messages, or audit records written after the backup t
 v4.6 needs five settings for sign-in. Without all five it runs without sign-in, and everyone who reaches it can read everything. So close every way in from outside before you start it, and open it again only after the check.
 :::
 
-This way keeps your database: v4.6.1 starts on the same file that v4.7 used. The [v4.7 upgrade trial](https://github.com/albiexai/synth-city/blob/master/docs/superpowers/specs/2026-12-v47-upgrade-trial.md) tried it.
+This way keeps your database: v4.6.1 starts on the same file that v4.7 used. The [v4.7 upgrade trial](https://github.com/albiexai/synth-city/blob/master/docs/superpowers/specs/2026-12-v47-upgrade-trial.md) tried it, without the chat step (step 4).
 
 1. Finish the work, as in steps 1 to 3 of [the upgrade procedure](#the-upgrade-procedure).
 2. Follow [Check before going back](/guide/dependencies#check-before-going-back) for the items that v4.7 holds. Right before you stop the controller, run the check again, and go on only at exit code 0.
-3. End the access of the first admin:
+3. Check on the **Supervisor** page that every Supervisor is stopped. If you run a chat connector, stop it. Then end the access of the first admin:
 
    ```bash
    bash scripts/synth-city sign-in --end-all
    ```
 
    This does not end the sessions of other people. Then stop v4.7.
-4. Close every way in from outside: the proxy, the tunnel service, and any `--host` option. v4.6 must listen on loopback only.
-5. Put back the `.env` that v4.6 used. v4.6 stops on a setting that it does not know, so remove every name that v4.7 added, such as `SIGNIN_REQUIRED`. Give `MAIL_CAPABILITY_TOKENS_REQUIRED` a value that v4.6 can read.
-6. Install v4.6.1 and start it on the same database. Do not restore the backup.
+4. Close chat. Do this even if you never used it. With v4.7 still installed and the controller stopped, run this as the user of the controller:
+
+   ```bash
+   cd backend && ./venv/bin/python -m app.services.conversation.close_for_downgrade
+   ```
+
+   Go on only when it says `FINISHED`. It ends the chat links, codes, waiting messages and open requests, and moves the Supervisors' conversation folders out of the way of v4.6.
+
+   - `REFUSED` means that nothing was changed. Solve what the message says, and run the command again. If a Supervisor still runs, start v4.7, stop it in the app, and stop the controller first.
+   - `NOT FINISHED` lists what is left to do. Keep the controller stopped, do it, and run the command again. With separate system users it can print `sudo` commands for an administrator, or ask for access to a closed project folder.
+5. Close every way in from outside: the proxy, the tunnel service, and any `--host` option. v4.6 must listen on loopback only.
+6. Put back the `.env` that v4.6 used. v4.6 stops on a setting that it does not know, so remove every name that v4.7 added, such as `SIGNIN_REQUIRED`, `SLACK_APP_TOKEN`, `SLACK_BOT_TOKEN` and `SUPERVISOR_PERMISSION_MODES`. Give `MAIL_CAPABILITY_TOKENS_REQUIRED` a value that v4.6 can read.
+7. Install v4.6.1 and start it on the same database. Do not restore the backup.
 
    ```bash
    git checkout v4.6.1
@@ -235,12 +246,14 @@ This way keeps your database: v4.6.1 starts on the same file that v4.7 used. The
    ./scripts/build.sh   # only if you serve the built frontend
    ```
 
-7. Open the network again only if all of these are true:
+8. Open the network again only if all of these are true:
    - All five settings are present: `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `OPERATOR_TOKEN`, `SYNTH_CITY_PUBLIC_URL` and `MAIL_CAPABILITY_TOKENS_REQUIRED=true`.
    - `/api/v1/auth/status` says `"signin_enabled": true`.
    - A read without a credential answers `401`.
 
    Otherwise v4.6 has sign-in off. Keep it on loopback only.
+
+**When you upgrade to v4.7 again,** link your chats anew and start each Supervisor fresh. The folders that step 4 moved are in `.claude/supervisor-projects-4.7`, in the home of the user that the Supervisors ran as. You do not need them. To move one back, as that user: `mv -n -- ~/.claude/supervisor-projects-4.7/<folder> ~/.claude/projects/`.
 
 ## See also
 
