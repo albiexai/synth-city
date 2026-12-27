@@ -92,7 +92,6 @@ test.describe('a person with the emergency key', () => {
     // The first reads go out without the key and are repeated with it. Let that finish before the page is left.
     await page.waitForLoadState('networkidle')
     await page.goto('/agent-mail/external-actors')
-    await page.getByRole('button', { name: 'Load external actors' }).click()
     const row = page.getByRole('listitem').filter({ has: page.getByRole('heading', { name: displayName }) }).last()
     await row.getByRole('button', { name: `Revoke ${displayName}` }).click()
     const revoked = page.waitForResponse(response =>
@@ -103,6 +102,7 @@ test.describe('a person with the emergency key', () => {
     expect(answer.request().headers()['x-synth-city-operator-token']).toBe(DIRECTOR_KEY)
     expect(answer.request().headers()['x-synth-city-user-session']).toBeUndefined()
     await expect(row.getByText('Revoked', { exact: true })).toBeVisible()
+    await page.waitForLoadState('networkidle')
     await leaves(guard, [])
   })
 
@@ -121,6 +121,7 @@ test.describe('a person with the emergency key', () => {
     await expect(dialog).toBeHidden()
     await submitKeyOnSignIn(page)
     await expect(page.getByRole('tab', { name: 'Team', exact: true })).toBeVisible()
+    await page.waitForLoadState('networkidle')
     await leaves(guard, [])
   })
 })
