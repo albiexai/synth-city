@@ -139,7 +139,7 @@ export function LinkChatDialog({ channels, initialChannel, userId, freshStartAct
           {code && <div className="space-y-3 rounded-md border bg-muted/40 p-4 text-sm">
             <div className="flex flex-wrap items-center gap-3">
               <code className="select-all break-all text-xl font-semibold tracking-wider">{code.text}</code>
-              <Button type="button" size="sm" variant="outline" onClick={copy}>{copied ? <Check /> : <Copy />}{copied ? 'Copied' : 'Copy'}</Button>
+              <Button type="button" size="sm" variant="outline" onClick={copy}>{copied ? <Check className="mr-2 size-4" /> : <Copy className="mr-2 size-4" />}{copied ? 'Copied' : 'Copy'}</Button>
               <span role="timer" className="text-muted-foreground">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')} left</span>
             </div>
             <ol className="list-decimal space-y-1 pl-5">
@@ -153,7 +153,7 @@ export function LinkChatDialog({ channels, initialChannel, userId, freshStartAct
           <p className="font-semibold text-destructive">{refusal.title}</p>
           {refusal.detail && <p>{refusal.detail}</p>}
         </div>}
-        <DialogFooter>
+        <DialogFooter className="gap-2 sm:gap-0">
           <Button type="button" variant="outline" onClick={onClose}>{phase === 'linked' ? 'Done' : 'Cancel'}</Button>
           {(phase === 'before' || phase === 'expired') && <Button type="button" disabled={asking} onClick={() => void showCode()}>
             {phase === 'expired' ? 'Show a new code' : 'Show the code'}
