@@ -333,14 +333,20 @@ async def launch_options(
     )
 
 
-def _mode_options(provider: str, mode: str | None) -> dict[str, Any]:
+def _codex_mail_proof(checkout: str, action: str) -> tuple[str, ...]:
+    script = str(Path(shim_path()).with_name("codex_mail_check.py"))
+    return (sys.executable, "-I", script, checkout, MCP_SERVER_NAME, json.dumps(codex_mail_launch()[1]), action)
+
+
+def _mode_options(provider: str, mode: str | None, directory: str) -> dict[str, Any]:
     """The launch options of a recorded permission mode. `ask` has none."""
     if mode == "full_access":
         return {"skip_permissions" if provider == "claude-code" else "dangerously_bypass_approvals_and_sandbox": True}
     if mode != "unattended":
         return {}
     if provider != "claude-code":
-        return {"unattended": UnattendedLaunch(codex_mail=codex_mail_launch()[0])}
+        proof = _codex_mail_proof(directory, "start")
+        return {"unattended": UnattendedLaunch(codex_mail=codex_mail_launch()[0], codex_proof=proof)}
     mcp_config, hooks = claude_launch_config()
     return {"unattended": UnattendedLaunch(CLAUDE_UNATTENDED_TOOLS, mcp_config, hooks)}
 
@@ -350,11 +356,8 @@ def _prove_codex_mail(checkout: str) -> None:
     options, expected = codex_mail_launch()
     # The launcher adds the last option itself.
     options += ("--config", f"mcp_servers.{MCP_SERVER_NAME}.env_vars={json.dumps(expected['transport']['env_vars'])}")
-    command = shlex.join([
-        sys.executable, "-I", str(Path(shim_path()).with_name("codex_mail_check.py")), checkout, MCP_SERVER_NAME,
-        json.dumps(expected), *options,
-    ])
-    # The Supervisor's tmux server has the user, home and PATH that the launch will have. It returns the exit code.
+    command = shlex.join([*_codex_mail_proof(checkout, "check"), "codex", *options])
+    # Runs with the user and home of the launch. The new pane can have another PATH, so it checks again.
     try:
         result = subprocess.run(
             [*supervisor_tmux_command(), "start-server", ";", "run-shell", command.replace("#", "##")],
@@ -377,7 +380,7 @@ async def _launch_options(db: AsyncSession, record: SupervisorSession, directory
         aws_region=configured.get("aws_region"),
         aws_profile=configured.get("aws_profile"),
         bedrock_model=configured.get("bedrock_model") if not record.model and not configured.get("model") else None,
-        **_mode_options(record.provider, record.permission_mode),
+        **_mode_options(record.provider, record.permission_mode, directory),
     )
 
 

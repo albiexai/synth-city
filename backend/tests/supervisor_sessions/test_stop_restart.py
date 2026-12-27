@@ -318,6 +318,8 @@ async def test_verified_resume_reaches_real_launcher_with_exact_argv(env, monkey
 @pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
 async def test_resume_keeps_the_mode_options(env, monkeypatch, provider, mode):
     command, session_id = await _resumed_command(env, monkeypatch, provider, mode)
+    if (provider, mode) == ("codex-cli", "unattended"):
+        proof, command = command[:7], command[7:]
     first = get_provider(provider).build_spawn_command(env.spawner.calls[0][1])
     if provider == "claude-code":
         # The first launch names a new session; a resume names the same one. Everything after it is equal.
@@ -330,7 +332,40 @@ async def test_resume_keeps_the_mode_options(env, monkeypatch, provider, mode):
         # Each start is checked in the checkout, with options that its real command has too.
         assert env.mail_check.call_count == 2
         checked = shlex.split(env.mail_check.call_args.args[0][-1])
-        assert checked[3] == str(env.path) and len(checked[6:]) == 10 and set(checked[6:]) <= set(command)
+        assert checked[3] == str(env.path) and len(checked[8:]) == 10 and set(checked[8:]) <= set(command)
+        assert (checked[:8], proof[6]) == ([*proof[:6], "check", "codex"], "start")
+
+
+@pytest.mark.parametrize("start, answer", [(a, b) for a in ("launch", "resume") for b in ("same", "other")])
+async def test_pane_runs_only_the_codex_that_it_checked(env, monkeypatch, tmp_path, start, answer):
+    # The tmux server and the new pane can have different PATH values, with a different Codex in each.
+    command, _ = await _resumed_command(env, monkeypatch, "codex-cli", "unattended")
+    if start == "launch":
+        spawn.spawn_session("codex-cli", env.spawner.calls[0][1], session_name="synth-supervisor-1-2", supervisor=True,
+                            extra_env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": "2"})
+        command = shlex.split(spawn.subprocess.run.call_args.args[0][-1])
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".codex/config.toml").write_text(f'[projects."{env.path}"]\ntrust_level = "trusted"\n')
+    for name, entry in (("server", command[5]), ("pane", command[5] if answer == "same" else "{}")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "answer").write_text(entry)
+        codex = tmp_path / name / "codex"
+        codex.write_text(f'''#!/bin/sh
+case " $* " in *" mcp get "*) exec cat "{codex.parent}/answer";; esac
+{{ echo "$$ $0 $PWD"; printf '%s\\n' "$@"; env | grep LC_; grep SigIgn /proc/self/status; }} > "{tmp_path}/ran"
+''')
+        codex.chmod(0o755)
+
+    def run(argv, folder):
+        path = {"HOME": str(tmp_path), "PATH": f"{tmp_path / folder}:/usr/bin:/bin"}
+        process = subprocess.Popen(argv, env=path, cwd="/", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return process.communicate(timeout=30)[0], process.returncode, process.pid
+
+    assert run([*command[:6], "check", *command[7:]], "server")[:2] == (b"", 10)
+    output, code, pid = run(command, "pane")
+    assert (output, code) == (b"", 0 if answer == "same" else 1)
+    ran = [f"{pid} {tmp_path}/pane/codex {env.path}", *command[8:], "SigIgn:\t0000000000000000"]
+    assert [file.read_text().splitlines() for file in tmp_path.glob("ran")] == ([ran] if answer == "same" else [])
 
 
 @pytest.mark.parametrize("mode,session_id,use_last", [
