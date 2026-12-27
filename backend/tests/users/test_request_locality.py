@@ -14,6 +14,7 @@ from app.services.agent_mail_service import agent_mail_service
 from app.services.request_locality import is_local_request
 from app.services.supervisor_sessions import service as supervisor_sessions
 from tests import auth_clients as callers
+from tests.signin_required import required_signin as required_signin
 from tests.supervisor_sessions.test_launch import env as env
 from tests.test_auth_clients import SLOT_ID, TEAM_ID, TEAMS
 from tests.test_auth_clients import session_maker as session_maker
@@ -165,8 +166,8 @@ async def test_refused_request_does_not_keep_a_local_session_alive(refusal, sess
 
 
 @pytest.mark.asyncio
-async def test_local_session_can_launch_a_supervisor_and_provision_mail(env, signin_config, monkeypatch):  # noqa: F811
-    signin_config.signin_required = True
+@pytest.mark.usefixtures("required_signin")
+async def test_local_session_can_launch_a_supervisor_and_provision_mail(env, monkeypatch):  # noqa: F811
     monkeypatch.setattr(supervisor_sessions, "launch", partial(supervisor_sessions.launch, spawner=env.spawner))
     with callers.gated_app(env.sessions) as app:
         async with env.sessions() as db, callers.local_person(app, db, "member", directs=1) as person:
