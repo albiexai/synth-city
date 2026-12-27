@@ -19,12 +19,10 @@ for (const width of [1440, 390]) {
     test(`@active Supervisor terminal at ${width}px in ${theme}`, async ({ page }, testInfo) => {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 960 })
       await useTheme(page, theme)
-      await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-terminal-fixture-session'))
       let state = 'running'
       let waiting = false
       let busy = false
       let socket: WebSocketRoute | undefined
-      await page.route('**/api/v1/auth/status', (route) => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
       await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
         user_id: 1, github_login: 'fixture-director', display_name: 'Fixture Director', role: 'member',
         is_bootstrap: false, credential: 'session', directed_preset_ids: [5],
@@ -108,7 +106,6 @@ for (const width of [1440, 390]) {
     test(`@active Supervisor screenshots and admin ownership at ${width}px in ${theme}`, async ({ page }, testInfo) => {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 960 })
       await useTheme(page, theme)
-      await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-s6d-browser-session'))
       const ownerSession = { ...supervisor, state: 'running' }
       const otherSession = { ...ownerSession, id: 22, owner_user_id: 2, preset_id: 6, my_role: 'watch' }
       const attachment = { id: 8, original_filename: 'release-board.png' }
@@ -118,8 +115,6 @@ for (const width of [1440, 390]) {
       let assigned = false
       const ticketPurposes: (string | null)[] = []
 
-      await page.route('**/api/v1/auth/status', (route) =>
-        route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
       await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
         user_id: 1, github_login: 'fixture-director', display_name: 'Mina Patel', role: admin ? 'admin' : 'member',
         is_bootstrap: false, credential: 'session', directed_preset_ids: [5],

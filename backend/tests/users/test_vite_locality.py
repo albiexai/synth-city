@@ -128,10 +128,11 @@ async def test_local_terminal_works_only_from_this_computer(address, added, sess
 
 @pytest.mark.parametrize("address", [elsewhere])
 async def test_a_github_session_and_the_key_work_from_another_computer(address, session_maker, tmp_path):  # noqa: F811
+    """With sign-in required, the mark refuses a local session only."""
     async with signed_in_admin(session_maker, "github") as (app, person), emergency_key(app) as key, \
             behind_vite(app, address, tmp_path) as vite:
-        for headers in (person.headers, key.headers):
+        for headers, credential in ((person.headers, "session"), (key.headers, "emergency_key")):
             async with httpx.AsyncClient(base_url=f"http://{address}:{vite.port}", headers=headers) as browser:
                 answer = await browser.get(f"{settings.api_v1_prefix}/auth/me")
-            assert (answer.status_code, answer.json()["role"]) == (200, "admin")
+            assert (answer.status_code, answer.json()["role"], answer.json()["credential"]) == (200, "admin", credential)
     assert vite.marks == [[b"1"]] * 2

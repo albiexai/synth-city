@@ -1,6 +1,7 @@
 import type { Page } from '@playwright/test'
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
+import { watchEarlyReads } from '../support/person'
 
 // IH-4a: the Installation page does not scroll sideways at 390 px, and its text meets AA contrast in both
 // themes, on the Checks tab and on the Settings in force tab. The reads are served in the browser, with long
@@ -220,23 +221,11 @@ for (const theme of ['light', 'dark'] as Theme[]) {
 
 // #2229 (IH-4b-4): a one-click fix previews first, in a dialog that fits 390 px. With sign-in on, a signed-in admin
 // can run fixes without an operator key, and a signed-in member sees one line instead of the page (H8).
-const person = (role: 'admin' | 'member') => ({
-  id: 31, user_id: 31, github_login: `fixture-${role}`, github_user_id: 71, display_name: `Fixture ${role}`, role,
-  github_avatar_url: null, is_bootstrap: false, directed_preset_ids: [], last_signed_in_at: null, credential: 'session',
-})
-
-async function signIn(page: Page, role: 'admin' | 'member'): Promise<void> {
-  await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-installation-fixture-session'))
-  await page.route('**/api/v1/auth/status', route => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
-  await page.route('**/api/v1/auth/me', route => route.fulfill({ json: person(role) }))
-}
-
 const ACTION_TEXT = 'Re-evaluate activation readiness for the repository scope with the longest name in this factory'
 
 for (const theme of ['light', 'dark'] as Theme[]) {
   test(`@active the fix preview dialog fits 390 px and meets AA contrast in the ${theme} theme`, async ({ page }) => {
     await useTheme(page, theme)
-    await signIn(page, 'admin')
     const withAction = { ...checks(), operator_key_configured: false }
     withAction.results.push({
       id: 'scope.readiness', subject: 'scope:7', area: 'scope', severity: 'recommended', state: 'warn', summary: 'Readiness is out of date',
@@ -262,14 +251,16 @@ for (const theme of ['light', 'dark'] as Theme[]) {
   })
 }
 
-test('@active a signed-in member sees that only admins can view the installation, and the page reads nothing', async ({ page }) => {
-  await signIn(page, 'member')
-  const reads: string[] = []
-  await page.route('**/api/v1/installation/**', route => { reads.push(route.request().url()); return route.fulfill({ status: 403, json: { detail: { code: 'admin_required' } } }) })
-  await page.goto('/installation')
-  await expect(page.getByRole('status').filter({ hasText: 'Only admins can view the installation.' })).toBeVisible()
-  await expect(page.getByRole('tablist', { name: 'Installation sections' })).toHaveCount(0)
-  expect(reads).toEqual([])
+test.describe('as a member', () => {
+  test.use({ person: 'member' })
+  test('@active a signed-in member sees that only admins can view the installation, and the page reads nothing', async ({ page }) => {
+    const reads: string[] = []
+    await page.route('**/api/v1/installation/**', route => { reads.push(route.request().url()); return route.fulfill({ status: 403, json: { detail: { code: 'admin_required' } } }) })
+    await page.goto('/installation')
+    await expect(page.getByRole('status').filter({ hasText: 'Only admins can view the installation.' })).toBeVisible()
+    await expect(page.getByRole('tablist', { name: 'Installation sections' })).toHaveCount(0)
+    expect(reads).toEqual([])
+  })
 })
 
 // #2129: the Connect a phone card. Only an admin session asks for the code, because the browser sends no Director key on
@@ -283,7 +274,6 @@ const PHONE = {
 for (const theme of ['light', 'dark'] as Theme[]) {
   test(`@active an admin session sees the Connect a phone card on the Settings in force tab at 390 px in the ${theme} theme`, async ({ page }) => {
     await useTheme(page, theme)
-    await signIn(page, 'admin')
     await serve(page)
     await page.route('**/api/v1/installation/connect-phone', route => route.fulfill({ json: PHONE }))
     await page.goto('/installation?tab=settings')
@@ -298,15 +288,23 @@ for (const theme of ['light', 'dark'] as Theme[]) {
   })
 }
 
-test('@active the Settings in force tab asks for no code with sign-in off, also after a click from the Checks tab', async ({ page }) => {
-  const asked: string[] = []
-  page.on('request', request => { if (request.url().includes('/installation/connect-phone')) asked.push(request.url()) })
-  await serve(page)
-  await page.goto('/installation?tab=settings')
-  await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
-  await expect(page.getByRole('region', { name: 'Connect a phone' })).toHaveCount(0)
-  await page.getByRole('tab', { name: 'Checks' }).click()
-  await page.getByRole('tab', { name: 'Settings in force' }).click()
-  await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
-  expect(asked).toEqual([])
+test.describe('with the emergency key', () => {
+  test.use({ person: 'key' })
+
+  test('@active the Settings in force tab asks for no code with the emergency key, also after a click from the Checks tab', async ({ page, guard }) => {
+    const leaves = watchEarlyReads(page)
+    const asked: string[] = []
+    page.on('request', request => { if (request.url().includes('/installation/connect-phone')) asked.push(request.url()) })
+    await serve(page)
+    await page.goto('/installation?tab=settings')
+    await expect(page.getByRole('group', { name: 'Using the emergency key' })).toBeVisible()
+    await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Connect a phone' })).toHaveCount(0)
+    await page.getByRole('tab', { name: 'Checks' }).click()
+    await page.getByRole('tab', { name: 'Settings in force' }).click()
+    await expect(page.getByText('installation_check_interval_seconds')).toBeVisible()
+    expect(asked).toEqual([])
+    await page.waitForLoadState('networkidle')
+    await leaves(guard, [])
+  })
 })
