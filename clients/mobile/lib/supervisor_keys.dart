@@ -49,40 +49,33 @@ class SupervisorControls extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Leave room for the terminal, also with the phone's keyboard open.
-    final room =
-        MediaQuery.sizeOf(context).height -
-        MediaQuery.viewInsetsOf(context).bottom;
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: room * 0.5),
-      child: SingleChildScrollView(
-        reverse: true,
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (message case final message?)
-              Semantics(liveRegion: true, child: Text(message)),
-            if (onType case final type?)
-              TextButton.icon(
-                onPressed: type,
-                icon: const Icon(Icons.keyboard_outlined),
-                label: const Text('Type'),
-              ),
-            if (onSignIn case final signIn?)
-              TextButton.icon(
-                onPressed: () {
-                  Navigator.of(context).pop();
-                  signIn();
-                },
-                icon: const Icon(Icons.login),
-                label: const Text('Sign in again to control it'),
-              ),
-            if (onSend case final send?) _TypingBar(send),
-            if (onStop case final stop?)
-              TextButton(onPressed: stop, child: const Text('Stop typing')),
-          ],
-        ),
+    return SingleChildScrollView(
+      reverse: true,
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (message case final message?)
+            Semantics(liveRegion: true, child: Text(message)),
+          if (onType case final type?)
+            TextButton.icon(
+              onPressed: type,
+              icon: const Icon(Icons.keyboard_outlined),
+              label: const Text('Type'),
+            ),
+          if (onSignIn case final signIn?)
+            TextButton.icon(
+              onPressed: () {
+                Navigator.of(context).pop();
+                signIn();
+              },
+              icon: const Icon(Icons.login),
+              label: const Text('Sign in again to control it'),
+            ),
+          if (onSend case final send?) _TypingBar(send),
+          if (onStop case final stop?)
+            TextButton(onPressed: stop, child: const Text('Stop typing')),
+        ],
       ),
     );
   }

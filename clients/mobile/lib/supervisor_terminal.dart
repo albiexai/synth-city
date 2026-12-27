@@ -272,7 +272,8 @@ final class _SupervisorConnection with WidgetsBindingObserver {
     _granted = false;
     if (purpose == SupervisorPurpose.type) {
       WidgetsBinding.instance.removeObserver(this);
-      // The controller gives the pane back at once, also before its grant.
+      // The controller gives the pane back when it reads this, also before its
+      // grant. While a chat message holds the pane, that takes up to 12 seconds.
       final socket = _socket;
       if (socket?.readyState == WebSocket.open) _mode(socket!, true);
     }

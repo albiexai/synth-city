@@ -385,7 +385,11 @@ class _TerminalScreenState extends State<TerminalScreen>
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                 child: Text(message),
               ),
-            Expanded(
+            _OutputArea(
+              // Only a feed that is open can take a request to type.
+              controls: _feed == null
+                  ? null
+                  : widget.desk?.controls(fullscreen: fullscreen),
               child: terminal == null
                   ? ColoredBox(color: _paneTheme.background)
                   : Semantics(
@@ -424,16 +428,36 @@ class _TerminalScreenState extends State<TerminalScreen>
                       ),
                     ),
             ),
-            // Only a feed that is open can take a request to type.
-            if (_feed != null)
-              if (widget.desk?.controls(fullscreen: fullscreen)
-                  case final controls?)
-                controls,
           ],
         ),
       ),
     );
   }
+}
+
+/// The output, with the controls of a desk below it. The controls get at most
+/// 60% of this space, so that they fit also above the phone's keyboard.
+class _OutputArea extends StatelessWidget {
+  const _OutputArea({required this.child, required this.controls});
+  final Widget child;
+  final Widget? controls;
+
+  @override
+  Widget build(BuildContext context) => Expanded(
+    child: LayoutBuilder(
+      builder: (context, box) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(child: child),
+          if (controls case final controls?)
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: box.maxHeight * 0.6),
+              child: controls,
+            ),
+        ],
+      ),
+    ),
+  );
 }
 
 // Android's first-use immersive prompt can take focus. Clear the stream on
