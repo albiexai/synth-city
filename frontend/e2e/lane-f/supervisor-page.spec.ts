@@ -5,7 +5,7 @@ import type { SupervisorSession } from '../../src/features/supervisor/types'
 // runs, Supervisor is not in the navigation, and the route says why. The page fits a phone, with no sideways scroll.
 // The signed-in launch journey uses synthetic responses and never starts a real Supervisor.
 
-test.use({ viewport: { width: 390, height: 844 } })
+test.use({ viewport: { width: 390, height: 844 }, person: 'member' })
 
 test('@active with sign-in off, Supervisor is not in the navigation and its route says it needs sign-in', async ({ page }) => {
   await page.goto('/supervisor')
@@ -18,8 +18,6 @@ test('@active with sign-in off, Supervisor is not in the navigation and its rout
 
 test('@active Supervisor launch shows the selected team and harness model choices', async ({ page, guard }) => {
   guard.expectStatus('POST', /\/api\/v1\/supervisor-sessions$/, 409)
-  await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-launch-fixture-session'))
-  await page.route('**/api/v1/auth/status', (route) => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
   await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
     user_id: 1, github_login: 'fixture-director', display_name: 'Fixture Director', role: 'member',
     is_bootstrap: false, credential: 'session', directed_preset_ids: [5, 6],
@@ -72,8 +70,6 @@ test('@active a stopped Supervisor can launch with another compatible model', as
     end_reason: 'stopped', my_role: 'type', state: 'stopped',
   }
   let rows = [previous]
-  await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-relaunch-fixture-session'))
-  await page.route('**/api/v1/auth/status', (route) => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
   await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
     user_id: 1, github_login: 'fixture-director', display_name: 'Fixture Director', role: 'member',
     is_bootstrap: false, credential: 'session', directed_preset_ids: [5, 6],

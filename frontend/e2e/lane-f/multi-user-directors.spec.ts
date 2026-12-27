@@ -53,7 +53,7 @@ function startSignInInstance(root: string) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('SYNTH_CITY_')))
   const child = spawn('bash', [path.join(repoRoot, 'scripts/e2e-instance.sh')], {
     env: { ...env, E2E_PORT: process.env.E2E_ISOLATION_PORT, E2E_ROOT: root,
-      E2E_SIGNIN: '1', E2E_SKIP_BUILD: '1', E2E_NO_TMUX: '1' },
+      E2E_SIGNIN: '1', E2E_SIGNIN_REQUIRED: '1', E2E_SKIP_BUILD: '1', E2E_NO_TMUX: '1' },
     stdio: ['ignore', 'ignore', 'inherit'],
   })
   return child
@@ -98,12 +98,13 @@ async function signIn(page: Page, account: typeof admin) {
 }
 
 async function signOut(page: Page) {
-  const button = page.getByRole('button', { name: 'Sign out', exact: true })
+  const button = page.getByRole('button', { name: 'Sign out options' })
   await expect(button).toBeVisible()
   // Hovering over Sonner notifications pauses their dismissal timer.
   await page.mouse.move(0, 0)
   await expect(page.locator('[data-sonner-toast][data-type="success"]:visible')).toHaveCount(0)
   await button.click()
+  await page.getByRole('menuitem', { name: 'Sign out', exact: true }).click()
   await expect(page).toHaveURL(/\/sign-in$/)
 }
 
@@ -224,7 +225,7 @@ for (const width of [1440, 390]) {
     test.describe('isolated sign-in at ' + width + 'px in ' + theme, () => {
       let instance: ChildProcess | undefined
       let directory = ''
-      test.use({ baseURL: signInOrigin, viewport })
+      test.use({ baseURL: signInOrigin, viewport, person: 'nobody' })
 
       test.beforeAll(async () => {
         test.setTimeout(120_000)

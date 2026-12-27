@@ -220,23 +220,11 @@ for (const theme of ['light', 'dark'] as Theme[]) {
 
 // #2229 (IH-4b-4): a one-click fix previews first, in a dialog that fits 390 px. With sign-in on, a signed-in admin
 // can run fixes without an operator key, and a signed-in member sees one line instead of the page (H8).
-const person = (role: 'admin' | 'member') => ({
-  id: 31, user_id: 31, github_login: `fixture-${role}`, github_user_id: 71, display_name: `Fixture ${role}`, role,
-  github_avatar_url: null, is_bootstrap: false, directed_preset_ids: [], last_signed_in_at: null, credential: 'session',
-})
-
-async function signIn(page: Page, role: 'admin' | 'member'): Promise<void> {
-  await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-installation-fixture-session'))
-  await page.route('**/api/v1/auth/status', route => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
-  await page.route('**/api/v1/auth/me', route => route.fulfill({ json: person(role) }))
-}
-
 const ACTION_TEXT = 'Re-evaluate activation readiness for the repository scope with the longest name in this factory'
 
 for (const theme of ['light', 'dark'] as Theme[]) {
   test(`@active the fix preview dialog fits 390 px and meets AA contrast in the ${theme} theme`, async ({ page }) => {
     await useTheme(page, theme)
-    await signIn(page, 'admin')
     const withAction = { ...checks(), operator_key_configured: false }
     withAction.results.push({
       id: 'scope.readiness', subject: 'scope:7', area: 'scope', severity: 'recommended', state: 'warn', summary: 'Readiness is out of date',
@@ -262,14 +250,16 @@ for (const theme of ['light', 'dark'] as Theme[]) {
   })
 }
 
-test('@active a signed-in member sees that only admins can view the installation, and the page reads nothing', async ({ page }) => {
-  await signIn(page, 'member')
-  const reads: string[] = []
-  await page.route('**/api/v1/installation/**', route => { reads.push(route.request().url()); return route.fulfill({ status: 403, json: { detail: { code: 'admin_required' } } }) })
-  await page.goto('/installation')
-  await expect(page.getByRole('status').filter({ hasText: 'Only admins can view the installation.' })).toBeVisible()
-  await expect(page.getByRole('tablist', { name: 'Installation sections' })).toHaveCount(0)
-  expect(reads).toEqual([])
+test.describe('as a member', () => {
+  test.use({ person: 'member' })
+  test('@active a signed-in member sees that only admins can view the installation, and the page reads nothing', async ({ page }) => {
+    const reads: string[] = []
+    await page.route('**/api/v1/installation/**', route => { reads.push(route.request().url()); return route.fulfill({ status: 403, json: { detail: { code: 'admin_required' } } }) })
+    await page.goto('/installation')
+    await expect(page.getByRole('status').filter({ hasText: 'Only admins can view the installation.' })).toBeVisible()
+    await expect(page.getByRole('tablist', { name: 'Installation sections' })).toHaveCount(0)
+    expect(reads).toEqual([])
+  })
 })
 
 // #2129: the Connect a phone card. Only an admin session asks for the code, because the browser sends no Director key on
@@ -283,7 +273,6 @@ const PHONE = {
 for (const theme of ['light', 'dark'] as Theme[]) {
   test(`@active an admin session sees the Connect a phone card on the Settings in force tab at 390 px in the ${theme} theme`, async ({ page }) => {
     await useTheme(page, theme)
-    await signIn(page, 'admin')
     await serve(page)
     await page.route('**/api/v1/installation/connect-phone', route => route.fulfill({ json: PHONE }))
     await page.goto('/installation?tab=settings')
