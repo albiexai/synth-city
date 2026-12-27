@@ -12,6 +12,7 @@ const POLL_INTERVAL_MS = 30_000
 const INTERVALS = 2
 const STEP_MS = 5_000
 const STEP_PAUSE_MS = 200
+const ANSWER_TIMEOUT_MS = 10_000
 
 const cases = [
   { route: '/work/999999', api: /\/api\/v1\/factory\/work-items\/999999$/, status: 404 },
@@ -22,12 +23,13 @@ const cases = [
 /**
  * Run the page's timers through complete polling intervals, a margin each. The clock moves in small steps, with a
  * real pause after each: a poll sets its next timer only when its answer arrives, so one long jump would fire
- * a single poll.
+ * a single poll. `settle` runs after each step, before the clock moves again.
  */
-async function runIntervals(page: import('@playwright/test').Page, count: number) {
+async function runIntervals(page: import('@playwright/test').Page, count: number, settle = async () => {}) {
   for (let elapsed = 0; elapsed < count * (POLL_INTERVAL_MS + 1_000); elapsed += STEP_MS) {
     await page.clock.runFor(STEP_MS)
     await page.waitForTimeout(STEP_PAUSE_MS)
+    await settle()
   }
   await page.waitForLoadState('networkidle')
 }
@@ -52,13 +54,25 @@ for (const { route, api, status } of cases) {
 test('@active the same clock makes a healthy list page poll twice, so the window can see a repeat', async ({ page }) => {
   const reads: string[] = []
   const api = /\/api\/v1\/factory\/work-items(\?|$)/
-  page.on('request', request => { if (request.method() === 'GET' && api.test(request.url())) reads.push(request.url()) })
+  const inFlight = new Set<import('@playwright/test').Request>()
+  page.on('request', request => {
+    if (request.method() !== 'GET' || !api.test(request.url())) return
+    reads.push(request.url())
+    inFlight.add(request)
+  })
+  page.on('requestfinished', request => inFlight.delete(request))
+  page.on('requestfailed', request => inFlight.delete(request))
+  // #3295: a poll sets its next timer when its answer arrives, so the clock moves only when no Work list read is in
+  // flight. A late answer would push the next poll out of the window.
+  const noReadInFlight = () => expect.poll(() => inFlight.size, { message: 'a Work list read is still in flight', timeout: ANSWER_TIMEOUT_MS }).toBe(0)
   await page.clock.install()
+  const firstAnswer = page.waitForResponse(r => r.request().method() === 'GET' && api.test(r.url()) && r.ok(), { timeout: ANSWER_TIMEOUT_MS })
   await page.goto('/work')
   await expect(page.getByRole('heading', { name: 'Work', exact: true })).toBeVisible()
+  await firstAnswer
   await page.waitForLoadState('networkidle')
   const first = reads.length
   expect(first).toBeGreaterThanOrEqual(1)
-  await runIntervals(page, INTERVALS)
+  await runIntervals(page, INTERVALS, noReadInFlight)
   expect(reads.length - first, `two background polls of the Work list`).toBeGreaterThanOrEqual(2)
 })
