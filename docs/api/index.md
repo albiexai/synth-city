@@ -27,7 +27,7 @@ Authentication is endpoint-specific. Every API route needs a credential, except 
 
 A request without a credential gets `401 signin_required`. The [API authority inventory](/api/v4.5-authority) lists the rule for each route. An action eligibility observation in a read response never authenticates its viewer.
 
-1. **Public:** `GET /health`, `GET /api/v1/auth/status` the entry points of sign-in and the MCP OAuth callback need no credential. Native hooks and Agent Mail registration have no user credential either; they check the agent's pane.
+1. **Public:** `GET /health`, `GET /api/v1/auth/status`, the entry points of sign-in and the MCP OAuth callback need no credential. Native hooks and Agent Mail registration have no user credential either; they check the agent's pane.
 2. **User:** any signed-in user. Most reads are here. Shared Factory reads keep a short cache for each kind of caller and support `ETag` / `If-None-Match` (`304 Not Modified`).
 3. **Admin:** a signed-in admin or the emergency key.
 4. **Team Director:** a Director assigned to the target team, or the emergency key. Some routes need the exact confirmation text in `"confirm"` and otherwise return `400 director_confirmation_required`.
