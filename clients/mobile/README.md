@@ -41,7 +41,11 @@ Starting it can change which Supervisor a team has. Everything else stays read-o
 
 Control needs Synth City 4.7 or later. An older factory gives a read-only session.
 A read-only session on a 4.7 factory shows **Sign in again to control it** on a team’s Supervisor card.
+A sign-in from before 4.7 stays read-only until you sign in again.
 The phone keeps the old session if you go back or the new sign-in fails.
+
+The app has no chat. To write to your Supervisor from the phone, use [Slack](../../docs/features/supervisor-chat.md).
+Chat does not start a stopped Supervisor. You can start it here.
 
 Polling pauses while GitHub is in front. If you close the app, start again.
 The app checks the factory identity before saving the session. If the identity differs, check the address with your administrator.

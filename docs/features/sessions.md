@@ -6,6 +6,8 @@ Browse Claude Code conversation transcripts with full message details and tool u
 
 The Session Transcripts page displays conversation history from Claude Code sessions stored as JSONL files. You can filter by project and browse conversations with paginated message views.
 
+The page leaves out the conversations of Supervisors that the factory started, also for admins. See [Who can read a conversation](/features/supervisor-chat#who-can-read-a-conversation).
+
 ## How to Use
 
 ### Browsing Sessions

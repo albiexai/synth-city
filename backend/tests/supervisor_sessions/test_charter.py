@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.config import settings
+from app.config import ALLOWABLE_PERMISSION_MODES, settings
 from app.models.database import AgentTeamSlot, ConversationConfirmation, ConversationMessage, SupervisorSession
 from app.services import agent_mail_install_service as mail_install
 from app.services.agent_team_service import agent_team_service
@@ -97,6 +97,21 @@ async def test_guide_and_charter_have_the_same_list():
     assert [int(line.split(".")[0]) for line in actions] == list(range(1, 11))
     guide = (ROOT / "docs/guide/supervisor-guide.md").read_text()
     assert _reserved(guide[guide.index("### Reserved actions"):])[:10] == actions
+
+
+async def test_limits_table_covers_every_mode_and_harness():
+    labels = {"unattended": "Work without asking", "ask": "Ask in the terminal", "full_access": "Full access"}
+    names = {"claude-code": "Claude Code", "codex-cli": "Codex CLI"}
+    # frontend/tests/docs-links.test.ts checks that the web page's link finds this heading.
+    guide = (ROOT / "docs/guide/supervisor-guide.md").read_text()
+    section = guide.split("\n## Permission limits\n", 1)[1].split("\n## ")[0]
+    header, _, *rows = [[cell.strip() for cell in line.strip("|").split("|")]
+                        for line in section.splitlines() if line.startswith("|")]
+    columns = set(header[1:])
+    for mode in ALLOWABLE_PERMISSION_MODES:
+        for harness in HARNESSES:
+            assert {labels[mode], f"{labels[mode]}, {names[harness]}"} & columns, (mode, harness)
+    assert rows and all(len(row) == len(header) and all(row) for row in rows)
 
 
 async def test_mode_text_for_each_mode_and_harness():

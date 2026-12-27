@@ -29,7 +29,9 @@ Chat needs both the tools and the charter. The session answer of the API has `ch
 | Resume of a conversation | The current tools | The conversation keeps the charter that it was started with, in Claude Code and in Codex. So a conversation from before v4.7 has no charter and gets no chat. |
 | A Supervisor that keeps running through an upgrade | The tools from its start | The charter from its start. |
 
-So after an upgrade, start a Supervisor fresh when it needs new tools and chat.
+So after an upgrade, start a Supervisor fresh when it needs new tools and chat. Until then the Supervisor page and the chat say so. A conversation from before v4.7 that you open again inside the harness may not know the chat rules.
+
+The owner's side is described in [Chat with your Supervisor](/features/supervisor-chat) and [Connect Slack](/guide/connect-slack).
 
 ### Reserved actions
 
@@ -47,6 +49,33 @@ Before one of these actions, the Supervisor sends its owner a `confirmation_requ
 10. Spend money.
 
 Items 4 to 7 are for a Director or an admin. A "yes" does not let a Supervisor use their routes: it does the part that it may do, or hands the step to its owner. A confirmation never replaces a check of the factory. The list is a rule for the Supervisor, not a barrier: the factory cannot stop it from using GitHub directly.
+
+## Permission limits
+
+You choose the permission mode when you start a Supervisor. An admin lists the allowed modes in [`SUPERVISOR_PERMISSION_MODES`](/reference/environment-variables); the first one is the default. The default list is `unattended,ask`.
+
+| | Work without asking, Claude Code | Work without asking, Codex CLI | Ask in the terminal | Full access |
+|---|---|---|---|---|
+| Mail and chat | yes | yes | yes, may ask | yes |
+| GitHub through `gh` | issues, pull requests, runs, releases; not `gh api` | yes | asks | yes |
+| Commit, tag, push | yes | no commit; hands code to a builder | asks | yes |
+| The factory's script | yes | yes | asks | yes |
+| Files | edits its checkout; reads what the agents' user can read | the same | asks | everything the agents' user can |
+| Network | only through allowed commands | open | asks | open |
+| Other commands | refused, without a question | run inside Codex's sandbox | asks | yes |
+| Your own settings, plugins, skills, other MCP servers | not loaded; the organisation's managed settings still are | loaded; your command rules (`.rules`) and MCP servers can go beyond the sandbox | loaded | loaded |
+| Is it a security barrier? | **no**: an allowed `git` or `gh` command can start other programs | for shell commands, with the exceptions above | no, you decide each time | no |
+| For more | choose "Ask in the terminal" | choose "Ask in the terminal" | an admin lists `full_access` | — |
+
+In **Ask in the terminal**, chat messages wait while the Supervisor is at a prompt, so you must open the terminal to answer.
+
+With **Claude Code** in **Work without asking**, a sign-in or model provider that is set up only in your own `settings.json` does not work. Set it in the factory's platform options, or use **Ask in the terminal**.
+
+With **Codex CLI** in **Work without asking**:
+
+- Codex can also write in the temporary folders (`/tmp`, `$TMPDIR`). It refuses `git commit`.
+- The launch is refused when your Codex settings, or the repository's, change the factory's Mail server.
+- Codex must trust the Supervisor's checkout. A factory with the [trust helper](/reference/environment-variables) does this itself. Without it, the first launch is refused with `The factory could not confirm its Mail server in Codex`. Start the Supervisor once in **Ask in the terminal**, accept the trust question in its terminal, stop it, and start it again.
 
 ## Safety rules
 
@@ -260,6 +289,8 @@ These routes need a signed-in person, or the emergency key in the header `x-synt
 - **Finalize a merged item** that did not settle. It needs an admin: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/finalize-merged`. Send `{"dry_run": true}` first. A real call sends the returned `expected_context_sha256`, an `operation_id` and a `reason` of up to 240 characters.
 - **End a stopped item**. It needs a Director of the team, or an admin: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/end-stopped`. Send `operation_id`, `expected_dispatch_generation` (64 hex characters, or null), `expected_scope_revision` (the item's `active_scope_revision`), `reason`, and an outcome. Use `deferred` with `target_milestone`, or `superseded` with `superseding_pr_number`. The PR must differ from the item's own PR.
 - **Free a stale workspace**. It needs a Director of the team: `POST /api/v1/agent-teams/github-scopes/SCOPE/workspaces/WORKSPACE/force-release`. The call measures the dirty paths and the unpushed commits and releases the lease in one step, so the answer comes too late to save work. Before the call, inspect the exact lease and its workspace for dirty paths and unpushed commits, with the authorized identity. Preserve unpublished work, or record an explicit decision to discard it. Use the call only when the owner has stopped. Then send `force: true`, the lease's `expected_leased_at` and a `reason`, and read `unpushed_commits` and `discarded_paths` in the answer to confirm what was lost.
+
+If the factory answers `The old Supervisor may still run`, see [Recover a stale Supervisor process](/guide/troubleshooting#stale-supervisor-process).
 
 ## Gaps found in the product
 

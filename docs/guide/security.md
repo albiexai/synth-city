@@ -106,6 +106,18 @@ Reads are not affected.
 - **Fenced legacy paths.** The Agent Bridge routes below refuse a managed Supervisor's pane, also for the emergency key, with `403 supervisor_pane_fenced` or WebSocket close 4403.
 - **Phone sessions.** A mobile session is read-only by default: GET, HEAD and `POST /api/v1/auth/sign-out`, a legacy terminal ticket only with `purpose=readonly`, and a Supervisor terminal ticket only with `purpose=watch`. If the user agrees to it at sign-in, the session may also start a Supervisor, and stop, restart and type to the user's own Supervisor. Such a request must carry the phone session as its only credential. A phone that signed in without this stays read-only until the user signs in again. These limits never grant access by themselves: each read and each terminal still needs the user's normal authorization for that resource. A mobile session lasts `MOBILE_SESSION_MAX_HOURS` (default 30 days) with a `MOBILE_SESSION_IDLE_MINUTES` idle limit (default seven days). Signing out or removing the user revokes it.
 
+## Chat with a Supervisor
+
+A linked chat is an authority of its own: a chat message has no user session. See [Chat with your Supervisor](/features/supervisor-chat).
+
+- **Linking.** The signed-in web app shows a code that works once, for 10 minutes, with a limited number of attempts. Senders who are not linked get no reply.
+- **Each delivery checks the link again:** it is not removed, its user still exists and owns the Supervisor, the Supervisor still serves a team that the user directs, and the terminal is the recorded one.
+- **A link does not expire.** Signing out everywhere does not remove it. The owner or an admin removes it on the Supervisor page, and removing the user removes it too.
+- **A typed yes is a rule, not a barrier.** The factory refuses its own Director-only actions, but it cannot stop a Supervisor from using GitHub directly, and anyone with the owner's unlocked phone can send a yes.
+- **Chat text is untrusted input.** It gives the Supervisor no authority that it does not already have.
+- **Slack tokens** stay in `backend/.env` (mode `600`). The factory takes an exported token out of its settings and turns Slack off.
+- **Message text** is kept for 30 days and is never written to logs, the audit trail or Mail. It also exists in [places that this limit does not reach](/features/supervisor-chat#who-can-read-a-conversation).
+
 ## Live terminals and attachments (Agent Bridge)
 
 - **Single-use 30-second tokens:** `GET /api/v1/agent-bridge/token?target=...&purpose=...` issues a 30-second, single-use grant bound to one `(target, purpose)` pair (`readonly`, `interactive`, or `attachment`) with `Cache-Control: no-store`.
