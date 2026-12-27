@@ -22,8 +22,8 @@ BORDER = 4
 
 
 async def connect_phone_payload(db: AsyncSession) -> str | None:
-    """The text for the phone, or None unless sign-in is on, the device flow is on and the URL is HTTPS."""
-    if not user_sessions.device_flow_enabled():  # true only with GitHub sign-in available and the device flow on
+    """The text for the phone, or None unless GitHub sign-in and its device flow are available and the URL is HTTPS."""
+    if not user_sessions.device_flow_enabled():
         return None
     url = public_https_url(user_sessions.settings.synth_city_public_url)
     if url is None:

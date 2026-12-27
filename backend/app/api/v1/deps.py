@@ -18,7 +18,7 @@ from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot
 from app.services.agent_mail_service import agent_mail_service
 from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
 from app.services.team_targets import team_for_route
-from app.services.user_sessions import USER_SESSION_HEADER, required_signin
+from app.services.user_sessions import USER_SESSION_HEADER
 from app.utils import peer_process
 from app.utils.path_utils import resolve_scope_user, set_scope_home, _scope_home
 
@@ -57,12 +57,12 @@ def resolve_request_pane(
 
 
 def _lost_its_slot(session: MailAgentSession) -> bool:
-    """With sign-in required, Mail is for agents of a team: a session needs a team and a slot (#2641)."""
-    return required_signin() and (session.team_preset_id is None or session.team_slot_id is None)
+    """Mail is for agents of a team: a session needs a team and a slot (#2641)."""
+    return session.team_preset_id is None or session.team_slot_id is None
 
 
 def require_current_mail_session(session: MailAgentSession) -> None:
-    """Reject ended sessions, role-bearing sessions whose pane is stale and, with sign-in required, sessions without a
+    """Reject ended sessions, role-bearing sessions whose pane is stale and sessions without a
     slot. It has no database: ``mail_session`` also compares the session with the binding of its pane."""
     if session.closed_at is not None:
         raise HTTPException(status_code=401, detail="session_token_closed")
@@ -117,7 +117,7 @@ async def mail_session(
     session = await _session_for_capability(db, x_synth_city_session_token)
     if session is not None:
         require_current_mail_session(session)
-        if required_signin() and not await _pane_is_bound_to_its_slot(db, session):
+        if not await _pane_is_bound_to_its_slot(db, session):
             raise HTTPException(status_code=401, detail="session_token_stale")
         return session
     raise HTTPException(status_code=401, detail="session_token_invalid")

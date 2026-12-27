@@ -13,7 +13,7 @@ from app.services.github_device_signin import (
     DeviceProgress, SigninStartLimiter, check_device_start_rate_limit, poll_device_signin, start_device_signin,
 )
 from app.services.github_signin import SigninError
-from app.services.user_sessions import DeviceClient, device_flow_enabled, required_signin
+from app.services.user_sessions import DeviceClient, device_flow_enabled
 
 _NO_STORE = {"Cache-Control": "no-store"}
 _DEVICE_START_MAX_BYTES = 1024
@@ -32,8 +32,8 @@ _poll_limiter = SigninStartLimiter(per_minute=30, per_hour=600)
 
 
 def _refuse_remember(payload) -> None:
-    """Only a browser session can be remembered. With the switch off, the field is ignored as in v4.6."""
-    if required_signin() and isinstance(payload, dict) and "remember" in payload:
+    """Only a browser session can be remembered."""
+    if isinstance(payload, dict) and "remember" in payload:
         raise HTTPException(422, detail="remember_browser_only", headers=_NO_STORE)
 
 

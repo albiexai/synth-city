@@ -40,7 +40,6 @@ from app.services.dependency_projection import Reader, reader_for
 from app.services.principal import Principal
 from app.services.retro_bottleneck_service import CampaignBottleneckResponse
 from app.services.shared_read_cache import shared_read_cache
-from app.services.user_sessions import required_signin
 from app.utils.repo_utils import is_primary_github_checkout
 
 
@@ -739,7 +738,7 @@ async def list_factory_audit_events(
             event_kind=row.event_kind, source=row.source, record_kind=row.record_kind,
             fact_source=row.fact_source, fact_time=row.fact_time,
             actor_kind=row.actor_kind, actor_reference=row.actor_reference,
-            actor_credential=row.actor_credential if required_signin() else None,
+            actor_credential=row.actor_credential,
             team_preset_id=row.team_preset_id, team_slot_id=row.team_slot_id,
             scope_id=row.scope_id, item_id=row.item_id, revision_id=row.revision_id,
             request_id=row.request_id,

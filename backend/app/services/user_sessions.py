@@ -35,16 +35,6 @@ class ResolvedSession:
     supervisor_control: bool
 
 
-def required_signin() -> bool:
-    """Do the v4.7 rules apply? Always. SI-D8 deletes this function."""
-    return True
-
-
-def signin_enabled() -> bool:
-    """Must a person sign in? Always. SI-D8 deletes this function."""
-    return True
-
-
 def unusable_github_settings(config: Settings | None = None) -> tuple[str, ...]:
     """The settings that keep GitHub sign-in off."""
     if config is None:
@@ -75,7 +65,7 @@ def _utc_now() -> datetime:
 def browser_session_limits(remembered: bool, method: SignInMethod) -> tuple[int, int | None]:
     """The longest life in hours, and the idle limit in minutes or None. A set limit also shortens a remembered session."""
     max_hours, idle_minutes = settings.user_session_max_hours, settings.user_session_idle_minutes
-    if remembered and required_signin():
+    if remembered:
         own_hours = _REMEMBERED_HOURS[method]
         return own_hours if max_hours is None else min(own_hours, max_hours), idle_minutes
     return (
@@ -114,7 +104,6 @@ async def create_session(
     *, method: SignInMethod = "github", remember: bool = False, supervisor_control: bool = False,
 ) -> str:
     """Create the row and return the newly generated token once."""
-    remember = remember and required_signin()
     if remember and client != "browser":
         raise ValueError("Only a browser session can be remembered")
     if supervisor_control and client != "mobile":
@@ -153,7 +142,7 @@ async def resolve_session_identity(
         return None
     if now.tzinfo is not None:
         now = now.astimezone(timezone.utc).replace(tzinfo=None)
-    methods: tuple[SignInMethod, ...] = ("github", "local") if required_signin() else ("github",)
+    methods: tuple[SignInMethod, ...] = ("github", "local")
     method_of = {_token_digest(token, method): method for method in methods}
     statement = (
         select(FactoryUser, UserSession.id, UserSession.token_sha256, UserSession.supervisor_control, *SESSION_END_COLUMNS)

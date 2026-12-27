@@ -105,7 +105,7 @@ async def _first_admin(url: str | URL) -> int:
         async with engine.connect() as connection:
             if engine.dialect.name != "sqlite":
                 await connection.execute(text("SET TRANSACTION READ ONLY"))
-            await connection.execute(text("SELECT sign_in_method, remembered FROM user_sessions LIMIT 1"))
+            await connection.execute(text("SELECT sign_in_method, remembered, supervisor_control FROM user_sessions LIMIT 1"))
             await connection.execute(text("SELECT handle_sha256, flow FROM signin_attempts LIMIT 1"))
             user_id = await connection.scalar(text(
                 "SELECT id FROM factory_users "

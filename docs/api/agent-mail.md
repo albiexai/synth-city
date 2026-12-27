@@ -4,15 +4,19 @@ Durable local mailbox coordination in Albiex Synth City for all registered harne
 
 ## Authentication
 
-With sign-in off, the Director key (`X-Synth-City-Operator-Token`) satisfies Admin, Team Director and Settings authority, and reads need no credential unless this page says otherwise. With sign-in on, see the [v4.5 API authority inventory](/api/v4.5-authority).
+Admin and Settings authority mean a signed-in admin or the emergency key (`X-Synth-City-Operator-Token`). Team Director means a Director of the target team or the emergency key. See the [v4.5 API authority inventory](/api/v4.5-authority).
 
-- **Mode discovery:** `GET /api/v1/agent-mail/authentication-status` returns `{"director_key_configured": bool}`. With sign-in off, it needs no credential. With sign-in on, it needs a signed-in user or an eligible agent.
-- **Read routes (`mail_read_session`):** `GET /team`, `GET /messages`, and `GET /messages/{message_id}/thread` accept `X-Synth-City-Session-Token` or `X-Synth-City-Operator-Token`. When `OPERATOR_TOKEN` is configured and `mail_capability_tokens_required=true`, unauthenticated requests fail with `401`. With sign-in on, a signed-in user can also read them (User or eligible agent).
+- **Key status:** `GET /api/v1/agent-mail/authentication-status` returns `{"director_key_configured": bool}` to a signed-in user or an eligible agent.
+- **Read routes (`mail_read_session`):** a signed-in user and the emergency key read all Mail with `GET /team`, `GET /messages` and `GET /messages/{message_id}/thread`. An agent reads its own threads with `X-Synth-City-Session-Token`. External actors and Supervisors use `/external/agent-mail` instead. A request without a credential gets `401 signin_required`, also when no key is configured.
 - **Member session writes (`require_mail_session`):** `POST /messages`, `/supervisor/messages`, `/preflight-request`, `/approval-requests`, `/decisions`, `/effort-extensions`, `/continuation-decisions`, `/required-check-watch`, `PUT /work-items/{work_item_id}/difficulty`, `POST /messages/{message_id}/read`, `POST /messages/{message_id}/ack`, and `GET /agent/inbox` require `X-Synth-City-Session-Token` (and derive the caller's member identity from that session).
-- **Director key when configured (`require_mail_director`):** `PATCH /members/{member_id}`, `POST /install/*/apply`, `POST /install/*/uninstall`, and local actor registration through `POST /external/agent-mail/actors` require `X-Synth-City-Operator-Token` whenever `OPERATOR_TOKEN` is configured in `backend/.env`. These are Settings authority routes: with sign-in on, a signed-in admin or the emergency key satisfies the member and install routes. For actor creation, see **External actors** below.
-- **Install reads (`require_mail_install_operator`):** `GET /install/status` and `GET /install/snippets` require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured and `mail_capability_tokens_required=true` (or whenever an operator header is supplied). These are Admin reads: with sign-in on, a signed-in admin can read them without the key.
-- **Strict Operator token (`require_operator`):** `POST /broadcasts`, `PATCH /sessions/{session_id}/wake-participation`, `GET /wake-attempts`, `POST /sessions/retire-dead-pane`, and `GET /external/agent-mail/actors` strictly require `X-Synth-City-Operator-Token` (`503 operator_token_unconfigured` if unset; `401` if missing/invalid). These are Admin routes: with sign-in on, a signed-in admin or the emergency key satisfies them.
-- **External actors:** `POST /external/agent-mail/actors` has two branches. **Self-provisioning:** with sign-in on, a request authenticated by a user session provisions that user's own browser tab actor; the server handles it before the loopback check. A valid emergency key takes precedence over a user session, so a request that carries both is authenticated by the key and takes the local branch. **Local registration:** any other request must come from a loopback client and needs Settings authority (the operator key when one is configured; with sign-in on, the emergency key). Rotating an existing `actor_key` on this branch also requires the operator key and a direct access path. `POST /actors/{id}/{revoke|rotate|restore}` require Admin authority (the Director key with sign-in off; a signed-in admin or the emergency key with sign-in on) through a direct access path. Operational `/external/agent-mail/*` routes require `Authorization: Bearer <token>`.
+- **Settings writes:** `PATCH /members/{member_id}`, `POST /install/*/apply` and `POST /install/*/uninstall` need Settings authority.
+- **Install reads (`require_mail_install_operator`):** `GET /install/status` and `GET /install/snippets` are Admin reads.
+- **Admin routes:** `POST /broadcasts`, `PATCH /sessions/{session_id}/wake-participation`, `GET /wake-attempts`, `POST /sessions/retire-dead-pane`, and `GET /external/agent-mail/actors`.
+- **External actors:** `POST /external/agent-mail/actors` has three uses:
+  - **A browser tab.** A signed-in user gets an actor for the tab. The server handles this before the loopback check.
+  - **An outside tool, by a signed-in user.** The same request with `"register_external": true` registers a tool that belongs to this user. It must come from the factory's own computer (`403 local_request_required`), and the user must be an admin. Any other value than `true` or `false` returns `422 register_external_must_be_boolean`.
+  - **An outside tool, with the emergency key.** The request must come from a loopback client. An existing `actor_key` gets a new token. If a request carries both a valid key and a user session, the key decides.
+- **External actor credentials:** `POST /external/agent-mail/actors/{actor_id}/{revoke|rotate|restore}` need Admin authority through a direct access path. Operational `/external/agent-mail/*` routes require `Authorization: Bearer <token>`.
 
 ## Team And Messages
 
@@ -95,7 +99,7 @@ X-Synth-City-Operator-Token: <operator token>
 }
 ```
 
-Only Admin authority can request this explicit all-member audience: the Director key with sign-in off, or a signed-in admin or the emergency key with sign-in on. Agent session and external-actor tokens cannot use it.
+Only a signed-in admin or the emergency key can request this explicit all-member audience. Agent session and external-actor tokens cannot use it.
 
 ### List Root Messages
 
@@ -129,7 +133,7 @@ Both endpoints require `X-Synth-City-Session-Token` (`require_mail_session`) and
 POST /api/v1/agent-mail/members/{member_id}/queue-inbox-check
 ```
 
-Requires **either** that member's `X-Synth-City-Session-Token` (normal non-forced wake for that member only; `force: true` returns `403 wake_force_operator_only` and another member returns `403 wake_member_forbidden`) **or** `X-Synth-City-Operator-Token` (required for `force: true` with a `reason`). Sending **both** headers returns `400 wake_principal_ambiguous`; sending neither returns `401 wake_auth_required`. Normal wakes require unread mail or a pending request; delivery targets one currently bound tmux pane or fails closed. No user session path exists for this route: with sign-in on, use the member's Mail session or the emergency key. Recent redacted attempts are available to admins (the Director key, or a signed-in admin with sign-in on) through `GET /api/v1/agent-mail/wake-attempts`.
+Requires **either** that member's `X-Synth-City-Session-Token` (normal non-forced wake for that member only; `force: true` returns `403 wake_force_operator_only` and another member returns `403 wake_member_forbidden`) **or** the user session of a Director of the member's team **or** `X-Synth-City-Operator-Token` (required for `force: true` with a `reason`). Sending a Mail token together with the key returns `400 wake_principal_ambiguous`; sending no credential returns `401 wake_auth_required`. Normal wakes require unread mail or a pending request; delivery targets one currently bound tmux pane or fails closed. Recent redacted attempts are available to admins through `GET /api/v1/agent-mail/wake-attempts`.
 
 ### Set Session Wake Participation
 
@@ -172,7 +176,7 @@ X-Synth-City-Operator-Token: {operator_token}
 }
 ```
 
-Admin-only cleanup endpoint (the Director key with sign-in off) that verifies via `/proc` that the pane process identified by `pane_pid` (positive integer) and `pane_proc_start` (digits-only process start ticks) is confirmed dead (`409 pane_not_confirmed_dead` otherwise), records the pane retirement, and closes any open `MailAgentSession` rows bound to that pane (`mailbox_status="offline"`, `wake_enabled=false`). Returns `{"retired_count": N}`.
+Admin-only cleanup endpoint that verifies via `/proc` that the pane process identified by `pane_pid` (positive integer) and `pane_proc_start` (digits-only process start ticks) is confirmed dead (`409 pane_not_confirmed_dead` otherwise), records the pane retirement, and closes any open `MailAgentSession` rows bound to that pane (`mailbox_status="offline"`, `wake_enabled=false`). Returns `{"retired_count": N}`.
 
 ## Agent-Facing Endpoints
 
@@ -226,7 +230,7 @@ POST /api/v1/agent-mail/install/antigravity/apply
 POST /api/v1/agent-mail/install/antigravity/uninstall
 ```
 
-Install and uninstall endpoints mutate real user configuration and create best-effort backups before changes. Every `POST /install/*/apply` and `/uninstall` endpoint requires `{"confirmed": true}` in the JSON request body (`400` otherwise) and needs Settings authority: with sign-in off, `X-Synth-City-Operator-Token` whenever `OPERATOR_TOKEN` is configured; with sign-in on, a signed-in admin or the emergency key. `GET /install/status` and `GET /install/snippets` are Admin reads: with sign-in off, they require `X-Synth-City-Operator-Token` in strict mode (`require_mail_install_operator`); with sign-in on, they need a signed-in admin or the emergency key.
+Install and uninstall endpoints mutate real user configuration and create best-effort backups before changes. Every `POST /install/*/apply` and `/uninstall` endpoint requires `{"confirmed": true}` in the JSON request body (`400` otherwise) and needs Settings authority. `GET /install/status` and `GET /install/snippets` are Admin reads.
 
 ## External Local Orchestration
 
@@ -256,21 +260,21 @@ PUT  /api/v1/external/agent-mail/work-items/{work_item_id}/difficulty
 POST /api/v1/external/agent-mail/campaign-summaries/{request_id}
 ```
 
-Operator-key actor registration is loopback-only. With sign-in configured, a verified user session can provision its own tab actor through the same endpoint. The server records the user and current admission from the verified session. Repeating a tab key within one admission rotates the existing credential. A different user or a new admission gets a separate actor and separate threads. External send endpoints require the actor's bearer token.
+Actor registration with the emergency key is loopback-only. A verified user session can provision its own tab actor through the same endpoint. The server records the user and current admission from the verified session. Repeating a tab key within one admission rotates the existing credential. A different user or a new admission gets a separate actor and separate threads. External send endpoints require the actor's bearer token.
 
-The external members endpoint returns participants from the teams currently bound to the bearer actor as Supervisor. With sign-in off, an actor that has never been bound as a Supervisor receives the full legacy roster. With sign-in on, or once an actor has been bound, an actor without current team bindings receives an empty list.
+The external members endpoint returns participants from the teams currently bound to the bearer actor as Supervisor. An actor without current team bindings receives an empty list. An outside tool that is no team's Supervisor cannot send Mail either (403 `external_actor_send_forbidden`).
 
 Once the factory records an actor's Supervisor binding, the actor can send messages, context requests, handoffs, replies and broadcasts only within its current bound teams. Removing its last binding ends its ability to send Mail. The upgrade records bindings that are active at migration time. Bindings removed earlier fall outside the backfill.
 
 A repository broadcast is refused in full if any recipient is outside those teams. Team-preset and work-item broadcasts check their target team's binding even with an empty roster. A team-scope refusal returns 403 `supervisor_actor_not_bound` with no recipient details. An unresolvable target found while routing one of these sends returns the same refusal.
 
-With sign-in on, a tab actor follows the current authority of its recorded user. An active admin may send to any team. A member may send to teams where the member currently holds a Director assignment. The next send uses the updated role and assignments. A send outside the current scope returns 403 `external_actor_send_forbidden` with no recipient details. Account removal or bootstrap unclaim retires that admission's browser credentials. The earlier bearer tokens stay invalid after readmission or reclaim. A recorded Supervisor binding continues to limit the actor to its bound teams.
+A tab actor follows the current authority of its recorded user. An active admin may send to any team. A member may send to teams where the member currently holds a Director assignment. The next send uses the updated role and assignments. A send outside the current scope returns 403 `external_actor_send_forbidden` with no recipient details. Account removal or bootstrap unclaim retires that admission's browser credentials. The earlier bearer tokens stay invalid after readmission or reclaim. A recorded Supervisor binding continues to limit the actor to its bound teams.
 
-`GET /api/v1/external/agent-mail/actors` and `POST /api/v1/external/agent-mail/actors/{actor_id}/rotate`, `/revoke` and `/restore` require admin authority (the Director key, or a signed-in admin when sign-in is on). Operational external endpoints require `Authorization: Bearer <token>` and are intended for Albiex Synth City's local trust boundary, not internet-facing automation.
+`GET /api/v1/external/agent-mail/actors` and `POST /api/v1/external/agent-mail/actors/{actor_id}/rotate`, `/revoke` and `/restore` require admin authority. `GET /api/v1/external/agent-mail/actors/unowned-supervisors` lists the Supervisors without an owner, and `PUT /api/v1/external/agent-mail/actors/{actor_id}/owner` with `{"user_id": N}` gives one an owner. Both need admin authority too. Operational external endpoints require `Authorization: Bearer <token>` and are intended for Albiex Synth City's local trust boundary, not internet-facing automation.
 
 The bound Supervisor of a team uses `supervisor-checkin` and `supervisor-inbox`. A check-in has `preset_id`, `next_check_at` (a future time, at most 24 hours ahead) and an optional `note`. It returns the supervisor observation of the team. The inbox returns up to `limit` messages (default 50) for the bound actor, with lease values redacted. Any other actor gets 403 `supervisor_actor_not_bound`. A changed binding returns 409 `supervisor_binding_changed`, and another refused check-in returns 400 with its code. See [Teams](/features/agent-teams) for the binding.
 
-A Supervisor that the factory started answers its owner's chat with the tool `synth_city_reply_to_owner`, which calls `POST /api/v1/conversation/replies`. Only its own terminal can call the route; every other credential gets 403. The arguments are `body`, `kind` (`progress`, `final`, `unprompted` or `confirmation_request`), `idempotency_key`, and `reference`, the message that it answers. `action` and `target` belong to `confirmation_request`, which answers 409 `conversation_confirmation_off` while confirmation by chat is off. The route chooses the chat. The answer has `reply_reference`, `state` (`queued`, `sent` or `failed`), `parts_sent`, `parts_total` and `failure`. The same key with the same arguments never sends twice and reads the state again. With other arguments it is refused with 409 `conversation_key_reused`.
+A Supervisor that the factory started answers its owner's chat with the tool `synth_city_reply_to_owner`, which calls `POST /api/v1/conversation/replies`. Only its own terminal can call the route. Without any credential the answer is 401 `signin_required`. One other credential instead gets 403 `supervisor_session_required`, and a second credential next to the Supervisor's own gets 400 `supervisor_mixed_credentials`. The arguments are `body`, `kind` (`progress`, `final`, `unprompted` or `confirmation_request`), `idempotency_key`, and `reference`, the message that it answers. `action` and `target` belong to `confirmation_request`, which answers 409 `conversation_confirmation_off` while confirmation by chat is off. The route chooses the chat. The answer has `reply_reference`, `state` (`queued`, `sent` or `failed`), `parts_sent`, `parts_total` and `failure`. The same key with the same arguments never sends twice and reads the state again. With other arguments it is refused with 409 `conversation_key_reused`.
 
 Before a Supervisor does what its owner confirmed, it claims the "yes" with the tool `synth_city_claim_confirmation`, which calls `POST /api/v1/conversation/confirmations/{reference}/claim`. The same callers are refused as for a reply. The reference is the one of the `confirmation_request`. The answer has `action`, `target` and `confirmed_at`. A "yes" can be claimed once, within 30 minutes. After that it ends, and the owner is told. Every refusal means that the Supervisor must not act: 404 `conversation_confirmation_missing`, or 409 `conversation_confirmation_open` (no "yes" yet), `conversation_confirmation_claimed`, `conversation_confirmation_cancelled` or `conversation_confirmation_old`. When the outcome of a claim is not known, the Supervisor calls again. If the answer is `conversation_confirmation_claimed`, it looks whether the action happened and asks the owner again.
 
@@ -418,17 +422,17 @@ When the bound Codex owner reports a usage-limit error, the effort monitor suspe
 
 Codex activity is reported as `unknown` with reason `provider_usage_limit` during the block. Automatic wake follow-ups require known idle evidence. Usual wake follow-up rules apply when a later turn completes successfully and supplies that evidence.
 
-Lease-bound owner progress and native contact renewal end all pending observation waits for the item with a `contact_renewed` outcome. An expired wait ends with an `expired` outcome after a new nudge supersedes it or the item leaves the dispatched state. The monitor can still promote a current expired wait once it confirms the observation gap. Only the current unexpired wait and an active operator pause can block a Leader extension on observation grounds. Resuming an active pause requires an admin (the Director key with sign-in off).
+Lease-bound owner progress and native contact renewal end all pending observation waits for the item with a `contact_renewed` outcome. An expired wait ends with an `expired` outcome after a new nudge supersedes it or the item leaves the dispatched state. The monitor can still promote a current expired wait once it confirms the observation gap. Only the current unexpired wait and an active operator pause can block a Leader extension on observation grounds. Resuming an active pause requires an admin.
 
 - `POST /api/v1/agent-mail/effort-extensions` takes a Mail session of the item's current Leader. The body has `work_item_id`, `dispatch_nonce`, `minutes` (a whole number, at most the step cap), `expected_extension_minutes` (the extension total the Leader saw), `reason` and `evidence`. The MCP tool is `synth_city_extend_effort_limit`.
 - A refusal's `detail` is one code: `effort_extension_stale`, `not_item_leader`, `extension_reason_required`, `extension_evidence_required`, `expected_extension_minutes_required`, `effort_limit_not_set`, `extension_exceeds_cap`, `effort_extension_total_changed`, `extension_exceeds_ceiling`, `effort_extension_not_acknowledged`, `effort_extension_paused` or `effort_extension_no_recent_activity`.
 - At approval an estimate over the ceiling is refused with `effort_estimate_exceeds_ceiling`, and an unreadable estimate with `effort_estimate_invalid`.
-- The repository scope setting is `max_item_effort_minutes`, changed with `PATCH /api/v1/agent-teams/github-scopes/{scope_id}` (Team Director: the Director key with sign-in off). It accepts 15 to 1440 and defaults to 120.
+- The repository scope setting is `max_item_effort_minutes`, changed with `PATCH /api/v1/agent-teams/github-scopes/{scope_id}` (Team Director). It accepts 15 to 1440 and defaults to 120.
 
 Repository scope settings control the Leader's extension step. The smaller of `effort_extension_cap_minutes`
 and `effort_extension_cap_percent` of the original limit applies, rounded down to whole minutes. Either bound
 can be set to zero to disable extensions. The scope ceiling still limits the total. Use
-`PATCH /api/v1/agent-teams/github-scopes/{scope_id}` to change a scope setting with Team Director authority (the Director key with sign-in off)
+`PATCH /api/v1/agent-teams/github-scopes/{scope_id}` to change a scope setting with Team Director authority
 and `GET /api/v1/agent-teams/github-scopes/{scope_id}/settings` to read its limits and audit history.
 
 ## Healthy work item scope amendments and submitted review settlement
@@ -471,7 +475,7 @@ for your authenticated role:
 | Role | Endpoint |
 | --- | --- |
 | Current Leader, using the active Mail session | `PUT /api/v1/agent-mail/work-items/{work_item_id}/difficulty` |
-| Team Director (the Director key with sign-in off; an assigned Director or the emergency key with sign-in on), through a direct access path | `PUT /api/v1/agent-teams/github-work-items/{work_item_id}/difficulty` |
+| Team Director, through a direct access path | `PUT /api/v1/agent-teams/github-work-items/{work_item_id}/difficulty` |
 | Team's bound Supervisor, using an external actor bearer token | `PUT /api/v1/external/agent-mail/work-items/{work_item_id}/difficulty` |
 
 The Leader can use `synth_city_set_issue_difficulty(work_item_id, difficulty)`.

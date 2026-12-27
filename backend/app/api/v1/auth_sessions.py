@@ -18,7 +18,7 @@ from app.services.request_locality import is_local_request
 from app.services.team_directors_service import UserPolicyError, list_directed_preset_ids, sign_out_everywhere
 from app.services.user_sessions import (
     USER_SESSION_HEADER, SessionClient, SignInMethod, device_flow_enabled, github_signin_available,
-    resolve_mobile_session_identity, revoke_session, signin_enabled,
+    resolve_mobile_session_identity, revoke_session,
 )
 
 Database = Annotated[AsyncSession, Depends(get_db)]
@@ -48,7 +48,7 @@ class UserIdentity(BaseModel):
 class AuthenticatedFactoryIdentity(UserIdentity):
     instance_id: UUID4
     factory_name: str | None
-    # #2402: signed-in clients compare their version with this one; the public /health omits it with sign-in on.
+    # #2402: signed-in clients compare their version with this one; the public /health omits it.
     controller_version: str
     # Whether this request's own phone session may control its user's Supervisor. False for every other credential.
     supervisor_control: bool
@@ -102,7 +102,7 @@ class SessionRead(BaseModel):
 @router.get("/status")
 async def auth_status(request: Request, db: Database) -> AuthStatus:
     return AuthStatus(
-        signin_enabled=signin_enabled(),
+        signin_enabled=True,
         device_flow_enabled=device_flow_enabled(),
         instance_id=await read_factory_instance_id(db),
         github_signin_available=github_signin_available(),

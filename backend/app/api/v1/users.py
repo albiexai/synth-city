@@ -140,7 +140,8 @@ async def _can_read_last_signin(request: Request, db: AsyncSession) -> bool:
 
 
 async def _lookup_login(db: AsyncSession, login: str, expected_id: int | None = None) -> GithubUserProfile:
-    # The guard can have written the session's last use. Do not hold the writer lock during a request to GitHub.
+    # The check of the emergency key can create the first admin, and only the handler commits that. Do not hold the
+    # writer lock during a request to GitHub.
     await db.commit()
     try:
         return await lookup_github_login(login, expected_id)

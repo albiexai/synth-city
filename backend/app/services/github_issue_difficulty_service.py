@@ -21,7 +21,6 @@ from app.services.github_coordination_service import CoordinationError, github_c
 from app.services.github_dispatch_difficulty import difficulty_from_labels, difficulty_labels, observe_issue_difficulty
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
 from app.services.github_watcher_service import _lock_repository
-from app.services.user_sessions import required_signin
 
 
 _issue_writes: WeakValueDictionary[tuple[str, str, int], asyncio.Lock] = WeakValueDictionary()
@@ -148,7 +147,7 @@ async def set_issue_difficulty(
     session_hash = session.capability_token_hash if session else None
     external_id = external_actor.id if external_actor else None
     external_hash = external_actor.token_hash if external_actor else None
-    credential = ActorCredential.of(external_actor) if external_actor and required_signin() else None
+    credential = ActorCredential.of(external_actor) if external_actor else None
 
     item = await db.get(GithubWorkItem, work_item_id)
     scope = await db.get(TeamGithubScope, item.scope_id) if item else None
