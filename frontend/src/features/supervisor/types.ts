@@ -23,7 +23,25 @@ export interface SupervisorSession {
   /** Hints for the owner. The restart itself checks again and can still refuse. */
   can_restart: boolean
   can_resume: boolean
+  /** It was started with the current chat rules. Without them, chat needs a fresh start. */
+  chat_ready?: boolean
 }
+
+export interface ChatChannel { channel: string; set_up: boolean; connected: boolean }
+/** One linked chat. Its owner's answer also has the chat's id. It is left out here, because no page shows it. */
+export interface ChatLink {
+  id: number
+  channel: string
+  actor_id: number
+  owner_user_id: number
+  linked_at: string
+  receives_unprompted: boolean
+  serves_team: boolean
+}
+export interface ChatCode { code: string; expires_at: string }
+export interface SupervisorChoice { actor_id: number; teams: { id: number; name: string }[] }
+const CHANNEL_LABELS: Record<string, string> = { slack: 'Slack', whatsapp: 'WhatsApp' }
+export const channelLabel = (channel: string) => CHANNEL_LABELS[channel] ?? 'Unknown chat app'
 
 export interface SupervisorSessionDetail extends SupervisorSession {
   waiting_input: { reason: string; since: string } | null
