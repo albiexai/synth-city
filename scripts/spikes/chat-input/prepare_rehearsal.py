@@ -190,7 +190,9 @@ PATHS = {"team_github_scopes": "repo_path", "agent_team_slots": "repo_path", "ma
          "bridge_session_attachments": "storage_path"}
 
 # Every table of the application, with a digest of the names of its columns. A test compares them, so that nobody adds
-# one without a decision here. The copy must have exactly these, and can have the record that an SQLite upgrade makes.
+# one without a decision here. The copy must have exactly these, and can have the ledger that an SQLite upgrade makes.
+LEDGER = "deck_compat_migrations"
+LEDGER_COLUMNS = [("name", "VARCHAR", 0, None, 1), ("applied_at", "DATETIME", 1, None, 0)]
 TABLES = dict(entry.split(":") for entry in """
 agent_pane_bindings:2a1d42af agent_team_launch_items:2cedfd7a agent_team_launches:b2a64b9b agent_team_presets:1818c168
 agent_team_slots:3902274e backups:8b2b8bd8 bridge_session_attachments:da19ed31 campaign_backlog_readings:bcdc5898
@@ -284,13 +286,15 @@ def _open(file: Path, wanted: tuple[int, int]) -> sqlite3.Connection:
 
 
 def _columns(db: sqlite3.Connection) -> dict[str, list[str]]:
-    names = [name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
+    names = [name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
+                                    "AND lower(substr(name, 1, 7)) <> 'sqlite_'")]  # SQLite reserves this beginning
     return {name: [row[1] for row in db.execute(f'PRAGMA table_info("{name}")')] for name in names}
 
 
 def _check_schema(db: sqlite3.Connection) -> None:
-    found = {name: _digest(columns) for name, columns in _columns(db).items()
-             if set(columns) != {"name", "applied_at"}}  # that record: names of migrations, and times
+    found = {name: _digest(columns) for name, columns in _columns(db).items()}
+    if [row[1:] for row in db.execute(f"PRAGMA table_info({LEDGER})")] == LEDGER_COLUMNS:
+        del found[LEDGER]
     if other := sorted(name for name in found.keys() | TABLES.keys() if found.get(name) != TABLES.get(name)):
         raise _Refused(f"The tables are not those of this version: {', '.join(other)}.")
 
