@@ -343,18 +343,9 @@ async def written(tab, *, answered=False):
                 *[await db.scalar(select(func.count()).select_from(table)) for table in (MailMessage, MailReceipt)]]
 
 
-@pytest.mark.parametrize("required", [True, False], ids=["sign-in required", "sign-in not required"])
 @pytest.mark.parametrize("sender, change", [
     ("tab", "revoke"), ("tab", "rotate"), ("tab", "session"), ("tool", "revoke"), ("tool", "rotate")])
-async def test_a_credential_that_ends_in_flight_writes_only_without_required_sign_in(
-    sender, change, required, session_maker, monkeypatch,  # noqa: F811
-):
-    for name, value in {  # with the switch off, v4.6 signs in with these
-        "github_oauth_client_id": "synthetic-client", "github_oauth_client_secret": "synthetic-secret",
-        "operator_token": "synthetic-key", "synth_city_public_url": "https://factory.invalid",
-        "mail_capability_tokens_required": True, "signin_required": required,
-    }.items():
-        monkeypatch.setattr(settings, name, value)
+async def test_a_credential_that_ends_in_flight_writes_nothing(sender, change, session_maker, monkeypatch):  # noqa: F811
     async with open_tab(session_maker, "github") as tab:
         await supervise(tab, tool=sender == "tool")
 
@@ -374,15 +365,11 @@ async def test_a_credential_that_ends_in_flight_writes_only_without_required_sig
             with monkeypatch.context() as patch:
                 patch.setattr(service, "authenticate_actor", ended_after_the_entry_check)
                 response = await write(tab, name)
-            if required:
-                if change == "session" and refusal == SEND_REFUSED:  # the check before the first write
-                    refusal = REFUSALS["check-in"]
-                assert (response.status_code, response.json()) == refusal, name
-                assert await written(tab) == before, name
-            else:
-                assert response.status_code == 200, name  # as in v4.6
-                assert await written(tab) != before, name
-            assert await tab.works(token=old) is (change == "session" and not required), name
+            if change == "session" and refusal == SEND_REFUSED:  # the check before the first write
+                refusal = REFUSALS["check-in"]
+            assert (response.status_code, response.json()) == refusal, name
+            assert await written(tab) == before, name
+            assert await tab.works(token=old) is False, name
             if change == "revoke":
                 await admin("restore")
             elif change == "session":
@@ -463,20 +450,11 @@ async def triage(tab, monkeypatch):
     return remote
 
 
-@pytest.mark.parametrize("change, step, required", [
-    *(("session", step, required) for step in ("entry", "read", "write") for required in (True, False)),
-    ("expiry", "entry", True), ("expiry", "read", True), ("expiry", "write", True),
-    ("revoke", "write", True), ("rotate", "entry", True), ("rotate", "write", True)])
-async def test_a_difficulty_change_stops_when_its_credential_ends(
-    change, step, required, session_maker, monkeypatch,  # noqa: F811
-):
+@pytest.mark.parametrize("change, step", [
+    *((change, step) for change in ("session", "expiry") for step in ("entry", "read", "write")),
+    ("revoke", "write"), ("rotate", "entry"), ("rotate", "write")])
+async def test_a_difficulty_change_stops_when_its_credential_ends(change, step, session_maker, monkeypatch):  # noqa: F811
     """GitHub keeps a label that it already has, so an end during that request makes the result uncertain."""
-    for name, value in {
-        "github_oauth_client_id": "synthetic-client", "github_oauth_client_secret": "synthetic-secret",
-        "operator_token": "synthetic-key", "synth_city_public_url": "https://factory.invalid",
-        "mail_capability_tokens_required": True, "signin_required": required,
-    }.items():
-        monkeypatch.setattr(settings, name, value)
     let_in, lock_actor, lock_repository = (
         service.authenticate_actor, agent_mail_service.lock_actor_credential, difficulty._lock_repository)
     locks = []
@@ -519,10 +497,6 @@ async def test_a_difficulty_change_stops_when_its_credential_ends(
             proof = (await db.get_one(GithubWorkItem, remote.item_id)).issue_difficulty_provenance
             outcomes = (await db.scalars(select(FactoryAuditEvent.action_outcome).where(
                 FactoryAuditEvent.event_kind == "issue_difficulty_changed"))).all()
-    if not required:  # as in v4.6
-        assert (response.status_code, remote.labels, outcomes) == (200, {"difficulty:high"}, ["applied"])
-        assert proof["source"] == "supervisor" and "actor" not in locks
-        return
     if step == "write":
         assert (response.status_code, response.json()) == (502, {"detail": "difficulty_write_uncertain"})
         assert (remote.labels, proof, outcomes) == ({"difficulty:high"}, None, ["uncertain"])

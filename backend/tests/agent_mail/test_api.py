@@ -3575,9 +3575,9 @@ async def request_thread(db):
 
 
 @pytest.mark.invariant
-def test_mail_authentication_defaults_to_strict():
+def test_mail_authentication_is_always_strict():
     assert Settings.model_fields["mail_capability_tokens_required"].default is True
-    assert Settings(mail_capability_tokens_required=False).mail_capability_tokens_required is False
+    assert Settings(mail_capability_tokens_required=False).mail_capability_tokens_required is True
 
 
 @pytest.mark.invariant

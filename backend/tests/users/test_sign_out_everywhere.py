@@ -182,7 +182,7 @@ async def test_route_ends_the_callers_own_access(factory):
             (user_id, "session", "ended_sessions=2"), (user_id, "emergency_key", "ended_sessions=1")]
 
 
-async def test_route_refuses_a_phone_and_the_switch_off(factory, monkeypatch):
+async def test_route_refuses_a_phone(factory):
     user_id = await first_admin(factory)
     session, token = await sign_in(factory, user_id)
     phone, phone_token = await sign_in(factory, user_id, "mobile")
@@ -191,15 +191,6 @@ async def test_route_refuses_a_phone_and_the_switch_off(factory, monkeypatch):
             for refusal in (await mobile.post(EVERYWHERE),
                             await key.post(EVERYWHERE, headers={USER_SESSION_HEADER: phone_token})):
                 assert (refusal.status_code, refusal.json()) == (403, {"detail": "read_only_session"})
-        for name, value in {
-            "signin_required": False, "github_oauth_client_id": "synthetic-client",
-            "github_oauth_client_secret": "synthetic-secret", "operator_token": "synthetic-key",
-            "synth_city_public_url": "https://factory.invalid", "mail_capability_tokens_required": True,
-        }.items():
-            monkeypatch.setattr(settings, name, value)
-        async with person(app, token) as caller, callers.anonymous(app) as nobody:
-            for off in (await caller.post(EVERYWHERE), await nobody.post(EVERYWHERE)):
-                assert answer(off) == (404, {"detail": "signin_not_configured"})
     assert await live_sessions(factory) == {session, phone}
 
 

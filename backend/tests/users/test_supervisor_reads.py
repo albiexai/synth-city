@@ -200,10 +200,10 @@ async def test_only_a_marked_supervisor_read_passes_the_user_only_handlers(signi
     assert await deps.require_mail_session_or_operator(None, None, None, _marked(actor, supervisor_read=True)) is None
     with pytest.raises(HTTPException):
         await deps.require_mail_session_or_operator(None, None, None, _marked(actor, supervisor_read=False))
-    assert await require_agent_or_user(_marked(actor, supervisor_read=True), None, None, None) is actor
+    assert await require_agent_or_user(_marked(actor, supervisor_read=True)) is actor
     for unchecked in (actor, None):
         with pytest.raises(HTTPException, match="signin_required"):
-            await require_agent_or_user(_marked(unchecked, supervisor_read=False), None, None, None)
+            await require_agent_or_user(_marked(unchecked, supervisor_read=False))
 
 
 async def test_terminal_revisions_are_redacted_for_a_supervisor(monkeypatch):

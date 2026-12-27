@@ -50,13 +50,13 @@ def missing_signin_settings(config: Settings | None = None) -> tuple[str, ...]:
 
 
 def required_signin() -> bool:
-    """Do the v4.7 rules apply?"""
-    return settings.signin_required
+    """Do the v4.7 rules apply? Always. SI-D8 deletes this function."""
+    return True
 
 
 def signin_enabled() -> bool:
-    """Must a person sign in?"""
-    return required_signin() or not missing_signin_settings()
+    """Must a person sign in? Always. SI-D8 deletes this function."""
+    return True
 
 
 def unusable_github_settings(config: Settings | None = None) -> tuple[str, ...]:

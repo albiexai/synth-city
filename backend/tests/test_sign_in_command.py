@@ -172,10 +172,12 @@ def printed_code(result):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("extra", "args", "port"), [
     ("", (), str(settings.port)), ("PORT=8123\n", (), "8123"), ("PORT=8123\n", ("--port", "5173"), "5173"),
+    # An old line in .env, and no GitHub setting.
+    ("SIGNIN_REQUIRED=false\n", (), str(settings.port)),
 ])
 async def test_the_printed_code_signs_in_the_first_admin(factory, maker, extra, args, port):
     # DEBUG logs every SQL statement: the code must not be in that log either.
-    factory.configure(f"{ON}DEBUG=true\n{extra}")
+    factory.configure(f"DEBUG=true\n{extra}")
     shown_port, code = printed_code(factory.run(*args))
     assert shown_port == port
     async with maker() as db:
@@ -213,14 +215,11 @@ def test_the_script_lists_the_command(new_factory):
 
 
 @pytest.mark.parametrize("args", [(), ("--end-all",)])
-@pytest.mark.parametrize("case", ["switch off", "another user", "no database", "no table", "no column", "no admin",
+@pytest.mark.parametrize("case", ["another user", "no database", "no table", "no column", "no admin",
                                   "log without its index", "current under the old name"])
 def test_a_refusal_changes_nothing(factory, case, args):
     first, message = None, START_FIRST
-    if case == "switch off":
-        factory.configure("")
-        message = "Required sign-in is off"
-    elif case == "another user":
+    if case == "another user":
         owner = pwd.getpwuid(os.geteuid()).pw_name
         first, message = AS_ANOTHER_USER, f"sudo -u '{owner}' bash scripts/synth-city sign-in"
     elif case == "no database":

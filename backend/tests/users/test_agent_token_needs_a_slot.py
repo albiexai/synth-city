@@ -94,19 +94,6 @@ async def test_a_token_without_a_current_slot_is_refused_and_can_still_close(sta
                 assert _answer(await agent.get(f"{MAIL}/agent/inbox")) == (401, "session_token_closed")
 
 
-@pytest.mark.parametrize("state", STATES)
-async def test_with_the_switch_off_the_same_token_still_works(state, session_maker, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(settings, "signin_required", False)
-    with callers.gated_app(session_maker) as app:
-        async with session_maker() as db:
-            await _add_another_slot(db)
-            mate = await _another_member(db)
-            async with callers.agent(app, db, slot_id=SLOT_ID) as agent:
-                await state(db)
-                await db.commit()
-                assert await _use_mail(agent, mate) == USABLE
-
-
 async def test_two_agents_at_once_keep_their_own_slots(session_maker):  # noqa: F811
     with callers.gated_app(session_maker) as app:
         async with session_maker() as db:
@@ -134,14 +121,11 @@ async def test_a_later_check_in_a_request_refuses_a_session_that_lost_its_team_o
             with pytest.raises(HTTPException) as refused:
                 require_current_mail_session(session)
             assert (refused.value.status_code, refused.value.detail) == STALE
-            if missing == "team_slot_id":
-                monkeypatch.setattr(settings, "signin_required", False)
-                require_current_mail_session(session)
             await db.rollback()
 
 
 @pytest.mark.parametrize("missing", ["team_preset_id", "team_slot_id"])
-async def test_an_audit_event_does_not_name_an_agent_without_a_slot(missing, session_maker, monkeypatch):  # noqa: F811
+async def test_an_audit_event_does_not_name_an_agent_without_a_slot(missing, session_maker):  # noqa: F811
     with callers.gated_app(session_maker) as app:
         async with session_maker() as db, callers.agent(app, db, slot_id=SLOT_ID) as agent:
             async def context():
@@ -153,5 +137,3 @@ async def test_an_audit_event_does_not_name_an_agent_without_a_slot(missing, ses
             await db.execute(update(MailAgentSession).values({missing: None}))
             await db.commit()
             assert await context() == ("api", False, "stale")
-            monkeypatch.setattr(settings, "signin_required", False)
-            assert await context() == ("mail_tool", True, None)

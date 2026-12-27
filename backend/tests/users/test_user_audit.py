@@ -170,7 +170,7 @@ async def test_audit_upgrade_preserves_legacy_actor_and_fact(tmp_path):
 
 
 async def test_a_local_admins_writes_say_local_signin(factory, monkeypatch):
-    """The label is in the event, the audit answer and the removed-users list. With the switch off it is not answered."""
+    """The label is in the event, the audit answer and the removed-users list."""
     admin_id, removed_id = await first_admin(factory), await other_admin(factory)
     async with factory.begin() as db:
         subject = await seed_user(db, "subject")
@@ -195,5 +195,3 @@ async def test_a_local_admins_writes_say_local_signin(factory, monkeypatch):
             assert {row["id"]: row.get("actor_credential") for row in answered if row["event_kind"] == "policy_change"} \
                 == {stored[0].id: "local_signin", stored[1].id: "session"}
             assert ["actor_credential" in row for row in answered if row["event_kind"] == "fixture"] == [False]
-            monkeypatch.setattr(settings, "signin_required", False)
-            assert not any("actor_credential" in row for row in (await key.get(events)).json()["items"])

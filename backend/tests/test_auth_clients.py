@@ -1,5 +1,4 @@
 """#2651 (SI-C0): each caller is who it says, the real app is gated on one database, and the lists are sound."""
-from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -17,7 +16,6 @@ from app.models.schemas import MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
 from app.services.instance_identity import install_factory_instance
 from tests import auth_clients as callers
-from tests.conftest import SIGNIN_OFF_DIR, listed_paths
 
 pytestmark = pytest.mark.invariant
 
@@ -156,10 +154,3 @@ async def test_a_plain_app_with_one_router_lets_nobody_through(session_maker):
         assert (await nobody.post(PROJECTS, json=_project())).status_code == 200
     async with session_maker() as db:
         assert (await db.scalars(select(Project.name))).all() == ["Anonymous project"]
-
-
-def test_every_listed_test_file_exists_and_is_in_one_list():
-    backend = SIGNIN_OFF_DIR.parent.parent
-    listed = Counter(path for one in sorted(SIGNIN_OFF_DIR.glob("*.txt")) for path in listed_paths(one))
-    assert [path for path in listed if not (backend / path).is_file()] == []
-    assert [path for path, count in listed.items() if count > 1] == []

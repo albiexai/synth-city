@@ -34,13 +34,13 @@ def _shown(settings, name):
     return settings_view._render(built_in.get(name) if value is None else value)
 
 
-@pytest.mark.parametrize(("switch", "restart"), [("false", False), ("true", True)])
-def test_unset_session_limits_show_the_built_in_numbers(tmp_path, switch, restart):
-    """The same number in .env changes something only with SIGNIN_REQUIRED on: it then also limits a remembered session."""
+@pytest.mark.parametrize("switch", ["false", "true"])
+def test_unset_session_limits_show_the_built_in_numbers(tmp_path, switch):
+    """The same number in .env changes something: it then also limits a remembered session."""
     dotenv = tmp_path / ".env"
     dotenv.write_text(f"SIGNIN_REQUIRED={switch}\nUSER_SESSION_MAX_HOURS=168\nUSER_SESSION_IDLE_MINUTES=720\n")
     current = Settings(_env_file=None, signin_required=switch == "true")
-    for path, expected in ((tmp_path / "missing.env", (False, None)), (dotenv, (restart, restart))):
+    for path, expected in ((tmp_path / "missing.env", (False, None)), (dotenv, (True, True))):
         rows = _rows(current, {}, path)
         for name, number in (("user_session_max_hours", "168"), ("user_session_idle_minutes", "720")):
             row = rows[name]
@@ -163,10 +163,6 @@ def test_required_sign_in_forces_mail_tokens_without_a_restart(tmp_path, real_st
     row = _rows(Settings(_env_file=dotenv), {}, dotenv)["mail_capability_tokens_required"]
     assert row.is_set and row.forced_by == "SIGNIN_REQUIRED"
     assert not row.restart_needed and not row.pending_change
-    # With the switch off, no row has the new field.
-    dotenv.write_text("MAIL_CAPABILITY_TOKENS_REQUIRED=false\n")
-    rows = _rows(Settings(_env_file=dotenv), {}, dotenv).values()
-    assert not [row.name for row in rows if "forced_by" in row.model_dump()]
 
 
 def test_copy_line_ignores_pending_value_and_round_trips_as_dotenv(tmp_path, monkeypatch, real_startup):
