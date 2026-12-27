@@ -81,8 +81,10 @@ const _refusals = {
 /// The text for a refused launch. A known failed step says more than the
 /// general "did not start".
 String launchRefusalText(String? code, [String? step]) {
+  // As the web page: a known step says more than a code with no words.
   final shown =
-      code == 'supervisor_launch_failed' && _refusals.containsKey(step)
+      (code == 'supervisor_launch_failed' || !_refusals.containsKey(code)) &&
+          _refusals.containsKey(step)
       ? step
       : code;
   if (shown == null) return 'The controller refused the request.';
