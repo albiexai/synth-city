@@ -17,10 +17,9 @@ from app.services.agent_mail_service import agent_mail_service
 from app.utils import peer_process
 from app.utils.peer_process import PeerPane
 from tests.auth_clients import anonymous, gated_app
-from tests.signin_required import required_signin as required_signin
 from tests.users.test_user_sessions import signin_config as signin_config
 
-pytestmark = pytest.mark.usefixtures("required_signin")
+pytestmark = pytest.mark.usefixtures("signin_config")
 
 
 @pytest_asyncio.fixture
