@@ -134,7 +134,7 @@ const supervisorSessionsPath = "/api/v1/supervisor-sessions"
 
 // SupervisorSessions reads the sessions the user may see, each with the user's role.
 // Consoles belong to signed-in users. With no stored session for this origin, or when
-// the controller answers 409 because sign-in is off, there are none and the screen
+// a v4.6 controller answers 409 because sign-in is off, there are none and the screen
 // stays as it is without sign-in.
 func (c *Client) SupervisorSessions(ctx context.Context) ([]SupervisorSession, error) {
 	if _, found, err := c.sessions.Load(c.origin); err != nil || !found {
