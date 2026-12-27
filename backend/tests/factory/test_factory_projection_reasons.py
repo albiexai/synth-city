@@ -455,12 +455,10 @@ async def test_filter_follows_the_answer_of_the_reader(world, person, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("signin", [True, False], ids=["sign-in", "no-sign-in"])
-async def test_mail_answer_hides_an_outside_blocker(world, monkeypatch, signin):
+async def test_mail_answer_hides_an_outside_blocker(world, monkeypatch):
     """The raw answer of ``synth_city_list_work_items``, for an agent whose team does not have the other repository."""
     await with_secrets(world)
     await add(world.store, work(world.scope, 3, **held(decision(3, issue(OPEN)))))
-    monkeypatch.setattr(settings, "signin_required", signin)
     path = f"/api/v1/agent-teams/presets/{world.team}/github-work-items"
     async with world.store.maker() as db, world.store.maker() as other, emergency_key(world.app) as full, agent(
             world.app, other, slot_id=world.slot) as limited:

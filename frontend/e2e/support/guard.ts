@@ -101,7 +101,7 @@ export async function attachGuard(page: Page, guard: Guard): Promise<void> {
 }
 
 export const test = base.extend<{ guard: Guard; person: Person }, { ownInstance: void }>({
-  // Whose credential the page has. The `signed-in` project says 'admin'; a journey can name another person.
+  // Whose credential the page has. playwright.config.ts says 'admin'; a journey can name another person.
   person: ['nobody', { option: true }],
   // Before the first journey of each worker: refuse a server that is not this
   // run's test instance (#590).

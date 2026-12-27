@@ -32,6 +32,19 @@ export async function becomePerson(context: BrowserContext, person: Person, base
   }, { origin: new URL(baseURL).origin, name, value })
 }
 
+/**
+ * Choose Sign out, and wait until the page has loaded again. The address is /sign-in before that load, as soon as the page is
+ * left, so a journey that waits only for the address can start its next step in the middle of the load.
+ */
+export async function signOut(page: Page): Promise<void> {
+  // A notification can cover the button, and hovering over one pauses its dismissal timer.
+  await page.mouse.move(0, 0)
+  await expect(page.locator('[data-sonner-toast]:visible')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Sign out options' }).click()
+  await Promise.all([page.waitForEvent('load'), page.getByRole('menuitem', { name: 'Sign out', exact: true }).click()])
+  await expect(page).toHaveURL(/\/sign-in$/)
+}
+
 const KEY = 'x-synth-city-operator-token'
 
 /**
