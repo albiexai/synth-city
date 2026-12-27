@@ -104,8 +104,8 @@ class Settings(BaseSettings):
     mail_capability_tokens_required: bool = True
     operator_token: str = Field(default="", repr=False)
 
-    # v4.7: every person signs in. Off by default, and temporary: a later v4.7 item makes it permanent.
-    signin_required: bool = False
+    # v4.7: every person signs in. A value set here is ignored: loading the settings always turns it on.
+    signin_required: bool = True
 
     # User session lifetimes
     github_oauth_client_id: str = ""
@@ -144,9 +144,9 @@ class Settings(BaseSettings):
     test_instance_token: str = Field(default="", repr=False)
 
     @model_validator(mode="after")
-    def _required_sign_in_needs_mail_tokens(self) -> Self:
-        if self.signin_required:
-            self.mail_capability_tokens_required = True
+    def _sign_in_and_mail_tokens_are_always_required(self) -> Self:
+        self.signin_required = True
+        self.mail_capability_tokens_required = True
         return self
 
 

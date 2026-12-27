@@ -81,26 +81,26 @@ These four process-local controls govern the shared cached Factory read projecti
 
 | Variable | Type | Default | Notes |
 |---|---|---|---|
-| `OPERATOR_TOKEN` | `str` | `""` | Shared host Director key sent in `X-Synth-City-Operator-Token`; hidden from `repr`. Empty disables optional settings-write/file-read gates and causes strict `require_operator` routes to fail closed with `503 operator_token_unconfigured`. With sign-in on, this key is the emergency key and acts as the bootstrap admin. Sign-in requires it |
-| `MAIL_CAPABILITY_TOKENS_REQUIRED` | `bool` | `true` | Requires per-session Agent Mail capability tokens (`X-Synth-City-Session-Token`) and Linux `/proc` pane liveness checks on slot-bound sessions. Sign-in requires it to be `true`. `SIGNIN_REQUIRED=true` forces it to `true` |
+| `OPERATOR_TOKEN` | `str` | `""` | Shared host Director key sent in `X-Synth-City-Operator-Token`; hidden from `repr`. Optional: this is the emergency key, and it acts as the bootstrap admin. Without it, a request that sends a key gets `503 operator_token_unconfigured` |
+| `MAIL_CAPABILITY_TOKENS_REQUIRED` | `bool` | `true` | Requires per-session Agent Mail capability tokens (`X-Synth-City-Session-Token`) and Linux `/proc` pane liveness checks on slot-bound sessions. A value set here is ignored: it is always `true` |
 
 ### GitHub sign-in and user sessions
 
-Sign-in is off by default. It turns on only when `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `OPERATOR_TOKEN` and `SYNTH_CITY_PUBLIC_URL` are all set and `MAIL_CAPABILITY_TOKENS_REQUIRED` is `true`. See [Users and team Directors](/guide/users-and-team-directors).
+Everyone must sign in, also without any setting. `synth-city sign-in` signs in the first admin [from the factory's own computer](/guide/users-and-team-directors#from-the-factory-s-own-computer). See [Users and team Directors](/guide/users-and-team-directors).
 
-`SIGNIN_REQUIRED=true` requires sign-in without any other setting. GitHub sign-in is then available when the client ID and the client secret are not blank and `SYNTH_CITY_PUBLIC_URL` is a plain HTTPS address, with no user name, query or fragment.
+GitHub sign-in is available when the client ID and the client secret are not blank and `SYNTH_CITY_PUBLIC_URL` is a plain HTTPS address, with no user name, query or fragment.
 
 | Variable | Type | Default | Bounds / Notes |
 |---|---|---|---|
-| `SIGNIN_REQUIRED` | `bool` | `false` | Temporary switch for the v4.7 sign-in work. Leave it off on a real factory until v4.7 is released. With it on, `synth-city sign-in` signs in the first admin [from the factory's own computer](/guide/users-and-team-directors#from-the-factory-s-own-computer) |
+| `SIGNIN_REQUIRED` | `bool` | `true` | Still accepted, but a value set here is ignored: sign-in is always required |
 | `GITHUB_OAUTH_CLIENT_ID` | `str` | `""` | Client ID of the GitHub OAuth App used for browser and device sign-in |
 | `GITHUB_OAUTH_CLIENT_SECRET` | `str` | `""` | Client secret of the GitHub OAuth App, used for the browser code exchange; hidden from `repr` |
 | `GITHUB_OAUTH_BASE_URL` | `str` | `"https://github.com"` | Base URL for the GitHub authorize, token and device-code endpoints |
 | `GITHUB_API_BASE_URL` | `str` | `"https://api.github.com"` | Hidden from `repr`. Used only when `TEST_INSTANCE=true`, to read the signed-in user's profile from a test server. Otherwise ignored, and the backend logs a warning at startup if it is changed |
 | `GITHUB_DEVICE_FLOW_ENABLED` | `bool` | `false` | Enables device-code sign-in for clients. Has no effect while sign-in is off |
 | `SYNTH_CITY_PUBLIC_URL` | `str` | `""` | Public base URL of the factory; the OAuth callback is `<SYNTH_CITY_PUBLIC_URL>/auth/callback` |
-| `USER_SESSION_IDLE_MINUTES` | `int` | `720` | `>= 15`; a user session expires after this much inactivity. Activity is recorded at most once every five minutes, so expiry can occur up to five minutes early. With `SIGNIN_REQUIRED` on, a remembered session has no idle limit unless you set this |
-| `USER_SESSION_MAX_HOURS` | `int` | `168` | `>= 1`; absolute session lifetime from sign-in. Device sessions are capped at 24 hours; mobile sessions use `MOBILE_SESSION_MAX_HOURS`. With `SIGNIN_REQUIRED` on, a remembered session lasts 7 days (GitHub) or 30 days (local), and a value you set here can only shorten it, `168` included |
+| `USER_SESSION_IDLE_MINUTES` | `int` | `720` | `>= 15`; a user session expires after this much inactivity. Activity is recorded at most once every five minutes, so expiry can occur up to five minutes early. A remembered session has no idle limit unless you set this |
+| `USER_SESSION_MAX_HOURS` | `int` | `168` | `>= 1`; absolute session lifetime from sign-in. Device sessions are capped at 24 hours; mobile sessions use `MOBILE_SESSION_MAX_HOURS`. A remembered session lasts 7 days (GitHub) or 30 days (local), and a value you set here can only shorten it, `168` included |
 | `MOBILE_SESSION_MAX_HOURS` | `int` | `720` | `>= 1`; absolute lifetime of a read-only mobile session (30 days) |
 | `MOBILE_SESSION_IDLE_MINUTES` | `int` | `10080` | `>= 15`; a mobile session expires after this much inactivity (seven days) |
 

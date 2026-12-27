@@ -207,10 +207,10 @@ def acting_for(monkeypatch, *teams):
 @pytest.mark.parametrize("full_first", [True, False], ids=["full-first", "limited-first"])
 @pytest.mark.parametrize("kind", ["Supervisor", "agent", "nobody", "wrong key"])
 async def test_two_readers_in_both_orders(world, monkeypatch, kind, full_first):
-    """Also the details hide what the list hides. An agent and an unknown caller can read them with sign-in off."""
+    """Also the details hide what the list hides. Only a Supervisor reads them so: the others are refused."""
+    refusal = {"agent": "signin_required", "nobody": "signin_required", "wrong key": "operator_token_invalid"}.get(kind)
     paths = await with_secrets(world)
     monkeypatch.setattr(shared_read_cache, "READ_TTL_SECONDS", 600)
-    monkeypatch.setattr(settings, "signin_required", kind == "Supervisor")
     pane = acting_for(monkeypatch, world.team) if kind == "Supervisor" else {}
     headers = {"X-Synth-City-Operator-Token": "synthetic-wrong-key"} if kind == "wrong key" else pane
     async with world.store.maker() as db, world.store.maker() as other, emergency_key(world.app) as full, (
@@ -218,6 +218,9 @@ async def test_two_readers_in_both_orders(world, monkeypatch, kind, full_first):
         for path in paths:
             for caller in ((full, limited) if full_first else (limited, full)) * 2:
                 answer = await caller.get(path, headers=headers if caller is limited else {})
+                if caller is limited and refusal:
+                    assert (answer.status_code, answer.json()) == (401, {"detail": refusal})
+                    continue
                 assert answer.status_code == 200, answer.text
                 shown = [secret in answer.text for secret in SECRETS]
                 assert shown == [caller is full] * 3, (path, shown)
@@ -288,16 +291,15 @@ async def test_finished_campaign_says_nothing_of_today(world, person):
 
 
 @pytest.mark.asyncio
-async def test_old_fields_are_unchanged(factory_client, factory_store, monkeypatch):
+async def test_old_fields_are_unchanged(member_client, factory_store):
     """fixtures/v461_work_answers.json has the answers of v4.6.1 for the same rows. A hold changes ``waiting``
     and takes the position away."""
-    monkeypatch.setattr(settings, "signin_required", False)
     recorded = json.loads((Path(__file__).parents[1] / "fixtures" / "v461_work_answers.json").read_text())
     before = {**recorded["list"], "items": recorded["items"]}
     for params in ({}, {"dependency": "false"}):
-        assert (await factory_client.get(WORK, params={"limit": 13, **params})).json() == before
+        assert (await member_client.get(WORK, params={"limit": 13, **params})).json() == before
     escalated = factory_store.ids.by_status["escalated"]
-    assert (await factory_client.get(f"{WORK}/{escalated}")).json() == recorded["detail"]
+    assert (await member_client.get(f"{WORK}/{escalated}")).json() == recorded["detail"]
 
     row = next(row for row in before["items"] if row["item"]["dispatch_status"] == "pending")
     hold = held(replace(judge(issue(OPEN)), issue=("fixture/shared", row["item"]["issue_number"])))
@@ -305,7 +307,7 @@ async def test_old_fields_are_unchanged(factory_client, factory_store, monkeypat
         await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == row["item"]["id"]).values(
             **hold, updated_at=datetime(2026, 9, 30, 12)))
         await db.commit()
-    after = (await factory_client.get(f"{WORK}/{row['item']['id']}")).json()["work_item"]
+    after = (await member_client.get(f"{WORK}/{row['item']['id']}")).json()["work_item"]
     assert after.pop("dependencies")["state"] == "held"
     assert after.pop("waiting")["reason_code"] == "dependency_hold" and row.pop("waiting")
     assert row.pop("owner_queue_position")

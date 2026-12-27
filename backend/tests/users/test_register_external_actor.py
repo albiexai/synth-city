@@ -181,7 +181,7 @@ async def test_session_without_the_field_gets_its_tab(session_maker, sent):  # n
 
 
 @pytest.mark.parametrize("value", [True, "yes"])
-async def test_field_changes_nothing_for_the_key_or_with_the_switch_off(session_maker, monkeypatch, value):  # noqa: F811
+async def test_field_changes_nothing_for_the_key(session_maker, value):  # noqa: F811
     body = {**BODY, "register_external": value}
     with callers.gated_app(session_maker) as app:
         async with session_maker() as db, person(app, db) as admin, callers.emergency_key(app) as key:
@@ -193,14 +193,6 @@ async def test_field_changes_nothing_for_the_key_or_with_the_switch_off(session_
             assert await works(app, both.json()["token"]) and not await works(app, old.json()["token"])
             [actor] = await actors(session_maker)
             assert (actor.owner_user_id, actor.browser_user_id) == (None, None)
-
-            for name, setting in {
-                "signin_required": False, "github_oauth_client_id": "synthetic-client",
-                "github_oauth_client_secret": "synthetic-secret", "operator_token": "synthetic-key",
-                "synth_city_public_url": "https://factory.invalid", "mail_capability_tokens_required": True,
-            }.items():
-                monkeypatch.setattr(settings, name, setting)
-            assert (await admin.post(ACTORS, json=body)).status_code == 200
-    assert [row.browser_user_id is not None for row in await actors(session_maker)] == [False, True]
+    assert [row.browser_user_id is not None for row in await actors(session_maker)] == [False]
     assert await rows(session_maker, select(func.count()).select_from(FactoryAuditEvent).where(
         FactoryAuditEvent.event_kind == "external_actor_registered")) == [0]

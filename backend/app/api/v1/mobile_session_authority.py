@@ -10,7 +10,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app import database
 from app.services.supervisor_caller import SESSION_HEADER
-from app.services.user_sessions import USER_SESSION_HEADER, resolve_mobile_session_identity, signin_enabled
+from app.services.user_sessions import USER_SESSION_HEADER, resolve_mobile_session_identity
 
 MOBILE_WRITE_EXEMPTIONS = frozenset({("POST", "/auth/sign-out")})
 _READ_METHODS = frozenset({"GET", "HEAD"})
@@ -47,7 +47,7 @@ class MobileSessionAuthority:
         return relative in _TICKET_PATHS and purpose not in (None, "readonly")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and signin_enabled():
+        if scope["type"] == "http":
             headers = Headers(scope=scope)
             token = headers.get(USER_SESSION_HEADER)
             # Mounted Supervisor routes validate combined credentials with their own request guards.
