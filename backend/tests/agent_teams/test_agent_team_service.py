@@ -24,6 +24,7 @@ from app.models.schemas import (
 from app.services.agent_mail_service import agent_mail_service
 from app.models.schemas import MailAgentRegisterRequest
 from app.services.agent_team_service import PlanConflictError, agent_team_service
+from app.utils.peer_process import PeerPane
 from tests.agent_teams.test_github_verification_service import _database as _team_database
 
 
@@ -2114,6 +2115,7 @@ async def test_agent_mail_registration_preserves_team_slot_context(db, tmp_path)
         ),
     )
     slot = preset.slots[0]
+    pane = PeerPane(4242, "test-start", None, None)
 
     member, session = await agent_mail_service.register_session(
         db,
@@ -2126,7 +2128,9 @@ async def test_agent_mail_registration_preserves_team_slot_context(db, tmp_path)
             team_preset_id=preset.id,
             team_slot_id=slot.id,
         ),
+        pane=pane,
     )
+    token = await agent_mail_service.ensure_capability_token(db, session)
 
     assert session.team_preset_id == preset.id
     assert session.team_slot_id == slot.id
@@ -2148,6 +2152,8 @@ async def test_agent_mail_registration_preserves_team_slot_context(db, tmp_path)
             session_key="mcp:test",
             pid=123,
         ),
+        pane=pane,
+        capability_token=token,
     )
     assert registered_again.team_preset_id == preset.id
     assert registered_again.team_slot_id == slot.id
@@ -2213,6 +2219,7 @@ async def _check_deleting_slot_or_preset_clears_session_team_context(db, tmp_pat
         ),
     )
 
+    token = await agent_mail_service.ensure_capability_token(db, session_a)
     await agent_team_service.delete_slot(db, slot_a.id)
     await db.refresh(session_a)
     await db.refresh(session_b)
@@ -2231,6 +2238,7 @@ async def _check_deleting_slot_or_preset_clears_session_team_context(db, tmp_pat
             team_preset_id=preset.id,
             team_slot_id=slot_a.id,
         ),
+        capability_token=token,
     )
     assert session_a.team_preset_id is None
     assert session_a.team_slot_id is None
@@ -2326,6 +2334,7 @@ async def test_changing_slot_identity_clears_old_session_team_context(db, tmp_pa
         ),
     )
 
+    token = await agent_mail_service.ensure_capability_token(db, session)
     await agent_team_service.update_slot(
         db,
         slot.id,
@@ -2346,6 +2355,7 @@ async def test_changing_slot_identity_clears_old_session_team_context(db, tmp_pa
             team_preset_id=preset.id,
             team_slot_id=slot.id,
         ),
+        capability_token=token,
     )
     assert session.team_preset_id is None
     assert session.team_slot_id is None
@@ -2381,6 +2391,7 @@ async def test_stale_team_env_does_not_reattach_after_slot_provider_change(db, t
             team_slot_id=slot.id,
         ),
     )
+    token = await agent_mail_service.ensure_capability_token(db, session)
     await agent_team_service.update_slot(
         db,
         slot.id,
@@ -2397,6 +2408,7 @@ async def test_stale_team_env_does_not_reattach_after_slot_provider_change(db, t
             team_preset_id=preset.id,
             team_slot_id=slot.id,
         ),
+        capability_token=token,
     )
 
     assert session.team_preset_id is None

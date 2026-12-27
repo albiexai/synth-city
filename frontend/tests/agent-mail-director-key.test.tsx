@@ -29,7 +29,6 @@ const KEY_MESSAGE = 'Enter the Director key to see participants'
 const LOADING_LABEL = 'Loading participants...'
 
 const installStatus = {
-  mail_capability_tokens_required: true,
   claude_code_hooks: [], claude_code_hooks_missing: [], claude_code_mcp_installed: false,
   codex_mcp_installed: false, codex_hooks: [], codex_hooks_missing: [],
   copilot_hooks: [], copilot_hooks_missing: [], opencode_plugin_events: [], opencode_plugin_events_missing: [],
