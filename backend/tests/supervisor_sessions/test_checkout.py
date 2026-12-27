@@ -49,7 +49,35 @@ async def test_checkout_is_reusable_without_a_dispatch_helper(scope, tmp_path):
     assert (path / "local-note").read_text() == "Keep local changes"
 
 
-@pytest.mark.parametrize("mismatch", ["fetch_remote", "push_remote", "branch", "helper", "foreign_repo"])
+@pytest.mark.parametrize("position", [["-c", "topic"], ["--detach"]], ids=["another-branch", "detached"])
+@pytest.mark.asyncio
+async def test_checkout_on_another_branch_is_reused_unchanged(scope, position):
+    service = GithubWorkspaceService()
+    path = await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Ada Lovelace")
+    (path / "tracked").write_text("committed")
+    git(path, "add", "tracked")
+    git(path, "commit", "-m", "Own work")
+    git(path, "switch", *position)
+    git(path, "commit", "--allow-empty", "-m", "Work on the other branch")
+    (path / "tracked").write_text("changed")
+    (path / "staged").write_text("staged")
+    git(path, "add", "staged")
+    (path / "untracked").write_text("untracked")
+
+    def state():
+        return (git(path, "rev-parse", "HEAD"), git(path, "branch", "--show-current"), git(path, "status", "--porcelain"),
+                git(path, "for-each-ref"), {file.name: file.read_text() for file in path.iterdir() if file.name != ".git"})
+
+    before = state()
+    assert before[1] == ("topic" if "topic" in position else "") and before[2].splitlines() == [
+        "A  staged", " M tracked", "?? untracked"]
+    assert await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Ada Lovelace") == path
+    assert state() == before
+
+
+@pytest.mark.parametrize("mismatch", [
+    "fetch_remote", "push_remote", "helper", "foreign_repo", "foreign_worktree", "symbolic_checkout",
+])
 @pytest.mark.asyncio
 async def test_checkout_refuses_mismatches(scope, tmp_path, mismatch):
     service = GithubWorkspaceService()
@@ -58,14 +86,20 @@ async def test_checkout_refuses_mismatches(scope, tmp_path, mismatch):
         path.mkdir(parents=True)
         git(path, "init", "-b", "supervisor/7")
         git(path, "remote", "add", "origin", "https://github.com/acme/widget.git")
+    elif mismatch == "foreign_worktree":
+        other = tmp_path / "other"
+        git(tmp_path, "clone", scope.repo_path, str(other))
+        git(other, "remote", "set-url", "origin", "https://github.com/acme/widget.git")
+        git(other, "worktree", "add", "-b", "supervisor/7", str(tmp_path / "supervisors" / "7"))
     else:
         path = await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Ada Lovelace")
         if mismatch == "fetch_remote":
             git(path, "remote", "set-url", "origin", "https://github.com/acme/other.git")
         if mismatch == "push_remote":
             git(path, "remote", "set-url", "--push", "origin", "https://github.com/acme/other.git")
-        if mismatch == "branch":
-            git(path, "switch", "-c", "wrong-branch")
+        if mismatch == "symbolic_checkout":
+            git(scope.repo_path, "worktree", "move", str(path), str(tmp_path / "moved"))
+            path.symlink_to(tmp_path / "moved", target_is_directory=True)
         if mismatch == "helper":
             git(path, "config", "extensions.worktreeConfig", "true")
             git(path, "config", "--worktree", "credential.https://github.com.helper", "!git_credential_helper.py")
