@@ -1,6 +1,6 @@
 # Synth City mobile · Factory overview, work, teams and campaigns
 
-Android-first Flutter app for read-only factory work, teams, campaign progress and Supervisor status. Real factories require HTTPS and a read-only phone session on Synth City 4.6 or later. There is no operator key field or factory write action. iOS is not configured.
+Android-first Flutter app for factory work, teams, campaign progress and Supervisor status. Real factories require HTTPS and a phone session on Synth City 4.6 or later. A session is read-only unless you allow control at sign-in. There is no operator key field. iOS is not configured.
 
 The app follows the phone’s light/dark setting. Its Blue-Hour colours match the controller: orange for actions, teal for healthy or completed work, amber for attention, and a quiet surface for selection. Status text and check marks remain usable without colour. The launcher and splash use the repository’s Synth City mark; text uses system fonts.
 
@@ -29,10 +29,18 @@ If that entry is the same factory, remove another entry first.
 
 ## Sign in
 
-1. Check the address again before you tap **Sign in**.
-2. Open `https://github.com/login/device`.
-3. Enter only the code on your phone.
-4. Return to Synth City to finish.
+1. Check the address again.
+2. Tap **Allow control** or **Read only**.
+3. Open `https://github.com/login/device`.
+4. Enter only the code on your phone.
+5. Return to Synth City to finish.
+
+**Allow control** lets the app type to your Supervisor, start it and stop it.
+Starting it can change which Supervisor a team has. Everything else stays read-only.
+
+Control needs Synth City 4.7 or later. An older factory gives a read-only session.
+A read-only session on a 4.7 factory shows **Sign in again to control it** on a team’s Supervisor card.
+The phone keeps the old session if you go back or the new sign-in fails.
 
 Polling pauses while GitHub is in front. If you close the app, start again.
 The app checks the factory identity before saving the session. If the identity differs, check the address with your administrator.
@@ -123,7 +131,7 @@ Use **More options → Factories** from any tab. With two or more saved factorie
 
 While visible, the list checks one factory at a time. It checks reachability first, then reads **Needs attention** and **In review** from Overview only with that factory’s session. The list waits independently for each factory’s rate limit. A network failure is not a sign-out. A `401` clears only the affected session. The list saves identity, address, sign-in state and timestamps, not work counts.
 
-Each factory has its own read-only session, encrypted using Android Keystore on an unlocked Android 9+ device. Factories and sessions are excluded from backup and transfer. **Remove** asks for confirmation. Removal and replacement of the oldest entry both try to sign out at that address before deleting the local session and entry. If the request fails, local removal still proceeds; the remote session may remain valid until revoked or expired. Switching factories discards the previous factory’s observations. Changing an address never transfers a session.
+Each factory has its own session, encrypted using Android Keystore on an unlocked Android 9+ device. Factories and sessions are excluded from backup and transfer. **Remove** asks for confirmation. Removal and replacement of the oldest entry both try to sign out at that address before deleting the local session and entry. If the request fails, local removal still proceeds; the remote session may remain valid until revoked or expired. Switching factories discards the previous factory’s observations. Changing an address never transfers a session.
 
 The bottom bar opens **Overview**, **Work**, **Teams** and **Campaigns**. Switching destinations keeps your place. Android Back returns from detail to its list, then from a root tab to Overview. Only the screen in front refreshes: on opening, then 30 seconds after its previous refresh completes. Pull down for an earlier read, or tap **Refresh** in the Overview toolbar. On narrower layouts, at larger text sizes, and on other tabs, use **More options → Refresh**. A menu, dialog, another screen, or putting the app in the background pauses automatic reads. Returning to a screen refreshes it once if due; missed intervals do not queue up.
 
