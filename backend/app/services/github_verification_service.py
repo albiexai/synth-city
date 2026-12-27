@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
@@ -1303,6 +1303,7 @@ class GithubVerificationService:
             if item is None or item.dispatch_status not in (
                     "dispatched", "verifying", "ready_for_review", "awaiting_human_review"):
                 continue
+            revision = None
             try:
                 if item.ack_received_at is None and await db.scalar(select(exists(
                         select(GithubAttemptScopeRevision.id).where(
@@ -1388,8 +1389,7 @@ class GithubVerificationService:
                 # diagnostic budget. Continue polling the other work items.
                 head = getattr(exc, "head_sha", None)
                 watched_head = item.verification_head_sha
-                if not await claim_policy_context(db, item, policy_context(item)):
-                    await db.refresh(scope)
+                if not await self._claim_for_error_note(db, scope, item, revision):
                     continue
                 await db.refresh(item, ["checks_unavailable_since", "checks_unavailable_reason",
                                         "checks_unavailable_head_sha", "verification_head_sha"])
@@ -1410,6 +1410,8 @@ class GithubVerificationService:
                 note = f"GitHub verification failed; will retry: {exc}"
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
                     note = f"GitHub authentication or permissions failed (HTTP {exc.response.status_code})."
+                if not await self._claim_for_error_note(db, scope, item, revision, "verification_head_sha"):
+                    continue
                 self._set_failure_note(item, note)
                 item.updated_at = datetime.utcnow()
                 await db.commit()
@@ -2180,6 +2182,7 @@ class GithubVerificationService:
         fresh = await client.get_pull(scope.repo_owner, scope.repo_name, int(item.pr_number))
         if not await self._validate_polled_pull_identity(
             db, scope, item, client, fresh, retry_status=item.dispatch_status,
+            fence=lambda: self._fence_settled_context(db, scope, item, revision, context),
         ):
             return
         fresh_head = self._head_sha(fresh)
@@ -2196,6 +2199,8 @@ class GithubVerificationService:
             return
         # No network call from here to the commit: the writer is held only for the compare and the write.
         watched_head = item.verification_head_sha
+        if not await claim_policy_context(db, item, policy_guard):
+            raise TerminalRevisionContextChanged("terminal_revision_context_changed")
         await self._fence_settled_context(db, scope, item, revision, context)
         if item.verification_head_sha not in (watched_head, head):
             raise TerminalRevisionContextChanged("terminal_revision_context_changed")
@@ -3052,6 +3057,8 @@ class GithubVerificationService:
         ):
             return
         verdict = self._classify_pull(pull)
+        if verdict not in ("open", "merged"):  # A merge is a fact, and its own step compares the item.
+            await self._claim_polled_context(db, item, revision)
         if verdict is None:
             note = f"PR #{item.pr_number} returned a state Albiex Synth City cannot classify."
             await self._record_product_verification_failure(
@@ -3105,6 +3112,7 @@ class GithubVerificationService:
         head_sha = self._head_sha(pull)
         if not await self._clear_stale_ci_signal(db, scope, item, head_sha):
             return
+        await self._claim_polled_context(db, item, revision)
         if revision is not None and not await self._submitted_head_is_current(
             db,
             item,
@@ -3125,15 +3133,14 @@ class GithubVerificationService:
                 started_at = datetime.utcnow()
             item.verification_head_sha = head_sha
             item.verification_started_at = started_at
-            await db.commit()
+        await db.commit()
         if not await self._refresh_initial_path_readiness(db, scope, item, pull, client):
             return
         checks = await observe_tracked_checks(db, scope, item, client, head_sha or "", policy)
         if ci_context is not None and policy.required_checks and not await self._completion_head_is_current(
                 db, scope, item, client, head_sha, revision=revision):
             return
-        if not await claim_policy_context(db, item, policy_guard):
-            return
+        await self._claim_polled_context(db, item, revision, policy_guard)
         if ci_context is not None:
             ci_context["verification_head_sha"] = item.verification_head_sha
         previous_note = item.status_note
@@ -3157,8 +3164,7 @@ class GithubVerificationService:
                 delivery_key=(f"advisory-checks:{item.id}:{item.dispatch_nonce}:{head_sha}:"
                               f"{sha256(advisory_note.encode()).hexdigest()}"),
             )
-            if not await claim_policy_context(db, item, policy_guard):
-                return
+        await self._claim_polled_context(db, item, revision, policy_guard)  # A notice or the watch can commit.
         advisory = f" {advisory_note}" if advisory_note else ""
         if not checks and not policy.required_checks:
             if await self._process_combined_status(
@@ -4021,6 +4027,34 @@ class GithubVerificationService:
         await db.commit()
         return still_current
 
+    @staticmethod
+    async def _claim_polled_context(db, item, revision=None, policy_guard=None, also=("verification_head_sha",)):
+        """Take the writer after a GitHub answer. The item and its revision must still be what this poll has read.
+
+        Else the answer is late: this raises, and nothing is written over the newer decision (#3266).
+        """
+        current = await claim_policy_context(db, item, policy_guard or policy_context(item))
+        if current:
+            await lock_terminal_transition(db, item, *also)
+        if current and revision is not None:
+            read = GithubAttemptScopeRevision
+            current = await db.scalar(select(read.id).where(
+                read.id == revision.id, read.status == revision.status,
+                _same_value(read.submitted_head_sha, revision.submitted_head_sha),
+                _same_value(read.submitted_at, revision.submitted_at))) is not None
+        if not current:
+            raise TerminalRevisionContextChanged("terminal_revision_context_changed")
+
+    async def _claim_for_error_note(self, db, scope, item, revision, *also) -> bool:
+        """Say if an unreadable answer may still leave its note on the item."""
+        try:
+            await self._claim_polled_context(db, item, revision, also=also)
+        except TerminalRevisionContextChanged:
+            await db.rollback()
+            await db.refresh(scope)
+            return False
+        return True
+
     async def _validate_polled_pull_identity(
         self,
         db: AsyncSession,
@@ -4031,6 +4065,7 @@ class GithubVerificationService:
         *,
         retry_status: str,
         revision: GithubAttemptScopeRevision | None = None,
+        fence: Callable[[], Awaitable[None]] | None = None,
     ) -> bool:
         try:
             if item.dispatch_base_ref is None:
@@ -4048,6 +4083,7 @@ class GithubVerificationService:
                 expected_base=expected_base,
             )
         except ValueError as exc:
+            await (fence() if fence else self._claim_polled_context(db, item, revision))
             note = f"PR #{item.pr_number} identity verification failed: {exc}"
             await self._record_product_verification_failure(
                 db,
@@ -4278,8 +4314,7 @@ class GithubVerificationService:
             scope.repo_name,
             head_sha or "",
         )
-        if not await claim_policy_context(db, item, policy_guard):
-            return True
+        await self._claim_polled_context(db, item, revision, policy_guard)
         required_ci_attention.note_readable(item)
         contexts = status.get("statuses") or []
         if not contexts:
@@ -4401,13 +4436,7 @@ class GithubVerificationService:
         ):
             return
         # No network call from here to the commit. A decision made while GitHub answered wins.
-        if not await claim_policy_context(db, item, policy_guard):
-            return
-        await lock_terminal_transition(db, item)
-        if revision is not None:
-            await db.refresh(revision)
-            if revision.status != "submitted" or revision.submitted_head_sha != head_sha:
-                raise TerminalRevisionContextChanged("terminal_revision_context_changed")
+        await self._claim_polled_context(db, item, revision, policy_guard)
         if revision is not None and not await self._submitted_head_is_current(
             db, item, revision, self._head_sha(pull),
         ):

@@ -3,7 +3,7 @@ import asyncio
 import json
 import sqlite3
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
@@ -654,6 +654,7 @@ async def test_no_write_is_open_when_a_poll_path_asks_github(tmp_path, monkeypat
 @pytest.mark.parametrize("request_name", ["get_pull", "get_combined_status_for_ref"])
 @pytest.mark.parametrize("decision", [
     "cancelled", "other_pull_request", "other_policy", "withdrawn_revision", "other_submitted_head",
+    "same_head_again", "other_verification_head",
 ])
 async def test_a_decision_made_while_github_answers_a_promotion_stays(tmp_path, monkeypatch, request_name, decision):
     async with poll_file(tmp_path) as (db, file):
@@ -674,6 +675,8 @@ async def test_a_decision_made_while_github_answers_a_promotion_stays(tmp_path, 
             "other_policy": (GithubWorkItem, item.id, {"delivery_policy_revision": 7}),
             "withdrawn_revision": (GithubAttemptScopeRevision, revision.id, {"status": "cancelled"}),
             "other_submitted_head": (GithubAttemptScopeRevision, revision.id, {"submitted_head_sha": "newer"}),
+            "same_head_again": (GithubAttemptScopeRevision, revision.id, {"submitted_at": datetime(2030, 1, 1)}),
+            "other_verification_head": (GithubWorkItem, item.id, {"verification_head_sha": "newer"}),
         }[decision]
         real, calls = getattr(client, request_name), 0
         # The first pull request read comes before the checks. The later one belongs to the promotion.
@@ -703,6 +706,90 @@ async def test_a_decision_made_while_github_answers_a_promotion_stays(tmp_path, 
             assert saved.dispatch_status == values.get("dispatch_status", "verifying")
             assert saved.last_verified_sha is None
         assert not file.write_is_open()
+
+
+# A late answer: the request that brings it, which call of that request, and whether it charges a failure.
+_LATE_ANSWERS = {
+    "status_failed": ("get_combined_status_for_ref", 1, True), "status_pending": ("get_combined_status_for_ref", 1, False),
+    "status_empty": ("get_combined_status_for_ref", 1, False), "status_never": ("get_combined_status_for_ref", 1, True),
+    "status_timeout": ("get_combined_status_for_ref", 1, False), "checks_failed": ("list_check_runs_for_ref", 1, True),
+    "checks_pending": ("list_check_runs_for_ref", 1, False), "checks_unreadable": ("list_check_runs_for_ref", 1, False),
+    "first_pull_other_base": ("get_pull", 1, True), "first_pull_other_head": ("get_pull", 1, False),
+    "first_pull_closed": ("get_pull", 1, False), "pull_other_base": ("get_pull", 2, True),
+    "pull_timeout": ("get_pull", 2, False),
+}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer", ["submitted_head", "attempt", None])
+@pytest.mark.parametrize("answer", _LATE_ANSWERS)
+async def test_a_late_answer_changes_nothing_that_is_newer_than_its_request(tmp_path, monkeypatch, answer, newer):
+    request_name, late_call, charges = _LATE_ANSWERS[answer]
+    async with poll_file(tmp_path) as (db, file):
+        scope = await _scope(db)
+        slot, member = await _owner(db, scope)
+        item = await _item(db, scope, pr_number=5, dispatch_status="verifying", owner_slot_id=slot.id,
+                           dispatch_nonce="attempt-1", active_scope_revision=1, verification_head_sha="sha",
+                           verification_started_at=datetime.utcnow(), status_note="Verifying.")
+        revision, _ = await _implementation_revision(db, scope, item, slot, member)
+        revision.submitted_at = datetime.utcnow() - timedelta(days=answer == "status_never")
+        await db.commit()
+        item_id, revision_id = item.id, revision.id
+        client = _reported_client(scope, item, 5)
+        client.pull["draft"] = False
+        client.combined_status = {"state": "success", "statuses": [{"context": "ci", "state": "success"}], "total_count": 1}
+        file.watch(monkeypatch, client)
+        real, calls = getattr(client, request_name), 0
+
+        async def stored():
+            async with file.maker() as fresh:
+                return [{column.name: getattr(row, column.name) for column in row.__table__.columns}
+                        for row in (await fresh.get(GithubWorkItem, item_id),
+                                    await fresh.get(GithubAttemptScopeRevision, revision_id))]
+
+        before = None
+
+        async def late(*args, **kwargs):
+            nonlocal before, calls
+            calls += 1
+            value = await real(*args, **kwargs)
+            if calls != late_call:
+                return value
+            async with file.maker() as other:
+                row, submitted = await other.get(GithubWorkItem, item_id), await other.get(GithubAttemptScopeRevision, revision_id)
+                if newer == "submitted_head":
+                    submitted.submitted_head_sha, submitted.submitted_at = "newer", datetime.utcnow()
+                    row.status_note = "The newer head is submitted."
+                elif newer == "attempt":
+                    row.dispatch_nonce, row.dispatch_status = "attempt-2", "dispatched"
+                    row.status_note = "The new attempt is healthy."
+                await other.commit()
+            before = await stored()
+            if answer.endswith("timeout"):
+                raise httpx.ReadTimeout("GitHub did not answer in time")
+            if answer == "checks_unreadable":
+                raise GithubCheckObservationError("The checks could not be read.")
+            if answer.startswith("checks"):
+                return [{**check(200, app=23, conclusion="failure" if charges else None), "head_sha": "sha"}]
+            if answer == "status_failed" or answer == "status_pending":
+                return {"state": "failure" if charges else "pending", "statuses": [{"context": "ci"}]}
+            if answer.startswith("status"):
+                return {"state": "pending", "statuses": []}
+            changed = {"base": {**value["base"], "ref": "another"}} if answer.endswith("base") else (
+                {"head": {**value["head"], "sha": "newer"}} if answer.endswith("head") else {"state": "closed"})
+            return {**value, **changed}
+
+        monkeypatch.setattr(client, request_name, late)
+        await github_verification_service.process_scope(db, scope, client)
+
+        assert calls >= late_call and file.blocked == [] and not file.write_is_open()
+        after = await stored()
+        if newer is not None:
+            assert after == before
+        else:  # The same answer about the current head still counts, or says why the item waits.
+            assert after[0]["status_note"] != before[0]["status_note"]
+            assert after[1]["failed_head_count"] == int(charges)
 
 
 @pytest.mark.invariant
