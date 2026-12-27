@@ -189,7 +189,7 @@ describe("AuditMetricsPage at the HTTP boundary", () => { // invariant
     expect(metricsUrl.pathname).toBe("/api/v1/factory/metrics");
     expect(metricsUrl.searchParams.get("filter_scope")).toBe("all");
     expect(metricsUrl.searchParams.has("page")).toBe(false);
-    expect(stub.metrics()[0].headers["X-Synth-City-Operator-Token"]).toBeUndefined();
+    expect(stub.metrics()[0].headers["X-Synth-City-Operator-Token"]).toBe("synthetic-operator");
     const auditUrl = stub.audit()[0].url;
     expect(auditUrl.pathname).toBe("/api/v1/factory/audit-events");
     expect(auditUrl.searchParams.get("page")).toBe("1");

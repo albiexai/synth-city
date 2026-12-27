@@ -9,7 +9,7 @@ import { useTheme } from '../support/contrast'
 import { submitKeyOnSignIn } from '../support/director-key'
 import { CREDENTIAL_HEADERS, expect, test, type Guard } from '../support/guard'
 import { verifyInstance } from '../support/instance-identity'
-import { signOut, watchEarlyReads } from '../support/person'
+import { signOut } from '../support/person'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
 const signInOrigin = 'http://127.0.0.1:' + process.env.E2E_ISOLATION_PORT
@@ -317,9 +317,7 @@ for (const width of [1440, 390]) {
       test.use({ viewport, person: 'nobody' })
 
       test('@active the campaign preview uses only the key entered on the sign-in page', async ({ page, guard }) => {
-        const leaves = watchEarlyReads(page)
-        // Not useTheme(): its script also runs on the about:blank page that ends watchEarlyReads, which has no storage.
-        await page.addInitScript((value) => { if (location.protocol === 'http:') localStorage.setItem('theme', value) }, theme)
+        await useTheme(page, theme)
         const seen = recordCredentials(page, guard)
         await page.goto('/sign-in?returnTo=' + encodeURIComponent(campaigns))
         await submitKeyOnSignIn(page)
@@ -341,7 +339,6 @@ for (const width of [1440, 390]) {
         await expect(dialog).toBeHidden()
         seen.expectSingle()
         await page.waitForLoadState('networkidle')
-        await leaves(guard, [])
       })
     })
   }

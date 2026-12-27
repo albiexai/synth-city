@@ -4,7 +4,7 @@ import { clearNavStorage, holdPages, pageOwner, releasePages, setPageOwner, wait
 import { recentsCleared } from '@/components/layout/recentPages'
 import { clearOperatorToken, getOperatorToken, subscribeOperatorToken } from '@/features/agent-teams/operatorAuth'
 import {
-  afterSignins, ApiHttpError, clearUserSession, getUserSession, setSigninEnabled, signedIn, signedInForAllTabs, SIGNIN_REQUIRED_EVENT, signOutRunning, stopSending,
+  afterSignins, ApiHttpError, clearUserSession, getUserSession, signedIn, signedInForAllTabs, SIGNIN_REQUIRED_EVENT, signOutRunning, stopSending,
 } from '@/lib/api'
 import { storedCredential } from '@/lib/authHeaders'
 import { cancelRemember, isBlocked, loadsWhenRestored, mightShare, offerRemembered, rememberedChanged, resetPage, sessionToOffer, wasShared } from '@/lib/pageCredential'
@@ -187,7 +187,6 @@ function loadAgain(): boolean {
 function applyStatus(next: AuthStatus): void {
   const somebodyElse = offerRemembered(next.signin_enabled && next.remembered_sessions === true)
   if (!next.signin_enabled && getUserSession() !== null) void clearUserSession()
-  setSigninEnabled(next.signin_enabled)
   update({ status: next })
   refreshCredentials()
   decideWaiting(next.remembered_sessions === true)

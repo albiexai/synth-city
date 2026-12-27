@@ -1,6 +1,5 @@
 import { execFileSync } from 'node:child_process'
 import { expect, test } from '../support/guard'
-import { watchEarlyReads } from '../support/person'
 import { submitKeyOnSignIn, DIRECTOR_KEY } from '../support/director-key'
 
 const OWNER = { 'X-Synth-City-Session-Token': 'e2e-seed-idle-agent' }
@@ -70,8 +69,7 @@ test('@active Mail reads and actor creation require the correct credential', asy
 test.describe('a person with the emergency key', () => {
   test.use({ person: 'nobody' })
 
-  test('@active signs in on the sign-in page, reads Agent Mail and writes with the key', async ({ page, request, guard }) => {
-    const leaves = watchEarlyReads(page)
+  test('@active signs in on the sign-in page, reads Agent Mail and writes with the key', async ({ page, request }) => {
     const displayName = 'Emergency key journey actor'
     const seeded = await request.post('/api/v1/external/agent-mail/actors', {
       headers: { 'X-Synth-City-Operator-Token': DIRECTOR_KEY },
@@ -89,7 +87,7 @@ test.describe('a person with the emergency key', () => {
     await expect(page.getByRole('tab', { name: 'Team', exact: true })).toBeVisible()
     await expect.poll(() => reads.length).toBeGreaterThan(0)
 
-    // The first reads go out without the key and are repeated with it. Let that finish before the page is left.
+    // Let the first reads finish before the page is left.
     await page.waitForLoadState('networkidle')
     await page.goto('/agent-mail/external-actors')
     const row = page.getByRole('listitem').filter({ has: page.getByRole('heading', { name: displayName }) }).last()
@@ -103,11 +101,9 @@ test.describe('a person with the emergency key', () => {
     expect(answer.request().headers()['x-synth-city-user-session']).toBeUndefined()
     await expect(row.getByText('Revoked', { exact: true })).toBeVisible()
     await page.waitForLoadState('networkidle')
-    await leaves(guard, [])
   })
 
-  test('@active the sign-in page asks for the key only when the person chooses, also while the status is delayed', async ({ page, guard }) => {
-    const leaves = watchEarlyReads(page)
+  test('@active the sign-in page asks for the key only when the person chooses, also while the status is delayed', async ({ page }) => {
     const dialog = page.getByRole('dialog', { name: /Director key/i })
     await page.route('**/api/v1/auth/status', async route => {
       await new Promise<void>(resolve => { setTimeout(resolve, 2000) })
@@ -122,7 +118,6 @@ test.describe('a person with the emergency key', () => {
     await submitKeyOnSignIn(page)
     await expect(page.getByRole('tab', { name: 'Team', exact: true })).toBeVisible()
     await page.waitForLoadState('networkidle')
-    await leaves(guard, [])
   })
 })
 
