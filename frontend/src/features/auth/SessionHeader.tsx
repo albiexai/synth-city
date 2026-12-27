@@ -54,16 +54,16 @@ export function SessionHeader() {
       refreshCredentials()
     }
     return (
-      <div ref={group} role="group" aria-label={me && login ? `Signed in as ${login}, ${me.role}` : 'Signed in'} className="flex shrink-0 items-center gap-2 sm:min-w-0 sm:shrink">
+      <div ref={group} role="group" data-session-controls aria-label={me && login ? `Signed in as ${login}, ${me.role}` : 'Signed in'} className="flex shrink-0 items-center gap-2 sm:min-w-0 sm:shrink">
         {me && login && <>
-          <span aria-hidden="true" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary/15 text-xs font-semibold text-primary">
+          <span aria-hidden="true" className="hidden h-7 w-7 shrink-0 sm:flex items-center justify-center rounded-full bg-primary/15 text-xs font-semibold text-primary">
             {initials(login)}
           </span>
           <span className="hidden min-w-0 truncate text-sm sm:inline">
             <span className="font-medium">{login}</span> <span className="text-muted-foreground">· {me.role}</span>
           </span>
         </>}
-        {/* Below sm the button shows its icon only, so the header fits a 390 px phone. */}
+        {/* Below sm the initials are hidden and the button shows its icon only, so the header fits a 320 px phone. */}
         {status?.remembered_sessions ? (
           <RowMenu
             label="Sign out options"
@@ -101,7 +101,7 @@ export function SessionHeader() {
 
   if (!session && key) {
     return (
-      <div role="group" aria-label="Using the emergency key" className="flex shrink-0 items-center gap-2 sm:min-w-0 sm:shrink">
+      <div role="group" data-session-controls aria-label="Using the emergency key" className="flex shrink-0 items-center gap-2 sm:min-w-0 sm:shrink">
         <span className="hidden min-w-0 items-center gap-1.5 truncate text-sm text-muted-foreground sm:inline-flex">
           <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           Emergency key · actions audited as such
