@@ -9,6 +9,8 @@ export const SUPERVISOR_ERRORS: Record<string, ErrorText> = {
   team_has_other_supervisor: { title: 'A team you chose has another Supervisor', detail: 'Choose a team that has no Supervisor of its own, then launch again. Nothing was changed.' },
   supervisor_identity_unproven: { title: 'The factory could not confirm this Supervisor', detail: 'Its terminal no longer matches the one that was launched. Stop it and launch again.' },
   supervisor_resume_unverified: { title: 'The last conversation cannot be resumed', detail: 'The factory could not confirm which conversation it was. Start fresh instead.' },
+  supervisor_end_unproven: { title: 'The old Supervisor may still run', detail: 'The factory could not confirm that its process has ended. Nothing was started. Wait a minute, then try again. If this stays, ask an admin to check its terminal on the factory.' },
+  supervisor_restart_unbound: { title: 'This Supervisor cannot be restarted', detail: 'The team is no longer tied to it. Use Launch with other settings to launch a Supervisor again.' },
   supervisor_writer_busy: { title: 'Someone else is typing', detail: 'Wait until they stop, then try again. Nothing was sent.' },
   supervisor_terminal_not_allowed: { title: 'You can watch this Supervisor but not type', detail: '' },
   supervisor_sessions_require_signin: { title: 'Supervisor sessions need sign-in', detail: 'This factory runs without sign-in. An admin can turn it on from the Installation page.' },

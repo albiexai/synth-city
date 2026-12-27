@@ -84,6 +84,9 @@ class SupervisorSessionView(BaseModel):
 class SupervisorSessionRead(SupervisorSessionView):
     # What the caller may do in the Supervisor's terminal: its owner types, watchers only watch.
     my_role: Literal["type", "watch"]
+    # Hints for the owner: a restart, or a resume, looks possible. The restart checks everything again.
+    can_restart: bool = False
+    can_resume: bool = False
 
 
 class SupervisorInputWait(BaseModel):
@@ -95,8 +98,9 @@ class SupervisorSessionDetail(SupervisorSessionRead):
     waiting_input: SupervisorInputWait | None = None
 
     @classmethod
-    def from_session(cls, session: SupervisorSession, my_role: str = "watch") -> "SupervisorSessionDetail":
-        detail = cls.model_validate({**SupervisorSessionView.model_validate(session).model_dump(), "my_role": my_role})
+    def from_session(cls, session: SupervisorSession, access: dict | None = None) -> "SupervisorSessionDetail":
+        detail = cls.model_validate(
+            {**SupervisorSessionView.model_validate(session).model_dump(), **(access or {"my_role": "watch"})})
         if session.state == "running" and session.waiting_input_reason and session.waiting_input_since:
             detail.waiting_input = SupervisorInputWait(reason=session.waiting_input_reason, since=session.waiting_input_since)
         return detail
@@ -122,23 +126,26 @@ async def launch(payload: service.SupervisorLaunch, request: Request, db: AsyncS
         return _launch_refusal(exc)
 
 
-async def _visible_sessions(request: Request, db: AsyncSession, query) -> list[tuple[SupervisorSession, str]]:
-    """Own sessions, sessions the caller may watch, and every session for admins, each with the caller's role."""
+async def _visible_sessions(request: Request, db: AsyncSession, query) -> list[tuple[SupervisorSession, dict]]:
+    """Own sessions, sessions the caller may watch, and every session for admins, each with what the caller may do."""
     try:
         principal = service.require_user(read_identity(request))
     except service.SupervisorSessionError as exc:
         raise HTTPException(exc.status, detail=exc.code) from exc
     sessions = list((await db.scalars(query)).all())
     roles = await visible_roles(db, principal.user_id, principal.role, sessions)
-    return [(session, roles[session.id]) for session in sessions if session.id in roles]
+    hints = await service.restart_hints(db, principal.user_id, sessions)
+    return [(session, {"my_role": roles[session.id], "can_restart": can_restart, "can_resume": can_resume})
+            for session in sessions if session.id in roles
+            for can_restart, can_resume in [hints.get(session.id, (False, False))]]
 
 
 @router.get("", response_model=list[SupervisorSessionRead])
 async def list_sessions(request: Request, db: AsyncSession = Depends(get_db)):
     visible = await _visible_sessions(request, db, select(SupervisorSession).order_by(SupervisorSession.id.desc()))
     return [
-        SupervisorSessionRead.model_validate({**SupervisorSessionView.model_validate(session).model_dump(), "my_role": role})
-        for session, role in visible
+        SupervisorSessionRead.model_validate({**SupervisorSessionView.model_validate(session).model_dump(), **access})
+        for session, access in visible
     ]
 
 
@@ -159,8 +166,8 @@ async def get_session(session_id: int, request: Request, db: AsyncSession = Depe
     visible = await _visible_sessions(request, db, select(SupervisorSession).where(SupervisorSession.id == session_id))
     if not visible:
         raise HTTPException(404, detail="supervisor_session_missing")
-    [(session, role)] = visible
-    return SupervisorSessionDetail.from_session(session, role)
+    [(session, access)] = visible
+    return SupervisorSessionDetail.from_session(session, access)
 
 
 @router.post("/{session_id}/stop", response_model=SupervisorSessionView)
