@@ -2,7 +2,6 @@
 
 import pytest
 
-from app.api.v1.agent_mail import require_mail_director
 from app.api.v1.deps import (
     require_mail_session_or_operator,
     require_operator,
@@ -24,7 +23,6 @@ pytestmark = pytest.mark.invariant
 PENDING_SWITCH: set[str] = set()
 
 LEGACY_USER_GUARDS = {
-    require_mail_director,
     require_mail_session_or_operator,
     require_operator,
     require_operator_for_file_access,

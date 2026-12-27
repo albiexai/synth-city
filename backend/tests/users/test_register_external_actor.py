@@ -4,12 +4,15 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from fastapi import HTTPException, Request, Response
 from sqlalchemy import event as sql_event
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from app.api.v1 import external_agent_mail as external_routes
 from app.config import settings
 from app.models.database import FactoryAuditEvent, FactoryUser, MailExternalActor, UserSession
+from app.models.schemas import MailExternalActorCreate
 from app.services import external_agent_mail_service as external_mail
 from app.services import user_sessions
 from tests import auth_clients as callers
@@ -196,3 +199,27 @@ async def test_field_changes_nothing_for_the_key(session_maker, value):  # noqa:
     assert [row.browser_user_id is not None for row in await actors(session_maker)] == [False]
     assert await rows(session_maker, select(func.count()).select_from(FactoryAuditEvent).where(
         FactoryAuditEvent.event_kind == "external_actor_registered")) == [0]
+
+
+async def test_a_new_tool_needs_a_person_or_the_key(session_maker, monkeypatch):  # noqa: F811
+    with callers.gated_app(session_maker) as app:
+        async with callers.anonymous(app) as nobody:
+            assert answer(await nobody.post(ACTORS, json=BODY)) == (401, {"detail": "signin_required"})
+
+    # The handler asks for the key itself when no person was let in.
+    async def register(key):
+        request = Request({"type": "http", "method": "POST", "headers": [], "client": ("127.0.0.1", 50000)})
+        context = {"via": "api", "session_id": None, "member_id": None}
+        async with session_maker() as db:
+            return await external_routes.create_external_actor(
+                request, MailExternalActorCreate(**BODY), Response(), x_synth_city_operator_token=key, db=db,
+                write_context=context)
+
+    monkeypatch.setattr(settings, "operator_token", callers.EMERGENCY_KEY)
+    for key, refusal in ((None, "operator_token_required"), ("wrong", "operator_token_invalid")):
+        with pytest.raises(HTTPException) as refused:
+            await register(key)
+        assert (refused.value.status_code, refused.value.detail) == (401, refusal)
+    assert await actors(session_maker) == []
+    assert (await register(callers.EMERGENCY_KEY)).actor.actor_key == BODY["actor_key"]
+    assert [actor.actor_key for actor in await actors(session_maker)] == [BODY["actor_key"]]

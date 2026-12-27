@@ -36,7 +36,8 @@ const help = `synth — observe a Synth City controller
 Sign in uses GitHub's device flow: open the address it prints and enter the code. On the factory's own
 computer, with a localhost address, synth sign in also takes a one-time code. The session is kept in
 $XDG_CONFIG_HOME/synth/sessions.json (default ~/.config/synth/sessions.json), for this controller only.
-With sign-in on, the operator token is never sent. On the workboard, press I to sign in and O to sign out.
+The operator token goes only to a v4.6 controller with sign-in off.
+On the workboard, press I to sign in and O to sign out.
 
 With saved factories, synth opens Factories unless you give --server.
 Press F on the workboard to add, switch or remove factories. Watch requires a terminal.
@@ -45,7 +46,8 @@ Work show and watch work take a Factory work item ID, not a GitHub issue number.
 On the workboard, press / and enter a GitHub issue number to search across pages within your filters.
 Press s on the workboard to cycle updated, status (attention first), and priority (1 first, unreported last).
 Press S (Shift+s) to observe a team's Supervisor check-ins and last report. This read-only screen
-requires SYNTH_CITY_OPERATOR_TOKEN and an HTTPS or loopback controller. Esc returns to your selection.
+requires your session, or SYNTH_CITY_OPERATOR_TOKEN with a v4.6 controller that has sign-in off,
+and an HTTPS or loopback controller. Esc returns to your selection.
 Press n on the workboard for Needs you. Enter opens the selected work item or agent list.
 Press p for active campaign progress by team, or r in that view to refresh.
 Press v to hide or show Observed Changes. Hidden changes are still recorded.
@@ -55,7 +57,8 @@ Press m to choose an agent's tmux pane. Enter watches read-only; Ctrl-] returns 
 The agent list shows observed activity; v previews the selected pane without attaching.
 Agent settings labeled "At launch" describe that pane's launch; "Slot config" shows the current team
 configuration. Neither confirms in-session changes. Unreported subscription plans are not inferred.
-To type into the pane, set SYNTH_CITY_OPERATOR_TOKEN and press w instead of Enter.
+To type into the pane, press w instead of Enter. This needs your session, or SYNTH_CITY_OPERATOR_TOKEN
+with a v4.6 controller that has sign-in off.
 Interactive attachment requires HTTPS or a loopback connection such as an SSH tunnel.
 Private issues use your local GitHub credentials, not the controller's Director key.
 

@@ -964,7 +964,7 @@ def test_codex_mail_invariant_detects_removed_environment_presence_guard(tmp_pat
 @pytest.mark.parametrize(("condition", "replacement", "provider", "extra_env", "complete_team"), [
     pytest.param('elif not supervisor and provider.id in {"codex-cli", "muse-cli"}:',
                  'elif not supervisor:', "copilot-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="provider-guard"),
-    pytest.param(' and all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)', '', "codex-cli", {"SYNTH_CITY_TEAM_SLOT_ID": "34"},
+    pytest.param('= all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)', '= True', "codex-cli", {"SYNTH_CITY_TEAM_SLOT_ID": "34"},
                  False, id="complete-context-guard"),
     pytest.param('if provider.id == "codex-cli":', 'if True:',
                  "muse-cli", _TEAM_MAIL_FIXTURE_ENV, True, id="codex-provider-selection"),

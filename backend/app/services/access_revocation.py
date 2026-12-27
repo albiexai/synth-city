@@ -185,15 +185,13 @@ async def connection_allowed(conn: LiveConnection) -> bool:
 
 async def terminal_grant_allowed(grant: TerminalGrant, pane_pid: int | None) -> bool:
     principal = grant.principal
+    if principal is None:
+        return False
     if grant.supervisor_session_id is not None:
-        if principal is None:
-            return False
         async with database.AsyncSessionLocal() as db:
             return await still_allowed(db, principal, target=grant.target, pane_pid=pane_pid, pane_proc_start=None,
                                        interactive=grant.purpose == "interactive",
                                        supervisor_session_id=grant.supervisor_session_id)
-    if principal is None:
-        return True
     if not isinstance(principal, TicketPrincipal):
         return False
     if principal.emergency_key:
