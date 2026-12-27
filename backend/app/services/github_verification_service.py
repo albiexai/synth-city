@@ -2176,6 +2176,7 @@ class GithubVerificationService:
         policy_guard = policy_context(item)
         if not await claim_policy_context(db, item, policy_guard):
             return
+        await db.commit()  # No write stays open while GitHub answers (#3266). The fence below compares again.
         fresh = await client.get_pull(scope.repo_owner, scope.repo_name, int(item.pr_number))
         if not await self._validate_polled_pull_identity(
             db, scope, item, client, fresh, retry_status=item.dispatch_status,
@@ -2863,7 +2864,7 @@ class GithubVerificationService:
                         "`diagnostic_completed`."
                     ),
                 )
-            await db.commit()
+        await db.commit()  # A known head too: the caller's claim must not stay open for the next item (#3266).
         await self._notify_diagnostic_failure(db, item, revision, head_sha)
 
     async def _repair_exhausted_diagnostic_notifications(
@@ -4271,6 +4272,7 @@ class GithubVerificationService:
     ) -> bool:
         policy_guard = policy_guard if policy_guard is not None else policy_context(item)
         head_sha = self._head_sha(pull)
+        await db.commit()  # No write stays open while GitHub answers (#3266).
         status = await client.get_combined_status_for_ref(
             scope.repo_owner,
             scope.repo_name,
@@ -4392,13 +4394,20 @@ class GithubVerificationService:
             item.last_verified_sha = head_sha
             await self._record_readiness_hold(db, item, readiness_note + advisory)
             return
+        await db.commit()  # No write stays open while GitHub answers (#3266).
         pull = await client.get_pull(scope.repo_owner, scope.repo_name, int(item.pr_number))
-        if not await claim_policy_context(db, item, policy_guard):
-            return
-        if not await self._validate_polled_pull_identity(
+        if not await self._validate_polled_pull_identity(  # It can ask GitHub for the default branch.
             db, scope, item, client, pull, retry_status=item.dispatch_status, revision=revision,
         ):
             return
+        # No network call from here to the commit. A decision made while GitHub answered wins.
+        if not await claim_policy_context(db, item, policy_guard):
+            return
+        await lock_terminal_transition(db, item)
+        if revision is not None:
+            await db.refresh(revision)
+            if revision.status != "submitted" or revision.submitted_head_sha != head_sha:
+                raise TerminalRevisionContextChanged("terminal_revision_context_changed")
         if revision is not None and not await self._submitted_head_is_current(
             db, item, revision, self._head_sha(pull),
         ):
