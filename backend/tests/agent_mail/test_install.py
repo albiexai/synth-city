@@ -1,6 +1,9 @@
 """Install service: status, confirmed endpoints, Claude Code and Codex mutation paths."""
 import json
+import subprocess
+import sys
 from inspect import getsource, getsourcefile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -301,6 +304,68 @@ async def test_claude_code_apply_adds_user_scope_hooks_and_mcp(monkeypatch, db):
     assert "--synth-city-url" in question.command
     assert added_servers[0].scope == "user"
     assert added_servers[0].name == install.MCP_SERVER_NAME
+
+
+@pytest.mark.asyncio
+async def test_claude_unattended_gets_the_managed_mail_server_and_hooks(monkeypatch, tmp_path):
+    # The real installer writes the user's files here. An unattended launch does not load them, so it gets the same data.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(install, "_backup_before_mutation", AsyncMock())
+    monkeypatch.setattr(install, "_require_upgrade_complete", Mock())
+    monkeypatch.setattr(install, "get_install_status", AsyncMock(return_value=SimpleNamespace()))
+    await install.apply_claude_code_install(None)
+    servers = json.loads((tmp_path / ".claude.json").read_text())["mcpServers"]
+    written = json.loads((tmp_path / ".claude" / "settings.json").read_text())["hooks"]
+    for groups in written.values():
+        for group in groups:
+            for hook in group["hooks"]:
+                del hook["id"]  # Synth City's own handle for the entry
+    mcp_config, hooks = map(json.loads, install.claude_launch_config())
+    assert set(servers) == {install.MCP_SERVER_NAME} and mcp_config == {"mcpServers": servers}
+    assert set(written) == set(install.MAIL_HOOK_EVENTS) and hooks == {"hooks": written}
+
+
+def test_given_settings_hold_no_secret(monkeypatch):
+    # The command line of a process can be read by others on the machine.
+    for name in ("operator_token", "github_oauth_client_secret"):
+        monkeypatch.setattr(install.settings, name, f"fixture-secret-{name}")
+    monkeypatch.setenv("SYNTH_CITY_MAIL_TOKEN", "fixture-secret-environment")
+    given = install.claude_launch_config()
+    assert not [text for text in given if "fixture-secret" in text]
+    server = json.loads(given[0])["mcpServers"][install.MCP_SERVER_NAME]
+    assert server["env"] == {"SYNTH_CITY_URL": install.synth_city_base_url(), "SYNTH_CITY_PROVIDER": "claude-code"}
+
+
+@pytest.mark.parametrize("change, trust, proven", [
+    ({}, "checkout", True), ({}, "main", True), ({}, None, False), ({}, "untrusted", False),
+    ({"enabled": False}, "checkout", False), ({"disabled_tools": ["x"]}, "checkout", False),
+    ({"transport": {"cwd": "/other"}}, "checkout", False), ({"transport": {"env": {"OTHER": "x"}}}, "checkout", False),
+    ({"transport": {"command": "/other"}}, "checkout", False), ("not JSON", "checkout", False), ("", "checkout", False),
+])
+def test_codex_mail_check_proves_only_the_factory_server(tmp_path, change, trust, proven):
+    options, expected = install.codex_mail_launch()
+    main, checkout, home = (tmp_path / name for name in ("main", "checkout", "home"))
+    for command in (["init", "-q", str(main)], ["-C", str(main), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "commit", "-q", "--allow-empty", "-m", "x"], ["-C", str(main), "worktree", "add", "-q", str(checkout)]):
+        subprocess.run(["git", *command], check=True, capture_output=True)
+    (home / ".codex").mkdir(parents=True)
+    folder, level = (main if trust == "main" else checkout), ("untrusted" if trust == "untrusted" else "trusted")
+    (home / ".codex/config.toml").write_text(f'[projects."{folder}"]\ntrust_level = "{level}"\n' if trust else "")
+    answer = change
+    if isinstance(change, dict):
+        transport = expected["transport"] | change.get("transport", {})
+        answer = json.dumps(expected | change | {"transport": transport, "name": "x", "tool_timeout_sec": None})
+    (tmp_path / "answer").write_text(answer)
+    codex = tmp_path / "codex"
+    codex.write_text(f'#!/bin/sh\n[ "$PWD" = "{checkout}" ] && exec cat "{tmp_path}/answer"\n')
+    codex.chmod(0o755)
+    script = Path(install.shim_path()).with_name("codex_mail_check.py")
+    result = subprocess.run(
+        [sys.executable, "-I", str(script), str(checkout), install.MCP_SERVER_NAME, json.dumps(expected),
+         "check", "codex", *options],
+        env={"HOME": str(home), "PATH": f"{tmp_path}:/usr/bin:/bin"}, capture_output=True, text=True, cwd="/",
+    )
+    assert ((result.returncode == 10), result.stdout, result.stderr) == (proven, "", "")
 
 
 @pytest.mark.asyncio
