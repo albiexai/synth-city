@@ -53,7 +53,35 @@ Future<void> _tap(WidgetTester t, String label) async {
   await _advance(t, 0);
 }
 
+const _allows =
+    'This app can type to your Supervisor, start it and stop it. '
+    'Starting it can change which Supervisor a team has. '
+    'Everything else stays read-only.';
+
 void main() {
+  testWidgets('start body carries the choice', (t) async {
+    final transport = DeviceTransport();
+    await _show(t, transport);
+    expect(find.text(_allows), findsOneWidget);
+    expect(find.text('Allow control'), findsOneWidget);
+    expect(find.text('Read only'), findsOneWidget);
+    expect(transport.starts, 0); // The screen says it before any code.
+    await _tap(t, 'Allow control');
+    expect(transport.asked, true);
+    expect(transport.startKeys, {'client', 'supervisor_control'});
+    expect(transport.valid, isTrue);
+    await _tap(t, 'Cancel');
+  });
+
+  testWidgets('read only sends no control', (t) async {
+    final transport = DeviceTransport();
+    await _show(t, transport);
+    await _tap(t, 'Read only');
+    expect(transport.startKeys, {'client'});
+    expect(transport.valid, isTrue);
+    await _tap(t, 'Cancel');
+  });
+
   testWidgets(
     'only a tap starts mobile sign-in, and only the fixed GitHub page opens',
     (t) async {
@@ -82,7 +110,7 @@ void main() {
       expect(find.text(deviceOrigin.origin), findsOneWidget);
       expect(transport.starts, 0);
       expect(transport.polls, 0);
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       expect(transport.starts, 1);
       expect(find.text(deviceOrigin.origin), findsOneWidget);
       expect(find.text(fakeCode), findsOneWidget);
@@ -122,7 +150,7 @@ void main() {
       start: () => deviceStart({'user_code': '1a2b3c4d'}),
     );
     await _show(t, transport);
-    await _tap(t, 'Sign in');
+    await _tap(t, 'Read only');
     await _tap(t, 'Open GitHub');
     expect(find.textContaining('Could not open GitHub'), findsOneWidget);
     expect(find.text(_page), findsOneWidget);
@@ -161,7 +189,7 @@ void main() {
           approvals++;
         },
       );
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       var count = 0;
       for (final delay in [7, 7, 19, 19, 24, 24, 24, 29, 29]) {
         await _advance(t, delay - 1);
@@ -182,7 +210,7 @@ void main() {
         poll: () => const FactoryResponse(429, [], retryAfter: '41'),
       );
       final client = await _show(t, transport);
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       await _advance(t, 5);
       expect(client.retryIn(deviceOrigin), Duration.zero);
       await _advance(t, 40);
@@ -200,13 +228,13 @@ void main() {
         start: () => const FactoryResponse(429, [], retryAfter: '20'),
       );
       await _show(t, transport);
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       expect(find.textContaining('Too many sign-in attempts'), findsOneWidget);
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       await _advance(t, 30);
       expect(transport.starts, 1);
       transport.start = null;
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       expect(transport.starts, 2);
       expect(find.text(fakeCode), findsOneWidget);
       await _tap(t, 'Cancel');
@@ -231,7 +259,7 @@ void main() {
           approvals++;
         },
       );
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       await _advance(t, 5);
       expect(find.text(fakeCode), findsOneWidget);
       transport.poll = _approved;
@@ -253,7 +281,7 @@ void main() {
         poll: () => _reply(202, '{"status":"slow_down","interval_seconds":9}'),
       );
       await _show(t, transport);
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       await _advance(t, 5);
       transport.poll = () => throw const SocketException('offline');
       await _advance(t, 9);
@@ -285,14 +313,14 @@ void main() {
         poll: () => _reply(status, '{"detail":"$detail"}'),
       );
       await _show(t, transport);
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       await _advance(t, 5);
       expect(find.textContaining(message), findsOneWidget);
       expect(find.text(fakeCode), findsNothing);
       await _advance(t, 90);
       expect(transport.polls, 1);
       expect(transport.starts, 1);
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       expect(find.text(fakeCode), findsOneWidget);
       await _tap(t, 'Cancel');
     });
@@ -317,7 +345,7 @@ void main() {
         {'user_code': 'other.invalid'},
       ]) {
         transport.start = () => deviceStart(fields);
-        await _tap(t, 'Sign in');
+        await _tap(t, 'Read only');
         expect(
           find.textContaining('Could not complete sign-in'),
           findsOneWidget,
@@ -332,7 +360,7 @@ void main() {
         _reply(200, 'private-response'),
       ]) {
         transport.poll = () => reply;
-        await _tap(t, 'Sign in');
+        await _tap(t, 'Read only');
         await _advance(t, 5);
         expect(
           find.textContaining('Could not complete sign-in'),
@@ -357,7 +385,7 @@ void main() {
           throw Exception('private-error');
         },
       );
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       await _advance(t, 5);
       expect(
         find.text('This is not the factory the code described'),
@@ -365,7 +393,7 @@ void main() {
       );
       await _advance(t, 30);
       expect(attempts, 1);
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       await _advance(t, 5);
       expect(find.textContaining('Could not complete sign-in'), findsOneWidget);
       expect(find.textContaining('private-error'), findsNothing);
@@ -381,11 +409,11 @@ void main() {
     testWidgets('a refused identity check reports $message', (t) async {
       final transport = DeviceTransport(poll: _approved);
       await _show(t, transport, onSession: (_) async => throw error);
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       await _advance(t, 5);
       expect(find.text(message), findsOneWidget);
       expect(find.text('Sign in needed'), findsOneWidget);
-      expect(find.text('Sign in'), findsOneWidget);
+      expect(find.text('Read only'), findsOneWidget);
       expect(find.textContaining('private-reason'), findsNothing);
     });
   }
@@ -395,7 +423,7 @@ void main() {
   ) async {
     final transport = DeviceTransport();
     await _show(t, transport);
-    await _tap(t, 'Sign in');
+    await _tap(t, 'Read only');
     final lifecycle = t.binding.handleAppLifecycleStateChanged;
     lifecycle(AppLifecycleState.inactive);
     await _advance(t, 2);
@@ -431,7 +459,7 @@ void main() {
         );
       },
     );
-    await _tap(t, 'Sign in');
+    await _tap(t, 'Read only');
     await _tap(t, 'Factories');
     await _advance(t, 20);
     expect(transport.polls, 0);
@@ -454,7 +482,7 @@ void main() {
           approvals++;
         },
       );
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       await _advance(t, 5);
       await _advance(t, 90);
       expect(transport.polls, 1);
@@ -477,7 +505,7 @@ void main() {
       start: () => deviceStart({'expires_in': 9}),
     );
     await _show(t, transport);
-    await _tap(t, 'Sign in');
+    await _tap(t, 'Read only');
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await _advance(t, 10);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -504,10 +532,10 @@ void main() {
           approvals++;
         },
       );
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       await _tap(t, 'Cancel');
       transport.start = null;
-      await _tap(t, 'Sign in');
+      await _tap(t, 'Read only');
       first.complete(deviceStart({'user_code': 'OLD1-TEST'}));
       await _advance(t, 5);
       expect(find.text(fakeCode), findsOneWidget);
@@ -517,7 +545,7 @@ void main() {
       await _advance(t, 20);
       expect(approvals, 0);
       expect(transport.polls, 1);
-      expect(find.text('Sign in'), findsOneWidget);
+      expect(find.text('Read only'), findsOneWidget);
     },
   );
 
@@ -534,7 +562,7 @@ void main() {
         approvals++;
       },
     );
-    await _tap(t, 'Sign in');
+    await _tap(t, 'Read only');
     await _advance(t, 5);
     expect(transport.polls, 1);
     await t.pumpWidget(const SizedBox.shrink());

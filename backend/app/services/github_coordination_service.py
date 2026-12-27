@@ -186,8 +186,6 @@ class GithubCoordinationService:
         await db.commit()
 
     async def current_leader(self, db: AsyncSession, scope: TeamGithubScope):
-        if not settings.mail_capability_tokens_required:
-            raise CoordinationError("leader_identity_unavailable")
         slots = list((await db.scalars(select(AgentTeamSlot).where(
             AgentTeamSlot.preset_id == scope.preset_id,
         ).order_by(AgentTeamSlot.position, AgentTeamSlot.id).limit(_MAX_CONTEXT_ROWS + 1))).all())
