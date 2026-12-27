@@ -57,7 +57,6 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
 
   function directorName(director: TeamDirector) {
     const user = read.users?.find(({ id }) => id === director.user_id)
-    if (mode === 'signin_off' && user?.is_bootstrap) return 'Director'
     return user?.github_login ?? director.display_name
   }
 
