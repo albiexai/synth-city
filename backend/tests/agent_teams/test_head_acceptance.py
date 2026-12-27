@@ -13,7 +13,6 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.sql.dml import Update
 
-from app.config import settings
 from app.database import Base
 from app.models.database import (
     AgentTeamPreset,
@@ -42,7 +41,6 @@ EVIDENCE = "https://github.com/o/r/pull/5#pullrequestreview-77"
 
 @pytest.fixture(autouse=True)
 def enforcement(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(github_approval_service, "github_read_token", AsyncMock(return_value=None))
 
 

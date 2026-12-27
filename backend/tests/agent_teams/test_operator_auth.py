@@ -266,7 +266,6 @@ async def test_retry_requires_current_bound_leader_or_operator(
 ):
     client, maker = client_and_db
     scope_id, _, item_id = await _leased_scope_and_workspace(maker, tmp_path)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr("app.api.v1.deps.peer_process.pane_is_alive", lambda *_: True)
     async with maker() as db:
         scope = await db.get(TeamGithubScope, scope_id)
@@ -353,11 +352,6 @@ async def test_retry_requires_current_bound_leader_or_operator(
     assert eligible_retry.status_code == 200
     assert eligible_retry.json()["dispatch_status"] == "pending"
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    unenforced = await client.post(url, headers={"X-Synth-City-Session-Token": tokens["leader"]})
-    assert unenforced.status_code == 403
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-
     async with maker() as db:
         leader_member = (
             await db.execute(
@@ -385,7 +379,6 @@ async def test_team_launch_requires_director_and_agents_can_plan_without_overrid
     client_and_db, operator_token_configured, monkeypatch
 ):
     client, maker = client_and_db
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     async with maker() as db:
         preset = AgentTeamPreset(name="Launch authority", description="", created_by="test")
         db.add(preset)
@@ -432,11 +425,6 @@ async def test_team_launch_requires_director_and_agents_can_plan_without_overrid
             assert refused.status_code == 403, (path, payload)
             assert refused.json()["detail"]["block_code"] == "operator_launch_override_required"
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    unenforced = await client.post(f"{base}/plan-launch", json={}, headers=session_headers)
-    assert unenforced.status_code == 403
-    assert unenforced.json()["detail"] == "authenticated_mcp_session_required"
-
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
@@ -470,7 +458,6 @@ async def test_bridge_spawn_requires_authority_and_agent_cannot_supply_overrides
     client_and_db, operator_token_configured, monkeypatch, tmp_path
 ):
     client, maker = client_and_db
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     session_token = await _agent_session_token(maker)
     async with maker() as db:
         session = (await db.execute(select(MailAgentSession).where(

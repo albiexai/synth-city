@@ -15,7 +15,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import agent_mail as agent_mail_routes
-from app.config import settings
 from app.main import app
 from app.models.database import AgentPaneBinding, GithubWorkItem, MailAgentSession, TeamGithubScope
 from app.models.schemas import MailAgentRegisterRequest, TeamGithubScopeCreate
@@ -53,7 +52,6 @@ async def _bind_the_pane(db, slot):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['operator', 'session'])
 async def test_t_h1_live_new_header_works_and_old_header_is_refused(client, db, slot, monkeypatch, kind):
-    monkeypatch.setattr(settings, 'mail_capability_tokens_required', True)
     monkeypatch.setattr(peer_process, 'pane_is_alive', lambda *_: True)
     await _bind_the_pane(db, slot)
     session = await _slot_session(db, slot, 'synthetic-session')
@@ -93,7 +91,6 @@ async def test_t_h1_terminal_header_is_paired_and_has_no_old_alias(client, db, m
 @pytest.mark.asyncio
 @pytest.mark.parametrize('state', ['closed', 'offline', 'stale-pane'])
 async def test_t_h2_matching_hash_never_revives_an_ineligible_session(client, db, slot, monkeypatch, state):
-    monkeypatch.setattr(settings, 'mail_capability_tokens_required', True)
     monkeypatch.setattr(peer_process, 'pane_is_alive', lambda *_: state != 'stale-pane')
     await _bind_the_pane(db, slot)
     session = await _slot_session(db, slot, 'synthetic-old')
@@ -117,7 +114,6 @@ async def test_t_h2_matching_hash_never_revives_an_ineligible_session(client, db
 async def test_t_h2_stop_then_fresh_registration_gets_new_row_key_and_token(client, db, slot, monkeypatch):
     _call_from_the_pane(monkeypatch)
     await _bind_the_pane(db, slot)
-    monkeypatch.setattr(settings, 'mail_capability_tokens_required', True)
     monkeypatch.setattr(agent_mail_service, 'auto_nudge_members', AsyncMock(return_value=[]))
     request = MailAgentRegisterRequest(source='mcp', provider='codex-cli', cwd=slot.repo_path, session_key='synthetic-before-stop',
                                        team_slot_id=slot.id, team_preset_id=slot.preset_id)
@@ -264,7 +260,6 @@ asyncio.run(main())
     engine = create_async_engine(f'sqlite+aiosqlite:///{copied}')
     monkeypatch.setattr(database, 'engine', engine)
     monkeypatch.setattr(database.settings, 'database_url', f'sqlite+aiosqlite:///{copied}')
-    monkeypatch.setattr(settings, 'mail_capability_tokens_required', True)
     monkeypatch.setattr(agent_mail_service, 'auto_nudge_members', AsyncMock(return_value=[]))
     _call_from_the_pane(monkeypatch)
     try:

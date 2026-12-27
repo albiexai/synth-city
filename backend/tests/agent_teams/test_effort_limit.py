@@ -51,7 +51,6 @@ async def _effort_fixture(tmp_path, monkeypatch):
         await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
 
     async def no_wake(*_args, **_kwargs):
         pass

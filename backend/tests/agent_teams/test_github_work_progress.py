@@ -648,11 +648,9 @@ async def test_remaining_report_scope_race_is_not_cached(db):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_remaining_context_requires_current_scoped_leader_and_rechecks_after_reads(db, monkeypatch):
-    from app.config import settings
     from app.models.database import MailAgentSession, MailTeamMember
     from app.services.agent_mail_service import agent_mail_service
     item, scope, preset, workspace = await seed(db)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr("app.utils.peer_process.pane_is_alive", lambda *_: True)
     owner_slot = await db.get(AgentTeamSlot, item.owner_slot_id)
     owner_slot.position = 1
@@ -776,11 +774,9 @@ async def test_a_changed_identity_during_the_terminal_read_gives_no_context(db, 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_leader_route_returns_the_terminal_context_after_release_and_keeps_its_fences(db, monkeypatch):
-    from app.config import settings
     from app.models.database import MailAgentSession, MailTeamMember
     from app.services.agent_mail_service import agent_mail_service
     item, scope, preset, workspace = await seed(db)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr("app.utils.peer_process.pane_is_alive", lambda *_: True)
     owner_slot = await db.get(AgentTeamSlot, item.owner_slot_id)
     owner_slot.position = 1
@@ -1145,10 +1141,8 @@ async def fdb(monkeypatch, tmp_path):
 @asynccontextmanager
 async def _leader_http(db, monkeypatch, item, scope, preset, service):
     """The Leader route over the same database, with the Leader's own Mail token: (client, path, headers)."""
-    from app.config import settings
     from app.models.database import MailAgentSession, MailTeamMember
     from app.services.agent_mail_service import agent_mail_service
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr("app.utils.peer_process.pane_is_alive", lambda *_: True)
     owner_slot = await db.get(AgentTeamSlot, item.owner_slot_id)
     owner_slot.position = 1

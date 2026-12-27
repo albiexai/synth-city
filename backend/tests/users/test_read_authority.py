@@ -198,7 +198,6 @@ async def read_client(user_store, signin_config, monkeypatch):
 
     monkeypatch.setattr(terminal_access, "_resolve_legacy_session", lambda target: "deck")
     monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
 

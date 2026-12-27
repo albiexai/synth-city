@@ -17,7 +17,6 @@ from sqlalchemy import event, func, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.config import settings
 from app.database import Base, configure_sqlite_connection, get_db
 from app.models.database import (
     FactoryAuditEvent, GithubApprovalRequest, GithubAttemptScopeRevision, GithubWorkItem, MailMessage,
@@ -105,7 +104,6 @@ class HoldTheWriter:
 
 
 async def _setup(db, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _scope, members, tokens, _workspace = await _continuation_approval_fixture(db)
     _stub_continuation_github(monkeypatch)
     return item, tokens[1]

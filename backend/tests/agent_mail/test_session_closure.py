@@ -9,7 +9,6 @@ from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.api.v1.agent_mail as agent_mail_routes
-from app.config import settings
 from app.main import app
 from app.database import Base, _run_sqlite_compat_migrations
 from app.models.database import MailAgentSession, MailTeamMember
@@ -39,12 +38,10 @@ async def registered(db, tmp_path, monkeypatch):
     return request, member, session, token
 
 
-@pytest.mark.parametrize("enforce", [True, False])
 @pytest.mark.parametrize("presented", [None, "wrong", "correct"])
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_closed_key_never_registers_or_rebinds(client, db, registered, monkeypatch, enforce, presented):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", enforce)
+async def test_closed_key_never_registers_or_rebinds(client, db, registered, monkeypatch, presented):
     request, member, session, token = registered
     close = await client.post("/api/v1/agent-mail/agent/close", headers={"X-Synth-City-Session-Token": token})
     assert close.status_code == 200 and close.json()["closed"]

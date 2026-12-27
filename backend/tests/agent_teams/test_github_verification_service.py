@@ -161,11 +161,6 @@ async def _item(db, scope, **kwargs):
 
 
 @pytest.fixture(autouse=True)
-def capability_enforcement(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-
-
-@pytest.fixture(autouse=True)
 def reviewer_acceptance_gate_open(monkeypatch):
     """These tests cover the other merge gates (draft, hold label, approval, budget, head, checks).
 
