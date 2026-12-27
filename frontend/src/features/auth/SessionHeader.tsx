@@ -85,6 +85,7 @@ export function SessionHeader() {
               <AlertDialogDescription>
                 This ends all your sessions: in all browsers, on phones and in terminal clients. Your browser Mail and your
                 open terminals end too. Supervisors and teams keep working.
+                <span className="mt-2 block">Linked chats stay linked. Remove them on the Supervisor page.</span>
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>

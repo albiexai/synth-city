@@ -44,6 +44,10 @@ export const SUPERVISOR_ERRORS: Record<string, ErrorText> = {
   actor_owned_by_other_user: { title: 'Another user already owns this Supervisor', detail: 'Refresh the page to see its current owner.' },
   actor_bound_to_other_users_team: { title: 'Choose a Director of every team this Supervisor serves', detail: 'The selected user does not direct every bound team.' },
   not_team_director: { title: 'You are not a Director of this team', detail: 'Ask a Director of the team to add you, or choose another team.' },
+  conversation_channel_off: { title: 'This chat app is not set up', detail: 'An admin can set it up on the factory.' },
+  conversation_no_supervisor: { title: 'You have no Supervisor to link', detail: 'Launch your Supervisor for a team first. Then link the chat.' },
+  conversation_code_limit: { title: 'Too many codes', detail: 'You asked for many codes in the last hour. Try again later.' },
+  conversation_link_missing: { title: 'That chat is no longer linked', detail: 'The list now shows the current chats.' },
   signin_required: { title: 'Sign in needed', detail: 'Your sign-in ended. Sign in again to use your Supervisor.' },
 }
 const FALLBACK: ErrorText = { title: 'The request was refused', detail: 'Reload the page and try again.' }
