@@ -37,7 +37,7 @@ test('@active Supervisor launch shows the selected team and harness model choice
   await page.route('**/api/v1/supervisor-sessions/launch-options?*', (route) => {
     const query = new URL(route.request().url()).searchParams
     const prefix = `${query.get('preset_id')}-${query.get('provider')}`
-    return route.fulfill({ json: { default_model: `${prefix}-default`, default_effort: 'high', team_models: [
+    return route.fulfill({ json: { default_model: `${prefix}-default`, default_effort: 'high', permission_modes: ['unattended', 'ask'], team_models: [
       { model: `${prefix}-default`, slot_names: ['Leader'], selectable: true },
       { model: `${prefix}-worker`, slot_names: ['Builder', 'Reviewer'], selectable: true },
       { model: `${prefix}-other`, slot_names: ['Other platform'], selectable: false },
@@ -62,9 +62,11 @@ test('@active Supervisor launch shows the selected team and harness model choice
   await expect(dialog.getByRole('option', { name: '6-codex-cli-other (Other platform) — different launch configuration' })).toHaveJSProperty('disabled', true)
   await expect(dialog.getByRole('option', { name: /Placeholder example|5-claude-code-worker/ })).toHaveCount(0)
   await expect(model).toHaveValue('')
+  await expect(dialog.getByRole('radio', { name: 'Work without asking' })).toBeChecked()
+  await dialog.getByText('Ask in the terminal').click()
   const submitted = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/api/v1/supervisor-sessions'))
   await dialog.getByRole('button', { name: 'Launch' }).click()
-  expect((await submitted).postDataJSON()).toEqual({ preset_id: 6, scope_id: 16, provider: 'codex-cli', model: null })
+  expect((await submitted).postDataJSON()).toEqual({ preset_id: 6, scope_id: 16, provider: 'codex-cli', model: null, permission_mode: 'ask' })
   await expect(dialog.getByRole('alert')).toContainText('A team you chose has another Supervisor')
 })
 
@@ -87,7 +89,7 @@ test('@active a stopped Supervisor can launch with another compatible model', as
     { id: 16, preset_id: 5, repo_owner: 'example', repo_name: 'previous' },
   ] } }))
   await page.route('**/api/v1/supervisor-sessions/launch-options?*', (route) => route.fulfill({ json: {
-    default_model: 'fixture-compatible', default_effort: 'high', team_models: [
+    default_model: 'fixture-compatible', default_effort: 'high', permission_modes: ['unattended', 'ask'], team_models: [
       { model: 'fixture-compatible', slot_names: ['Leader'], selectable: true },
       { model: 'fixture-incompatible', slot_names: ['Other platform'], selectable: false },
     ],
@@ -114,7 +116,7 @@ test('@active a stopped Supervisor can launch with another compatible model', as
   await model.selectOption('fixture-compatible')
   const submitted = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/api/v1/supervisor-sessions'))
   await dialog.getByRole('button', { name: 'Launch' }).click()
-  expect((await submitted).postDataJSON()).toEqual({ preset_id: 5, scope_id: 16, provider: 'codex-cli', model: 'fixture-compatible' })
+  expect((await submitted).postDataJSON()).toEqual({ preset_id: 5, scope_id: 16, provider: 'codex-cli', model: 'fixture-compatible', permission_mode: 'ask' })
   await expect(page.getByRole('region', { name: 'Supervisor status: Your Supervisor' }).getByText('Starting')).toBeVisible()
   await expect(dialog).toHaveCount(0)
 })

@@ -2,12 +2,13 @@ import { useState } from 'react'
 import { Play } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { buildEndpoint } from '@/lib/api'
-import { MODAL_SIZES } from '@/lib/constants'
+import { DOC_PATHS, MODAL_SIZES, docsUrl } from '@/lib/constants'
 import { useObservation } from '@/features/factory/reads'
 import type { TeamGithubScopeListResponse } from '@/types/agentTeams'
 import type { ErrorText } from './errors'
-import { PROVIDER_LABELS, type SupervisorLaunchOptions, type SupervisorLaunchRequest, type SupervisorProvider } from './types'
+import { modeLabel, PERMISSION_MODES, PROVIDER_LABELS, type SupervisorLaunchOptions, type SupervisorLaunchRequest, type SupervisorProvider } from './types'
 
 const FIELD = 'mt-1 h-9 w-full rounded-md border bg-card px-2.5 text-sm'
 const PROVIDERS = Object.keys(PROVIDER_LABELS) as SupervisorProvider[]
@@ -27,7 +28,7 @@ function defaultModelLabel(options: SupervisorLaunchOptions | null, failed: bool
  */
 export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose }: {
   teams: { id: number; name: string }[]
-  initial?: Pick<SupervisorLaunchRequest, 'preset_id' | 'scope_id' | 'provider' | 'model'>
+  initial?: Pick<SupervisorLaunchRequest, 'preset_id' | 'scope_id' | 'provider' | 'model' | 'permission_mode'>
   /** The teams read has not answered yet. */
   loading: boolean
   busy: boolean
@@ -47,6 +48,7 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
       prefilled: true,
     } : null,
   )
+  const [chosenMode, setChosenMode] = useState(initial?.permission_mode)
   const [refusal, setRefusal] = useState<ErrorText | null>(null)
   const scopes = useObservation<TeamGithubScopeListResponse>(presetId === null ? null : `agent-teams/presets/${presetId}/github-scopes`, false)
   const repositories = scopes.data?.scopes.filter((scope) => scope.preset_id === presetId) ?? []
@@ -60,12 +62,17 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
   const model = listedSelection?.selectable ? listedSelection.model : ''
   // Keep the stored model visible until the owner deliberately chooses a replacement if it cannot be selected.
   const unavailablePreviousModel = selection?.prefilled && !model ? selection.value : null
-  const ready = presetId !== null && chosenScope !== undefined && unavailablePreviousModel === null
+  const modes = (options?.permission_modes ?? []).filter((id) => Object.hasOwn(PERMISSION_MODES, id))
+  // Without the list, the launch uses the chosen mode or the factory's default, and the factory checks it.
+  const mode = modes.length === 0 ? chosenMode : modes.find((id) => id === (chosenMode ?? modes[0]))
+  // The factory no longer allows the recorded mode. The owner chooses again: the form never changes it silently.
+  const retiredMode = modes.length > 0 && mode === undefined ? chosenMode : undefined
+  const ready = presetId !== null && chosenScope !== undefined && unavailablePreviousModel === null && retiredMode === undefined
 
   async function submit() {
     if (!ready) return
     setRefusal(null)
-    const failure = await onSubmit({ preset_id: presetId, scope_id: chosenScope.id, provider, model: model || null })
+    const failure = await onSubmit({ preset_id: presetId, scope_id: chosenScope.id, provider, model: model || null, permission_mode: mode })
     if (failure) setRefusal(failure)
   }
 
@@ -106,6 +113,29 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
               </label>
               <p id="supervisor-model-help" className="mt-1 text-xs font-normal text-muted-foreground">Team default follows the team's settings at launch. An explicit model is saved for Restart.</p>
               {unavailablePreviousModel && <p role="status" className="mt-1 text-xs font-normal text-muted-foreground">Choose an available model or Team default to launch.</p>}
+            </div>
+            <div>
+              <p id="supervisor-mode">When it needs permission</p>
+              {modes.length > 0 ? (
+                <RadioGroup className="mt-2 gap-3" aria-labelledby="supervisor-mode" value={mode ?? ''} onValueChange={setChosenMode}>
+                  {modes.map((id) => (
+                    <div key={id} className="flex items-start gap-2">
+                      <RadioGroupItem value={id} id={`supervisor-mode-${id}`} aria-describedby={`supervisor-mode-${id}-limits`} className="mt-0.5 shrink-0" />
+                      <div className="min-w-0">
+                        <label htmlFor={`supervisor-mode-${id}`} className="cursor-pointer">{modeLabel(id)}</label>
+                        <p id={`supervisor-mode-${id}-limits`} className="text-xs font-normal text-muted-foreground">{PERMISSION_MODES[id].limits[provider]}</p>
+                      </div>
+                    </div>
+                  ))}
+                </RadioGroup>
+              ) : (
+                <p role="status" className="mt-1 text-xs font-normal text-muted-foreground">
+                  {!options && !launchOptions.error ? 'Reading the choices…' : 'The choices could not be read.'}
+                  {` A launch uses ${mode ? `“${modeLabel(mode)}”` : "the factory's default"}.`}
+                </p>
+              )}
+              {retiredMode && <p role="status" className="mt-1 text-xs font-normal text-muted-foreground">{`This factory no longer allows “${modeLabel(retiredMode)}”. Choose another mode to launch.`}</p>}
+              <a className="mt-1 inline-block text-xs font-normal text-primary underline" href={docsUrl(DOC_PATHS.supervisorLimits)} target="_blank" rel="noreferrer">About these limits</a>
             </div>
           </div>
         )}
