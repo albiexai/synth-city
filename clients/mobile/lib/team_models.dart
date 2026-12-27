@@ -248,3 +248,53 @@ final class SupervisorObservation {
     );
   }
 }
+
+final class TeamRepository {
+  const TeamRepository._(this.id, this.name);
+
+  final int id;
+  final String name; // owner/repository
+
+  static List<TeamRepository> _list(_Json data, int presetId) => [
+    for (final value in _expect<List<Object?>>(data['scopes']))
+      if (_expect<_Json>(value) case final row when row['preset_id'] == presetId)
+        TeamRepository._(
+          _positiveId(row['id']),
+          '${_expect<String>(row['repo_owner'])}/'
+          '${_expect<String>(row['repo_name'])}',
+        ),
+  ];
+}
+
+/// What the factory offers for a launch of one team with one harness.
+final class SupervisorLaunchOptions {
+  const SupervisorLaunchOptions._(
+    this.defaultModel,
+    this.defaultEffort,
+    this.models,
+    this.permissionModes,
+    this.efforts,
+  );
+
+  final String? defaultModel, defaultEffort;
+  final List<String> models; // Only those that can be selected.
+  final List<String> permissionModes, efforts;
+
+  static SupervisorLaunchOptions _decode(_Json data) {
+    List<String> words(String key) => [
+      for (final value in _expect<List<Object?>>(data[key]))
+        _expect<String>(value),
+    ];
+    return SupervisorLaunchOptions._(
+      TeamMember._text(data['default_model']),
+      TeamMember._text(data['default_effort']),
+      [
+        for (final value in _expect<List<Object?>>(data['team_models']))
+          if (_expect<_Json>(value) case final row when row['selectable'] == true)
+            _expect<String>(row['model']),
+      ],
+      words('permission_modes'),
+      words('efforts'),
+    );
+  }
+}
