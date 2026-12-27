@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from time import monotonic
 from typing import TYPE_CHECKING
 
+import httpx
 from sqlalchemy import DateTime, String, and_, bindparam, cast, func, literal, or_, select, text, update
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -156,6 +157,11 @@ async def unacknowledged_plans(db: AsyncSession, *conditions):
         )
         .order_by(GithubWorkItem.id)
     )).all()
+
+
+def is_redirect(error: Exception) -> bool:
+    """GitHub redirects the name of a repository only when it has another one."""
+    return isinstance(error, httpx.HTTPStatusError) and error.response.is_redirect
 
 
 def _visible_finding():
@@ -527,6 +533,8 @@ class OperationsHealthService:
 
     async def record_ready_list(self, scope_id: int, error: Exception | None) -> None:
         """Called once in each poll. The third failure in a row opens the finding, a full list closes it."""
+        reason = "GitHub redirects its name, so the repository has another name" if error and is_redirect(error) \
+            else type(error).__name__
         failures = self._ready_list[scope_id] = self._ready_list.get(scope_id, 0) + 1 if error else 0
         subject = f"scope:{scope_id}"
         try:
@@ -537,7 +545,7 @@ class OperationsHealthService:
                     await self._open(
                         db, kind=READY_LIST_UNREADABLE, subject=subject, scope_id=scope_id,
                         detail=(f"The list of ready issues of scope {scope_id} could not be read for {failures} polls "
-                                f"in a row ({type(error).__name__}). No new work starts there. Work under way goes on."))
+                                f"in a row ({reason}). No new work starts there. Work under way goes on."))
         except Exception:
             self._failed("ready list record")
 
@@ -830,8 +838,9 @@ class OperationsHealthService:
                         "to either one, so a dependency on them waits. Make sure that the scope points to the right "
                         "repository. If it has work of the other one, remove the scope and add it again."
                         if now_named is None else
-                        f"Scope {scope_id} watches {watched}, but the repository is now {now_named}. Change the scope "
-                        "to the new name when its current work is finished.")
+                        f"Scope {scope_id} watches {watched}, but the repository is now {now_named}. Change the name "
+                        "in the settings of this repository. Waiting work stays. Work that has started or stopped must "
+                        "end first.")
                     await self._open(db, kind=REPOSITORY_RENAMED, subject=subject, scope_id=scope_id, detail=detail)
                 await self._resolve(db, [finding for finding in await self._open_findings(db, REPOSITORY_RENAMED)
                                          if finding.subject not in kept])
