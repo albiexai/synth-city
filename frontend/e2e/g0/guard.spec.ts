@@ -1,11 +1,16 @@
+import type { Page } from '@playwright/test'
 import { expect, test } from '../support/guard'
+import { AS_ADMIN } from '../support/person'
 
 // Self-test of the guard fixture: each rule records a violation. Each journey
 // clears the violations it caused on purpose, so the fixture passes after it.
 
+/** Read a work item that does not exist, as the admin: without a session the answer is 401, not 404. */
+const readMissingItem = (page: Page) => page.evaluate((init) => fetch('/api/v1/factory/work-items/999999', init), AS_ADMIN).then(() => undefined)
+
 test('@active the guard records an unexpected 4xx', async ({ page, guard }) => {
   await page.goto('/')
-  await page.evaluate(() => fetch('/api/v1/factory/work-items/999999'))
+  await readMissingItem(page)
   await expect.poll(() => guard.violations.join('\n')).toContain('unexpected 404: GET /api/v1/factory/work-items/999999')
   guard.violations.length = 0
 })
@@ -13,10 +18,10 @@ test('@active the guard records an unexpected 4xx', async ({ page, guard }) => {
 test('@active the guard accepts a declared status and fails a repeat after it', async ({ page, guard }) => {
   guard.expectStatus('GET', /\/api\/v1\/factory\/work-items\/999999$/, 404)
   await page.goto('/')
-  await page.evaluate(() => fetch('/api/v1/factory/work-items/999999'))
+  await readMissingItem(page)
   await expect.poll(() => guard.clientErrorKeys()).toContain('GET /api/v1/factory/work-items/999999')
   expect(guard.violations).toEqual([])
-  await page.evaluate(() => fetch('/api/v1/factory/work-items/999999'))
+  await readMissingItem(page)
   await expect.poll(() => guard.violations.join('\n')).toContain('repeated request after 404')
   guard.violations.length = 0
 })

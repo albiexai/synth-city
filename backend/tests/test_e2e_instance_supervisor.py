@@ -163,6 +163,8 @@ def output_after_snapshot(client: httpx.Client, session_id: int) -> None:
 def test_supervisor_runs_on_its_own_server_with_the_instance_layout(instance, root):
     process, client, log = instance
     agents, supervisors = root / "tmux" / "deck-e2e.sock", root / "tmux" / "deck-e2e-supervisor.sock"
+    # The fake GitHub alone turns sign-in on; only required sign-in remembers sessions.
+    assert client.get("/api/v1/auth/status").raise_for_status().json()["remembered_sessions"] is True
     user_id = sign_in(client)
     # The Quiet team: the Release team already has an outside Supervisor.
     client.post("/api/v1/agent-teams/presets/2/directors", json={"user_id": user_id}).raise_for_status()
