@@ -5,11 +5,11 @@ The policy lock covers every decision. The caller owns the transaction, and ``no
 import re
 import secrets
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import ConversationLink, ConversationLinkCode, ConversationMessage, MailExternalActor
@@ -85,6 +85,10 @@ async def create_code(
     await serialize_policy_write(db)
     if actor_id not in await users_supervisors(db, user_id):
         raise LinkError("conversation_no_supervisor")
+    made = await db.scalar(select(func.count(ConversationLinkCode.id)).where(
+        ConversationLinkCode.user_id == user_id, ConversationLinkCode.created_at > now - timedelta(hours=1)))
+    if made >= limits.LINK_CODES_PER_USER_PER_HOUR:
+        raise LinkError("conversation_code_limit")
     await db.execute(update(ConversationLinkCode).where(
         ConversationLinkCode.user_id == user_id, ConversationLinkCode.channel == channel,
         ConversationLinkCode.used_at.is_(None), ConversationLinkCode.cancelled_at.is_(None),
@@ -154,6 +158,23 @@ async def redeem_code(
         db, link, direction="in", speaker="owner", kind="link_code", state="failed", state_reason="link_code", now=now,
         entry_method=entry_method, external_message_id=external_message_id, sent_at=sent_at, received_at=now)
     await _record(db, "linked", channel, found.actor_id, _user(found.user_id), now)
+    return link
+
+
+async def choose_unprompted(db: AsyncSession, link_id: int, *, user_id: int) -> ConversationLink:
+    """Give this link of the user the messages that its Supervisor starts. One link of a Supervisor has them."""
+    await serialize_policy_write(db)
+    link = await db.scalar(select(ConversationLink).where(
+        ConversationLink.id == link_id, ConversationLink.owner_user_id == user_id,
+        ConversationLink.removed_at.is_(None)).execution_options(populate_existing=True))
+    if link is None:
+        raise LinkError("conversation_link_missing")
+    # First the old one: the database allows only one at a time.
+    await db.execute(update(ConversationLink).where(
+        ConversationLink.actor_id == link.actor_id, ConversationLink.id != link_id,
+        ConversationLink.receives_unprompted).values(receives_unprompted=False))
+    link.receives_unprompted = True
+    await db.flush()
     return link
 
 

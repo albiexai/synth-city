@@ -21,8 +21,8 @@ All 68 `Settings` fields in v4.6 are grouped below.
 
 | Variable | Type | Default | Notes |
 |---|---|---|---|
-| `APP_NAME` | `str` | `"Albiex Synth City"` | FastAPI title and `name` field on `/health` and fallback `/` |
-| `APP_VERSION` | `str` | `"4.6.0"` | FastAPI version and `version` field on `/health` and fallback `/` |
+| `APP_NAME` | `str` | `"Albiex Synth City"` | FastAPI title, and the `name` field on `/api/v1/health` and the fallback `/` |
+| `APP_VERSION` | `str` | `"4.6.0"` | FastAPI version, and the `version` field on `/api/v1/health` |
 | `DEBUG` | `bool` | `false` | Enables SQLAlchemy SQL statement logging (`echo=DEBUG`); bound parameter values stay redacted (`hide_parameters=True`) |
 | `API_V1_PREFIX` | `str` | `"/api/v1"` | URL prefix for all v1 API routes |
 | `CORS_ORIGINS` | `list[str]` | `["http://localhost:5173", "http://127.0.0.1:5173"]` | Allowed CORS origins; also used for `ui` vs `api` audit attribution when checking the browser `Origin` header |
@@ -92,7 +92,7 @@ GitHub sign-in is available when the client ID and the client secret are not bla
 
 | Variable | Type | Default | Bounds / Notes |
 |---|---|---|---|
-| `SIGNIN_REQUIRED` | `bool` | `true` | Still accepted, but a value set here is ignored: sign-in is always required |
+| `SIGNIN_REQUIRED` | any | none | No longer used: sign-in is always required. Any value is accepted and ignored, and the backend logs a warning at startup. Remove the line |
 | `GITHUB_OAUTH_CLIENT_ID` | `str` | `""` | Client ID of the GitHub OAuth App used for browser and device sign-in |
 | `GITHUB_OAUTH_CLIENT_SECRET` | `str` | `""` | Client secret of the GitHub OAuth App, used for the browser code exchange; hidden from `repr` |
 | `GITHUB_OAUTH_BASE_URL` | `str` | `"https://github.com"` | Base URL for the GitHub authorize, token and device-code endpoints |
