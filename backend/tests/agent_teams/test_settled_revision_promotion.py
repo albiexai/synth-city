@@ -19,7 +19,6 @@ from sqlalchemy import select as _select
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.config import settings
 from app.database import Base
 from app.models.database import (
     GithubAttemptScopeRevision, GithubHeadReview, GithubRequiredCheckWatch, GithubRevisionReview, MailTeamMember,
@@ -44,7 +43,6 @@ LOGGER = "app.services.github_verification_service"
 
 @pytest.fixture(autouse=True)
 def enforcement(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(github_approval_service, "github_read_token", AsyncMock(return_value=None))
 
 

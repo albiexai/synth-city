@@ -73,7 +73,6 @@ async def _amendment_case(tmp_path_factory):
 
 
 async def _make_healthy_attempt(db, monkeypatch, tmp_path, variant=None):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
     monkeypatch.setattr(agent_mail_service, "auto_nudge_members", AsyncMock())
     item, members, _tokens = await _dispatch_approval_fixture(db)

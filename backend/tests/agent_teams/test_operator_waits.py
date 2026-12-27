@@ -62,7 +62,6 @@ async def _events(db, kinds):
 # Checkpoint holds
 async def _held(client, db, monkeypatch):
     """A recovery-only continuation request: the owner waits at decision_hold for the operator."""
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(settings, "operator_token", OPERATOR)
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: True)
     item, scope, members, tokens, _workspace = await _continuation_approval_fixture(db)

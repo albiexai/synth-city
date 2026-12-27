@@ -114,7 +114,6 @@ async def test_t_o1_existing_compat_marker_prevents_destructive_replay(v31_insta
 @pytest.mark.asyncio
 @pytest.mark.parametrize("gate", ["valid", "reacquired", "expired", "hold", "unapproved"])
 async def test_t_o1_same_hash_never_bypasses_lease_expiry_hold_or_approval(client, db, monkeypatch, gate):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(agent_mail_service, "auto_nudge_members", AsyncMock(return_value=[]))
     item, scope, _members, tokens, workspace = await _continuation_approval_fixture(db)
     workspace.lease_token = LEASE_TOKEN

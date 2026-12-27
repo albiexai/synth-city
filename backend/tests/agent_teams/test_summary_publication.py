@@ -640,7 +640,6 @@ async def test_summary_routes_retry_when_github_check_runs_are_unavailable(fx, m
     async def mint(scope):
         return "fixture-token"
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     async with fx.maker() as db:  # the real check accepts only a Leader that Mail can wake
         await db.execute(update(MailAgentSession).values(wake_enabled=True))
         await db.commit()

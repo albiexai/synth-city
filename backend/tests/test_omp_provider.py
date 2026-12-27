@@ -455,6 +455,4 @@ def test_omp_mail_readiness_requires_fixed_versions_and_dependencies(isolated_mo
     version, dependency = b"omp/19.4.4", b"ready"
     omp_mail_readiness._cached_probe.cache_clear()
     assert omp_mail_readiness.omp_mail_readiness() == (True, None)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    assert omp_mail_readiness.omp_mail_readiness() == (False, "oh-my-pi Agent Mail requires capability tokens")
     omp_mail_readiness._cached_probe.cache_clear()

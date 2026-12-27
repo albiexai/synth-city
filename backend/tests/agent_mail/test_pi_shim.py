@@ -192,7 +192,6 @@ def gated(db):
 @pytest.mark.asyncio
 async def test_omp_registration_route_requires_the_verified_mcp_pane(db, gated, tmp_path, monkeypatch):
     from app.api.v1 import agent_mail as routes
-    from app.config import settings
     from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot
     from app.services import omp_activity_service
     from app.utils.peer_process import PeerPane
@@ -208,7 +207,6 @@ async def test_omp_registration_route_requires_the_verified_mcp_pane(db, gated, 
     db.add(AgentPaneBinding(pane_pid=pane.pane_pid, pane_proc_start=pane.pane_proc_start,
                             slot_id=slot.id, preset_id=team.id))
     await db.commit()
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(routes, "resolve_request_pane", lambda _: pane)
     monkeypatch.setattr(omp_activity_service, "omp_registration_matches", lambda *_: True)
     body = {"provider": "omp-cli", "source": "mcp", "session_key": "mcp:omp-fixture",
@@ -222,9 +220,6 @@ async def test_omp_registration_route_requires_the_verified_mcp_pane(db, gated, 
             assert result.json()["detail"] == detail
 
         await refused(source="hook")
-        with monkeypatch.context() as missing_tokens:
-            missing_tokens.setattr(settings, "mail_capability_tokens_required", False)
-            await refused()
         with monkeypatch.context() as missing_pane:
             missing_pane.setattr(routes, "resolve_request_pane", lambda _: None)
             await refused("bind_unverifiable")  # Sign-in refuses a claim with no pane before the OMP check.
