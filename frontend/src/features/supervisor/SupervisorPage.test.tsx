@@ -28,7 +28,8 @@ const SECRETS = { pane_id: '%77-pane', pane_pid: 424242, checkout_path: '/srv/ch
 function session(over: Partial<SupervisorSession> = {}): SupervisorSession {
   return {
     id: 5, actor_id: 9, owner_user_id: 1, preset_id: 7, scope_id: 21, provider: 'claude-code', model: 'opus-5.5', effort: null, state: 'running',
-    created_at: '2026-12-16T07:40:00Z', started_at: '2026-12-16T07:42:00Z', ended_at: null, end_reason: null, my_role: 'type', ...SECRETS, ...over,
+    created_at: '2026-12-16T07:40:00Z', started_at: '2026-12-16T07:42:00Z', ended_at: null, end_reason: null, my_role: 'type',
+    can_restart: true, can_resume: true, ...SECRETS, ...over,
   } as SupervisorSession
 }
 type Call = { method: string; path: string; body: Record<string, unknown> | undefined; query?: string }
@@ -179,7 +180,7 @@ it('sends one request when Launch is clicked twice quickly', async () => {
 it('sends one request when two clicks land before the page draws the disabled button', async () => {
   const calls = serve({ rows: [session({ state: 'lost' })] }, (call) => call.method === 'POST' ? new Response(null, { status: 409 }) : undefined)
   show()
-  const again = await screen.findByRole('button', { name: 'Launch again' })
+  const again = await screen.findByRole('button', { name: 'Restart' })
 
   // Both clicks run inside one batch, so the first one has not yet disabled the button when the second arrives.
   act(() => { fireEvent.click(again); fireEvent.click(again) })
@@ -195,8 +196,12 @@ const STATES: [string, Partial<SupervisorSession>, boolean, string, string[]][] 
   ['waiting for input', {}, true, 'Waiting for input', ['Restart', 'Stop']],
   ['stopping', { state: 'stopping' }, false, 'Stopping', []],
   ['stopped', { state: 'stopped', ended_at: '2026-12-16T08:00:00Z' }, false, 'Stopped', ['Resume', 'Start fresh']],
-  ['lost', { state: 'lost' }, false, 'Lost', ['Launch again']],
-  ['failed', { state: 'failed', started_at: null }, false, 'Launch failed', ['Try again']],
+  ['lost', { state: 'lost' }, false, 'Lost', ['Restart', 'Start fresh']],
+  ['lost without a conversation', { state: 'lost', can_resume: false }, false, 'Lost', ['Restart']],
+  ['failed', { state: 'failed', started_at: null, can_resume: false }, false, 'Launch failed', ['Restart']],
+  ['stopped, team moved', { state: 'stopped', can_restart: false, can_resume: false }, false, 'Stopped', ['Launch with other settings']],
+  ['lost, team moved', { state: 'lost', can_restart: false, can_resume: false }, false, 'Lost', ['Launch with other settings']],
+  ['failed, team moved', { state: 'failed', can_restart: false, can_resume: false }, false, 'Launch failed', ['Launch with other settings']],
 ]
 it.each(STATES)('renders the %s state with its text and controls', async (_name, over, waiting, badge, controls) => {
   serve({ rows: [session(over)], waiting })
@@ -208,7 +213,10 @@ it.each(STATES)('renders the %s state with its text and controls', async (_name,
   expect(within(card).getByText('Core team')).toBeInTheDocument()
   expect(within(card).getByText('You')).toBeInTheDocument()
   expect(within(card).queryAllByRole('button').map((button) => button.textContent)).toEqual(controls)
-  if (over.state === 'lost') expect(within(card).getByText('The pane was lost; launch again.')).toBeInTheDocument()
+  if (over.state === 'lost') expect(within(card).getByText(over.can_restart === false
+    ? 'The pane was lost; launch again.' : 'The pane was lost. Restart it with the same settings.')).toBeInTheDocument()
+  // The launch form is offered once for each ended session, in the card or below it.
+  expect(screen.queryAllByRole('button', { name: 'Launch with other settings' })).toHaveLength(['stopped', 'lost', 'failed'].includes(over.state ?? '') ? 1 : 0)
 })
 
 it('shows the own Supervisor first and lets the user switch to a watch-only terminal', async () => {
@@ -262,14 +270,31 @@ it('calls the stop and restart routes of the own session', async () => {
   ])
 })
 
-it('launches again with the same team, repository, harness and model', async () => {
-  const calls = serve({ rows: [session({ state: 'lost', model: null })] }, (call) => call.method === 'POST' ? json(session()) : undefined)
+it.each([[true, 'resume'], [false, 'plain']])('restarts a lost Supervisor with its recorded settings (conversation: %s)', async (canResume, mode) => {
+  const calls = serve({ rows: [session({ state: 'lost', can_resume: canResume })] }, (call) => call.method === 'POST' ? json(session()) : undefined)
   const actor = show()
 
-  await actor.click(await screen.findByRole('button', { name: 'Launch again' }))
+  await actor.click(await screen.findByRole('button', { name: 'Restart' }))
 
-  await waitFor(() => expect(writes(calls)).toHaveLength(1))
-  expect(writes(calls)[0].body).toEqual({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null, effort: null })
+  await waitFor(() => expect(writes(calls)).toEqual([{ method: 'POST', path: 'supervisor-sessions/5/restart', body: { mode } }]))
+})
+
+it('says why a restart is refused and offers the filled-in form when the team has moved', async () => {
+  const world = { rows: [session({ state: 'lost', scope_id: 22 })] }
+  serve(world, (call) => {
+    if (call.method !== 'POST') return undefined
+    world.rows = [session({ state: 'lost', scope_id: 22, can_restart: false, can_resume: false })]
+    return refuse('supervisor_restart_unbound')
+  })
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Restart' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent(SUPERVISOR_ERRORS.supervisor_restart_unbound.title)
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Restart' })).toBeNull())
+  await actor.click(screen.getByRole('button', { name: 'Launch with other settings' }))
+
+  const dialog = screen.getByRole('dialog', { name: 'Launch your Supervisor' })
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('22'))
 })
 
 it.each([[7, 22], [11, 31]])('launches a stopped Supervisor for team %s and scope %s with other settings', async (presetId, scopeId) => {

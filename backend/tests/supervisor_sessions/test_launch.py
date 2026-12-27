@@ -90,10 +90,14 @@ async def env(tmp_path, monkeypatch, signin_config):
     await engine.dispose()
 
 
-async def _launch(env, *, principal=None, payload=None):
+# The Supervisor server answers, and it has no pane. A launch asks it about sessions that failed or were lost.
+NO_PANES = SimpleNamespace(panes=dict, boot_id=lambda: "fixture-boot", process_matches=lambda pid, start: False)
+
+
+async def _launch(env, *, principal=None, payload=None, **options):
     async with env.sessions() as db:
         return await service.launch(
-            db, principal or env.principal, payload or env.payload, spawner=env.spawner,
+            db, principal or env.principal, payload or env.payload, spawner=env.spawner, **options,
         )
 
 
@@ -376,7 +380,7 @@ async def test_recent_managed_checkin_does_not_block_relaunch(env):
         row = await db.get(SupervisorSession, first.id)
         row.state, row.ended_at = "lost", datetime.utcnow()
         await db.commit()
-    second = await _launch(env)
+    second = await _launch(env, probe=NO_PANES)
     assert first.actor_id == second.actor_id == actor
     assert first.tmux_session != second.tmux_session
 
@@ -538,8 +542,8 @@ async def test_launch_detects_removed_authority_recheck(env, monkeypatch, fact):
 
 async def _assert_policy_locks(env, monkeypatch):
     engine = env.sessions.kw["bind"].sync_engine
-    phases = {"reservation": [], "post-checkout": []}
-    phase = "reservation"
+    phases = {"proof": [], "reservation": [], "post-checkout": []}
+    phase = "proof"
 
     def record_sql(conn, cursor, statement, params, context, executemany):
         normalized = " ".join(statement.upper().split())
@@ -547,7 +551,10 @@ async def _assert_policy_locks(env, monkeypatch):
             phases[phase].append(normalized)
 
     def commit(conn):
+        nonlocal phase
         phases[phase].append("COMMIT")
+        if phase == "proof":
+            phase = "reservation"
 
     async def checkout(scope, actor_id, *, actor_display_name):
         nonlocal phase
@@ -569,6 +576,9 @@ async def _assert_policy_locks(env, monkeypatch):
     finally:
         event.remove(engine, "commit", commit)
         event.remove(engine, "before_cursor_execute", record_sql)
+    # Before the lock: only the sessions to prove ended, in a transaction of their own.
+    [ended, committed] = phases.pop("proof")
+    assert ended.startswith("SELECT SUPERVISOR_SESSIONS.ID") and committed == "COMMIT"
     for name, calls in phases.items():
         assert calls[0].startswith("UPDATE FACTORY_USERS SET ID=FACTORY_USERS.ID"), f"{name} must lock before reads"
         assert any(call.startswith("SELECT ") for call in calls)
@@ -701,7 +711,7 @@ async def _api(env, monkeypatch):
     real_launch = service.launch
 
     async def launch_with_fake(db, principal, request, **options):
-        return await real_launch(db, principal, request, **{"spawner": env.spawner, **options})
+        return await real_launch(db, principal, request, **{"spawner": env.spawner, "probe": NO_PANES, **options})
 
     monkeypatch.setattr(service, "launch", launch_with_fake)
     monkeypatch.setattr(read_authority, "_read_db", asynccontextmanager(lambda request: fixture_db()))
@@ -836,7 +846,7 @@ async def test_mode_is_audited(env, monkeypatch):
     with pytest.raises(service.SupervisorSessionError):
         await _launch(env, payload=env.payload.model_copy(update={"permission_mode": "full_access"}))
     env.spawner.failure = None
-    await _launch(env)
+    await _launch(env, probe=NO_PANES)
     async with env.sessions() as db:
         events = (await db.scalars(select(FactoryAuditEvent).where(
             FactoryAuditEvent.event_kind == "supervisor_session.launch").order_by(FactoryAuditEvent.id))).all()
