@@ -1,3 +1,1 @@
 # SI-C8: Users and sign-in. Test files that still run with sign-in off. Paths are relative to backend/.
-tests/users/test_single_user_probe.py
-tests/users/test_single_user_unchanged.py
