@@ -169,6 +169,8 @@ Watching is read-only. All 80 columns fit the phone’s width, even after rotati
 
 Rotate a live terminal to landscape for full-screen output. Tap the terminal to show or hide its controls. Rotate back to portrait to restore the usual layout, or use Android Back to leave the viewer. If Android’s first full-screen prompt interrupts the stream, dismiss it and tap **Reconnect**.
 
+On your own Supervisor’s terminal, tap **Type**. This needs **Allow control** at sign-in. Use the keys, or write text and tap **Send text**. Send does not press **Enter**. If another writer takes the pane, or the connection stops, the app returns to watch and drops the unsent text. Leaving the app ends typing. The app does not save typed text, and it asks the keyboard not to learn it.
+
 **Teams** shows each team’s description, autonomy, dispatch pause state and configured member count from the roster. Select a team to see its Supervisor. The app reads the selected team’s cached summary, never the protected Supervisor endpoint, and refresh does not force the controller to recompute it. Check-in and due times are relative; long-press for the absolute local time, also available to TalkBack. Status comes from the controller, not the phone’s clock. A missing observation is distinct from an explicitly unbound Supervisor. A failed refresh keeps the last observation with a retry banner; it does not mean the Supervisor missed a check-in.
 
 Choose **Team members** on that team’s detail screen to see each member’s role, harness, model and reasoning effort. Missing names, roles and harnesses show **Unknown**; missing models and reasoning efforts show **Not reported**. The app does not show or save charters, prompts, session identifiers or other launch settings.

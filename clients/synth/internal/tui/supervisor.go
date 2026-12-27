@@ -43,14 +43,38 @@ type supervisorActions interface {
 
 var harnesses = [...]string{"claude-code", "codex-cli"}
 
+// permissionModes are the words for the controller's modes. limits follow harnesses:
+// they are the limits text of the web page, per harness.
+var permissionModes = map[string]struct {
+	label  string
+	limits [len(harnesses)]string
+}{
+	"unattended": {"Work without asking", [...]string{
+		"It can use Mail, git, GitHub and its own checkout. Everything else is refused, without a question. It does not load your own Claude settings, plugins or skills. This is not a security barrier: an allowed git or gh command can start other programs.",
+		"It can use Mail, GitHub and its own checkout, and it can reach the network. It cannot commit; it hands code changes to a builder.",
+	}},
+	"ask":         {"Ask in the terminal", [...]string{askLimits, askLimits}},
+	"full_access": {"Full access", [...]string{"Nothing is refused.", "Nothing is refused."}},
+}
+
+const (
+	askLimits = "It stops at each prompt until you answer. Chat messages wait too."
+	limitsURL = "https://albiex.org/docs/guide/supervisor-guide"
+)
+
+// modeLabel names a mode. A mode this client does not know keeps the controller's word.
+func modeLabel(mode string) string { return plain(cmp.Or(permissionModes[mode].label, mode)) }
+
 // launchForm holds the choices of the Launch form. Model and effort 0 mean the harness default.
+// Mode 0 is the first mode the controller lists, its default.
 type launchForm struct {
-	repos                        []factory.SupervisorRepository
-	options                      map[string]factory.SupervisorOptions
-	reading                      bool
-	err                          error
-	field                        int // 0 repository, 1 harness, 2 model, 3 effort
-	repo, harness, model, effort int
+	repos                              []factory.SupervisorRepository
+	options                            map[string]factory.SupervisorOptions
+	reading                            bool
+	err                                error
+	field                              int // 0 repository, 1 harness, 2 model, 3 effort, 4 mode
+	repo, harness, model, effort, mode int
+	offset                             int // rows scrolled; a new form starts at its top
 }
 
 type launchChoices struct {
@@ -301,23 +325,27 @@ func (m *model) supervisorKey(key string) tea.Cmd {
 	case "home", "g":
 		a.offset = 0
 	case "up", "k", "down", "j", "pgup", "pgdown", "end", "G":
-		page := max(1, m.height-2)
-		last := max(0, len(a.rows(false, max(1, m.width), time.Now(), m.frozen))-page)
-		a.offset = min(a.offset, last)
-		switch key {
-		case "up", "k":
-			a.offset = max(0, a.offset-1)
-		case "down", "j":
-			a.offset = min(last, a.offset+1)
-		case "pgup":
-			a.offset = max(0, a.offset-page)
-		case "pgdown":
-			a.offset = min(last, a.offset+page)
-		default:
-			a.offset = last
-		}
+		a.offset = m.supervisorScrolled(a.offset, key)
 	}
 	return nil
+}
+
+// supervisorScrolled is the offset after a scroll key, within the rows shown now.
+func (m *model) supervisorScrolled(offset int, key string) int {
+	page := max(1, m.height-2)
+	last := max(0, len(m.supervisor.rows(false, max(1, m.width), time.Now(), m.frozen))-page)
+	offset = min(offset, last)
+	switch key {
+	case "up", "k":
+		return max(0, offset-1)
+	case "down", "j":
+		return min(last, offset+1)
+	case "pgup":
+		return max(0, offset-page)
+	case "pgdown":
+		return min(last, offset+page)
+	}
+	return last
 }
 
 // supervisorDo returns the client when the screen may act: the console list
@@ -343,6 +371,16 @@ func (m *model) ownConsole(verb string) *factory.SupervisorSession {
 	return nil
 }
 
+// restartable is the user's newest ended console, when it failed or was lost and
+// the controller offers a restart. A running console of the user comes first.
+func (a *supervisorPanel) restartable() *factory.SupervisorSession {
+	s := a.last
+	if s == nil || !s.CanRestart || s.State != "failed" && s.State != "lost" || len(a.sessions) > 0 && a.sessions[0].Role == "type" {
+		return nil
+	}
+	return s
+}
+
 func (m *model) supervisorActionKey(key string) tea.Cmd {
 	a := m.supervisor
 	if _, ok := m.supervisorDo(); !ok || a.busy {
@@ -360,6 +398,10 @@ func (m *model) supervisorActionKey(key string) tea.Cmd {
 		}
 		return nil
 	case "X", "R":
+		if old := a.restartable(); key == "R" && old != nil {
+			a.prompt, a.target = "restart", old.ID
+			return nil
+		}
 		own := m.ownConsole(map[string]string{"X": "stop it", "R": "restart it"}[key])
 		if own == nil {
 			return nil
@@ -509,6 +551,14 @@ func effortDefault(o factory.SupervisorOptions) string {
 
 func (f *launchForm) choices() factory.SupervisorOptions { return f.options[harnesses[f.harness]] }
 
+// fields is how many rows the form has. A controller that lists no mode gets no Mode row.
+func (f *launchForm) fields() int {
+	if len(f.choices().Modes) == 0 {
+		return 4
+	}
+	return 5
+}
+
 // count is how many values a field has. Model and effort also have the default.
 func (f *launchForm) count(field int) int {
 	switch field {
@@ -518,8 +568,10 @@ func (f *launchForm) count(field int) int {
 		return len(harnesses)
 	case 2:
 		return 1 + len(f.choices().Models)
+	case 3:
+		return 1 + len(f.choices().Efforts)
 	}
-	return 1 + len(f.choices().Efforts)
+	return len(f.choices().Modes)
 }
 
 func (f *launchForm) step(delta int) {
@@ -527,10 +579,10 @@ func (f *launchForm) step(delta int) {
 	if n == 0 {
 		return
 	}
-	at := map[int]*int{0: &f.repo, 1: &f.harness, 2: &f.model, 3: &f.effort}[f.field]
+	at := map[int]*int{0: &f.repo, 1: &f.harness, 2: &f.model, 3: &f.effort, 4: &f.mode}[f.field]
 	*at = (*at + delta + n) % n
 	if f.field == 1 {
-		f.model, f.effort = 0, 0 // the new harness has its own choices
+		f.model, f.effort, f.mode = 0, 0, 0 // the new harness has its own choices
 	}
 }
 
@@ -540,10 +592,12 @@ func (m *model) launchFormKey(key string) tea.Cmd {
 	switch key {
 	case "esc":
 		a.form = nil
+	case "pgup", "pgdown": // the arrows choose a field and its value
+		f.offset = m.supervisorScrolled(f.offset, key)
 	case "up", "k", "shift+tab":
-		f.field = (f.field + 3) % 4
+		f.field = (f.field + f.fields() - 1) % f.fields()
 	case "down", "j", "tab":
-		f.field = (f.field + 1) % 4
+		f.field = (f.field + 1) % f.fields()
 	case "left", "h":
 		f.step(-1)
 	case "right", "l":
@@ -558,6 +612,9 @@ func (m *model) launchFormKey(key string) tea.Cmd {
 		}
 		if f.effort > 0 {
 			req.Effort = f.choices().Efforts[f.effort-1].Value
+		}
+		if modes := f.choices().Modes; len(modes) > 0 {
+			req.PermissionMode = modes[f.mode]
 		}
 		a.form = nil
 		return m.supervisorAct(supervisorOutcome{kind: "launch", req: req})
@@ -707,8 +764,14 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 	case len(a.sessions) == 0:
 		add(quiet, "No managed console")
 	}
+	mode := func(c factory.SupervisorSession) string {
+		if c.PermissionMode == "" {
+			return ""
+		}
+		return " · " + modeLabel(c.PermissionMode)
+	}
 	if a.last != nil && (len(a.sessions) == 0 || a.sessions[0].Role != "type") {
-		add(itemStyle, "Your last console #"+strconv.FormatInt(a.last.ID, 10)+" · "+plain(a.last.Provider)+" · "+plain(a.last.State))
+		add(itemStyle, "Your last console #"+strconv.FormatInt(a.last.ID, 10)+" · "+plain(a.last.Provider)+" · "+plain(a.last.State)+mode(*a.last))
 	}
 	for _, c := range a.sessions {
 		access := "watch only"
@@ -719,7 +782,7 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 		if c.Model != "" {
 			console += " (" + plain(c.Model) + ")"
 		}
-		add(itemStyle, console+" · "+access)
+		add(itemStyle, console+mode(c)+" · "+access)
 		if c.WaitingReason != "" {
 			add(alert, "Waiting for input · "+metadataValue(plain(c.WaitingReason))+" · since "+supervisorRelative(c.WaitingSince.Sub(now)))
 		}
@@ -766,17 +829,28 @@ func (f *launchForm) rows(a *supervisorPanel, add func(lipgloss.Style, string)) 
 		}
 		return value(choices[at-1])
 	}
-	for i, v := range [4][2]string{
+	fields := [][2]string{
 		{"Repository", plain(f.repos[f.repo].Name)},
 		{"Harness", harnesses[f.harness]},
 		{"Model", pick(f.choices().Models, f.model, modelDefault(f.choices()))},
 		{"Effort", pick(f.choices().Efforts, f.effort, effortDefault(f.choices()))},
-	} {
+	}
+	modes := f.choices().Modes
+	if len(modes) > 0 {
+		fields = append(fields, [2]string{"Mode", modeLabel(modes[f.mode])})
+	}
+	for i, v := range fields {
 		mark, style := "  ", heading
 		if i == f.field {
 			mark, style = "> ", accent
 		}
 		add(style, fmt.Sprintf("%s%-11s ‹ %s ›", mark, v[0], v[1]))
+	}
+	if len(modes) > 0 {
+		if limits := permissionModes[modes[f.mode]].limits[f.harness]; limits != "" {
+			add(quiet, limits)
+		}
+		add(quiet, "Limits: "+limitsURL)
 	}
 }
 
@@ -795,7 +869,11 @@ func renderSupervisor(s screen, p ink) string {
 	}
 	rows := a.rows(p, w, s.Now, s.Frozen)
 	page := h - 2
-	start := min(a.offset, max(0, len(rows)-page))
+	offset := a.offset
+	if a.form != nil {
+		offset = a.form.offset
+	}
+	start := min(offset, max(0, len(rows)-page))
 	lines = append(lines, rows[start:min(start+page, len(rows))]...)
 	for len(lines) < h-1 {
 		lines = append(lines, "")
@@ -804,6 +882,9 @@ func renderSupervisor(s screen, p ink) string {
 	switch {
 	case a.form != nil:
 		hints = "Esc cancel  ↑/↓ field  ←/→ change  Enter launch"
+		if len(rows) > page { // second, so that a narrow terminal still shows it
+			hints = "Esc cancel  PgUp/PgDn page  ↑/↓ field  ←/→ change  Enter launch"
+		}
 	case a.prompt == "restart":
 		hints = "r resume  p fresh  Esc cancel"
 	case a.prompt != "":
@@ -823,6 +904,9 @@ func renderSupervisor(s screen, p ink) string {
 			case a.sessions[0].Role == "type":
 				hints += "  X stop  R restart"
 			}
+			if a.restartable() != nil {
+				hints += "  R restart"
+			}
 		}
 		if a.actions && a.listed && slices.ContainsFunc(a.sessions, func(c factory.SupervisorSession) bool { return c.ID == a.dialID }) {
 			hints += "  c reconnect" // only while the console it opened still runs
@@ -831,7 +915,7 @@ func renderSupervisor(s screen, p ink) string {
 			hints += "  " + agentterm.DetachHint // last of the console keys, so a narrow terminal cuts this one
 		}
 	}
-	if len(rows) > page {
+	if len(rows) > page && a.form == nil {
 		hints += "  ↑/↓ scroll  PgUp/PgDn page"
 	}
 	lines = append(lines, commandBar(p, hints, w))

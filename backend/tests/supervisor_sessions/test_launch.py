@@ -5,9 +5,11 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from inspect import getsource, getsourcefile
 import json
+from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
@@ -24,12 +26,14 @@ from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactorySupervisorBinding, FactoryUser,
     MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope,
 )
+from app.services import agent_mail_install_service as mail_install
 from app.services.agent_bridge import spawn
 from app.services import agent_config_client
 from app.services.agent_config_client import AgentConfigBusy, AgentConfigError
 from app.services.agent_config_settings import AgentConfigSettings
 from app.services.installation.settings_view import settings_report
 from app.services.principal import Principal
+from app.services.providers import get_provider
 from app.services.providers.launch_contract import PROVIDER_REASONING_EFFORTS
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import create_session
@@ -79,12 +83,15 @@ async def env(tmp_path, monkeypatch, signin_config):
     install_mail = AsyncMock()
     monkeypatch.setattr(service, "uses_agent_config", lambda provider: False)
     monkeypatch.setattr(service, "ensure_supervisor_mail", install_mail)
+    mail_check = Mock(return_value=SimpleNamespace(returncode=10))
+    monkeypatch.setattr(service, "subprocess", SimpleNamespace(run=mail_check, SubprocessError=subprocess.SubprocessError))
     monkeypatch.setattr(service.github_workspace_service, "prepare_supervisor_checkout", checkout)
     monkeypatch.setattr(service, "read_proc_stat", lambda pid: (1, "2222") if pid == 123 else None)
     yield SimpleNamespace(
         sessions=sessions, principal=Principal(1, "member", "session", "api"),
         payload=service.SupervisorLaunch(preset_id=1, scope_id=1, provider="codex-cli"),
         spawner=spawner, checkout=checkout, path=tmp_path, install_mail=install_mail,
+        mail_check=mail_check,
     )
     await engine.dispose()
 
@@ -798,6 +805,7 @@ async def test_default_is_ask_in_this_item(env):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("setting, modes", [
     ("full_access,ask", ["full_access", "ask"]), (" ask , full_access ", ["ask", "full_access"]),
+    ("unattended,ask", ["unattended", "ask"]),
 ])
 async def test_default_mode_is_the_first_allowed(env, monkeypatch, setting, modes):
     monkeypatch.setattr(settings, "supervisor_permission_modes", setting)
@@ -817,13 +825,100 @@ async def test_full_access_needs_the_setting(env, monkeypatch):
     assert row.permission_mode == "full_access" and len(env.spawner.calls) == 1
 
 
-@pytest.mark.parametrize("value", ["", " ", "ask,", "unattended", "ask,unattended", "ask,everything"])
+@pytest.mark.parametrize("value", ["", " ", "ask,", "unattended,", "ask,everything"])
 def test_setting_with_a_mode_that_cannot_be_listed_is_refused_at_start(tmp_path, value):
+    assert Settings(supervisor_permission_modes="unattended,ask")
     with pytest.raises(ValidationError):
         Settings(supervisor_permission_modes=value)
     dotenv = tmp_path / ".env"
     dotenv.write_text(f"SUPERVISOR_PERMISSION_MODES={value}\n")
     assert settings_report(Settings(_env_file=None), {}, dotenv).invalid_fields == ["supervisor_permission_modes"]
+
+
+async def _command(env, monkeypatch, provider, mode):
+    """The harness command that a launch with this mode builds."""
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,unattended,full_access")
+    await _launch(env, payload=env.payload.model_copy(update={"provider": provider, "permission_mode": mode}))
+    [(_, options, _)] = env.spawner.calls
+    return get_provider(provider).build_spawn_command(options), options.session_id
+
+
+def test_question_tool_is_not_in_the_list():
+    assert not [rule for rule in service.CLAUDE_UNATTENDED_TOOLS if "AskUserQuestion" in rule]
+
+
+def test_list_has_no_general_shell():
+    rules = [rule for rule in service.CLAUDE_UNATTENDED_TOOLS if rule.startswith("Bash")]
+    script = str(Path(mail_install.shim_path()).with_name("supervisor_api.py"))
+    assert Path(script).is_file()
+    named = [("git", name) for name in ("status", "diff", "log", "show", "fetch", "switch", "add", "commit", "push", "tag")]
+    named += [("gh", name) for name in ("issue", "pr", "run", "release")]
+    # Each rule names a program and one of its commands. So "git -c", "git config" and "gh api" are left out.
+    assert rules == [f"Bash({program} {name} *)" for program, name in [*named, (sys.executable, script)]]
+
+
+@pytest.mark.asyncio
+async def test_claude_unattended_command(env, monkeypatch):
+    command, session_id = await _command(env, monkeypatch, "claude-code", "unattended")
+    mcp_config, hooks = mail_install.claude_launch_config()
+    assert service.CLAUDE_UNATTENDED_TOOLS[:6] == (
+        "mcp__albiex-synth-city-mail", "Read", "Glob", "Grep", "Edit(./**)", "Write(./**)",
+    )
+    assert command == [
+        "claude", "--session-id", session_id, "--permission-mode", "dontAsk",
+        "--allowedTools", *service.CLAUDE_UNATTENDED_TOOLS, "--setting-sources", "",
+        "--strict-mcp-config", "--mcp-config", mcp_config, "--settings", hooks,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_claude_unattended_loads_no_setting_sources(env, monkeypatch):
+    # A rule in the user's or the repository's own settings would add to the list.
+    command, _ = await _command(env, monkeypatch, "claude-code", "unattended")
+    assert command.count("--setting-sources") == 1
+    assert command[command.index("--setting-sources") + 1] == ""
+    given = json.loads(command[command.index("--settings") + 1])
+    assert set(given) == {"hooks"}
+
+
+@pytest.mark.asyncio
+async def test_codex_unattended_command(env, monkeypatch):
+    command, _ = await _command(env, monkeypatch, "codex-cli", "unattended")
+    assert command == [
+        "codex", "--cd", str(env.path), "--ask-for-approval", "never", "--sandbox", "workspace-write",
+        "--config", "sandbox_workspace_write.network_access=true",
+        "--config", "sandbox_workspace_write.writable_roots=[]",
+        "--config", f'mcp_servers.albiex-synth-city-mail.command="{sys.executable}"',
+        "--config", f'mcp_servers.albiex-synth-city-mail.args=["{mail_install.shim_path()}"]',
+        "--config", 'mcp_servers.albiex-synth-city-mail.env={SYNTH_CITY_URL="' + mail_install.synth_city_base_url()
+        + '",SYNTH_CITY_PROVIDER="codex-cli"}',
+        "--config", 'mcp_servers.albiex-synth-city-mail.default_tools_approval_mode="approve"',
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [0, 1, 127, OSError("fixture-value"), subprocess.TimeoutExpired("fixture-value", 1)])
+async def test_unproven_codex_mail_server_starts_nothing(env, monkeypatch, caplog, answer):
+    env.mail_check.side_effect = [answer if isinstance(answer, Exception) else SimpleNamespace(returncode=answer)]
+    with pytest.raises(service.SupervisorSessionError) as caught:
+        await _command(env, monkeypatch, "codex-cli", "unattended")
+    assert (str(caught.value), caught.value.failure_code) == ("supervisor_mail_server_unproven", None)
+    assert not env.spawner.calls and "fixture-value" not in caplog.text
+    assert env.mail_check.call_args.args[0][:2] == ["tmux", "--supervisor-server"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider, mode, added", [
+    ("claude-code", "ask", []), ("codex-cli", "ask", []),
+    ("claude-code", "full_access", ["--dangerously-skip-permissions"]),
+    ("codex-cli", "full_access", ["--dangerously-bypass-approvals-and-sandbox"]),
+])
+async def test_ask_command_is_unchanged(env, monkeypatch, provider, mode, added):
+    # Only a recorded full_access adds the option that turns the questions off.
+    command, session_id = await _command(env, monkeypatch, provider, mode)
+    env.mail_check.assert_not_called()
+    today = ["claude", "--session-id", session_id] if provider == "claude-code" else ["codex", "--cd", str(env.path)]
+    assert command == today + added
 
 
 @pytest.mark.asyncio

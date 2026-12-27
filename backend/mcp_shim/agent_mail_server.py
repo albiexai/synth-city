@@ -20,7 +20,7 @@ DECK_URL = os.environ.get("SYNTH_CITY_URL", "http://127.0.0.1:8000").rstrip("/")
 _MANAGED_RUN = os.environ.get("SYNTH_CITY_SUPERVISOR_RUN_ID")
 _SUPERVISOR_SESSION = os.environ.get("SYNTH_CITY_SUPERVISOR_SESSION_ID")
 _SUPERVISOR_HEADER = "X-Synth-City-Supervisor-Session"
-_SUPERVISOR_PREFIXES = {"agent-mail", "agent-teams", "external/agent-mail"}
+_SUPERVISOR_PREFIXES = {"agent-mail", "agent-teams", "conversation", "external/agent-mail"}
 _CREDENTIAL_HEADERS = {
     "authorization", "cookie", "x-synth-city-operator-token", "x-synth-city-user-session",
     "x-synth-city-session-token", "x-synth-city-terminal-token", _SUPERVISOR_HEADER.lower(),
@@ -305,6 +305,38 @@ def synth_city_supervisor_checkin(preset_id: int, next_check_at: str, note: Opti
                 "suggestion": "Read the supervisor observation before repeating this check-in."}
     except ValueError:
         return {"ok": False, "error": {"code": "supervisor_response_invalid"}, "outcome": "unknown"}
+
+
+@mcp.tool()
+def synth_city_reply_to_owner(
+    body: str,
+    kind: Literal["progress", "final", "confirmation_request", "unprompted"],
+    idempotency_key: str,
+    reference: Optional[str] = None,
+    action: Optional[str] = None,
+    target: Optional[str] = None,
+) -> dict:
+    """Send a message to your owner's chat. Only a managed Supervisor can call this, from its own terminal.
+
+    progress and final answer a message of the owner: give its reference. final also marks it as answered.
+    unprompted starts a message yourself, without a reference. It goes to the chat your owner chose, at most 6 in
+    an hour and 30 in a day. confirmation_request asks the owner to confirm one action on one target; only this
+    kind has action and target.
+    idempotency_key is 8 to 64 characters of A-Z a-z 0-9 _ -. Make a new key for each new message. If the outcome is
+    unknown, repeat the call with the same key and the same arguments: it never sends twice. The same call later
+    reads the state again: queued, sent or failed.
+    The body is plain text of at most 20,000 characters and 20 parts. Very long code fence marks can need more
+    parts, and are refused.
+    """
+    if not _actor_mode():
+        return {"ok": False, "error": {"code": "supervisor_session_required"}}
+    result = _synth_city_request("POST", "conversation", "/replies", json={
+        "body": body, "kind": kind, "idempotency_key": idempotency_key, "reference": reference, "action": action,
+        "target": target,
+    })
+    if result.get("outcome") == "unknown":
+        result["suggestion"] = "Repeat this call with the same idempotency_key and arguments. It never sends twice."
+    return result
 
 
 def _bridge_request(method: str, path: str, **kwargs) -> dict:

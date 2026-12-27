@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -289,14 +290,18 @@ func supervisorOwnRunningScreen(t *testing.T) screen {
 	t.Helper()
 	other, ended := console(9, "type"), console(10, "type")
 	other.PresetID, ended.State = 4, "stopped"
-	m, _ := consoleModel(t, console(8, "watch"), other, ended, console(7, "type"))
+	watched, own := console(8, "watch"), console(7, "type")
+	watched.PermissionMode, own.PermissionMode = "unattended", "ask"
+	m, _ := consoleModel(t, watched, other, ended, own)
 	return m.screen(epoch)
 }
 
 func TestSupervisorConsolesListOwnFirstForThisTeamOnly(t *testing.T) {
 	other, ended := console(9, "type"), console(10, "type")
 	other.PresetID, ended.State = 4, "stopped"
-	m, r := consoleModel(t, console(8, "watch"), other, ended, console(7, "type"))
+	watched, own := console(8, "watch"), console(7, "type")
+	watched.PermissionMode, own.PermissionMode = "unattended", "ask"
+	m, r := consoleModel(t, watched, other, ended, own)
 	if got := m.supervisor.sessions; len(got) != 2 || got[0].ID != 7 || got[1].ID != 8 {
 		t.Fatalf("consoles: %+v", got)
 	}
@@ -490,6 +495,7 @@ type actionScript struct {
 	repos    []factory.SupervisorRepository
 	reposErr error
 	team     *factory.SupervisorOptions // what a controller that knows the team's settings gives for claude-code
+	modes    []string                   // the permission modes the controller lists; none is an older controller
 }
 
 func (r *actionScript) fail() error {
@@ -528,9 +534,10 @@ func (r *actionScript) SupervisorLaunchOptions(_ context.Context, _ int64, harne
 		return factory.SupervisorOptions{
 			Models:  []factory.SupervisorChoice{{Value: "gpt-x", Label: "GPT X"}},
 			Efforts: []factory.SupervisorChoice{{Value: "high", Label: "High"}},
+			Modes:   r.modes,
 		}, nil
 	}
-	return factory.SupervisorOptions{Models: []factory.SupervisorChoice{{Value: "sonnet", Label: "Sonnet"}}}, nil
+	return factory.SupervisorOptions{Models: []factory.SupervisorChoice{{Value: "sonnet", Label: "Sonnet"}}, Modes: r.modes}, nil
 }
 
 // actionModel opens the Supervisor screen of team 3 for a signed-in user. The console list is empty, not absent.
@@ -574,7 +581,6 @@ func TestSupervisorLaunchFormSendsOneLaunch(t *testing.T) {
 			t.Fatalf("missing %q:\n%s", want, view)
 		}
 	}
-	assertGolden(t, "supervisor_launch_form", view)
 	// Repository, then harness, then model, each with its own choices.
 	press(m, "right")
 	press(m, "down")
@@ -806,12 +812,149 @@ func TestSupervisorShowsAStoppedOrLostConsoleAndOffersLaunch(t *testing.T) {
 	for _, state := range []string{"stopped", "lost"} {
 		other := ended(9, "stopped")
 		other.PresetID = 4
-		m, _ := actionModel(t, ended(4, "stopped"), ended(5, state), other)
+		newest := ended(5, state)
+		if state == "lost" { // a v4.7 controller: it names the mode and offers a restart
+			newest.PermissionMode, newest.CanRestart = "ask", true
+		}
+		m, _ := actionModel(t, ended(4, "stopped"), newest, other)
 		view := render(m.screen(epoch))
 		if !strings.Contains(view, "Your last console #5 · claude-code · "+state) || strings.Contains(view, "#4") || strings.Contains(view, "#9") || !strings.Contains(view, "L launch") || strings.Contains(view, "X stop") {
 			t.Fatalf("%s:\n%s", state, view)
 		}
 		assertGolden(t, "supervisor_"+state, view)
+	}
+}
+
+func TestLaunchSendsPermissionMode(t *testing.T) {
+	m, r := actionModel(t)
+	r.modes = []string{"unattended", "ask", "full_access"}
+	words := func() string { return strings.Join(strings.Fields(render(m.screen(epoch))), " ") }
+	says := func(wants ...string) {
+		t.Helper()
+		for _, want := range wants {
+			if !strings.Contains(words(), want) {
+				t.Fatalf("missing %q:\n%s", want, render(m.screen(epoch)))
+			}
+		}
+	}
+	press(m, "L")
+	says("Mode ‹ Work without asking ›", "This is not a security barrier", "https://albiex.org/docs/guide/supervisor-guide")
+	assertGolden(t, "supervisor_launch_form", render(m.screen(epoch)))
+	press(m, "enter") // the mode shown first is the one sent
+	press(m, "L")
+	press(m, "down")
+	press(m, "right") // Codex
+	says("It cannot commit")
+	press(m, "up")
+	press(m, "up") // from the harness, past the repository, to the mode
+	press(m, "right")
+	says("Mode ‹ Ask in the terminal ›", "Chat messages wait too.")
+	press(m, "right")
+	says("Mode ‹ Full access ›", "Nothing is refused.")
+	press(m, "enter")
+	press(m, "L")
+	press(m, "up") // the mode
+	press(m, "right")
+	says("Mode ‹ Ask in the terminal ›")
+	for range 3 {
+		press(m, "up") // the harness
+	}
+	press(m, "right")
+	says("Mode ‹ Work without asking ›") // a new harness starts at the first mode again
+	press(m, "esc")
+	r.modes = []string{"plan_first"} // a mode this client does not know
+	press(m, "L")
+	says("Mode ‹ plan_first ›", "https://albiex.org/docs/guide/supervisor-guide")
+	press(m, "esc")
+	want := []factory.SupervisorLaunch{
+		{PresetID: 3, ScopeID: 5, Provider: "claude-code", PermissionMode: "unattended"},
+		{PresetID: 3, ScopeID: 5, Provider: "codex-cli", PermissionMode: "full_access"},
+	}
+	if !slices.Equal(r.launches, want) {
+		t.Fatalf("launches: %+v", r.launches)
+	}
+}
+
+func TestShortLaunchFormScrollsToTheModeLimits(t *testing.T) {
+	m, r := actionModel(t)
+	r.modes = []string{"unattended", "ask"}
+	m.width, m.height = 80, 10
+	view := func() string { return render(m.screen(epoch)) }
+	press(m, "end") // the screen behind the form is scrolled
+	press(m, "L")
+	assertGolden(t, "supervisor_launch_form_short", view()) // the form opens at its top
+	top := view()
+	press(m, "pgdown")
+	if got := strings.Join(strings.Fields(view()), " "); !strings.Contains(got, "can start other programs. Limits: https://albiex.org/docs/guide/supervisor-guide") {
+		t.Fatalf("the end of the limits is not shown:\n%s", view())
+	}
+	press(m, "pgup")
+	if view() != top {
+		t.Fatalf("PgUp did not return to the top:\n%s", view())
+	}
+	press(m, "pgdown")
+	press(m, "esc")
+	press(m, "L")
+	if view() != top {
+		t.Fatalf("the form did not open at its top again:\n%s", view())
+	}
+	m.width = 30 // a narrow terminal cuts the end of the command bar, not the page hint
+	if got := view(); !strings.Contains(got, "PgUp/PgDn page") {
+		t.Fatalf("the page hint is cut:\n%s", got)
+	}
+}
+
+func TestRestartOfferedForLostSession(t *testing.T) {
+	offered := func(state string) factory.SupervisorSession {
+		s := ended(5, state)
+		s.CanRestart = true
+		return s
+	}
+	for _, c := range []struct {
+		name     string
+		sessions []factory.SupervisorSession
+		want     []restartCall
+	}{
+		{"lost", []factory.SupervisorSession{offered("lost")}, []restartCall{{5, "plain"}}},
+		{"failed", []factory.SupervisorSession{offered("failed")}, []restartCall{{5, "plain"}}},
+		{"lost beside another user's", []factory.SupervisorSession{offered("lost"), console(8, "watch")}, []restartCall{{5, "plain"}}},
+		{"a running one comes first", []factory.SupervisorSession{offered("lost"), console(7, "type")}, []restartCall{{7, "plain"}}},
+		{"stopped", []factory.SupervisorSession{offered("stopped")}, nil},
+		{"only the newest counts", []factory.SupervisorSession{offered("lost"), ended(6, "stopped")}, nil},
+	} {
+		m, r := actionModel(t, c.sessions...)
+		if got := strings.Contains(render(m.screen(epoch)), "R restart"); got != (c.want != nil) {
+			t.Errorf("%s: offered %v", c.name, got)
+		}
+		press(m, "R")
+		press(m, "p")
+		if !slices.Equal(r.restarts, c.want) {
+			t.Errorf("%s: restarts %+v", c.name, r.restarts)
+		}
+	}
+}
+
+// A v4.6 controller sends no permission modes and no restart offer.
+func TestOlderControllerKeepsLaunchOnly(t *testing.T) {
+	m, r := actionModel(t, ended(5, "lost"))
+	if view := render(m.screen(epoch)); !strings.Contains(view, "L launch") || strings.Contains(view, "R restart") {
+		t.Fatalf("keys:\n%s", view)
+	}
+	press(m, "R")
+	if m.supervisor.prompt != "" || !strings.Contains(render(m.screen(epoch)), "You have no running Supervisor") {
+		t.Fatal("a restart was offered")
+	}
+	press(m, "L")
+	if view := render(m.screen(epoch)); strings.Contains(view, "Mode ") || strings.Contains(view, "supervisor-guide") {
+		t.Fatalf("form:\n%s", view)
+	}
+	press(m, "up") // the last field is still Effort
+	if view := render(m.screen(epoch)); !strings.Contains(view, "> Effort") {
+		t.Fatalf("fields:\n%s", view)
+	}
+	press(m, "enter")
+	if want := (factory.SupervisorLaunch{PresetID: 3, ScopeID: 5, Provider: "claude-code"}); len(r.launches) != 1 || r.launches[0] != want || len(r.restarts) != 0 {
+		t.Fatalf("launches %+v restarts %+v", r.launches, r.restarts)
 	}
 }
 
