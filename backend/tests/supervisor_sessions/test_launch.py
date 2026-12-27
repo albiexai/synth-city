@@ -170,7 +170,7 @@ async def test_reservation_is_committed_before_any_spawn(env):
         event = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "supervisor_session.launch"))
         assert event.after_values == {
             "supervisor_actor_id": row.actor_id, "provider": "claude-code",
-            "slot_model": "fixture-model", "supervisor_status": "running", "permission_mode": "ask",
+            "slot_model": "fixture-model", "supervisor_status": "running", "permission_mode": "unattended",
         }
 
 
@@ -206,13 +206,13 @@ async def test_launch_options_describe_the_actual_first_enabled_slot(env, defaul
         expected_choices.append({"model": "fixture-other", "slot_names": ["Builder", "Reviewer"], "selectable": compatible})
         assert preview.model_dump() == {
             "default_model": expected_model, "default_effort": expected_effort, "team_models": expected_choices,
-            "permission_modes": ["ask"], "efforts": ["low", "medium", "high", "xhigh"],
+            "permission_modes": ["unattended", "ask"], "efforts": ["low", "medium", "high", "xhigh"],
         }
         empty = await service.launch_options(db, env.principal, 1, "claude-code")
         assert empty.model_dump() == {
             "default_model": "fixture-claude", "default_effort": None,
             "team_models": [{"model": "fixture-claude", "slot_names": ["Different provider"], "selectable": True}],
-            "permission_modes": ["ask"], "efforts": ["low", "medium", "high", "xhigh", "max"],
+            "permission_modes": ["unattended", "ask"], "efforts": ["low", "medium", "high", "xhigh", "max"],
         }
     row = await _launch(env)
     assert (row.model, row.effort) == (expected_model, expected_effort)
@@ -244,7 +244,7 @@ async def test_launch_options_disable_models_with_incompatible_platform_settings
             {"model": "fixture-other-profile", "slot_names": ["Other profile"], "selectable": False},
             {"model": "fixture-shared", "slot_names": ["Other platform duplicate", "Matching"], "selectable": True},
         ],
-        "permission_modes": ["ask"], "efforts": list(PROVIDER_REASONING_EFFORTS[provider]),
+        "permission_modes": ["unattended", "ask"], "efforts": list(PROVIDER_REASONING_EFFORTS[provider]),
     }
 
 
@@ -738,7 +738,7 @@ async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypa
         response = await client.get(launch_options_url, headers=owner)
         assert response.status_code == 200 and response.json() == {
             "default_model": None, "default_effort": None, "team_models": [],
-            "permission_modes": ["ask"], "efforts": ["low", "medium", "high", "xhigh"],
+            "permission_modes": ["unattended", "ask"], "efforts": ["low", "medium", "high", "xhigh"],
         }
         async with env.sessions() as db:
             db.add(_model_slot(env, 1, "Disabled", {"model": "fixture-disabled", "prompt": "internal fixture prompt"}, enabled=False))
@@ -746,7 +746,7 @@ async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypa
         response = await client.get(launch_options_url, headers=owner)
         assert response.status_code == 200 and response.json() == {
             "default_model": None, "default_effort": None, "team_models": [],
-            "permission_modes": ["ask"], "efforts": ["low", "medium", "high", "xhigh"],
+            "permission_modes": ["unattended", "ask"], "efforts": ["low", "medium", "high", "xhigh"],
         }
         for headers in (admin, other):
             response = await client.get(launch_options_url, headers=headers)
@@ -798,9 +798,9 @@ async def _refused(env, code, status, **choices):
 
 
 @pytest.mark.asyncio
-async def test_default_is_ask_in_this_item(env):
-    assert Settings.model_fields["supervisor_permission_modes"].default == "ask"
-    assert (await _launch(env)).permission_mode == "ask"
+async def test_default_is_unattended(env):
+    assert Settings.model_fields["supervisor_permission_modes"].default == "unattended,ask"
+    assert (await _launch(env)).permission_mode == "unattended"
 
 
 @pytest.mark.asyncio
@@ -817,10 +817,10 @@ async def test_default_mode_is_the_first_allowed(env, monkeypatch, setting, mode
 
 @pytest.mark.asyncio
 async def test_full_access_needs_the_setting(env, monkeypatch):
-    for mode in ("full_access", "unattended"):
-        await _refused(env, "supervisor_permission_mode_not_allowed", 409, permission_mode=mode)
+    await _refused(env, "supervisor_permission_mode_not_allowed", 409, permission_mode="full_access")
     monkeypatch.setattr(settings, "supervisor_permission_modes", "full_access")
-    await _refused(env, "supervisor_permission_mode_not_allowed", 409, permission_mode="ask")
+    for mode in ("ask", "unattended"):
+        await _refused(env, "supervisor_permission_mode_not_allowed", 409, permission_mode=mode)
     monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,full_access")
     row = await _launch(env, payload=env.payload.model_copy(update={"permission_mode": "full_access"}))
     assert row.permission_mode == "full_access" and len(env.spawner.calls) == 1

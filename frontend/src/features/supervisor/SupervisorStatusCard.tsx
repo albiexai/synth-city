@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { Play, RotateCcw, Square } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
-import { hasEnded, lookOf, providerLabel, type RestartMode, type SupervisorSession } from './types'
+import { hasEnded, lookOf, modeLabel, modeOf, providerLabel, type RestartMode, type SupervisorSession } from './types'
 
 
 const TONES = {
@@ -63,6 +63,7 @@ export function SupervisorStatusCard({ session, teamName, waiting, name, mine, b
   const facts: [string, ReactNode][] = [
     ['Harness', providerLabel(session.provider)],
     ['Model', session.model ?? 'Harness default'],
+    ['When it needs permission', modeLabel(modeOf(session))],
     [session.state === 'failed' ? 'Tried' : 'Started', when(session.started_at ?? session.created_at)],
     ['Owner', owner ? 'You' : 'Another user'],
     ['Serves', teamName ? <span className="rounded-md border bg-muted/60 px-2 text-sm">{teamName}</span> : 'A team'],
