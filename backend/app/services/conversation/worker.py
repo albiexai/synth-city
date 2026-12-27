@@ -4,7 +4,7 @@ These are the delivery rules of the v4.7 conversation plan. ``conversation_lifes
 """
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -21,6 +21,7 @@ from app.models.database import (
 from app.services import factory_audit_service as audit
 from app.services.conversation import retention, signals
 from app.services.conversation.authority import resolve_link
+from app.services.conversation.channels import ChannelAdapter
 from app.services.conversation.claims import expire_unclaimed
 from app.services.conversation.confirmations import evaluate
 from app.services.conversation.header import confirmed, not_confirmed, render
@@ -379,12 +380,11 @@ async def _cancel(tasks: Collection[asyncio.Task]) -> None:
 
 
 @asynccontextmanager
-async def conversation_lifespan(session_factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[None]:
-    """Recover, then start the sweep, the worker and the sender. The caller starts the channels after that.
-
-    No channel has an adapter yet (CV-S2), so the sender sends nothing.
-    """
-    worker, sender = ConversationWorker(session_factory), ConversationSender(session_factory, {})
+async def conversation_lifespan(
+    session_factory: async_sessionmaker[AsyncSession], adapters: Mapping[str, ChannelAdapter],
+) -> AsyncIterator[None]:
+    """Recover, then start the sweep, the worker and the sender. The caller starts the channels after that."""
+    worker, sender = ConversationWorker(session_factory), ConversationSender(session_factory, adapters)
     for recover in (worker.recover, sender.recover):
         try:
             await recover()
