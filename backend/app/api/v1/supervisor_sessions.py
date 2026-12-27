@@ -12,7 +12,7 @@ from uuid import uuid4
 from anyio import CancelScope, move_on_after
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -68,11 +68,17 @@ class SupervisorSessionView(BaseModel):
     provider: str
     model: str | None
     effort: str | None
+    permission_mode: service.PermissionMode
     state: str
     created_at: datetime
     started_at: datetime | None
     ended_at: datetime | None
     end_reason: str | None
+
+    @field_validator("permission_mode", mode="before")
+    @classmethod
+    def _an_old_session_asks(cls, value: str | None) -> str:
+        return value or service.OLD_SESSION_MODE
 
 
 class SupervisorSessionRead(SupervisorSessionView):
