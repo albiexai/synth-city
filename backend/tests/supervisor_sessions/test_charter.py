@@ -107,7 +107,8 @@ async def test_limits_table_covers_every_mode_and_harness():
     # The table is read at the place that the web page links to.
     link = re.search(r"supervisorLimits: '/(guide/[\w-]+)#([\w-]+)'", (web / "lib/constants.ts").read_text())
     page = (ROOT / f"docs/{link[1]}.md").read_text()
-    section = re.split(rf"^## .+ \{{#{link[2]}\}}$", page, flags=re.MULTILINE)[1].split("\n## ")[0]
+    heading = link[2].replace("-", " ")
+    section = re.split(f"^## {heading}$", page, flags=re.MULTILINE | re.IGNORECASE)[1].split("\n## ")[0]
     header, _, *rows = [[cell.strip() for cell in line.strip("|").split("|")]
                         for line in section.splitlines() if line.startswith("|")]
     columns = set(header[1:])
