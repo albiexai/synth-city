@@ -14,6 +14,7 @@ import 'overview_controller.dart';
 import 'overview_dashboard.dart';
 import 'recent_controllers.dart';
 import 'session_store.dart';
+import 'supervisor_card.dart';
 import 'teams_screen.dart';
 import 'visible_refresh.dart';
 import 'work_screens.dart';
@@ -52,6 +53,7 @@ class _SynthMobileState extends State<SynthMobile> {
   bool rememberAnonymous = false;
   bool denied = false;
   bool phoneSignIn = false;
+  PhoneSession? active; // The session that _confirm selected.
 
   @override
   void initState() {
@@ -208,6 +210,8 @@ class _SynthMobileState extends State<SynthMobile> {
     // Never persist an unverified session, even if the app dies mid-check.
     if (!restore) await sessions.write(candidate);
     if (!mounted || current != selection) return;
+    final session = candidate.withControl(identity.supervisorControl);
+    active = session;
     final name = identity.name ?? origin.host;
     denied = false;
     controller.selectOrigin(
@@ -217,12 +221,32 @@ class _SynthMobileState extends State<SynthMobile> {
       verifiedVersion: identity.version,
     );
     client.selectAccess((uri) {
-      if (uri != candidate.origin) throw const SignInRequired();
-      return candidate;
+      if (uri != session.origin) throw const SignInRequired();
+      return session;
     }, onUnauthorized: controller.onSignInRequired);
     await recents.remember(origin, name, instanceId: identity.instanceId);
     if (mounted && current == selection)
       setState(() => access = _Access.signedIn);
+  }
+
+  // The old session stays stored and in use until the new one is confirmed.
+  void _signInAgain() {
+    final current = selection;
+    navigator.currentState!.push(
+      mobileRoute<void>(
+        navigator.currentContext!,
+        (context) => DeviceSignIn(
+          client: client,
+          origin: origin,
+          again: true,
+          onSession: (candidate) async {
+            await _confirm(candidate, current);
+            if (context.mounted) Navigator.pop(context);
+          },
+          changeController: () => Navigator.pop(context),
+        ),
+      ),
+    );
   }
 
   Future<void> _expire() async {
@@ -269,6 +293,14 @@ class _SynthMobileState extends State<SynthMobile> {
 
   Widget _home(BuildContext context) {
     final current = selection;
+    Widget shell() => _Shell(
+      key: ValueKey((current, denied)),
+      controller: controller,
+      client: client,
+      changeController: _showFactories,
+      backToFactories: recents.entries.length > 1,
+      checkSignIn: () => _select(origin, checkSignIn: true),
+    );
     return switch (access) {
       _Access.factories => FactoriesScreen(
         recents: recents,
@@ -310,14 +342,12 @@ class _SynthMobileState extends State<SynthMobile> {
           ),
         ),
       ),
-      _Access.signedIn || _Access.anonymous => _Shell(
-        key: ValueKey((current, denied)),
-        controller: controller,
-        client: client,
-        changeController: _showFactories,
-        backToFactories: recents.entries.length > 1,
-        checkSignIn: () => _select(origin, checkSignIn: true),
+      _Access.signedIn => PhoneControl(
+        allowed: active?.control,
+        signInAgain: _signInAgain,
+        child: shell(),
       ),
+      _Access.anonymous => shell(),
     };
   }
 

@@ -16,7 +16,7 @@ from pydantic import BaseModel, ValidationError, model_serializer
 from pydantic_settings import DotEnvSettingsSource, EnvSettingsSource, SettingsError
 from pydantic_settings.sources.utils import parse_env_vars
 
-from app.config import BUILT_IN_SESSION_LIMITS, RETIRED_SETTINGS, Settings
+from app.config import BUILT_IN_SESSION_LIMITS, RETIRED_SETTINGS, SLACK_SETTINGS, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,8 @@ SECRET_SETTINGS: frozenset[str] = frozenset({
     "mail_capability_tokens_required",  # retired: it can hold anything
     "operator_token",
     "signin_required",  # retired: it can hold anything
+    "slack_app_token",
+    "slack_bot_token",
     "test_instance_root",
     "test_instance_token",
 })
@@ -254,6 +256,7 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
             state = "invalid"
     elif state == "missing":  # no file: the next start uses the defaults and the environment
         after, invalid = _after_restart(settings_cls, {}, env)
+    exported_slack = {name.lower() for name in settings.exported_slack_names}
     rows: list[SettingRow] = []
     for name in settings_cls.model_fields:
         retired = name in RETIRED_SETTINGS
@@ -263,7 +266,7 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
         current = _in_force(name, getattr(settings, name))
         candidates = env_source.names_for(name)
         env_name = candidates[0] if env_source.case_sensitive else candidates[0].upper()
-        if any(candidate in env_source.env_vars for candidate in candidates):
+        if name in exported_slack or any(candidate in env_source.env_vars for candidate in candidates):
             source = "environment"
         elif state == "unreadable":
             source = "unknown"
@@ -275,8 +278,10 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
             is_set=retired or current not in (None, "", [], {}), source=source, restart_needed=False,
             no_longer_used=retired,
         )
+        # One exported Slack token keeps both off, at the next start too.
+        kept_off = bool(exported_slack) and name in SLACK_SETTINGS
         # An environment value wins over .env. With no usable prediction there is no restart claim.
-        if source != "environment" and after is not None and not retired:
+        if source != "environment" and after is not None and not retired and not kept_off:
             predicted = _in_force(name, getattr(after, name))
             # Setting the built-in number is a change: it then limits remembered sessions too.
             newly_set = (getattr(after, name) is None) != (getattr(settings, name) is None)
