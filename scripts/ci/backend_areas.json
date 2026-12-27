@@ -178,6 +178,7 @@
     "tests/agent_teams/test_operator_waits.py": "imports tests.agent_teams.test_factory_delivery_policy, which leaves backend/",
     "tests/agent_teams/test_poll_requests.py": "imports tests.agent_teams.test_dependency_poll, which leaves backend/",
     "tests/agent_teams/test_ready_list.py": "resolves a path in scripts",
+    "tests/agent_teams/test_repository_rename.py": "imports tests.agent_teams.test_dependency_poll, which leaves backend/",
     "tests/agent_teams/test_start_evidence.py": "imports tests.upgrade.v461_fixture, which leaves backend/",
     "tests/agent_teams/test_recovery_merge.py": "imports tests.users.test_user_sessions, which leaves backend/",
     "tests/agent_teams/test_supervisor_ownership.py": "imports tests.users.test_user_sessions, which leaves backend/",
