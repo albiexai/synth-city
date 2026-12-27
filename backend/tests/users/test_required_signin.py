@@ -3,7 +3,7 @@
 import re
 
 import pytest
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import HTTPException, Request
 from sqlalchemy import func, select
 from starlette.routing import Mount
 
@@ -72,6 +72,10 @@ def mounted():
             yield method, route.path_format
 
 
+def is_start_page(route):
+    return getattr(route, "name", None) == "frontend" or getattr(route, "path", None) == "/"
+
+
 async def refusals(maker, keys):
     """Send each request without a credential to a factory with no key and no GitHub setting. Nothing may happen."""
     async def rows():
@@ -116,13 +120,17 @@ async def test_every_other_write_is_401_without_a_credential(session_maker):  # 
 
 
 @pytest.mark.parametrize("built", [True, False])
-async def test_the_start_page_tells_no_version(built, tmp_path):
+async def test_the_start_page_tells_no_version(built, session_maker, tmp_path, monkeypatch):  # noqa: F811
     if built:
         (tmp_path / "index.html").write_text("<title>shell</title>", encoding="utf-8")
-    app = FastAPI()
-    main.serve_start_page(app, str(tmp_path if built else tmp_path / "absent"))
-    async with callers.anonymous(app) as nobody:
-        answer = await nobody.get("/")
+    with callers.gated_app(session_maker) as app, monkeypatch.context() as patch:
+        # The real app has the start page of this checkout, with or without a build. Give it the one of this case.
+        patch.setattr(app.router, "routes", [route for route in app.router.routes if not is_start_page(route)])
+        patch.setattr(app, "exception_handlers", dict(app.exception_handlers))
+        patch.setattr(app, "middleware_stack", None)
+        main.serve_start_page(app, str(tmp_path if built else tmp_path / "absent"))
+        async with callers.anonymous(app) as nobody:
+            answer = await nobody.get("/")
     assert answer.status_code == 200 and settings.app_version not in answer.text
     assert ("shell" in answer.text) is built
 
