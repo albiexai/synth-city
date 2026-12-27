@@ -46,16 +46,13 @@ Use the [isolated runtime kit](isolated-runtime-kit.md#oh-my-pi) to launch the l
 
 **Which Linux:** we test on Ubuntu. Other Linux distributions with systemd should work, but we do not test them.
 
-**Use Linux or WSL for agent teams.** Synth City reads Linux's `/proc` to prove which `tmux` pane, and so which agent, sent a request. Native macOS and Windows have no `/proc`, so this proof is not available there. We do not test Synth City on them.
+**Use Linux or WSL.** Synth City reads Linux's `/proc` to prove which `tmux` pane, and so which agent, sent a request.
 
-On native macOS and Windows:
-
-- the configuration pages are expected to work;
-- a team agent cannot join Agent Mail with the default settings. With `MAIL_CAPABILITY_TOKENS_REQUIRED=false` it can, but without proof of who it is ([rollout notes](https://github.com/albiexai/synth-city/blob/master/docs/deploy/pr0-capability-tokens-rollout.md));
-- automatic backlog work does not run to the end: progress reports, plan approvals and automatic merges are refused without that proof;
-- sign-in with GitHub and [managed Supervisors](/guide/glossary) are not available.
-
-**Planned for v4.7:** sign-in becomes required, and it depends on this proof. Agent teams and Agent Mail will then stop working on native macOS and Windows. Support for native macOS is tracked in [#2616](https://github.com/albiexai/synth-city/issues/2616). On Windows, use WSL.
+| Platform | What works |
+|---|---|
+| Linux and WSL | Everything |
+| Native Windows | Nothing: the controller does not start. Use WSL |
+| Native macOS | The configuration pages and the link sign-in may work, but nobody has tried them. Teams and Agent Mail do not work. With the Bash that macOS ships, `./scripts/dev.sh` stops the servers at once, so start them by hand. [#2616](https://github.com/albiexai/synth-city/issues/2616) tracks native macOS |
 
 ### Steps
 
@@ -86,14 +83,16 @@ This script:
 ./scripts/dev.sh
 ```
 
-Synth City starts the backend at `http://localhost:8000` and the frontend dev server at `http://localhost:5173`.
+Synth City starts the backend at `http://localhost:8000` and the frontend dev server at `http://localhost:5173`. Every person signs in. When the web app is ready, `dev.sh` prints a one-time link in the terminal. Open it on the same computer: see [From the factory's own computer](/guide/users-and-team-directors#from-the-factory-s-own-computer).
 
 4. Verify the installation:
 
 ```bash
 # In a second terminal, while ./scripts/dev.sh is running:
-curl -fsS http://localhost:8000/api/v1/health
+curl -fsS http://localhost:8000/health
 ```
+
+The answer is `{"status":"running"}`. It needs no sign-in. The findings in `/api/v1/health` need a signed-in user or the emergency key.
 
 Optional: verify a full production build of the frontend and documentation site:
 
@@ -109,7 +108,7 @@ Synth City runs from a clone of the repository. An upgrade changes the source. I
 
 ### Upgrading within v4.x
 
-For v4.x-to-v4.y upgrades, safe SQLite WAL backups (`backend/synth_city.db`), and rollback procedures, follow [Upgrades and factory backups](/guide/upgrades-and-backups).
+An upgrade from v4.6 to v4.7 needs preparation: first read [Upgrading to v4.7](/guide/upgrades-and-backups#upgrading-to-v4-7). For v4.x-to-v4.y upgrades, safe SQLite WAL backups (`backend/synth_city.db`), and rollback procedures, follow [Upgrades and factory backups](/guide/upgrades-and-backups).
 
 ### Upgrading from v3.1 to v4.0.0
 
@@ -156,13 +155,13 @@ Records written after the upgrade are not in the copy. They are lost when you re
 
 ## Configuration
 
-The dashboard and native pages start with the code defaults in `backend/app/config.py`. Settings can also come from environment variables or `backend/.env` (restrict permissions with `chmod 600 backend/.env` once you add secrets). Factory polling (`github_token`) and protected actions (`operator_token`, shown in the UI as the **Director key**) need host settings; see [Configure the factory](/guide/configure-the-factory). The SQLite database is created automatically on first run at `backend/synth_city.db`. To see which values the running controller loaded and which `backend/.env` edits need a restart, open **Settings in force** on the **Installation** page ([Installation health](/guide/installation-health#settings-in-force-tab)).
+The dashboard and native pages start with the code defaults in `backend/app/config.py`. Settings can also come from environment variables or `backend/.env` (restrict permissions with `chmod 600 backend/.env` once you add secrets). Factory polling needs the host setting `github_token`; see [Configure the factory](/guide/configure-the-factory). Sign-in on the factory's own computer needs no setting. GitHub sign-in needs [three settings](/guide/users-and-team-directors#upgrading-or-turning-on-sign-in). The emergency key (`operator_token`, which some pages call the **Director key**) is optional. The SQLite database is created automatically on first run at `backend/synth_city.db`. To see which values the running controller loaded and which `backend/.env` edits need a restart, open **Settings in force** on the **Installation** page ([Installation health](/guide/installation-health#settings-in-force-tab)).
 
 For deployment hardening and authentication rules, see [Security model](/guide/security). If installation, startup, or runtime checks fail, see [Troubleshooting](/guide/troubleshooting).
 
 ## Remote Use
 
-For remote access, install and run Synth City natively on the remote host where the agents, credentials, repositories, and tmux sessions exist. Then connect from your browser, `synth`, or the Android app over HTTPS on your private network with sign-in turned on. See [Run a factory on a server and reach it over your private network](/guide/remote-access) for the end-to-end setup.
+For remote access, install and run Synth City natively on the remote host where the agents, credentials, repositories, and tmux sessions exist. Then connect from your browser, `synth`, or the Android app over HTTPS on your private network, and sign in with GitHub. See [Run a factory on a server and reach it over your private network](/guide/remote-access) for the end-to-end setup.
 
 The header shows the backend host's short name by default. Set `SYNTH_CITY_INSTANCE_NAME` when starting a shared or remote factory so visitors can identify the instance.
 
@@ -172,7 +171,7 @@ If the controller and the agents run as different operating-system users, the op
 
 ### Keep managed Supervisors running across controller restarts
 
-For a dedicated factory with sign-in enabled, run the managed Supervisor tmux server as its own systemd service. This keeps its panes in a separate service cgroup when systemd stops the controller. The ordinary agent tmux server remains separate. Quick start and factories with sign-in off need no Supervisor service for their existing workflows.
+For a dedicated factory, run the managed Supervisor tmux server as its own systemd service. This keeps its panes in a separate service cgroup when systemd stops the controller. The ordinary agent tmux server remains separate. A quick start installation needs no Supervisor service.
 
 The reference dedicated factory ships `scripts/product-factory/albiex-synth-city-product-supervisor-tmux.service` alongside its agent service. For another dedicated installation, adapt the unit to the existing agent tmux service's account, group, working directory and paths. Keep the former Supervisor server's non-secret locale and local Mail environment defaults and a restrictive file-creation mask; the reference unit uses `UMask=0027`. Use the exact Supervisor socket selected by the installation's wrapper, normally `tmux-supervisor.sock` alongside the ordinary `tmux.sock`. Run tmux in the foreground with `-D` so the server stays up even when it has no sessions. Enable the service independently of the controller. Set `Before=` to the actual controller unit name, and use `Wants=` and `After=` for the separate server in the controller unit when installing it. A controller restart must not propagate a stop to the Supervisor service through `PartOf=` or another stop dependency. Keep the existing command-scoped sudo rule and socket directory permissions.
 
@@ -182,7 +181,7 @@ For an existing dedicated upgrade, plan a quiet maintenance point. Stop any mana
 sudo sh -c 'install -o root -g root -m 0644 synth-city-supervisor-tmux.service /etc/systemd/system/synth-city-supervisor-tmux.service && systemctl daemon-reload && systemctl enable --now synth-city-supervisor-tmux.service && systemctl is-active --quiet synth-city-supervisor-tmux.service'
 ```
 
-Use the actual unit name throughout the command for your installation. The `is-active` result is an immediate status observation. Check that the independent service stays active after startup, then check **Installation → Checks** with sign-in enabled. `permissions.tmux_socket_reachable` must report that both servers are reachable. A missing dedicated Supervisor server fails this check, and unreadable evidence remains unknown. Reachability alone cannot establish that the server is owned by its independent service. If the service is absent or fails, a later launch can still start a server under the controller; repair the service before relying on restart survival.
+Use the actual unit name throughout the command for your installation. The `is-active` result is an immediate status observation. Check that the independent service stays active after startup, then sign in and check **Installation → Checks**. `permissions.tmux_socket_reachable` must report that both servers are reachable. A missing dedicated Supervisor server fails this check, and unreadable evidence remains unknown. Reachability alone cannot establish that the server is owned by its independent service. If the service is absent or fails, a later launch can still start a server under the controller; repair the service before relying on restart survival.
 
 On an isolated dedicated review installation, launch a test Supervisor and identify its running session. At a controlled maintenance point, restart only the controller. Confirm that the independent service stays active, the same Supervisor session and pane remain running, and the Supervisor page reconnects to that session after the controller returns. Run this trial after deploying the unit and before relying on it in production.
 
