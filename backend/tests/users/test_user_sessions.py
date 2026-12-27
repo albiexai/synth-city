@@ -59,10 +59,10 @@ async def client(user_store, signin_config):
             yield http
 
 
-async def issue_session(user_store, login, role="member", client="browser", user_agent=None):
+async def issue_session(user_store, login, role="member", client="browser", user_agent=None, **options):
     async with user_store.begin() as db:
         user = await seed_user(db, login, role)
-        token = await user_sessions.create_session(db, user.id, client, user_agent)
+        token = await user_sessions.create_session(db, user.id, client, user_agent, **options)
         session_id = await db.scalar(select(UserSession.id).where(UserSession.user_id == user.id))
     return user.id, session_id, {USER_SESSION: token}
 
@@ -113,6 +113,7 @@ async def test_session_resolves_to_user_principal(client, user_store, monkeypatc
         "role": "member",
         "credential": "session",
         "sign_in_method": "github",
+        "supervisor_control": False,
         "directed_preset_ids": [],
         "github_avatar_url": "https://avatars.invalid/member",
         "instance_id": instance_id,
