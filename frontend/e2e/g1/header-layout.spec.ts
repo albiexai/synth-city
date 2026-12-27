@@ -89,6 +89,8 @@ async function expectOneRowWithoutOverlap(page: Page, width: number): Promise<Bo
   // One row: the toggle and the logo vertically overlap, and the header is one row high.
   expect(Math.abs(centre(toggle) - centre(logo!)), detail).toBeLessThanOrEqual(8)
   expect(headerHeight, detail).toBeLessThanOrEqual(70)
+  // #3225: nothing makes the page scroll sideways.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth), detail).toBeLessThanOrEqual(width)
   for (const box of boxes) {
     expect(box.left, detail).toBeGreaterThanOrEqual(0)
     expect(box.right, detail).toBeLessThanOrEqual(width)
@@ -104,6 +106,8 @@ async function expectOneRowWithoutOverlap(page: Page, width: number): Promise<Bo
 async function openHeader(page: Page, state: StatusState): Promise<void> {
   await page.goto('/')
   await expect(page.locator('header').first()).toBeVisible()
+  // An image that is still loading has no width, and the boxes below would miss the logo.
+  await expect(page.locator('header img[alt="Albiex Synth City"]')).toBeVisible()
   if (state !== 'unloaded') {
     await expect(page.locator('header [title^="Albiex Synth City instance"]')).toBeVisible()
   }
