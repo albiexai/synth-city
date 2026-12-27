@@ -238,6 +238,7 @@
   "GET /api/v1/conversation/links": "read=user",
   "DELETE /api/v1/conversation/links/{link_id}": "any_user",
   "POST /api/v1/conversation/replies": "agent inline case=tests/conversation/test_replies.py",
+  "POST /api/v1/conversation/confirmations/{reference}/claim": "agent inline case=tests/conversation/test_claims.py",
   "PUT /api/v1/conversation/links/{link_id}/unprompted": "any_user",
   "GET /api/v1/external/agent-mail/actors": "read=admin",
   "POST /api/v1/external/agent-mail/actors": "settings allow_user_session",
