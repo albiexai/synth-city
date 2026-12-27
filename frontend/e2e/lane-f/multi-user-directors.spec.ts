@@ -54,7 +54,7 @@ function startSignInInstance(root: string) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('SYNTH_CITY_')))
   const child = spawn('bash', [path.join(repoRoot, 'scripts/e2e-instance.sh')], {
     env: { ...env, E2E_PORT: process.env.E2E_ISOLATION_PORT, E2E_ROOT: root,
-      E2E_SIGNIN: '1', E2E_SIGNIN_REQUIRED: '1', E2E_SKIP_BUILD: '1', E2E_NO_TMUX: '1' },
+      E2E_SIGNIN: '1', E2E_SKIP_BUILD: '1', E2E_NO_TMUX: '1' },
     stdio: ['ignore', 'ignore', 'inherit'],
   })
   return child

@@ -10,7 +10,7 @@ import { CREDENTIAL_HEADERS, expect, test } from '../support/guard'
 // #2202 (S2-d2): sign in with GitHub, see the Teams page and sign out, on a factory with sign-in on. GitHub is the
 // same-origin fake from #2200 (scripts/e2e/fake_github.py), so nothing leaves the instance.
 //
-// The run's own instance has sign-in off, so this spec starts a second, isolated instance with E2E_SIGNIN=1 on the
+// The run's own instance has no fake GitHub, so this spec starts a second, isolated instance with E2E_SIGNIN=1 on the
 // port playwright.config.ts reserves for a second instance (E2E_ISOLATION_PORT; g0/isolation.spec.ts uses it too, and
 // the run has one worker, so the two never overlap). It stops only the process it started.
 
@@ -48,7 +48,7 @@ test.beforeAll(async () => {
   const env: NodeJS.ProcessEnv = {}
   for (const [key, value] of Object.entries(process.env)) if (!key.startsWith('SYNTH_CITY_')) env[key] = value
   instance = spawn('bash', [script], {
-    env: { ...env, E2E_PORT: String(port), E2E_ROOT: root, E2E_SIGNIN: '1', E2E_SIGNIN_REQUIRED: '1', E2E_SKIP_BUILD: '1', E2E_NO_TMUX: '1' },
+    env: { ...env, E2E_PORT: String(port), E2E_ROOT: root, E2E_SIGNIN: '1', E2E_SKIP_BUILD: '1', E2E_NO_TMUX: '1' },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   let stderr = ''
