@@ -137,6 +137,7 @@ class _TypingBarState extends State<_TypingBar> {
         TextField(
           controller: _text,
           autocorrect: false,
+          autofillHints: null, // No autofill service reads or fills this field.
           enableSuggestions: false,
           enableIMEPersonalizedLearning: false,
           textInputAction: TextInputAction.send,
