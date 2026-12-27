@@ -9,7 +9,7 @@ export const DOC_PATHS = {
   autonomy: '/autonomy',
   githubSignIn: '/guide/remote-access#set-up-the-server',
   factoryAudit: '/guide/factory-audit-and-metrics',
-  supervisorLimits: '/guide/supervisor-guide',
+  supervisorLimits: '/guide/supervisor-guide#permission-limits',
 } as const
 
 export const docsUrl = (path = '/') => `${DOCS_URL}${path.startsWith('/') ? path : `/${path}`}`

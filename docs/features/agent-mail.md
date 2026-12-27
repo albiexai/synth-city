@@ -126,6 +126,7 @@ Without this setup, the **Harnesses** page still shows install status, but agent
 - Only an agent in a team slot can register. A `tmux` agent that you start by hand can appear as one repo-level participant, but it cannot use Agent Mail. Agent Team slots can create multiple distinct participants in the same repo, such as planner/reviewer and implementer.
 - External Agent Mail calls use local actor bearer tokens. Token creation is loopback-only and follows Synth City's local trust model.
 - External callers should only use the API from the same trusted machine until a broader Synth City auth model exists.
+- The [chat between an owner and a Supervisor](/features/supervisor-chat) is not Agent Mail. Its messages are not in Agent Mail, and a Supervisor's charter tells it not to copy them there.
 - Agent Mail is coordination state, not source control. Handoffs should still reference files, branches, issues, or commits when durable provenance matters.
 
 ## When a running agent's Mail tool list is out of date
