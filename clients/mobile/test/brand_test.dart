@@ -144,10 +144,10 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Controller version Unknown'), findsOneWidget);
-      expect(find.text('Read-only prototype'), findsOneWidget);
+      expect(find.text('Read-only by default'), findsOneWidget);
       expect(
         find.text(
-          'View work, teams and campaigns without changing controller data.',
+          'View work, teams and campaigns. Only your Supervisor can be controlled, and only if you allow it at sign-in.',
         ),
         findsOneWidget,
       );

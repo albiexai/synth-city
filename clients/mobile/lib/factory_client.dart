@@ -23,7 +23,7 @@ const _controlBodyTimeout = Duration(seconds: 2);
 
 /// An opaque phone session always travels with the origin that issued it.
 final class PhoneSession {
-  PhoneSession(Uri issuer, String token)
+  PhoneSession(Uri issuer, String token, {this.control})
     : origin = FactoryClient.parseOrigin(issuer.toString()),
       _token = token {
     if (!FactoryClient.allowsRead(origin) ||
@@ -37,6 +37,14 @@ final class PhoneSession {
   static final _invalid = RegExp(r'[^\x21-\x7e]');
   final Uri origin;
   final String _token;
+
+  /// The factory's answer for this session: may this phone control the user's
+  /// Supervisor. Null when the factory gives no answer (older than 4.7). It is
+  /// not stored: the app reads it again each time it takes a session.
+  final bool? control;
+
+  PhoneSession withControl(bool? control) =>
+      PhoneSession(origin, _token, control: control);
 
   String tokenFor(Uri target) {
     if (target.userInfo.isNotEmpty || target.origin != origin.origin) {
@@ -687,7 +695,7 @@ final class FactoryClient {
 
   // Verify a candidate in isolation. It is not yet a credential for normal
   // reads and cannot survive process death before identity confirmation.
-  Future<({String? instanceId, String? name, ControllerVersion version})> authMe(
+  Future<({String? instanceId, String? name, ControllerVersion version, bool? supervisorControl})> authMe(
     PhoneSession candidate,
   ) async {
     final response = await _request(
@@ -696,8 +704,10 @@ final class FactoryClient {
     final identity = _decodeJson(response);
     final id = identity['instance_id'];
     final name = identity['factory_name'];
+    final control = identity['supervisor_control'];
     return (
       instanceId: parseInstanceId(id),
+      supervisorControl: control is bool ? control : null,
       version: ControllerVersion.read(identity['controller_version']),
       name: name is String && name.trim().isNotEmpty && name.length <= 128 &&
           !_nonDisplayText.hasMatch(name) ? name.trim() : null,
