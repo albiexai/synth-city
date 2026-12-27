@@ -4,7 +4,7 @@ Manage Claude Code custom agents and skills.
 
 ## Authentication and Scope
 
-- **Router guard (`SCOPED_ROUTE_GUARD`):** All write methods (`POST`, `PUT`, `DELETE`) need Settings authority. With sign-in off, they require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`, and read methods (`GET`) stay open. With sign-in on, writes need a signed-in admin or the emergency key, and reads need an admin.
+- **Router guard (`SCOPED_ROUTE_GUARD`):** All write methods (`POST`, `PUT`, `DELETE`) need Settings authority. Reads need an admin. Admin and Settings authority mean a signed-in admin or the emergency key (`X-Synth-City-Operator-Token`).
 - **Harness scope (`X-Harness-Scope-User`):** Agent reads/writes and skill reads follow `X-Harness-Scope-User` (defaulting to `HARNESS_AGENT_USER` when set). CLI-backed global skill installs (`POST /api/v1/agents/skills/registry/install` with `global_install: true`) run as the controller user in the controller's home directory.
 
 ## Agent Endpoints
