@@ -17,7 +17,7 @@ from app.services.supervisor_sessions import service as supervisor_sessions
 from app.services.github_client import GithubUserProfile
 from app.services.github_signin import SigninError, lookup_github_login
 from app.services.principal import Principal
-from app.services.user_sessions import USER_SESSION_HEADER, github_signin_available, required_signin, signin_enabled
+from app.services.user_sessions import USER_SESSION_HEADER, github_signin_available
 
 router = APIRouter()
 Role = Literal["admin", "member"]
@@ -129,8 +129,7 @@ def _user_profile(user: FactoryUser, *, admin: bool) -> UserProfileRead:
 
 async def _can_read_last_signin(request: Request, db: AsyncSession) -> bool:
     if "x-synth-city-session-token" in request.headers or not (
-        "x-synth-city-operator-token" in request.headers
-        or (signin_enabled() and USER_SESSION_HEADER in request.headers)
+        "x-synth-city-operator-token" in request.headers or USER_SESSION_HEADER in request.headers
     ):
         return False
     try:
@@ -141,22 +140,19 @@ async def _can_read_last_signin(request: Request, db: AsyncSession) -> bool:
 
 
 async def _lookup_login(db: AsyncSession, login: str, expected_id: int | None = None) -> GithubUserProfile:
-    if required_signin():
-        # The guard can have written the session's last use. Do not hold the writer lock during a request to GitHub.
-        await db.commit()
+    # The guard can have written the session's last use. Do not hold the writer lock during a request to GitHub.
+    await db.commit()
     try:
         return await lookup_github_login(login, expected_id)
     except SigninError as exc:
         detail: str | dict = exc.code
-        if exc.code == "github_unavailable" and required_signin():
+        if exc.code == "github_unavailable":
             detail = {"code": exc.code,
                       "message": "GitHub could not be reached, so the account could not be checked."}
         raise HTTPException(exc.status, detail=detail) from None
 
 
-async def _resolve_claim(db: AsyncSession, payload: GithubClaim, *, enabled: bool) -> GithubUserProfile | None:
-    if not enabled:
-        return None
+async def _resolve_claim(db: AsyncSession, payload: GithubClaim) -> GithubUserProfile:
     if payload.github_user_id is None:
         raise HTTPException(422, detail="github_user_id_required")
     return await _lookup_login(db, payload.github_login, payload.github_user_id)
@@ -214,17 +210,13 @@ async def list_user_history(
 
 @router.post("/users", response_model=UserProfileRead, status_code=201)
 async def create_user(payload: UserCreate, principal: UserPrincipal, db: Database):
-    if required_signin() and not github_signin_available():
+    if not github_signin_available():
         raise HTTPException(409, detail={"code": "github_signin_required",
                                          "message": "Adding other people needs GitHub sign-in."})
-    enabled = signin_enabled()
-    if not enabled and payload.display_name is None:
-        raise HTTPException(422, detail="display_name_required")
-    profile = await _resolve_claim(db, payload, enabled=enabled)
-    login = profile.login if profile else payload.github_login
-    display_name = payload.display_name or (profile.name if profile else None) or login
+    profile = await _resolve_claim(db, payload)
+    display_name = payload.display_name or profile.name or profile.login
     user = await _apply(users.create_user(
-        db, principal, github_login=login, display_name=display_name, role=payload.role, profile=profile,
+        db, principal, github_login=profile.login, display_name=display_name, role=payload.role, profile=profile,
     ))
     await db.commit()
     return _user_profile(user, admin=True)
@@ -239,11 +231,12 @@ def _require_claim_authority(principal: Principal) -> None:
 @router.post("/users/bootstrap/claim", response_model=BootstrapClaimRead)
 async def claim_bootstrap(payload: GithubClaim, principal: UserPrincipal, db: Database):
     _require_claim_authority(principal)
-    profile = await _resolve_claim(db, payload, enabled=signin_enabled())
-    login = profile.login if profile else payload.github_login
-    user = await _apply(users.claim_bootstrap(db, principal, login, profile))
+    profile = await _resolve_claim(db, payload)
+    user = await _apply(users.claim_bootstrap(db, principal, profile.login, profile))
     await db.commit()
-    return BootstrapClaimRead(github_login=login, github_user_id=user.github_user_id, avatar_url=user.github_avatar_url)
+    return BootstrapClaimRead(
+        github_login=profile.login, github_user_id=user.github_user_id, avatar_url=user.github_avatar_url,
+    )
 
 
 @router.delete("/users/bootstrap/claim", status_code=204)

@@ -42,7 +42,6 @@ from tests.agent_teams.test_github_coordination import _make_team
 from tests.agent_teams.test_terminal_revision_reconciliation import seed
 from tests.auth_clients import agent
 from tests.factory.test_factory_context_keys import add_team, record
-from tests.signin_required import required_signin as required_signin
 from tests.test_bridge_terminal_authority import discovered as discovered
 from tests.test_bridge_terminal_authority import watch as watch
 from tests.users.external_effects import record_external_effects
@@ -55,7 +54,7 @@ from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import OPERATOR, refusal, seed_slot, seed_user
 from tests.users.test_users_api import user_store as user_store
 
-pytestmark = [pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
+pytestmark = [pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 
 API = settings.api_v1_prefix
 WRONG_KEY = {"X-Synth-City-Operator-Token": "synthetic-wrong-key"}

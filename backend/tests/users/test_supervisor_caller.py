@@ -26,11 +26,10 @@ from app.services.mail_request_stall_service import mail_request_stall_service
 from app.services.principal import Principal, current_principal
 from app.utils.peer_process import PeerPane, PeerPaneResolution
 from tests.factory.test_factory_context_keys import add_team
-from tests.signin_required import required_signin as required_signin
 from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import refusal, user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 API = settings.api_v1_prefix
 MAIL = API + "/external/agent-mail"
 HEADERS = {"X-Synth-City-Supervisor-Session": "101"}

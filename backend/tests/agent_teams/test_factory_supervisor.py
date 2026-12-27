@@ -16,7 +16,6 @@ from app.services import agent_team_supervisor_service, factory_supervisor, team
 from app.services.factory_audit_service import derive_actor
 from app.services.principal import Principal
 from tests.agent_teams.test_agent_team_supervisor import make_actor
-from tests.signin_required import required_signin as required_signin
 from tests.test_test_instance import startup_calls as startup_calls
 from tests.users.test_read_authority import read_client as read_client
 from tests.users.test_user_sessions import issue_session
@@ -24,7 +23,7 @@ from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team
 from tests.users.test_users_api import user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 
 FACTORY = "/api/v1/factory/supervisor"
 PRESETS = "/api/v1/agent-teams/presets"

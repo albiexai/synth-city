@@ -11,13 +11,12 @@ from app.services import team_directors_service
 from app.services.github_workspace_service import GithubWorkspaceConfigError, github_workspace_service
 from app.services.principal import Principal
 from tests.agent_teams.test_end_stopped_work_item import _body, _stopped
-from tests.signin_required import required_signin as required_signin
 from tests.users.test_read_authority import API, read_client as read_client
 from tests.users.test_user_sessions import issue_session, signin_config as signin_config
 from tests.users.test_users_api import user_store as user_store
 
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 
 
 @pytest.mark.parametrize("role,directorship", [
