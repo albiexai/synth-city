@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
+import 'package:synth_mobile/supervisor_actions.dart';
 import 'package:synth_mobile/supervisor_card.dart';
 import 'package:synth_mobile/supervisor_keys.dart';
 import 'package:synth_mobile/supervisor_screen.dart';
@@ -358,6 +360,7 @@ void main() {
 
   _controlTests();
   _typingTests();
+  _actionTests();
 
   for (final mode in Brightness.values) {
     for (final scale in [1.0, 2.0]) {
@@ -903,6 +906,256 @@ void _typingTests() {
         await expectLater(
           find.byType(MaterialApp),
           matchesGoldenFile('goldens/typing_${mode.name}$suffix.png'),
+        );
+      });
+    }
+  }
+}
+
+/// The team card with its owner actions, against a stand-in controller.
+class _Owned implements FactoryTransport {
+  final posts = <String>[];
+  Map<String, Object?> row = {
+    'id': 7,
+    'actor_id': 4,
+    'preset_id': 2,
+    'state': 'running',
+    'my_role': 'type',
+    'can_restart': true,
+    'can_resume': true,
+  };
+  (int, String)? answer = (200, '{}'); // Null: no answer comes.
+  Completer<void>? hold; // A POST waits for it.
+  int changed = 0, signIns = 0;
+
+  @override
+  Future<FactoryResponse> request(
+    Uri uri, {
+    String? session,
+    Map<String, Object?>? post,
+  }) async {
+    if (post == null)
+      return FactoryResponse(200, utf8.encode(jsonEncode([row])));
+    posts.add('${uri.pathSegments.last} ${post['mode'] ?? ''}'.trim());
+    await hold?.future;
+    final (status, body) = answer ?? (throw TimeoutException('post'));
+    return FactoryResponse(status, utf8.encode(body));
+  }
+
+  @override
+  void close() {}
+
+  Future<void> show(
+    WidgetTester tester, {
+    bool? allowed = true,
+    Brightness mode = Brightness.light,
+    bool stale = false,
+  }) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
+    final origin = Uri.parse('http://127.0.0.1:8000');
+    final client = FactoryClient(
+      transport: this,
+      credentialSource: (at) => PhoneSession(at, 'fake-phone-session'),
+    );
+    addTearDown(client.close);
+    final [session] = await client.supervisorSessions(origin);
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: blueHourTheme(mode),
+        home: PhoneControl(
+          allowed: allowed,
+          signInAgain: () => signIns++,
+          child: Scaffold(
+            body: SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: SupervisorCard(
+                look: (session: session, failure: null),
+                onWatch: _unused,
+                actions: (session) => SupervisorActions(
+                  session: session,
+                  client: client,
+                  origin: origin,
+                  onChanged: stale ? null : () => changed++,
+                  onSignInRequired: () => fail('Unexpected sign-in request.'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+}
+
+const _stop = 'Stop Supervisor', _restart = 'Restart Supervisor';
+
+Future<void> _choose(WidgetTester tester, String action, String answer) async {
+  await _tap(tester, find.text(action));
+  await tester.pumpAndSettle();
+  await _tap(tester, find.text(answer));
+  await tester.pumpAndSettle();
+}
+
+void _actionTests() {
+  testWidgets('only an owner with control gets stop and restart', (
+    tester,
+  ) async {
+    for (final (allowed, role) in [
+      (false, 'type'),
+      (null, 'type'),
+      (true, 'watch'),
+    ]) {
+      final owned = _Owned()..row['my_role'] = role;
+      await owned.show(tester, allowed: allowed);
+      expect(find.text(_stop), findsNothing, reason: '$allowed $role');
+      expect(find.text(_restart), findsNothing, reason: '$allowed $role');
+    }
+    final owned = _Owned()..row['can_restart'] = false;
+    await owned.show(tester);
+    expect(find.text(_stop), findsOneWidget);
+    expect(find.text(_restart), findsNothing);
+  });
+
+  testWidgets('a running request or a stale page turns the buttons off', (
+    tester,
+  ) async {
+    bool off(String label) =>
+        tester
+            .widget<ButtonStyleButton>(
+              find.ancestor(
+                of: find.text(label),
+                matching: find.byWidgetPredicate((w) => w is TextButton),
+              ),
+            )
+            .onPressed ==
+        null;
+    final owned = _Owned()..hold = Completer<void>();
+    await owned.show(tester, stale: true);
+    expect((off(_stop), off(_restart)), (true, true));
+
+    await owned.show(tester);
+    await _choose(tester, _stop, 'Stop');
+    expect((off(_stop), off(_restart)), (true, true));
+    // The answer arrives after the card went away.
+    await tester.pumpWidget(const SizedBox());
+    owned.hold!.complete();
+    await tester.pumpAndSettle();
+    expect(owned.posts, ['stop']);
+  });
+
+  testWidgets('a card that lost control while asking sends nothing', (
+    tester,
+  ) async {
+    final owned = _Owned();
+    await owned.show(tester);
+    await _tap(tester, find.text(_stop));
+    await tester.pumpAndSettle();
+    await owned.show(tester, allowed: false);
+    await _tap(tester, find.text('Stop'));
+    await tester.pumpAndSettle();
+    expect(owned.posts, isEmpty);
+  });
+
+  testWidgets('stop asks once', (tester) async {
+    final owned = _Owned();
+    await owned.show(tester);
+
+    await _choose(tester, _stop, 'Cancel');
+    expect(owned.posts, isEmpty);
+    await _choose(tester, _stop, 'Stop');
+
+    expect(owned.posts, ['stop']);
+    expect(owned.changed, 1);
+    expect(find.text('Your Supervisor stopped.'), findsOneWidget);
+  });
+
+  testWidgets('restart resumes or starts fresh', (tester) async {
+    final owned = _Owned()..row['state'] = 'stopped';
+    await owned.show(tester);
+    expect(find.text(_stop), findsNothing);
+
+    await _choose(tester, _restart, 'Cancel');
+    expect(owned.posts, isEmpty);
+    await _choose(tester, _restart, 'Resume the last conversation');
+    await _choose(tester, _restart, 'Start fresh');
+
+    expect(owned.posts, ['restart resume', 'restart plain']);
+    expect(find.text('Your Supervisor restarted.'), findsOneWidget);
+  });
+
+  testWidgets('resume is hidden when it is not possible', (tester) async {
+    final owned = _Owned()..row['can_resume'] = false;
+    await owned.show(tester);
+    await _tap(tester, find.text(_restart));
+    await tester.pumpAndSettle();
+    expect(find.text('Start fresh'), findsOneWidget);
+    expect(find.text('Resume the last conversation'), findsNothing);
+  });
+
+  testWidgets('an unproven end says why', (tester) async {
+    final owned = _Owned()
+      ..answer = (409, '{"detail":"supervisor_end_unproven"}');
+    await owned.show(tester);
+    await _choose(tester, _restart, 'Start fresh');
+    expect(
+      find.textContaining('could not confirm that its process ended'),
+      findsOneWidget,
+    );
+    expect(find.text('Sign in again to control it'), findsNothing);
+  });
+
+  testWidgets('no answer shows what the list says', (tester) async {
+    final owned = _Owned()..answer = null;
+    await owned.show(tester);
+    await _choose(tester, _stop, 'Stop');
+    expect(
+      find.text('No answer came. The list shows the same session: running.'),
+      findsOneWidget,
+    );
+    owned.row['id'] = 9;
+    await _choose(tester, _restart, 'Start fresh');
+    expect(find.textContaining('a new session'), findsOneWidget);
+    expect(owned.posts, ['stop', 'restart plain']);
+  });
+
+  testWidgets('a refused stop or restart offers a new sign-in', (tester) async {
+    for (final (action, answer) in [
+      (_stop, 'Stop'),
+      (_restart, 'Start fresh'),
+    ]) {
+      final owned = _Owned()
+        ..answer = (403, '{"detail":"supervisor_control_required"}');
+      await owned.show(tester);
+      await _choose(tester, action, answer);
+      await _tap(tester, find.text('Sign in again to control it'));
+      expect(owned.signIns, 1, reason: action);
+      await tester.pumpWidget(const SizedBox());
+    }
+    final other = _Owned()..answer = (403, '{"detail":"not_team_director"}');
+    await other.show(tester);
+    await _choose(tester, _stop, 'Stop');
+    expect(find.textContaining('not_team_director'), findsOneWidget);
+    expect(find.text('Sign in again to control it'), findsNothing);
+  });
+
+  for (final mode in Brightness.values) {
+    for (final scale in [1.0, 2.0]) {
+      testWidgets('actions golden, ${scale}x text in ${mode.name}', (
+        tester,
+      ) async {
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        await _Owned().show(tester, mode: mode);
+        final suffix = scale == 1.0 ? '' : '_200pct';
+        await expectLater(
+          find.byType(MaterialApp),
+          matchesGoldenFile(
+            'goldens/supervisor_actions_${mode.name}$suffix.png',
+          ),
         );
       });
     }
