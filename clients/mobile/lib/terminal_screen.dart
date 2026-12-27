@@ -50,6 +50,9 @@ abstract class TerminalDesk extends ChangeNotifier {
 
   /// The controls under the terminal, or null for none.
   Widget? controls({required bool fullscreen});
+
+  /// The user asked to show or hide the screen's controls: a notice was read.
+  void dismiss() {}
 }
 
 class TerminalScreen extends StatefulWidget {
@@ -298,8 +301,10 @@ class _TerminalScreenState extends State<TerminalScreen>
     final landscapeLive = landscape && _status == _Status.live;
     final hideSystemBars = landscape && _hasWatched && !_showLandscapeControls;
     final fullscreen = landscapeLive && !_showLandscapeControls;
-    void toggleControls() =>
-        setState(() => _showLandscapeControls = !_showLandscapeControls);
+    void toggleControls() => setState(() {
+      widget.desk?.dismiss();
+      _showLandscapeControls = !_showLandscapeControls;
+    });
     return Scaffold(
       appBar: fullscreen
           ? null

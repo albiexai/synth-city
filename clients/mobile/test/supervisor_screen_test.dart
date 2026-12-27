@@ -498,6 +498,7 @@ void _controlTests() {
     expect(field.enableSuggestions, isFalse);
     expect(field.enableIMEPersonalizedLearning, isFalse);
     expect(field.restorationId, isNull);
+    expect(field.autofillHints, isNull);
   });
 
   testWidgets('waits after Esc before the next send', (tester) async {
@@ -646,6 +647,7 @@ void _typingTests() {
       expect(screen.watch.open, hasLength(2));
       await _send(tester, screen.watch, [_attached, _output]);
       await screen.grant(tester);
+      expect(find.textContaining('Unsent text'), findsNothing);
       expect(tester.widget<TextField>(_field).controller!.text, isEmpty);
       expect(screen.sent, isEmpty);
     });
@@ -739,6 +741,60 @@ void _typingTests() {
     expect(find.text('Type'), findsOneWidget);
   });
 
+  for (final scale in [1.0, 2.0]) {
+    testWidgets('full screen keeps why typing ended, ${scale}x text', (
+      tester,
+    ) async {
+      const display = MethodChannel('synth_mobile/terminal_display');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(display, (_) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(display, null));
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final screen = _Typing();
+      await screen.open(tester);
+      await screen.grant(tester);
+      tester.view.physicalSize = const Size(844, 390);
+      await tester.pumpAndSettle();
+      expect(find.byType(AppBar), findsNothing);
+      // Each tap shows or hides the controls. The wait keeps two taps apart.
+      Future<void> tap() async {
+        // Near the top: the lower part of the view is behind the controls.
+        await tester.tapAt(tester.getTopLeft(_view) + const Offset(40, 20));
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pumpAndSettle();
+      }
+
+      // A tap while typing keeps the notice about lost input.
+      await _send(tester, screen.type, [
+        const SupervisorNotice(SupervisorNoticeKind.paneBusy),
+      ]);
+      for (final bars in [findsOneWidget, findsNothing]) {
+        await tap();
+        expect(find.byType(AppBar), bars);
+        expect(find.textContaining('copy mode'), findsOneWidget);
+      }
+
+      await _send(tester, screen.type, [
+        const SupervisorNotice(SupervisorNoticeKind.writerLost),
+      ]);
+      await _send(tester, screen.watch, [_attached, _output]);
+      await tester.pumpAndSettle();
+
+      final ended = find.textContaining('Someone else took over typing.');
+      expect(find.byType(AppBar), findsNothing);
+      expect(ended, findsOneWidget);
+      expect(find.text('Type'), findsNothing);
+
+      await tap();
+      expect(ended, findsNothing);
+      expect(find.text('Type'), findsOneWidget);
+      await tap();
+      expect(find.byType(AppBar), findsNothing);
+      expect(find.byType(SupervisorControls), findsNothing);
+    });
+  }
+
   testWidgets('the controls fit above the phone keyboard', (tester) async {
     const display = MethodChannel('synth_mobile/terminal_display');
     final messenger = tester.binding.defaultBinaryMessenger;
@@ -810,6 +866,8 @@ void _typingTests() {
     expect(find.text('Type'), findsNothing);
     await _send(tester, screen.watch, [_attached, _output]);
     await _tap(tester, find.text('Sign in again to control it'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TerminalScreen), findsNothing);
     expect(screen.signIns, 1);
   });
 

@@ -46,9 +46,17 @@ final class SupervisorDesk extends TerminalDesk {
   bool get typing => _step == _Step.typing;
 
   @override
+  void dismiss() {
+    if (_step == _Step.watching) _message = null;
+  }
+
+  @override
   Widget? controls({required bool fullscreen}) {
     final watching = _step == _Step.watching;
-    if (watching && fullscreen) return null;
+    // Full screen has no buttons to watch with, but it keeps why typing ended.
+    if (watching && fullscreen) {
+      return _message == null ? null : SupervisorControls(message: _message);
+    }
     return SupervisorControls(
       message: _step == _Step.asking ? 'Asking for the pane.' : _message,
       onType: watching && !_refused ? _type : null,
