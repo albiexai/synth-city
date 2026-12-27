@@ -339,10 +339,12 @@ async def test_external_actor_token_is_refused(app, sessions):
 
 async def test_browser_user_is_refused(app, sessions):
     async with sessions() as db:
-        for person in (callers.anonymous(app), callers.member(app, db), callers.director(app, db, 1),
-                       callers.admin(app, db), callers.emergency_key(app)):
+        for person in (callers.member(app, db), callers.director(app, db, 1), callers.admin(app, db),
+                       callers.emergency_key(app)):
             async with person as caller:
                 await refused(caller, sessions, (403, "supervisor_session_required"))
+        async with callers.anonymous(app) as nobody:
+            await refused(nobody, sessions, (401, "signin_required"))
 
 
 @pytest.mark.parametrize("values", [

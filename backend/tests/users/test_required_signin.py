@@ -49,6 +49,7 @@ TICKET_READS = {
 }
 CHECKED_IN_THE_HANDLER = {
     ("GET", f"{API}/cc-bridge/token"),
+    ("POST", f"{API}/conversation/replies"),
     ("POST", f"{API}/agent-bridge/sessions/{{target}}/attachments"),
     ("DELETE", f"{API}/agent-bridge/sessions/{{target}}/attachments/{{attachment_id}}"),
     *(("WEBSOCKET", f"{API}/{path}/terminal") for path in (
