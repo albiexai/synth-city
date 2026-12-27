@@ -262,18 +262,18 @@ async def test_scope_change_ends_the_cached_answer(world, monkeypatch, change_of
 
 @pytest.mark.asyncio
 async def test_conflict_of_the_own_name_ends_the_cached_answer(world, monkeypatch):
-    """An unknown caller sees only the item's own repository. With two numbers nobody knows which one that is."""
-    monkeypatch.setattr(settings, "signin_required", False)
+    """A Supervisor sees only the item's own repository. With two numbers nobody knows which one that is."""
     monkeypatch.setattr(shared_read_cache, "READ_TTL_SECONDS", 600)
     await add(world.store, work(world.scope, 1, **held(decision(1, issue(OPEN)))))
     path = f"{WORK}?scope_id={world.scope}"
-    async with anonymous(world.app) as caller:
-        assert "Waiting for #5" in (await caller.get(path)).text
+    pane = acting_for(monkeypatch, world.team)
+    async with anonymous(world.app) as supervisor:
+        assert "Waiting for #5" in (await supervisor.get(path, headers=pane)).text
         async with world.store.maker() as db:
             await db.execute(update(GithubRepositoryName).where(
                 GithubRepositoryName.name == "o/r").values(conflict=True))
             await db.commit()
-        answer = (await caller.get(path)).text
+        answer = (await supervisor.get(path, headers=pane)).text
     assert HIDDEN_TEXT in answer and "issue 5" not in answer
 
 
@@ -453,12 +453,10 @@ async def test_filter_follows_the_answer_of_the_reader(world, person, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("signin", [True, False], ids=["sign-in", "no-sign-in"])
-async def test_mail_answer_hides_an_outside_blocker(world, monkeypatch, signin):
+async def test_mail_answer_hides_an_outside_blocker(world, monkeypatch):
     """The raw answer of ``synth_city_list_work_items``, for an agent whose team does not have the other repository."""
     await with_secrets(world)
     await add(world.store, work(world.scope, 3, **held(decision(3, issue(OPEN)))))
-    monkeypatch.setattr(settings, "signin_required", signin)
     path = f"/api/v1/agent-teams/presets/{world.team}/github-work-items"
     async with world.store.maker() as db, world.store.maker() as other, emergency_key(world.app) as full, agent(
             world.app, other, slot_id=world.slot) as limited:
