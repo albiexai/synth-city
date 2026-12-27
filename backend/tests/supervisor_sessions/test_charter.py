@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.config import settings
+from app.config import ALLOWABLE_PERMISSION_MODES, settings
 from app.models.database import AgentTeamSlot, ConversationConfirmation, ConversationMessage, SupervisorSession
 from app.services import agent_mail_install_service as mail_install
 from app.services.agent_team_service import agent_team_service
@@ -97,6 +97,24 @@ async def test_guide_and_charter_have_the_same_list():
     assert [int(line.split(".")[0]) for line in actions] == list(range(1, 11))
     guide = (ROOT / "docs/guide/supervisor-guide.md").read_text()
     assert _reserved(guide[guide.index("### Reserved actions"):])[:10] == actions
+
+
+async def test_limits_table_covers_every_mode_and_harness():
+    web = ROOT / "frontend/src"
+    words = (web / "features/supervisor/types.ts").read_text()
+    labels = dict(re.findall(r"^  (\w+): \{\s*label: '([^']+)'", words, re.MULTILINE))
+    names = dict(re.findall(r"'([\w-]+)': '([^']+)'", re.search("PROVIDER_LABELS.*", words)[0]))
+    # The table is read at the place that the web page links to.
+    link = re.search(r"supervisorLimits: '/(guide/[\w-]+)#([\w-]+)'", (web / "lib/constants.ts").read_text())
+    page = (ROOT / f"docs/{link[1]}.md").read_text()
+    section = re.split(rf"^## .+ \{{#{link[2]}\}}$", page, flags=re.MULTILINE)[1].split("\n## ")[0]
+    header, _, *rows = [[cell.strip() for cell in line.strip("|").split("|")]
+                        for line in section.splitlines() if line.startswith("|")]
+    columns = set(header[1:])
+    for mode in ALLOWABLE_PERMISSION_MODES:
+        for harness in HARNESSES:
+            assert {labels[mode], f"{labels[mode]}, {names[harness]}"} & columns, (mode, harness)
+    assert rows and all(len(row) == len(header) and all(row) for row in rows)
 
 
 async def test_mode_text_for_each_mode_and_harness():

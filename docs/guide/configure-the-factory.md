@@ -37,6 +37,8 @@ chmod 600 backend/.env
 | Setting | Default & example | What it decides |
 |---|---|---|
 | `OPERATOR_TOKEN` | Default: empty<br>Example: output of `openssl rand -hex 32` | Optional. The emergency key, which some pages call the **Director key**, sent in API calls as `X-Synth-City-Operator-Token`. It acts as the bootstrap admin; see [Users and team Directors](/guide/users-and-team-directors#the-emergency-operator-key). Signed-in admins and Directors do not need it. Some administrator scripts do. |
+| `SLACK_APP_TOKEN`, `SLACK_BOT_TOKEN` | Default: empty<br>Example: the two tokens of one Slack app | Chat with a Supervisor in Slack. See [Connect Slack](/guide/connect-slack). |
+| `SUPERVISOR_PERMISSION_MODES` | Default: `unattended,ask` | The [permission modes](/guide/supervisor-guide#permission-limits) that a Supervisor may be started in. The first one is the default. |
 | `GITHUB_TOKEN` | Default: empty<br>Example: a token with access to the repository | Polls issues, PRs and checks, and merges. Autonomy needs it. |
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_APP_BOT_LOGIN` | Default: empty | Optional. Set all three to let the factory act as a GitHub App. A partial set is an error. |
 | `HOST`, `PORT` | Default: loopback, `8000`<br>Example: loopback, `8011` | `PORT` is the port that agents use to call back (the Mail shim and the git credential helper). The address that the backend listens on comes from the command that starts it (`--host`, `--port`). Keep it on localhost. |
@@ -373,6 +375,8 @@ When the controller and the agents run as different operating-system users, you 
 ## The supervisor
 
 A [supervisor](/guide/glossary) is optional. It is recommended for teams that run without a person at the keyboard. The Leader is inside the team. It cannot restart a crashed member, upgrade the factory or notice that it is stuck itself. The Supervisor watches from outside. It checks in on a schedule, reads the state of the team and its Mail, and handles incidents. It can be a person or an agent. The steps below set up an external Supervisor. You then decide only what only you can decide: the roster, the models, the budget and the releases. See the [Factory Operating Model](/guide/operating-model).
+
+The factory can also start a Supervisor for you, on the **Supervisor** page. You can [chat with that Supervisor](/features/supervisor-chat) from Slack. An external Supervisor cannot be reached by chat.
 
 1. **Create an external actor.** An admin does this on the factory's computer. Open **Agent Mail → External actors** (`/agent-mail/external-actors`) and select **Register an outside tool**. An administrator can also call `POST /api/v1/external/agent-mail/actors` with an `actor_key`, a `display_name`, a `kind` and the emergency key in `X-Synth-City-Operator-Token`, from the same machine only. Calling it again with the same `actor_key` rotates the token. The factory shows the actor token once. The actor token is a different credential: the Supervisor sends it as a bearer token in later calls. Keep it in a file that only that user can read. You can also list, rotate, revoke and restore external actor tokens on the **External actors** page.
 2. **Bind the actor to the team.** Call `PUT /api/v1/agent-teams/presets/{preset_id}/supervisor` with `actor_id` and, if you want, `grace_seconds`. Or use **Edit** in the supervisor section of the team page. One team has one supervisor.

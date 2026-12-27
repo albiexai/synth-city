@@ -14,10 +14,11 @@ The words that the Synth City pages use, in alphabetical order. Each term links 
 | **Builder** | An agent slot that implements issues (typically role `implementer`; routing considers any enabled non-Leader slot whose role is not `coordinator`). It writes the plan and the code. | [Teams](/features/agent-teams) |
 | **Campaign** | One stretch of a team's work selected by `milestone:<title>` or `label:<name>` across the team's watched repositories, tracked for its retrospective and delivery metrics. | [Factory audit and metrics](/guide/factory-audit-and-metrics#campaigns) |
 | **Capability tier** | A slot's maximum issue difficulty (`low`, `medium` or `high`; unset counts as `high`). Only builders whose tier allows an issue's difficulty label are eligible for routing. | [Configure the factory](/guide/configure-the-factory#slots-one-per-team-member) |
-| **Chat link** | The owner's Slack or WhatsApp chat with one Supervisor. | — |
+| **Chat link** | The link between the owner's chat in Slack and one Supervisor. It does not expire. | [Chat with your Supervisor](/features/supervisor-chat#links) |
 | **Companion paths** | Files (such as tests, fixtures, docs or generated contracts) that travel alongside the files named in an approved plan, governed by the scope's `max_companion_paths` bound. | [Supervised Factory Playbook](/guide/supervised-factory-playbook#companion-paths) |
 | **Configuration scope** | Where a Claude Code setting applies: user, project or local. A page can also show a managed or plugin scope. It is not a repository scope. | [Config](/features/config) |
 | **Connector** | The program that carries chat messages between a chat app and the factory. | — |
+| **Confirmation** | The owner's typed "yes" in the chat to one reserved action. It counts once. | [Chat with your Supervisor](/features/supervisor-chat#confirm-a-reserved-action) |
 | **Continuation** | A new, bounded revision for an escalated item, on the same branch and PR. | [Autonomous GitHub Dispatch](/autonomy) |
 | **Default Supervisor** | A Supervisor that covers the teams of its admin that have no Supervisor of their own. | [Security](/guide/security#managed-supervisors-and-phone-sessions) |
 | **Delivery policy** | The rules of a repository scope for delivery: the required checks, base updates and owner contact. | [Repositories](/features/repositories) |
@@ -42,6 +43,7 @@ The words that the Synth City pages use, in alphabetical order. Each term links 
 | **Member (factory role)** | A factory user role. A member can view factory work and create a team, and becomes the first Director of a team they create. It is not a team member agent. | [Users and team Directors](/guide/users-and-team-directors#roles-and-the-first-admin) |
 | **Merge policy** | Human policy leaves a PR for a person. Auto policy lets the backend merge an eligible PR after every gate passes. | [Autonomous GitHub Dispatch](/autonomy) |
 | **Operator** | The API/settings term for the human **Director** who changes teams, repository scopes, autonomy and recovery. A signed-in admin or Team Director makes these changes. The operator token is the optional **emergency key**. | [Autonomous GitHub Dispatch](/autonomy) |
+| **Permission mode** | What a managed Supervisor may do without asking: work without asking, ask in the terminal, or full access. | [Permission limits](/guide/supervisor-guide#permission-limits) |
 | **Plan** | The list of files, commands and actions that a builder proposes for an attempt. The Leader approves it. | [Supervised Factory Playbook](/guide/supervised-factory-playbook) |
 | **Primary checkout** | The existing local clone of the repository that a repository scope names. The backend makes the dispatch workspaces beside it. Dispatched work builds in a dispatch workspace. | [Supervised Factory Playbook](/guide/supervised-factory-playbook) |
 | **Queue** | The issues that have the dispatch label and wait for a builder and a workspace. | [Work](/features/work) |

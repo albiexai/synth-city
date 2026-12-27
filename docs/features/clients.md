@@ -3,7 +3,7 @@
 Alongside the primary React web UI, Albiex Synth City ships two preview clients in `clients/`:
 
 - **`clients/synth`** — a Go terminal UI (TUI) and CLI for watching workboards, checking campaign progress and Supervisor reports, reading GitHub issues, and attaching to live agent terminals.
-- **`clients/mobile`** — an Android-first Flutter app for read-only factory monitoring and read-only live terminal viewing. It signs in with GitHub to factories of v4.6 or later, over HTTPS.
+- **`clients/mobile`** — an Android-first Flutter app for factory monitoring, live terminal viewing and control of your own Supervisor. It signs in with GitHub to factories of v4.6 or later, over HTTPS.
 
 ::: info Preview status
 Both clients are actively developed previews. They talk to the existing Synth City API without requiring additional backend services. Factory reads require a [signed-in user](/guide/users-and-team-directors). The TUI signs in with GitHub, or with a one-time code on the factory's own computer (`I`; `O` signs out), and then sends your session. The Android preview signs in with the GitHub device flow and keeps one read-only phone session for each factory. It needs Synth City 4.6 or later and HTTPS for a real factory, and it has no Director key field. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md).
@@ -70,10 +70,10 @@ See [`clients/synth/README.md`](https://github.com/albiexai/synth-city/blob/mast
 
 ## Android Preview (`clients/mobile`)
 
-`clients/mobile` is an Android-first Flutter app (**iOS is not configured**) for read-only factory observation.
+`clients/mobile` is an Android-first Flutter app (**iOS is not configured**) for factory observation and for control of your own Supervisor.
 
 ::: info Connecting the Android app
-The Android app has **no Director key input and no factory write actions**. It signs in with the GitHub device flow and keeps a read-only phone session for each factory, encrypted with the Android Keystore. A real factory needs v4.6 or later, HTTPS and GitHub sign-in; add it by scanning the QR code under **Installation → Settings in force**. For development, use a disposable local test controller over `adb reverse`, as below. A v4.7 controller refuses anonymous reads. Never expose a live controller on your LAN or weaken Android's cleartext network policy.
+The Android app has **no Director key input**. It signs in with the GitHub device flow and keeps a phone session for each factory, encrypted with the Android Keystore. The session is read-only unless you choose **Allow control** at sign-in. Then it can start, stop, restart and type to your own Supervisor, and nothing else. A sign-in from before v4.7 stays read-only until you sign in again. A real factory needs v4.6 or later, HTTPS and GitHub sign-in; add it by scanning the QR code under **Installation → Settings in force**. For development, use a disposable local test controller over `adb reverse`, as below. A v4.7 controller refuses anonymous reads. Never expose a live controller on your LAN or weaken Android's cleartext network policy.
 :::
 
 ### Prerequisites and quick run
@@ -100,14 +100,14 @@ The default controller address is `http://127.0.0.1:18765`.
 
 ### Screens and capabilities
 
-The bottom navigation bar switches between four read-only tabs while preserving per-tab scroll and navigation state:
+The bottom navigation bar switches between four tabs while preserving per-tab scroll and navigation state:
 
 1. **Overview:** Observation age (distinguishing controller observation time from phone refresh time), scheduler/intake state, **Needs you** and **Why it needs you** previews, active campaign progress cards (`N of M done`, excluding issues closed without delivery), and category tiles.
 2. **Work:** Defaults to **This campaign** when an unambiguous active campaign exists (or **All time**), with work cards showing repository, issue/PR chips (opening `https://github.com/...` externally without passing controller credentials), status, waiting reason, and owner.
 3. **Teams:** Team roster descriptions, autonomy/pause status, cached Supervisor health observations, and **Team members** (role, harness, model, reasoning effort — missing names, roles, and harnesses show **Unknown**; missing models and reasoning efforts show **Not reported**).
 4. **Campaigns:** Live and finished campaigns (with snapshot live/frozen provenance) and read-only stored retrospectives (**View retrospective** on finished cards, reading stored pace summaries and final snapshots without triggering recomputation or GitHub reads).
 
-**Read-only live terminal viewer:** From **Teams → Team members** or an assigned work item's details, tap **Watch terminal** to open a read-only `80×24` terminal stream (landscape full-screen supported, toolbar text-size zoom with horizontal/vertical panning and **Fit terminal to width**, never resizes the agent's terminal or sends input). Leaving the screen or backgrounding the app disconnects the stream.
+**Live terminal viewer:** From **Teams → Team members** or an assigned work item's details, tap **Watch terminal** to open a read-only `80×24` terminal stream (landscape full-screen supported, toolbar text-size zoom with horizontal/vertical panning and **Fit terminal to width**). Watching never resizes the agent's terminal or sends input. Leaving the screen or backgrounding the app disconnects the stream. Only on your own Supervisor's terminal, with control, can you tap **Type**.
 
 **Your Supervisor:** With a 4.7 factory and a sign-in that allows control, a team page offers **Launch Supervisor**, **Stop Supervisor** and **Restart Supervisor**.
 
@@ -115,6 +115,7 @@ The bottom navigation bar switches between four read-only tabs while preserving 
 - The form says what the phone knows about the team's Supervisor. **Launch** is off while your Supervisor of that team runs, and for a team with another person's Supervisor.
 - If no clear answer comes, the form says so and offers **Check again**. It does not send the launch a second time by itself.
 - If the factory refuses a restart and a new launch can solve that, the form opens filled in, with the reason.
+- You can also [chat with your Supervisor](/features/supervisor-chat) from Slack. Chat does not start a stopped Supervisor: start it here, on the web or with `synth`.
 
 ### Security and transport behavior (`clients/mobile`)
 

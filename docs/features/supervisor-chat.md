@@ -1,0 +1,98 @@
+# Chat with your Supervisor
+
+From v4.7 you can write to your Supervisor from a chat app and get its answers there. In v4.7 the chat app is Slack, and chat is text only. To set it up, see [Connect Slack](/guide/connect-slack).
+
+Chat needs [required sign-in](/guide/users-and-team-directors), a Supervisor that the factory started, and **tmux 3.7 or newer** on the factory's computer (`tmux -V` shows the version). The web app has no conversation view in v4.7: you read the conversation in the chat app.
+
+## How it works
+
+The factory stores your message first. Then it types the message into the Supervisor's terminal, with a header that says who sent it and when. The Supervisor answers with a tool of the factory. It does not read your chat, and the factory does not copy the answer from the screen.
+
+A chat message gives the Supervisor no authority that it does not already have. What it may do without asking depends on its [permission mode](/guide/supervisor-guide#permission-limits).
+
+A Supervisor can also write first, for example when it needs a decision. These messages go to the chat that shows `Messages it starts go here`, at most 6 an hour and 30 a day. After a restart it can write first, also when you have not written.
+
+## When your message is delivered
+
+Your message is delivered at once when the Supervisor shows an empty input line and no prompt. A busy Supervisor reads it when it can.
+
+Otherwise the message waits, and after a few seconds you get a notice that says why. It waits for at most 20 minutes from the time you sent it. A stopped Supervisor is not started from chat: start it in the web app, the Android app or the terminal client.
+
+A delivered message cannot be taken back. Editing or deleting a message that still waits cancels it. After delivery, edits and deletions change nothing.
+
+## Message states
+
+| State | What it means | What to do |
+|---|---|---|
+| Waiting | Stored, not yet delivered | Read the notice |
+| Being delivered | The factory is typing it now | Nothing |
+| Delivered | The Supervisor has it | Wait for the answer |
+| Answered | The Supervisor sent its final reply | Nothing |
+| May not have arrived | The delivery was interrupted or could not be confirmed. It is not sent again | Look at the terminal. The text can still be in its input line. Then send it again if you need to |
+| Failed | It was not delivered. The notice says why | Correct the cause and send it again |
+| Expired | It waited for 20 minutes | Send it again if you still need it |
+
+You see a state through its notice and through the Supervisor's answer. All notices start with `Synth City:`.
+
+| The notice says | What to do |
+|---|---|
+| The Supervisor is waiting at a prompt | Open its terminal and answer |
+| There is unsent text in the terminal | Send or clear that text |
+| Someone is typing in the terminal | Wait. Delivery follows 60 seconds after the last key |
+| The Supervisor is stopped | Start it |
+| The terminal is too narrow | Make it at least 80 columns wide |
+| Chat needs tmux 3.7 or newer | [Upgrade tmux](/guide/connect-slack#when-it-does-not-work) on the factory |
+| It cannot read messages right now | Look at the terminal, for example for an open menu or copy mode |
+| The text is still in the terminal's input line | Open the terminal. Send or clear it there. There is one notice and the factory does not press Enter again |
+| Start it fresh | Select **Start fresh** on the Supervisor page, then send again |
+| It no longer serves a team, or lost a team | Link the chat again, or send again |
+| The Supervisor runs outside the factory | Chat cannot reach it |
+| Only typed text works | Send typed text. Files, images, reactions and forwarded messages are not delivered |
+| Too long, too many waiting, or too fast | Send it later or shorter. The limits are 4,000 characters, 20 waiting messages, 10 messages a minute and 60 an hour |
+| That was a link code | It was not sent to the Supervisor. Make a new code if you still need one |
+| Its harness does not support chat | Use Claude Code or Codex CLI |
+
+## Confirm a reserved action
+
+Before a [reserved action](/guide/supervisor-guide#reserved-actions), for example a release, the Supervisor sends a request with the exact action and its target. To confirm, answer **yes**. Only the word `yes` confirms: capital letters and one `.` or `!` are accepted, any other word is not.
+
+Your yes counts only if all of this is true:
+
+- it is your next message in that chat after the request arrived, typed, and not forwarded or edited;
+- you sent it at most 10 minutes after the request;
+- the Supervisor sent nothing else to the chat in between;
+- the connection and the controller did not restart since the request.
+
+Otherwise your message arrives as ordinary text, and the Supervisor must ask again. A confirmation works once. The Supervisor claims it before it acts. If it does not claim your yes within 30 minutes, the confirmation ends, and you are told.
+
+::: warning A confirmation is a rule, not a barrier
+The factory refuses its own Director-only actions, but it cannot stop a Supervisor from using GitHub directly. Anyone who holds your unlocked phone can also send a yes.
+:::
+
+## Who can read a conversation
+
+The factory keeps its copy of your messages, the replies and the confirmation requests for **30 days**. No page or route of the factory shows that text to another user. Admins can see that messages were sent and when. The factory writes no message text to its logs, its audit trail or Agent Mail.
+
+The text also exists in places that the 30 days do not reach:
+
+- **The Supervisor's terminal and its scrollback.** Admins, and Directors of every team the Supervisor serves, can watch it.
+- **The harness's own session files**, under the shared agent account. The web app's Sessions pages leave Supervisor sessions out. Root on the host can still read the files. Codex also keeps its own history files.
+- **The company that runs the Supervisor's model.**
+- **Backups of the database**, until you delete them.
+- **Freed pages of the database file.** SQLite does not overwrite deleted text at once.
+- **Slack.**
+
+A Supervisor can still quote you in Mail or on GitHub. Its charter tells it not to. Never send a secret by chat.
+
+## Links
+
+A link connects one chat to one Supervisor. It does not expire, and **signing out everywhere does not remove it**. Remove it on the Supervisor page. An admin can remove it too. To remove the user removes their links. See [remove a chat](/guide/connect-slack#remove-a-chat), also for a lost phone.
+
+## Known limits
+
+- A yes is refused after a lost connection or a restart of the controller since the request. Answer the next request.
+- Slack can lose an event without a sign. If you get no answer and no notice, look at the terminal before you send the message again.
+- A forwarded message that Slack does not mark looks typed.
+- If you remove a chat in the last moment of a delivery, that message still arrives.
+- A prompt that appears right after the last screen check could receive the text.
+- A Supervisor that was started before v4.7, or a resumed conversation from before v4.7, has no chat until you start it fresh.

@@ -132,6 +132,25 @@ Synth City refuses a request that has no valid session, comes from an account th
 - **Pi (`pi-cli`):** Run `npm ci` inside `integrations/pi-agent-mail`, confirm Node.js `22.19.0+` and Pi `0.87.1`, and re-check **Harnesses → Pi**.
 - **oh-my-pi (`omp-cli`):** Real-provider launches are intentionally blocked. `oh-my-pi` is restricted to isolated loopback-stub test trials (`kitstub/stub`) via the [Isolated Runtime Kit](/guide/isolated-runtime-kit#oh-my-pi).
 
+### A chat message gets no answer {#chat-no-answer}
+
+Read the notice that you got: [Message states](/features/supervisor-chat#message-states) says what to do for each one. With no notice, check the **Channels** card on **Installation → Checks**, then look at the Supervisor's terminal.
+
+### `The old Supervisor may still run` (`supervisor_end_unproven`) {#stale-supervisor-process}
+
+- **Cause:** A Supervisor shows as failed or lost while its old process still runs. The factory refuses a restart or a new launch until it can verify that the process ended. The web page has no control that stops that process.
+- **Fix (factory admin, on the factory's computer):**
+  1. As the account that runs the Supervisor tmux server, list its panes. The socket is the one that your tmux wrapper selects, normally `tmux-supervisor.sock` beside the agents' `tmux.sock` (see [Installation](/guide/installation#keep-managed-supervisors-running-across-controller-restarts)).
+
+     ```bash
+     tmux -S <supervisor socket> list-panes -a -F '#{session_name} #{pane_pid}'
+     ```
+
+  2. Find the session of that Supervisor. Its name is `synth-supervisor-<actor id>-<session id>`. To check it, open it read-only: `tmux -S <supervisor socket> attach -r -t '=<name>'`. If you are not sure, stop nothing.
+  3. End that one session: `tmux -S <supervisor socket> kill-session -t '=<name>'`. Never end the tmux server, and never stop processes by their name.
+  4. Check that the process is gone with `ps -p <pane pid>`. If it still runs, stop that process ID only.
+  5. Launch or restart the Supervisor again. If the factory still refuses, check that `permissions.tmux_socket_reachable` passes on **Installation → Checks**.
+
 ## Autonomous dispatch, workspaces, and rate limits
 
 ### `github_rate_limited` in `/api/v1/health` or work-item notes
