@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.models.database import AgentTeamSlot, GithubWorkItem, TeamGithubScope
+from app.models.database import AgentTeamSlot, GithubRepositoryName, GithubWorkItem, TeamGithubScope
 from app.services import campaign_reading_service as readings
 from app.services import campaign_record_service as campaigns
 from app.services import factory_audit_service as audit
@@ -514,6 +514,26 @@ async def test_unmatched_delivery_gives_a_number_beside_the_total(db, monkeypatc
     c = (await summary.summary(db, team.id)).campaign
     assert (c.backlog_state, c.backlog_note, c.uncertain_closed_count) == ("available", None, 1)
     assert (c.in_scope_count, c.counts.total, c.not_started_count, c.closed_without_delivery_count) == (3, 3, 0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("number, done", [(7, 1), (8, 0)])
+async def test_a_delivery_before_a_rename_is_done_on_the_overview(db, monkeypatch, number, done):
+    """#3285: only the event is left, and it has the earlier name."""
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch, ())
+    team.backlog_milestone = "Campaign"
+    db.add_all(GithubRepositoryName(name=name, repository_id=known, checked_at=START)
+               for name, known in (("example/repo", 7), ("example/old", number)))
+    await audit.record_event(
+        db, event_kind="delivery_evidence", source="test", occurred_at=READ_AT, fact_time=START, team_preset_id=team.id,
+        fact_source="github_pull_request_merged", actor=audit.derive_actor(actor_kind="operator"),
+        delivery_outcome="delivered", action_outcome="applied", context_snapshot={
+            "repo_owner": "example", "repo_name": "old", "issue_number": 9, "artifact": "example/old/pull/12"})
+    await db.commit()
+    await stored(db, scope.id, (3, 9), closed=(9,))
+    c = (await summary.summary(db, team.id)).campaign
+    assert (c.done_count, c.closed_without_delivery_count, c.counts.done) == (done, 1 - done, done)
+    assert [(entry.title, entry.merged_at.replace(tzinfo=None)) for entry in c.latest_done] == [("Issue 9", START)] * done
 
 
 @pytest.mark.asyncio

@@ -51,6 +51,18 @@ def team_lifetime(key: str):
             & (FactoryContextKey.context_key == key) & FactoryContextKey.retired_at.is_(None))
 
 
+async def earlier_names(db, key: str) -> dict[str, str]:
+    """The earlier names of the repositories that this team watches, each with its name now (#3285).
+
+    It reads all watched repositories, also for a view of one of them: so an ambiguous name is ambiguous in every view.
+    """
+    from app.services.repository_identity import current_names  # it imports this module
+
+    scopes = await db.execute(select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name)
+                              .join(FactoryContextKey, team_lifetime(key)))
+    return await current_names(db, {f"{owner}/{name}".lower() for owner, name in scopes})
+
+
 async def delivery_rows(db, key: str, *, outcomes: tuple[str, ...]) -> list:
     """Read immutable delivery evidence with the legacy live-reference fallback."""
     items = (select(GithubWorkItem.id).join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
@@ -103,12 +115,16 @@ async def delivery_evidence(db, team_key: str, issues: Collection[IssueKey], rep
 
     ``until`` is a finished campaign's end: a later delivery or done Work time does not count. A current campaign
     passes none. ``known`` receives, from the same read, each issue's latest merge whose own time is known.
+    A delivery that was recorded under an earlier name of a repository counts for its name now.
     """
+    names = await earlier_names(db, team_key)
     until = until and naive_utc(until)
     recorded: dict[IssueKey, datetime] = {}
     unplaced = False
     for fact in await delivery_rows(db, team_key, outcomes=("delivered",)):
         key = delivery_issue(fact)
+        if key is not None:
+            key = names.get(key[0], key[0]), key[1]
         at = fact.fact_time or fact.occurred_at
         if until and at > until:
             continue
@@ -121,7 +137,8 @@ async def delivery_evidence(db, team_key: str, issues: Collection[IssueKey], rep
             evidence = fact.context_snapshot or {}
             owner = evidence.get("repo_owner") or fact.repo_owner
             name = evidence.get("repo_name") or fact.repo_name
-            unplaced |= not (owner and name) or f"{owner}/{name}".lower() in repositories
+            repository = f"{owner}/{name}".lower()
+            unplaced |= not (owner and name) or names.get(repository, repository) in repositories
     done = await done_work_times(db, team_key)
     if until:
         done = {key: at for key, at in done.items() if at <= until}

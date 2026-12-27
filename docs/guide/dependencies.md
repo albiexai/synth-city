@@ -92,6 +92,9 @@ of the old name. In these cases, rename the repository back, or end the waiting 
 - The factory cannot recognise a repository name that another repository took over before the upgrade.
 - A single issue that was transferred to another repository is a new issue there.
 - For a blocker that GitHub gives without a repository number, the factory can learn of a takeover up to one hour late.
+- Campaign counts include deliveries that were recorded under an earlier name, when GitHub gave the same number for both
+  names. They stay separate when a name has belonged to two repositories, or when the team watches both names. The pull
+  request statistics of a campaign snapshot do not include them, and show `delivery_history_missing`.
 
 ## Findings on the Factory page
 
