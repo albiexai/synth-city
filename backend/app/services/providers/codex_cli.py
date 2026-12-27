@@ -123,7 +123,7 @@ class CodexCliProvider(AgentProvider):
             command += [
                 "--ask-for-approval", "never", "--sandbox", "workspace-write",
                 "--config", "sandbox_workspace_write.network_access=true",
-                "--config", "sandbox_workspace_write.writable_roots=[]",
+                "--config", "sandbox_workspace_write.writable_roots=[]", *options.unattended.codex_mail,
             ]
         elif options.dangerously_bypass_approvals_and_sandbox:
             command.append("--dangerously-bypass-approvals-and-sandbox")

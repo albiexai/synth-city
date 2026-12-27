@@ -4,7 +4,10 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
+import json
 import re
+import shlex
+import subprocess
 import sys
 from typing import Any, Literal, Protocol, get_args
 from uuid import UUID, uuid4
@@ -20,7 +23,7 @@ from app.config import listed_permission_modes, settings
 from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryUser, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope
 from app.services import access_revocation
 from app.services.agent_mail_install_service import (
-    MCP_SERVER_NAME, claude_launch_config, ensure_supervisor_mail, shim_path,
+    MCP_SERVER_NAME, claude_launch_config, codex_mail_launch, ensure_supervisor_mail, shim_path,
 )
 from app.services import agent_team_supervisor_service as binding
 from app.services import factory_audit_service as audit
@@ -43,7 +46,7 @@ from app.utils.peer_process import read_proc_stat
 
 from .private_folders import claude_project_folder
 from .store import active_for_actor
-from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX
+from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX, supervisor_tmux_command
 
 logger = logging.getLogger(__name__)
 _PENDING_REMOVALS = "supervisor_sessions.pending_removals"
@@ -337,9 +340,30 @@ def _mode_options(provider: str, mode: str | None) -> dict[str, Any]:
     if mode != "unattended":
         return {}
     if provider != "claude-code":
-        return {"unattended": UnattendedLaunch()}
+        return {"unattended": UnattendedLaunch(codex_mail=codex_mail_launch()[0])}
     mcp_config, hooks = claude_launch_config()
     return {"unattended": UnattendedLaunch(CLAUDE_UNATTENDED_TOOLS, mcp_config, hooks)}
+
+
+def _prove_codex_mail(checkout: str) -> None:
+    """Refuse the launch unless Codex will start the factory's own Mail server, whose tools the launch approves."""
+    options, expected = codex_mail_launch()
+    # The launcher adds the last option itself.
+    options += ("--config", f"mcp_servers.{MCP_SERVER_NAME}.env_vars={json.dumps(expected['transport']['env_vars'])}")
+    command = shlex.join([
+        sys.executable, "-I", str(Path(shim_path()).with_name("codex_mail_check.py")), checkout, MCP_SERVER_NAME,
+        json.dumps(expected), *options,
+    ])
+    # The Supervisor's tmux server has the user, home and PATH that the launch will have. It returns the exit code.
+    try:
+        result = subprocess.run(
+            [*supervisor_tmux_command(), "start-server", ";", "run-shell", command.replace("#", "##")],
+            capture_output=True, timeout=45, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    if result is None or result.returncode != 10:  # codex_mail_check.PROVEN
+        raise SupervisorSessionError("supervisor_mail_server_unproven")
 
 
 async def _launch_options(db: AsyncSession, record: SupervisorSession, directory: str) -> SpawnCommandOptions:
@@ -463,6 +487,8 @@ async def launch(
             )
         step = "mail"
         await ensure_supervisor_mail(record.provider)
+        if (record.provider, record.permission_mode) == ("codex-cli", "unattended"):
+            await asyncio.to_thread(_prove_codex_mail, str(checkout))
         step = "recheck"
         # Recheck launch authority after the provider and checkout are prepared.
         await serialize_policy_write(db)

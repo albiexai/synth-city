@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
@@ -84,12 +84,15 @@ async def env(tmp_path, monkeypatch, signin_config):
     install_mail = AsyncMock()
     monkeypatch.setattr(service, "uses_agent_config", lambda provider: False)
     monkeypatch.setattr(service, "ensure_supervisor_mail", install_mail)
+    mail_check = Mock(return_value=SimpleNamespace(returncode=10))
+    monkeypatch.setattr(service, "subprocess", SimpleNamespace(run=mail_check, SubprocessError=subprocess.SubprocessError))
     monkeypatch.setattr(service.github_workspace_service, "prepare_supervisor_checkout", checkout)
     monkeypatch.setattr(service, "read_proc_stat", lambda pid: (1, "2222") if pid == 123 else None)
     yield SimpleNamespace(
         sessions=sessions, principal=Principal(1, "member", "session", "api"),
         payload=service.SupervisorLaunch(preset_id=1, scope_id=1, provider="codex-cli"),
         spawner=spawner, checkout=checkout, path=tmp_path, install_mail=install_mail,
+        mail_check=mail_check,
     )
     await engine.dispose()
 
@@ -876,7 +879,23 @@ async def test_codex_unattended_command(env, monkeypatch):
         "codex", "--cd", str(env.path), "--ask-for-approval", "never", "--sandbox", "workspace-write",
         "--config", "sandbox_workspace_write.network_access=true",
         "--config", "sandbox_workspace_write.writable_roots=[]",
+        "--config", f'mcp_servers.albiex-synth-city-mail.command="{sys.executable}"',
+        "--config", f'mcp_servers.albiex-synth-city-mail.args=["{mail_install.shim_path()}"]',
+        "--config", 'mcp_servers.albiex-synth-city-mail.env={SYNTH_CITY_URL="' + mail_install.synth_city_base_url()
+        + '",SYNTH_CITY_PROVIDER="codex-cli"}',
+        "--config", 'mcp_servers.albiex-synth-city-mail.default_tools_approval_mode="approve"',
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [0, 1, 127, OSError("fixture-value"), subprocess.TimeoutExpired("fixture-value", 1)])
+async def test_unproven_codex_mail_server_starts_nothing(env, monkeypatch, caplog, answer):
+    env.mail_check.side_effect = [answer if isinstance(answer, Exception) else SimpleNamespace(returncode=answer)]
+    with pytest.raises(service.SupervisorSessionError) as caught:
+        await _command(env, monkeypatch, "codex-cli", "unattended")
+    assert (str(caught.value), caught.value.failure_code) == ("supervisor_mail_server_unproven", None)
+    assert not env.spawner.calls and "fixture-value" not in caplog.text
+    assert env.mail_check.call_args.args[0][:2] == ["tmux", "--supervisor-server"]
 
 
 @pytest.mark.asyncio
@@ -888,6 +907,7 @@ async def test_codex_unattended_command(env, monkeypatch):
 async def test_ask_command_is_unchanged(env, monkeypatch, provider, mode, added):
     # Only a recorded full_access adds the option that turns the questions off.
     command, session_id = await _command(env, monkeypatch, provider, mode)
+    env.mail_check.assert_not_called()
     today = ["claude", "--session-id", session_id] if provider == "claude-code" else ["codex", "--cd", str(env.path)]
     assert command == today + added
 
