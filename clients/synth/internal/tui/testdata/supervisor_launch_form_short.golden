@@ -1,0 +1,10 @@
+Supervisor · Core (#3)
+Launch your Supervisor · Core (#3)
+> Repository  ‹ acme/app ›
+  Harness     ‹ claude-code ›
+  Model       ‹ Harness default ›
+  Effort      ‹ Harness default ›
+  Mode        ‹ Work without asking ›
+It can use Mail, git, GitHub and its own checkout. Everything else is refused,
+without a question. It does not load your own Claude settings, plugins or
+Esc cancel  PgUp/PgDn page  ↑/↓ field  ←/→ change  Enter launch
