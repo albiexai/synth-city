@@ -528,7 +528,7 @@ class GithubWorkspaceService:
     async def prepare_supervisor_checkout(
         self, scope: TeamGithubScope, actor_id: int, *, actor_display_name: str,
     ) -> pathlib.Path:
-        """Create or safely reuse a checkout with the actor's managed commit identity."""
+        """Create or safely reuse a checkout with the actor's managed commit identity. Never switch its branch."""
         if type(actor_id) is not int or actor_id < 1:
             raise ValueError("A positive Supervisor actor ID is required")
         repo = pathlib.Path(scope.repo_path).resolve()
@@ -574,11 +574,11 @@ class GithubWorkspaceService:
         if (identity is None or identity[0] == identity[1] or identity[1] != source[1]
                 or identity[2] != str(checkout) or not await matches_origin(checkout)):
             raise mismatch
-        branch_code, actual = await self._runner(["-C", str(checkout), "symbolic-ref", "--short", "HEAD"])
+        # Any branch or a detached HEAD is fine. The Supervisor may switch, and it can have unfinished work there.
         helper_code, helpers = await self._runner(
             ["-C", str(checkout), "config", "--get-regexp", r"^credential(\..*)?\.helper$"]
         )
-        if branch_code or actual.strip() != branch or helper_code not in (0, 1) or "git_credential_helper.py" in helpers:
+        if helper_code not in (0, 1) or "git_credential_helper.py" in helpers:
             raise mismatch
         await self._configure_supervisor_identity(checkout, actor_id, actor_display_name)
         return checkout
