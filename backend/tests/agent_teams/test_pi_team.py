@@ -111,7 +111,6 @@ async def test_pi_migration_claim_and_rollback_preserve_pending_authority_and_hi
     from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubAttemptScopeRevision, GithubWorkItem, GithubWorkspace, TeamGithubScope
     from app.utils import peer_process
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(settings, "operator_token", "migration-operator")
     monkeypatch.setattr(peer_process, "pane_is_alive_strict", lambda *_: False)
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_: True)

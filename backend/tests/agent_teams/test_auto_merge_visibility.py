@@ -23,7 +23,7 @@ from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_supervisor_service import is_supervisor_message, supervisor_inbox
 from app.services.github_verification_service import github_verification_service as service
 from tests.agent_teams.test_github_verification_service import (  # noqa: F401  (fixtures and helpers)
-    _HoldClient, _database, _diagnostic_revision, _http_error, _item, _scope, capability_enforcement, db,
+    _HoldClient, _database, _diagnostic_revision, _http_error, _item, _scope, db,
 )
 
 HEAD = "a" * 40

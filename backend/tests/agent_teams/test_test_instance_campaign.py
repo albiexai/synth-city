@@ -388,7 +388,6 @@ async def test_seeded_mail_agents_are_accepted_with_sign_in_required(tmp_path, m
     with sqlite3.connect(database) as conn:
         scenarios.bind_mail_sessions(Seeder(conn), root)
     monkeypatch.setattr(settings, "signin_required", True)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
     async with async_sessionmaker(engine)() as db:

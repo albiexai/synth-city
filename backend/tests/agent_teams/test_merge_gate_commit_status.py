@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.config import settings
 from app.services import github_head_acceptance_service as acceptance
 from app.services.github_approval_service import github_approval_service
 from app.services.github_verification_service import github_verification_service as service
@@ -26,7 +25,6 @@ GREEN = [{"name": "ci", "status": "completed", "conclusion": "success"}]
 
 @pytest.fixture(autouse=True)
 def enforcement(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(github_approval_service, "github_read_token", AsyncMock(return_value=None))
 
 
