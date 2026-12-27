@@ -134,7 +134,7 @@ async def _check_live_session(db: AsyncSession, principal: "Principal") -> str |
     return session.sign_in_method
 
 
-async def _serialize_for_caller(db: AsyncSession, principal: "Principal") -> str | None:
+async def serialize_for_caller(db: AsyncSession, principal: "Principal") -> str | None:
     """Take the policy lock for a caller whose session is still live. Return how that session was made, if there is one."""
     if principal.session_id is not None:
         # Finish the authentication write first. Its session row must not stay locked while this waits for the policy lock.
@@ -152,7 +152,7 @@ def _lost_right(reason: str) -> UserPolicyError:
 
 async def _serialize_for_admin(db: AsyncSession, principal: "Principal") -> None:
     """Take the policy lock for a caller who is still an active admin. The emergency key has no session to check."""
-    await _serialize_for_caller(db, principal)
+    await serialize_for_caller(db, principal)
     if principal.session_id is not None and not await is_active_admin(db, principal.user_id):
         raise _lost_right("admin_required")
 
@@ -161,7 +161,7 @@ async def _serialize_for_director(
     db: AsyncSession, principal: "Principal", preset_id: int, *, or_admin: bool = False,
 ) -> None:
     """Take the policy lock for a caller who still directs this team, or with ``or_admin`` is still an active admin."""
-    await _serialize_for_caller(db, principal)
+    await serialize_for_caller(db, principal)
     if principal.session_id is None or await is_active_team_director(db, preset_id, principal.user_id):
         return
     if not (or_admin and await is_active_admin(db, principal.user_id)):
@@ -171,7 +171,7 @@ async def _serialize_for_director(
 async def sign_out_everywhere(db: AsyncSession, principal: "Principal") -> int:
     """End all access of the caller's own user, and commit."""
     # An ended session must not end one that the person made after it.
-    await _serialize_for_caller(db, principal)
+    await serialize_for_caller(db, principal)
     ended = await end_all_access(db, principal.user_id, reason="signed_out_everywhere")
     await record_event(
         db, event_kind="user_signed_out_everywhere", source="user_sessions", occurred_at=datetime.utcnow(),
@@ -372,7 +372,7 @@ async def create_user(
 
 async def _first_admin_for_claim(db: AsyncSession, principal: "Principal") -> FactoryUser:
     """The first admin, under the policy lock, for a caller who may link and unlink that person's GitHub login."""
-    method = await _serialize_for_caller(db, principal)
+    method = await serialize_for_caller(db, principal)
     user = await db.get(FactoryUser, principal.user_id, populate_existing=True)
     if method == "github" or user is None or not user.is_bootstrap or user.removed_at is not None:
         raise UserPolicyError(403, "emergency_key_required")

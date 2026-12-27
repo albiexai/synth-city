@@ -124,6 +124,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/agent-teams/presets/{preset_id}/terminal-revisions",
         "/cc-bridge/sessions",
         "/cc-bridge/sessions/{target}/preview",
+        "/conversation/links",
         "/factory/audit-events",
         "/factory/campaigns",
         "/factory/campaigns/{campaign_id}/bottlenecks",

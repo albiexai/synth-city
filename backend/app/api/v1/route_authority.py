@@ -53,6 +53,11 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("POST", "/supervisor-sessions/{session_id}/attachments/{attachment_id}/paste"): Authority("any_user"),
     ("WEBSOCKET", "/supervisor-sessions/{session_id}/terminal"): Authority("any_user", inline=True),
 
+    # conversation: the handler checks whose link it is
+    ("POST", "/conversation/link-codes"): Authority("any_user"),
+    ("PUT", "/conversation/links/{link_id}/unprompted"): Authority("any_user"),
+    ("DELETE", "/conversation/links/{link_id}"): Authority("any_user"),
+
     # user sessions
     ("GET", "/auth/status"): Authority("open", reason="Public sign-in availability."),
     ("GET", "/auth/me"): Authority("any_user"),

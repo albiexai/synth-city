@@ -928,7 +928,8 @@ async def test_device_admission_requires_pinned_identity_and_consumes_attempt(de
 
 
 @pytest.mark.asyncio
-async def test_startup_warns_once_with_missing_setting_names(monkeypatch, caplog):
+@pytest.mark.parametrize("old_switch", [None, "", "true", FAKE_SECRET])
+async def test_startup_warns_only_about_a_retired_setting(monkeypatch, caplog, old_switch):
     from app import main
 
     class StopStartup(Exception):
@@ -937,20 +938,22 @@ async def test_startup_warns_once_with_missing_setting_names(monkeypatch, caplog
     async def stop_before_database_access():
         raise StopStartup
 
+    # GitHub sign-in that is not finished is not a reason for a warning: local sign-in works.
     monkeypatch.setattr(settings, "github_oauth_client_id", "")
     monkeypatch.setattr(settings, "github_oauth_client_secret", FAKE_SECRET)
-    monkeypatch.setattr(settings, "synth_city_public_url", "http://factory.test")
-    monkeypatch.setattr(settings, "operator_token", "fixture-key")
+    monkeypatch.setattr(settings, "signin_required", old_switch)
     monkeypatch.setattr(main, "init_db", stop_before_database_access)
 
-    with caplog.at_level(logging.WARNING, logger=main.__name__), pytest.raises(StopStartup):
+    with caplog.at_level(logging.DEBUG), pytest.raises(StopStartup):
         async with main.lifespan(main.app):
             pytest.fail("The startup fixture must stop before database access")
 
-    warnings = [record.getMessage() for record in caplog.records if record.name == main.__name__]
-    assert len(warnings) == 1
-    assert warnings[0].endswith(" settings: github_oauth_client_id, synth_city_public_url")
-    assert all(value not in warnings[0] for value in ("factory.test", "fixture-key", FAKE_SECRET))
+    warnings = [record.getMessage() for record in caplog.records
+                if record.name == main.__name__ and record.levelno >= logging.WARNING]
+    named = ["SIGNIN_REQUIRED is no longer used. Remove it from the settings."]
+    assert warnings == (named if old_switch is not None else [])
+    shown = FAKE_SECRET in caplog.text
+    assert not shown
 
 
 @pytest.mark.asyncio

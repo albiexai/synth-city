@@ -24,6 +24,7 @@ function Note({ row }: { row: SettingRow }) {
       </span>
     )
   }
+  if (row.no_longer_used) return <span className="text-xs text-muted-foreground">No longer used. You can remove it.</span>
   if (row.forced_by) return <span className="text-xs text-muted-foreground">Forced to true by {row.forced_by}</span>
   return row.secret ? <span className="text-xs text-muted-foreground">Secret: only whether it is set</span> : null
 }
@@ -109,7 +110,7 @@ export function SettingsInForce({ settings }: { settings: InstallationSettings }
             <span role="cell"><ValueCell row={row} /></span>
             <span role="cell" className="text-sm text-muted-foreground">{SOURCES[row.source]}</span>
             <span role="cell"><Note row={row} /></span>
-            <div role="cell" className="min-w-0"><CopyEnvLine row={row} /></div>
+            <div role="cell" className="min-w-0">{!row.no_longer_used && <CopyEnvLine row={row} />}</div>
           </div>
         ))}
         {rows.length === 0 && <p className="p-3 text-sm text-muted-foreground">No setting matches that name.</p>}

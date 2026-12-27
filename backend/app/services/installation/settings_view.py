@@ -16,7 +16,7 @@ from pydantic import BaseModel, ValidationError, model_serializer
 from pydantic_settings import DotEnvSettingsSource, EnvSettingsSource, SettingsError
 from pydantic_settings.sources.utils import parse_env_vars
 
-from app.config import BUILT_IN_SESSION_LIMITS, Settings
+from app.config import BUILT_IN_SESSION_LIMITS, RETIRED_SETTINGS, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,7 @@ SECRET_SETTINGS: frozenset[str] = frozenset({
     "github_coordination_hold_paths",
     "mail_capability_tokens_required",
     "operator_token",
+    "signin_required",  # retired: it can hold anything
     "test_instance_root",
     "test_instance_token",
 })
@@ -54,7 +55,6 @@ DISPLAYABLE_SETTINGS: frozenset[str] = frozenset({
     "factory_read_burst",
     "factory_read_overload_factor",
     "harness_agent_user",
-    "signin_required",
     "team_workspace_trust_helper_enabled",
     "bridge_attachment_dir",
     "bridge_attachment_agent_root",
@@ -115,13 +115,16 @@ class SettingRow(BaseModel):
     restart_needed: bool
     pending_value: str | None = None  # a non-secret whose .env value differs from the value in force
     pending_change: bool = False  # a secret whose .env value differs; the value is never shown
-    forced_by: str | None = None  # the setting that decides this value, whatever .env says; left out when there is none
+    forced_by: str | None = None  # what decides this value, whatever .env says; left out when nothing does
+    no_longer_used: bool = False  # a retired setting that is still set; left out for every other setting
 
     @model_serializer(mode="wrap")
-    def _leave_out_no_force(self, handler):
+    def _leave_out_unused_notes(self, handler):
         row = handler(self)
         if self.forced_by is None:
             del row["forced_by"]
+        if not self.no_longer_used:
+            del row["no_longer_used"]
         return row
 
 
@@ -237,7 +240,10 @@ def _env_line(name: str, value: str | None) -> str:
 
 
 def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Path) -> SettingsReport:
-    """One row per setting: secrets first, then the rest, each in definition order. .env is read once."""
+    """One row per setting: secrets first, then the rest, each in definition order. .env is read once.
+
+    A retired setting has a row only while it is set.
+    """
     settings_cls = type(settings)
     classify(settings_cls)
     dotenv, state = read_dotenv(dotenv_path)
@@ -252,6 +258,9 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
         after, invalid = _after_restart(settings_cls, {}, env)
     rows: list[SettingRow] = []
     for name in settings_cls.model_fields:
+        retired = name in RETIRED_SETTINGS
+        if retired and getattr(settings, name) is None:
+            continue
         secret = name in SECRET_SETTINGS
         current = _in_force(name, getattr(settings, name))
         candidates = env_source.names_for(name)
@@ -265,14 +274,14 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
         value = None if secret else _render(current)
         row = SettingRow(
             name=name, env_name=env_name, env_line=_env_line(env_name, value), secret=secret, value=value,
-            is_set=current not in (None, "", [], {}), source=source, restart_needed=False,
-            forced_by="SIGNIN_REQUIRED" if name == "mail_capability_tokens_required" and settings.signin_required else None,
+            is_set=retired or current not in (None, "", [], {}), source=source, restart_needed=False,
+            forced_by="required sign-in" if name == "mail_capability_tokens_required" else None, no_longer_used=retired,
         )
         # An environment value wins over .env. With no usable prediction there is no restart claim.
-        if source != "environment" and after is not None:
+        if source != "environment" and after is not None and not retired:
             predicted = _in_force(name, getattr(after, name))
-            # With SIGNIN_REQUIRED on, setting the built-in number is a change: it then limits remembered sessions too.
-            newly_set = after.signin_required and (getattr(after, name) is None) != (getattr(settings, name) is None)
+            # Setting the built-in number is a change: it then limits remembered sessions too.
+            newly_set = (getattr(after, name) is None) != (getattr(settings, name) is None)
             if predicted != current or newly_set:
                 row.restart_needed = True
                 if secret:

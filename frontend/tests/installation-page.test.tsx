@@ -253,11 +253,22 @@ describe("Settings in force", () => { // invariant
     expect(screen.getByText(/Showing 1 of 4 settings/)).toBeInTheDocument();
   });
 
-  it("says which setting forces a value", async () => {
+  it("says what forces a value", async () => {
     open({ settings: { ...SETTINGS, rows: [
-      { ...SETTINGS.rows[1], name: "mail_capability_tokens_required", is_set: true, forced_by: "SIGNIN_REQUIRED" },
+      { ...SETTINGS.rows[1], name: "mail_capability_tokens_required", is_set: true, forced_by: "required sign-in" },
     ] } }, "/installation?tab=settings");
-    expect(await screen.findByText("Forced to true by SIGNIN_REQUIRED")).toBeInTheDocument();
+    expect(await screen.findByText("Forced to true by required sign-in")).toBeInTheDocument();
+  });
+
+  it("says that a retired setting is no longer used, and offers no line to copy", async () => {
+    open({ settings: { ...SETTINGS, rows: [
+      { ...SETTINGS.rows[1], name: "signin_required", env_name: "SIGNIN_REQUIRED", is_set: true, no_longer_used: true },
+      { ...SETTINGS.rows[1], name: "github_token", env_name: "GITHUB_TOKEN" },
+    ] } }, "/installation?tab=settings");
+    const row = (await screen.findByText("signin_required")).closest("[role=row]") as HTMLElement;
+    expect(within(row).getByText("No longer used. You can remove it.")).toBeInTheDocument();
+    expect(within(row).queryByRole("button")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /Copy \.env line/ })).toHaveLength(1);
   });
 
   // #2129: the server decides who may see the code and when. The page shows what it is given, and nothing else.

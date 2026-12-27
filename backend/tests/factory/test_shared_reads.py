@@ -11,7 +11,6 @@ from sqlalchemy import select, update
 
 from app.api.v1.deps import factory_read_visibility
 from app.config import settings
-from app import main
 from app.main import app
 from app.models.database import GithubWorkItem, MailAgentSession, OperationsFinding
 from app.models.schemas import AgentActivityObservation
@@ -211,7 +210,6 @@ async def test_human_action_templates_reobserve_even_with_a_conditional_panel_re
 def _read_admission(monkeypatch, store):
     admission = admission_module.HeavyReadAdmission()
     monkeypatch.setattr(cache_module, "heavy_read_admission", admission)
-    monkeypatch.setattr(main, "heavy_read_admission", admission)
     monkeypatch.setattr(operations_health_service, "_session", store.maker)
     return admission
 

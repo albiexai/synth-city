@@ -197,21 +197,18 @@ GITHUB = {
 }
 
 
-@pytest.mark.parametrize("mode,required,github,tmux,ordinary,exit_code,state", [
-    ("quick_start", True, False, "plain", "reachable", 0, "pass"),
-    ("quick_start", True, True, "plain", "reachable", 0, "pass"),
-    ("quick_start", True, False, "wrapper, no server", "reachable", 0, "pass"),
-    ("quick_start", True, False, "plain", "refused", 2, "unknown"),
-    ("quick_start", True, False, "socket refused", "reachable", 2, "unknown"),
-    ("dedicated", True, False, "wrapper, server", "reachable", 0, "pass"),
-    ("dedicated", True, False, "wrapper, no server", "reachable", 1, "fail"),
-    ("dedicated", True, False, "plain", "reachable", 2, "unknown"),
-    # With the switch off, the answers of v4.6.1: also its unknown for plain tmux with all the GitHub settings.
-    ("quick_start", False, False, "plain", "reachable", 0, "pass"),
-    ("quick_start", False, True, "plain", "reachable", 2, "unknown"),
+@pytest.mark.parametrize("mode,github,tmux,ordinary,exit_code,state", [
+    ("quick_start", False, "plain", "reachable", 0, "pass"),
+    ("quick_start", True, "plain", "reachable", 0, "pass"),
+    ("quick_start", False, "wrapper, no server", "reachable", 0, "pass"),
+    ("quick_start", False, "plain", "refused", 2, "unknown"),
+    ("quick_start", False, "socket refused", "reachable", 2, "unknown"),
+    ("dedicated", False, "wrapper, server", "reachable", 0, "pass"),
+    ("dedicated", False, "wrapper, no server", "reachable", 1, "fail"),
+    ("dedicated", False, "plain", "reachable", 2, "unknown"),
 ])
 def test_doctor_exit_for_the_tmux_check(
-    tmp_path, monkeypatch, capsys, mode, required, github, tmux, ordinary, exit_code, state,
+    tmp_path, monkeypatch, capsys, mode, github, tmux, ordinary, exit_code, state,
 ):
     path = tmp_path / "layout.toml"
     path.write_text(
@@ -219,7 +216,6 @@ def test_doctor_exit_for_the_tmux_check(
         f'install_root = "{tmp_path}"\nstate_dir = "{tmp_path}"\nwork_root = "{tmp_path}"\n'
         'controller_unit = "controller.service"\ntmux_unit = "agent-tmux.service"\n', encoding="utf-8")
     monkeypatch.setattr(settings, "installation_layout_path", str(path))
-    monkeypatch.setattr(settings, "signin_required", required)
     for name, value in GITHUB.items():
         monkeypatch.setattr(settings, name, value if github else type(value)())
     fake_tmux(tmp_path, monkeypatch, tmux, ordinary)
