@@ -15,9 +15,10 @@ _ASK = ("You stop at a permission prompt until your owner answers in this termin
 _FULL_ACCESS = "Nothing is refused. Take more care, not less."
 _MODE_TEXTS = {
     ("claude-code", "unattended"): (
-        "You run without permission prompts. You can use Mail, the chat tools, git, `gh` for issues, pull requests, runs "
-        "and releases, files in your checkout, and the factory's script. Every other command is refused and nobody is "
-        "asked. You cannot open question screens. This list is not a security barrier."),
+        "You run without permission prompts. You can use Mail, the chat tools, `git` only with status, diff, log, show, "
+        "fetch, switch, add, commit, push and tag, `gh` for issues, pull requests, runs and releases, files in your "
+        "checkout, and the factory's script. Every other command is refused and nobody is asked. You cannot open question "
+        "screens. This list is not a security barrier."),
     ("codex-cli", "unattended"): (
         "You run without permission prompts. You can use Mail, the chat tools, `gh`, the network, the factory's script, "
         "and files in your checkout. You cannot commit: git's folder is read-only for you. Hand code changes to a builder."),

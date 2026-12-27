@@ -103,6 +103,10 @@ async def test_mode_text_for_each_mode_and_harness():
         assert ("You stop at a permission prompt" in text) == (mode == "ask")
         assert ("Nothing is refused" in text) == (mode == "full_access")
         assert ("You cannot open question screens" in text) == ((harness, mode) == ("claude-code", "unattended"))
+    # The limited mode names exactly the git commands that its list allows.
+    named = re.search(r"`git` only with ([a-z, ]+), `gh`", given["claude-code", "unattended"]).group(1)
+    allowed = [rule.split()[1] for rule in service.CLAUDE_UNATTENDED_TOOLS if rule.startswith("Bash(git ")]
+    assert named.replace(" and ", ", ").split(", ") == allowed
     with pytest.raises(KeyError):
         charter.charter("claude-code", "fixture-mode", API_COMMAND)  # no launch with a charter that hides its limits
 

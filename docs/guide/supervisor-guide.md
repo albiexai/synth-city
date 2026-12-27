@@ -26,7 +26,7 @@ Chat needs both the tools and the charter. The session answer of the API has `ch
 | Start | Tools | Charter and chat |
 |---|---|---|
 | Fresh start | The current tools | The current charter. The Supervisor can have chat. |
-| Resume of a conversation | The current tools | Claude Code keeps the charter that the conversation was started with. So chat depends on that start, with Codex too: a conversation from before v4.7 gets no chat. |
+| Resume of a conversation | The current tools | The conversation keeps the charter that it was started with, in Claude Code and in Codex. So a conversation from before v4.7 has no charter and gets no chat. |
 | A Supervisor that keeps running through an upgrade | The tools from its start | The charter from its start. |
 
 So after an upgrade, start a Supervisor fresh when it needs new tools and chat.
