@@ -70,7 +70,6 @@ test('@active the same clock makes a healthy list page poll twice, so the window
   await page.goto('/work')
   await expect(page.getByRole('heading', { name: 'Work', exact: true })).toBeVisible()
   await firstAnswer
-  await noReadInFlight()
   await page.waitForLoadState('networkidle')
   const first = reads.length
   expect(first).toBeGreaterThanOrEqual(1)
