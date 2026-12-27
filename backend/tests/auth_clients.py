@@ -16,8 +16,12 @@ from unittest.mock import patch
 from httpx import ASGITransport, AsyncClient
 
 from app import database, main
+from app.api.v1 import deps
 from app.config import settings
-from app.models.database import AgentPaneBinding, AgentTeamSlot, FactoryUser, MailAgentSession, TeamDirector
+from app.models.database import (
+    AgentPaneBinding, AgentTeamSlot, FactoryUser, MailAgentSession, SupervisorSession, TeamDirector,
+)
+from app.services import supervisor_caller
 from app.services.agent_mail_service import agent_mail_service
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from app.utils import peer_process
@@ -128,4 +132,22 @@ async def agent(app, db, *, slot_id):
         with patch.object(peer_process, "pane_is_alive_strict",
                           _made_up_pane_is_alive(peer_process.pane_is_alive_strict)):
             async with _caller(app, {"X-Synth-City-Session-Token": token}) as caller:
+                yield caller
+
+
+@asynccontextmanager
+async def supervisor(app, db, *, session_id):
+    """A managed Supervisor, by the pane of this session. The row can be in any state: the app decides if it counts."""
+    row = await db.get_one(SupervisorSession, session_id)
+    pane = peer_process.PeerPane(
+        pane_pid=row.pane_pid, pane_proc_start=row.pane_proc_start, tmux_target="fixture:0.0", peer_pid=_PANE_PID)
+
+    def resolve(_request, *, max_parent_walk, supervisor_server):
+        assert supervisor_server
+        return peer_process.PeerPaneResolution(pane, (), "fixture", max_parent_walk)
+
+    with patch.object(deps, "resolve_request_pane_detailed", resolve):
+        with patch.object(supervisor_caller, "_boot_id", lambda: row.boot_id):
+            async with _caller(app, {supervisor_caller.SESSION_HEADER: str(session_id)},
+                               base_url="http://127.0.0.1:8000") as caller:
                 yield caller

@@ -57,6 +57,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("POST", "/conversation/link-codes"): Authority("any_user"),
     ("PUT", "/conversation/links/{link_id}/unprompted"): Authority("any_user"),
     ("DELETE", "/conversation/links/{link_id}"): Authority("any_user"),
+    ("POST", "/conversation/replies"): Authority(
+        "agent", reason="A managed Supervisor's own pane, checked by require_replying_supervisor.", inline=True,
+    ),
 
     # user sessions
     ("GET", "/auth/status"): Authority("open", reason="Public sign-in availability."),
