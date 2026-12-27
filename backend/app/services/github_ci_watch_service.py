@@ -287,6 +287,7 @@ class GithubCIWatchService:
                 await db.rollback(); return None
             watch = await self._watch(db, context, head_sha, policy, datetime.utcnow())
             if watch is None:
+                await db.commit()  # End the claim: the caller goes on to GitHub or to the next item (#3266).
                 return False
             now = datetime.utcnow()
             matrix = check_matrix(policy, checks, head_sha)
@@ -367,12 +368,14 @@ class GithubCIWatchService:
                 try: valid.add(await self._reviewer(db, context, watch.reviewer_member_id))
                 except ValueError: pass
             if recipient.member_id not in valid:
+                await db.commit()  # End the claim before the next item (#3266).
                 continue
             member_id = recipient.member_id
             claim = await db.execute(update(GithubRequiredCheckRecipient).where(
                 GithubRequiredCheckRecipient.id == recipient_id, GithubRequiredCheckRecipient.wake_state == 'pending')
                 .values(wake_state='claimed').execution_options(synchronize_session=False))
             if claim.rowcount != 1:
+                await db.commit()
                 continue
             await db.commit()  # Durable before the external side effect; crashes stay visibly unconfirmed.
             try:

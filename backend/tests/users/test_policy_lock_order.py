@@ -67,6 +67,11 @@ def required(request, signin_config, monkeypatch):
     return request.param
 
 
+def mode_id(value):
+    """The id of a ``required`` value that is in one table with other names."""
+    return ("required" if value else "switch-off") if isinstance(value, bool) else None
+
+
 async def seed(maker):
     """Three invented people. The first two are admins and direct the team."""
     async with maker.begin() as db:
@@ -187,7 +192,7 @@ async def test_policy_lock_lets_a_foreign_key_check_pass():
 
 
 # What the caller loses, and the answer with required sign-in. None: this write needs only what is left.
-@pytest.mark.parametrize("write, loss, refusal", [
+LOSSES = [
     *((write, "session", ENDED) for write in WRITES),
     *((write, "role and team", (403, {"detail": {"code": "admin_required"}}))
       for write in ("update a user", "remove a user")),
@@ -195,7 +200,13 @@ async def test_policy_lock_lets_a_foreign_key_check_pass():
       for write in ("add a Director", "remove a Director")),
     ("add a Director", "team", None),  # An admin may add a Director to every team.
     ("remove a Director", "team", (403, {"detail": {"code": "not_team_director"}})),
-])
+]
+
+
+# With no refusal the answer is the same in both modes, so that case runs once, with required sign-in.
+@pytest.mark.parametrize("required, write, loss, refusal", [
+    (mode, *case) for case in LOSSES for mode in (True, False) if mode or case[2]
+], indirect=["required"], ids=mode_id)
 async def test_a_caller_who_lost_access_during_the_wait(write, loss, refusal, required, store, monkeypatch):
     token = await sign_in(store, CALLER)
 
@@ -223,6 +234,7 @@ async def test_a_caller_who_lost_access_during_the_wait(write, loss, refusal, re
     assert await policy_state(store) == seen[-1]
 
 
+@pytest.mark.parametrize("required", [True], indirect=True, ids=mode_id)
 async def test_only_the_last_use_is_saved_before_the_handler_works(required, store, monkeypatch):
     """The session's own write is over before the handler starts, and a late failure takes back only the handler's."""
     token = await sign_in(store, CALLER, renews=True)
@@ -249,7 +261,10 @@ async def test_only_the_last_use_is_saved_before_the_handler_works(required, sto
 
 @needs_postgres
 @pytest.mark.parametrize("renews", [True, False], ids=["renewed", "fresh"])
-@pytest.mark.parametrize("request_name", ["rotate", "revoke", *WRITES])
+# A tab's rotate and revoke have the same assertions in both modes, so they run once, with required sign-in.
+@pytest.mark.parametrize("required, request_name", [
+    (True, "rotate"), (True, "revoke"), *((mode, write) for write in WRITES for mode in (True, False)),
+], indirect=["required"], ids=mode_id)
 @pytest.mark.parametrize("ending, user_id", [
     ("all access", OLDEST), ("all access", CALLER), ("undo claim", OLDEST), ("removal", CALLER),
 ])

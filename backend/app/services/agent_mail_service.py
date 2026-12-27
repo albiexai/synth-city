@@ -1551,9 +1551,9 @@ class AgentMailService:
                     )
                 recipients = await self.recipient_ids_for_message(db, message.id)
         if commit:
-            if created:
-                await db.commit()
-                await db.refresh(message)
+            # Also for a delivery that exists already: its refused insert keeps the write open (#3266).
+            await db.commit()
+            await db.refresh(message)
             if created and auto_nudge:
                 await self.auto_nudge_members(
                     db,

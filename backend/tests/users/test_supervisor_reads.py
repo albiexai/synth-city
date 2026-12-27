@@ -16,6 +16,7 @@ from app.models.database import (
 )
 from app.services import factory_projection_service as projections
 from app.services import supervisor_caller as caller
+from tests.signin_required import required_signin as required_signin
 from tests.users.test_read_authority import SHORT_ROW, documented_rows
 from tests.users.test_supervisor_caller import API, HEADERS
 from tests.users.test_supervisor_caller import client as client
@@ -26,7 +27,7 @@ from tests.users.test_supervisor_writes_and_mail import teams as teams
 from tests.users.test_user_sessions import issue_session
 from tests.users.test_users_api import refusal
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
 TARGETED = sorted(path for (_, path), targets in SUPERVISOR_READS.items() if targets != "filter")
 REFUSED = (
     API + "/agent-bridge/token?target=fixture:0.0&purpose=attachment",

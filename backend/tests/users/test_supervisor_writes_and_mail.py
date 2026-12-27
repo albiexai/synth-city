@@ -31,12 +31,13 @@ from tests.agent_teams.test_campaign_pace_summary import _payload, _submission
 from tests.agent_teams.test_end_stopped_work_item import _body
 from tests.agent_teams.test_scope_amendments import green_runs
 from tests.factory.test_factory_context_keys import add_team
+from tests.signin_required import required_signin as required_signin
 from tests.users.test_mobile_sessions import mobile_config as mobile_config
 from tests.users.test_supervisor_caller import API, HEADERS, MAIL, client, signin_config, supervisor, user_store
 from tests.users.test_user_sessions import issue_session
 from tests.users.test_users_api import refusal
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
 TEAMS = API + "/agent-teams"
 HEAD = "a" * 40
 CLOCK = datetime.now(timezone.utc).replace(tzinfo=None)
