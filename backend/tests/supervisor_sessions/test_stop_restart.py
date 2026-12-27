@@ -581,9 +581,11 @@ case " $* " in *" mcp get "*) exec cat "{codex.parent}/answer";; esac
         return process.communicate(timeout=30)[0], process.returncode, process.pid
 
     assert run([*command[:6], "check", *command[7:]], "server")[:2] == (b"", 10)
+    # What a direct child ignores depends on the shell that started the tests. The check must add nothing to it.
+    ignored = run(["grep", "SigIgn", "/proc/self/status"], "pane")[0].decode().strip()
     output, code, pid = run(command, "pane")
     assert (output, code) == (b"", 0 if answer == "same" else 1)
-    ran = [f"{pid} {tmp_path}/pane/codex {env.path}", *command[8:], "SigIgn:\t0000000000000000"]
+    ran = [f"{pid} {tmp_path}/pane/codex {env.path}", *command[8:], ignored]
     assert [file.read_text().splitlines() for file in tmp_path.glob("ran")] == ([ran] if answer == "same" else [])
 
 
