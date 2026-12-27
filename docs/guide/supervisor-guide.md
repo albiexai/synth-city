@@ -50,7 +50,7 @@ Before one of these actions, the Supervisor sends its owner a `confirmation_requ
 
 Items 4 to 7 are for a Director or an admin. A "yes" does not let a Supervisor use their routes: it does the part that it may do, or hands the step to its owner. A confirmation never replaces a check of the factory. The list is a rule for the Supervisor, not a barrier: the factory cannot stop it from using GitHub directly.
 
-## Permission limits {#permission-limits}
+## Permission limits
 
 You choose the permission mode when you start a Supervisor. An admin lists the allowed modes in [`SUPERVISOR_PERMISSION_MODES`](/reference/environment-variables); the first one is the default. The default list is `unattended,ask`.
 
