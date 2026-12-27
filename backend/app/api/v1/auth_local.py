@@ -3,7 +3,7 @@
 import json
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth_github import WebSession
@@ -12,19 +12,14 @@ from app.database import get_db
 from app.services.github_signin import SigninError
 from app.services.local_signin import redeem_local_code
 from app.services.request_locality import is_local_request
-from app.services.user_sessions import required_signin
 
-_NO_STORE = {"Cache-Control": "no-store"}
 _MAX_BYTES = 1024
 
 
-def _require_local_signin(request: Request, response: Response) -> None:
+def _require_local_signin(request: Request) -> None:
     """Decide before the body is read. GitHub settings do not matter here."""
-    if not required_signin():
-        raise HTTPException(404, detail="signin_not_configured", headers=_NO_STORE)
     if not is_local_request(request):
-        raise HTTPException(403, detail="local_signin_requires_local_request", headers=_NO_STORE)
-    response.headers.update(_NO_STORE)
+        raise HTTPException(403, detail="local_signin_requires_local_request")
 
 
 router = APIRouter(prefix="/auth/local", dependencies=[Depends(_require_local_signin)])
@@ -62,5 +57,5 @@ async def complete(request: Request, db: Annotated[AsyncSession, Depends(get_db)
             db, code, client, remember, request.headers.get("user-agent"),
         )
     except SigninError as exc:
-        raise HTTPException(exc.status, detail=exc.code, headers=_NO_STORE) from None
+        raise HTTPException(exc.status, detail=exc.code) from None
     return WebSession(session_token=session_token, user=await read_user_identity(db, user))

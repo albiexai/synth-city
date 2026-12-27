@@ -8,7 +8,6 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth_sessions import require_signin_configured
 from app.api.v1.deps import authorize_admin, require_admin, require_operator, route_principal
 from app.database import get_db
 from app.models.database import FactoryUser
@@ -177,8 +176,9 @@ async def list_users(request: Request, response: Response, db: Database):
     ]
 
 
-@router.get("/users/github/{login}", dependencies=[Depends(require_signin_configured), Depends(require_admin())])
-async def preview_github_user(login: NonEmptyText, db: Database) -> GithubUserProfile:
+@router.get("/users/github/{login}", dependencies=[Depends(require_admin())])
+async def preview_github_user(login: NonEmptyText, response: Response, db: Database) -> GithubUserProfile:
+    response.headers["Cache-Control"] = "no-store"
     return await _lookup_login(db, login)
 
 
