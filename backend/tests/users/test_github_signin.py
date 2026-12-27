@@ -120,7 +120,7 @@ async def web(user_store, monkeypatch):
     for name, val in {
         "github_oauth_client_id": "fixture-client", "github_oauth_client_secret": FAKE_SECRET,
         "github_oauth_base_url": "https://oauth.test", "synth_city_public_url": "https://factory.test",
-        "mail_capability_tokens_required": True, "operator_token": next(iter(OPERATOR.values())),
+        "operator_token": next(iter(OPERATOR.values())),
     }.items():
         monkeypatch.setattr(settings, name, val)
 

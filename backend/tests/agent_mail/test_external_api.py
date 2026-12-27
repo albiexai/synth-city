@@ -127,7 +127,6 @@ async def tool_mail_world(client, db, monkeypatch):
     monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client")
     monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
     monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     first, second = AgentTeamPreset(name="Bound send team"), AgentTeamPreset(name="Other send team")
     db.add_all([first, second])
     await db.flush()
@@ -419,7 +418,6 @@ async def test_external_actor_registration_and_auth(client, db, monkeypatch):
     monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client")
     monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
     monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     await _member(db, "repo-alpha", "alpha")
     token, actor = await _actor_token(client)
 
@@ -797,7 +795,6 @@ async def test_browser_tab_rotation_preserves_only_the_verified_users_actor(clie
     monkeypatch.setattr(settings, "github_oauth_client_id", "synthetic-client")
     monkeypatch.setattr(settings, "github_oauth_client_secret", "synthetic-secret")
     monkeypatch.setattr(settings, "synth_city_public_url", "http://test")
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     first_id, first = await _browser_user(db, "First tab user", "admin")
     second_id, second = await _browser_user(db, "Second tab user", "member")
     recipient = await _member(db, "browser-tab-repo", "Thread recipient")

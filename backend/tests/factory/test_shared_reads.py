@@ -228,7 +228,6 @@ async def _mail_tokens(store, monkeypatch):
             panes.add((session.bound_pane_pid, session.bound_pane_proc_start))
             tokens.append(token)
         await db.commit()
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda pid, start: (pid, start) in panes)
     return tokens
 

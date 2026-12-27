@@ -16,7 +16,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.utils import peer_process
 from app.utils.peer_process import PeerPane
 import app.api.v1.agent_mail as agent_mail_routes
-from app.config import settings
 from app.models.database import (
     AgentPaneBinding,
     AgentTeamPreset,
@@ -353,7 +352,6 @@ async def test_installed_path_register_stop_deny_read_allow_with_capability_toke
     """Real registration, native hook payloads and the inbox read, in capability-token mode."""
     from app.utils.repo_utils import derive_repo_identity
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(agent_mail_routes, "resolve_request_pane", lambda http_request: PANE)
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda pid, start: pid == 3000)
     repo = tmp_path / "repo"
