@@ -35,7 +35,7 @@ type supervisorTerminals interface {
 // screen offers those keys only when the client does all of it.
 type supervisorActions interface {
 	LaunchSupervisor(context.Context, factory.SupervisorLaunch) (int64, error)
-	StopSupervisor(context.Context, int64) error
+	StopSupervisor(context.Context, int64) (string, error)
 	RestartSupervisor(context.Context, int64, string) (int64, error)
 	SupervisorRepositories(context.Context, int64) ([]factory.SupervisorRepository, error)
 	SupervisorLaunchOptions(context.Context, int64, string) (factory.SupervisorOptions, error)
@@ -89,6 +89,7 @@ type supervisorOutcome struct {
 	id     int64  // the session a launch or restart made
 	target int64
 	mode   string // resume or plain, for a restart
+	state  string // the state the answer to a stop carries
 	req    factory.SupervisorLaunch
 	err    error
 }
@@ -456,7 +457,7 @@ func (m *model) supervisorAct(o supervisorOutcome) tea.Cmd {
 		case "launch":
 			o.id, o.err = do.LaunchSupervisor(ctx, o.req)
 		case "stop":
-			o.err = do.StopSupervisor(ctx, o.target)
+			o.state, o.err = do.StopSupervisor(ctx, o.target)
 		default:
 			o.id, o.err = do.RestartSupervisor(ctx, o.target, o.mode)
 		}
@@ -475,6 +476,10 @@ func (m *model) supervisorActed(o supervisorOutcome, now time.Time) {
 		code = he.Code
 	}
 	switch {
+	case o.kind == "stop" && o.err == nil && o.state == "stopping":
+		a.notice = "The Supervisor is still stopping · Press r to read again"
+	case o.kind == "stop" && o.err == nil && o.state != "stopped":
+		a.notice = "The factory did not confirm the stop · Press r to read again"
 	case o.err == nil:
 		a.done = map[string]string{"launch": "Supervisor launched", "stop": "Supervisor stopped", "restart": "Supervisor restarted"}[o.kind]
 		if o.id > 0 {
