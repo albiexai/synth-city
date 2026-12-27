@@ -25,6 +25,7 @@ WAITING_NOTICES_PER_MESSAGE = 3
 # Replies
 REPLY_MAX_CHARS = 20_000
 PART_MAX_CHARS = 3_500
+REPLY_MAX_PARTS = 20
 SEND_ATTEMPTS_PER_PART = 5
 SEND_RETRY_DELAYS = tuple(timedelta(seconds=seconds) for seconds in (5, 30, 120, 420))
 UNSENT_PART_MAX_AGE = timedelta(minutes=30)  # from the creation of its message
