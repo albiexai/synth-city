@@ -2,6 +2,7 @@ import type { DependencyBlocker, WorkListResponse, WorkNotStartedIssue } from '.
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
+import { AS_ADMIN } from '../support/person'
 
 // #511: compact the Work list and default it to active work. At 1440 × 900,
 // at least 12 rows are visible; no finished row shows a waiting message.
@@ -39,7 +40,7 @@ test('@active the list defaults to active work, chosen by the "Active" chip', as
   }
   await expect(page.locator(ROW).filter({ hasText: 'Rename the sync command' })).toHaveCount(0)
 
-  const response = await page.request.get('/api/v1/factory/work-items?category=all')
+  const response = await page.request.get('/api/v1/factory/work-items?category=all', AS_ADMIN)
   expect(response.ok()).toBe(true)
   const baseline: WorkListResponse = await response.json()
   const team = baseline.items[0].team
@@ -94,7 +95,7 @@ test('@active no finished row shows a waiting message', async ({ page }) => {
 })
 
 test('@active scoped Work shows untracked issues and counts in All and Active', async ({ page }) => {
-  const response = await page.request.get('/api/v1/factory/work-items?category=all')
+  const response = await page.request.get('/api/v1/factory/work-items?category=all', AS_ADMIN)
   expect(response.ok()).toBe(true)
   const baseline: WorkListResponse = await response.json()
   const { team, repository } = baseline.items[0]
@@ -175,7 +176,9 @@ test('@active the reasons of the real controller lead from the Overview to the f
   await expect(issue(139)).not.toContainText('Ready for intake')
 
   // The only prepared answer: a list that is shorter than its count. The link leads to the real page with all of them.
-  const summary = await (await page.request.get('/api/v1/agent-teams/presets/6/summary')).json()
+  const summaryRead = await page.request.get('/api/v1/agent-teams/presets/6/summary', AS_ADMIN)
+  expect(summaryRead.ok()).toBe(true)
+  const summary = await summaryRead.json()
   await page.route(url => url.pathname.endsWith('/agent-teams/presets/6/summary'),
     route => route.fulfill({ json: { ...summary, dependency_problems: summary.dependency_problems.slice(0, 1) } }))
   await page.goto('/?team_id=6')
@@ -191,7 +194,7 @@ test('@active the reasons of the real controller lead from the Overview to the f
 for (const theme of ['light', 'dark'] as Theme[]) {
   test(`@active the blockers of waiting work open by keyboard and fit at 1440 and 390 px in ${theme}`, async ({ page }) => {
     await useTheme(page, theme)
-    const response = await page.request.get('/api/v1/factory/work-items?category=all')
+    const response = await page.request.get('/api/v1/factory/work-items?category=all', AS_ADMIN)
     expect(response.ok()).toBe(true)
     const baseline: WorkListResponse = await response.json()
     const { team, repository } = baseline.items[0]
@@ -248,7 +251,7 @@ for (const width of [1280, 390]) {
     test('@active the owner queue persists and fits at ' + width + ' px in ' + theme, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 })
       await useTheme(page, theme)
-      const response = await page.request.get('/api/v1/factory/work-items?category=open')
+      const response = await page.request.get('/api/v1/factory/work-items?category=open', AS_ADMIN)
       expect(response.ok()).toBe(true)
       const current: WorkListResponse = await response.json()
       const sample = current.items.find(item => item.owner)

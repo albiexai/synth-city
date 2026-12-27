@@ -207,7 +207,7 @@ const operatorErrorMessages: Record<string, string> = {
   installation_checks_unknown: 'The checks could not finish. Check again in a moment.',
   recovery_merge_scope_disabled: 'Enable this repository scope before using recovery merge.',
   recovery_merge_human_policy_supervisor: 'A team Director must perform this recovery merge.',
-  scope_identity_in_use: 'This repo has active work. Change its identity or base ref only after that work is finished.',
+  scope_identity_in_use: 'This repo has active work. Finish it before you change its identity or base ref, or remove it. After a rename on GitHub, its new name is accepted while issues only wait, if nothing else changes and GitHub confirms that it is the same repository.',
 }
 
 const userPolicyMessages: Record<string, string> = {

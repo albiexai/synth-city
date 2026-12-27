@@ -134,6 +134,7 @@ from app.services.agent_mail_service import (
     agent_mail_service,
 )
 from app.services.agent_activity_service import observe_team
+from app.services.repository_identity import confirmed_number, take_new_name
 from app.services.sqlite_busy_retry import SqliteBusyExhausted, is_sqlite_busy, retry_when_busy
 from app.services.github_approval_service import (
     ActiveCancellationNoticeError,
@@ -827,7 +828,8 @@ async def _sync_github_jobs(db: AsyncSession) -> None:
     await github_dispatch_scheduler.sync_jobs(db)
 
 
-async def _scope_identity_in_use(db: AsyncSession, scope_id: int) -> bool:
+async def _scope_identity_in_use(db: AsyncSession, scope_id: int, *, may_wait: bool = False) -> bool:
+    """``may_wait``: an item that only waits does not count. One with a prepared start does."""
     leased_workspace = (
         await db.execute(
             select(GithubWorkspace.id)
@@ -856,6 +858,8 @@ async def _scope_identity_in_use(db: AsyncSession, scope_id: int) -> bool:
                         "failed",
                     )
                 ),
+                *((or_(GithubWorkItem.dispatch_status != "pending", GithubWorkItem.dispatch_nonce.is_not(None)),)
+                  if may_wait else ()),
             )
             .limit(1)
         )
@@ -3076,6 +3080,9 @@ async def update_github_scope(
             or repo_path_change
             or (request.base_ref is not None and _clean_required(request.base_ref, "Base ref") != observed.base_ref)
         )
+        old_name, new_name = f"{observed.repo_owner}/{observed.repo_name}", f"{proposed_owner}/{proposed_repo}"
+        only_name_change = new_name != old_name and not repo_path_change and (
+            request.base_ref is None or _clean_required(request.base_ref, "Base ref") == observed.base_ref)
         auth_change = (
             request.github_auth_mode is not None
             and request.github_auth_mode != observed.github_auth_mode
@@ -3094,6 +3101,7 @@ async def update_github_scope(
         if resolve_app:
             installation_id = await _resolve_app_installation_for_repository(proposed_owner, proposed_repo)
         compatible_checkout = await dispatch_worktrees_match_checkout(worktree_bindings, proposed_repo_path)
+        repository_id = await confirmed_number(db, github_client, old_name, new_name) if only_name_change else None
 
         scope = await _reserve_scope_writer(db, scope_id, actor=_write_actor(write_context))
         if _scope_configuration(scope) != observed_configuration:
@@ -3115,7 +3123,9 @@ async def update_github_scope(
         scope.max_companion_paths = bounds.get("max_companion_paths", scope.max_companion_paths)
         scope.continuation_allowed_reasons = bounds.get("continuation_allowed_reasons", scope.continuation_allowed_reasons)
         scope.verifier_roles = bounds.get("verifier_roles", scope.verifier_roles)
-        if identity_change and await _scope_identity_in_use(db, scope_id):
+        # #3267: the same repository under its new name. Its waiting work stays, and its live records move along.
+        renamed = repository_id is not None and await take_new_name(db, scope_id, old_name, new_name, repository_id)
+        if identity_change and await _scope_identity_in_use(db, scope_id, may_wait=renamed):
             raise HTTPException(status_code=409, detail="scope_identity_in_use")
         if auth_change and await _scope_identity_in_use(db, scope_id):
             raise HTTPException(status_code=409, detail="scope_auth_in_use")
@@ -3140,7 +3150,7 @@ async def update_github_scope(
         previously_enabled, previous_limit = scope.enabled, scope.max_concurrent_dispatched
         previous_repository = (scope.repo_owner.lower(), scope.repo_name.lower())
         _apply_scope_create(scope, request, normalized_repo_path=proposed_repo_path)
-        if (scope.repo_owner.lower(), scope.repo_name.lower()) != previous_repository:
+        if not renamed and (scope.repo_owner.lower(), scope.repo_name.lower()) != previous_repository:
             # #1337: a wait stores no repository. After a move it would name the new repository's issues.
             await db.execute(delete(GithubMilestoneWait).where(GithubMilestoneWait.scope_id == scope.id))
         if scope.github_auth_mode == "app":

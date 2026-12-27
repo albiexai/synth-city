@@ -13,9 +13,11 @@ import os
 import pwd
 import re
 import sqlite3
-from contextlib import closing
+import subprocess
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -40,7 +42,6 @@ from app.services.instance_identity import install_factory_instance
 from app.services.operations_health_service import operations_health_service
 from app.services.user_sessions import create_session
 from app.utils import peer_process
-from tests.users.test_single_user_unchanged import _forbid_external_effects
 
 pytestmark = pytest.mark.invariant
 
@@ -239,6 +240,22 @@ async def _signin_checks(sessions, folder, mode):
         if "owner_uid" in result["evidence"]:
             result["evidence"]["owner_uid"] = "<uid>"
     return body
+
+
+def _unexpected_external_effect(*_args, **_kwargs):
+    pytest.fail("A v4.6.1 answer attempted a subprocess or an outbound HTTP request")
+
+
+@contextmanager
+def _forbid_external_effects():
+    # ASGITransport is in-process. Block actual sockets through HTTPX and any
+    # application subprocess, including helpers that would call git or tmux.
+    with (
+        patch.object(subprocess, "Popen", _unexpected_external_effect),
+        patch.object(httpx.HTTPTransport, "handle_request", _unexpected_external_effect),
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", _unexpected_external_effect),
+    ):
+        yield
 
 
 async def _ask_everything(monkeypatch, folder, configuration, transport=None):

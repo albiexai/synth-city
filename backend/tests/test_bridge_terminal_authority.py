@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import timedelta
 from urllib.parse import quote
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -540,9 +540,6 @@ UNBOUND_CASES = ["no_binding", "slot_null", "slot_deleted", "preset_mismatch", "
 
 @pytest_asyncio.fixture
 async def watch(signin_config, user_store, discovered, monkeypatch):
-    from app import database
-
-    monkeypatch.setattr(database, "AsyncSessionLocal", user_store)  # the ticket route authenticates on the app session
     world = WatchWorld(user_store, monkeypatch, discovered)
     await world.bind()
     return world
@@ -888,7 +885,6 @@ async def test_attach_holds_no_database_session_during_relay(namespace, caller, 
         headers = OPERATOR if caller == "operator_key" else await _member(user_store, role="admin")
     token = (await _issue(namespace, headers=headers)).json()["token"]  # the ticket request has completed
     recorder = RecordingSessions(user_store)
-    monkeypatch.setattr(database, "AsyncSessionLocal", recorder)
     pool = user_store.kw["bind"].sync_engine.pool
     seen = []
 
@@ -898,7 +894,7 @@ async def test_attach_holds_no_database_session_during_relay(namespace, caller, 
         await websocket.close()
 
     monkeypatch.setattr(PtyRelay, "run", fake_run)
-    with _connect(namespace, "deck:0.0", token, "readonly"):
+    with patch.object(database, "AsyncSessionLocal", recorder), _connect(namespace, "deck:0.0", token, "readonly"):
         pass
     route = agent_bridge.session_terminal if namespace == "agent-bridge" else cc_bridge.session_terminal
     assert "db" not in inspect.signature(route).parameters

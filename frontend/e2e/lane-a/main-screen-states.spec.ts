@@ -2,6 +2,7 @@ import type { Page, Route } from '@playwright/test'
 import campaignPage from '../../tests/fixtures/campaign/v44-campaign-page.json' with { type: 'json' }
 import askListRoute from '../../tests/fixtures/factory/campaign-asks-route.json' with { type: 'json' }
 import { expect, test } from '../support/guard'
+import { AS_ADMIN } from '../support/person'
 
 // #1823 (#1579 part 7a) and #1826 (part 8a): the empty, loading and error states of the Overview, Work, the item page,
 // Repositories and the campaign retrospective, and the missing team, at desktop and phone widths. Each screen shows its main read through ReadStatus: "Loading…" until the first answer, and after a
@@ -53,6 +54,15 @@ const SCREENS = [
 /** The campaign page reads its asks once it has a snapshot; the seed has none for campaign 1. */
 const NO_ASKS = `**${askListRoute.path.replace('{campaign_id}', '1')}`
 
+/** What the campaign page reads beside the snapshot: its asks, and its team 9. The seed has neither. */
+async function routeCampaignReads(page: Page): Promise<void> {
+  await page.route(NO_ASKS, route => route.fulfill({ json: [] }))
+  const team = '**/api/v1/agent-teams/presets/9'
+  await page.route(team, route => route.fulfill({ json: { id: 9, slots: [] } }))
+  await page.route(`${team}/summary*`, route => route.fulfill({ json: { preset_id: 9, supervisor_observation: null } }))
+  await page.route(`${team}/github-scopes*`, route => route.fulfill({ json: { scopes: [] } }))
+}
+
 /**
  * Nothing needs a sideways scroll: neither the page nor main#main-content, which MainLayout makes its own scroller
  * (overflow-y-auto inside an overflow-hidden frame), so wide content scrolls inside main and never widens the page.
@@ -96,7 +106,7 @@ test('@active each main screen says Loading… until its first answer, then show
       }
       const loadingText = 'loadingText' in screen ? screen.loadingText : 'Loading…'
       await page.route(screen.read, hold)
-      await page.route(NO_ASKS, route => route.fulfill({ json: [] }))
+      await routeCampaignReads(page)
       await page.goto(screen.route)
       await requested
       if ('loading' in screen) await expect(page.getByRole('heading', screen.loading).first()).toBeVisible()
@@ -132,15 +142,20 @@ test('@active a failed main read shows the server message and Retrying…, and n
   }
 })
 
+/** The real answer of `path`, read as the admin. */
+async function seeded<T>(page: Page, path: string): Promise<T> {
+  const response = await page.request.get(path, AS_ADMIN)
+  expect(response.ok(), `GET ${path}`).toBe(true)
+  return await response.json() as T
+}
+
 /**
  * A handler that answers with the real answer of `path`, read once before the page loads and changed by `edit`.
  * Reading it up front means no handler waits on a fetch: the Overview cancels its active-work reads when that
  * section goes away, and a cancelled read has nothing left to answer.
  */
 async function emptied(page: Page, path: string, edit: (body: Record<string, unknown>) => void) {
-  const response = await page.request.get(path)
-  expect(response.ok(), `GET ${path}`).toBe(true)
-  const body = await response.json() as Record<string, unknown>
+  const body = await seeded<Record<string, unknown>>(page, path)
   edit(body)
   return async (route: Route) => {
     try {
@@ -354,7 +369,7 @@ function rows(template: Row, from: number, count: number): Row[] {
 test('@active partial data says what is not known, never zero', async ({ page }) => {
   const [overview, work, item] = SCREENS
   // The Overview: three items in an unknown state, and one team summary that did not read every item.
-  const presets = await (await page.request.get('/api/v1/agent-teams/presets')).json() as { presets: { id: number }[] }
+  const presets = await seeded<{ presets: { id: number }[] }>(page, '/api/v1/agent-teams/presets')
   const teamId = presets.presets[0].id
   const summaryRead = new RegExp(`/api/v1/agent-teams/presets/${teamId}/summary(\\?|$)`)
   const overviewRoutes: [RegExp, (route: Route) => Promise<void>][] = [
@@ -416,7 +431,7 @@ test('@active partial data says what is not known, never zero', async ({ page })
 test('@active a large dataset pages, truncates long titles and fits, on Work and the item page', async ({ page }) => {
   const [, work, item] = SCREENS
   // Work: 50 of 5000 open items per page, with long titles, and a second page behind Load more.
-  const open = await (await page.request.get('/api/v1/factory/work-items?category=open')).json() as Body
+  const open = await seeded<Body>(page, '/api/v1/factory/work-items?category=open')
   const template = (open.items as Row[])[0]
   const firstPage = { ...open, items: rows(template, 0, 50), total: 5_000, has_more: true, next_cursor: 'e2e-page-2' }
   const secondPage = { ...open, items: rows(template, 50, 50), total: 5_000, has_more: true, next_cursor: 'e2e-page-3' }
@@ -476,12 +491,11 @@ function memberRow(page: Page, name: string) {
 
 /**
  * Open a team page on its Members tab. A team with repository scopes switches to Autonomy once its scopes answer, so
- * wait for that answer first, then check that Members is the selected tab.
+ * wait for that switch first. A wait for the answer itself can end early, on a late answer to the page before.
  */
 async function openMembers(page: Page, teamId: number): Promise<void> {
-  const scopes = page.waitForResponse(response => response.url().includes(`/api/v1/agent-teams/presets/${teamId}/github-scopes`))
   await page.goto(`/teams/${teamId}`)
-  await scopes
+  await expect(page.getByRole('tab', { name: 'Autonomy', exact: true })).toHaveAttribute('aria-selected', 'true')
   const members = page.getByRole('tab', { name: 'Members', exact: true })
   await members.click()
   await expect(members).toHaveAttribute('aria-selected', 'true')
@@ -495,7 +509,7 @@ function repositoryRow(page: Page, fullName: string) {
 
 test('@active partial data on Teams, Repositories and the campaign says what is not known, never zero', async ({ page }) => {
   // Teams: a team with no Leader set, and a member with no role.
-  const presets = await (await page.request.get('/api/v1/agent-teams/presets')).json() as { presets: Preset[] }
+  const presets = await seeded<{ presets: Preset[] }>(page, '/api/v1/agent-teams/presets')
   const team = structuredClone(presets.presets[0])
   team.leader_slot_id = null
   const member = team.slots[0]
@@ -531,7 +545,7 @@ test('@active partial data on Teams, Repositories and the campaign says what is 
   const partialSnapshot = { ...campaignPage, snapshot: { ...campaignPage.snapshot, recorded_coverage: [], bottlenecks: null } }
   await atEachWidth(page, campaign.name, async () => {
     await page.route(campaign.read, route => route.fulfill({ json: partialSnapshot }))
-    await page.route(NO_ASKS, route => route.fulfill({ json: [] }))
+    await routeCampaignReads(page)
     await page.goto(campaign.route)
     const main = page.locator('main')
     await expect(main.getByText('Coverage: unknown — the snapshot records no coverage').first()).toBeVisible()
@@ -546,7 +560,7 @@ test('@active partial data on Teams, Repositories and the campaign says what is 
 test('@active a large dataset pages, truncates long names and fits on Teams, Repositories and the campaign', async ({ page }) => {
   const NAME_WORDS = 'a long name that a real team or repository can have when it names its product, area and owner in full'
   // Teams: 30 teams with long names in the roster, and a team with 20 members.
-  const presets = await (await page.request.get('/api/v1/agent-teams/presets')).json() as { presets: Preset[] }
+  const presets = await seeded<{ presets: Preset[] }>(page, '/api/v1/agent-teams/presets')
   const team = structuredClone(presets.presets[0])
   const slotTemplate = team.slots[0]
   team.slots = Array.from({ length: 20 }, (_, index) => ({ ...structuredClone(slotTemplate), id: 90_000 + index, display_name: `Member ${index} with ${NAME_WORDS}` }))
@@ -563,7 +577,7 @@ test('@active a large dataset pages, truncates long names and fits on Teams, Rep
   })
 
   // Repositories: 50 of 500 watched repositories with long names, and the next page behind Load more.
-  const listed = await (await page.request.get('/api/v1/factory/repositories')).json() as Body
+  const listed = await seeded<Body>(page, '/api/v1/factory/repositories')
   const template = (listed.repositories as Repository[])[0]
   const repositoryRows = (from: number) => Array.from({ length: 50 }, (_, index) => {
     const row = structuredClone(template)
@@ -594,7 +608,7 @@ test('@active a large dataset pages, truncates long names and fits on Teams, Rep
   // The campaign: the v4.4 campaign's snapshot shows its top three bottlenecks and the others above the thresholds.
   await atEachWidth(page, campaign.name, async () => {
     await page.route(campaign.read, route => route.fulfill({ json: campaignPage }))
-    await page.route(NO_ASKS, route => route.fulfill({ json: [] }))
+    await routeCampaignReads(page)
     await page.goto(campaign.route)
     await expect(campaign.data(page)).toBeVisible()
     await page.locator('main').getByRole('link', { name: /^Analysis/ }).click()

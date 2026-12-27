@@ -67,6 +67,26 @@ The text names a blocker of another repository as `owner/name#123`. A reader who
 The older **waiting** mark on a work item follows the same rules as a link. Unlike a link, it also holds an item whose
 work has started.
 
+### The repository was renamed
+
+When a watched repository gets another name on GitHub, its list of ready issues cannot be read any more. Nothing new
+starts there, and issues that wait keep their holds. In the same poll the Factory page shows "A watched repository has
+another name on GitHub", with both names.
+
+1. Let work that has started finish, and end stopped items. Issues that only wait can stay.
+2. Give the primary checkout the new address. Its worktrees use it too:
+   `git -C <primary checkout> remote set-url origin https://github.com/<owner>/<new name>.git`. Use the SSH form if the
+   checkout has one. With the GitHub App this step is necessary, because the address must have the exact name.
+3. Open the repository under **Repositories**. Select **Edit** in **Labels and routing**, enter the new owner or name,
+   and save. Change nothing else in this step.
+
+The factory asks GitHub whether the new name is the same repository. If it is, the waiting issues, their holds, and the
+records of finished work stay. The next complete list closes the findings.
+
+It refuses the new name while work is active or its start is being prepared. It also refuses it when GitHub does not
+confirm the repository, when either name has belonged to two repositories, or when the factory does not have the number
+of the old name. In these cases, rename the repository back, or end the waiting work first.
+
 ### Limits of renamed repositories
 
 - The factory cannot recognise a repository name that another repository took over before the upgrade.
@@ -80,7 +100,7 @@ of each.
 
 | Finding | Kind | When it opens | What to do |
 |---|---|---|---|
-| The list of ready issues cannot be read | `ready_list_unreadable` | The list of one team's repository failed in three polls in a row. A rate limit of GitHub does not count. | Check that GitHub answers, and the factory's GitHub credential. |
+| The list of ready issues cannot be read | `ready_list_unreadable` | The list of one team's repository failed in three polls in a row. A rate limit of GitHub does not count. | Check that GitHub answers, and the factory's GitHub credential. If GitHub redirects the name, see [The repository was renamed](#the-repository-was-renamed). |
 | A new workspace does not contain a merge that its issue needs | `dependency_base_mismatch` | An issue could not start three times in a row. Its new workspace did not contain the merge of a blocker. | Compare the base branch that the finding names with the branch on GitHub. Check that the factory's local copy fetches from that repository. |
 
 While the list cannot be read, nothing new starts there. Work under way goes on, and so do the other repositories. The
