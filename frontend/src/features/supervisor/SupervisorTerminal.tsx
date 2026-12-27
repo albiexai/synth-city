@@ -199,8 +199,11 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
           )}
         </div>
       )}
-      <div ref={wrapperRef} className={cn('h-80 min-w-0 overflow-hidden bg-[#0c1521] p-3 sm:h-96', typing && 'outline-2 -outline-offset-2 outline-primary')}>
-        <div ref={containerRef} className="h-full w-full min-w-0" />
+      {/* The box is as high as the rows of the pane. A narrow box scrolls sideways, so the page does not (#3385). */}
+      <div ref={wrapperRef} className={cn('min-w-0 bg-[#0c1521] p-3', typing && 'outline-2 -outline-offset-2 outline-primary')}>
+        <div className="overflow-x-auto overflow-y-hidden">
+          <div ref={containerRef} className="w-max min-w-full" />
+        </div>
       </div>
       {!mayType && <p className="border-t px-4 py-2 text-sm text-muted-foreground">You can watch this Supervisor but not type.</p>}
     </section>
