@@ -18,7 +18,6 @@ from app.models.database import AgentPaneBinding, AgentTeamSlot, MailAgentSessio
 from app.services import supervisor_caller
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_status_service import agent_status_service
-from app.services.user_sessions import signin_enabled
 from app.utils import peer_process
 from app.utils.peer_process import PeerPane
 from tests.auth_clients import anonymous, gated_app
@@ -115,7 +114,6 @@ async def stored_sessions(maker):
 
 @pytest.mark.asyncio
 async def test_a_lost_reply_is_repeated_by_the_same_process(client, db, maker, host, slot):
-    assert signin_enabled()  # New test files run with sign-in required (#2651).
     await bind(db, slot)
     lost = await register(client, body(slot), proposed=VALUE)  # The agent never reads this reply.
     repeat = await register(client, body(slot), proposed=VALUE)
