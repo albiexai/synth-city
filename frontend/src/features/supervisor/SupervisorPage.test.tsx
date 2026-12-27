@@ -4,10 +4,11 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { resetFactoryReads } from '@/features/factory/reads'
 import type { Permissions } from '@/features/auth/usePermissions'
+import { DOC_PATHS, docsUrl } from '@/lib/constants'
 import { SUPERVISOR_ERRORS } from './errors'
 import { LaunchDialog } from './LaunchDialog'
 import { SupervisorPage } from './SupervisorPage'
-import type { SupervisorSession, SupervisorSessionDetail } from './types'
+import type { SupervisorLaunchRequest, SupervisorSession, SupervisorSessionDetail } from './types'
 
 const auth = vi.hoisted(() => ({
   mode: 'session' as Permissions['mode'], role: 'member' as Permissions['role'], canAct: (() => true) as Permissions['canAct'], whyNot: () => null, refresh: async () => undefined,
@@ -37,7 +38,7 @@ const json = (body: unknown, status = 200) => Response.json(body, { status })
 const refuse = (code: string, status = 409) => json({ detail: code }, status)
 
 /** The fake server. `rows` and `detail` can change between reads, as the factory's state does. */
-function serve(world: { rows: SupervisorSession[]; waiting?: boolean }, handler: (call: Call) => Response | Promise<Response> | undefined = () => undefined) {
+function serve(world: { rows: SupervisorSession[]; waiting?: boolean; modes?: string[] }, handler: (call: Call) => Response | Promise<Response> | undefined = () => undefined) {
   const calls: Call[] = []
   vi.stubGlobal('fetch', vi.fn(async (resource: string, options?: RequestInit) => {
     const url = new URL(resource, 'http://localhost')
@@ -61,7 +62,7 @@ function serve(world: { rows: SupervisorSession[]; waiting?: boolean }, handler:
     if (call.path === 'supervisor-sessions/launch-options') {
       const query = new URLSearchParams(call.query)
       const prefix = `${query.get('preset_id')}-${query.get('provider')}`
-      return json({ default_model: `${prefix}-default`, default_effort: 'high', team_models: [
+      return json({ default_model: `${prefix}-default`, default_effort: 'high', permission_modes: world.modes ?? ['unattended', 'ask'], team_models: [
         { model: `${prefix}-default`, slot_names: ['Leader'], selectable: true },
         { model: `${prefix}-worker`, slot_names: ['Builder', 'Reviewer'], selectable: true },
         { model: `${prefix}-other`, slot_names: ['Other platform'], selectable: false },
@@ -108,7 +109,7 @@ it('shows Launch when you have no Supervisor, and builds the request from the di
 
   await waitFor(() => expect(writes(calls)).toHaveLength(1))
   expect(writes(calls)[0]).toEqual({
-    method: 'POST', path: 'supervisor-sessions', body: { preset_id: 11, scope_id: 31, provider: 'codex-cli', model: '11-codex-cli-worker' },
+    method: 'POST', path: 'supervisor-sessions', body: { preset_id: 11, scope_id: 31, provider: 'codex-cli', model: '11-codex-cli-worker', permission_mode: 'unattended' },
   })
   expect(calls.some((call) => call.path.startsWith('providers/') && call.path.endsWith('/launch-options'))).toBe(false)
 })
@@ -128,7 +129,7 @@ it('keeps the selected team and harness model options when an earlier read finis
   expect(within(dialog).queryByRole('option', { name: /stale-model/ })).toBeNull()
   expect(within(dialog).getByLabelText('Model')).toHaveValue('')
   await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
-  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 11, scope_id: 31, provider: 'codex-cli', model: null })
+  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 11, scope_id: 31, provider: 'codex-cli', model: null, permission_mode: 'unattended' })
 })
 
 it('keeps models from a different launch configuration visible but does not submit them', async () => {
@@ -143,7 +144,7 @@ it('keeps models from a different launch configuration visible but does not subm
   fireEvent.change(model, { target: { value: '7-claude-code-other' } })
   expect(model).toHaveValue('')
   await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
-  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null })
+  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null, permission_mode: 'unattended' })
 })
 
 it('clears an explicit model when the harness changes and its team options cannot be read', async () => {
@@ -316,7 +317,7 @@ it.each([[7, 22], [11, 31]])('launches a stopped Supervisor for team %s and scop
   await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
   await waitFor(() => expect(writes(calls)).toHaveLength(1))
   expect(writes(calls)[0]).toEqual({ method: 'POST', path: 'supervisor-sessions', body: {
-    preset_id: presetId, scope_id: scopeId, provider: 'codex-cli', model: `${presetId}-codex-cli-default`,
+    preset_id: presetId, scope_id: scopeId, provider: 'codex-cli', model: `${presetId}-codex-cli-default`, permission_mode: 'ask',
   } })
   expect(await within(screen.getByRole('region', { name: 'Supervisor status: Your Supervisor' })).findByText('Running')).toBeInTheDocument()
   expect(screen.queryByRole('dialog')).toBeNull()
@@ -347,7 +348,7 @@ it('recovers with a different model when Restart is refused after the Supervisor
   await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
   await waitFor(() => expect(writes(calls)).toHaveLength(2))
   expect(writes(calls)[1]).toEqual({ method: 'POST', path: 'supervisor-sessions', body: {
-    preset_id: 7, scope_id: 21, provider: 'claude-code', model: '7-claude-code-worker',
+    preset_id: 7, scope_id: 21, provider: 'claude-code', model: '7-claude-code-worker', permission_mode: 'ask',
   } })
   expect(await within(screen.getByRole('region', { name: 'Supervisor status: Your Supervisor' })).findByText('Running')).toBeInTheDocument()
   expect(screen.queryByRole('alert')).toBeNull()
@@ -372,6 +373,103 @@ it.each(['missing', 'unreadable'])('requires a new choice when the stored model 
   await actor.selectOptions(model, '')
   await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
   expect(onSubmit).toHaveBeenCalledWith({ preset_id: 7, scope_id: 22, provider: 'codex-cli', model: null })
+})
+
+/** The launch form alone, with the modes that the factory allows. */
+function openForm({ modes, initial, refused = false }: { modes?: string[]; initial?: SupervisorLaunchRequest; refused?: boolean } = {}) {
+  serve({ rows: [], modes }, (call) => refused && call.path === 'supervisor-sessions/launch-options' ? refuse('unavailable', 500) : undefined)
+  const onSubmit = vi.fn(async () => null)
+  render(<LaunchDialog teams={TEAMS} initial={initial} loading={false} busy={false} onSubmit={onSubmit} onClose={() => undefined} />)
+  const dialog = within(screen.getByRole('dialog'))
+  const launch = async (actor: ReturnType<typeof userEvent.setup>) => {
+    await waitFor(() => expect(dialog.getByLabelText('Repository')).toHaveValue('21'))
+    await actor.click(dialog.getByRole('button', { name: 'Launch' }))
+  }
+  return { actor: userEvent.setup(), dialog, launch, onSubmit }
+}
+const BEFORE: SupervisorLaunchRequest = { preset_id: 7, scope_id: 21, provider: 'claude-code', model: null }
+
+it.each([
+  [['unattended', 'ask'], ['Work without asking', 'Ask in the terminal']],
+  [['ask', 'full_access'], ['Ask in the terminal', 'Full access']],
+])('offers only the modes the factory allows: %s', async (modes, labels) => {
+  const { dialog } = openForm({ modes })
+  const group = await dialog.findByRole('radiogroup', { name: 'When it needs permission' })
+  const radios = within(group).getAllByRole('radio')
+  expect(radios.map((radio) => (radio as HTMLButtonElement).labels?.[0]?.textContent)).toEqual(labels)
+  expect(radios[0]).toBeChecked()
+})
+
+it('sends the chosen mode', async () => {
+  const { actor, dialog, launch, onSubmit } = openForm()
+  await dialog.findByRole('radiogroup')
+  await launch(actor)
+  expect(onSubmit).toHaveBeenLastCalledWith({ ...BEFORE, permission_mode: 'unattended' })
+  await actor.click(dialog.getByLabelText('Ask in the terminal'))
+  await launch(actor)
+  expect(onSubmit).toHaveBeenLastCalledWith({ ...BEFORE, permission_mode: 'ask' })
+})
+
+it('keeps the mode when launching again', async () => {
+  const calls = serve({ rows: [session({ state: 'stopped', model: null, permission_mode: 'ask' })] }, (call) => call.method === 'POST' ? json(session()) : undefined)
+  const actor = show()
+  await actor.click(await screen.findByRole('button', { name: 'Launch with other settings' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(await dialog.findByRole('radio', { name: 'Ask in the terminal' })).toBeChecked()
+  await waitFor(() => expect(dialog.getByLabelText('Repository')).toHaveValue('21'))
+  await actor.click(dialog.getByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(writes(calls).map((call) => call.body)).toEqual([{ ...BEFORE, permission_mode: 'ask' }]))
+})
+
+it('asks for a new choice when the factory no longer allows the recorded mode', async () => {
+  const { actor, dialog, launch, onSubmit } = openForm({ initial: { ...BEFORE, permission_mode: 'full_access' } })
+  await dialog.findByRole('radiogroup')
+  for (const radio of dialog.getAllByRole('radio')) expect(radio).not.toBeChecked()
+  expect(dialog.getByText('This factory no longer allows “Full access”. Choose another mode to launch.')).toBeInTheDocument()
+  expect(dialog.getByRole('button', { name: 'Launch' })).toBeDisabled()
+  await actor.click(dialog.getByLabelText('Work without asking'))
+  await launch(actor)
+  expect(onSubmit).toHaveBeenCalledWith({ ...BEFORE, permission_mode: 'unattended' })
+})
+
+it.each([
+  [undefined, "The choices could not be read. A launch uses the factory's default."],
+  ['ask', 'The choices could not be read. A launch uses “Ask in the terminal”.'],
+])('says which mode a launch uses when the choices cannot be read (recorded: %s)', async (recorded, text) => {
+  const { actor, dialog, launch, onSubmit } = openForm({ initial: { ...BEFORE, permission_mode: recorded }, refused: true })
+  expect(await dialog.findByText(text)).toBeInTheDocument()
+  expect(dialog.queryByRole('radio')).toBeNull()
+  await launch(actor)
+  expect(onSubmit.mock.calls).toEqual([[{ ...BEFORE, permission_mode: recorded }]])
+})
+
+it('says for Claude Code that the mode is not a security barrier', async () => {
+  const { dialog } = openForm()
+  expect(await dialog.findByRole('radio', { name: 'Work without asking' })).toHaveAccessibleDescription(
+    'It can use Mail, git, GitHub and its own checkout. Everything else is refused, without a question. It does not load your own Claude settings, plugins or skills. This is not a security barrier: an allowed git or gh command can start other programs.')
+  expect(dialog.getByRole('radio', { name: 'Ask in the terminal' })).toHaveAccessibleDescription('It stops at each prompt until you answer. Chat messages wait too.')
+})
+
+it('says for Codex that it cannot commit', async () => {
+  const { actor, dialog } = openForm({ modes: ['unattended', 'full_access'] })
+  await actor.selectOptions(dialog.getByLabelText('Harness'), 'Codex CLI')
+  await waitFor(() => expect(dialog.getByRole('radio', { name: 'Work without asking' })).toHaveAccessibleDescription(
+    'It can use Mail, GitHub and its own checkout, and it can reach the network. It cannot commit; it hands code changes to a builder.'))
+  expect(dialog.getByRole('radio', { name: 'Full access' })).toHaveAccessibleDescription('Nothing is refused.')
+})
+
+it('links to the limits table', async () => {
+  const { dialog } = openForm()
+  expect(await dialog.findByRole('link', { name: 'About these limits' })).toHaveAttribute('href', docsUrl(DOC_PATHS.supervisorLimits))
+})
+
+it.each([
+  ['ask for an older session', null, 'Ask in the terminal'], ['the mode of a session', 'unattended', 'Work without asking'],
+])('shows %s', async (_name, permission_mode, label) => {
+  serve({ rows: [session({ permission_mode })] })
+  show()
+  const card = await screen.findByRole('region', { name: 'Supervisor status: Your Supervisor' })
+  expect(within(card).getByText('When it needs permission').nextSibling).toHaveTextContent(label)
 })
 
 const CODES = Object.keys(SUPERVISOR_ERRORS).filter((code) => code !== 'external_supervisor_recent' && code !== 'supervisor_session_active')
@@ -449,6 +547,7 @@ it('asks before it resends a launch with confirm_external_stopped after external
 
   await actor.click(await screen.findByRole('button', { name: 'Launch' }))
   await waitFor(() => expect(screen.getByLabelText('Repository')).toHaveValue('21'))
+  await screen.findByRole('radiogroup')
   await actor.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
 
   const confirm = await screen.findByRole('alertdialog')
@@ -458,7 +557,7 @@ it('asks before it resends a launch with confirm_external_stopped after external
   await actor.click(within(confirm).getByRole('button', { name: 'I stopped it' }))
 
   await waitFor(() => expect(writes(calls)).toHaveLength(2))
-  expect(writes(calls)[1].body).toEqual({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null, confirm_external_stopped: true })
+  expect(writes(calls)[1].body).toEqual({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null, permission_mode: 'unattended', confirm_external_stopped: true })
   await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
 })
 
@@ -539,9 +638,10 @@ it('lets you launch when the dialog opens before the only team has arrived', asy
   await act(async () => { release(json({ presets: [TEAMS[0]] })) })
 
   await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('21'))
+  await screen.findByRole('radiogroup')
   await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
   await waitFor(() => expect(writes(calls)).toHaveLength(1))
-  expect(writes(calls)[0].body).toEqual({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null })
+  expect(writes(calls)[0].body).toEqual({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null, permission_mode: 'unattended' })
 })
 
 it.each([false, true])('moves to the first listed team when the chosen one leaves the list (prefilled: %s)', async (prefilled) => {
@@ -562,8 +662,9 @@ it.each([false, true])('moves to the first listed team when the chosen one leave
 
   expect(within(dialog).getByLabelText('Team')).toHaveValue('7')
   await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('21'))
+  await screen.findByRole('radiogroup')
   await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
-  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null })
+  expect(onSubmit).toHaveBeenCalledWith({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null, permission_mode: 'unattended' })
 })
 
 it('shows no token, ticket, pane id, process id, checkout path or harness session id', async () => {

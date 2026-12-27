@@ -122,7 +122,7 @@ class Settings(BaseSettings):
     mail_capability_tokens_required: str | None = Field(default=None, repr=False)
 
     # How a managed Supervisor may ask for permission: a comma-separated list. The first entry is the default.
-    supervisor_permission_modes: str = "ask"
+    supervisor_permission_modes: str = "unattended,ask"
 
     # The two tokens of the Slack app: app-level (xapp-) and bot (xoxb-). Slack is set up only with both.
     slack_app_token: str = Field(default="", repr=False)
