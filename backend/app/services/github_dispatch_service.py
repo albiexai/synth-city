@@ -2850,8 +2850,6 @@ class GithubDispatchService:
         item: GithubWorkItem,
         preset_slots: list[AgentTeamSlot],
     ) -> AckEvidence:
-        if not settings.mail_capability_tokens_required:
-            return AckEvidence(False, "tokens_not_enforced")
         scope = await db.get(TeamGithubScope, item.scope_id)
         preset = await db.get(AgentTeamPreset, scope.preset_id) if scope is not None else None
         leader = self._leader_slot(preset_slots, preset.leader_slot_id if preset else None)
