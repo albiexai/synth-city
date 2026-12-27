@@ -34,6 +34,7 @@ type Call = { method: string; path: string; body?: unknown }
 function show(over: Partial<World> = {}, handler: (call: Call) => Response | Promise<Response> | undefined = () => undefined) {
   const world: World = { rows: [session()], links: [], setUp: true, ...over }
   const calls: Call[] = []
+  let held: Promise<Response> | undefined  // the next answer about the links
   vi.stubGlobal('fetch', vi.fn(async (resource: string, options?: RequestInit) => {
     const path = new URL(resource, 'http://localhost').pathname.replace('/api/v1/', '')
     const call: Call = { method: options?.method ?? 'GET', path, ...(typeof options?.body === 'string' ? { body: JSON.parse(options.body) } : {}) }
@@ -41,7 +42,7 @@ function show(over: Partial<World> = {}, handler: (call: Call) => Response | Pro
     const answer = handler(call)
     if (answer) return answer
     if (path === 'supervisor-sessions') return Response.json(world.rows)
-    if (path === 'conversation/links') return Response.json(world.links)
+    if (path === 'conversation/links') { const answer = held ?? Response.json(world.links); held = undefined; return answer }
     if (path === 'conversation/channels') return Response.json([{ channel: 'slack', set_up: world.setUp, connected: world.setUp }])
     if (path === 'conversation/link-codes') return Response.json({ code: CODE, expires_at: new Date(Date.now() + 600_000).toISOString() }, { status: 201 })
     if (path === 'agent-teams/presets') return Response.json({ presets: [{ id: 7, name: 'Core team' }] })
@@ -52,8 +53,13 @@ function show(over: Partial<World> = {}, handler: (call: Call) => Response | Pro
   }))
   const actor = userEvent.setup({ advanceTimers: (ms) => { if (vi.isFakeTimers()) vi.advanceTimersByTime(ms) } })
   render(<MemoryRouter><SupervisorPage /></MemoryRouter>)
-  return { world, actor, writes: () => calls.filter((call) => call.method !== 'GET') }
+  const holdLinks = () => { let release!: (answer: Response) => void; held = new Promise((done) => { release = done }); return release }
+  return { world, actor, holdLinks, writes: () => calls.filter((call) => call.method !== 'GET') }
 }
+const twoSupervisors = ({ path, body }: Call) => path === 'conversation/link-codes' && !(body as { actor_id?: number }).actor_id
+  ? Response.json({ detail: { code: 'conversation_choose_supervisor', supervisors: [
+    { actor_id: 9, teams: [{ id: 7, name: 'Core team' }] }, { actor_id: 12, teams: [{ id: 8, name: 'Docs' }, { id: 11, name: 'Web' }] },
+  ] } }, { status: 409 }) : undefined
 const card = () => screen.findByRole('region', { name: 'Supervisor status: Your Supervisor' })
 const section = () => screen.findByRole('region', { name: 'Chat' })
 async function openDialog(actor: ReturnType<typeof userEvent.setup>) {
@@ -82,11 +88,7 @@ it('shows the watch warning before the code', async () => {
 })
 
 it('asks which Supervisor only when there are two', async () => {
-  const choose = { code: 'conversation_choose_supervisor', supervisors: [
-    { actor_id: 9, teams: [{ id: 7, name: 'Core team' }] }, { actor_id: 12, teams: [{ id: 8, name: 'Docs' }, { id: 11, name: 'Web' }] },
-  ] }
-  const { actor, writes } = show({ rows: [session({ chat_ready: false })] }, ({ path, body }) =>
-    path === 'conversation/link-codes' && !(body as { actor_id?: number }).actor_id ? Response.json({ detail: choose }, { status: 409 }) : undefined)
+  const { actor, writes } = show({ rows: [session({ chat_ready: false })] }, twoSupervisors)
   const dialog = await openDialog(actor)
   expect(within(dialog).queryByLabelText('Supervisor')).toBeNull()
   expect(dialog).toHaveTextContent(FRESH)
@@ -137,12 +139,9 @@ it('keeps the code out of storage and the address', async () => {
 })
 
 it('asks for no code after the dialog was closed', async () => {
-  let release: (response: Response) => void = () => undefined
-  let hold = false
-  const { actor, writes } = show({}, ({ path }) => hold && path === 'conversation/links'
-    ? new Promise<Response>((done) => { release = done }) : undefined)
+  const { actor, writes, holdLinks } = show()
   const dialog = await openDialog(actor)
-  hold = true
+  const release = holdLinks()
   await askForCode(actor, dialog)
   await actor.keyboard('{Escape}')
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
@@ -150,21 +149,37 @@ it('asks for no code after the dialog was closed', async () => {
   expect(writes()).toEqual([])
 })
 
-it('says when the new chat is linked, and not for an older one', async () => {
+it.each([1, 2])('says when the new chat is linked, and not for another one (%i Supervisors)', async (supervisors) => {
   vi.useFakeTimers({ shouldAdvanceTime: true })
-  const { actor, world } = show({ links: [link()] })
+  const { actor, world, holdLinks } = show({ links: [link()] }, supervisors === 2 ? twoSupervisors : undefined)
   const dialog = await openDialog(actor)
+  const linkThenCheck = async (id: number, actor_id: number) => {
+    world.links = [...world.links, link({ id, actor_id, receives_unprompted: false })]
+    await act(() => vi.advanceTimersByTimeAsync(3_100))
+  }
   await askForCode(actor, dialog)
-  await within(dialog).findByText(CODE)
+  if (supervisors === 2) {
+    await actor.selectOptions(await within(dialog).findByLabelText('Supervisor'), 'Serves Docs, Web')
+    await linkThenCheck(33, 12)  // also for the chosen one, but from before its code
+    await askForCode(actor, dialog)
+    await within(dialog).findByText(CODE)
+    await linkThenCheck(34, 9)
+    // The code expires, and the choice changes while a check for the old choice is still on its way.
+    await act(() => vi.advanceTimersByTimeAsync(600_000))
+    const release = holdLinks()
+    await linkThenCheck(35, 12)
+    await actor.selectOptions(within(dialog).getByLabelText('Supervisor'), 'Serves Core team')
+    await act(async () => { release(Response.json(world.links)) })
+    await askForCode(actor, dialog)
+  }
   await act(() => vi.advanceTimersByTimeAsync(3_100))
   expect(within(dialog).getByText(CODE)).toBeInTheDocument()
 
-  world.links = [link(), link({ id: 32, receives_unprompted: false })]
-  await act(() => vi.advanceTimersByTimeAsync(3_100))
+  await linkThenCheck(36, 9)
   expect(await within(dialog).findByText('Your Slack chat is linked.')).toBeInTheDocument()
   expect(within(dialog).queryByText(CODE)).toBeNull()
   await actor.click(within(dialog).getByRole('button', { name: 'Done' }))
-  await waitFor(async () => expect(within(await section()).getAllByRole('button', { name: 'Remove' })).toHaveLength(2))
+  await waitFor(async () => expect(within(await section()).getAllByRole('button', { name: 'Remove' })).toHaveLength(world.links.length))
 })
 
 it('remove asks first', async () => {
