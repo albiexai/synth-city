@@ -100,15 +100,11 @@ async def test_guide_and_charter_have_the_same_list():
 
 
 async def test_limits_table_covers_every_mode_and_harness():
-    web = ROOT / "frontend/src"
-    words = (web / "features/supervisor/types.ts").read_text()
-    labels = dict(re.findall(r"^  (\w+): \{\s*label: '([^']+)'", words, re.MULTILINE))
-    names = dict(re.findall(r"'([\w-]+)': '([^']+)'", re.search("PROVIDER_LABELS.*", words)[0]))
-    # The table is read at the place that the web page links to.
-    link = re.search(r"supervisorLimits: '/(guide/[\w-]+)#([\w-]+)'", (web / "lib/constants.ts").read_text())
-    page = (ROOT / f"docs/{link[1]}.md").read_text()
-    heading = link[2].replace("-", " ")
-    section = re.split(f"^## {heading}$", page, flags=re.MULTILINE | re.IGNORECASE)[1].split("\n## ")[0]
+    labels = {"unattended": "Work without asking", "ask": "Ask in the terminal", "full_access": "Full access"}
+    names = {"claude-code": "Claude Code", "codex-cli": "Codex CLI"}
+    # frontend/tests/docs-links.test.ts checks that the web page's link finds this heading.
+    guide = (ROOT / "docs/guide/supervisor-guide.md").read_text()
+    section = guide.split("\n## Permission limits\n", 1)[1].split("\n## ")[0]
     header, _, *rows = [[cell.strip() for cell in line.strip("|").split("|")]
                         for line in section.splitlines() if line.startswith("|")]
     columns = set(header[1:])

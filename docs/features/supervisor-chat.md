@@ -86,7 +86,7 @@ A Supervisor can still quote you in Mail or on GitHub. Its charter tells it not 
 
 ## Links
 
-A link connects one chat to one Supervisor. It does not expire, and **signing out everywhere does not remove it**. Remove it on the Supervisor page. An admin can remove it too. To remove the user removes their links. See [remove a chat](/guide/connect-slack#remove-a-chat), also for a lost phone.
+A link connects one chat to one Supervisor. It does not expire, and **signing out everywhere does not remove it**. Remove it on the Supervisor page. An admin can remove it too. When an admin removes a user, that user's links end too. See [remove a chat](/guide/connect-slack#remove-a-chat), also for a lost phone.
 
 ## Known limits
 
