@@ -3,7 +3,7 @@ import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
 import { AS_ADMIN } from '../support/person'
 import { expectKeyboardReachable } from '../support/keyboard'
-import { submitKeyOnSignIn } from '../support/director-key'
+import { REFUSED_KEY_READS, submitKeyOnSignIn } from '../support/director-key'
 
 // #541 (merged, PR #658): the new-session dialog has no token field and needs
 // no typed path. A member cannot open it, and a refused key reaches no control
@@ -72,10 +72,10 @@ test.describe('nobody', () => {
   test.use({ person: 'nobody' })
 
   test('@active with a refused key reaches no new-session control and starts no session', async ({ page, guard }) => {
-    guard.expectStatus('GET', /\/api\/v1\/auth\/me/, 401)
+    guard.expectStatus('GET', REFUSED_KEY_READS, 401)
     const spawns = spawnRequests(page)
     const before = await sessionCount(page)
-    await page.goto('/agent-bridge')
+    await page.goto('/sign-in?returnTo=%2Fagent-bridge')
     await submitKeyOnSignIn(page, WRONG_KEY)
     await expect(page.getByText('That key was rejected. Check it and try again.')).toBeVisible()
     await expect(page.getByRole('button', { name: 'New session' })).toHaveCount(0)
