@@ -10,6 +10,7 @@ import 'read_scaffold.dart';
 import 'relative_time.dart';
 import 'supervisor_actions.dart';
 import 'supervisor_card.dart';
+import 'supervisor_launch.dart';
 import 'supervisor_screen.dart';
 import 'terminal_screen.dart';
 import 'visible_refresh.dart';
@@ -156,6 +157,14 @@ class TeamsScreen extends StatelessWidget {
                           onChanged: refresh,
                           onSignInRequired: onSignInRequired,
                         ),
+                      ),
+                      SupervisorLaunchButton(
+                        client: client,
+                        origin: origin,
+                        teamId: team.id,
+                        session: value.session.session,
+                        onChanged: refresh,
+                        onSignInRequired: onSignInRequired,
                       ),
                     ],
                   ),
