@@ -11,7 +11,7 @@ from app.services.conversation.outbound import enqueue, lock_transaction
 from app.services.supervisor_sessions.chat_screen import MIN_WIDTH
 
 _WAITS = " Your message waits until {time}."
-_CANCELLED = "You changed the message before it was delivered, so it was cancelled."
+_CANCELLED = "You {did} the message before it was delivered, so it was cancelled."
 
 
 def _minutes(limit) -> int:
@@ -51,8 +51,8 @@ _TEXTS = {
     "confirmation_expired": (
         f"You said yes, but your Supervisor did not act on it in {_minutes(limits.CLAIM_DEADLINE)} minutes. "
         "The confirmation has ended. It must ask you again."),
-    "edited": _CANCELLED,
-    "deleted": _CANCELLED,
+    "edited": _CANCELLED.format(did="changed"),
+    "deleted": _CANCELLED.format(did="deleted"),
     "not_text": "Only typed text works in this version. Nothing was delivered.",
     "too_long": (
         f"Your message is longer than {limits.MESSAGE_MAX_CHARS:,} characters, so it was not delivered. "
