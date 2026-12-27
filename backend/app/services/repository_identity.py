@@ -6,6 +6,8 @@ of either repository, so they never prove anything. They can only make a depende
 """
 from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -71,6 +73,21 @@ async def aliases(db: AsyncSession, repository: str, repository_id: int | None) 
     else:
         names.add(name)
     return Aliases(frozenset(names), frozenset(unresolved))
+
+
+async def current_names(db: AsyncSession, watched: Collection[str]) -> dict[str, str]:
+    """The other names of the watched repositories, each with the name that is watched. All names are in lower case.
+
+    Only GitHub's number joins two names. A watched name stands for itself. If two watched names have one number,
+    nobody can say to which of them an earlier name belongs, so it is not in the result.
+    """
+    numbers = {name: row.repository_id for name, row in (await known_names(db)).items()
+               if row.repository_id is not None and not row.conflict}
+    holders = defaultdict(list)
+    for name in set(watched) & numbers.keys():
+        holders[numbers[name]].append(name)
+    return {name: holders[number][0] for name, number in numbers.items()
+            if name not in watched and len(holders[number]) == 1}
 
 
 async def has_unresolved_record(db: AsyncSession, found: Aliases, issue_number: int) -> bool:
