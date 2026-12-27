@@ -185,7 +185,7 @@ External orchestrators should launch same-repo multi-agent workflows through Age
 - `Planner`: creates or revises the plan
 - `Reviewer`: reviews the plan and replies with feedback
 
-After launch, discover participants with `/external/agent-mail/members` and route by the returned slot participant ids. Do not rely on manually started same-repo sessions for role-based routing; without Agent Team slot context they can appear as a single repo-level participant.
+After launch, discover participants with `/external/agent-mail/members` and route by the returned slot participant ids. Do not rely on manually started same-repo sessions for role-based routing: they cannot register for Agent Mail, and they can appear as a single repo-level participant.
 
 If `wake_state` is `wakeable`, Synth City can nudge the visible `tmux` session when mail arrives. If it is `delivered_waiting`, the message is stored but the recipient must poll or reach a hook boundary.
 

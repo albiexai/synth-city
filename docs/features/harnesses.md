@@ -15,7 +15,7 @@
 | **Antigravity CLI** | `antigravity-cli` | `agy` | None | **Set up / Remove** on harness page | Team launch blocked | Not tried |
 | **oh-my-pi (`omp`)** | `omp-cli` | `omp` | None | Automatic on isolated stub launch (readiness check on harness page) | Isolated loopback-stub trials only | Registers in its team slot; trial only |
 
-The **v4.7 trial** column is for a team agent with nobody signed in to the web UI. See the [upgrade trial report](https://github.com/albiexai/synth-city/blob/master/docs/superpowers/specs/2026-12-v47-upgrade-trial.md).
+The **v4.7 trial** column is for a team agent with nobody signed in to the web UI. See the [upgrade trial report](https://github.com/albiexai/synth-city/blob/master/docs/superpowers/specs/2026-12-v47-upgrade-trial.md) and, for registration, the [agent trial record](https://github.com/albiexai/synth-city/blob/master/scripts/spikes/agents-without-user/README.md).
 
 Binary status, reported integration capabilities, configured harness and observed bound session are different observations. An installed binary does not prove credential readiness or that an agent is bound to a team. A positive capability flag does not create a page or authorize a write.
 

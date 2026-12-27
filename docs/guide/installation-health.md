@@ -189,9 +189,9 @@ Open **Settings in force** (`/installation?tab=settings`) to inspect what the ru
   - `unreadable` — shows `backend/.env could not be read, so the source of each value and the changes waiting for a restart are not shown.`; non-environment rows report source `unknown` and no restart changes are claimed.
   - `invalid` — shows `backend/.env has values the controller would refuse: <field names>. A restart would fail until they are fixed, so no restart changes are shown. The values are not shown here.` Invalid values are never displayed.
 
-## `/health`, findings, and activation readiness
+## `/api/v1/health`, findings, and activation readiness
 
-### When installation checks affect `/health`
+### When installation checks affect `/api/v1/health`
 
 Installation checks contribute to health **only when both conditions hold**:
 

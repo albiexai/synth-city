@@ -22,7 +22,7 @@ Existing authenticated agents keep their current session credentials.
 A session with a Team slot must have its current live pane binding.
 Restart an older agent integration if it has no authenticated session credential.
 Registration verifies the local process binding before it grants a Team slot identity.
-Generic registration can create an unbound session. It grants no Team slot authority.
+Only an agent that belongs to a team can register for Agent Mail. The registration names its team, and the controller checks the agent's `tmux` pane (`409 bind_unverifiable` or `bind_pending`). See [Security model](/guide/security#authentication-regimes).
 No database deletion or schema reset is required.
 
 Content hooks require a member capability credential before they return Mail context.
@@ -102,7 +102,7 @@ Synth City uses one visible wake path:
 
 Wake participation is controlled per session. Manually registered sessions start opted out, so they are not woken unless an operator explicitly enables participation. The operator-only Agent Mail API requires a reason for each change and accepts only the wake-enabled flag and reason; it cannot change member, team, or slot assignment. Enabling is accepted only when a fresh authenticated MCP session is bound to exactly one matching observed pane. Participation changes appear in the operator-only wake audit, which records the reason and result without storing credentials or message content.
 
-Non-tmux sessions can still receive and send Agent Mail through MCP, but Synth City cannot wake their visible terminal session. Messages for those sessions remain delivered and unread until the agent calls `synth_city_check_inbox` or reaches a provider hook boundary. Agents should call `synth_city_check_inbox` before major work and after finishing a task.
+When Synth City cannot wake a session, its messages remain delivered and unread until the agent calls `synth_city_check_inbox` or reaches a provider hook boundary. Agents should call `synth_city_check_inbox` before major work and after finishing a task.
 
 ## External Local Callers
 
@@ -115,7 +115,7 @@ See [External Agent Orchestration](./external-agent-orchestration.md) for token 
 1. Open **Harnesses** (`/harnesses`) in Synth City and select each harness you plan to use.
 2. Select **Set up** to install Agent Mail for Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI 2+, Muse Code, or Antigravity CLI (note: Antigravity team launch remains blocked after setup). For Pi and isolated `oh-my-pi`, check that the harness page reports extension readiness — Synth City loads their extension automatically at launch.
 3. Restart or resume the affected agent sessions so their MCP configuration is loaded.
-4. Have each agent call `synth_city_whoami` once from its repository.
+4. Launch the agents from their team, and have each one call `synth_city_whoami` once.
 5. Ask agents to call `synth_city_check_inbox` before starting major work and after finishing a task.
 
 Without this setup, the **Harnesses** page still shows install status, but agents cannot exchange Agent Mail messages.
@@ -123,7 +123,7 @@ Without this setup, the **Harnesses** page still shows install status, but agent
 ## Current Limits
 
 - Visibility is machine-global. Every local participant is visible to every other participant.
-- Sessions without Agent Team slot context use one repo-level participant. Agent Team slots can create multiple distinct participants in the same repo, such as planner/reviewer and implementer.
+- Only an agent in a team slot can register. A `tmux` agent that you start by hand can appear as one repo-level participant, but it cannot use Agent Mail. Agent Team slots can create multiple distinct participants in the same repo, such as planner/reviewer and implementer.
 - External Agent Mail calls use local actor bearer tokens. Token creation is loopback-only and follows Synth City's local trust model.
 - External callers should only use the API from the same trusted machine until a broader Synth City auth model exists.
 - Agent Mail is coordination state, not source control. Handoffs should still reference files, branches, issues, or commits when durable provenance matters.
