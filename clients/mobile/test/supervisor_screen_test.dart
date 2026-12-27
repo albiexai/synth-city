@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/supervisor_card.dart';
+import 'package:synth_mobile/supervisor_keys.dart';
 import 'package:synth_mobile/supervisor_screen.dart';
 import 'package:synth_mobile/terminal_screen.dart';
 import 'package:xterm2/xterm.dart' as xterm;
@@ -51,6 +52,8 @@ Future<_Feeds> _watch(
   WidgetTester tester, {
   VoidCallback? signIn,
   Brightness mode = Brightness.light,
+  _Feeds? feeds,
+  TerminalDesk? desk,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(390, 844);
@@ -58,20 +61,22 @@ Future<_Feeds> _watch(
   final messenger = tester.binding.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(_privacy, (_) async => true);
   addTearDown(() => messenger.setMockMethodCallHandler(_privacy, null));
-  final feeds = _Feeds();
+  final watched = feeds ?? _Feeds();
   await tester.pumpWidget(
     MaterialApp(
       debugShowCheckedModeBanner: false,
       theme: blueHourTheme(mode),
       home: TerminalScreen(
         memberName: 'Supervisor',
-        connect: () => keepWatching(feeds.call),
+        connect: () =>
+            keepWatching(watched.call, desk is SupervisorDesk ? desk : null),
+        desk: desk,
         onSignInRequired: signIn ?? () => fail('Unexpected sign-in request.'),
       ),
     ),
   );
   await tester.pumpAndSettle();
-  return feeds;
+  return watched;
 }
 
 Future<void> _send(
@@ -351,6 +356,9 @@ void main() {
     expect(waiting.open, hasLength(1));
   });
 
+  _controlTests();
+  _typingTests();
+
   for (final mode in Brightness.values) {
     for (final scale in [1.0, 2.0]) {
       testWidgets('watch screen golden, ${scale}x text in ${mode.name}', (
@@ -414,4 +422,431 @@ void main() {
   }
 }
 
-void _unused(int id) {}
+void _unused(SupervisorSession session) {}
+
+/// The controls alone. Returns what they send.
+Future<List<List<int>>> _controls(WidgetTester tester) async {
+  final sent = <List<int>>[];
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: SupervisorControls(
+          onSend: (bytes) {
+            sent.add(bytes);
+            return true;
+          },
+        ),
+      ),
+    ),
+  );
+  return sent;
+}
+
+final class _Desk extends TerminalDesk {
+  @override
+  bool typing = false;
+
+  void grant() {
+    typing = true;
+    notifyListeners();
+  }
+
+  @override
+  Widget? controls({required bool fullscreen}) =>
+      SupervisorControls(onSend: typing ? (_) => true : null);
+}
+
+final _field = find.byType(TextField);
+Future<void> _tap(WidgetTester tester, Finder target) async {
+  await tester.ensureVisible(target);
+  await tester.pump();
+  await tester.tap(target);
+  await tester.pump();
+  await tester.pump();
+}
+
+void _controlTests() {
+  testWidgets('sends text without control characters, and each key', (
+    tester,
+  ) async {
+    final sent = await _controls(tester);
+    await _tap(tester, find.byTooltip('Send text'));
+    expect(sent, isEmpty);
+
+    await tester.enterText(_field, 'ls\t-a');
+    await _tap(tester, find.byTooltip('Send text'));
+    expect(sent, [typedBytes('ls-a')]);
+    expect(tester.widget<TextField>(_field).controller!.text, isEmpty);
+
+    await tester.enterText(_field, 'pwd');
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pump();
+    for (final key in SupervisorKey.values.reversed) {
+      await _tap(tester, find.text(key.label));
+    }
+    expect(sent.skip(1), [
+      typedBytes('pwd'),
+      for (final key in SupervisorKey.values.reversed) key.bytes,
+    ]);
+  });
+
+  testWidgets('the text field learns and keeps nothing', (tester) async {
+    await _controls(tester);
+
+    final field = tester.widget<TextField>(_field);
+    expect(field.autocorrect, isFalse);
+    expect(field.enableSuggestions, isFalse);
+    expect(field.enableIMEPersonalizedLearning, isFalse);
+    expect(field.restorationId, isNull);
+  });
+
+  testWidgets('waits after Esc before the next send', (tester) async {
+    final sent = await _controls(tester);
+
+    await _tap(tester, find.text('Esc'));
+    await tester.enterText(_field, 'q');
+    await _tap(tester, find.text('Enter'));
+    await _tap(tester, find.byTooltip('Send text'));
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    expect(sent, [SupervisorKey.escape.bytes]);
+    await tester.pump(const Duration(milliseconds: 150));
+    await _tap(tester, find.text('Enter'));
+    expect(sent.last, SupervisorKey.enter.bytes);
+    // Controls that go away during the wait leave no timer behind.
+    await _tap(tester, find.text('Esc'));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the screen shows what its desk offers', (tester) async {
+    final desk = _Desk();
+    final feeds = await _watch(tester, desk: desk);
+    await _send(tester, feeds, [_attached, _output]);
+    expect(find.text('Read-only'), findsOneWidget);
+    expect(_field, findsNothing);
+
+    desk.grant();
+    await tester.pump();
+
+    expect(find.text('Typing'), findsOneWidget);
+    expect(find.text('Read-only'), findsNothing);
+    expect(_field, findsOneWidget);
+  });
+}
+
+/// A watching screen that can type, with a stand-in for the Type connection.
+class _Typing {
+  final watch = _Feeds();
+  final type = _Feeds();
+  final sent = <List<int>>[];
+  final cancelledWatches = <int>[];
+  bool accepts = true;
+  int signIns = 0;
+  late final desk = SupervisorDesk(() {
+    cancelledWatches.add(watch.cancelled);
+    return (
+      events: type.call(),
+      send: (bytes) {
+        sent.add(bytes);
+        return accepts;
+      },
+    );
+  }, signInAgain: () => signIns++);
+
+  Future<void> open(
+    WidgetTester tester, {
+    Brightness mode = Brightness.light,
+    VoidCallback? signIn,
+  }) async {
+    await _watch(tester, feeds: watch, desk: desk, mode: mode, signIn: signIn);
+    await _send(tester, watch, [_attached, _output]);
+  }
+
+  Future<void> start(WidgetTester tester) async {
+    await tester.tap(find.text('Type'));
+    await tester.pump();
+    await _send(tester, type, [_attached, _output]);
+  }
+
+  Future<void> grant(WidgetTester tester) async {
+    await start(tester);
+    await _send(tester, type, [const SupervisorGranted()]);
+  }
+}
+
+void _typingTests() {
+  testWidgets('type closes the watch first and asks for the pane', (
+    tester,
+  ) async {
+    final screen = _Typing();
+    await screen.open(tester);
+    expect(find.text('Read-only'), findsOneWidget);
+
+    await screen.start(tester);
+
+    expect(screen.cancelledWatches, [1]);
+    expect(find.text('Asking for the pane.'), findsOneWidget);
+    expect(_field, findsNothing);
+    expect(find.text('Esc'), findsNothing);
+
+    await _send(tester, screen.type, [const SupervisorGranted()]);
+    expect(find.text('Typing'), findsOneWidget);
+    await _tap(tester, find.text('Enter'));
+    expect(screen.sent, [SupervisorKey.enter.bytes]);
+  });
+
+  testWidgets('a notice about output keeps the unsent text', (tester) async {
+    final screen = _Typing();
+    await screen.open(tester);
+    await screen.grant(tester);
+    await tester.enterText(_field, 'half a line');
+
+    await _send(tester, screen.type, [_pipeClosed]);
+
+    expect(find.text(_unavailable), findsOneWidget);
+    expect(tester.widget<TextField>(_field).controller!.text, 'half a line');
+  });
+
+  for (final (name, event, message) in [
+    (
+      'writer lost returns to watch and drops input',
+      const SupervisorNotice(SupervisorNoticeKind.writerLost),
+      'Someone else took over typing.',
+    ),
+    (
+      'a busy writer is named',
+      const SupervisorNotice(
+        SupervisorNoticeKind.writerBusy,
+        detail: 'a paste',
+      ),
+      'The pane is in use by a paste.',
+    ),
+    (
+      'a refused grant returns to watch',
+      const SupervisorNotice(SupervisorNoticeKind.mode),
+      'Typing was not allowed.',
+    ),
+    (
+      'a lost typing connection returns to watch',
+      _dropped,
+      'The typing connection was lost.',
+    ),
+  ]) {
+    testWidgets(name, (tester) async {
+      final screen = _Typing();
+      await screen.open(tester);
+      await screen.grant(tester);
+      await tester.enterText(_field, 'not sent');
+
+      await _send(tester, screen.type, [event]);
+
+      expect(find.text('$message Unsent text was dropped.'), findsOneWidget);
+      expect(_field, findsNothing);
+      expect(find.text('Read-only'), findsOneWidget);
+      expect(screen.type.cancelled, 1);
+      expect(screen.watch.open, hasLength(2));
+      await _send(tester, screen.watch, [_attached, _output]);
+      await screen.grant(tester);
+      expect(tester.widget<TextField>(_field).controller!.text, isEmpty);
+      expect(screen.sent, isEmpty);
+    });
+  }
+
+  testWidgets('stop typing returns to watch', (tester) async {
+    final screen = _Typing();
+    await screen.open(tester);
+    await screen.grant(tester);
+
+    await _tap(tester, find.text('Stop typing'));
+
+    expect(screen.type.cancelled, 1);
+    expect(screen.watch.open, hasLength(2));
+    expect(
+      find.text('Typing stopped. Unsent text was dropped.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('says when input was not delivered', (tester) async {
+    final screen = _Typing();
+    await screen.open(tester);
+    await screen.grant(tester);
+
+    for (final (kind, message) in [
+      (
+        SupervisorNoticeKind.paneBusy,
+        'The pane is in copy mode. That input was not delivered.',
+      ),
+      (
+        SupervisorNoticeKind.inputLimited,
+        'Too much input. Some of it was not delivered.',
+      ),
+    ]) {
+      await _send(tester, screen.type, [SupervisorNotice(kind)]);
+      expect(find.text(message), findsOneWidget);
+      expect(_field, findsOneWidget);
+    }
+
+    screen.accepts = false;
+    await _tap(tester, find.text('Enter'));
+    expect(find.text('Not sent. The input was dropped.'), findsOneWidget);
+  });
+
+  testWidgets('an end of access stops typing for good', (tester) async {
+    final screen = _Typing();
+    await screen.open(tester);
+    await screen.grant(tester);
+
+    await _send(tester, screen.type, [
+      const SupervisorEnded(4401, 'access_ended'),
+    ]);
+
+    expect(find.text('Your access to this terminal ended.'), findsOneWidget);
+    expect(_field, findsNothing);
+    expect(find.text('Read-only'), findsOneWidget);
+    expect(screen.watch.open, hasLength(1));
+  });
+
+  testWidgets('a typing ticket without a sign-in asks for one', (tester) async {
+    var asked = 0;
+    final screen = _Typing();
+    await screen.open(tester, signIn: () => asked++);
+    await screen.start(tester);
+
+    screen.type.fail(const SignInRequired());
+    await tester.pump();
+    await tester.pump();
+
+    expect(asked, 1);
+    expect(screen.watch.open, hasLength(1));
+  });
+
+  testWidgets('full screen hides Type until the controls are shown', (
+    tester,
+  ) async {
+    const display = MethodChannel('synth_mobile/terminal_display');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(display, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(display, null));
+    final screen = _Typing();
+    await screen.open(tester);
+
+    tester.view.physicalSize = const Size(844, 390);
+    await tester.pumpAndSettle();
+    expect(find.text('Type'), findsNothing);
+
+    await tester.tapAt(tester.getCenter(_view));
+    await tester.pumpAndSettle();
+    expect(find.text('Type'), findsOneWidget);
+  });
+
+  testWidgets('the controls fit above the phone keyboard', (tester) async {
+    const display = MethodChannel('synth_mobile/terminal_display');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(display, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(display, null));
+    final screen = _Typing();
+    await screen.open(tester);
+    await screen.grant(tester);
+
+    // An overflow fails the test by itself.
+    tester.view.physicalSize = const Size(844, 390);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 220);
+    await tester.pumpAndSettle();
+
+    expect(tester.getRect(_field).bottom, lessThanOrEqualTo(390 - 220));
+  });
+
+  testWidgets('background releases the reservation', (tester) async {
+    final screen = _Typing();
+    await screen.open(tester);
+    await screen.grant(tester);
+    await tester.enterText(_field, 'not sent');
+    await _send(tester, screen.type, [
+      const SupervisorNotice(SupervisorNoticeKind.paneBusy),
+    ]);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(screen.type.cancelled, 1);
+    expect(_field, findsNothing);
+    expect(find.text('Type'), findsNothing);
+    expect(find.text('Typing'), findsNothing);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await _tap(tester, find.text('Reconnect'));
+    await _send(tester, screen.watch, [_attached, _output]);
+    expect(find.text('Read-only'), findsOneWidget);
+    expect(find.textContaining('copy mode'), findsNothing);
+    expect(screen.type.open, hasLength(1));
+    await screen.grant(tester);
+    expect(tester.widget<TextField>(_field).controller!.text, isEmpty);
+  });
+
+  testWidgets('a typing connection that the app ends stops the screen', (
+    tester,
+  ) async {
+    final screen = _Typing();
+    await screen.open(tester);
+    await screen.grant(tester);
+
+    unawaited(screen.type.open.last.close());
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('The watch stopped.'), findsOneWidget);
+    expect(_field, findsNothing);
+  });
+
+  testWidgets('a refused ticket offers a new sign-in', (tester) async {
+    final screen = _Typing();
+    await screen.open(tester);
+    await screen.start(tester);
+
+    screen.type.fail(const ReadForbidden('supervisor_control_required'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Type'), findsNothing);
+    await _send(tester, screen.watch, [_attached, _output]);
+    await _tap(tester, find.text('Sign in again to control it'));
+    expect(screen.signIns, 1);
+  });
+
+  test('offers typing only to an owner whose session allows control', () {
+    TypingLink open() => throw StateError('not opened');
+    PhoneControl control(bool? allowed) => PhoneControl(
+      allowed: allowed,
+      signInAgain: () {},
+      child: const SizedBox(),
+    );
+    const owner = SupervisorRole.type;
+
+    expect(deskFor(control(true), owner, open), isNotNull);
+    expect(deskFor(control(true), SupervisorRole.watch, open), isNull);
+    expect(deskFor(control(false), owner, open), isNull);
+    expect(deskFor(control(null), owner, open), isNull);
+    expect(deskFor(null, owner, open), isNull);
+  });
+
+  for (final mode in Brightness.values) {
+    for (final scale in [1.0, 2.0]) {
+      testWidgets('typing golden, ${scale}x text in ${mode.name}', (
+        tester,
+      ) async {
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final screen = _Typing();
+        await screen.open(tester, mode: mode);
+        await screen.grant(tester);
+        await tester.pumpAndSettle();
+
+        final suffix = scale == 1.0 ? '' : '_200pct';
+        await expectLater(
+          find.byType(MaterialApp),
+          matchesGoldenFile('goldens/typing_${mode.name}$suffix.png'),
+        );
+      });
+    }
+  }
+}
