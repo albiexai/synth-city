@@ -1,17 +1,13 @@
 import { withFailedRequest } from '../settings/support'
-import { DIRECTOR_KEY } from '../support/director-key'
 import { expect, test } from '../support/guard'
+import { AS_ADMIN } from '../support/person'
 import { atDesktopAndPhone } from './support'
 
 test('@active discovers and tracks a seeded folder after a failed search', async ({ page, guard }) => {
   const discover = /\/api\/v1\/projects\/discover$/
   const failure = 'Could not discover the release folder'
   const name = 'release-playbook'
-  const headers = { 'X-Synth-City-Operator-Token': DIRECTOR_KEY }
   guard.expectStatus('POST', discover, 500)
-  await page.addInitScript(key => {
-    sessionStorage.setItem('albiex-synth-city.agent-teams.operator-token', key)
-  }, DIRECTOR_KEY)
 
   await atDesktopAndPhone(page, async () => {
     await page.goto('/projects')
@@ -63,7 +59,7 @@ test('@active discovers and tracks a seeded folder after a failed search', async
       await page.reload()
       await expect(saved).toBeVisible()
     } finally {
-      const removed = await page.request.delete(`/api/v1/projects/${id}`, { headers })
+      const removed = await page.request.delete(`/api/v1/projects/${id}`, AS_ADMIN)
       expect(removed.ok()).toBe(true)
     }
   })
