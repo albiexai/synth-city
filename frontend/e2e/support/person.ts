@@ -14,6 +14,7 @@ const ENTRIES = {
   member: ['synthCityUserSession', SESSIONS.member],
   key: ['albiex-synth-city.agent-teams.operator-token', DIRECTOR_KEY],
 }
+export const AS_ADMIN = { headers: { 'x-synth-city-user-session': SESSIONS.admin } }
 
 /**
  * Store the person's credential before the first page load of each tab, on the instance's own origin only. A later load
