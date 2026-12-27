@@ -65,6 +65,8 @@ Stream<TerminalWatchEvent> keepWatching(
         switch (event) {
           case SupervisorAttached():
             out.add(const TerminalConnected());
+          case SupervisorGranted():
+            break; // A watch never asks for the pane.
           case SupervisorStayedUp():
             failures = 0;
           case SupervisorOutput(:final text):

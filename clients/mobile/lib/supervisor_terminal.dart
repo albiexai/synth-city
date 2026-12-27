@@ -11,6 +11,11 @@ final class SupervisorAttached extends SupervisorTerminalEvent {
   const SupervisorAttached();
 }
 
+/// The controller gave this Type connection the pane. Input can go.
+final class SupervisorGranted extends SupervisorTerminalEvent {
+  const SupervisorGranted();
+}
+
 /// A frame arrived a full silent period after the attach. This comes once.
 final class SupervisorStayedUp extends SupervisorTerminalEvent {
   const SupervisorStayedUp();
@@ -58,9 +63,29 @@ const _supervisorNotices = {
   'output_available': SupervisorNoticeKind.outputAvailable,
 };
 
-/// One watch connection with one owner. It has no way to send input.
-final class _SupervisorWatch {
-  _SupervisorWatch(this.client, this.origin, this.id, this.silence) {
+/// One connection that types. It gives the pane back when its owner stops it,
+/// on sign-out, on a change of factory and when the app leaves the front.
+final class SupervisorTyping {
+  SupervisorTyping._(this._link);
+  final _SupervisorConnection _link;
+
+  Stream<SupervisorTerminalEvent> get events => _link.events.stream;
+
+  /// False when the input was dropped: the pane is not, or no longer, ours.
+  bool send(List<int> bytes) => _link.send(bytes);
+
+  void release() => _link.stop();
+}
+
+/// One terminal connection with one owner. A watch has no way to send input.
+final class _SupervisorConnection with WidgetsBindingObserver {
+  _SupervisorConnection(
+    this.client,
+    this.origin,
+    this.id,
+    this.purpose,
+    this.silence,
+  ) {
     events.onListen = _run;
     events.onCancel = stop;
   }
@@ -68,6 +93,8 @@ final class _SupervisorWatch {
   final FactoryClient client;
   final Uri origin;
   final int id;
+  final SupervisorPurpose purpose;
+  bool _granted = false;
 
   /// The controller sends a ping every 20 seconds. A connection with no frame
   /// for this long is dead. One with a frame this late has stayed up.
@@ -83,12 +110,15 @@ final class _SupervisorWatch {
   Future<void> _run() async {
     try {
       final base = FactoryClient.parseOrigin(origin.toString());
+      // Released before anything listened.
+      if (_stopped) return;
       client._supervisorWatches.add(this);
-      final ticket = await client.supervisorTicket(
-        base,
-        id,
-        purpose: SupervisorPurpose.watch,
-      );
+      if (purpose == SupervisorPurpose.type) {
+        final app = WidgetsBinding.instance..addObserver(this);
+        final state = app.lifecycleState;
+        if (state != null && state != AppLifecycleState.resumed) return;
+      }
+      final ticket = await client.supervisorTicket(base, id, purpose: purpose);
       // The ticket can arrive after its owner left. Drop it.
       if (_stopped) return;
       await _attach(base, ticket.protocol);
@@ -106,7 +136,7 @@ final class _SupervisorWatch {
   Future<void> _attach(Uri base, String protocol) async {
     final uri = base.replace(
       path: '$_supervisorPath/$id/terminal',
-      queryParameters: {'purpose': SupervisorPurpose.watch.name},
+      queryParameters: {'purpose': purpose.name},
     );
     final upgrade = _upgrade = _UpgradeClient(uri);
     final socket =
@@ -134,6 +164,7 @@ final class _SupervisorWatch {
     // then closes. Nothing from such a socket is shown.
     final accepted = socket.protocol == protocol;
     if (accepted) events.add(const SupervisorAttached());
+    if (accepted && purpose == SupervisorPurpose.type) _mode(socket, false);
     final output = const Utf8Decoder(
       allowMalformed: true,
     ).startChunkedConversion(_SupervisorText(events));
@@ -198,16 +229,53 @@ final class _SupervisorWatch {
       }
       final kind = _supervisorNotices[type];
       if (kind == null) return;
+      final typing = purpose == SupervisorPurpose.type;
+      // Only the exact answer grants the pane.
+      if (typing && type == 'mode' && value['readOnly'] == false) {
+        _granted = true;
+        events.add(const SupervisorGranted());
+        return;
+      }
       final detail = value['holder'] ?? value['reason'];
       events.add(
         SupervisorNotice(kind, detail: detail is String ? detail : null),
       );
+      // Refused, busy or lost: a Type connection is of no more use.
+      if (typing &&
+          (type == 'writer_busy' ||
+              type == 'writer_lost' ||
+              type == 'mode' && value['readOnly'] == true)) {
+        stop();
+      }
     }
+  }
+
+  void _mode(WebSocket socket, bool readOnly) =>
+      socket.add('{"type":"mode","readOnly":$readOnly}');
+
+  bool send(List<int> bytes) {
+    final socket = _socket;
+    if (!_granted || socket?.readyState != WebSocket.open) return false;
+    // Binary, so that no typed text is ever read as a control frame.
+    socket!.add(Uint8List.fromList(bytes));
+    return true;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) stop();
   }
 
   void stop() {
     if (_stopped) return;
     _stopped = true;
+    _granted = false;
+    if (purpose == SupervisorPurpose.type) {
+      WidgetsBinding.instance.removeObserver(this);
+      // The controller gives the pane back at once, also before its grant.
+      final socket = _socket;
+      if (socket?.readyState == WebSocket.open) _mode(socket!, true);
+    }
     _quiet?.cancel();
     _upgrade?.close(force: true);
     unawaited(_frames?.cancel());
