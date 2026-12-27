@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { deleteAgentTeamPreset } from '../src/features/agent-teams/api'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { useOperatorTokenFlow } from '../src/features/agent-teams/useOperatorTokenFlow'
-import { ApiHttpError, CredentialConflictError, resetRequestTracking, setSigninEnabled } from '../src/lib/api'
+import { ApiHttpError, CredentialConflictError, resetRequestTracking } from '../src/lib/api'
 import {
   clearUserSession, credentialFor, credentialHeaders, type DirectorCredential, setUserSession, storedCredential,
 } from '../src/lib/authHeaders'
@@ -50,7 +50,6 @@ const sessionHeader = 'x-synth-city-user-session'
 
 beforeEach(() => {
   resetRequestTracking()
-  setSigninEnabled(null)
   clearUserSession()
   clearOperatorToken()
 })
@@ -98,7 +97,6 @@ describe('a Director action through the key flow', () => {
   })
 
   it('signed out with sign-in on: the key prompt opens and only the key is sent', async () => {
-    setSigninEnabled(true)
     fakeFetch([204])
     const outcomes: { credential?: DirectorCredential; error?: unknown }[] = []
     render(<DeleteTeam onResult={(outcome) => outcomes.push(outcome)} />)

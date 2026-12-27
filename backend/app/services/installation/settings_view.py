@@ -89,6 +89,7 @@ DISPLAYABLE_SETTINGS: frozenset[str] = frozenset({
     "mobile_session_idle_minutes",
     "mobile_session_max_hours",
     "github_recovery_nudge_cooldown_seconds",
+    "supervisor_permission_modes",
     "host",
     "port",
     "memory_diagnostics_enabled",

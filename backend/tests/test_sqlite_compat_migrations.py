@@ -2690,6 +2690,25 @@ async def test_conversation_tables_and_chat_revision_reach_an_older_database():
 
 
 @pytest.mark.asyncio
+async def test_supervisor_sessions_from_an_older_database_get_the_permission_mode():
+    """#2726: the column is added, a session that was there has no mode, and a second start changes nothing."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("ALTER TABLE supervisor_sessions DROP COLUMN permission_mode"))
+            await conn.execute(text(
+                "INSERT INTO supervisor_sessions (id, actor_id, owner_user_id, preset_id, scope_id, provider, state, "
+                "launch_mode, created_at) VALUES (4, 1, 1, 1, 1, 'codex_cli', 'running', 'plain', CURRENT_TIMESTAMP)"
+            ))
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text("SELECT id, permission_mode FROM supervisor_sessions"))).all() == [(4, None)]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_wake_attempts_from_an_older_database_get_the_resubmit_time():
     """#2725: the column is added, a row that was there keeps no time, and a second start changes nothing."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
