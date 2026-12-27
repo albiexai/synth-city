@@ -9,7 +9,7 @@ import { useTheme } from '../support/contrast'
 import { submitKeyOnSignIn } from '../support/director-key'
 import { CREDENTIAL_HEADERS, expect, test, type Guard } from '../support/guard'
 import { verifyInstance } from '../support/instance-identity'
-import { watchEarlyReads } from '../support/person'
+import { signOut, watchEarlyReads } from '../support/person'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
 const signInOrigin = 'http://127.0.0.1:' + process.env.E2E_ISOLATION_PORT
@@ -96,17 +96,6 @@ async function signIn(page: Page, account: typeof admin) {
   await expect(page).toHaveURL(/\/teams$/)
   await expect(page.getByRole('group', { name: 'Signed in as ' + account.login + ', ' + account.role })).toBeVisible()
   await read
-}
-
-async function signOut(page: Page) {
-  const button = page.getByRole('button', { name: 'Sign out options' })
-  await expect(button).toBeVisible()
-  // Hovering over Sonner notifications pauses their dismissal timer.
-  await page.mouse.move(0, 0)
-  await expect(page.locator('[data-sonner-toast][data-type="success"]:visible')).toHaveCount(0)
-  await button.click()
-  await page.getByRole('menuitem', { name: 'Sign out', exact: true }).click()
-  await expect(page).toHaveURL(/\/sign-in$/)
 }
 
 async function fitsViewport(page: Page) {
