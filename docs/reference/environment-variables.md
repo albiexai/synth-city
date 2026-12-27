@@ -103,6 +103,8 @@ GitHub sign-in is available when the client ID and the client secret are not bla
 | `USER_SESSION_MAX_HOURS` | `int` | `168` | `>= 1`; absolute session lifetime from sign-in. Device sessions are capped at 24 hours; mobile sessions use `MOBILE_SESSION_MAX_HOURS`. A remembered session lasts 7 days (GitHub) or 30 days (local), and a value you set here can only shorten it, `168` included |
 | `MOBILE_SESSION_MAX_HOURS` | `int` | `720` | `>= 1`; absolute lifetime of a read-only mobile session (30 days) |
 | `MOBILE_SESSION_IDLE_MINUTES` | `int` | `10080` | `>= 15`; a mobile session expires after this much inactivity (seven days) |
+| `SLACK_APP_TOKEN` | `str` | `""` | App-level token of the Slack app (`xapp-…`); hidden from `repr`. Nothing connects to Slack yet. Read from `backend/.env` only: when this variable or `SLACK_BOT_TOKEN` is exported, the backend removes it from its environment at the start and keeps Slack off. Remove the exported variable and restart the backend. Until then, the operating system still shows it for the backend process |
+| `SLACK_BOT_TOKEN` | `str` | `""` | Bot token of the Slack app (`xoxb-…`); hidden from `repr`. The same rules as for `SLACK_APP_TOKEN`. Slack is off unless both are set |
 | `SUPERVISOR_PERMISSION_MODES` | `str` | `"ask"` | Comma-separated list of the permission modes a Supervisor launch may use: `ask`, `full_access`. The first entry is the default. The backend does not start with any other entry. The mode is recorded with the session; it does not change the launch command yet |
 
 ### GitHub integration and autonomous dispatch
