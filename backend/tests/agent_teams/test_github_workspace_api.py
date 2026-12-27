@@ -517,7 +517,6 @@ async def test_scope_safety_bound_refuses_mail_even_with_operator_token(client, 
     from app.utils import peer_process
     from tests.agent_mail.test_api import _dispatch_approval_fixture
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
     _, _, tokens = await _dispatch_approval_fixture(db)
     _, scope = await _scope(db, tmp_path / "director-only")
@@ -1945,7 +1944,6 @@ async def test_resume_reassignment_refuses_unknown_previous_owner_liveness(
 async def test_owner_claims_persisted_continuation_with_no_store(
     nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     preset, scope = await _scope(db, tmp_path / "continuation-repo")
     leader = await _slot(db, preset, 0)
     owner = await _slot(db, preset, 1)
@@ -2039,7 +2037,6 @@ async def test_owner_claims_persisted_continuation_with_no_store(
 async def test_stale_same_slot_member_cannot_claim_continuation_lease(
     nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, workspace, owner_slot, owner = await _continuation_proposal_context(
         db, tmp_path
     )
@@ -2091,7 +2088,6 @@ async def test_stale_same_slot_member_cannot_claim_continuation_lease(
 async def test_claim_continuation_does_not_overwrite_handoff_owner_binding(
     nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, workspace, owner_slot, owner = await _continuation_proposal_context(
         db, tmp_path
     )
@@ -2160,7 +2156,6 @@ async def test_claim_continuation_does_not_overwrite_handoff_owner_binding(
 async def test_restarted_owner_reads_the_same_active_continuation_scope(
     nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, workspace, owner_slot, owner = await _continuation_proposal_context(
         db, tmp_path
     )
@@ -2365,7 +2360,6 @@ def _completion_report(item):
 async def test_continuation_completion_submits_exact_tree_diff_for_verification(
     nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -2414,7 +2408,6 @@ async def test_continuation_completion_requires_explicit_directory_authority(tmp
 async def _assert_continuation_completion_requires_explicit_directory_authority(
     nobody, db, tmp_path, monkeypatch, allowed_paths, extra_path, expected
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(db, tmp_path)
     revision.allowed_paths = allowed_paths
     await db.commit()
@@ -2508,7 +2501,6 @@ async def test_continuation_completion_does_not_count_a_base_merge_as_scope(tmp_
 async def _assert_continuation_completion_does_not_count_a_base_merge_as_scope(
     nobody, db, tmp_path, monkeypatch, case, expected
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(db, tmp_path)
     revision.allowed_paths = ["src/example.py"]
     await db.commit()
@@ -2546,7 +2538,6 @@ async def test_continuation_completion_fails_closed_before_mutation(tmp_path_fac
 async def _assert_continuation_completion_fails_closed_before_mutation(
     nobody, db, tmp_path, monkeypatch, failure, detail
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     actions = ["edit_production"] if failure == "missing_actions" else None
     _scope, item, _workspace, revision, session = await _active_completion_context(
         db,
@@ -2600,7 +2591,6 @@ def _diagnostic_completion_report(item):
 async def test_diagnostic_completion_requires_exact_restored_tree_and_preserves_history(
     nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -2669,7 +2659,6 @@ async def test_diagnostic_completion_requires_exact_restored_tree_and_preserves_
 async def test_exhausted_diagnostic_can_complete_mandatory_exact_restoration(
     nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -2772,7 +2761,6 @@ async def test_exhausted_diagnostic_completion_rejects_non_budget_contexts(tmp_p
 async def _assert_exhausted_diagnostic_completion_rejects_non_budget_contexts(
     nobody, db, tmp_path, monkeypatch, invalid_state
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -2820,7 +2808,6 @@ async def _assert_exhausted_diagnostic_completion_rejects_non_budget_contexts(
 async def test_diagnostic_completion_rejects_tree_mismatch_and_missing_evidence(
     nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, _workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -2870,7 +2857,6 @@ async def test_diagnostic_completion_rechecks_pr_head_after_tree_snapshot(
     tmp_path,
     monkeypatch,
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -2919,7 +2905,6 @@ async def test_diagnostic_completion_does_not_overwrite_owner_handoff(
     tmp_path,
     monkeypatch,
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -3718,7 +3703,6 @@ async def _accepted_import_context(db, tmp_path, monkeypatch):
 async def test_operator_import_preserves_authority_and_allows_normal_completion(
     client, nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, workspace, revision, session, request = await _accepted_import_context(db, tmp_path, monkeypatch)
     original = (revision.baseline_head_sha, revision.baseline_tree_sha, list(revision.allowed_paths),
                 list(revision.allowed_commands), revision.approval_request_id, revision.acknowledged_at,
@@ -3761,7 +3745,6 @@ async def test_import_never_allows_changed_or_unregistered_outside_file(tmp_path
 
 
 async def _assert_import_never_allows_changed_or_unregistered_outside_file(client, db, tmp_path, monkeypatch, change):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, _workspace, revision, session, request = await _accepted_import_context(db, tmp_path, monkeypatch)
     url = f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/accepted-source-imports"
     if change != "unregistered":
@@ -3963,7 +3946,6 @@ async def test_source_import_completion_keeps_context_and_ancestry_guards(tmp_pa
 
 
 async def _assert_source_import_completion_keeps_context_and_ancestry_guards(client, db, tmp_path, monkeypatch, problem):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, _workspace, revision, session, request = await _accepted_import_context(db, tmp_path, monkeypatch)
     url = f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/accepted-source-imports"
     response = await client.post(url, json=request)

@@ -197,7 +197,6 @@ async def test_frozen_response_contract(factory_client, nobody, factory_store, m
         session.capability_token_hash = agent_mail_service.hash_capability_token(owner_token)
         await db.commit()
     with monkeypatch.context() as patch:
-        patch.setattr(projection.settings, "mail_capability_tokens_required", True)
         patch.setattr(
             deps.peer_process, "pane_is_alive",
             lambda pid, start: (pid, start) == (session.bound_pane_pid, session.bound_pane_proc_start),

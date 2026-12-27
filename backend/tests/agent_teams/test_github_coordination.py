@@ -69,7 +69,6 @@ async def _make_team(db, monkeypatch):
     from app.services.github_operator_context_service import github_operator_context_service
     monkeypatch.setattr(github_operator_attention_service, "_pr_cache", {})
     monkeypatch.setattr(github_operator_context_service, "_cache", {})
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(settings, "github_coordination_hold_paths", [])
     monkeypatch.setattr(settings, "github_recovery_only_attempt", "")
     monkeypatch.setattr("app.utils.peer_process.pane_is_alive", lambda *_: True)

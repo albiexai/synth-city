@@ -1225,7 +1225,6 @@ async def _audit_store(path, monkeypatch):
     maker = async_sessionmaker(engine, expire_on_commit=False, autocommit=False, autoflush=False)
     monkeypatch.setattr(_database, "AsyncSessionLocal", maker)
     monkeypatch.setattr(settings, "operator_token", _OPERATOR)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(settings, "github_recovery_only_attempt", "")
     # Process boundary: the bound panes of the synthetic sessions are alive.
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: True)

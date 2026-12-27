@@ -606,7 +606,6 @@ async def _poll_case(db, monkeypatch, tmp_path, path):
         _enable_ordinary_merge(monkeypatch)
         scope, _, client = await _ordinary(db)
     elif path.startswith("settled"):
-        monkeypatch.setattr(database.settings, "mail_capability_tokens_required", True)
         case = await settled_case(db, draft=path == "settled_draft")
         scope, client = case.scope, case.client
         if path == "settled_draft":  # The second poll finds its note unchanged and has nothing to write.
