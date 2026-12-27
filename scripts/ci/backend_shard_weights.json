@@ -365,8 +365,6 @@
  "tests/users/test_route_authority_table.py": 0.8,
  "tests/users/test_sign_out_everywhere.py": 6.7,
  "tests/users/test_signin_switch.py": 5.3,
- "tests/users/test_single_user_probe.py": 18.3,
- "tests/users/test_single_user_unchanged.py": 5.7,
  "tests/users/test_supervisor_caller.py": 13.3,
  "tests/users/test_supervisor_reads.py": 30.0,
  "tests/users/test_supervisor_writes_and_mail.py": 9.7,
