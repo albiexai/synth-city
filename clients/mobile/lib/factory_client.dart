@@ -386,6 +386,32 @@ final class FactoryClient {
   Future<List<TeamPreset>> teams(Uri origin) async =>
       TeamPreset._roster(await _getJson(origin, _teamsPath));
 
+  /// The teams that the signed-in user directs.
+  Future<Set<int>> directedTeams(Uri origin) async {
+    final me = await _getJson(origin, '/api/v1/auth/me');
+    return _expect<List<Object?>>(
+      me['directed_preset_ids'],
+    ).map(_positiveId).toSet();
+  }
+
+  Future<List<TeamRepository>> teamRepositories(Uri origin, int presetId) async =>
+      TeamRepository._list(
+        await _getJson(origin, '$_teamsPath/$presetId/github-scopes'),
+        presetId,
+      );
+
+  Future<SupervisorLaunchOptions> launchOptions(
+    Uri origin,
+    int presetId,
+    String provider,
+  ) async => SupervisorLaunchOptions._decode(
+    await _getJson(
+      origin,
+      '$_supervisorPath/launch-options',
+      query: {'preset_id': '$presetId', 'provider': provider},
+    ),
+  );
+
   Future<List<TeamMember>> teamMembers(Uri origin, int presetId) async {
     if (presetId <= 0) throw const FactoryReadException();
     return TeamMember._members(

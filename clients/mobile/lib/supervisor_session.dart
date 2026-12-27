@@ -48,6 +48,8 @@ final class SupervisorSession {
     required this.id,
     required this.actorId,
     required this.presetId,
+    required this.scopeId,
+    required this.permissionMode,
     required this.provider,
     required this.model,
     required this.effort,
@@ -63,6 +65,8 @@ final class SupervisorSession {
   final int id;
   final int actorId;
   final int presetId;
+  final int? scopeId;
+  final String? permissionMode;
   final String? provider;
   final String? model;
   final String? effort;
@@ -85,6 +89,8 @@ final class SupervisorSession {
       id: _positiveId(row['id']),
       actorId: _positiveId(row['actor_id']),
       presetId: _positiveId(row['preset_id']),
+      scopeId: row['scope_id'] == null ? null : _positiveId(row['scope_id']),
+      permissionMode: TeamMember._text(row['permission_mode']),
       provider: TeamMember._text(row['provider']),
       model: TeamMember._text(row['model']),
       effort: TeamMember._text(row['effort']),
