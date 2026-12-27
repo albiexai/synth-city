@@ -117,7 +117,7 @@ Synth City refuses a request that has no valid session, comes from an account th
 
 ### `401 session_token_stale`, or an agent cannot register
 
-- **Cause:** Either the agent's `tmux` pane exited/restarted after registration, or Synth City is running on macOS, where Linux `/proc/net/tcp` and `/proc/<pid>/stat` do not exist.
+- **Cause:** The agent's `tmux` pane exited or restarted after registration, the agent was not launched from a team (`409 bind_unverifiable` or `bind_pending`), or Synth City is running on macOS, where Linux `/proc/net/tcp` and `/proc/<pid>/stat` do not exist.
 - **Fix:**
   - On Linux or WSL, launch the agent again from its team.
   - On macOS, agents cannot register, so Agent Mail and Teams do not work. See [Supported platforms](/guide/installation#supported-platforms).
@@ -134,7 +134,7 @@ Synth City refuses a request that has no valid session, comes from an account th
 
 ## Autonomous dispatch, workspaces, and rate limits
 
-### `github_rate_limited` in `/health` or work-item notes
+### `github_rate_limited` in `/api/v1/health` or work-item notes
 
 - **Cause:** GitHub API requests hit the primary or secondary rate limit.
 - **Fix:** Check `GET /api/v1/health` (signed in, or with the emergency key) for `github_rate_limit.remaining` and `github_rate_limit.retry_at`. Polling resumes automatically after `retry_at`. If rate limiting recurs, increase `GITHUB_DISPATCH_INTERVAL_SECONDS` (default `60`) or switch from a shared PAT to a dedicated GitHub App (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_PATH`).

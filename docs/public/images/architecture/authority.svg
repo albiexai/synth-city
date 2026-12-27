@@ -50,7 +50,7 @@
 <rect x="256" y="322" width="152" height="86" rx="9" fill="#f1f5f9" stroke="#334155" stroke-width="2"/>
 <text x="332" y="348" text-anchor="middle" font-size="17" font-weight="700" fill="#1e293b">Browser tab</text>
 <text x="332" y="374" text-anchor="middle" font-size="15.5" fill="#334155">GitHub or link</text>
-<text x="332" y="396" text-anchor="middle" font-size="15.5" fill="#57534e">sessionStorage</text>
+<text x="332" y="396" text-anchor="middle" font-size="15.5" fill="#57534e">per tab by default</text>
 
 <rect x="420" y="322" width="152" height="86" rx="9" fill="#f1f5f9" stroke="#334155" stroke-width="2"/>
 <text x="496" y="348" text-anchor="middle" font-size="17" font-weight="700" fill="#1e293b">synth device</text>
