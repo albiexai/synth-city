@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { completeLocalSignin, fetchAuthStatus } from '../src/features/auth/api'
-import { apiClient, apiFetch, resetRequestTracking, setUserSession } from '../src/lib/api'
+import { apiClient, apiFetch, resetRequestTracking, revokeEverywhere, revokeSession, setUserSession } from '../src/lib/api'
 import { clearUserSession } from '../src/lib/authHeaders'
 
 // SI-D5 (#2672): a held credential goes on every request, to this controller only. Synthetic values.
 const KEY = 'synthetic-key'
 const SESSION = 'synthetic-session'
 
-type Sent = { url: string; method: string; mode?: RequestMode; redirect?: RequestRedirect; key: string | null; session: string | null }
+type Sent = { url: string; method: string; mode?: RequestMode; redirect?: RequestRedirect; keepalive?: boolean; signal?: AbortSignal | null; key: string | null; session: string | null }
 let sent: Sent[] = []
 
 beforeEach(() => {
@@ -16,7 +16,7 @@ beforeEach(() => {
   sent = []
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers)
-    sent.push({ url, method: init.method ?? 'GET', mode: init.mode, redirect: init.redirect, key: headers.get('X-Synth-City-Operator-Token'), session: headers.get('X-Synth-City-User-Session') })
+    sent.push({ url, method: init.method ?? 'GET', mode: init.mode, redirect: init.redirect, keepalive: init.keepalive, signal: init.signal, key: headers.get('X-Synth-City-Operator-Token'), session: headers.get('X-Synth-City-User-Session') })
     return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
   }))
 })
@@ -32,11 +32,15 @@ describe('the credential on a request', () => { // invariant
       [['GET', KEY, 'same-origin'], ['PUT', KEY, 'same-origin'], ['GET', KEY, 'same-origin']])
   })
 
-  it('sends the stored session, never the key beside it', async () => {
+  it('sends the stored session, never the key beside it, on reads and on both sign-outs', async () => {
     setOperatorToken(KEY)
     setUserSession(SESSION)
+    const { signal } = new AbortController()
     await apiClient('factory/work-items')
-    expect(sent).toMatchObject([{ session: SESSION, key: null, mode: 'same-origin' }])
+    await revokeSession(SESSION, signal, { keepalive: true })
+    await revokeEverywhere(SESSION, signal)
+    const own = { session: SESSION, key: null, mode: 'same-origin' }
+    expect(sent).toMatchObject([own, { ...own, keepalive: true, signal }, { ...own, signal }])
   })
 
   it('follows no redirect of a controller that VITE_API_URL puts on another origin', async () => {
@@ -54,7 +58,8 @@ describe('the credential on a request', () => { // invariant
     setOperatorToken(KEY)
     await fetchAuthStatus()
     await completeLocalSignin('synthetic-code')
-    expect(sent.map(({ key, session }) => [key, session])).toEqual([[null, null], [null, null]])
+    // The sign-in's body carries its one-time code, so it too goes to this controller only.
+    expect(sent.map(({ key, session, mode }) => [key, session, mode])).toEqual([[null, null, 'same-origin'], [null, null, 'same-origin']])
   })
 
   it('sends nothing when nothing is stored', async () => {
