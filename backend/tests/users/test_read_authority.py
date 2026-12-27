@@ -542,12 +542,13 @@ async def test_unclassified_mounted_read_fails_closed(read_client, user_store, m
 
 
 @pytest.mark.asyncio
-async def test_admin_session_passes_file_read_guard(read_client, user_store, monkeypatch):
+@pytest.mark.parametrize("route", ["file", "raw"])
+async def test_admin_session_passes_file_read_guard(route, read_client, user_store, monkeypatch):
     _, _, member = await issue_session(user_store, "member")
     _, _, admin = await issue_session(user_store, "admin", role="admin")
     fixture = {"contents": "synthetic file content"}
     monkeypatch.setattr(CodexConfigService, "get_file_content", lambda self, path: fixture)
-    url = f"{API}/codex-config/file"
+    url = f"{API}/codex-config/{route}"
     params = {"path": "fixture.toml"}
     assert refusal(await read_client.get(url, params=params, headers=member)) == (403, "admin_required")
     for headers in (admin, OPERATOR):
