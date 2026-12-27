@@ -13,6 +13,8 @@ vi.mock("../src/features/factory/AuditMetricsPanel", () => ({ AuditMetricsPage: 
 
 import App from "../src/App";
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 // #1491 (#1253 piece 2): the live campaign page shell and its five headline tiles. Unknown is never shown as zero.
 const AS_OF = "2026-11-28T14:20:00";
 const metric = (name: string, value: number | null, over = {}) => ({

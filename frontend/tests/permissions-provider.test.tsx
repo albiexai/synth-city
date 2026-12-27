@@ -6,6 +6,7 @@ import type { UserIdentity } from '../src/features/auth/types'
 import {
   type Holder, type Permissions, PermissionsProvider, useDirectorCredential, usePermissions,
 } from '../src/features/auth/usePermissions'
+import { SupervisorPage } from '../src/features/supervisor/SupervisorPage'
 import { refreshCredentials, resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import {
   apiClient, notifyApiWrite, PERMISSIONS_REFRESH_EVENT, resetRequestTracking, signedIn,
@@ -79,15 +80,25 @@ afterEach(() => {
 })
 
 describe('modes and the R3 defaults', () => {
-  it('while the status is still loading everything is enabled', async () => {
-    setUserSession('sess-1')
+  it('without a provider everything is refused (#3301)', () => {
+    const { result } = renderHook(() => usePermissions())
+    expect(result.current.mode).toBe('signed_out')
+    expect(allHolders.map(([holder, presetId]) => result.current.canAct(holder, presetId))).toEqual(allHolders.map(() => false))
+    expect(result.current.whyNot('any_user')).toBe('Sign in to do this.')
+  })
+
+  // #3301: unknown is not denied. The server decides, with a session or with nothing held.
+  const HELD = [['with a session', 'sess-1'], ['with nothing held', null]] as const
+
+  it.each(HELD)('while the status is still loading everything is enabled, %s', async (_name, session) => {
+    if (session) setUserSession(session)
     fakeFetch(() => new Promise(() => undefined))
     renderProvider()
     expect(allAllowed()).toBe(true)
   })
 
-  it('when the status read fails everything is enabled', async () => {
-    setUserSession('sess-1')
+  it.each(HELD)('when the status read fails everything is enabled, %s', async (_name, session) => {
+    if (session) setUserSession(session)
     fakeFetch(() => ({ status: 503 }))
     renderProvider()
     await waitFor(() => expect(sent.some((request) => request.path === 'auth/status')).toBe(true))
@@ -256,6 +267,28 @@ describe('the permissions are read again', () => {
     await act(async () => { notifyApiWrite('POST', 'agent-teams/presets/7') })
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
     expect(meReads()).toHaveLength(1)
+  })
+})
+
+// #3301: a stored session counts from the first render. The Supervisor page reads only once the role is read, or an
+// admin would get the typing terminal of a member for a moment.
+describe('the Supervisor page and a role still being read', () => {
+  const sessionReads = () => sent.filter((request) => request.path === 'supervisor-sessions')
+  const renderPage = () => render(<MemoryRouter><PermissionsProvider><Probe seen={() => undefined} /><SupervisorPage /></PermissionsProvider></MemoryRouter>)
+
+  it.each([
+    ['answers', identity('member', [7])()],
+    ['fails', { status: 500 }],
+  ])('reads no Supervisor until the role read %s', async (_name, answer) => {
+    const me = held<{ status?: number; body?: unknown }>()
+    setUserSession('sess-1')
+    fakeFetch(on, () => me.promise, () => ({ body: [] }))
+    renderPage()
+    await waitFor(() => expect(meReads()).toHaveLength(1))
+    await settle()
+    expect(sessionReads()).toHaveLength(0)
+    me.release(answer)
+    await waitFor(() => expect(sessionReads()).not.toHaveLength(0))
   })
 })
 

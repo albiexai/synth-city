@@ -129,7 +129,7 @@ describe('every migrated caller carries the one credential the tab has (#2202)',
     expect(credentialsOf(call)).toEqual([KEY])
   })
 
-  it.each(CALLERS)('$name: with sign-in off and nothing stored, no credential at all (as before)', async (caller) => {
+  it.each(CALLERS)('$name: with nothing stored, no credential at all', async (caller) => {
     fakeBackend(answers)
     await caller.run()
     expect(credentialsOf(await callTo(caller))).toEqual([])

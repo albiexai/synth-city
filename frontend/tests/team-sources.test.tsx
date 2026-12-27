@@ -19,6 +19,8 @@ import type { AgentTeamPreset, AgentTeamPresetListResponse } from '../src/types/
 import { resetFactoryReads } from '../src/features/factory/reads'
 import { fixtureFetch, jsonResponse } from './helpers/factory'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 // Format any thrown value, including a string or null, so a collect-all handler cannot throw itself.
 const describeError = (error: unknown) => (error instanceof Error ? error.message : String(error)).split('\n')[0]
 

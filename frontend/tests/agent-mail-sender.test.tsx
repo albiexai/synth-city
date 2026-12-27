@@ -13,6 +13,8 @@ vi.mock("../src/features/agent-mail/api", async (importOriginal) => {
 });
 import { fetchAgentMailThread } from "../src/features/agent-mail/api";
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 const MEMBERS = [
   { id: 2, display_name: "B1 Backend" },
   { id: 3, display_name: "L1 Leader" },

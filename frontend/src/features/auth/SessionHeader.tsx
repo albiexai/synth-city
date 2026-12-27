@@ -16,8 +16,7 @@ import { isBlocked } from '@/lib/pageCredential'
 import { noteEnded } from './api'
 import { goAsNewPerson, refreshCredentials, signInPath, useAuthState } from './useSession'
 
-// #2088 (S2-d1): who the header says is using the page (mockup header-states.html). With sign-in off it shows nothing,
-// so today's header is unchanged.
+// #2088 (S2-d1): who the header says is using the page (mockup header-states.html). With nothing held it shows nothing.
 
 const initials = (name: string) =>
   name.split(/[\s_.-]+/).filter(Boolean).slice(0, 2).map((part) => part[0]!.toUpperCase()).join('') || '?'
@@ -28,9 +27,8 @@ export function SessionHeader() {
   const { status, statusFailed, me, session, key } = useAuthState()
   const [asking, setAsking] = useState(false)
   const group = useRef<HTMLDivElement>(null)
-  // #2284, #2642: a stored session or key keeps its way out when /auth/status failed. While the status is still pending nothing shows,
-  // so a factory with sign-in off never flashes the header.
-  if (!status?.signin_enabled && !(statusFailed && (session || key))) return null
+  // #2284, #2642: a stored session or key keeps its way out when /auth/status failed. While the status is still pending nothing shows.
+  if (!status && !(statusFailed && (session || key))) return null
 
   // #2284: a stored session always has its way out, also when /auth/me failed and the name and role are not known.
   if (session) {

@@ -5,6 +5,8 @@ import { CampaignAdjustStart } from "../src/features/factory/components/campaign
 import { resetFactoryReads, useObservation, useObservations } from "../src/features/factory/reads";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 // #1637 part A: a Director moves an active campaign's start from the page. The request carries the start that the page
 // showed, so a change made meanwhile is refused (campaign_start_changed) and the page offers a reload.
 const SHOWN = "2026-11-26T08:00:00";
