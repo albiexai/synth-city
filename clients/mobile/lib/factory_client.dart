@@ -12,6 +12,7 @@ import 'controller_version.dart';
 part 'attention_models.dart';
 part 'campaign_models.dart';
 part 'retrospective_models.dart';
+part 'supervisor_control.dart';
 part 'supervisor_session.dart';
 part 'supervisor_terminal.dart';
 part 'team_models.dart';
@@ -910,7 +911,9 @@ final class _IoTransport implements FactoryTransport {
       final response = await _send(client, uri, session, post).timeout(_readTimeout);
       final remaining = _readTimeout - elapsed.elapsed;
       final status = response.statusCode;
-      if (status == HttpStatus.ok) {
+      // A Supervisor change can answer 201, and its refusal names a reason.
+      final change = post != null && uri.path.startsWith(_supervisorPath);
+      if (status == HttpStatus.ok || (change && status == HttpStatus.created)) {
         final body = await _body(response, _maxResponseBytes).timeout(remaining);
         return FactoryResponse(status, body);
       }
@@ -922,6 +925,9 @@ final class _IoTransport implements FactoryTransport {
       final needsBody = status == HttpStatus.accepted ||
           status == HttpStatus.badRequest ||
           status == HttpStatus.forbidden ||
+          (change &&
+              (status == HttpStatus.conflict ||
+                  status == HttpStatus.unprocessableEntity)) ||
           (limited && post != null);
       if (needsBody && remaining > Duration.zero) {
         final budget = remaining < _controlBodyTimeout ? remaining : _controlBodyTimeout;
