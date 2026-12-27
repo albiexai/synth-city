@@ -42,7 +42,10 @@ _MAIL_ROUTES = frozenset(
         ("POST", "/requests/{message_id}/actor-ack"),
     )
 )
-_CONVERSATION_ROUTES = frozenset({("POST", settings.api_v1_prefix + "/conversation/replies")})
+_CONVERSATION_ROUTES = frozenset(
+    ("POST", settings.api_v1_prefix + "/conversation" + path)
+    for path in ("/replies", "/confirmations/{reference}/claim")
+)
 OTHER_CREDENTIALS = ("authorization", "x-synth-city-operator-token", USER_SESSION_HEADER,
                       "x-synth-city-session-token", "x-synth-city-proposed-session-token")
 
