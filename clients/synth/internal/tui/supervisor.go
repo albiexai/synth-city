@@ -74,6 +74,7 @@ type launchForm struct {
 	err                                error
 	field                              int // 0 repository, 1 harness, 2 model, 3 effort, 4 mode
 	repo, harness, model, effort, mode int
+	offset                             int // rows scrolled; a new form starts at its top
 }
 
 type launchChoices struct {
@@ -324,23 +325,27 @@ func (m *model) supervisorKey(key string) tea.Cmd {
 	case "home", "g":
 		a.offset = 0
 	case "up", "k", "down", "j", "pgup", "pgdown", "end", "G":
-		page := max(1, m.height-2)
-		last := max(0, len(a.rows(false, max(1, m.width), time.Now(), m.frozen))-page)
-		a.offset = min(a.offset, last)
-		switch key {
-		case "up", "k":
-			a.offset = max(0, a.offset-1)
-		case "down", "j":
-			a.offset = min(last, a.offset+1)
-		case "pgup":
-			a.offset = max(0, a.offset-page)
-		case "pgdown":
-			a.offset = min(last, a.offset+page)
-		default:
-			a.offset = last
-		}
+		a.offset = m.supervisorScrolled(a.offset, key)
 	}
 	return nil
+}
+
+// supervisorScrolled is the offset after a scroll key, within the rows shown now.
+func (m *model) supervisorScrolled(offset int, key string) int {
+	page := max(1, m.height-2)
+	last := max(0, len(m.supervisor.rows(false, max(1, m.width), time.Now(), m.frozen))-page)
+	offset = min(offset, last)
+	switch key {
+	case "up", "k":
+		return max(0, offset-1)
+	case "down", "j":
+		return min(last, offset+1)
+	case "pgup":
+		return max(0, offset-page)
+	case "pgdown":
+		return min(last, offset+page)
+	}
+	return last
 }
 
 // supervisorDo returns the client when the screen may act: the console list
@@ -587,6 +592,8 @@ func (m *model) launchFormKey(key string) tea.Cmd {
 	switch key {
 	case "esc":
 		a.form = nil
+	case "pgup", "pgdown": // the arrows choose a field and its value
+		f.offset = m.supervisorScrolled(f.offset, key)
 	case "up", "k", "shift+tab":
 		f.field = (f.field + f.fields() - 1) % f.fields()
 	case "down", "j", "tab":
@@ -862,7 +869,11 @@ func renderSupervisor(s screen, p ink) string {
 	}
 	rows := a.rows(p, w, s.Now, s.Frozen)
 	page := h - 2
-	start := min(a.offset, max(0, len(rows)-page))
+	offset := a.offset
+	if a.form != nil {
+		offset = a.form.offset
+	}
+	start := min(offset, max(0, len(rows)-page))
 	lines = append(lines, rows[start:min(start+page, len(rows))]...)
 	for len(lines) < h-1 {
 		lines = append(lines, "")
@@ -871,6 +882,9 @@ func renderSupervisor(s screen, p ink) string {
 	switch {
 	case a.form != nil:
 		hints = "Esc cancel  ↑/↓ field  ←/→ change  Enter launch"
+		if len(rows) > page { // second, so that a narrow terminal still shows it
+			hints = "Esc cancel  PgUp/PgDn page  ↑/↓ field  ←/→ change  Enter launch"
+		}
 	case a.prompt == "restart":
 		hints = "r resume  p fresh  Esc cancel"
 	case a.prompt != "":
@@ -901,7 +915,7 @@ func renderSupervisor(s screen, p ink) string {
 			hints += "  " + agentterm.DetachHint // last of the console keys, so a narrow terminal cuts this one
 		}
 	}
-	if len(rows) > page {
+	if len(rows) > page && a.form == nil {
 		hints += "  ↑/↓ scroll  PgUp/PgDn page"
 	}
 	lines = append(lines, commandBar(p, hints, w))
