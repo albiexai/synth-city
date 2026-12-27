@@ -13,7 +13,9 @@ from app.api.v1.read_authority import READ_AUTHORITY
 from app.api.v1.route_authority import ROUTE_AUTHORITY, iter_route_contexts
 from app.config import settings
 from app.models.base import Base
-from app.services.user_sessions import github_signin_available
+from app.models.database import UserSession
+from app.services.supervisor_caller import SESSION_HEADER
+from app.services.user_sessions import USER_SESSION_HEADER, create_session, github_signin_available
 from tests import auth_clients as callers
 from tests.test_auth_clients import session_maker as session_maker
 from tests.users.external_effects import record_external_effects
@@ -117,6 +119,81 @@ async def test_every_other_write_is_401_without_a_credential(session_maker):  # 
     answers = await refusals(session_maker, writes)
     assert len(writes) > 200 and {key: answer for key, answer in answers.items() if answer[0] != 401} == {
         GIT_CREDENTIAL: (403, "workspace_lease_not_current")}
+
+
+async def test_every_supervisor_session_route_is_401_without_a_credential(session_maker):  # noqa: F811
+    """The router has no refusal of its own any more, so the gates of the app must stop each of these."""
+    sessions, one = f"{API}/supervisor-sessions", f"{API}/supervisor-sessions/{{session_id}}"
+    routes = {
+        ("GET", sessions), ("POST", sessions), ("GET", f"{sessions}/launch-options"), ("GET", one),
+        ("POST", f"{one}/stop"), ("POST", f"{one}/restart"), ("GET", f"{one}/terminal-ticket"),
+        ("GET", f"{one}/attachments"), ("POST", f"{one}/attachments"),
+        ("DELETE", f"{one}/attachments/{{attachment_id}}"), ("POST", f"{one}/attachments/{{attachment_id}}/paste"),
+    }
+    assert {key for key in mounted() if key[1].startswith(sessions)} == routes
+    assert await refusals(session_maker, routes) == dict.fromkeys(routes, (401, "signin_required"))
+
+
+async def test_every_auth_answer_has_no_store(session_maker):  # noqa: F811
+    """What the routes answer. The successes of the anonymous sign-in calls are in the tests of each flow."""
+    auth, session = f"{API}/auth", f"{API}/auth/sessions/{{id}}"
+    statuses = {  # Nobody, then a signed-in person on the factory's own computer. GitHub sign-in is not set up.
+        ("GET", f"{auth}/status"): (200, 200),
+        ("GET", f"{auth}/me"): (401, 200),
+        ("GET", f"{auth}/sessions"): (401, 200),
+        ("DELETE", session): (401, 403),
+        ("POST", f"{auth}/github/web/start"): (404, 404),
+        ("POST", f"{auth}/github/web/complete"): (404, 404),
+        ("POST", f"{auth}/github/device/start"): (404, 404),
+        ("POST", f"{auth}/github/device/poll"): (404, 404),
+        ("POST", f"{auth}/local/complete"): (403, 400),
+        ("POST", f"{auth}/sign-out"): (401, 204),
+        ("POST", f"{auth}/sign-out-everywhere"): (401, 200),
+    }
+    assert {key for key in mounted() if key[1].startswith(f"{auth}/")} == statuses.keys()
+    answers = {}
+    with callers.gated_app(session_maker) as app:
+        for method, path in statuses:
+            body = {"json": {}} if method == "POST" else {}
+            async with session_maker() as db, callers.anonymous(app) as nobody:
+                async with callers.local_person(app, db, "member") as person:
+                    answers[method, path] = [
+                        await caller.request(method, path.replace("{id}", "999"), **body) for caller in (nobody, person)]
+    assert {key: tuple(answer.status_code for answer in pair) for key, pair in answers.items()} == statuses
+    headers = {key: {answer.headers.get("cache-control") for answer in pair} for key, pair in answers.items()}
+    assert headers == dict.fromkeys(statuses, {"no-store"})
+
+
+async def test_an_auth_refusal_before_the_route_has_no_store(session_maker, monkeypatch):  # noqa: F811
+    for name, value in (("github_oauth_client_id", "fixture"), ("github_oauth_client_secret", "fixture"),
+                        ("synth_city_public_url", "https://factory.example"), ("operator_token", callers.EMERGENCY_KEY)):
+        monkeypatch.setattr(settings, name, value)
+    auth, wrong_key = f"{API}/auth", {"X-Synth-City-Operator-Token": "synthetic-wrong-key"}
+    with callers.gated_app(session_maker) as app:
+        async with session_maker() as db, callers.anonymous(app) as nobody, callers.member(app, db) as person:
+            user_id = await db.scalar(select(UserSession.user_id))
+            mobile = {USER_SESSION_HEADER: await create_session(db, user_id, "mobile", None)}
+            await db.commit()
+            fields = [
+                await nobody.post(f"{auth}/github/web/start", json={}),
+                await nobody.post(f"{auth}/github/web/start", content=b"{"),
+                await person.delete(f"{auth}/sessions/0"),
+            ]
+            gates = [
+                await nobody.get(f"{auth}/me", headers=wrong_key),
+                await nobody.get(f"{auth}/me", headers={SESSION_HEADER: "1"}),
+                await nobody.post(f"{auth}/sign-out-everywhere", headers=mobile),
+                await nobody.put(f"{auth}/me"),
+                await nobody.get(f"{auth}/unknown"),
+            ]
+            elsewhere = await nobody.get(f"{API}/health")
+    assert [answer.status_code for answer in fields] == [422] * 3
+    assert [(answer.status_code, answer.json()["detail"]) for answer in gates] == [
+        (401, "operator_token_invalid"), (403, "supervisor_route_not_allowed"), (403, "read_only_session"),
+        (405, "Method Not Allowed"), (404, "Not Found"),
+    ]
+    assert [answer.headers.get("cache-control") for answer in fields + gates] == ["no-store"] * 8
+    assert elsewhere.status_code == 401 and "cache-control" not in elsewhere.headers
 
 
 @pytest.mark.parametrize("built", [True, False])

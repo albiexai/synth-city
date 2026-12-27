@@ -114,7 +114,7 @@ router.include_router(factory_router, prefix="/factory", tags=["Factory"], depen
 router.include_router(factory_supervisor_router, prefix="/factory", tags=["Factory"], dependencies=ROUTE_GUARD)
 router.include_router(
     supervisor_sessions.router, prefix="/supervisor-sessions", tags=["Supervisor Sessions"],
-    dependencies=[Depends(supervisor_sessions.require_signin), *ROUTE_GUARD],
+    dependencies=ROUTE_GUARD,
 )
 router.include_router(conversation_router, prefix="/conversation", tags=["Conversation"], dependencies=ROUTE_GUARD)
 router.include_router(github_coordination_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)

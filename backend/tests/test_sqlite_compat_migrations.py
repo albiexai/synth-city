@@ -2726,3 +2726,28 @@ async def test_wake_attempts_from_an_older_database_get_the_resubmit_time():
             assert (await conn.execute(text("SELECT id, resubmitted_at FROM mail_wake_attempts"))).all() == [(7, None)]
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_control_is_added_off_and_an_older_controller_can_still_write():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    inserts = {
+        "user_sessions": "INSERT INTO user_sessions (user_id, token_sha256, client, created_at, last_used_at, expires_at) "
+                         "VALUES (1, :key, 'mobile', '2026-12-26', '2026-12-26', '2027-01-26')",
+        "signin_attempts": "INSERT INTO signin_attempts (handle_sha256, flow, created_at, expires_at) "
+                           "VALUES (:key, 'mobile', '2026-12-26', '2026-12-27')",
+    }
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            for table, insert in inserts.items():
+                await conn.execute(text(f"ALTER TABLE {table} DROP COLUMN supervisor_control"))
+                await conn.execute(text(insert), {"key": "before"})
+            await conn.commit()
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            for table, insert in inserts.items():
+                await conn.execute(text(insert), {"key": "after"})  # v4.6 names only the columns it knows
+                assert (await conn.execute(text(f"SELECT supervisor_control FROM {table}"))).scalars().all() == [0, 0]
+    finally:
+        await engine.dispose()
