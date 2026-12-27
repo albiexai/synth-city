@@ -179,6 +179,8 @@ class ConversationSender:
         answer = Unclear() if was_sending else await _ask(adapter.send, chat, to_send)
         if not isinstance(answer, (Sent, Retry, Refused)):
             found = await _ask(adapter.find_sent, chat, to_send)
+            if isinstance(found, Retry) and self._clock() < deadline:
+                return SEND_RETRY_DELAYS[0]  # It stays ``sending``, so the next step only looks again.
             answer = found if isinstance(found, Sent) else Refused("send_unclear")
         await to_the_end(self._store(answer, to_send, attempt, deadline))
         return _AT_ONCE

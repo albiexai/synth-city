@@ -17,7 +17,7 @@ from app.api.v1.read_authority import (
     API_DOCUMENTATION_PATHS, protect_api_documentation, require_read_authority,
 )
 from app.api.v1.router import router as api_v1_router
-from app.config import RETIRED_SETTINGS, settings
+from app.config import RETIRED_SETTINGS, settings, slack_set_up
 from app.database import AsyncSessionLocal, engine, init_db
 from app.services.access_revocation import revocation_sweep
 from app.services.supervisor_sessions.reconcile import reconcile_supervisor_sessions
@@ -31,6 +31,8 @@ from app.services.memory_diagnostics import memory_diagnostics
 from app.services.campaign_finish_service import poller as campaign_finish_poller
 from app.services.campaign_reading_job import campaign_reading_job
 from app.services.campaign_snapshot_service import stop_live_snapshot_reads
+from app.services.conversation.slack.adapter import SlackChannel
+from app.services.conversation.slack.client import SlackClient
 from app.services.conversation.worker import conversation_lifespan
 from app.services.test_instance_campaign_service import test_instance_campaign_poller
 from app.services.supervisor_caller import supervisor_header_gate
@@ -99,7 +101,11 @@ async def lifespan(app: FastAPI):
             await test_instance_campaign_poller.start()
         else:
             await cleanup.enter_async_context(reconcile_supervisor_sessions(AsyncSessionLocal))
-            await cleanup.enter_async_context(conversation_lifespan(AsyncSessionLocal))
+            slack = SlackChannel(SlackClient(
+                settings.slack_bot_token.strip(), settings.slack_app_token.strip())) if slack_set_up(settings) else None
+            await cleanup.enter_async_context(conversation_lifespan(AsyncSessionLocal, {"slack": slack} if slack else {}))
+            if slack:
+                await cleanup.enter_async_context(slack.running(AsyncSessionLocal))
             try:
                 await github_dispatch_scheduler.start()
             except Exception:
