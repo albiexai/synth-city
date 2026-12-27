@@ -1,4 +1,6 @@
 """Isolated backlog coordination regressions; no GitHub or live panes."""
+import json
+import re
 from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -30,6 +32,7 @@ from tests.agent_teams.ready_round import dispatch_ready
 from tests.agent_teams.test_dependency_rules import OPEN, issue, judge
 from tests.agent_teams.test_github_verification_service import _database
 from tests.auth_clients import anonymous
+from tests.factory.test_factory_projection_reasons import HIDDEN_NUMBER
 
 
 class Client:
@@ -686,7 +689,9 @@ async def test_leader_read_says_what_an_issue_waits_for(db, team, nobody, monkey
         answer = await nobody.get(f"/api/v1/agent-teams/github-scopes/{team.scope_id}/coordination-request",
                                   headers={"X-Synth-City-Session-Token": "fixture-session-token"})
         assert answer.status_code == 200 and answer.json()["snapshot_token"], answer.text
-        assert not [word for word in ("o/other", "4321", "secret title", "dependency_hold") if word in answer.text]
+        assert not [word for word in ("o/other", "secret title", "dependency_hold") if word in answer.text]
+        # The snapshot token is opaque and encoded: chance letters and digits, not a field that names an issue.
+        assert not re.search(HIDDEN_NUMBER, json.dumps(answer.json() | {"snapshot_token": None}))
         return [seen.get("dependencies") for seen in answer.json()["observations"]]
 
     for info in await read():
