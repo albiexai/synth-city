@@ -1,6 +1,7 @@
 """Codex CLI provider implementation."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -119,6 +120,9 @@ class CodexCliProvider(AgentProvider):
             command.append("--search")
         if options.no_alt_screen:
             command.append("--no-alt-screen")
+        if options.instructions:
+            # A JSON string is a TOML string too. Quoted, no character of the text can end the value.
+            command += ["--config", f"developer_instructions={json.dumps(options.instructions)}"]
         if options.unattended is not None:
             command += [
                 "--ask-for-approval", "never", "--sandbox", "workspace-write",

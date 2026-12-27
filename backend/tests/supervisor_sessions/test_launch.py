@@ -36,6 +36,7 @@ from app.services.principal import Principal
 from app.services.providers import get_provider
 from app.services.providers.launch_contract import PROVIDER_REASONING_EFFORTS
 from app.services.supervisor_sessions import service
+from app.services.supervisor_sessions.charter import charter
 from app.services.user_sessions import create_session
 from tests.users.test_user_sessions import signin_config as signin_config
 
@@ -835,6 +836,14 @@ def test_setting_with_a_mode_that_cannot_be_listed_is_refused_at_start(tmp_path,
     assert settings_report(Settings(_env_file=None), {}, dotenv).invalid_fields == ["supervisor_permission_modes"]
 
 
+def _charter(provider, mode):
+    """The option that gives a harness its charter. Its text has its own tests in test_charter.py."""
+    text = charter(provider, mode, f"{sys.executable} {Path(mail_install.shim_path()).with_name('supervisor_api.py')}")
+    if provider == "claude-code":
+        return ["--append-system-prompt", text]
+    return ["--config", f"developer_instructions={json.dumps(text)}"]
+
+
 async def _command(env, monkeypatch, provider, mode):
     """The harness command that a launch with this mode builds."""
     monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,unattended,full_access")
@@ -865,7 +874,7 @@ async def test_claude_unattended_command(env, monkeypatch):
         "mcp__albiex-synth-city-mail", "Read", "Glob", "Grep", "Edit(./**)", "Write(./**)",
     )
     assert command == [
-        "claude", "--session-id", session_id, "--permission-mode", "dontAsk",
+        "claude", "--session-id", session_id, *_charter("claude-code", "unattended"), "--permission-mode", "dontAsk",
         "--allowedTools", *service.CLAUDE_UNATTENDED_TOOLS, "--setting-sources", "",
         "--strict-mcp-config", "--mcp-config", mcp_config, "--settings", hooks,
     ]
@@ -885,7 +894,8 @@ async def test_claude_unattended_loads_no_setting_sources(env, monkeypatch):
 async def test_codex_unattended_command(env, monkeypatch):
     command, _ = await _command(env, monkeypatch, "codex-cli", "unattended")
     assert command == [
-        "codex", "--cd", str(env.path), "--ask-for-approval", "never", "--sandbox", "workspace-write",
+        "codex", "--cd", str(env.path), *_charter("codex-cli", "unattended"),
+        "--ask-for-approval", "never", "--sandbox", "workspace-write",
         "--config", "sandbox_workspace_write.network_access=true",
         "--config", "sandbox_workspace_write.writable_roots=[]",
         "--config", f'mcp_servers.albiex-synth-city-mail.command="{sys.executable}"',
@@ -918,7 +928,7 @@ async def test_ask_command_is_unchanged(env, monkeypatch, provider, mode, added)
     command, session_id = await _command(env, monkeypatch, provider, mode)
     env.mail_check.assert_not_called()
     today = ["claude", "--session-id", session_id] if provider == "claude-code" else ["codex", "--cd", str(env.path)]
-    assert command == today + added
+    assert command == today + _charter(provider, mode) + added
 
 
 @pytest.mark.asyncio

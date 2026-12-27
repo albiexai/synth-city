@@ -114,7 +114,9 @@ class TeamDeletionConflictError(ValueError):
 
 _UNSET = object()
 TEAM_WORK_SETTINGS_AUDIT_SOURCE = "agent_team_service.update_work_settings"
-_OPTION_FIELDS = {field.name for field in fields(SpawnCommandOptions)} - {"omp_slot_id", "omp_plain_session_id", "unattended"}
+_OPTION_FIELDS = {field.name for field in fields(SpawnCommandOptions)} - {
+    "omp_slot_id", "omp_plain_session_id", "unattended", "instructions",
+}
 _PROVIDER_IDS = {provider.id for provider in get_providers()}
 _MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,255}$")
 _CONCRETE_MODEL_MARKERS = (".", "/", ":")

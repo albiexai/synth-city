@@ -32,7 +32,7 @@ from app.services.providers.base import SpawnCommandOptions
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from tests.auth_clients import gated_app
-from tests.supervisor_sessions.test_launch import _api, _launch, _model_slot, _owned_binding, env as env
+from tests.supervisor_sessions.test_launch import _api, _charter, _launch, _model_slot, _owned_binding, env as env
 from tests.users.test_mobile_sessions import mobile_config as mobile_config
 from tests.users.test_user_sessions import signin_config as signin_config
 
@@ -525,9 +525,10 @@ async def _resumed_command(env, monkeypatch, provider, mode="ask"):
 @pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
 async def test_verified_resume_reaches_real_launcher_with_exact_argv(env, monkeypatch, provider):
     command, session_id = await _resumed_command(env, monkeypatch, provider)
-    expected = ["claude", "--resume", session_id] if provider == "claude-code" else [
+    given = _charter(provider, "ask")
+    expected = ["claude", "--resume", session_id, *given] if provider == "claude-code" else [
         "codex", "--config", 'mcp_servers.albiex-synth-city-mail.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]',
-        "--cd", str(env.path), "resume", session_id,
+        "--cd", str(env.path), *given, "resume", session_id,
     ]
     assert command == expected
 

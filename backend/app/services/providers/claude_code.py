@@ -101,6 +101,8 @@ class ClaudeCodeProvider(AgentProvider):
                 )
             command += ["--effort", options.reasoning_effort]
 
+        if options.instructions:
+            command += ["--append-system-prompt", options.instructions]
         if options.unattended is not None:
             # Without the setting sources, no allow rule of the user or the repository can add to the list.
             command += [
