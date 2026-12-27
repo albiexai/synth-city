@@ -8,6 +8,9 @@
 # .env, never starts a real agent CLI, never contacts GitHub or another Albiex Synth City,
 # and never signals processes outside its own tmux server.
 #
+# Sign-in is always required. run/sign-in in the root runs the sign-in command
+# against this instance.
+#
 # It refuses to start (exit 2) when:
 #   - the tmux binary is not a real tmux executable (for example a launcher
 #     script that forces a shared team socket);
@@ -25,10 +28,7 @@
 #   E2E_ROOT        Temporary root (default: mktemp). It must be new, empty, or
 #                   marked with a .deck-e2e-root file. It is removed on exit.
 #   E2E_SKIP_BUILD  Set to 1 to reuse an existing frontend/dist.
-#   E2E_SIGNIN      Set to 1 for sign-in with the same-origin fake GitHub.
-#   E2E_SIGNIN_REQUIRED
-#                   Set to 1 to start with SIGNIN_REQUIRED on. run/sign-in in the
-#                   root then runs the sign-in command against this instance.
+#   E2E_SIGNIN      Set to 1 to add sign-in with the same-origin fake GitHub.
 #   E2E_KEEP_ROOT   Set to 1 to keep the temporary root after exit.
 #   E2E_TMUX        The tmux executable (default: the first tmux on PATH).
 #   E2E_NO_TMUX     Set to 1 to run without a tmux server. Albiex Synth City then sees no
@@ -48,7 +48,6 @@ if [[ -n "$BACKEND_LOG" && "$BACKEND_LOG" != /* ]]; then BACKEND_LOG="$PWD/$BACK
 INSTANCE_URL="http://127.0.0.1:$PORT"
 NO_TMUX="${E2E_NO_TMUX:-0}"
 SIGNIN="${E2E_SIGNIN:-0}"
-SIGNIN_REQUIRED="${E2E_SIGNIN_REQUIRED:-0}"
 ROOT_MARKER=".deck-e2e-root"
 
 refuse() {
@@ -59,7 +58,6 @@ refuse() {
 # --- Refusals that need no process -------------------------------------------
 
 [[ "$SIGNIN" == 0 || "$SIGNIN" == 1 ]] || refuse "E2E_SIGNIN must be 0 or 1"
-[[ "$SIGNIN_REQUIRED" == 0 || "$SIGNIN_REQUIRED" == 1 ]] || refuse "E2E_SIGNIN_REQUIRED must be 0 or 1"
 
 # Another Albiex Synth City (for example production Agent Mail) must not be reachable
 # through the caller's environment.
@@ -291,18 +289,16 @@ if [[ "$SIGNIN" == 1 ]]; then
     "GITHUB_DEVICE_FLOW_ENABLED=1"
   )
 fi
-if [[ "$SIGNIN_REQUIRED" == 1 ]]; then
-  CLEAN_ENV+=("SIGNIN_REQUIRED=1")
-  # The sign-in command with the backend's own environment and folder. scripts/synth-city would read the checkout's
-  # .env. The values are in the file, because the arguments of a process are not private.
-  SIGNIN_COMMAND="$RUN_DIR/sign-in"
-  (umask 077; {
-    echo '#!/usr/bin/env -S -i /bin/bash'
-    printf 'export %q\n' "${CLEAN_ENV[@]}"
-    printf 'cd %q && exec %q -m app.cli.sign_in\n' "$RUN_DIR" "$PYTHON"
-  } >"$SIGNIN_COMMAND")
-  chmod 700 "$SIGNIN_COMMAND"
-fi
+CLEAN_ENV+=("SIGNIN_REQUIRED=1")
+# The sign-in command with the backend's own environment and folder. scripts/synth-city would read the checkout's
+# .env. The values are in the file, because the arguments of a process are not private.
+SIGNIN_COMMAND="$RUN_DIR/sign-in"
+(umask 077; {
+  echo '#!/usr/bin/env -S -i /bin/bash'
+  printf 'export %q\n' "${CLEAN_ENV[@]}"
+  printf 'cd %q && exec %q -m app.cli.sign_in\n' "$RUN_DIR" "$PYTHON"
+} >"$SIGNIN_COMMAND")
+chmod 700 "$SIGNIN_COMMAND"
 
 # Not through run_clean: a backgrounded function is a subshell, and its PID
 # would not be the server's. env execs Python, so $! is the server itself.

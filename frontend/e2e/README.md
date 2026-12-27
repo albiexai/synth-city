@@ -20,18 +20,11 @@ Use `gap` to describe missing coverage tracked under #1579. An entry may include
 
 The required `e2e` job checks the map against the candidate source and the active journey manifest. It rejects missing or stale entries and specs absent from the active collection.
 
-## The two projects
+## The person of a journey
 
-A spec runs in one of two Playwright projects. Each project has its own instance.
+The instance always requires sign-in.
 
-| Project | Instance | Specs |
-|---|---|---|
-| `signed-in` | Sign-in is required (`E2E_SIGNIN_REQUIRED=1`). | The list in [`signed-in-specs.ts`](signed-in-specs.ts). |
-| `chromium` | Sign-in is off. | All others. |
-
-Add a new spec to the list, unless it is about a factory with sign-in off.
-
-The fixture option `person` says whose credential the page has. It is stored once, before the first page load of each tab. In `signed-in` it is `admin`. To use another person: `test.use({ person: 'member' })`.
+The fixture option `person` says whose credential the page has. It is stored once, before the first page load of each tab. It is `admin` unless a spec says otherwise: `test.use({ person: 'member' })`.
 
 | Person | Credential |
 |---|---|
@@ -54,7 +47,7 @@ The fixture option `person` says whose credential the page has. It is stored onc
 5. It builds `frontend/dist`, unless `E2E_SKIP_BUILD=1`.
 6. It writes the seed database with `scripts/e2e/seed.py`. The seed starts four fake panes for the "Release crew" team in the private tmux server. It always creates the admin and the member, with one session each, and stores only the digests of the sessions.
 7. It starts the backend on `127.0.0.1:$E2E_PORT` from the temporary root, so no `.env` file loads. The backend serves the UI on the same origin. The backend reports the instance root and the run token on `/health` (only on a test instance).
-8. With `E2E_SIGNIN_REQUIRED=1`, it also writes `run/sign-in` into the root. That script runs the sign-in command with the instance's own environment. The command prints a one-time code, and only in a terminal. Never let a code reach a step title, a message or a trace. Playwright also logs each address that a page opens while it waits for a locator.
+8. It writes `run/sign-in` into the root. That script runs the sign-in command with the instance's own environment. The command prints a one-time code, and only in a terminal. Never let a code reach a step title, a message or a trace. Playwright also logs each address that a page opens while it waits for a locator.
 9. On exit, it stops the backend, kills only the private tmux server and removes only a marked root.
 
 The instance sets `TEST_INSTANCE=1`. The backend does not start the dispatch scheduler or run the start-up relay cleanup.
@@ -82,9 +75,9 @@ The instance refuses to start (exit status 2) when:
 
 ### Ports and run identity
 
-`playwright.config.ts` chooses three free ports for each run: `E2E_PORT` and `E2E_SIGNED_IN_PORT` for the instances of the two projects, and `E2E_ISOLATION_PORT` for one more instance, started by `g0/isolation.spec.ts` and by `lane-f/signin.spec.ts` (a sign-in instance with `E2E_SIGNIN=1`). The run has one worker, so the two specs never use the port at the same time; each stops only the process it started. It also makes a random run token, `E2E_RUN_TOKEN`. So several runs on one host do not collide. Set one of these variables to choose a port yourself.
+`playwright.config.ts` chooses two free ports for each run: `E2E_PORT` for the run's instance, and `E2E_ISOLATION_PORT` for one more instance, started by `g0/isolation.spec.ts` and, with the fake GitHub (`E2E_SIGNIN=1`), by `lane-f/signin.spec.ts` and `lane-f/multi-user-directors.spec.ts`. The run has one worker, so these specs never use the port at the same time; each stops only the process it started. It also makes a random run token, `E2E_RUN_TOKEN`. So several runs on one host do not collide. Set one of these variables to choose a port yourself.
 
-Before the first journey, the guard fixture reads `/health` and refuses to run when the server is not a Deck test instance, or when it reports another run token. A run therefore never tests another agent's instance. The refusal message shows neither the token nor the root. Teardown stops the instances, so the ports are free again.
+Before the first journey, the guard fixture reads `/health` and refuses to run when the server is not a Deck test instance, or when it reports another run token. A run therefore never tests another agent's instance. The refusal message shows neither the token nor the root. Teardown stops the instance, so the port is free again.
 
 ### The seed clock
 
@@ -105,7 +98,7 @@ The guard has a self-test in `g0/guard.spec.ts`.
 
 Use the helpers:
 
-- `e2e/support/director-key.ts` enters the synthetic Director key: on the sign-in page (`submitKeyOnSignIn`) or, with sign-in off, when Deck asks for it.
+- `e2e/support/director-key.ts` enters the synthetic Director key, the emergency key, on the sign-in page (`submitKeyOnSignIn`).
 - `e2e/support/time.ts` gives the fixed browser zone and locale, the seed clock (`seedNow()`, `seedAgo()`) and local-time assertions (`localClockPattern()`, `localTimeText()`, `expectLocalTime()`).
 
 Use seeded names from `scripts/e2e/scenarios.py`. Do not depend on database IDs that the seed does not fix.
@@ -119,7 +112,7 @@ npm run e2e            # all @active journeys; starts and stops the instance
 npm run e2e:pending    # all @pending journeys
 npx playwright test e2e/g0/routes.spec.ts             # one file
 npx playwright test --grep "Overview"                 # journeys whose title matches
-npx playwright test --project=signed-in               # one project; both instances start
+E2E_SIGNIN=1 npx playwright test e2e/lane-f/fake-github.spec.ts   # the fake GitHub's own journeys
 ```
 
 The first run needs the backend venv (`backend/venv`), tmux and Chromium (`npx playwright install chromium`).
@@ -137,7 +130,7 @@ E2E_KEEP_ROOT=1 bash scripts/e2e-instance.sh
 E2E_REUSE_INSTANCE=1 npx playwright test e2e/g0/routes.spec.ts --headed
 ```
 
-Without the same `E2E_RUN_TOKEN`, the journeys refuse the running instance. For the `signed-in` project, export `E2E_SIGNED_IN_PORT` too, and start the instance with `E2E_PORT=$E2E_SIGNED_IN_PORT E2E_SIGNIN_REQUIRED=1`. Playwright starts an instance that does not run yet.
+Without the same `E2E_RUN_TOKEN`, the journeys refuse the running instance.
 
 After a failure, open the trace: `npx playwright show-trace test-results/<journey>/trace.zip`.
 
