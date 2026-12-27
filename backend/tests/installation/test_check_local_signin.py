@@ -39,7 +39,6 @@ class Body(httpx.AsyncByteStream):
 @pytest_asyncio.fixture
 async def factory(tmp_path, monkeypatch):
     """A factory with required sign-in and a public address: its check context and its instance id."""
-    monkeypatch.setattr(settings, "signin_required", True)
     monkeypatch.setattr(settings, "synth_city_public_url", ADDRESS + "/")
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'factory.db'}")
     async with engine.begin() as connection:
@@ -186,10 +185,8 @@ async def test_the_real_status_route_behind_a_proxy_on_this_computer(factory, pu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", [
-    {"signin_required": False}, {"synth_city_public_url": ""}, {"synth_city_public_url": "http://factory.invalid"},
-])
-async def test_no_row_and_no_request_without_the_switch_or_a_public_address(factory, public_endpoint, change):
+@pytest.mark.parametrize("change", [{"synth_city_public_url": ""}, {"synth_city_public_url": "http://factory.invalid"}])
+async def test_no_row_and_no_request_without_a_public_address(factory, public_endpoint, change):
     context, _ = factory
     context.settings = settings.model_copy(update=change)
     calls = public_endpoint(lambda request: unreachable())
@@ -198,7 +195,6 @@ async def test_no_row_and_no_request_without_the_switch_or_a_public_address(fact
 
 
 def test_doctor_lists_the_check(monkeypatch, tmp_path, capsys, public_endpoint):
-    monkeypatch.setattr(settings, "signin_required", True)
     monkeypatch.setattr(settings, "synth_city_public_url", ADDRESS)
     monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{tmp_path / 'absent.db'}")
     monkeypatch.setattr("app.services.installation.layout.DEDICATED_LAYOUT_PATH", tmp_path / "absent.toml")

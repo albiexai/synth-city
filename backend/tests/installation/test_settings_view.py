@@ -10,7 +10,7 @@ import pytest
 from pydantic import AliasChoices, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 
-from app.config import Settings
+from app.config import RETIRED_SETTINGS, Settings
 from app.services.installation import settings_view
 from app.services.installation.settings_view import (
     DISPLAYABLE_SETTINGS, SECRET_SETTINGS, UnclassifiedSettingError, classify, settings_in_force,
@@ -34,12 +34,11 @@ def _shown(settings, name):
     return settings_view._render(built_in.get(name) if value is None else value)
 
 
-@pytest.mark.parametrize("switch", ["false", "true"])
-def test_unset_session_limits_show_the_built_in_numbers(tmp_path, switch):
+def test_unset_session_limits_show_the_built_in_numbers(tmp_path):
     """The same number in .env changes something: it then also limits a remembered session."""
     dotenv = tmp_path / ".env"
-    dotenv.write_text(f"SIGNIN_REQUIRED={switch}\nUSER_SESSION_MAX_HOURS=168\nUSER_SESSION_IDLE_MINUTES=720\n")
-    current = Settings(_env_file=None, signin_required=switch == "true")
+    dotenv.write_text("USER_SESSION_MAX_HOURS=168\nUSER_SESSION_IDLE_MINUTES=720\n")
+    current = Settings(_env_file=None)
     for path, expected in ((tmp_path / "missing.env", (False, None)), (dotenv, (True, True))):
         rows = _rows(current, {}, path)
         for name, number in (("user_session_max_hours", "168"), ("user_session_idle_minutes", "720")):
@@ -159,10 +158,33 @@ def real_startup(monkeypatch):
 
 def test_required_sign_in_forces_mail_tokens_without_a_restart(tmp_path, real_startup):
     dotenv = tmp_path / ".env"
-    dotenv.write_text("SIGNIN_REQUIRED=true\nMAIL_CAPABILITY_TOKENS_REQUIRED=false\n")
+    dotenv.write_text("MAIL_CAPABILITY_TOKENS_REQUIRED=false\n")
     row = _rows(Settings(_env_file=dotenv), {}, dotenv)["mail_capability_tokens_required"]
-    assert row.is_set and row.forced_by == "SIGNIN_REQUIRED"
+    assert row.is_set and row.forced_by == "required sign-in"
     assert not row.restart_needed and not row.pending_change
+
+
+@pytest.mark.parametrize("value", ["true", "", "pasted-by-mistake"])
+@pytest.mark.parametrize("name", RETIRED_SETTINGS)
+def test_a_retired_setting_has_a_row_only_while_it_is_set(tmp_path, real_startup, name, value):
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(f"{name.upper()}={value}\nPORT=8123\n")
+    unset, in_file = Settings(_env_file=None), Settings(_env_file=dotenv)
+    line = {name.upper(): value}
+    for current, env, path, source in (
+        (in_file, {}, dotenv, "dotenv"), (Settings(_env_file=None, **{name: value}), line, tmp_path / "none", "environment"),
+    ):
+        report = settings_view.settings_report(current, env, path)
+        [row] = [row for row in report.rows if row.name == name]
+        assert row.model_dump() == {
+            "name": name, "env_name": name.upper(), "env_line": f"{name.upper()}=", "secret": True, "value": None,
+            "is_set": True, "source": source, "restart_needed": False, "pending_value": None, "pending_change": False,
+            "no_longer_used": True,
+        }
+        assert "pasted-by-mistake" not in report.model_dump_json()
+    # Only a retired setting has the note, and without a value there is no row.
+    assert [row["name"] for row in report.model_dump()["rows"] if "no_longer_used" in row] == [name]
+    assert name not in _rows(unset, {}, dotenv)
 
 
 def test_copy_line_ignores_pending_value_and_round_trips_as_dotenv(tmp_path, monkeypatch, real_startup):

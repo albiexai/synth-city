@@ -23,7 +23,6 @@ def machine(tmp_path, monkeypatch):
         controller_unit="controller.service", tmux_unit="agent-tmux.service", wsl=False,
     )
     monkeypatch.setattr(settings, "test_instance", True)
-    monkeypatch.setattr(settings, "signin_required", False)
     monkeypatch.setattr(settings, "harness_agent_user", None)
     return CheckContext(LayoutResult(layout, "file", None, []), settings, datetime.now(UTC), None, True)
 
@@ -153,13 +152,13 @@ async def test_dedicated_tmux_refuses_a_different_path(machine, monkeypatch, use
 
     async def read(*argv):
         calls.append(argv)
-        return "$1\n"
+        return "present" if argv[-1] == "--probe-socket-state" else "$1\n"
 
     monkeypatch.setattr(checks, "read_command", read)
     row = await check(machine, "permissions.tmux_socket_reachable")
 
     assert row.state == ("pass" if uses_wrapper else "unknown")
-    assert calls == ([(str(wrapper), "list-sessions", "-F", "#{session_id}")] if uses_wrapper else [])
+    assert {argv[0] for argv in calls} == ({str(wrapper)} if uses_wrapper else set())
 
 
 @pytest.mark.asyncio
@@ -193,14 +192,12 @@ async def test_resources_low_is_warn_not_fail(machine, monkeypatch, tmp_path, re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("mode", "severity", "state"), [
-    ("quick_start", "recommended", "warn"), ("dedicated", "required", "fail"),
-])
-async def test_operator_key_severity_by_mode(machine, monkeypatch, mode, severity, state):
+@pytest.mark.parametrize(("mode", "severity"), [("quick_start", "recommended"), ("dedicated", "required")])
+async def test_operator_key_severity_by_mode(machine, monkeypatch, mode, severity):
     monkeypatch.setattr(settings, "operator_token", "")
     machine.layout.layout.mode = mode
     result = await check(machine, "users.operator_key_present")
-    assert (result.severity, result.state) == (severity, state)
+    assert (result.severity, result.state) == (severity, "pass")
 
 
 @pytest.mark.asyncio
@@ -318,12 +315,10 @@ async def test_database_probe_respects_configured_read_only_mode(machine, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("signin_required", [False, True])
 @pytest.mark.parametrize(("mode", "state"), [(0o600, "pass"), (0o644, "fail")])
 async def test_operator_key_file_checks_mode_without_revealing_value(
-    machine, monkeypatch, tmp_path, caplog, mode, state, signin_required,
+    machine, monkeypatch, tmp_path, caplog, mode, state,
 ):
-    monkeypatch.setattr(settings, "signin_required", signin_required)
     settings_file = tmp_path / "fixture.env"
     key = "synthetic-operator-key"
     settings_file.write_text(f"OPERATOR_TOKEN={key}\n", encoding="utf-8")
@@ -341,14 +336,14 @@ async def test_operator_key_file_checks_mode_without_revealing_value(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("layout_mode", ["dedicated", "quick_start"])
-@pytest.mark.parametrize(("mode", "owner_offset", "last_line", "required"), [
+@pytest.mark.parametrize(("mode", "owner_offset", "last_line", "state"), [
     (0o600, 0, "OPERATOR_TOKEN=\n", "pass"),
     (0o644, 0, "OPERATOR_TOKEN=\n", "fail"),
     (0o600, 1, "OPERATOR_TOKEN=\n", "fail"),
     (0o644, 0, "OPERATOR_TOKEN='unfinished\n", "unknown"),
 ])
 async def test_a_later_empty_line_does_not_hide_a_stored_key(
-    machine, monkeypatch, tmp_path, layout_mode, mode, owner_offset, last_line, required,
+    machine, monkeypatch, tmp_path, layout_mode, mode, owner_offset, last_line, state,
 ):
     machine.layout.layout.mode = layout_mode
     settings_file = tmp_path / "fixture.env"
@@ -357,24 +352,21 @@ async def test_a_later_empty_line_does_not_hide_a_stored_key(
     owner = settings_file.stat().st_uid + owner_offset
     monkeypatch.setattr(secrets_env, "DOTENV", settings_file)
     monkeypatch.setattr(secrets_env.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=owner))
-    as_v46 = "unknown" if required == "unknown" else "fail" if layout_mode == "dedicated" else "warn"
 
-    for signin_required, state in ((False, as_v46), (True, required)):
-        monkeypatch.setattr(settings, "signin_required", signin_required)
-        row = await check(machine, "secrets.operator_key_file")
-        assert row.state == state
-        assert "synthetic-operator-key" not in row.model_dump_json()
-        if state != "unknown":
-            assert row.evidence["key_present"] == str(signin_required).lower()
+    row = await check(machine, "secrets.operator_key_file")
+
+    assert row.state == state
+    assert "synthetic-operator-key" not in row.model_dump_json()
+    if state != "unknown":
+        assert row.evidence["key_present"] == "true"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("file", "off", "required"), [
-    ("no key", "fail", "pass"), ("absent", "unknown", "pass"),
-    ("unreadable", "unknown", "unknown"), ("behind a closed folder", "unknown", "unknown"),
+@pytest.mark.parametrize(("file", "state"), [
+    ("no key", "pass"), ("absent", "pass"), ("unreadable", "unknown"), ("behind a closed folder", "unknown"),
 ])
-async def test_a_missing_operator_key_passes_only_with_required_signin(
-    machine, monkeypatch, tmp_path, file, off, required,
+async def test_a_missing_operator_key_passes_only_when_the_file_can_be_checked(
+    machine, monkeypatch, tmp_path, file, state,
 ):
     settings_file = tmp_path / "fixture.env"
     if file != "absent":
@@ -388,9 +380,7 @@ async def test_a_missing_operator_key_passes_only_with_required_signin(
 
         monkeypatch.setattr(secrets_env.os, "lstat", closed)
 
-    for signin_required, state in ((False, off), (True, required)):
-        monkeypatch.setattr(settings, "signin_required", signin_required)
-        assert (await check(machine, "secrets.operator_key_file")).state == state
+    assert (await check(machine, "secrets.operator_key_file")).state == state
 
 
 @pytest.mark.asyncio
@@ -409,31 +399,23 @@ async def test_check_commands_do_not_inherit_secret_variables(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode,signin,status,sessions,expected", [
-    ("dedicated", True, "present", "$1\n", "pass"),
-    ("dedicated", True, "present", "", "pass"),
-    ("dedicated", True, "present", None, "unknown"),
-    ("dedicated", True, "absent", None, "fail"),
-    ("dedicated", True, None, None, "unknown"),
-    ("dedicated", True, "unrecognized", None, "unknown"),
-    ("dedicated", False, "absent", None, "pass"),
-    ("quick_start", True, "present", "", "pass"),
-    ("quick_start", True, "absent", None, "pass"),
-    ("quick_start", True, None, None, "unknown"),
-    ("quick_start", False, "absent", None, "pass"),
-    # Without GitHub settings, but with SIGNIN_REQUIRED on.
-    ("dedicated", "required", "present", "$1\n", "pass"),
-    ("dedicated", "required", "absent", None, "fail"),
-    ("quick_start", "required", None, None, "unknown"),
+@pytest.mark.parametrize("mode,status,sessions,expected", [
+    ("dedicated", "present", "$1\n", "pass"),
+    ("dedicated", "present", "", "pass"),
+    ("dedicated", "present", None, "unknown"),
+    ("dedicated", "absent", None, "fail"),
+    ("dedicated", None, None, "unknown"),
+    ("dedicated", "unrecognized", None, "unknown"),
+    ("quick_start", "present", "", "pass"),
+    ("quick_start", "absent", None, "pass"),
+    ("quick_start", None, None, "unknown"),
 ])
 async def test_tmux_permissions_checks_the_signin_supervisor_socket(
-    machine, monkeypatch, mode, signin, status, sessions, expected,
+    machine, monkeypatch, mode, status, sessions, expected,
 ):
     machine.layout.layout.mode = mode
     wrapper = str(machine.layout.layout.install_root / "bin/tmux")
     monkeypatch.setattr(checks.shutil, "which", lambda binary: wrapper)
-    monkeypatch.setattr(permissions, "missing_signin_settings", lambda config: () if signin is True else ("fixture",))
-    monkeypatch.setattr(settings, "signin_required", signin == "required")
     calls = []
 
     async def read(*argv):
@@ -447,11 +429,10 @@ async def test_tmux_permissions_checks_the_signin_supervisor_socket(
     monkeypatch.setattr(checks, "read_command", read)
     row = await check(machine, "permissions.tmux_socket_reachable")
     assert row.state == expected
-    expected_calls = [(wrapper, "list-sessions", "-F", "#{session_id}")]
-    if signin:
-        expected_calls.append((wrapper, "--supervisor-server", "--probe-socket-state"))
-        if status == "present":
-            expected_calls.append((wrapper, "--supervisor-server", "list-sessions", "-F", "#{session_id}"))
+    expected_calls = [(wrapper, "list-sessions", "-F", "#{session_id}"),
+                      (wrapper, "--supervisor-server", "--probe-socket-state")]
+    if status == "present":
+        expected_calls.append((wrapper, "--supervisor-server", "list-sessions", "-F", "#{session_id}"))
     assert calls == expected_calls
 
 
@@ -512,7 +493,6 @@ def fake_tmux(install_root, monkeypatch, supervisor, ordinary="reachable"):
 async def test_only_plain_tmux_in_a_quick_start_passes_without_a_supervisor_server(
     machine, monkeypatch, tmp_path, supervisor, quick_start, dedicated,
 ):
-    monkeypatch.setattr(settings, "signin_required", True)
     fake_tmux(tmp_path, monkeypatch, supervisor)
     for mode, expected in (("quick_start", quick_start), ("dedicated", dedicated)):
         machine.layout.layout.mode = mode
