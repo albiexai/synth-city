@@ -12,7 +12,7 @@ from uuid import uuid4
 from anyio import CancelScope, move_on_after
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,6 +37,7 @@ from app.services.bridge_terminal_tokens import (
 from app.services.cc_bridge.pty_relay import parse_control_message
 from app.services.principal import Principal
 from app.services.supervisor_sessions import pane_hub, service, writer
+from app.services.supervisor_sessions.charter import CHAT_REVISION
 from app.services.supervisor_sessions.pane_input import InputBatch, InputItem
 from app.services.supervisor_sessions.terminal_authority import supervisor_terminal_role, visible_roles
 from app.services.team_directors_service import serialize_policy_write
@@ -74,6 +75,13 @@ class SupervisorSessionView(BaseModel):
     started_at: datetime | None
     ended_at: datetime | None
     end_reason: str | None
+    # It was started with the current chat rules. Without them, chat needs a fresh start.
+    chat_ready: bool = Field(validation_alias=AliasChoices("chat_ready", "chat_revision"))
+
+    @field_validator("chat_ready", mode="before")
+    @classmethod
+    def _has_the_current_chat_rules(cls, value: bool | int | None) -> bool:
+        return value is True or value == CHAT_REVISION
 
     @field_validator("permission_mode", mode="before")
     @classmethod

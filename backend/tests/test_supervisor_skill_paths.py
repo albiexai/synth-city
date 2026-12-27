@@ -74,6 +74,12 @@ def test_the_guide_is_in_the_sidebar_the_index_the_playbook_and_the_skill():
     assert "docs/guide/supervisor-guide.md" in NEW.read_text()
 
 
+def test_the_skill_puts_the_charter_first_and_links_its_reserved_actions():
+    text = NEW.read_text()
+    assert "When the two differ, follow the charter." in text
+    assert "docs/guide/supervisor-guide.md#reserved-actions" in text and "\n### Reserved actions\n" in GUIDE.read_text()
+
+
 @pytest.mark.invariant
 def test_the_guide_keeps_the_safety_rules_and_the_exit_codes():
     guide = GUIDE.read_text()

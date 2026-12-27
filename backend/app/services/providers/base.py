@@ -73,6 +73,7 @@ class SpawnCommandOptions:
     omp_slot_id: int | None = None
     omp_plain_session_id: str | None = None
     unattended: UnattendedLaunch | None = None  # only for a managed Supervisor, never for a team slot
+    instructions: str | None = None  # the charter of a managed Supervisor, never for a team slot
 
 
 class ProviderLaunchError(ValueError):

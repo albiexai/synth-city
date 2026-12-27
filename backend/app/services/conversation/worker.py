@@ -32,6 +32,7 @@ from app.services.conversation.states import end_delivery, move
 from app.services.conversation.store import next_waiting
 from app.services.conversation.tasks import stop_if_cancelled, to_the_end
 from app.services.supervisor_sessions import writer
+from app.services.supervisor_sessions.charter import CHAT_REVISION
 from app.services.supervisor_sessions.chat_delivery import DeliveryProgress, DeliveryResult, stopped
 from app.services.supervisor_sessions.chat_screen import CHAT_HARNESSES
 from app.services.supervisor_sessions.pane_hub import PaneHub, get_pane_hub
@@ -42,8 +43,6 @@ _pause = asyncio.sleep
 # At a shutdown a delivery cleans up its terminal first. Then it stores its end.
 _STOP_LIMIT = 2 * DELIVERY_CLEAN_UP
 
-# Only a session that was started with these chat rules gets chat. The charter (CV-D1) will own this number.
-CHAT_REVISION = 1
 _NOT_TOLD = {"link_removed", "user_removed"}  # The chat is gone.
 # These reasons of a delivery have their own notice. ``not_now`` has none: the next look finds out what changed.
 _WAITS = {"unsent_text", "typing", "narrow_terminal", "no_bracketed_paste", "not_now"}
@@ -74,7 +73,7 @@ async def _judge(db: AsyncSession, message: ConversationMessage, now: datetime) 
         return _Next(message, "waiting", "ended" if target.situation == "ended" else "other_wait")
     if target.session.provider not in CHAT_HARNESSES:
         return _Next(message, "failed", "harness_unsupported")
-    if target.session.chat_revision != CHAT_REVISION:
+    if target.session.chat_revision != CHAT_REVISION:  # Its conversation started without the chat rules of the charter.
         return _Next(message, "failed", "start_fresh")
     return _Next(message, "delivering", session=target.session)
 
