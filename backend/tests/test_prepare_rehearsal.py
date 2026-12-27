@@ -49,19 +49,16 @@ ALIVE = {
     "agent_team_presets": {"autonomy_enabled": (1, 0), "dispatch_paused": (0, 1),
                            "github_publish_summaries_enabled": (1, 0), "parent_issue_url": (OLD_TEXT, None)},
     "team_github_scopes": {"enabled": (1, 0), "github_app_installation_id": (5, None)},
-    "github_backlog_coordination": {"enabled": (1, 0)},
-    "github_issue_closures": {"completed_at": (None, SET)},
+    "github_backlog_coordination": {"enabled": (1, 0)}, "github_issue_closures": {"completed_at": (None, SET)},
     "campaign_design_findings": {"publication": ("pending", GONE), "kind": ("differs", GONE)},
-    "user_sessions": {"revoked_at": (None, SET)},
-    "signin_attempts": {"consumed_at": (None, GONE)},
+    "user_sessions": {"revoked_at": (None, SET)}, "signin_attempts": {"consumed_at": (None, GONE)},
     "supervisor_report_grants": {"digest": (HASH, GONE)},
     "mail_external_actors": {"token_hash": (HASH, "ended:1"), "revoked_at": (None, None)},
     "mail_agent_sessions": {"closed_at": (None, SET), "capability_token_hash": (HASH, None),
                             "mailbox_status": ("connected", "offline"), "wake_enabled": (1, 0)},
     "conversation_links": {"removed_at": (None, SET)},
     "conversation_link_codes": {"used_at": (None, None), "cancelled_at": (None, SET)},
-    "conversation_messages": {"state": ("waiting", "failed")},
-    "conversation_parts": {"state": ("sending", "failed")},
+    "conversation_messages": {"state": ("waiting", "failed")}, "conversation_parts": {"state": ("sending", "failed")},
     "conversation_confirmations": {"state": ("open", "cancelled"), "cancelled_at": (None, SET)},
     "mail_messages": {"request_status": ("pending", "superseded")},
     "github_approval_requests": {"status": ("pending", "superseded")},
@@ -70,8 +67,7 @@ ALIVE = {
     "github_revision_reviews": {"status": ("active", GONE)},  # with the watch that it belongs to
     "github_required_check_watches": {"completion_kind": (None, GONE)},
     "github_owner_observation_pauses": {"status": ("paused", "ended")},
-    "campaign_pace_requests": {"status": ("due", "closed")},
-    "agent_pane_bindings": {"pane_pid": (4242, GONE)},
+    "campaign_pace_requests": {"status": ("due", "closed")}, "agent_pane_bindings": {"pane_pid": (4242, GONE)},
     "mail_pane_lifecycles": {"retired_at": (None, SET)},
     "supervisor_sessions": {"state": ("running", "stopped"), "ended_at": (None, SET), "pane_pid": (4242, None)},
     "supervisor_writer_reservations": {"released_at": (None, SET)},
@@ -92,15 +88,12 @@ VALUES = {
     "mail_external_actors": {"browser_user_id": None, "browser_admission": None, "browser_session_id": None,
                              "kind": "supervisor"},
     "managed_supervisor_runs": {"run_id": "r", "specification": {"bindings": {"1": {"key": "k", "version": 1}}} | OLD_JSON},
-    "supervisor_run_events": {"run_id": "r"},
-    "supervisor_report_grants": {"run_id": "r", "actor_generation": HASH},
+    "supervisor_run_events": {"run_id": "r"}, "supervisor_report_grants": {"run_id": "r", "actor_generation": HASH},
     "conversation_link_codes": {"code_sha256": sha256(CODE.upper().encode()).hexdigest(), "channel": "slack"},
     "conversation_links": {"channel": "slack", "account_key": "T1", "chat_key": "D1", "sender_key": "U1"},
-    "campaigns": {"status": "active"},
-    "mail_team_members": {"participant_kind": "repo"},
-    "campaign_design_reviews": {"verdict": None},
-    "campaign_upgrade_backfill": {"status": "none"},
-    "github_commit_status_history": {"required_state": "required"},
+    "campaigns": {"status": "active"}, "mail_agent_sessions": {"cwd": "/"},
+    "mail_team_members": {"participant_kind": "repo"}, "campaign_design_reviews": {"verdict": None},
+    "campaign_upgrade_backfill": {"status": "none"}, "github_commit_status_history": {"required_state": "required"},
     "github_merge_attempts": {"status": "merged"},
     "github_workspaces": {"path": f"{OLD_PATH}/../dispatch-1", "released_at": None},
     "github_work_items": {"issue_number": 12, "issue_url": f"https://github.com/{REPOSITORY}/issues/12",
@@ -342,6 +335,8 @@ def test_a_dry_run_reports_the_same_and_a_second_run_finds_nothing(copy):
     ("CREATE TRIGGER back AFTER DELETE ON signin_attempts BEGIN INSERT INTO signin_attempts "
      "SELECT OLD.id, OLD.handle_sha256, 'local', NULL, 1, OLD.created_at, OLD.expires_at, NULL, NULL, 0; END",
      "signin_attempts"),
+    ("CREATE TRIGGER back AFTER UPDATE ON conversation_messages BEGIN UPDATE conversation_messages SET state = 'waiting'; "
+     "END", "conversation_messages.state"),
 ])
 def test_a_leftover_is_named_and_everything_is_rolled_back(copy, statement, left):
     change(copy.file, statement)
@@ -349,6 +344,33 @@ def test_a_leftover_is_named_and_everything_is_rolled_back(copy, statement, left
     code, output = copy.run("--apply")
     assert code == 1 and f"left: {left}\n" in output and "DONE" not in output
     assert dump(copy.file) == before
+
+
+# Every column that can be the only one that knows an old repository or an old path.
+SOURCES = {
+    "source": "team_github_scopes.repo_name github_issue_closures.repo_name campaign_design_reviews.repo_name",
+    "other/source": """github_issue_links.repository github_milestone_waits.repository github_repository_names.name
+        github_check_run_history.repository github_commit_status_history.repository github_merge_attempts.repository
+        github_accepted_source_imports.accepted_repository""",
+    "https://github.com/other/source/issues/7": """github_work_items.issue_url agent_team_presets.parent_issue_url
+        campaign_design_findings.followup_issue_url""",
+    "/elsewhere": """team_github_scopes.repo_path agent_team_slots.repo_path agent_team_slots.workspace_trust_target
+        mail_team_members.repo_path agent_team_launch_items.repo_path github_workspaces.path projects.path
+        mail_agent_sessions.cwd supervisor_sessions.checkout_path backups.file_path usage_cache.project_path
+        session_cache.project_folder bridge_session_attachments.storage_path bridge_session_attachments.agent_path""",
+    '{"checkout": "/elsewhere"}': "managed_supervisor_runs.specification",
+    '[{"repository": "other/source"}]': "github_issue_links.blockers campaign_backlog_readings.target",
+}
+
+
+@pytest.mark.parametrize("source, value", [(source, value) for value, names in SOURCES.items() for source in names.split()])
+def test_an_old_value_that_only_one_column_knows_is_found_elsewhere(copy, source, value):
+    table, column = source.split(".")
+    change(copy.file, f"UPDATE {table} SET {column} = ? WHERE rowid = 1", value)
+    change(copy.file, "UPDATE marketplaces SET url = 'file:///elsewhere/x other/source.git acme/source'")
+    before = dump(copy.file)
+    code, output = copy.run("--apply")
+    assert code == 1 and "left: marketplaces.url\n" in output and dump(copy.file) == before
 
 
 def test_the_output_never_shows_a_value(copy):
@@ -378,9 +400,11 @@ def other_schema(statement):
                          "CREATE TABLE deck_compat_migrations (name TEXT, applied_at TEXT)"), "deck_compat_migrations"),
     (other_schema("CREATE TABLE sqliteXnotes (body TEXT)"), "sqliteXnotes"),
     (other_schema("ALTER TABLE projects ADD COLUMN token TEXT"), "projects"),
+    (other_schema("ALTER TABLE projects ADD COLUMN shown TEXT AS (name) VIRTUAL"), "projects"),
+    (other_schema("ALTER TABLE deck_compat_migrations ADD COLUMN shown TEXT AS (name) VIRTUAL"), "deck_compat_migrations"),
     (other_schema("DROP TABLE conversation_parts"), "conversation_parts"),
     (lambda copy: copy.file.with_name("none.db"), "not found"),
-], ids=["same", "relative", "symlink", "hardlink", "new-table", "like-the-ledger", "other-ledger", "like-internal", "new-column", "old-schema", "missing"])
+], ids=["same", "relative", "symlink", "hardlink", "new-table", "like-the-ledger", "other-ledger", "like-internal", "new-column", "generated-column", "generated-in-ledger", "old-schema", "missing"])
 def test_a_wrong_file_is_refused_and_not_changed(copy, prepare, reason):
     database = prepare(copy)
     before = dump(copy.file), dump(copy.configured)
