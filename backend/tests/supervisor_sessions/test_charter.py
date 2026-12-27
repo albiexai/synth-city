@@ -86,6 +86,9 @@ async def test_charter_names_existing_tools():
     note = header.confirmed("fixture", ConversationConfirmation(action="Release", target="v1"))
     assert note.startswith("The owner confirmed request ") and '"The owner confirmed request …"' in text
     assert "`[Synth City chat]`" in text and '"The owner\'s words"' in text and "`<pasted_content>`" in text
+    # A claim right after the header can be too early. The charter names the answer of that case.
+    assert "`conversation_confirmation_open`" in text
+    assert '"conversation_confirmation_open"' in (ROOT / "backend/app/services/conversation/claims.py").read_text()
 
 
 async def test_guide_and_charter_have_the_same_list():
