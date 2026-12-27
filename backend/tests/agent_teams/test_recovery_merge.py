@@ -364,7 +364,6 @@ async def test_recovery_authority_lock_removal(db, stopped_merge, monkeypatch, l
 
 @pytest.mark.parametrize("caller", ["director", "operator", "leader"])
 async def test_retry_records_the_actual_caller(db, monkeypatch, signin_config, caller):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(deps.peer_process, "pane_is_alive", lambda pid, start: (pid, start) == (1000, "start-0"))
     monkeypatch.setattr(agent_mail_service, "auto_nudge_members", AsyncMock())
     item, members, tokens = await _dispatch_approval_fixture(db)

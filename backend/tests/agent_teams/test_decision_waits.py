@@ -73,7 +73,6 @@ async def _initial(db, *, delivered=False):
 
 
 async def _continuation(db, client, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: True)
     item, _scope, members, tokens, _workspace = await _continuation_approval_fixture(db)
     _stub_continuation_github(monkeypatch)

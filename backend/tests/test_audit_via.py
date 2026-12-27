@@ -419,12 +419,10 @@ async def test_a_valid_session_wins_over_the_origin_and_caller_claims_are_never_
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("strict", [True, False])
 @pytest.mark.parametrize("case", ["invalid", "closed", "stale"])
 async def test_a_bad_session_token_refuses_the_write_and_is_recorded_as_unattributed(
-        client, db, preset, tmp_path, monkeypatch, case, strict):
+        client, db, preset, tmp_path, monkeypatch, case):
     """The attribution rule does not depend on whether Mail enforces capability tokens (review 5930749403, P2)."""
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", strict)
     changes = {"closed": {"closed_at": datetime.utcnow()}, "stale": {"mailbox_status": "offline"}}.get(case, {})
     await _agent_session(db, tmp_path, preset, **changes)
     token = "not-the-token" if case == "invalid" else SESSION_TOKEN
@@ -440,13 +438,11 @@ async def test_a_bad_session_token_refuses_the_write_and_is_recorded_as_unattrib
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("strict", [True, False])
 @pytest.mark.parametrize("pane_alive,expected", [(True, "mail_tool"), (False, "api")])
 async def test_a_role_bearing_session_is_attributed_only_while_its_pane_is_alive(
-        client, db, preset, tmp_path, monkeypatch, strict, pane_alive, expected):
+        client, db, preset, tmp_path, monkeypatch, pane_alive, expected):
     """A slot-bound session needs its bound pane alive, under either Mail setting. The pane reader is faked."""
     from app.api.v1 import deps
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", strict)
     monkeypatch.setattr(deps.peer_process, "pane_is_alive", lambda pid, start: pane_alive)
     session = await _agent_session(db, tmp_path, preset, bound_pane_pid=424242, bound_pane_proc_start="fake-start")
     response = await _campaign(client, preset, **{"X-Synth-City-Session-Token": SESSION_TOKEN})
@@ -475,9 +471,7 @@ async def test_a_role_bearing_session_without_a_recorded_pane_is_refused(client,
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("strict", [True, False])
-async def test_a_valid_session_is_attributed_under_either_setting(client, db, preset, tmp_path, monkeypatch, strict):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", strict)
+async def test_a_valid_session_is_attributed_under_either_setting(client, db, preset, tmp_path, monkeypatch):
     session = await _agent_session(db, tmp_path, preset)
     response = await _campaign(client, preset, **{"X-Synth-City-Session-Token": SESSION_TOKEN})
     assert response.status_code == 403
