@@ -16,11 +16,13 @@ from sqlalchemy import event, func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
-from app.models.database import FactoryAuditEvent, FactoryContextKey
+from app.models.database import FactoryAuditEvent, FactoryContextKey, FactoryUser
 from app.services import factory_audit_service as audit
 from app.services import factory_metrics_service as metrics
 from app.services.user_bootstrap import ensure_bootstrap_admin
+from app.services.user_sessions import USER_SESSION_HEADER
 from tests.agent_teams.ready_round import dispatch_ready
+from tests.auth_clients import admin, director, member
 
 pytestmark = pytest.mark.asyncio
 
@@ -1173,11 +1175,27 @@ import httpx as _httpx
 
 _OPERATOR = "synthetic-c08-operator"
 _OPERATOR_HEADERS = {"X-Synth-City-Operator-Token": _OPERATOR}
-_UI_OPERATOR_HEADERS = {**_OPERATOR_HEADERS, "Origin": "http://localhost:5173"}
+_UI = {"Origin": "http://localhost:5173"}
 _LEADER = {"slot": 11, "member": 21, "session": 31, "token": "synthetic-leader-session"}
 _OWNER = {"slot": 12, "member": 22, "session": 32, "token": "synthetic-owner-session"}
 _OTHER = {"slot": 13, "member": 23, "session": 33, "token": "synthetic-other-session"}
 _FIXED_LEASE = datetime(2026, 10, 6, 11, 30, 0)
+
+
+async def _signed_in(role: str = "director") -> dict:
+    """The session header of one person per database, made by ``auth_clients``: a Director of team 7, unless the
+    route is an admin's or a plain read."""
+    import app.database as database
+    from app.main import app
+
+    people = vars(database.AsyncSessionLocal).setdefault("people", {})
+    if role not in people:
+        async with database.AsyncSessionLocal() as db:
+            caller_of = {"director": lambda: director(app, db, 7), "admin": lambda: admin(app, db),
+                         "member": lambda: member(app, db)}[role]
+            async with caller_of() as caller:
+                people[role] = {USER_SESSION_HEADER: caller.headers[USER_SESSION_HEADER]}
+    return people[role]
 
 
 def _session_headers(identity: dict) -> dict:
@@ -1255,7 +1273,7 @@ async def client(store):
 async def _seed_team(maker, *, autonomy: bool = False, auth_mode: str = "ambient") -> dict:
     """Seed one team with distinct slot, member and session identities."""
     from app.models.database import (
-        AgentTeamPreset, AgentTeamSlot, MailAgentSession, MailTeamMember, TeamGithubScope,
+        AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, MailAgentSession, MailTeamMember, TeamGithubScope,
     )
 
     async with maker() as db:
@@ -1288,6 +1306,8 @@ async def _seed_team(maker, *, autonomy: bool = False, auth_mode: str = "ambient
                     identity["token"].encode("utf-8")).hexdigest(),
                 mailbox_status="connected", bound_pane_pid=4000 + identity["slot"],
                 bound_pane_proc_start=f"start-{identity['slot']}"))
+            db.add(AgentPaneBinding(preset_id=preset.id, slot_id=identity["slot"], pane_pid=4000 + identity["slot"],
+                                    pane_proc_start=f"start-{identity['slot']}"))
         scope = TeamGithubScope(
             id=5, preset_id=preset.id, repo_owner="matrix-owner", repo_name="matrix-repo",
             repo_path="/tmp/matrix-repo", base_ref="origin/master", github_auth_mode=auth_mode,
@@ -1654,7 +1674,7 @@ async def test_c09_autonomy_route_refuses_and_records_missing_leader(store, clie
                          {"id": _LEADER["slot"]})
         await db.commit()
 
-    refused = await client.patch("/api/v1/agent-teams/presets/7", headers=_OPERATOR_HEADERS,
+    refused = await client.patch("/api/v1/agent-teams/presets/7", headers=await _signed_in(),
                                  json={"autonomy_enabled": True})
 
     assert refused.status_code == 400
@@ -1689,7 +1709,7 @@ async def test_c09_leader_change_success_and_audit_rollback_are_separate(store, 
 
     monkeypatch.setattr(_audit, "record_event", failing)
     failed = await client.put(
-        "/api/v1/agent-teams/presets/7/leader", headers=_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/presets/7/leader", headers=await _signed_in(),
         json={"leader_slot_id": _OTHER["slot"], "expected_leader_slot_id": _LEADER["slot"],
               "expected_updated_at": await expected_now(), "reason": "rotation"})
     assert failed.status_code == 500
@@ -1701,7 +1721,7 @@ async def test_c09_leader_change_success_and_audit_rollback_are_separate(store, 
 
     monkeypatch.setattr(_audit, "record_event", original)
     changed = await client.put(
-        "/api/v1/agent-teams/presets/7/leader", headers=_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/presets/7/leader", headers=await _signed_in(),
         json={"leader_slot_id": _OTHER["slot"], "expected_leader_slot_id": _LEADER["slot"],
               "expected_updated_at": await expected_now(), "reason": "rotation"})
     assert changed.status_code == 200
@@ -2035,7 +2055,7 @@ async def _check_c09_prepared_resume_route_records_actual_outcome(
         monkeypatch.setattr(_audit, "record_event", failing)
 
     response = await client.post("/api/v1/agent-teams/presets/7/work-items/87/resume-attempt",
-                                 headers=_UI_OPERATOR_HEADERS, json=body)
+                                 headers={**await _signed_in(), **_UI}, json=body)
 
     assert response.status_code == status_code, response.text
     facts = await _facts(store, event_kind="prepared_attempt_resume")
@@ -2084,7 +2104,7 @@ async def test_c09_scope_lookup_race_and_authority_refusals_are_recorded(store, 
 
     monkeypatch.setattr(github_app_auth_service, "resolve_installation", racing_lookup)
     raced = await client.patch("/api/v1/agent-teams/github-scopes/5",
-                               headers=_OPERATOR_HEADERS, json={"enabled": True})
+                               headers=await _signed_in(), json={"enabled": True})
     assert raced.status_code == 409
     assert raced.json()["detail"] == "scope_changed_during_app_lookup"
 
@@ -2095,7 +2115,7 @@ async def test_c09_scope_lookup_race_and_authority_refusals_are_recorded(store, 
     await _seed_work(store, item_id=88, status="dispatched", workspace_id=98,
                      lease_token="synthetic-lease-88")
     in_use = await client.patch("/api/v1/agent-teams/github-scopes/5",
-                                headers=_OPERATOR_HEADERS, json={"repo_name": "renamed"})
+                                headers=await _signed_in(), json={"repo_name": "renamed"})
     assert in_use.status_code == 409
     assert in_use.json()["detail"] == "scope_identity_in_use"
 
@@ -2123,11 +2143,12 @@ async def test_c09_scope_writer_reservation_contention_is_refused_and_recorded(s
     await _seed_team(store)
     async with store.begin() as db:
         await ensure_bootstrap_admin(await db.connection())
+    signed_in = {**await _signed_in(), **_UI}  # made before the competing writer takes the lock
     holder = store()
     # Begin a competing write transaction and keep its lock.
     await holder.execute(text("UPDATE agent_team_presets SET name = name WHERE id = 7"))
     patch = asyncio.create_task(client.patch(
-        "/api/v1/agent-teams/github-scopes/5", headers=_UI_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/github-scopes/5", headers=signed_in,
         json={"dispatch_label": "contended-label"}))
     try:
         # The reservation waits for the 5 s busy timeout; release after it.
@@ -2386,7 +2407,7 @@ async def test_c09_release_remedy_refusals_record_actor_and_keep_guards(store, c
 
     not_leased = await client.post(
         "/api/v1/agent-teams/github-scopes/5/workspaces/104/force-release",
-        headers=_OPERATOR_HEADERS,
+        headers=await _signed_in(),
         json={"force": True, "expected_leased_at": _lease_iso(), "reason": "fixture"})
     not_releasable = await client.post(
         "/api/v1/agent-teams/dispatch-status", headers=_session_headers(_OWNER),
@@ -2472,7 +2493,7 @@ async def test_c09_autonomy_policy_write_is_atomic_with_its_fact(store, client, 
 
     monkeypatch.setattr(_audit, "record_event", failing)
     failed = await client.patch(
-        "/api/v1/agent-teams/presets/7", headers=_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/presets/7", headers=await _signed_in(),
         json={"autonomy_enabled": True, "name": "Renamed during failure"})
     assert failed.status_code == 500
     async with store() as db:
@@ -2483,7 +2504,7 @@ async def test_c09_autonomy_policy_write_is_atomic_with_its_fact(store, client, 
 
     monkeypatch.setattr(_audit, "record_event", original)
     applied = await client.patch(
-        "/api/v1/agent-teams/presets/7", headers=_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/presets/7", headers=await _signed_in(),
         json={"autonomy_enabled": True})
     assert applied.status_code == 200
     facts = await _facts(store, event_kind="policy_change")
@@ -2513,7 +2534,7 @@ async def test_c11_continuation_policy_route_records_every_changed_setting(store
 
     response = await client.patch(
         "/api/v1/agent-teams/github-scopes/5/continuation-policy",
-        headers=_OPERATOR_HEADERS, json=new)
+        headers=await _signed_in(), json=new)
 
     assert response.status_code == 200
     facts = await _facts(store, event_kind="policy_change")
@@ -2542,7 +2563,7 @@ async def test_r05_scope_route_records_every_finite_policy_value(store, client):
            "max_build_parallelism": 3, "builds_out_of_tree": True}
 
     response = await client.patch(
-        "/api/v1/agent-teams/github-scopes/5", headers=_UI_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/github-scopes/5", headers={**await _signed_in(), **_UI},
         json={**new, "build_command_hint": "make -j{parallelism} -C {build_dir}"})
 
     assert response.status_code == 200, response.text
@@ -2568,7 +2589,7 @@ async def test_c09_stale_leader_cas_is_refused_and_recorded(store, client):
             "SELECT updated_at FROM agent_team_presets WHERE id = 7"))).scalar_one()
 
     response = await client.put(
-        "/api/v1/agent-teams/presets/7/leader", headers=_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/presets/7/leader", headers=await _signed_in(),
         json={"leader_slot_id": _OTHER["slot"], "expected_leader_slot_id": _OWNER["slot"],
               "expected_updated_at": str(updated_at), "reason": "stale expectation"})
 
@@ -2655,9 +2676,9 @@ async def test_c09_active_cancellation_records_one_action_and_its_notice(store, 
     url = "/api/v1/agent-teams/github-work-items/50/scope-revisions/1/cancel"
     body = {"cancel": True, "dispatch_nonce": _NONCE, "reason": "fixture cancel"}
 
-    first = await client.post(url, headers=_UI_OPERATOR_HEADERS, json=body)
-    replay = await client.post(url, headers=_UI_OPERATOR_HEADERS, json=body)
-    conflict = await client.post(url, headers=_UI_OPERATOR_HEADERS,
+    first = await client.post(url, headers={**await _signed_in(), **_UI}, json=body)
+    replay = await client.post(url, headers={**await _signed_in(), **_UI}, json=body)
+    conflict = await client.post(url, headers={**await _signed_in(), **_UI},
                                  json={**body, "reason": "a different reason"})
 
     assert (first.status_code, replay.status_code, conflict.status_code) == (200, 200, 409)
@@ -2717,7 +2738,7 @@ async def _check_c09_active_cancellation_notice_failure_keeps_committed_action(
     url = "/api/v1/agent-teams/github-work-items/55/scope-revisions/1/cancel"
     body = {"cancel": True, "dispatch_nonce": _NONCE, "reason": "fixture cancel"}
 
-    failed = await client.post(url, headers=_OPERATOR_HEADERS, json=body)
+    failed = await client.post(url, headers=await _signed_in(), json=body)
     assert failed.status_code == 500
     committed = await _protected(store, 55)
     assert committed[2] == [(ids["revision"], "superseded", 0, None)]
@@ -2726,7 +2747,7 @@ async def _check_c09_active_cancellation_notice_failure_keeps_committed_action(
     assert [f["action_outcome"] for f in notices] == ["uncertain"]
 
     monkeypatch.setattr(agent_mail_service, "send_direct_message", original_send)
-    retried = await client.post(url, headers=_OPERATOR_HEADERS, json=body)
+    retried = await client.post(url, headers=await _signed_in(), json=body)
     assert retried.status_code == 200
     actions = await _facts(store, event_kind="recovery_cancellation")
     assert [(f["action_outcome"], f["revision_id"]) for f in actions] == [
@@ -2758,9 +2779,9 @@ async def test_c09_initial_cancellation_records_one_fact_and_refusals(store, cli
     url = f"/api/v1/agent-teams/github-work-items/56/approval-requests/{request_id}/cancel"
     body = {"cancel": True, "dispatch_nonce": _NONCE, "reason": "stranded"}
 
-    first = await client.post(url, headers=_UI_OPERATOR_HEADERS, json=body)
-    replay = await client.post(url, headers=_UI_OPERATOR_HEADERS, json=body)
-    stale = await client.post(url, headers=_UI_OPERATOR_HEADERS,
+    first = await client.post(url, headers={**await _signed_in(), **_UI}, json=body)
+    replay = await client.post(url, headers={**await _signed_in(), **_UI}, json=body)
+    stale = await client.post(url, headers={**await _signed_in(), **_UI},
                               json={**body, "dispatch_nonce": "fedcba9876543210"})
 
     assert (first.status_code, replay.status_code, stale.status_code) == (200, 200, 409)
@@ -2821,8 +2842,8 @@ async def test_c09_pending_request_cancellation_records_the_actual_actor(store, 
         return (f"/api/v1/agent-teams/github-work-items/{item_id}/continuation-requests/"
                 f"{request_id}/cancel")
 
-    by_operator = await client.post(url(57, operator_request), headers=_OPERATOR_HEADERS)
-    replay = await client.post(url(57, operator_request), headers=_OPERATOR_HEADERS)
+    by_operator = await client.post(url(57, operator_request), headers=await _signed_in())
+    replay = await client.post(url(57, operator_request), headers=await _signed_in())
     by_leader = await client.post(url(58, member_request), headers=_session_headers(_LEADER))
     by_owner = await client.post(url(58, member_request), headers=_session_headers(_OWNER))
 
@@ -3025,15 +3046,15 @@ async def test_c09_recovery_holds_and_checkpoint_releases_record_real_actors(
         return {"release": True, "dispatch_nonce": _NONCE,
                 "approval_request_id": request_id, "stage": stage}
 
-    released = await client.post(release_url, headers=_UI_OPERATOR_HEADERS,
+    released = await client.post(release_url, headers={**await _signed_in(), **_UI},
                                  json=release_body("decision"))
-    stale = await client.post(release_url, headers=_UI_OPERATOR_HEADERS,
+    stale = await client.post(release_url, headers={**await _signed_in(), **_UI},
                               json=release_body("decision"))
     decided = await client.post(
         "/api/v1/agent-mail/continuation-decisions", headers=_session_headers(_LEADER),
         json={"approval_request_id": request_id, "work_item_id": 81,
               "dispatch_nonce": _NONCE, "decision": "approved", "reason": "bounded"})
-    ack_released = await client.post(release_url, headers=_UI_OPERATOR_HEADERS,
+    ack_released = await client.post(release_url, headers={**await _signed_in(), **_UI},
                                      json=release_body("ack"))
 
     assert (released.status_code, stale.status_code, decided.status_code,
@@ -3101,13 +3122,13 @@ async def test_c10_leader_route_reason_and_slot_snapshot_markers_never_stored(st
         " ghp_SYNTHC10GHPmarker0000001 c10c10c10c10c10c10ab")
 
     response = await client.put(
-        "/api/v1/agent-teams/presets/7/leader", headers=_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/presets/7/leader", headers=await _signed_in(),
         json={"leader_slot_id": _OTHER["slot"], "expected_leader_slot_id": _LEADER["slot"],
               "expected_updated_at": str(updated_at), "reason": reason})
     assert response.status_code == 200, response.text
 
     stored = await _raw_ledger_text(store)
-    read = await client.get("/api/v1/factory/audit-events", headers=_OPERATOR_HEADERS)
+    read = await client.get("/api/v1/factory/audit-events", headers=await _signed_in("admin"))
     assert read.status_code == 200
     for evidence in (stored, read.text):
         assert "SYNTHC10" not in evidence
@@ -3293,7 +3314,7 @@ async def _install_marker(maker) -> None:
 
 async def _public_metrics(client, start: datetime, end: datetime) -> dict:
     """F01: the public metrics response, through the real read route."""
-    response = await client.get("/api/v1/factory/metrics", params={
+    response = await client.get("/api/v1/factory/metrics", headers=await _signed_in("member"), params={
         "window_start": start.isoformat(), "window_end": end.isoformat()})
     assert response.status_code == 200, response.text
     return {sample["name"]: sample for sample in response.json()["metrics"]}
@@ -3974,7 +3995,7 @@ async def test_a20_real_consumers_record_native_runtime_apart_from_configuration
 
         # Policy: the real preset route records a team fact on the Leader slot.
         response = await client.patch(
-            "/api/v1/agent-teams/presets/7", headers=_OPERATOR_HEADERS,
+            "/api/v1/agent-teams/presets/7", headers=await _signed_in(),
             json={"autonomy_enabled": True})
         assert response.status_code == 200
         # Dispatch: the real lifecycle writer.
@@ -4188,16 +4209,17 @@ async def test_a32_declaration_before_merge_establishes_exact_design_delivery(st
     before = await _authority(store, 140)
 
     created = await client.post("/api/v1/factory/review-acceptances",
-                                headers=_OPERATOR_HEADERS, json=_a32_body(140, attempt))
+                                headers=await _signed_in("admin"), json=_a32_body(140, attempt))
     assert created.status_code == 201, created.text
     assert (created.json()["counted"], created.json()["delivery_established"]) == (True, True)
 
     rows = await _review_rows(store)
     assert len(rows) == 1
+    async with store() as db:
+        declarer = await db.scalar(select(FactoryUser.id).where(FactoryUser.github_login.like("fixture-admin-%")))
     assert (rows[0]["actor_kind"], rows[0]["actor_reference"], rows[0]["record_kind"]) == (
-        "operator", "shared-operator-credential", "declared")
-    assert (rows[0]["reviewer"], rows[0]["declared_by"]) == (
-        "synthetic-external-reviewer", "shared-operator-credential")
+        "operator", f"user:{declarer}", "declared")
+    assert (rows[0]["reviewer"], rows[0]["declared_by"]) == ("synthetic-external-reviewer", f"user:{declarer}")
     assert datetime.fromisoformat(str(rows[0]["fact_time"])) == datetime(2026, 10, 6, 10, 0)
     async with store() as db:
         delivery = (await db.execute(text(
@@ -4226,10 +4248,10 @@ async def test_a32_declaration_before_merge_establishes_exact_design_delivery(st
             public["independently_human_reviewed_design"]["unknown_count"]) == (1.0, 0)
 
     replay = await client.post("/api/v1/factory/review-acceptances",
-                               headers=_OPERATOR_HEADERS, json=_a32_body(140, attempt))
+                               headers=await _signed_in("admin"), json=_a32_body(140, attempt))
     assert replay.status_code == 200
     conflict = await client.post(
-        "/api/v1/factory/review-acceptances", headers=_OPERATOR_HEADERS,
+        "/api/v1/factory/review-acceptances", headers=await _signed_in("admin"),
         json=_a32_body(140, attempt, reviewer="another-synthetic-reviewer"))
     assert conflict.status_code == 409
     assert conflict.json()["refusal"] == "replay_conflict"
@@ -4291,7 +4313,7 @@ async def _check_a32_declaration_refuses_changed_or_unrelated_bindings(store, cl
     before = await _authority(store, 141)
 
     response = await client.post("/api/v1/factory/review-acceptances",
-                                 headers=_OPERATOR_HEADERS, json=body)
+                                 headers=await _signed_in("admin"), json=body)
 
     expected = {"other_item_attempt": "attempt_unrelated"}.get(case, case)
     assert response.status_code == 409, response.text
@@ -4317,7 +4339,7 @@ async def test_a32_declaration_schema_refusals_write_nothing(store, client):
     )
     for override in overrides:
         response = await client.post("/api/v1/factory/review-acceptances",
-                                     headers=_OPERATOR_HEADERS, json=_a32_body(143, attempt, **override))
+                                     headers=await _signed_in("admin"), json=_a32_body(143, attempt, **override))
         assert response.status_code == 422
         assert await _facts(store) == []
 
@@ -4364,7 +4386,7 @@ async def _check_a32_nonqualifying_declarations_never_establish_delivery(store, 
                                       "rejected_decision": {"decision": "rejected"}}.get(case, {}))
 
     response = await client.post("/api/v1/factory/review-acceptances",
-                                 headers=_OPERATOR_HEADERS, json=body)
+                                 headers=await _signed_in("admin"), json=body)
 
     assert response.status_code == 201, response.text
     assert response.json()["delivery_established"] is False
@@ -4444,7 +4466,7 @@ async def test_t02_distinct_exact_versions_append_distinct_delivery_facts(store,
     await _install_marker(store)
     await _seed_team(store)
     attempt = await _a32_item(store, 171)
-    first = await client.post("/api/v1/factory/review-acceptances", headers=_OPERATOR_HEADERS,
+    first = await client.post("/api/v1/factory/review-acceptances", headers=await _signed_in("admin"),
                               json=_a32_body(171, attempt, declaration_id="synthetic-decl-171-a"))
     assert first.status_code == 201, first.text
     async with store() as db:
@@ -4453,7 +4475,7 @@ async def test_t02_distinct_exact_versions_append_distinct_delivery_facts(store,
             {"head": "e" * 40})
         await db.commit()
     second = await client.post(
-        "/api/v1/factory/review-acceptances", headers=_OPERATOR_HEADERS,
+        "/api/v1/factory/review-acceptances", headers=await _signed_in("admin"),
         json=_a32_body(171, attempt, declaration_id="synthetic-decl-171-b", version="e" * 40,
                        occurred_at="2026-10-06T10:30:00+00:00"))
     assert second.status_code == 201, second.text
@@ -4481,7 +4503,7 @@ async def test_t03_t09_delivery_is_placed_at_its_result_time_by_category(store, 
     await _seed_team(store)
     attempt = await _a32_item(store, 172)
     accepted = await client.post("/api/v1/factory/review-acceptances",
-                                 headers=_OPERATOR_HEADERS, json=_a32_body(172, attempt))
+                                 headers=await _signed_in("admin"), json=_a32_body(172, attempt))
     assert accepted.status_code == 201, accepted.text
 
     async def no_notice(*_args, **_kwargs):
@@ -4633,7 +4655,7 @@ async def test_t05_original_ids_and_creation_times_survive_deletion(store, clien
         await db.commit()
     await _seed_work(store, item_id=174, status="pending")
 
-    response = await client.get("/api/v1/factory/audit-events", headers=_OPERATOR_HEADERS,
+    response = await client.get("/api/v1/factory/audit-events", headers=await _signed_in("admin"),
                                 params={"event_kind": "work_lifecycle"})
     assert response.status_code == 200, response.text
     (event,) = response.json()["items"]
@@ -4694,7 +4716,7 @@ async def test_t07_interventions_count_resource_bound_actions_only(store, client
     await _seed_team(store)
     attempt = await _a32_item(store, 176)
     declared = await client.post("/api/v1/factory/review-acceptances",
-                                 headers=_OPERATOR_HEADERS, json=_a32_body(176, attempt))
+                                 headers=await _signed_in("admin"), json=_a32_body(176, attempt))
     assert declared.status_code == 201, declared.text
     window = (datetime(2026, 10, 6), datetime.utcnow() + timedelta(hours=1))
     public = await _public_metrics(client, *window)
@@ -4821,7 +4843,7 @@ async def test_b4f02_public_duration_after_real_declaration_and_routine_closure(
             context_snapshot={"launch_attempt": launch})
         await db.commit()
     response = await client.post("/api/v1/factory/review-acceptances",
-                                 headers=_OPERATOR_HEADERS, json=_a32_body(179, attempt))
+                                 headers=await _signed_in("admin"), json=_a32_body(179, attempt))
     assert response.status_code == 201, response.text
 
     async def no_notice(*_args, **_kwargs):
@@ -5094,7 +5116,7 @@ async def _public_recovery(client, scope_key=None):
               "window_end": (now + timedelta(hours=1)).isoformat()}
     if scope_key:
         params.update(filter_scope="scoped", scope_context_key=scope_key)
-    response = await client.get("/api/v1/factory/metrics", params=params)
+    response = await client.get("/api/v1/factory/metrics", headers=await _signed_in("member"), params=params)
     assert response.status_code == 200, response.text
     return next(s for s in response.json()["metrics"] if s["name"] == "recovery_success")
 
@@ -5372,7 +5394,7 @@ async def test_r04_real_writers_capture_parent_keys_and_configured_provider(stor
                                      source="github_dispatch_service.launch")
         await db.commit()
     response = await client.patch(
-        "/api/v1/agent-teams/github-scopes/5", headers=_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/github-scopes/5", headers=await _signed_in(),
         json={"dispatch_label": "renamed-label"})
     assert response.status_code == 200, response.text
 
@@ -5550,7 +5572,7 @@ async def _check_r07_abandon_records_action_then_notice(store, client, monkeypat
         monkeypatch.setattr(_audit, "record_event", failing)
 
     response = await client.post(
-        "/api/v1/agent-teams/github-work-items/126/abandon", headers=_UI_OPERATOR_HEADERS,
+        "/api/v1/agent-teams/github-work-items/126/abandon", headers={**await _signed_in(), **_UI},
         json={"reason": "operator stop"})
 
     actions = await _facts(store, event_kind="operator_escalation")
@@ -5643,9 +5665,9 @@ async def test_r01_audit_get_current_id_filters_never_write(store, client):
                 "SELECT COUNT(*) FROM factory_context_keys"))).scalar_one()
 
     before = await key_rows()
-    known = await client.get("/api/v1/factory/audit-events?scope_id=5", headers=_OPERATOR_HEADERS)
-    unseen = await client.get("/api/v1/factory/audit-events?item_id=70", headers=_OPERATOR_HEADERS)
-    missing = await client.get("/api/v1/factory/audit-events?item_id=999", headers=_OPERATOR_HEADERS)
+    known = await client.get("/api/v1/factory/audit-events?scope_id=5", headers=await _signed_in("admin"))
+    unseen = await client.get("/api/v1/factory/audit-events?item_id=70", headers=await _signed_in("admin"))
+    missing = await client.get("/api/v1/factory/audit-events?item_id=999", headers=await _signed_in("admin"))
 
     assert [r.status_code for r in (known, unseen, missing)] == [200, 200, 200]
     assert known.json()["total"] == 1
