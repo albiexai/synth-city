@@ -1,12 +1,86 @@
 import 'package:flutter/material.dart';
 
 import 'factory_client.dart';
+import 'navigation_controls.dart';
 import 'supervisor_card.dart';
 import 'supervisor_launch_words.dart';
 
 const _unreadable = 'The factory could not be read. Open the form again.';
 const _otherSupervisor =
     'This team has another Supervisor. Choose a team that has none of its own.';
+
+/// Opens the form for [teamId], or filled in from the refused session [from].
+Future<void> openSupervisorLaunch(
+  BuildContext context, {
+  required FactoryClient client,
+  required Uri origin,
+  required VoidCallback onSignInRequired,
+  int? teamId,
+  SupervisorSession? from,
+  String? refusal,
+}) => Navigator.of(context).push<void>(
+  mobileRoute(
+    context,
+    (_) => SupervisorLaunchForm(
+      client: client,
+      origin: origin,
+      onSignInRequired: onSignInRequired,
+      teamId: teamId,
+      from: from,
+      refusal: refusal,
+    ),
+  ),
+);
+
+bool _ownAndActive(SupervisorSession session) =>
+    session.role == SupervisorRole.type && supervisorIsActive(session.state);
+
+/// The way into the form from a team, for a phone that may control.
+class SupervisorLaunchButton extends StatelessWidget {
+  const SupervisorLaunchButton({
+    super.key,
+    required this.client,
+    required this.origin,
+    required this.teamId,
+    required this.session,
+    required this.onChanged,
+    required this.onSignInRequired,
+  });
+  final FactoryClient client;
+  final Uri origin;
+  final int teamId;
+  final SupervisorSession? session;
+
+  /// Reads the page again. Null while the page is stale: nothing is offered.
+  final VoidCallback? onChanged;
+  final VoidCallback onSignInRequired;
+
+  @override
+  Widget build(BuildContext context) {
+    final control = context.dependOnInheritedWidgetOfExactType<PhoneControl>();
+    final own = session;
+    if (control?.allowed != true || own != null && _ownAndActive(own)) {
+      return const SizedBox.shrink();
+    }
+    final changed = onChanged;
+    return TextButton.icon(
+      onPressed: changed == null
+          ? null
+          : () async {
+              await openSupervisorLaunch(
+                context,
+                client: client,
+                origin: origin,
+                teamId: teamId,
+                onSignInRequired: onSignInRequired,
+              );
+              changed();
+            },
+      icon: const Icon(Icons.play_arrow),
+      label: const Text('Launch Supervisor'),
+    );
+  }
+}
 
 /// Launch your Supervisor: one team that you direct and one of its
 /// repositories.
@@ -45,8 +119,9 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
   String? _model = '', _effort = '', _mode;
   SupervisorMark? _pending; // A launch that no answer confirmed.
   String? _message;
-  bool _busy = false, _done = false, _refused = false, _oldActive = false;
-  bool _taken = false; // The factory said: the team has another Supervisor.
+  bool _busy = false, _done = false, _refused = false;
+  bool _oldActive = false; // Your Supervisor of this team still runs.
+  bool _taken = false; // The team has another Supervisor.
 
   @override
   void initState() {
@@ -86,16 +161,14 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
     ];
     _sessions = await client.supervisorSessions(widget.origin);
     if (!mounted) return;
-    setState(() {
-      _teams = teams;
-      _oldActive = _sessions.any(
-        (s) => s.actorId == widget.from?.actorId && supervisorIsActive(s.state),
-      );
-    });
+    setState(() => _teams = teams);
+    // A team that was asked for is never replaced by another one.
     final wanted = widget.from?.presetId ?? widget.teamId;
-    final team = teams.any((t) => t.id == wanted)
+    final team = wanted == null
+        ? teams.firstOrNull?.id
+        : teams.any((t) => t.id == wanted)
         ? wanted
-        : teams.firstOrNull?.id;
+        : null;
     if (team != null) await _chooseTeam(team);
   });
 
@@ -116,6 +189,7 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
       _now = null;
       _mode = null;
       _taken = false;
+      _oldActive = _sessions.any((s) => s.presetId == team && _ownAndActive(s));
       if (!_done) _message = null;
       _provider = harnessNames.containsKey(source?.provider)
           ? source!.provider!
@@ -133,22 +207,37 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
         _scope = repositories.any((r) => r.id == source?.scopeId)
             ? source!.scopeId
             : repositories.firstOrNull?.id;
-        _now = _describe(summary.supervisor);
+        final (now, taken) = _describe(summary);
+        _now = now;
+        _taken = taken;
       });
       await _loadOptions();
     });
   }
 
-  /// What the phone knows about the team's Supervisor. It does not know who set
-  /// another one, so it does not promise that a launch changes it.
-  String _describe(SupervisorObservation? now) {
-    if (_sessions.any(
-      (s) => s.actorId == now?.actorId && s.role == SupervisorRole.type,
-    )) {
-      return 'This team already uses your Supervisor.';
+  /// What the phone knows about the team's Supervisor, and whether it is
+  /// another one. A visible session says whose it is: yours, or one you watch.
+  (String, bool) _describe(TeamSummary summary) {
+    final actor = summary.supervisor?.actorId;
+    final roles = {
+      for (final session in _sessions)
+        if (session.actorId == actor) session.role,
+    };
+    final source = summary.supervisorSource;
+    if (roles.contains(SupervisorRole.type)) {
+      return ('This team already uses your Supervisor.', false);
     }
-    return "A launch may change this team's Supervisor. The factory does not "
-        'replace one that is set directly for the team.';
+    if (source == 'factory' || summary.supervisor?.status == 'none') {
+      return ('After the launch, this team uses your Supervisor.', false);
+    }
+    if (source == 'team' && roles.contains(SupervisorRole.watch)) {
+      return (_otherSupervisor, true);
+    }
+    return (
+      "A launch may change this team's Supervisor. The factory does not "
+          'replace one that is set directly for the team.',
+      false,
+    );
   }
 
   Future<void> _loadOptions() async {
@@ -222,7 +311,7 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
         ),
         confirmExternalStopped: confirmed,
         pending: _pending,
-        oldActor: widget.from?.actorId,
+        oldActor: widget.from?.presetId == _team ? widget.from?.actorId : null,
       );
       _set(() {
         switch (result) {
@@ -367,6 +456,13 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
               _choice('Team', _team, {
                 for (final team in teams) team.id: team.name,
               }, (team) => _chooseTeam(team!)),
+              if (_team == null)
+                const Text(
+                  'You are not a Director of that team. Choose a team that '
+                  'you direct.',
+                ),
+            ],
+            if (teams != null && _team != null) ...[
               if (_now case final now?) ...[
                 Text(now),
                 const SizedBox(height: 12),
@@ -378,7 +474,8 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
                 const Text('This team has no repository.'),
               _choice('Harness', _provider, harnessNames, (provider) {
                 _provider = provider!;
-                if (!_done) _message = null;
+                // The reason stays while it keeps Launch off.
+                if (!_done && !_taken) _message = null;
                 _loadOptions();
               }),
               if (options != null) ...[
