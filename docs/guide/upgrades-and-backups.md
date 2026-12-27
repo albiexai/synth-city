@@ -53,6 +53,68 @@ fi
 
 If `sqlite3` is not installed, **stop Synth City first** and copy `backend/synth_city.db`, `backend/synth_city.db-wal`, and `backend/synth_city.db-shm` together as one set. Never copy only `synth_city.db` while a `-wal` file exists.
 
+## Upgrading to v4.7
+
+v4.7 changes what a factory needs. Read this section before you upgrade.
+
+### What changes
+
+- **Teams and Agent Mail need Linux or WSL.**
+
+  | Platform | What works |
+  |---|---|
+  | Linux and WSL | Everything |
+  | Native Windows | Nothing: the controller does not start. Use WSL |
+  | Native macOS | The configuration pages and the link sign-in may work, but nobody has tried them. Teams and Agent Mail do not work. With the Bash that macOS ships, `./scripts/dev.sh` stops the servers at once, so start them by hand. [#2616](https://github.com/albiexai/synth-city/issues/2616) tracks native macOS |
+
+- **Agent Mail is for team agents only.** An agent registers only from a pane that its team launched, so launch each agent from its team. Outside tools keep their own tokens.
+- **Every person signs in.** On the factory's computer, the first admin signs in with a [link](/guide/users-and-team-directors#from-the-factory-s-own-computer). The link works only on that computer or through an SSH tunnel. For any address other than `localhost`, turn on GitHub sign-in or use a tunnel.
+- **Upgrade `synth` with the factory.**
+
+The emergency key (`OPERATOR_TOKEN`) is now optional. The setting `SIGNIN_REQUIRED` does nothing: a line that sets it can stay.
+
+### The upgrade procedure
+
+Finish the work before you upgrade. A factory that already has all five v4.6 sign-in settings keeps its agents and its work. For it, do steps 4 to 6, without the new launch of the agents. The five settings are `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `OPERATOR_TOKEN`, `SYNTH_CITY_PUBLIC_URL` and `MAIL_CAPABILITY_TOKENS_REQUIRED=true`.
+
+1. Stop giving out work. Put the ready label on no more issues. Remove it from issues that have not started.
+2. Let the work items in flight finish, or end each one with its normal action. Stopping an agent does not finish its item.
+3. When none is left, switch autonomy off and disable the repositories. Stop the agents and the Supervisors.
+4. Stop the controller. [Back up](#taking-a-safe-sqlite-backup) the factory.
+5. Get v4.7, but do not start it:
+
+   ```bash
+   git fetch --tags
+   git checkout v4.7.0
+   ./scripts/install.sh
+   ./scripts/build.sh   # only if you serve the built frontend
+   ```
+
+   Then run both checks on the stopped database:
+
+   ```bash
+   bash scripts/synth-city upgrade-check
+   bash scripts/synth-city dependencies before-upgrade
+   ```
+
+   - Go on only when `upgrade-check` exits with code 0. Code 1 means that something is in the way, and the check names it. Code 2 means that it could not tell.
+   - `dependencies before-upgrade` lists what v4.7 will hold. See [Check before upgrading](/guide/dependencies#check-before-upgrading).
+   - If you cannot go on, check out your old version again, install it, start it, and end what the check names.
+
+6. Start v4.7 and sign in. Launch each agent again, and check that it has Mail and its team slot. Only then enable the repositories and autonomy, and put the labels back.
+
+An upgrade in the same folder needs no new installation of the harness hooks. After a move to another folder, install them again.
+
+#### When `upgrade-check` cannot find the database
+
+The check exits with code 2 when it cannot tell which file the factory uses. This happens when `DATABASE_URL` has options, starts with `~`, or points at an old file name. Then name the actual database file:
+
+```bash
+bash scripts/synth-city upgrade-check --database PATH
+```
+
+It also exits with code 2 when the database has unfinished writes. Start and stop v4.6 once, and check again.
+
 ## Upgrading between v4.x releases
 
 1. **Let active work settle and stop Synth City.**
@@ -66,7 +128,7 @@ If `sqlite3` is not installed, **stop Synth City first** and copy `backend/synth
 
    ```bash
    git fetch --tags
-   git checkout v4.6.0
+   git checkout v4.7.0
    ./scripts/install.sh
    ```
 
@@ -79,16 +141,13 @@ If `sqlite3` is not installed, **stop Synth City first** and copy `backend/synth
    ```
 
 5. **Start Synth City and verify health.**
-   Start `./scripts/dev.sh` (or your service unit), then check both health endpoints:
+   Start `./scripts/dev.sh` (or your service unit), then check the public health probe:
 
    ```bash
    curl -fsS http://127.0.0.1:8000/health
-   curl -fsS http://127.0.0.1:8000/api/v1/health
    ```
 
-   Confirm `"status": "running"` on `/health`, `"status": "ok"` and `"health": "ok"` on `/api/v1/health`, and check `GET /api/v1/health/findings` if `"health"` is `"degraded"`.
-
-   With sign-in on, `/health` returns only `{"status": "running"}`, and `/api/v1/health` and `/api/v1/health/findings` require a signed-in user. See [Installation health](/guide/installation-health#sign-in-off-vs-sign-in-on).
+   Confirm `"status": "running"`. `/api/v1/health` needs a credential, so `curl` without one is refused. Sign in and open **Installation** to see the findings. See [Installation health](/guide/installation-health).
 
 ### Upgrading to v4.6
 
@@ -100,7 +159,7 @@ The v4.6 upgrade keeps sign-in in the state you had. With sign-in off, the facto
 
 ### Upgrading to v4.5
 
-The v4.5 upgrade keeps GitHub sign-in off until an admin configures it, so the factory keeps working as before with the existing operator key. One exception: actions that go through the route-authority check (Admin, Team Director and User actions, and Settings authority writes when a key is configured) refuse a request that carries a current Agent Mail session with `403 director_action_not_via_mail`, even with a valid operator key. Routes that keep a direct operator-key check, such as `GET /api/v1/health/memory-diagnostics`, are not affected. Routes whose authority admits an eligible Mail session keep that path, for example a current MCP session pasting into its own live pane. The Agent Mail MCP server never sends the operator key, so agents that use it are not affected. On first start, the upgrade creates the bootstrap admin and makes it a Director of the existing teams. See [Upgrading or turning on sign-in](/guide/users-and-team-directors#upgrading-or-turning-on-sign-in).
+The v4.5 upgrade keeps GitHub sign-in off until an admin configures it, so the factory keeps working as before with the existing operator key. One exception: actions that go through the route-authority check (Admin, Team Director and User actions, and Settings authority writes when a key is configured) refuse a request that carries a current Agent Mail session with `403 director_action_not_via_mail`, even with a valid operator key. Routes that keep a direct operator-key check, such as `GET /api/v1/health/memory-diagnostics`, are not affected. Routes whose authority admits an eligible Mail session keep that path, for example a current MCP session pasting into its own live pane. The Agent Mail MCP server never sends the operator key, so agents that use it are not affected. On first start, the upgrade creates the bootstrap admin and makes it a Director of the existing teams.
 
 ### What happens automatically on startup
 
@@ -116,7 +175,7 @@ Do **not** delete `backend/synth_city.db` during an upgrade. During FastAPI star
 Startup schema migrations are forward-only; Synth City does not downgrade a migrated database in place. To roll back to an earlier v4.x version, restore the backup taken before the upgrade:
 
 ::: warning From v4.7 to v4.6.1
-v4.6.1 ignores "blocked by" links and starts every ready issue. First follow [Check before going back](/guide/dependencies#check-before-going-back). A restored backup brings back its own pause setting: if dispatch was not paused when you took it, v4.6.1 starts work at once.
+Use [Going back from v4.7 to v4.6.1](#going-back-from-v4-7-to-v4-6-1), which keeps your data. v4.6.1 ignores "blocked by" links and starts every ready issue. If you restore a backup instead, it brings back its own pause setting: if dispatch was not paused when you took it, v4.6.1 starts work at once.
 :::
 
 1. **Stop Synth City completely** (`./scripts/dev.sh stop` or your service unit).
@@ -141,9 +200,43 @@ v4.6.1 ignores "blocked by" links and starts every ready issue. First follow [Ch
    :::
 
 4. **Restore `backend/.env` or `~/.albiex-synth-city/`** only if you changed them after taking the backup (keep `chmod 600 backend/.env`).
-5. **Start Synth City** and re-check `/health` and `/api/v1/health`.
+5. **Start Synth City** and re-check `/health`.
 
 Any work items, Agent Mail messages, or audit records written after the backup timestamp are lost when rolling back. Harness configuration files (such as `~/.claude/`) are not reverted by restoring `synth_city.db`; restore those separately from **Harnesses → Backup & Restore** if needed.
+
+### Going back from v4.7 to v4.6.1
+
+::: danger Close the network first
+v4.6 needs five settings for sign-in. Without all five it runs without sign-in, and everyone who reaches it can read everything. So close every way in from outside before you start it, and open it again only after the check.
+:::
+
+This way keeps your database: v4.6.1 starts on the same file that v4.7 used. The [v4.7 upgrade trial](https://github.com/albiexai/synth-city/blob/master/docs/superpowers/specs/2026-12-v47-upgrade-trial.md) tried it.
+
+1. Finish the work, as in steps 1 to 3 of [the upgrade procedure](#the-upgrade-procedure).
+2. Follow [Check before going back](/guide/dependencies#check-before-going-back) for the items that v4.7 holds. Right before you stop the controller, run the check again, and go on only at exit code 0.
+3. End the access of the first admin:
+
+   ```bash
+   bash scripts/synth-city sign-in --end-all
+   ```
+
+   This does not end the sessions of other people. Then stop v4.7.
+4. Close every way in from outside: the proxy, the tunnel service, and any `--host` option. v4.6 must listen on loopback only.
+5. Put back the `.env` that v4.6 used. v4.6 stops on a setting that it does not know, so remove every name that v4.7 added, such as `SIGNIN_REQUIRED`. Give `MAIL_CAPABILITY_TOKENS_REQUIRED` a value that v4.6 can read.
+6. Install v4.6.1 and start it on the same database. Do not restore the backup.
+
+   ```bash
+   git checkout v4.6.1
+   ./scripts/install.sh
+   ./scripts/build.sh   # only if you serve the built frontend
+   ```
+
+7. Open the network again only if all of these are true:
+   - All five settings are present: `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `OPERATOR_TOKEN`, `SYNTH_CITY_PUBLIC_URL` and `MAIL_CAPABILITY_TOKENS_REQUIRED=true`.
+   - `/api/v1/auth/status` says `"signin_enabled": true`.
+   - A read without a credential answers `401`.
+
+   Otherwise v4.6 has sign-in off. Keep it on loopback only.
 
 ## See also
 

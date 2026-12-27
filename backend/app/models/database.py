@@ -1278,6 +1278,8 @@ class SupervisorSession(Base):
     end_reason: Mapped[str | None] = mapped_column(String)
     # The chat rules this session was started with (v4.7). None means no chat.
     chat_revision: Mapped[int | None] = mapped_column(Integer)
+    # How this session asks for permission (v4.7). None is a session from before v4.7: it asks.
+    permission_mode: Mapped[str | None] = mapped_column(String)
 
 
 class SupervisorWriterReservation(Base):
