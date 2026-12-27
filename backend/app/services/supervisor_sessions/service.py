@@ -39,7 +39,7 @@ from app.utils.path_utils import resolve_scope_user
 from app.utils.peer_process import read_proc_stat
 
 from .private_folders import claude_project_folder
-from .store import active_for_actor
+from .store import ENDED_WITHOUT_STOP, active_for_actor, ended_without_stop
 from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -143,9 +143,15 @@ async def _authorized_scope(db: AsyncSession, principal: Principal, request: Sup
     return scope
 
 
+def _still_bound(team: AgentTeamPreset, actor: MailExternalActor | None, user_id: int) -> bool:
+    """True while the team is tied to this Supervisor of the user. A restart needs it."""
+    return (actor is not None and actor.owner_user_id == user_id and actor.revoked_at is None
+            and team.supervisor_actor_id == actor.id and team.supervisor_binding_source == "team")
+
+
 async def _reserve(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, recording_actor: dict,
-    *, replacement_actor_id: int | None, resume_id: str | None,
+    *, replacement_actor_id: int | None, resume_id: str | None, proven: set[tuple],
 ) -> tuple[SupervisorSession, TeamGithubScope, str, int | None]:
     await serialize_policy_write(db)
     scope = await _authorized_scope(db, principal, request)
@@ -155,9 +161,8 @@ async def _reserve(
         actor = await _owned_actor(db, principal.user_id, request.preset_id)
     else:
         actor = await db.get(MailExternalActor, replacement_actor_id, populate_existing=True)
-        if (actor is None or actor.owner_user_id != principal.user_id or actor.revoked_at is not None
-                or team.supervisor_actor_id != actor.id or team.supervisor_binding_source != "team"):
-            raise SupervisorSessionError("supervisor_launch_context_changed")
+        if not _still_bound(team, actor, principal.user_id):  # the session that this one replaces has ended
+            raise SupervisorSessionError("supervisor_restart_unbound")
     if team.supervisor_binding_source == "team" and team.supervisor_actor_id != actor.id:
         raise SupervisorSessionError("team_has_other_supervisor")
     if (team.supervisor_actor_id == actor.id and team.supervisor_checkin_via == "token"
@@ -168,6 +173,8 @@ async def _reserve(
             raise SupervisorSessionError("external_supervisor_recent")
     if await active_for_actor(db, actor.id) is not None:
         raise SupervisorSessionError("supervisor_session_active")
+    if any(_end_evidence(old) not in proven for old in await ended_without_stop(db, actor_id=actor.id)):
+        raise SupervisorSessionError("supervisor_end_unproven")
 
     record = SupervisorSession(
         actor_id=actor.id, owner_user_id=principal.user_id, preset_id=request.preset_id,
@@ -407,13 +414,15 @@ def _loggable_code(exc: Exception) -> str:
 
 async def launch(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, *, spawner: Spawner = spawn,
-    replacement_actor_id: int | None = None, resume_id: str | None = None, resume_checkout: str | None = None,
+    probe: PaneProbe = PaneProbe(), replacement_actor_id: int | None = None, resume_id: str | None = None,
+    resume_checkout: str | None = None,
 ) -> SupervisorSession:
     require_user(principal)
     actor = audit.derive_actor(actor_kind="operator")
     try:
+        proven = await _proven_ends(db, principal.user_id, probe)
         record, scope, display_name, version = await _reserve(
-            db, principal, request, actor, replacement_actor_id=replacement_actor_id, resume_id=resume_id,
+            db, principal, request, actor, replacement_actor_id=replacement_actor_id, resume_id=resume_id, proven=proven,
         )
     except Exception:
         await db.rollback()
@@ -521,6 +530,59 @@ def _proved_pane(record: SupervisorSession, probe: PaneProbe) -> bool:
         return False
 
 
+def _observe(probe: PaneProbe) -> tuple[str, dict[str, list[tuple[str, int]]] | None] | None:
+    """The boot id and the panes. The panes are None when tmux cannot answer, the whole when the boot id is unknown."""
+    try:
+        boot = probe.boot_id()
+    except OSError:
+        return None
+    try:
+        return boot, probe.panes()
+    except OSError:
+        return boot, None
+
+
+def _has_ended(record: SupervisorSession, probe: PaneProbe, observed: tuple | None) -> bool:
+    if record.ended_at is None or observed is None:
+        return False
+    boot, panes = observed
+    if record.boot_id and record.boot_id != boot:
+        return True
+    if panes is None or session_name(record) in panes:
+        return False
+    if record.pane_pid is None:  # the launch never got a pane
+        return True
+    try:
+        return bool(record.pane_proc_start) and not probe.process_matches(record.pane_pid, record.pane_proc_start)
+    except OSError:
+        return False
+
+
+def prove_ended(record: SupervisorSession, *, probe: PaneProbe) -> bool:
+    """True when the recorded process cannot be running. Reads only; signals nothing."""
+    return _has_ended(record, probe, _observe(probe))
+
+
+def _end_evidence(record: SupervisorSession) -> tuple:
+    """What a proof was made for. A session that changes afterwards needs a new proof."""
+    return record.id, record.state, record.ended_at, record.boot_id, record.pane_pid, record.pane_proc_start
+
+
+async def _proven_ends(db: AsyncSession, user_id: int, probe: PaneProbe) -> set[tuple]:
+    """The user's sessions that ended without a stop and whose process is gone. One reading serves all of them."""
+    records = await ended_without_stop(db, owner_user_id=user_id)
+    # No transaction stays open while tmux answers, and the policy lock is taken afterwards.
+    await db.commit()
+    if not records:
+        return set()
+
+    def prove() -> set[tuple]:
+        observed = _observe(probe)
+        return {_end_evidence(record) for record in records if _has_ended(record, probe, observed)}
+
+    return await asyncio.to_thread(prove)
+
+
 async def _owned_session(
     db: AsyncSession, principal: Principal, session_id: int, *, allow_emergency: bool = False,
 ) -> SupervisorSession:
@@ -618,15 +680,45 @@ async def stop(
 def _verified_resume(record: SupervisorSession, records: HarnessRecords) -> str:
     session_id = record.harness_session_id
     try:
-        if session_id and str(UUID(session_id)) == session_id:
+        # The launch compares the checkout, so without a recorded one no resume can follow.
+        if session_id and record.checkout_path and str(UUID(session_id)) == session_id:
             if record.provider == "codex-cli":
                 return session_id
-            if (record.provider == "claude-code" and record.checkout_path
+            if (record.provider == "claude-code"
                     and records.claude_session_exists(record.checkout_path, session_id)):
                 return session_id
     except (OSError, ValueError, LookupError):
         pass
     raise SupervisorSessionError("supervisor_resume_unverified")
+
+
+async def restart_hints(
+    db: AsyncSession, user_id: int, sessions: list[SupervisorSession], *, records: HarnessRecords = HarnessRecords(),
+) -> dict[int, tuple[bool, bool]]:
+    """For each session that its owner may restart: True, and whether a resume can follow.
+
+    Only hints from the recorded state. They never ask tmux: the restart itself proves and checks everything again.
+    """
+    bound = {tuple(row) for row in await db.execute(
+        select(AgentTeamPreset.id, MailExternalActor.id)
+        .join(MailExternalActor, MailExternalActor.id == AgentTeamPreset.supervisor_actor_id)
+        .join(TeamDirector, TeamDirector.preset_id == AgentTeamPreset.id)
+        .where(AgentTeamPreset.supervisor_binding_source == "team", MailExternalActor.owner_user_id == user_id,
+               MailExternalActor.revoked_at.is_(None), TeamDirector.user_id == user_id)
+    )}
+    restartable = [
+        record for record in sessions
+        if record.owner_user_id == user_id and (record.preset_id, record.actor_id) in bound
+        and (record.state in ("running", "stopped") or record.state in ENDED_WITHOUT_STOP and record.ended_at is not None)
+    ]
+
+    def can_resume(record: SupervisorSession) -> bool:
+        try:
+            return bool(_verified_resume(record, records))
+        except SupervisorSessionError:
+            return False
+
+    return await asyncio.to_thread(lambda: {record.id: (True, can_resume(record)) for record in restartable})
 
 
 async def restart(
@@ -640,15 +732,25 @@ async def restart(
     )
     await _authorized_scope(db, principal, payload)
     await _check_launch_choices(db, payload)
+    team = await db.get(AgentTeamPreset, record.preset_id, populate_existing=True)
+    if not _still_bound(team, await db.get(MailExternalActor, record.actor_id, populate_existing=True), principal.user_id):
+        raise SupervisorSessionError(
+            "supervisor_launch_context_changed" if record.ended_at is None else "supervisor_restart_unbound")
     resume_id = await asyncio.to_thread(_verified_resume, record, records) if request.mode == "resume" else None
     actor = audit.derive_actor(actor_kind="operator", via=principal.via)
     actor_id, checkout = record.actor_id, record.checkout_path
-    stopped = await stop_record(db, record, actor, probe=probe, spawner=spawner, reason="owner_restart")
-    if stopped.state != "stopped":
-        raise SupervisorSessionError("supervisor_stop_pending")
+    if record.state in ENDED_WITHOUT_STOP:
+        # Nothing is stopped here, so no lock is needed. The launch checks and proves everything again.
+        await db.commit()
+        if not await asyncio.to_thread(prove_ended, record, probe=probe):
+            raise SupervisorSessionError("supervisor_end_unproven")
+    else:
+        stopped = await stop_record(db, record, actor, probe=probe, spawner=spawner, reason="owner_restart")
+        if stopped.state != "stopped":
+            raise SupervisorSessionError("supervisor_stop_pending")
     # Release the lock also when restarting a previously stopped record.
     await db.commit()
-    return await launch(db, principal, payload, spawner=spawner, replacement_actor_id=actor_id,
+    return await launch(db, principal, payload, spawner=spawner, probe=probe, replacement_actor_id=actor_id,
                         resume_id=resume_id, resume_checkout=checkout)
 
 

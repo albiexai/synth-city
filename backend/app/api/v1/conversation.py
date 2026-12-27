@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import route_principal
 from app.api.v1.read_authority import read_identity
+from app.config import settings, slack_set_up
 from app.database import get_db
 from app.models.database import AgentTeamPreset, ConversationLink
 from app.models.factory_schemas import Timestamp
@@ -32,6 +33,12 @@ def _no_store(response: Response) -> None:
 
 router = APIRouter(dependencies=[Depends(_no_store)])
 Database = Annotated[AsyncSession, Depends(get_db)]
+
+
+class ChannelRead(BaseModel):
+    channel: str
+    set_up: bool
+    connected: bool
 
 
 class LinkRead(BaseModel):
@@ -113,6 +120,14 @@ async def _read(db: AsyncSession, link: ConversationLink, now: datetime, *, admi
         linked_at=link.linked_at, receives_unprompted=link.receives_unprompted,
         serves_team=isinstance(await resolve_link(db, link.id, now=now), DeliveryTarget),
         chat_id=None if admin else link.chat_key)
+
+
+@router.get("/channels")
+async def list_channels() -> list[ChannelRead]:
+    """Whether each chat channel is set up and connected at this moment. Nothing else about it."""
+    set_up, status = slack_set_up(settings), channels.status("slack")
+    return [ChannelRead(channel="slack", set_up=set_up,
+                        connected=set_up and status is not None and status.state == "connected")]
 
 
 @router.get("/links")
