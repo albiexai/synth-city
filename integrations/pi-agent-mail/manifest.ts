@@ -1452,6 +1452,75 @@ export const manifest = [
     }
   },
   {
+    "name": "synth_city_reply_to_owner",
+    "description": "Send a message to your owner's chat. Only a managed Supervisor can call this, from its own terminal.\n\n    progress and final answer a message of the owner: give its reference. final also marks it as answered.\n    unprompted starts a message yourself, without a reference. It goes to the chat your owner chose, at most 6 in\n    an hour and 30 in a day. confirmation_request asks the owner to confirm one action on one target; only this\n    kind has action and target.\n    idempotency_key is 8 to 64 characters of A-Z a-z 0-9 _ -. Make a new key for each new message. If the outcome is\n    unknown, repeat the call with the same key and the same arguments: it never sends twice. The same call later\n    reads the state again: queued, sent or failed.\n    The body is plain text of at most 20,000 characters and 20 parts. Very long code fence marks can need more\n    parts, and are refused.\n    ",
+    "inputSchema": {
+      "properties": {
+        "body": {
+          "title": "Body",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "progress",
+            "final",
+            "confirmation_request",
+            "unprompted"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "idempotency_key": {
+          "title": "Idempotency Key",
+          "type": "string"
+        },
+        "reference": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reference"
+        },
+        "action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Action"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target"
+        }
+      },
+      "required": [
+        "body",
+        "kind",
+        "idempotency_key"
+      ],
+      "title": "synth_city_reply_to_ownerArguments",
+      "type": "object"
+    }
+  },
+  {
     "name": "synth_city_report_backlog_assessment",
     "description": "Current Leader: submit one advisory disposition per assigned issue.\n\n    Each entry: issue_number; disposition (eligible, dependency_blocked,\n    human_decision_blocked, resource_blocked, completed, needs_scope_clarification,\n    standing); reason (admission, dependency, m1a_acceptance, pilot_decision,\n    m1b_acceptance, authority_prerequisite, human_merge, review_evidence, resource,\n    owner, scope_clarification, complete, standing, unknown); required_actor\n    (leader, operator, owner, reviewer, none); evidence_issue_numbers (assigned\n    positive issue numbers, at least one). Unknown/out-of-scope evidence is refused.\n\n    An entry may also include human_actions (at most four per entry,16 overall):\n    kind (review_pr, merge_pr, pilot_decision, milestone_acceptance, provide_evidence,\n    scope_clarification, inspect_attempt, inspect_checkpoint); readiness (requested, waiting_for_prerequisites);\n    prerequisite_issue_numbers (assigned references). PR actions require\n    pull_request_number and expected_head_sha (full40-character lowercase SHA;\n    at most eight distinct PRs). Fresh same-repository/open/head checks are required.\n    Include standing documentation PRs as explicit human requests in their assigned\n    standing issue. Distinguish current review requests from future pilot/acceptance\n    gates; never mark a gated decision requested before its prerequisites permit it.\n    These requests appear above the Roster and Autonomy tabs and grant no authority.\n    Human actions require required_actor operator. Before reporting requested,\n    prepare and publish current issue instructions with\n    synth_city_prepare_operator_action_contexts. Missing, stale or changed records are\n    refused. Clear or supersede replaced records in the issue body first.\n    Automatic dispatch requests use synth_city_get_operator_action_contexts templates.\n\n    Pass snapshot_token from a fresh synth_city_get_backlog_coordination read to publish\n    while already working, even when notification quota is exhausted or no request\n    has been sent (request_sequence may be zero). This spends no notification quota.\n    A changed or expired read requires a fresh read; never reuse it for a correction.\n    Omitting the token retains the legacy one-assessment-per-notification protocol.\n\n    Assessments do not approve implementation, add dispatch labels, release leases,\n    change policy or satisfy human merge/milestone gates. Stale requests, OFF/HOLD\n    and a changed Leader binding are refused. Use the existing authorized admission\n    workflow only after verifying every reviewed gate and resource assignment.\n    ",
     "inputSchema": {

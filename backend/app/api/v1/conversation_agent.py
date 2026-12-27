@@ -13,13 +13,17 @@ from app.services.supervisor_caller import SupervisorCaller, resolve_supervisor_
 
 _NO_STORE = {"Cache-Control": "no-store"}
 # JSON writes a character in at most 12 bytes. The rest is for the short fields and the names.
-_REPLY_MAX_BYTES = 12 * limits.REPLY_MAX_CHARS + 1024
-_REPLY_FIELDS = {"body": str, "kind": str, "idempotency_key": str, "reference": str | None}
+_REPLY_MAX_BYTES = 12 * (limits.REPLY_MAX_CHARS + limits.ACTION_MAX_CHARS + limits.TARGET_MAX_CHARS) + 1024
+_REPLY_FIELDS = {"body": str, "kind": str, "idempotency_key": str, "reference": str | None, "action": str | None,
+                 "target": str | None}
 _STATUS = {
+    INVALID: 400,
     "supervisor_pane_not_bound": 403,
     "conversation_reference_missing": 404,
-    "conversation_reference_required": 422,
+    "conversation_reference_required": 422, "conversation_reference_not_allowed": 422,
     "conversation_body_empty": 422, "conversation_body_too_long": 422, "conversation_key_invalid": 422,
+    "conversation_action_invalid": 422, "conversation_target_invalid": 422,
+    "conversation_unprompted_limit": 429,
 }  # every other ReplyRefused is a 409
 
 
@@ -53,5 +57,6 @@ async def reply_to_owner(caller: ReplyingSupervisor, request: Request, db: Datab
     try:
         return await send_reply(db, caller, Reply(**fields), now=datetime.utcnow())
     except ReplyRefused as refusal:
-        code = str(refusal)
-        raise HTTPException(_STATUS.get(code, 409), detail=code, headers=_NO_STORE) from None
+        code, wait = refusal.code, refusal.retry_after_seconds
+        detail = code if wait is None else {"code": code, "retry_after_seconds": wait}
+        raise HTTPException(_STATUS.get(code, 409), detail=detail, headers=_NO_STORE) from None
