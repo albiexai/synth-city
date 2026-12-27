@@ -1,7 +1,7 @@
 import { assertBrowserNativeRequest } from '@/features/native-settings/surfaceRegistry'
 import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
 import {
-  carriesBothCredentials, CREDENTIAL_HEADERS, credentialHeaders, type DirectorCredential, sentCredential,
+  carriesBothCredentials, credentialHeaders, type DirectorCredential, sentCredential, storedCredential,
 } from './authHeaders'
 import { API_BASE_URL } from './constants'
 import {
@@ -25,26 +25,6 @@ export function onApiWrite(listener: (endpoint?: string) => void) {
 export function notifyApiWrite(method?: string, endpoint?: string) {
   if (READ_METHODS.has((method ?? 'GET').toUpperCase())) return
   writeListeners.forEach((listener) => listener(endpoint))
-}
-
-// Codebase audit 2026-11-30 (WS-3 CRIT-1): these reads return the content of a file the caller names, so the backend
-// asks for the Director key on them too when one is configured.
-const FILE_CONTENT_READS = ['config/raw', 'codex-config/file', 'codex-config/raw', 'memory/file', 'memory/imports', 'installation/checks', 'installation/settings']
-
-function isFileContentRead(endpoint?: string): boolean {
-  if (!endpoint) return false
-  const path = endpoint.replace(/^\/+/, '').replace(/^api\/v1\//, '').split('?')[0]
-  return FILE_CONTENT_READS.includes(path)
-}
-
-/**
- * The stored Director key for a write request, so settings writes pass the backend's guard when a key is
- * configured. Reads carry it only for the file-content reads above.
- */
-export function operatorWriteHeaders(method = 'GET', endpoint?: string): Record<string, string> {
-  if (READ_METHODS.has(method.toUpperCase()) && !isFileContentRead(endpoint)) return {}
-  const token = getOperatorToken()
-  return token ? credentialHeaders({ kind: 'key', token }) : {}
 }
 
 /** Sent on this window when a request needs sign-in: the session (if any) has already been cleared. */
@@ -81,23 +61,13 @@ function stillStored(sent: DirectorCredential | null): boolean {
   return session === null && getOperatorToken() === (sent?.token ?? null)
 }
 
-// Whether this factory has sign-in on, from /auth/status: null until it is known. Until then requests go as with
-// sign-in off.
-let signinEnabled: boolean | null = null
-export function setSigninEnabled(enabled: boolean | null): void {
-  signinEnabled = enabled
-}
-
 /**
- * The one credential a request carries. A stored session goes on every request; the Director key then never does,
- * so a request never carries both. With sign-in on, a person who chose the emergency key sends it on every request,
- * because reads need a credential too. With sign-in off the key goes exactly as before sign-in existed.
+ * The one credential a request carries: the stored session, else the stored emergency key, never both. Reads need a
+ * credential too, so a held key goes on every request.
  */
-function storedCredentialHeaders(method = 'GET', endpoint?: string): Record<string, string> {
-  const session = getUserSession()
-  if (session) return credentialHeaders({ kind: 'session', token: session })
-  const key = signinEnabled ? getOperatorToken() : null
-  return key ? credentialHeaders({ kind: 'key', token: key }) : operatorWriteHeaders(method, endpoint)
+function storedCredentialHeaders(): Record<string, string> {
+  const credential = storedCredential()
+  return credential ? credentialHeaders(credential) : {}
 }
 
 /**
@@ -325,9 +295,6 @@ export class ApiClient {
 
 export const api = new ApiClient()
 
-// #2088: a request that sent a credential of its own (CREDENTIAL_HEADERS) is never retried with the key.
-const KEY_RETRY_METHODS = new Set(['GET', 'HEAD'])
-
 /** The error body of a response, read from a copy so the caller can still read it; null when it cannot be read. */
 async function peekError(response: Response): Promise<ApiError | null> {
   try {
@@ -338,23 +305,17 @@ async function peekError(response: Response): Promise<ApiError | null> {
 }
 
 /**
- * A read sent before /auth/status said sign-in is on carries no key, so a factory with sign-in on refuses it with
- * 401 signin_required although the person chose the emergency key. Such a read is a candidate for one retry with the
- * key: a GET or HEAD (the backend's read gate refuses it before any handler runs) that sent no credential and was
- * refused with signin_required. Whether it is retried is decided by the state at the retry site (see apiClient).
+ * How a request with a credential is sent (#2672): to the configured controller only, also after a redirect, which
+ * would take the credential headers with it. A controller on the page's own origin may redirect within that origin. One
+ * on another origin (VITE_API_URL) may not redirect at all: the browser cannot check where it would go.
  */
-async function signinRequiredRead(response: Response, method: string, sent: Record<string, string>): Promise<boolean> {
-  if (response.status !== 401 || !KEY_RETRY_METHODS.has(method)) return false
-  const names = new Set(Object.keys(sent).map((name) => name.toLowerCase()))
-  if (CREDENTIAL_HEADERS.some((name) => names.has(name))) return false
-  const body = await peekError(response)
-  return body?.detail === 'signin_required'
-}
+export const CONTROLLER_ONLY: Pick<RequestInit, 'mode' | 'redirect'> =
+  new URL(API_BASE_URL, window.location.href).origin === window.location.origin ? { mode: 'same-origin' } : { redirect: 'error' }
 
 /**
  * One request with this tab's credential, shared by apiClient and apiFetch so both behave the same (#2202): the
- * session, or the key only when no session is stored; the one stored-key retry of a read sent before sign-in was known
- * (#2205); and, on a final 401 that needs sign-in, the session cleared and SIGNIN_REQUIRED_EVENT sent.
+ * session, or the key only when no session is stored; and, on a 401 that needs sign-in, the session cleared and
+ * SIGNIN_REQUIRED_EVENT sent.
  */
 async function sendWithCredentials(endpoint: string, options?: RequestInit): Promise<Response> {
   // No request starts while this tab signs out (#2202): not with the old session, and not without one.
@@ -371,32 +332,19 @@ async function sendWithCredentials(endpoint: string, options?: RequestInit): Pro
 
 async function sendOnce(endpoint: string, options: RequestInit | undefined, generation: number): Promise<Response> {
   // A request sent before a sign-out began belongs to an ended session: its answer no longer acts on this tab's
-  // credentials (no stored-key retry, no clearing, no sign-in redirect), whenever it arrives.
+  // credentials (no clearing, no sign-in redirect), whenever it arrives.
   const ended = () => generation !== sessionGeneration
   assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
   const url = `${API_BASE_URL}${endpoint}`
-  const method = (options?.method ?? 'GET').toUpperCase()
   const sent = mergeHeaders({
     ...(options?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-    ...storedCredentialHeaders(options?.method, endpoint),
+    ...storedCredentialHeaders(),
     ...scopeUserHeaders(),
   }, options?.headers)
   // The one-credential rule, checked on what would be sent (R1): never both the session and the key.
   if (carriesBothCredentials(sent)) throw new CredentialConflictError()
-  let response = await fetch(url, { ...options, headers: sent })
-  const candidate = await signinRequiredRead(response, method, sent)
-  // The state now, after the first read and its body (V1, #2205): a status that turned out off, a session stored
-  // meanwhile, or a key forgotten meanwhile each cancel the retry. Nothing is awaited between this check and the send.
-  const key = candidate && signinEnabled !== false && getUserSession() === null ? getOperatorToken() : null
-  // At most one retry: a single second call, never a loop. It repeats the first request's own headers (its scope
-  // user too, even if the page has moved since), which carried no credential, and adds the key alone.
-  let used = sent
-  if (key !== null && !ended()) {
-    if (signinEnabled === null) setSigninEnabled(true)
-    used = { ...sent, ...credentialHeaders({ kind: 'key', token: key }) }
-    response = await fetch(url, { ...options, headers: used })
-  }
-  const carried = sentCredential(used)
+  const response = await fetch(url, { ...options, headers: sent, ...CONTROLLER_ONLY })
+  const carried = sentCredential(sent)
   if (response.status === 401) {
     const body = await peekError(response)
     // R4: only for the credential this request carried, while this tab still holds it (none for none), and only once

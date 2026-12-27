@@ -17,7 +17,7 @@ import { SignInPage, UnlessBlocked } from '../src/features/auth/SignInPage'
 import { finishSignin, goAsNewPerson, requestAuthRefresh, resetAuthState, useSessionGate, useSharedSessionPending } from '../src/features/auth/useSession'
 import { deleteBridgeAttachment } from '../src/features/cc-bridge/api'
 import { useTerminal } from '../src/features/cc-bridge/useTerminal'
-import { anonymousApiClient, apiFetch, clearUserSession, endSession, getUserSession, isSigningOut, resetRequestTracking, setSigninEnabled, stopSending } from '../src/lib/api'
+import { anonymousApiClient, apiFetch, clearUserSession, endSession, getUserSession, isSigningOut, resetRequestTracking, stopSending } from '../src/lib/api'
 import { migrateBrowserStorage, PRODUCT_STORAGE_KEYS } from '../src/lib/browserStorageMigration'
 import { askedEverywhere, cancelRemember, isBlocked, loadsWhenRestored, offerRemembered, sessionAnswered, sessionToRevoke, setUserSession, signOutEnded } from '../src/lib/pageCredential'
 import { loadPage } from '../src/lib/pageLoad'
@@ -71,7 +71,7 @@ const turn = () => new Promise<void>((done) => { setTimeout(done, 0) })
 async function load(address = '/teams') {
   cleanup()
   vi.mocked(loadPage).mockClear()
-  resetRequestTracking(); setSigninEnabled(null); resetAuthState()
+  resetRequestTracking(); resetAuthState()
   window.history.pushState({}, '', address)
   await act(async () => { render(
     <UnlessBlocked>

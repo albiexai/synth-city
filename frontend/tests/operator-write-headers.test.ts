@@ -1,27 +1,64 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
-import { operatorWriteHeaders } from '../src/lib/api'
+import { completeLocalSignin, fetchAuthStatus } from '../src/features/auth/api'
+import { apiClient, apiFetch, resetRequestTracking, setUserSession } from '../src/lib/api'
+import { clearUserSession } from '../src/lib/authHeaders'
 
-describe('operatorWriteHeaders', () => { // invariant
-  afterEach(() => clearOperatorToken())
+// SI-D5 (#2672): a held credential goes on every request, to this controller only. Synthetic values.
+const KEY = 'synthetic-key'
+const SESSION = 'synthetic-session'
 
-  it('sends the stored Director key on writes only', () => {
-    setOperatorToken('director-key')
-    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'post']) {
-      expect(operatorWriteHeaders(method)).toEqual({ 'X-Synth-City-Operator-Token': 'director-key' })
-    }
-    for (const method of ['GET', 'HEAD', 'OPTIONS', undefined]) {
-      expect(operatorWriteHeaders(method)).toEqual({})
-      expect(operatorWriteHeaders(method, 'config/files')).toEqual({})
-    }
-    // Codebase audit 2026-11-30 (WS-3 CRIT-1): reads that return a named file's content carry the key too.
-    for (const endpoint of ['config/raw?path=a', '/codex-config/file?path=a', 'memory/file?file_path=a',
-      'memory/imports?file_path=a', 'codex-config/raw?path=a']) {
-      expect(operatorWriteHeaders('GET', endpoint)).toEqual({ 'X-Synth-City-Operator-Token': 'director-key' })
-    }
+type Sent = { url: string; method: string; mode?: RequestMode; redirect?: RequestRedirect; key: string | null; session: string | null }
+let sent: Sent[] = []
+
+beforeEach(() => {
+  resetRequestTracking()
+  sent = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers)
+    sent.push({ url, method: init.method ?? 'GET', mode: init.mode, redirect: init.redirect, key: headers.get('X-Synth-City-Operator-Token'), session: headers.get('X-Synth-City-User-Session') })
+    return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }))
+})
+afterEach(async () => { clearOperatorToken(); await clearUserSession(); vi.unstubAllGlobals(); vi.unstubAllEnvs() })
+
+describe('the credential on a request', () => { // invariant
+  it('sends the stored key on reads and writes, and lets no redirect take it to another origin', async () => {
+    setOperatorToken(KEY)
+    await apiClient('factory/work-items')
+    await apiClient('config/files', { method: 'PUT', body: '{}' })
+    await apiFetch('backup/1/download')
+    expect(sent.map(({ method, key, mode }) => [method, key, mode])).toEqual(
+      [['GET', KEY, 'same-origin'], ['PUT', KEY, 'same-origin'], ['GET', KEY, 'same-origin']])
   })
 
-  it('sends nothing when no key is stored', () => {
-    expect(operatorWriteHeaders('POST')).toEqual({})
+  it('sends the stored session, never the key beside it', async () => {
+    setOperatorToken(KEY)
+    setUserSession(SESSION)
+    await apiClient('factory/work-items')
+    expect(sent).toMatchObject([{ session: SESSION, key: null, mode: 'same-origin' }])
+  })
+
+  it('follows no redirect of a controller that VITE_API_URL puts on another origin', async () => {
+    vi.stubEnv('VITE_API_URL', 'https://controller.example.test/api/v1/')
+    vi.resetModules()
+    const elsewhere = await import('../src/lib/api')
+    const itsKey = await import('../src/features/agent-teams/operatorAuth')
+    itsKey.setOperatorToken(KEY)
+    await elsewhere.apiClient('factory/work-items')
+    expect(sent).toMatchObject([{ url: 'https://controller.example.test/api/v1/factory/work-items', key: KEY, redirect: 'error' }])
+    expect(sent[0].mode).toBeUndefined()
+  })
+
+  it('keeps the status read and the sign-in calls anonymous', async () => {
+    setOperatorToken(KEY)
+    await fetchAuthStatus()
+    await completeLocalSignin('synthetic-code')
+    expect(sent.map(({ key, session }) => [key, session])).toEqual([[null, null], [null, null]])
+  })
+
+  it('sends nothing when nothing is stored', async () => {
+    await apiClient('factory/work-items')
+    expect(sent).toMatchObject([{ key: null, session: null }])
   })
 })
