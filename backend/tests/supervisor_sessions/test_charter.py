@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.config import settings
-from app.models.database import AgentTeamSlot, ConversationMessage, SupervisorSession
+from app.models.database import AgentTeamSlot, ConversationConfirmation, ConversationMessage, SupervisorSession
 from app.services import agent_mail_install_service as mail_install
 from app.services.agent_team_service import agent_team_service
 from app.services.conversation import header, worker
@@ -83,6 +83,8 @@ async def test_charter_names_existing_tools():
     message = ConversationMessage(reference="fixture", channel="slack", sent_at=now, body="Hello")
     shown = header.render(message, note=None, now=now)
     assert shown.startswith("[Synth City chat]") and "The owner's words" in shown
+    note = header.confirmed("fixture", ConversationConfirmation(action="Release", target="v1"))
+    assert note.startswith("The owner confirmed request ") and '"The owner confirmed request …"' in text
     assert "`[Synth City chat]`" in text and '"The owner\'s words"' in text and "`<pasted_content>`" in text
 
 
