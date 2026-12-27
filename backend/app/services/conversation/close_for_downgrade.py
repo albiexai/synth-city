@@ -233,6 +233,12 @@ def _move_folders(homes: Collection[Path], private: Collection[str]) -> tuple[in
                 left.append("Some folders of this user could not be moved.")
         except OSError as error:
             left.append(f"A folder with projects cannot be read ({type(error).__name__}): {projects}")
+            if isinstance(error, PermissionError):  # With separate users, Synth City sets no permission there.
+                user = _user_name(os.geteuid())
+                left += [f"  While the controller is stopped, an administrator gives the user {user} access to list "
+                         "and pass through this folder, and only to pass through the folders above it.",
+                         "  Then run this command again. It moves the folders, or prints the commands that move them.",
+                         "  Remove that access after the command says FINISHED."]
             continue
         for owner, commands in foreign.items():
             left.append("The administrator must run this, because the folders belong to another user:")
