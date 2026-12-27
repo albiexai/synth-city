@@ -11,6 +11,7 @@ from sqlalchemy.exc import OperationalError
 from starlette.routing import Route
 from mcp_shim.environment_warning import warn_legacy_environment
 
+from app.api.v1.auth_no_store import AuthNoStore
 from app.api.v1.mobile_session_authority import MobileSessionAuthority
 from app.api.v1.read_authority import (
     API_DOCUMENTATION_PATHS, protect_api_documentation, require_read_authority,
@@ -135,6 +136,8 @@ app.add_middleware(
     allow_headers=settings.cors_headers,
 )
 app.add_middleware(MobileSessionAuthority, api_prefix=settings.api_v1_prefix)
+# Added last, so it also sees the refusals of the other two.
+app.add_middleware(AuthNoStore, api_prefix=settings.api_v1_prefix)
 
 # Include API routers
 app.include_router(api_v1_router, prefix=settings.api_v1_prefix,
