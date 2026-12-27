@@ -10,13 +10,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
 import pytest
 import pytest_asyncio
 from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import read_authority
-from app.config import settings
+from app.config import Settings, settings
 from app.database import Base, get_db
 from app.main import app
 from app.models.database import (
@@ -27,7 +28,9 @@ from app.services.agent_bridge import spawn
 from app.services import agent_config_client
 from app.services.agent_config_client import AgentConfigBusy, AgentConfigError
 from app.services.agent_config_settings import AgentConfigSettings
+from app.services.installation.settings_view import settings_report
 from app.services.principal import Principal
+from app.services.providers.launch_contract import PROVIDER_REASONING_EFFORTS
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import create_session
 from tests.signin_required import required_signin as required_signin
@@ -156,7 +159,7 @@ async def test_reservation_is_committed_before_any_spawn(env):
         event = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "supervisor_session.launch"))
         assert event.after_values == {
             "supervisor_actor_id": row.actor_id, "provider": "claude-code",
-            "slot_model": "fixture-model", "supervisor_status": "running",
+            "slot_model": "fixture-model", "supervisor_status": "running", "permission_mode": "ask",
         }
 
 
@@ -192,11 +195,13 @@ async def test_launch_options_describe_the_actual_first_enabled_slot(env, defaul
         expected_choices.append({"model": "fixture-other", "slot_names": ["Builder", "Reviewer"], "selectable": compatible})
         assert preview.model_dump() == {
             "default_model": expected_model, "default_effort": expected_effort, "team_models": expected_choices,
+            "permission_modes": ["ask"], "efforts": ["low", "medium", "high", "xhigh"],
         }
         empty = await service.launch_options(db, env.principal, 1, "claude-code")
         assert empty.model_dump() == {
             "default_model": "fixture-claude", "default_effort": None,
             "team_models": [{"model": "fixture-claude", "slot_names": ["Different provider"], "selectable": True}],
+            "permission_modes": ["ask"], "efforts": ["low", "medium", "high", "xhigh", "max"],
         }
     row = await _launch(env)
     assert (row.model, row.effort) == (expected_model, expected_effort)
@@ -228,6 +233,7 @@ async def test_launch_options_disable_models_with_incompatible_platform_settings
             {"model": "fixture-other-profile", "slot_names": ["Other profile"], "selectable": False},
             {"model": "fixture-shared", "slot_names": ["Other platform duplicate", "Matching"], "selectable": True},
         ],
+        "permission_modes": ["ask"], "efforts": list(PROVIDER_REASONING_EFFORTS[provider]),
     }
 
 
@@ -684,33 +690,38 @@ async def test_launch_detects_removed_spawner_timeout_signal(env, monkeypatch):
         await _assert_real_spawn_failure_contract(env, monkeypatch, timeout=True)
 
 
-@pytest.mark.asyncio
-async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypatch, signin_config):
-    from app.api.v1 import supervisor_sessions
-
+@asynccontextmanager
+async def _api(env, monkeypatch):
+    """The real routes and authority on the test database. Gives a client and the owner's, admin's and member's headers."""
     async def fixture_db():
         async with env.sessions() as db:
             yield db
 
-    # Keep route and read authority real. Inject the fake only into the endpoint's launch call.
+    # Keep route and read authority real. Inject the fake only into the launch call.
     real_launch = service.launch
 
-    async def launch_with_fake(db, principal, request):
-        return await real_launch(db, principal, request, spawner=env.spawner)
+    async def launch_with_fake(db, principal, request, **options):
+        return await real_launch(db, principal, request, **{"spawner": env.spawner, **options})
 
-    monkeypatch.setattr(supervisor_sessions.service, "launch", launch_with_fake)
+    monkeypatch.setattr(service, "launch", launch_with_fake)
     monkeypatch.setattr(read_authority, "_read_db", asynccontextmanager(lambda request: fixture_db()))
     monkeypatch.setitem(app.dependency_overrides, get_db, fixture_db)
     async with env.sessions() as db:
         tokens = [await create_session(db, user_id, "browser", None) for user_id in (1, 2, 3)]
         await db.commit()
-    owner, admin, other = ({"X-Synth-City-User-Session": token} for token in tokens)
-    url = "/api/v1/supervisor-sessions"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client, *({"X-Synth-City-User-Session": token} for token in tokens)
+
+
+@pytest.mark.asyncio
+async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypatch, signin_config):
+    url = "/api/v1/supervisor-sessions"
+    async with _api(env, monkeypatch) as (client, owner, admin, other):
         launch_options_url = f"{url}/launch-options?preset_id=1&provider=codex-cli"
         response = await client.get(launch_options_url, headers=owner)
         assert response.status_code == 200 and response.json() == {
             "default_model": None, "default_effort": None, "team_models": [],
+            "permission_modes": ["ask"], "efforts": ["low", "medium", "high", "xhigh"],
         }
         async with env.sessions() as db:
             db.add(_model_slot(env, 1, "Disabled", {"model": "fixture-disabled", "prompt": "internal fixture prompt"}, enabled=False))
@@ -718,6 +729,7 @@ async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypa
         response = await client.get(launch_options_url, headers=owner)
         assert response.status_code == 200 and response.json() == {
             "default_model": None, "default_effort": None, "team_models": [],
+            "permission_modes": ["ask"], "efforts": ["low", "medium", "high", "xhigh"],
         }
         for headers in (admin, other):
             response = await client.get(launch_options_url, headers=headers)
@@ -755,3 +767,99 @@ async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypa
         assert (await client.get(url, headers=emergency)).status_code == 403
         assert (await client.post(url, headers=emergency, json=env.payload.model_dump())).status_code == 403
     assert len(env.spawner.calls) == 1
+
+
+async def _refused(env, code, status, **choices):
+    """The launch is refused with this code, and nothing was prepared, recorded or started."""
+    with pytest.raises(service.SupervisorSessionError, match=f"^{code}$") as caught:
+        await _launch(env, payload=env.payload.model_copy(update=choices))
+    assert caught.value.status == status
+    env.checkout.assert_not_awaited()
+    assert not env.spawner.calls
+    async with env.sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(SupervisorSession)) == 0
+
+
+@pytest.mark.asyncio
+async def test_default_is_ask_in_this_item(env):
+    assert Settings.model_fields["supervisor_permission_modes"].default == "ask"
+    assert (await _launch(env)).permission_mode == "ask"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting, modes", [
+    ("full_access,ask", ["full_access", "ask"]), (" ask , full_access ", ["ask", "full_access"]),
+])
+async def test_default_mode_is_the_first_allowed(env, monkeypatch, setting, modes):
+    monkeypatch.setattr(settings, "supervisor_permission_modes", setting)
+    async with env.sessions() as db:
+        assert (await service.launch_options(db, env.principal, 1, "codex-cli")).permission_modes == modes
+    assert (await _launch(env)).permission_mode == modes[0]
+
+
+@pytest.mark.asyncio
+async def test_full_access_needs_the_setting(env, monkeypatch):
+    for mode in ("full_access", "unattended"):
+        await _refused(env, "supervisor_permission_mode_not_allowed", 409, permission_mode=mode)
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "full_access")
+    await _refused(env, "supervisor_permission_mode_not_allowed", 409, permission_mode="ask")
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,full_access")
+    row = await _launch(env, payload=env.payload.model_copy(update={"permission_mode": "full_access"}))
+    assert row.permission_mode == "full_access" and len(env.spawner.calls) == 1
+
+
+@pytest.mark.parametrize("value", ["", " ", "ask,", "unattended", "ask,unattended", "ask,everything"])
+def test_setting_with_a_mode_that_cannot_be_listed_is_refused_at_start(tmp_path, value):
+    with pytest.raises(ValidationError):
+        Settings(supervisor_permission_modes=value)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(f"SUPERVISOR_PERMISSION_MODES={value}\n")
+    assert settings_report(Settings(_env_file=None), {}, dotenv).invalid_fields == ["supervisor_permission_modes"]
+
+
+@pytest.mark.asyncio
+async def test_efforts_per_harness(env):
+    # Codex has no "max". Neither the request nor the team's default may name an effort the harness does not have.
+    await _refused(env, "supervisor_effort_unknown", 422, effort="max")
+    async with env.sessions() as db:
+        db.add(_model_slot(env, 1, "Default", {"reasoning_effort": "max"}))
+        await db.commit()
+    await _refused(env, "supervisor_effort_unknown", 422)
+    row = await _launch(env, payload=env.payload.model_copy(update={"provider": "claude-code", "effort": "max"}))
+    assert row.effort == env.spawner.calls[0][1].reasoning_effort == "max"
+
+
+@pytest.mark.asyncio
+async def test_mode_is_audited(env, monkeypatch):
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,full_access")
+    env.spawner.failure = spawn.SpawnSessionError("Fixture failure", False)
+    with pytest.raises(service.SupervisorSessionError):
+        await _launch(env, payload=env.payload.model_copy(update={"permission_mode": "full_access"}))
+    env.spawner.failure = None
+    await _launch(env)
+    async with env.sessions() as db:
+        events = (await db.scalars(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.event_kind == "supervisor_session.launch").order_by(FactoryAuditEvent.id))).all()
+    assert [(event.action_outcome, event.after_values["permission_mode"]) for event in events] == [
+        ("failed", "full_access"), ("succeeded", "ask"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field, code", [
+    ("permission_mode", "supervisor_permission_mode_unknown"), ("effort", "supervisor_effort_unknown"),
+])
+async def test_unknown_choices_get_a_fixed_answer_without_the_input(env, monkeypatch, field, code):
+    url = "/api/v1/supervisor-sessions"
+    async with _api(env, monkeypatch) as (client, owner, _, _):
+        for value in ("fixture-input", "", 7654321, True, ["fixture-input"], {"fixture-input": 1}, "fixture-input" * 1000):
+            body = {**env.payload.model_dump(), field: value}
+            response = await client.post(url, json=body, headers=owner)
+            assert response.status_code == 422 and response.json() == {"detail": code}
+            # Another wrong field gets the framework's own answer, which repeats what it read.
+            del body["scope_id"]
+            response = await client.post(url, json=body, headers=owner)
+            assert response.status_code == 422 and response.json()["detail"][0]["loc"] == ["body", "scope_id"]
+            assert "fixture-input" not in response.text and "7654321" not in response.text
+    env.checkout.assert_not_awaited()
+    assert not env.spawner.calls

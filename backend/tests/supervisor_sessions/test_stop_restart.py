@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
 from inspect import getsource, getsourcefile
 import re
 import shlex
@@ -16,6 +17,7 @@ import pytest
 from sqlalchemy import select
 
 from app import database
+from app.config import settings
 from app.database import get_db
 from app.main import app
 from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, OperationsFinding, SupervisorSession, TeamDirector
@@ -24,7 +26,7 @@ from app.services.providers.base import SpawnCommandOptions
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import create_session
 from tests.signin_required import required_signin as required_signin
-from tests.supervisor_sessions.test_launch import _launch, _model_slot, env as env
+from tests.supervisor_sessions.test_launch import _api, _launch, _model_slot, env as env
 from tests.users.test_user_sessions import signin_config as signin_config
 
 
@@ -169,6 +171,74 @@ async def test_restart_refuses_incompatible_stored_model_before_stopping(env, mo
     assert not env.spawner.kills and len(env.spawner.calls) == 1
     async with env.sessions() as db:
         assert (await db.get(SupervisorSession, row.id)).state == "running"
+
+
+async def _restart(env, row, probe):
+    async with env.sessions() as db:
+        return await service.restart(db, env.principal, row.id, service.SupervisorRestart(mode="plain"),
+                                     probe=probe, spawner=env.spawner)
+
+
+async def _change(env, row, **values):
+    async with env.sessions() as db:
+        record = await db.get(SupervisorSession, row.id)
+        for name, value in values.items():
+            setattr(record, name, value)
+        await db.commit()
+
+
+async def test_restart_reuses_the_recorded_mode(env, monkeypatch):
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,full_access")
+    row = await _launch(env, payload=env.payload.model_copy(update={"permission_mode": "full_access"}))
+    new = await _restart(env, row, _fake_runtime(env, row, monkeypatch))
+    assert new.id != row.id and new.permission_mode == "full_access"
+
+
+@pytest.mark.parametrize("setting, recorded, code, status", [
+    ("ask", {"permission_mode": "full_access"}, "supervisor_permission_mode_not_allowed", 409),
+    ("full_access", {"permission_mode": None}, "supervisor_permission_mode_not_allowed", 409),  # an old session: ask
+    ("ask", {"effort": "fixture-effort"}, "supervisor_effort_unknown", 422),
+])
+async def test_restart_with_a_mode_no_longer_allowed_stops_nothing(env, monkeypatch, setting, recorded, code, status):
+    row = await _launch(env)
+    await _change(env, row, **recorded)
+    monkeypatch.setattr(settings, "supervisor_permission_modes", setting)
+    with pytest.raises(service.SupervisorSessionError, match=f"^{code}$") as caught:
+        await _restart(env, row, _fake_runtime(env, row, monkeypatch))
+    assert caught.value.status == status
+    assert not env.spawner.kills and len(env.spawner.calls) == 1
+    async with env.sessions() as db:
+        current = await db.get(SupervisorSession, row.id)
+        assert current.state == "running" and current.ended_at is None
+
+
+async def test_old_session_reads_as_ask(env, monkeypatch):
+    # The factory default is another mode now: an old session keeps the one it had.
+    row = await _launch(env)
+    await _change(env, row, permission_mode=None)
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "full_access,ask")
+    async with _api(env, monkeypatch) as (client, owner, _, _):
+        response = await client.get(f"/api/v1/supervisor-sessions/{row.id}", headers=owner)
+        assert response.status_code == 200 and response.json()["permission_mode"] == "ask"
+    assert (await _restart(env, row, _fake_runtime(env, row, monkeypatch))).permission_mode == "ask"
+
+
+async def test_every_session_answer_has_the_mode(env, monkeypatch):
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,full_access")
+    url = "/api/v1/supervisor-sessions"
+    async with _api(env, monkeypatch) as (client, owner, _, _):
+        answers = [await client.post(url, json={**env.payload.model_dump(), "permission_mode": "full_access"}, headers=owner)]
+        for action, body in (("restart", {"mode": "plain"}), ("stop", None)):
+            async with env.sessions() as db:
+                row = await db.scalar(select(SupervisorSession).order_by(SupervisorSession.id.desc()).limit(1))
+            real, probe = getattr(service, action), _fake_runtime(env, row, monkeypatch)
+            monkeypatch.setattr(service, action, partial(real, probe=probe, spawner=env.spawner))
+            answers += [await client.get(f"{url}/{row.id}", headers=owner),
+                        await client.post(f"{url}/{row.id}/{action}", json=body, headers=owner)]
+        listed = await client.get(url, headers=owner)
+    assert [answer.status_code for answer in (*answers, listed)] == [201, 200, 200, 200, 200, 200]
+    assert [answer.json()["permission_mode"] for answer in answers] == ["full_access"] * 5
+    assert [session["permission_mode"] for session in listed.json()] == ["full_access"] * 2
 
 
 @pytest.mark.parametrize(("provider", "verified"), [

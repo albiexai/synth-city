@@ -5,16 +5,17 @@ from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 import re
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, get_args
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction
 
 from app import database
+from app.config import listed_permission_modes, settings
 from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryUser, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope
 from app.services import access_revocation
 from app.services.agent_mail_install_service import ensure_supervisor_mail
@@ -29,6 +30,7 @@ from app.services.factory_supervisor import sync_factory_supervisor
 from app.services.github_workspace_service import GithubWorkspaceError, github_workspace_service
 from app.services.principal import Principal
 from app.services.providers.base import SpawnCommandOptions
+from app.services.providers.launch_contract import PROVIDER_REASONING_EFFORTS
 from app.services.providers.platform_env import build_platform_env
 from app.services.supervisor_ownership import is_active_team_director
 from app.services.supervisor_sessions import writer
@@ -49,14 +51,30 @@ _LOGGABLE_CODES = frozenset({
     "agent_config_busy", "agent_config_refused", "supervisor_checkout_failed", "supervisor_checkout_mismatch",
 })
 
+PermissionMode = Literal["unattended", "ask", "full_access"]
+OLD_SESSION_MODE: PermissionMode = "ask"  # a session from before v4.7 has no recorded mode
+_UNKNOWN_CHOICE = "unknown"
+
 
 class SupervisorLaunch(BaseModel):
     preset_id: int = Field(gt=0, le=2**31 - 1, strict=True)
     scope_id: int = Field(gt=0, le=2**31 - 1, strict=True)
     provider: Literal["claude-code", "codex-cli"]
     model: str | None = Field(default=None, min_length=1, max_length=200)
-    effort: str | None = Field(default=None, min_length=1, max_length=40)
+    effort: str | None = None
+    permission_mode: str | None = None  # None is the factory default
     confirm_external_stopped: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_unknown_choices(cls, data: Any) -> Any:
+        """Replace an unknown mode or effort with a marker. The launch refuses it, and no answer can repeat the input."""
+        if not isinstance(data, dict):
+            return data
+        known = {"permission_mode": get_args(PermissionMode),
+                 "effort": PROVIDER_REASONING_EFFORTS["claude-code"] + PROVIDER_REASONING_EFFORTS["codex-cli"]}
+        return data | {name: _UNKNOWN_CHOICE for name, values in known.items()
+                       if data.get(name) is not None and data[name] not in values}
 
 
 class SupervisorModelOption(BaseModel):
@@ -69,6 +87,8 @@ class SupervisorLaunchOptions(BaseModel):
     default_model: str | None
     default_effort: str | None
     team_models: list[SupervisorModelOption]
+    permission_modes: list[str]
+    efforts: list[str]
 
 
 class SupervisorRestart(BaseModel):
@@ -135,7 +155,7 @@ async def _reserve(
 ) -> tuple[SupervisorSession, TeamGithubScope, str, int | None]:
     await serialize_policy_write(db)
     scope = await _authorized_scope(db, principal, request)
-    await _check_launch_model(db, request.preset_id, request.provider, request.model)
+    mode = await _check_launch_choices(db, request)
     team = await db.get(AgentTeamPreset, request.preset_id, populate_existing=True)
     if replacement_actor_id is None:
         actor = await _owned_actor(db, principal.user_id, request.preset_id)
@@ -158,6 +178,7 @@ async def _reserve(
     record = SupervisorSession(
         actor_id=actor.id, owner_user_id=principal.user_id, preset_id=request.preset_id,
         scope_id=request.scope_id, provider=request.provider, model=request.model, effort=request.effort,
+        permission_mode=mode,
     )
     db.add(record)
     try:
@@ -265,10 +286,25 @@ def _require_compatible_model(model: str | None, incompatible: set[str]) -> None
         raise SupervisorSessionError("supervisor_model_incompatible")
 
 
-async def _check_launch_model(db: AsyncSession, preset_id: int, provider: str, model: str | None) -> None:
-    if model is not None:
-        _, _, incompatible = await _team_launch_options(db, preset_id, provider)
-        _require_compatible_model(model, incompatible)
+def _allowed_mode(requested: str | None) -> str:
+    """The mode a launch gets. The setting decides which ones are allowed."""
+    if requested is not None and requested not in get_args(PermissionMode):
+        raise SupervisorSessionError("supervisor_permission_mode_unknown", 422)
+    allowed = listed_permission_modes(settings.supervisor_permission_modes)
+    mode = requested or allowed[0]
+    if mode not in allowed:
+        raise SupervisorSessionError("supervisor_permission_mode_not_allowed")
+    return mode
+
+
+async def _check_launch_choices(db: AsyncSession, request: SupervisorLaunch) -> str:
+    """Refuse a model, an effort or a mode that this launch cannot have. Returns the mode."""
+    configured, _, incompatible = await _team_launch_options(db, request.preset_id, request.provider)
+    _require_compatible_model(request.model, incompatible)
+    effort = request.effort or configured.get("reasoning_effort")
+    if effort and effort not in PROVIDER_REASONING_EFFORTS[request.provider]:
+        raise SupervisorSessionError("supervisor_effort_unknown", 422)
+    return _allowed_mode(request.permission_mode)
 
 
 async def launch_options(
@@ -282,6 +318,8 @@ async def launch_options(
         default_model=_configured_model(configured),
         default_effort=effort if isinstance(effort, str) and effort else None,
         team_models=models,
+        permission_modes=listed_permission_modes(settings.supervisor_permission_modes),
+        efforts=list(PROVIDER_REASONING_EFFORTS[provider]),
     )
 
 
@@ -317,7 +355,8 @@ async def _audit_launch(db: AsyncSession, record: SupervisorSession, actor: dict
         occurred_at=datetime.now(timezone.utc), actor=actor, team_preset_id=record.preset_id,
         scope_id=record.scope_id, action_outcome=outcome, sanitized_reason=record.end_reason,
         after_values={"supervisor_actor_id": record.actor_id, "provider": record.provider,
-                      "slot_model": record.model, "supervisor_status": record.state},
+                      "slot_model": record.model, "supervisor_status": record.state,
+                      "permission_mode": record.permission_mode},
     )
 
 
@@ -606,10 +645,10 @@ async def restart(
     record = await _owned_session(db, principal, session_id)
     payload = SupervisorLaunch(
         preset_id=record.preset_id, scope_id=record.scope_id, provider=record.provider,
-        model=record.model, effort=record.effort,
+        model=record.model, effort=record.effort, permission_mode=record.permission_mode or OLD_SESSION_MODE,
     )
     await _authorized_scope(db, principal, payload)
-    await _check_launch_model(db, payload.preset_id, payload.provider, payload.model)
+    await _check_launch_choices(db, payload)
     resume_id = await asyncio.to_thread(_verified_resume, record, records) if request.mode == "resume" else None
     actor = audit.derive_actor(actor_kind="operator", via=principal.via)
     actor_id, checkout = record.actor_id, record.checkout_path
