@@ -27,14 +27,13 @@ from tests.agent_teams.test_campaign_pace_summary import fresh_cache as fresh_ca
 from tests.agent_teams.test_campaign_pace_summary import team as team
 from tests.agent_teams.test_campaign_pace_summary import world as world
 from tests.agent_teams.test_factory_supervisor import _removed_guard
-from tests.signin_required import required_signin as required_signin
 from tests.users.test_read_authority import read_client as read_client
 from tests.users.test_user_sessions import issue_session
 from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import OPERATOR, seed_directed_team
 from tests.users.test_users_api import user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 
 EXTERNAL = "/api/v1/external/agent-mail"
 PRESETS = "/api/v1/agent-teams/presets"

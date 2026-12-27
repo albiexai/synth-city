@@ -117,6 +117,8 @@ It also exits with code 2 when the database has unfinished writes. Start and sto
 
 ## Upgrading between v4.x releases
 
+For an upgrade from v4.6 to v4.7, do not start with these steps: follow [Upgrading to v4.7](#upgrading-to-v4-7).
+
 1. **Let active work settle and stop Synth City.**
    Wait for running teams to reach a safe stopping point (or pause/stop them), then stop the server completely (`./scripts/dev.sh stop`, or stop your service unit).
    Do **not** run `git checkout` or `./scripts/install.sh` while `./scripts/dev.sh` is running — `uvicorn --reload` can reload new backend code mid-update against half-installed dependencies.
@@ -176,6 +178,8 @@ Startup schema migrations are forward-only; Synth City does not downgrade a migr
 
 ::: warning From v4.7 to v4.6.1
 Use [Going back from v4.7 to v4.6.1](#going-back-from-v4-7-to-v4-6-1), which keeps your data. v4.6.1 ignores "blocked by" links and starts every ready issue. If you restore a backup instead, it brings back its own pause setting: if dispatch was not paused when you took it, v4.6.1 starts work at once.
+
+With a restored backup too, first close every way in from outside. Without all five sign-in settings, v4.6.1 runs without sign-in, for example when the emergency key was removed under v4.7. Open the network again only after the check in step 7 of that section.
 :::
 
 1. **Stop Synth City completely** (`./scripts/dev.sh stop` or your service unit).

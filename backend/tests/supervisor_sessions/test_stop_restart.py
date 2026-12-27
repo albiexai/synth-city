@@ -32,13 +32,12 @@ from app.services.providers.base import SpawnCommandOptions
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from tests.auth_clients import gated_app
-from tests.signin_required import required_signin as required_signin
 from tests.supervisor_sessions.test_launch import _api, _launch, _model_slot, _owned_binding, env as env
 from tests.users.test_mobile_sessions import mobile_config as mobile_config
 from tests.users.test_user_sessions import signin_config as signin_config
 
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("required_signin")]
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("signin_config")]
 SESSIONS = "/api/v1/supervisor-sessions"
 
 
@@ -581,9 +580,11 @@ case " $* " in *" mcp get "*) exec cat "{codex.parent}/answer";; esac
         return process.communicate(timeout=30)[0], process.returncode, process.pid
 
     assert run([*command[:6], "check", *command[7:]], "server")[:2] == (b"", 10)
+    # What a direct child ignores depends on the shell that started the tests. The check must add nothing to it.
+    ignored = run(["grep", "SigIgn", "/proc/self/status"], "pane")[0].decode().strip()
     output, code, pid = run(command, "pane")
     assert (output, code) == (b"", 0 if answer == "same" else 1)
-    ran = [f"{pid} {tmp_path}/pane/codex {env.path}", *command[8:], "SigIgn:\t0000000000000000"]
+    ran = [f"{pid} {tmp_path}/pane/codex {env.path}", *command[8:], ignored]
     assert [file.read_text().splitlines() for file in tmp_path.glob("ran")] == ([ran] if answer == "same" else [])
 
 

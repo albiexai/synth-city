@@ -75,10 +75,28 @@ def test_reply_with_an_unknown_outcome_can_be_repeated(actor_transport, monkeypa
     assert result["outcome"] == "unknown" and "same idempotency_key" in result["suggestion"]
 
 
+def test_claim_confirmation_sends_only_the_reference(actor_transport):
+    for reference, path in (("ABCDEF", "ABCDEF"), ("../replies?x=1", "..%2Freplies%3Fx%3D1")):
+        assert shim.synth_city_claim_confirmation(reference)["ok"]
+        method, url, options = actor_transport.pop()
+        assert method == "POST" and url.endswith(f"/api/v1/conversation/confirmations/{path}/claim")
+        assert options["headers"] == {"X-Synth-City-Supervisor-Session": "17"} and "json" not in options
+
+
+def test_claim_with_an_unknown_outcome_says_do_not_act(actor_transport, monkeypatch):
+    def lost(*_args, **_kwargs):
+        raise httpx.ReadTimeout("fixture")
+
+    monkeypatch.setattr(shim.httpx, "request", lost)
+    result = shim.synth_city_claim_confirmation("ABCDEF")
+    assert (result["ok"], result["outcome"]) == (False, "unknown") and result["suggestion"].startswith("Do not act.")
+
+
 def test_tool_is_refused_outside_a_supervisor_pane(actor_transport, monkeypatch):
     monkeypatch.setattr(shim, "_SUPERVISOR_SESSION", None)
-    assert shim.synth_city_reply_to_owner("Done.", "unprompted", "synthetic-key") == {
-        "ok": False, "error": {"code": "supervisor_session_required"}}
+    for answer in (shim.synth_city_reply_to_owner("Done.", "unprompted", "synthetic-key"),
+                   shim.synth_city_claim_confirmation("ABCDEF")):
+        assert answer == {"ok": False, "error": {"code": "supervisor_session_required"}}
     assert actor_transport == []
 
 
