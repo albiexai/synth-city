@@ -40,7 +40,7 @@ The fixture option `person` says whose credential the page has. It is stored onc
 | `key` | The Director key. A page with only the key sends its first reads without it, gets a 401 and repeats them. The guard reports that. |
 | `nobody` | None. |
 
-- `page.request` and `request` send no credential of the person. A page of `browser.newContext()` has none either.
+- `page.request` and `request` send no credential of the person. A page of `browser.newContext()` has none either. To read with the admin's session, pass `AS_ADMIN` from `support/person.ts`, and assert that the answer is `ok`: a refused read must not pass as an empty list.
 - Do not end a seeded session: no "Sign out", and no "Sign out everywhere" for these two people. Later journeys use the same session. `lane-f/local-signin.spec.ts` signs in with a session of its own.
 
 ## The isolated instance
@@ -105,7 +105,7 @@ The guard has a self-test in `g0/guard.spec.ts`.
 
 Use the helpers:
 
-- `e2e/support/director-key.ts` enters the synthetic Director key when Deck asks for it.
+- `e2e/support/director-key.ts` enters the synthetic Director key: on the sign-in page (`submitKeyOnSignIn`) or, with sign-in off, when Deck asks for it.
 - `e2e/support/time.ts` gives the fixed browser zone and locale, the seed clock (`seedNow()`, `seedAgo()`) and local-time assertions (`localClockPattern()`, `localTimeText()`, `expectLocalTime()`).
 
 Use seeded names from `scripts/e2e/scenarios.py`. Do not depend on database IDs that the seed does not fix.
