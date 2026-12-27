@@ -32,7 +32,7 @@ Follow these rules in every step of this guide.
 
 | Secret | How a script reads it |
 |---|---|
-| Operator token | Only from a hidden prompt, when a person gives `--prompt-operator-token`. A terminal that cannot hide the input is an error. A Supervisor never uses this token, and no script sends `SYNTH_CITY_OPERATOR_TOKEN` from the environment. |
+| Operator token (the emergency key) | Only from a hidden prompt, when a person gives `--prompt-operator-token`. A terminal that cannot hide the input is an error. A Supervisor never uses this token, and no script sends `SYNTH_CITY_OPERATOR_TOKEN` from the environment. |
 | Supervisor token | From a file that you name with `--supervisor-token-file`. The file must be a regular file, owned by you, with mode 600. A link is refused. |
 | GitHub access | From the `gh` CLI login of the user who runs the script. The scripts never read or print it. |
 
@@ -50,7 +50,7 @@ python3 -B scripts/supervisor/checkin.py --preset PRESET_ID \
 python3 -B scripts/supervisor/checkin.py --preset PRESET_ID --base-url http://127.0.0.1:PORT
 ```
 
-The script uses the authority that the Supervisor already has, on its own team. A managed Supervisor needs no token: its pane holds the session id `SYNTH_CITY_SUPERVISOR_SESSION_ID`, and the controller checks the pane itself. Give the base URL with the address `127.0.0.1`: the controller refuses `localhost` from a pane. When you also give a token file, the script uses only the file. In a pane that is older than a switch to "sign-in off", the inbox step is skipped.
+The script uses the authority that the Supervisor already has, on its own team. A managed Supervisor needs no token: its pane holds the session id `SYNTH_CITY_SUPERVISOR_SESSION_ID`, and the controller checks the pane itself. Give the base URL with the address `127.0.0.1`: the controller refuses `localhost` from a pane. When you also give a token file, the script uses only the file.
 
 | Option | Meaning |
 |---|---|
@@ -67,7 +67,7 @@ The script sends only GET requests and writes no file. The product's activity an
 
 Each step prints one line that starts with `ok`, `attention`, `error` or `not available`. One failed step does not stop the others. An answer that lacks a field that the step needs is an `error`, never an `ok`.
 
-When the factory requires sign-in, a Supervisor cannot read every step:
+A Supervisor cannot read every step:
 
 | Step | External Supervisor | Managed Supervisor |
 |---|---|---|
@@ -223,12 +223,12 @@ To roll back, use the operation record and the matching code, UI and database ba
 
 ## Recovery operations
 
-These routes need the operator token in the header `x-synth-city-operator-token`. Read the answer of each call before you go on.
+These routes need a signed-in person, or the emergency key in the header `x-synth-city-operator-token`. A Supervisor never uses the key. An external Supervisor asks a person to make the call. A managed Supervisor can send `end-stopped` from its pane, when its owner is an admin and it acts for the team. Read the answer of each call before you go on.
 
-- **Merge an accepted delivery on an escalated item** (for example when a code PR was accepted on its exact head and passes every merge gate, but its attempt escalated after budget exhaustion): `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/merge-accepted-delivery` with `{"expected_head_sha": "<40-char-lowercase-hex-sha>"}`. Synth City re-checks autonomy, `auto` merge policy, HOLD markers, daily merge cap, active Leader approval, exact-head verifier acceptance, review hold absence, and green required checks before merging through GitHub rather than hand-merging.
-- **Finalize a merged item** that did not settle: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/finalize-merged`. Send `{"dry_run": true}` first. A real call sends the returned `expected_context_sha256`, an `operation_id` and a `reason` of up to 240 characters.
-- **End a stopped item**: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/end-stopped`. Send `operation_id`, `expected_dispatch_generation` (64 hex characters, or null), `expected_scope_revision` (the item's `active_scope_revision`), `reason`, and an outcome. Use `deferred` with `target_milestone`, or `superseded` with `superseding_pr_number`. The PR must differ from the item's own PR.
-- **Free a stale workspace**: `POST /api/v1/agent-teams/github-scopes/SCOPE/workspaces/WORKSPACE/force-release`. The call measures the dirty paths and the unpushed commits and releases the lease in one step, so the answer comes too late to save work. Before the call, inspect the exact lease and its workspace for dirty paths and unpushed commits, with the authorized identity. Preserve unpublished work, or record an explicit decision to discard it. Use the call only when the owner has stopped. Then send `force: true`, the lease's `expected_leased_at` and a `reason`, and read `unpushed_commits` and `discarded_paths` in the answer to confirm what was lost.
+- **Merge an accepted delivery on an escalated item** (for example when a code PR was accepted on its exact head and passes every merge gate, but its attempt escalated after budget exhaustion). It needs an admin: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/merge-accepted-delivery` with `{"expected_head_sha": "<40-char-lowercase-hex-sha>"}`. Synth City re-checks autonomy, `auto` merge policy, HOLD markers, daily merge cap, active Leader approval, exact-head verifier acceptance, review hold absence, and green required checks before merging through GitHub rather than hand-merging.
+- **Finalize a merged item** that did not settle. It needs an admin: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/finalize-merged`. Send `{"dry_run": true}` first. A real call sends the returned `expected_context_sha256`, an `operation_id` and a `reason` of up to 240 characters.
+- **End a stopped item**. It needs a Director of the team, or an admin: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/end-stopped`. Send `operation_id`, `expected_dispatch_generation` (64 hex characters, or null), `expected_scope_revision` (the item's `active_scope_revision`), `reason`, and an outcome. Use `deferred` with `target_milestone`, or `superseded` with `superseding_pr_number`. The PR must differ from the item's own PR.
+- **Free a stale workspace**. It needs a Director of the team: `POST /api/v1/agent-teams/github-scopes/SCOPE/workspaces/WORKSPACE/force-release`. The call measures the dirty paths and the unpushed commits and releases the lease in one step, so the answer comes too late to save work. Before the call, inspect the exact lease and its workspace for dirty paths and unpushed commits, with the authorized identity. Preserve unpublished work, or record an explicit decision to discard it. Use the call only when the owner has stopped. Then send `force: true`, the lease's `expected_leased_at` and a `reason`, and read `unpushed_commits` and `discarded_paths` in the answer to confirm what was lost.
 
 ## Gaps found in the product
 

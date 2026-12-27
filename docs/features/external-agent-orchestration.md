@@ -6,7 +6,7 @@ This API is for same-machine automation. It does not replace Agent Teams preset 
 
 ## Setup
 
-Create or rotate a local external actor token from the controller host (loopback only). When `OPERATOR_TOKEN` is configured, send it in `X-Synth-City-Operator-Token` (rotating an existing `actor_key` is always a Director action and refuses Mail sessions):
+An admin registers an external actor on the factory's computer: open **Agent Mail → External actors** and select **Register an outside tool**. An administrator script can do the same with the emergency key in `X-Synth-City-Operator-Token`, from the same machine only. Rotating an existing `actor_key` is always a Director action and refuses Mail sessions:
 
 ```bash
 curl -s http://127.0.0.1:8000/api/v1/external/agent-mail/actors \
@@ -27,11 +27,11 @@ export SYNTH_CITY_API='http://127.0.0.1:8000/api/v1'
 # Read SYNTH_CITY_EXTERNAL_ACTOR_TOKEN from your secret file
 ```
 
-Operator-key actor registration is loopback-only (`127.0.0.1`, `::1`, `localhost`) and requires the Director key when one is configured. A verified signed-in user can provision a tab credential for their own account. External Agent Mail sends use `Authorization: Bearer ...`.
+Registration with the emergency key is loopback-only (`127.0.0.1`, `::1`, `localhost`). A signed-in user can also provision a tab credential for their own account. External Agent Mail sends use `Authorization: Bearer ...`.
 
 ## Manage External Actors (UI and API)
 
-- **In the UI:** open **Agent Mail → External actors** (`/agent-mail/external-actors`, admin authority (the Director key, or a signed-in admin when sign-in is on)) to list external actors and **Rotate**, **Revoke**, or **Restore** their tokens (rotated tokens are shown once).
+- **In the UI:** open **Agent Mail → External actors** (`/agent-mail/external-actors`, a signed-in admin or the emergency key) to list external actors and **Rotate**, **Revoke**, or **Restore** their tokens (rotated tokens are shown once).
 - **Via API:** `GET /api/v1/external/agent-mail/actors` (admin), `GET /api/v1/external/agent-mail/actors/me` (bearer token), and the admin actions `POST /api/v1/external/agent-mail/actors/{actor_id}/{rotate,revoke,restore}`.
 
 ## Discover Participants
@@ -135,7 +135,7 @@ The broadcast endpoint also accepts `team_preset` or `work_item` with the corres
 
 A Supervisor credential can send only within its current team bindings, including direct sends and replies. A repository broadcast spanning an unbound team is refused in full, and an explicit team or work-item target requires a binding even when nobody would receive it. A scope refusal includes no recipient details.
 
-With sign-in on, a browser actor uses its recorded user's current role and team Director assignments. Admins may send to any team. Members may send to the teams they direct. Account removal or bootstrap unclaim retires the old tab credential. A new admission provisions a separate tab actor.
+A browser actor uses its recorded user's current role and team Director assignments. Admins may send to any team. Members may send to the teams they direct. Account removal or bootstrap unclaim retires the old tab credential. A new admission provisions a separate tab actor.
 
 Additional bearer-authenticated endpoints support bound Supervisor and thread workflows:
 - `GET /api/v1/external/agent-mail/supervisor-inbox` and `POST /api/v1/external/agent-mail/supervisor-checkin` (see [Supervisor guide](/guide/supervisor-guide))
@@ -146,15 +146,16 @@ Additional bearer-authenticated endpoints support bound Supervisor and thread wo
 
 ## Agent Teams Integration
 
-External tools should use the existing Agent Teams API to launch or reuse a saved roster. Listing presets needs no credential.
+External tools should use the existing Agent Teams API to launch or reuse a saved roster. Listing presets needs a signed-in person, the emergency key or an agent's Mail session.
 
-- **Planning (`plan-launch`)** accepts the Director key (`X-Synth-City-Operator-Token`) or a qualifying authenticated Mail session token (`X-Synth-City-Session-Token` when `mail_capability_tokens_required=true`, from MCP, with a connected mailbox; otherwise `403 authenticated_mcp_session_required`). When both headers are sent, a non-empty session header is authenticated first.
-- **Launching (`launch`)** is a **Director action**: it requires `X-Synth-City-Operator-Token` and always refuses Mail sessions (`403 director_action_not_via_mail`).
+- **Planning (`plan-launch`)** accepts a signed-in Director of the team, the emergency key (`X-Synth-City-Operator-Token`) or a qualifying authenticated Mail session token (`X-Synth-City-Session-Token`, from MCP, with a connected mailbox; otherwise `403 authenticated_mcp_session_required`). When both headers are sent, a non-empty session header is authenticated first.
+- **Launching (`launch`)** is a **Director action**: it requires a signed-in Director of the team or `X-Synth-City-Operator-Token`, and always refuses Mail sessions (`403 director_action_not_via_mail`).
 
 The external Agent Mail bearer token above does not authorize team planning or launch. Use the Director key only from an operator-controlled tool; do not export it into an agent environment.
 
 ```bash
-curl -s "$SYNTH_CITY_API/agent-teams/presets"
+curl -s "$SYNTH_CITY_API/agent-teams/presets" \
+  -H "X-Synth-City-Operator-Token: $SYNTH_CITY_OPERATOR_TOKEN"
 curl -s -X POST "$SYNTH_CITY_API/agent-teams/presets/3/plan-launch" \
   -H "X-Synth-City-Operator-Token: $SYNTH_CITY_OPERATOR_TOKEN" \
   -H 'Content-Type: application/json' \

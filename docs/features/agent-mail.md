@@ -8,47 +8,28 @@ Broadcasts require an explicit audience: an Agent Team preset, repository, or Gi
 
 ## Authentication and upgrades
 
-Agent Mail uses strict authentication by default on new and upgraded installs.
-With a configured Director key, Mail reads require a current Mail session or the key.
-The browser uses the shared Director key from Teams.
-External actor creation requires a loopback connection and the Director key when configured.
-External actor tokens permit only their own or explicitly addressed Mail threads.
-A Director key does not grant a member identity or plan approval authority.
+Every Agent Mail read and member write needs a credential. No setting turns this off. `MAIL_CAPABILITY_TOKENS_REQUIRED` is no longer used.
+
+- A [signed-in person](/guide/users-and-team-directors#signing-in-and-out), or the emergency key, reads all Mail.
+- An agent reads its own threads with its Mail session credential, and it needs that credential to write.
+- External actor tokens permit only their own or explicitly addressed Mail threads.
+- A signed-in admin, or the emergency key, changes member metadata, reads install information and writes Mail installs.
+- Neither a person nor the key has a member identity or an agent's plan approval authority.
+
+An [external actor](/features/external-agent-orchestration) is registered on the **External actors** page, on the factory's computer, by an admin.
 
 Existing authenticated agents keep their current session credentials.
 A session with a Team slot must have its current live pane binding.
 Restart an older agent integration if it has no authenticated session credential.
 Registration verifies the local process binding before it grants a Team slot identity.
 Generic registration can create an unbound session. It grants no Team slot authority.
-
-An installation can explicitly set `MAIL_CAPABILITY_TOKENS_REQUIRED=false` before starting the backend.
-The opt-out allows unauthenticated reads and legacy registration.
-Member writes require a Mail session. Director writes require the Director key when configured.
-It permits generic Mail reads, install information reads and content hooks.
-It preserves legacy registration and session liveness behavior.
-It also disables pane and offline session checks for existing capability credentials.
-Closed sessions remain refused.
-Invalid supplied credentials still fail.
-Member metadata changes and external actor creation require the configured Director key in every mode.
-Agent Mail shows a warning when the opt-out is active.
-Remove the explicit opt-out or set `MAIL_CAPABILITY_TOKENS_REQUIRED=true` to restore strict authentication.
 No database deletion or schema reset is required.
 
-Strict mode protects install information when a Director key is configured.
-Member metadata changes and Mail install writes require the configured Director key in every mode.
-With no configured key, local Director actions and UI Mail reads work as before.
-The UI recommends setting a Director key.
-`GET /api/v1/agent-mail/authentication-status` is public by design.
-It returns exactly `{ "director_key_configured": <bool> }`.
-This response contains no credential, Mail, path or launch data.
-The UI reads it before protected reads and after a 401 response.
-Agent tools still require Mail session credentials. Actor reads still require actor credentials.
 Content hooks require a member capability credential before they return Mail context.
 A hook without a valid credential returns only `Check your Albiex Synth City inbox.`
 This fixed reminder contains no message, member or launch data.
 Native hooks can use this reminder with the authenticated MCP inbox tools.
 Session-end, input-wait and post-tool-use hooks remain available because they return no Mail data.
-The explicit opt-out also leaves install information readable without a Director key.
 
 ## What It Is For
 
@@ -125,7 +106,7 @@ Non-tmux sessions can still receive and send Agent Mail through MCP, but Synth C
 
 ## External Local Callers
 
-Local tools such as OpenClaw can use the external Agent Mail API to authenticate as a named local actor, discover participants, send direct messages, request context, create handoffs, and poll request status. Manage existing external actor tokens in the UI at **Agent Mail → External actors** (`/agent-mail/external-actors`, Director key required) to list, rotate, revoke, or restore actors.
+Local tools such as OpenClaw can use the external Agent Mail API to authenticate as a named local actor, discover participants, send direct messages, request context, create handoffs, and poll request status. Manage existing external actor tokens in the UI at **Agent Mail → External actors** (`/agent-mail/external-actors`, admin only) to list, rotate, revoke, or restore actors.
 
 See [External Agent Orchestration](./external-agent-orchestration.md) for token setup, endpoint examples, delivery result semantics, and Agent Teams launch integration.
 
@@ -177,7 +158,7 @@ A member keeps its old list until it is restarted. Dynamic `tools/list_changed` 
 
 ## Install Details
 
-Open **Harnesses → `<harness>`** in Synth City (Director key required when configured) and expand **Technical details** for manual fallback snippets:
+Open **Harnesses → `<harness>`** in Synth City (as an admin) and expand **Technical details** for manual fallback snippets:
 
 - **Claude Code:** adds user-scope command hooks (including the unread stop/hold edit guard) and a user-scope MCP server.
 - **Codex CLI:** runs the Codex CLI MCP installer and writes Agent Mail lifecycle hooks.
