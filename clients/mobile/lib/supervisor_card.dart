@@ -54,8 +54,8 @@ class SupervisorCard extends StatelessWidget {
   const SupervisorCard({super.key, required this.look, required this.onWatch});
   final SupervisorLook look;
 
-  /// Gets the id of a running session.
-  final ValueChanged<int> onWatch;
+  /// Gets a running session.
+  final ValueChanged<SupervisorSession> onWatch;
 
   @override
   Widget build(BuildContext context) {
@@ -147,7 +147,7 @@ class SupervisorCard extends StatelessWidget {
       children: [
         card,
         TextButton.icon(
-          onPressed: () => onWatch(session.id),
+          onPressed: () => onWatch(session),
           icon: const Icon(Icons.visibility_outlined),
           label: const Text('Watch terminal'),
         ),

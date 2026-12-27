@@ -1126,9 +1126,20 @@ async def test_workspace_readiness_director_route_times_out_and_reaps_probe(read
         db.add(GithubWorkspace(scope_id=11, path=str(tmp_path.resolve()), enabled=True, dispatchable=True))
 
     actions = []
+    deadlines = []
+    route_delay = 3600
+    timeout = asyncio.timeout
+
+    def keep_route_deadline(delay):
+        deadline = timeout(delay)
+        if delay == route_delay:
+            deadlines.append(deadline)
+        return deadline
 
     async def communicate():
         actions.append("observe")
+        # The route's deadline ends only now, after the probe has started, however slow the work before it was.
+        deadlines[0].reschedule(asyncio.get_running_loop().time())
         await asyncio.Future()
 
     async def wait():
@@ -1138,8 +1149,9 @@ async def test_workspace_readiness_director_route_times_out_and_reaps_probe(read
         return SimpleNamespace(communicate=communicate, kill=lambda: actions.append("kill"), wait=wait)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
-    monkeypatch.setattr(agent_teams, "_DIRECTOR_WORKSPACE_READ_TIMEOUT_SECONDS", 0.3)
-    result = await asyncio.wait_for(read_client.get(workspace_readiness(11), headers=director), timeout=3)
+    monkeypatch.setattr(asyncio, "timeout", keep_route_deadline)
+    monkeypatch.setattr(agent_teams, "_DIRECTOR_WORKSPACE_READ_TIMEOUT_SECONDS", route_delay)
+    result = await asyncio.wait_for(read_client.get(workspace_readiness(11), headers=director), timeout=30)
     assert refusal(result) == (503, "workspace_readiness_timeout")
     assert actions == ["observe", "kill", "wait"]
 

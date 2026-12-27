@@ -42,7 +42,8 @@ _MAIL_ROUTES = frozenset(
         ("POST", "/requests/{message_id}/actor-ack"),
     )
 )
-_OTHER_CREDENTIALS = ("authorization", "x-synth-city-operator-token", USER_SESSION_HEADER,
+_CONVERSATION_ROUTES = frozenset({("POST", settings.api_v1_prefix + "/conversation/replies")})
+OTHER_CREDENTIALS = ("authorization", "x-synth-city-operator-token", USER_SESSION_HEADER,
                       "x-synth-city-session-token", "x-synth-city-proposed-session-token")
 
 
@@ -70,7 +71,7 @@ async def supervisor_header_gate(connection: HTTPConnection) -> None:
     if not isinstance(connection, Request):
         raise WebSocketException(1008, reason="supervisor_route_not_allowed")
     method, path = key = supervisor_route_key(connection)
-    if key in SUPERVISOR_WRITES or key in SUPERVISOR_READS or key in _MAIL_ROUTES:
+    if key in SUPERVISOR_WRITES or key in SUPERVISOR_READS or key in _MAIL_ROUTES or key in _CONVERSATION_ROUTES:
         return
     if method in {"GET", "HEAD"} and (
         path in _EXTERNAL_ACTOR_READS or path in _MOUNTED_SHIM_TARGETS and path != _AGENT_BRIDGE_TICKET_PATH
@@ -121,7 +122,7 @@ async def resolve_supervisor_caller(
         raise HTTPException(403, detail="loopback_required")
     if not _is_direct(request):
         raise HTTPException(403, detail="supervisor_request_not_direct")
-    if any(header in request.headers for header in _OTHER_CREDENTIALS):
+    if any(header in request.headers for header in OTHER_CREDENTIALS):
         raise HTTPException(400, detail="supervisor_mixed_credentials")
 
     pane = resolve_request_pane_detailed(request, max_parent_walk=16, supervisor_server=True).pane

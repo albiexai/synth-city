@@ -42,14 +42,29 @@ void pushTerminal(BuildContext context, TerminalScreen screen) {
   );
 }
 
+/// What a terminal that can also take input adds to this screen. The output
+/// view itself stays read-only.
+abstract class TerminalDesk extends ChangeNotifier {
+  /// True when the pane is this phone's to type in.
+  bool get typing;
+
+  /// The controls under the terminal, or null for none.
+  Widget? controls({required bool fullscreen});
+
+  /// The user asked to show or hide the screen's controls: a notice was read.
+  void dismiss() {}
+}
+
 class TerminalScreen extends StatefulWidget {
   const TerminalScreen({
     super.key,
     required this.memberName,
     required this.connect,
     required this.onSignInRequired,
+    this.desk,
   });
 
+  final TerminalDesk? desk;
   final String memberName;
   // Deliberately a stream, not a WebSocket: the view has no path back to a PTY.
   final Stream<TerminalWatchEvent> Function() connect;
@@ -104,7 +119,10 @@ class _TerminalScreenState extends State<TerminalScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.desk?.addListener(_deskChanged);
   }
+
+  void _deskChanged() => setState(() {});
 
   @override
   void didChangeDependencies() {
@@ -265,6 +283,7 @@ class _TerminalScreenState extends State<TerminalScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.desk?.removeListener(_deskChanged);
     _stop();
     _noFocus.dispose();
     _pointerPolicy.dispose();
@@ -274,6 +293,7 @@ class _TerminalScreenState extends State<TerminalScreen>
   @override
   Widget build(BuildContext context) {
     final terminal = _terminal;
+    final typing = widget.desk?.typing ?? false;
     final canReconnect =
         !_over && (_status == _Status.ended || _status == _Status.failed);
     final landscape =
@@ -281,8 +301,10 @@ class _TerminalScreenState extends State<TerminalScreen>
     final landscapeLive = landscape && _status == _Status.live;
     final hideSystemBars = landscape && _hasWatched && !_showLandscapeControls;
     final fullscreen = landscapeLive && !_showLandscapeControls;
-    void toggleControls() =>
-        setState(() => _showLandscapeControls = !_showLandscapeControls);
+    void toggleControls() => setState(() {
+      widget.desk?.dismiss();
+      _showLandscapeControls = !_showLandscapeControls;
+    });
     return Scaffold(
       appBar: fullscreen
           ? null
@@ -335,9 +357,11 @@ class _TerminalScreenState extends State<TerminalScreen>
                   runSpacing: 4,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    const StatusChip(
-                      label: 'Read-only',
-                      icon: Icons.visibility_outlined,
+                    StatusChip(
+                      label: typing ? 'Typing' : 'Read-only',
+                      icon: typing
+                          ? Icons.keyboard_outlined
+                          : Icons.visibility_outlined,
                     ),
                     Semantics(
                       liveRegion: true,
@@ -366,7 +390,11 @@ class _TerminalScreenState extends State<TerminalScreen>
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                 child: Text(message),
               ),
-            Expanded(
+            _OutputArea(
+              // Only a feed that is open can take a request to type.
+              controls: _feed == null
+                  ? null
+                  : widget.desk?.controls(fullscreen: fullscreen),
               child: terminal == null
                   ? ColoredBox(color: _paneTheme.background)
                   : Semantics(
@@ -410,6 +438,31 @@ class _TerminalScreenState extends State<TerminalScreen>
       ),
     );
   }
+}
+
+/// The output, with the controls of a desk below it. The controls get at most
+/// 60% of this space, so that they fit also above the phone's keyboard.
+class _OutputArea extends StatelessWidget {
+  const _OutputArea({required this.child, required this.controls});
+  final Widget child;
+  final Widget? controls;
+
+  @override
+  Widget build(BuildContext context) => Expanded(
+    child: LayoutBuilder(
+      builder: (context, box) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(child: child),
+          if (controls case final controls?)
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: box.maxHeight * 0.6),
+              child: controls,
+            ),
+        ],
+      ),
+    ),
+  );
 }
 
 // Android's first-use immersive prompt can take focus. Clear the stream on

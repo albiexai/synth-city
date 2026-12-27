@@ -157,7 +157,7 @@ async def test_gate_covers_every_mounted_api_route_and_docs(monkeypatch):
         for method in getattr(route, "methods", None) or ():
             incoming = request()
             incoming.scope.update(method=method, route=route)
-            allowed = (method, path) in caller._MAIL_ROUTES or (
+            allowed = (method, path) in caller._MAIL_ROUTES | caller._CONVERSATION_ROUTES or (
                 method in {"GET", "HEAD"} and (
                     path in _EXTERNAL_ACTOR_READS or path in _MOUNTED_SHIM_TARGETS and path != _AGENT_BRIDGE_TICKET_PATH
                 )

@@ -35,14 +35,14 @@ step in when you want to.
 
 ## Who it's for
 
-Developers and small teams who already use coding-agent CLIs and want them to work through a backlog with review and limits, not as unattended scripts. Run it on the machine where your agents, credentials and repositories live. Linux is recommended.
+Developers and small teams who already use coding-agent CLIs and want them to work through a backlog with review and limits, not as unattended scripts. Run it on the machine where your agents, credentials and repositories live, on Linux or WSL.
 
 ## Your machine, your keys
 
 - Runs locally. No Synth City account, no cloud service, no telemetry.
 - Agents use your own CLI logins and model credentials. GitHub uses your token or GitHub App.
 - Synth City edits your real agent configuration files when you change them. Use the built-in Backup & Restore before big Claude Code changes (Codex supports redacted API-only exports without automatic restore; see [Backup & Restore](docs/features/backup.md)).
-- It is a single-operator tool, protected by your Director key. For remote access, use a trusted network or tunnel, not the open internet.
+- Every person signs in. On the factory's own computer you need no GitHub account for this. For other computers, turn on GitHub sign-in or use an SSH tunnel, on a private network and not on the open internet.
 
 ## How a factory works
 
@@ -65,20 +65,18 @@ cd synth-city
 ./scripts/dev.sh
 ```
 
-Open http://localhost:5173. You can look around and manage your agent settings now. No account, key or GitHub token is needed for this.
+When the web app is ready, `dev.sh` prints a one-time sign-in link in the terminal. Open it on the same computer. You can then look around and manage your agent settings. No GitHub account, key or token is needed for this.
 
 ### Run a team on your issues
 
-A team needs two more settings on the server. From the repository folder:
+A team needs one more setting on the server: **`GITHUB_TOKEN`** lets the factory read issues and merge pull requests. From the repository folder:
 
 ```bash
 (umask 077; touch backend/.env)
-grep -qi '^OPERATOR_TOKEN=' backend/.env || printf 'OPERATOR_TOKEN=%s\n' "$(openssl rand -hex 32)" >> backend/.env
 chmod 600 backend/.env
 ```
 
-- **`OPERATOR_TOKEN`** is your Director key. The app asks for it when you create or launch a team or change its settings. Read it from `backend/.env`, and don't give it to your agents.
-- **`GITHUB_TOKEN`** lets the factory read issues and merge pull requests. Open `backend/.env` in an editor and add `GITHUB_TOKEN=<a token with access to your repository>`.
+Then open `backend/.env` in an editor and add `GITHUB_TOKEN=<a token with access to your repository>`.
 
 Restart with `./scripts/dev.sh restart`. Then:
 
@@ -93,7 +91,7 @@ Restart with `./scripts/dev.sh restart`. Then:
 See the [Quick start guide](docs/guide/quick-start.md) and [Installation](docs/guide/installation.md) for details, production builds and upgrades.
 
 > [!NOTE]
-> Run Synth City natively, on the host where your agents run. Docker is not supported: a container cannot see host CLIs, tmux sessions or credentials. Agent teams and Agent Mail need Linux or WSL. On native macOS and Windows, expect only the configuration pages to work ([details](docs/guide/installation.md#supported-platforms)).
+> Run Synth City natively, on the host where your agents run. Docker is not supported: a container cannot see host CLIs, tmux sessions or credentials. Synth City needs Linux or WSL: on native Windows the controller does not start, and native macOS is not tried ([details](docs/guide/installation.md#supported-platforms)).
 
 ## Features
 
@@ -112,7 +110,7 @@ Harness pages for each supported agent; the Claude Code and Codex settings edito
 
 **Harnesses:** Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode 2, Pi and Muse Code. Antigravity CLI is in preview (Live sessions and read-only observation only; team launch stays blocked), and `oh-my-pi` (`omp`) is registered for isolated loopback-stub trials only (real-provider launches remain blocked). Support varies by harness; see [Harnesses](docs/features/harnesses.md).
 
-**Clients:** [`clients/synth`](clients/synth/README.md) is a Go terminal UI and CLI: it signs in with GitHub, remembers several factories, shows workboards with panes for a work item's details, issue, pull request diff and agent output, and lets you watch and type into your own Supervisor. [`clients/mobile`](clients/mobile/README.md) is an Android app for read-only factory observation: it signs in to factories with sign-in on and adds one by scanning a QR code. Each release attaches the terminal client binaries and a signed APK. See [Clients](docs/features/clients.md).
+**Clients:** [`clients/synth`](clients/synth/README.md) is a Go terminal UI and CLI: it signs in with GitHub, or with a one-time code on the factory's own computer, remembers several factories, shows workboards with panes for a work item's details, issue, pull request diff and agent output, and lets you watch and type into your own Supervisor. [`clients/mobile`](clients/mobile/README.md) is an Android app for read-only factory observation: it signs in to factories with GitHub and adds one by scanning a QR code. Each release attaches the terminal client binaries and a signed APK. See [Clients](docs/features/clients.md).
 
 ## What's new
 

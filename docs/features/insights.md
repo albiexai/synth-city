@@ -26,7 +26,7 @@ When one or more teams have no live or finishing campaign, a Director can click 
 
 1. Select or enter the **GitHub selector** (`milestone:title` or `label:name`).
 2. Choose **Start time (local)** (at or before now), or click **Use the team's first dispatch** when offered for the primary selector.
-3. Type **`START`** to confirm and submit (`POST /api/v1/agent-teams/{preset_id}/campaign` with the Director key; with sign-in on, a Director assigned to the team or the emergency key).
+3. Type **`START`** to confirm and submit (`POST /api/v1/agent-teams/{preset_id}/campaign` as a Director assigned to the team, or with the emergency key).
 
 On an active campaign (either in the list or in the campaign header), Directors can adjust the start timestamp via compare-and-set (`PATCH /api/v1/agent-teams/{preset_id}/campaign/start`).
 
@@ -52,7 +52,7 @@ The campaign page uses four tabs stored in `?tab=` (`overview`, `analysis`, `qua
 
 - **Finish prompt & finishing status:** When every member issue is merged, closed, deferred, or superseded on an active campaign, a **Ready to finish** banner prompts the Director to finish the campaign. While `finishing`, a status panel lists when the final snapshot was taken, which finish views have been received, and the freeze deadline.
 - **Coverage line:** Summarizes recorded measure coverage (`full`, `partial`, `not recorded`, or `unknown`) with an expandable note explaining any recorder that started mid-campaign or was unavailable.
-- **Pace at a glance (finished campaigns):** Shows the Supervisor's or Leader's verified retrospective judgement (`GET /api/v1/agent-teams/campaigns/{campaign_id}/pace-summary`), pinned to a specific frozen snapshot version. Each finding quotes catalog-verified figures (with coverage, sample size `n`, and expandable **Figure paths**) and links directly to the relevant detail tab/section. Directors with a stored key (with sign-in on, a Director assigned to the team) can click **Ask** or **Ask again** to request a fresh pace summary pinned to the latest frozen version.
+- **Pace at a glance (finished campaigns):** Shows the Supervisor's or Leader's verified retrospective judgement (`GET /api/v1/agent-teams/campaigns/{campaign_id}/pace-summary`), pinned to a specific frozen snapshot version. Each finding quotes catalog-verified figures (with coverage, sample size `n`, and expandable **Figure paths**) and links directly to the relevant detail tab/section. A Director assigned to the team, or a person with the emergency key, can click **Ask** or **Ask again** to request a fresh pace summary pinned to the latest frozen version.
 - **Headline tiles:**
   - **Merged against scope** (with deferred and closed-without-delivery counts)
   - **Item time, dispatch to merge** (by size band)
@@ -79,13 +79,13 @@ The campaign page uses four tabs stored in `?tab=` (`overview`, `analysis`, `qua
 #### Lessons
 
 - **Agents' views** (`#agents-views`): Lists Director and finish asks sent via Agent Mail (`GET /api/v1/agent-teams/campaigns/{campaign_id}/asks`).
-  - On a **live or finishing** campaign with a stored Director key (with sign-in on, a Director assigned to the team or the emergency key), Directors can ask the **Leader**, the bound **Supervisor**, or an eligible **verifier**. Creating an ask (`POST /api/v1/agent-teams/campaigns/{campaign_id}/asks`) saves the current snapshot as a pinned version without freezing the campaign, sends the role question plus an optional Director question (up to 2,000 characters), and shows the reply as judgement alongside a link to the pinned snapshot.
+  - On a **live or finishing** campaign, a Director assigned to the team, or a person with the emergency key, can ask the **Leader**, the bound **Supervisor**, or an eligible **verifier**. Creating an ask (`POST /api/v1/agent-teams/campaigns/{campaign_id}/asks`) saves the current snapshot as a pinned version without freezing the campaign, sends the role question plus an optional Director question (up to 2,000 characters), and shows the reply as judgement alongside a link to the pinned snapshot.
   - Once an ask is answered (before the campaign freezes), a Director can click **Record a lesson** (`POST /api/v1/agent-teams/campaigns/{campaign_id}/asks/{request_id}/lesson`, up to 2,000 characters). Each lesson is recorded once, stays immutable, and is carried into the frozen campaign's lessons.
 - **Frozen Lessons (`#campaign-lessons`):** Displays **Applied changes** (with change and timing coverage), **Unacted suggestions**, and a count link (`N of M finish views received before the freeze`) pointing to `#agents-views` on frozen whole-campaign views (or renders the finish view bodies directly inline on pinned snapshot views).
 
 ### Finishing, Freezing, Recomputing, and Pinned Versions
 
-**Team Director** below means the Director key with sign-in off, or a Director assigned to the team or the emergency key with sign-in on.
+**Team Director** below means a Director assigned to the team, or the emergency key.
 
 | Action | Availability | What it does |
 | --- | --- | --- |
@@ -106,10 +106,10 @@ The campaign page uses four tabs stored in `?tab=` (`overview`, `analysis`, `qua
 
 ### Sections
 
-1. **Delivery in this window (no Director key):** Loads from `GET /api/v1/factory/metrics` without requiring the Director key. With sign-in on, it needs a signed-in user. Displays the coverage summary sentence and headline cards (each with a `?` help toggle).
-2. **Needs a look (this window) (Director key or sign-in required):** Scans up to 5 pages of 100 newest request events (`500` events max, noting when truncated) to group refused agent requests by member and work item. Repeated refusals are called out as likely factory defects rather than agent mistakes, with **Open …** (to the work item) and **Show events** (filtering the Audit events list to that item's refusals) buttons.
-3. **Audit events (Director key or sign-in required):** Paginated (`25` events per page, **Previous page** / **Next page**) activity feed backed by `GET /api/v1/factory/audit-events`. With sign-in on, the page uses your signed-in session instead of the key, and a member must filter by a team. When neither a session nor a Director key is available, this section and **Needs a look** show a **Locked** state with **Unlock events** / **Unlock** buttons while safe delivery metrics stay usable. Agents cannot read audit events.
-4. **All metrics (technical) (public read):** Collapsible panel at the bottom of the page below **Audit events** showing the requested window, filter scope, instrumentation start, available interval, missing intervals, counting unit note, and the full metric table (value, samples, unknown, excluded, coverage, and footnotes).
+1. **Delivery in this window:** Loads from `GET /api/v1/factory/metrics`. It needs a signed-in user or the emergency key. Displays the coverage summary sentence and headline cards (each with a `?` help toggle).
+2. **Needs a look (this window):** Scans up to 5 pages of 100 newest request events (`500` events max, noting when truncated) to group refused agent requests by member and work item. Repeated refusals are called out as likely factory defects rather than agent mistakes, with **Open …** (to the work item) and **Show events** (filtering the Audit events list to that item's refusals) buttons.
+3. **Audit events:** Paginated (`25` events per page, **Previous page** / **Next page**) activity feed backed by `GET /api/v1/factory/audit-events`. The page uses your signed-in session or the emergency key, and a member must filter by a team. When the page has no usable credential, this section and **Needs a look** show a **Locked** state with **Unlock events** / **Unlock** buttons while safe delivery metrics stay usable. Agents cannot read audit events.
+4. **All metrics (technical):** Collapsible panel at the bottom of the page below **Audit events** showing the requested window, filter scope, instrumentation start, available interval, missing intervals, counting unit note, and the full metric table (value, samples, unknown, excluded, coverage, and footnotes).
 
 ## Related Documentation
 

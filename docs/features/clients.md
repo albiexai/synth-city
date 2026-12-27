@@ -1,12 +1,12 @@
 # Client Previews (TUI and Android)
 
-Alongside the primary React web UI, Albiex Synth City **v4.6** ships two preview clients in `clients/`:
+Alongside the primary React web UI, Albiex Synth City ships two preview clients in `clients/`:
 
 - **`clients/synth`** — a Go terminal UI (TUI) and CLI for watching workboards, checking campaign progress and Supervisor reports, reading GitHub issues, and attaching to live agent terminals.
-- **`clients/mobile`** — an Android-first Flutter app for read-only factory monitoring and read-only live terminal viewing. It signs in to v4.6 factories with sign-in on, over HTTPS.
+- **`clients/mobile`** — an Android-first Flutter app for read-only factory monitoring and read-only live terminal viewing. It signs in with GitHub to factories of v4.6 or later, over HTTPS.
 
 ::: info Preview status
-Both clients are actively developed previews. They talk to the existing Synth City API without requiring additional backend services. With [sign-in](/guide/users-and-team-directors) on, factory reads require a signed-in user. The TUI signs in with GitHub (`I`; `O` signs out) and then sends your session. The Android preview signs in with the GitHub device flow and keeps one read-only phone session for each factory. It needs Synth City 4.6 or later and HTTPS for a real factory, and it has no Director key field. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md).
+Both clients are actively developed previews. They talk to the existing Synth City API without requiring additional backend services. Factory reads require a [signed-in user](/guide/users-and-team-directors). The TUI signs in with GitHub, or with a one-time code on the factory's own computer (`I`; `O` signs out), and then sends your session. The Android preview signs in with the GitHub device flow and keeps one read-only phone session for each factory. It needs Synth City 4.6 or later and HTTPS for a real factory, and it has no Director key field. See the [Roadmap](https://github.com/albiexai/synth-city/blob/master/ROADMAP.md).
 :::
 
 ## Go TUI and CLI (`clients/synth`)
@@ -54,16 +54,16 @@ Press `?` inside `synth` for the live keyboard legend:
 - **Workboard & detail:** `↑`/`↓` (`j`/`k`) to move the selection or scroll the focused pane, `Enter` or `d` to show/hide the Details pane, `t` to filter by team, `c` to cycle category, `s` to cycle sort (`updated` → `status` → `priority`), `/` to search across pages by GitHub issue number, `[` / `]` to paginate, `a` to jump to latest attention, `v` to toggle **Observed Changes**, `Space` to freeze/resume polling, and `r` to refresh.
 - **Needs you (`n`):** Team-scoped action list; `Enter` jumps directly to the referenced work item, agent pane picker, or Supervisor panel.
 - **Campaign progress (`p`):** Active campaign progress by team (`r` refreshes).
-- **Supervisor (`S` / `Shift+s`):** A team's Supervisor check-ins and last report (`GET /api/v1/agent-teams/presets/{id}/supervisor`), and for its owner the managed controls: Watch, Type, Launch, Stop, Restart and Reconnect. With sign-in on it uses your session; with sign-in off it requires `SYNTH_CITY_OPERATOR_TOKEN` and an HTTPS or loopback controller.
+- **Supervisor (`S` / `Shift+s`):** A team's Supervisor check-ins and last report (`GET /api/v1/agent-teams/presets/{id}/supervisor`), and for its owner the managed controls: Watch, Type, Launch, Stop, Restart and Reconnect. It uses your session. Against a v4.6 controller with sign-in off, it requires `SYNTH_CITY_OPERATOR_TOKEN` and an HTTPS or loopback controller.
 - **Panes (`d`, `i`, `D`, `L`):** Four panes open under the list and follow the selected item: Details (`d` or `Enter`), the Issue (`i`), the pull request's files and diff (`D`), and the newest output of the item's agent (`L`). `Tab` and `Shift+Tab` move focus, `Shift+↑`/`↓` change the item from any pane, `f` fills the screen with the focused pane, `Esc` closes it, and `r` reloads the Issue and PR panes (in the PR pane, `.` and `,` pick a file). In the Agent pane `r` looks for the agent again. In the list and in Details, `r` refreshes the board, and `/`, `c`, `s`, `t`, `w`, `[`, `]` and `Space` act on the board only when the list has focus (the Issue pane uses `c`, `[` and `]` for its comments, and `Space` pages down in the Issue, PR and Agent panes). GitHub answers are kept for 5 minutes. The Agent pane only reads: it shows what the controller's preview returns, and `r` looks for the agent again. Below 100 columns one pane shows at a time. See the [client README](https://github.com/albiexai/synth-city/blob/master/clients/synth/README.md#panes).
 - **GitHub issue reader (`i`, `o`, `y`):** Reads the linked GitHub issue directly from `api.github.com` (in the Issue pane, `c` toggles comments, `[`/`]` pages comments, `o` opens in browser, `y` copies URL). Private issues use your local `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token --hostname github.com` — never the controller's Director key.
-- **Live agent terminals (`m`):** Lists live agent panes for the current scope. Press `v` for a non-attaching preview (`Esc` returns), `Enter` to attach **read-only**, or `w` to attach **interactively** (with sign-in on, an admin session; with sign-in off, `SYNTH_CITY_OPERATOR_TOKEN` and HTTPS or loopback). Press `Ctrl-]` to detach back to the agent list.
+- **Live agent terminals (`m`):** Lists live agent panes for the current scope. Press `v` for a non-attaching preview (`Esc` returns), `Enter` to attach **read-only**, or `w` to attach **interactively** (an admin session; against a v4.6 controller with sign-in off, `SYNTH_CITY_OPERATOR_TOKEN` and HTTPS or loopback). Press `Ctrl-]` to detach back to the agent list.
 
 ### Security boundary (`clients/synth`)
 
-- With sign-in on, authenticated controller calls send the signed-in session in `X-Synth-City-User-Session`, and `SYNTH_CITY_OPERATOR_TOKEN` is ignored. With sign-in off, the key is read client-side and sent as `X-Synth-City-Operator-Token` only on protected calls (Supervisor `S` and interactive terminal token issuance `w`). The backend itself reads `OPERATOR_TOKEN` from `backend/.env`.
+- Authenticated controller calls send the signed-in session in `X-Synth-City-User-Session`. `synth` sends `SYNTH_CITY_OPERATOR_TOKEN` only to a v4.6 controller with sign-in off: as `X-Synth-City-Operator-Token`, and only on protected calls (Supervisor `S` and interactive terminal token issuance `w`).
 - **HTTPS or loopback enforcement:** `synth` refuses to transmit `SYNTH_CITY_OPERATOR_TOKEN` over plain HTTP to non-loopback hosts. Use HTTPS or an SSH loopback forward.
-- For interactive terminal attachment, the Director key is sent only to `/api/v1/agent-bridge/token`; the WebSocket uses the short-lived `Sec-WebSocket-Protocol: deck-terminal.{token}` grant. An interactive ticket requires admin authority: the Director key with sign-in off, or a signed-in admin or the emergency key with sign-in on. With sign-in on, a read-only ticket requires a signed-in user, and an attachment ticket requires a signed-in user or an eligible agent (see [v4.5 API authority](/api/v4.5-authority)).
+- For interactive terminal attachment, a credential is sent only to `/api/v1/agent-bridge/token`; the WebSocket uses the short-lived `Sec-WebSocket-Protocol: deck-terminal.{token}` grant. An interactive ticket requires admin authority. See [Security model](/guide/security#live-terminals-and-attachments-agent-bridge) for read-only and attachment tickets.
 - Redirects are disabled (`http.ErrUseLastResponse`), Factory controller responses are capped at 8 MiB (GitHub API responses at 1 MiB), and untrusted control and bidi sequences are neutralized before rendering TUI views, GitHub issues, and pane previews (live attached terminals pass raw PTY output and reset terminal modes on detach).
 
 See [`clients/synth/README.md`](https://github.com/albiexai/synth-city/blob/master/clients/synth/README.md) for the complete reference.
@@ -73,7 +73,7 @@ See [`clients/synth/README.md`](https://github.com/albiexai/synth-city/blob/mast
 `clients/mobile` is an Android-first Flutter app (**iOS is not configured**) for read-only factory observation.
 
 ::: info Connecting the Android app
-The Android app has **no Director key input and no factory write actions**. It signs in with the GitHub device flow and keeps a read-only phone session for each factory, encrypted with the Android Keystore. A real factory needs v4.6 or later, HTTPS and sign-in on; add it by scanning the QR code under **Installation → Settings in force**. For development, a debug build can read a disposable local test controller anonymously over `adb reverse`, as below. Never expose a live controller on your LAN or weaken Android's cleartext network policy.
+The Android app has **no Director key input and no factory write actions**. It signs in with the GitHub device flow and keeps a read-only phone session for each factory, encrypted with the Android Keystore. A real factory needs v4.6 or later, HTTPS and GitHub sign-in; add it by scanning the QR code under **Installation → Settings in force**. For development, use a disposable local test controller over `adb reverse`, as below. A v4.7 controller refuses anonymous reads. Never expose a live controller on your LAN or weaken Android's cleartext network policy.
 :::
 
 ### Prerequisites and quick run
@@ -81,10 +81,10 @@ The Android app has **no Director key input and no factory write actions**. It s
 - **Flutter 3.38.5+**, **JDK 17**, **Android SDK**, and an Android emulator
 - Repository backend and frontend prerequisites installed (for the disposable test instance)
 
-1. Start a disposable seeded test controller bound to loopback:
+1. Start a disposable seeded test controller bound to loopback. `E2E_SIGNIN=1` adds sign-in with a fake GitHub:
 
    ```bash
-   E2E_NO_TMUX=1 E2E_PORT=18765 bash scripts/e2e-instance.sh
+   E2E_SIGNIN=1 E2E_NO_TMUX=1 E2E_PORT=18765 bash scripts/e2e-instance.sh
    ```
 
 2. Forward the loopback port to the emulator and launch the app from `clients/mobile/`:

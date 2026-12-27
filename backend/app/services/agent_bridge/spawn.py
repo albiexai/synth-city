@@ -166,6 +166,8 @@ def spawn_session(
         # Codex clears the stdio child's environment. Forward the name from this
         # managed launch without persisting the pane's session identifier.
         command[1:1] = ["--config", f'mcp_servers.{MCP_SERVER_NAME}.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]']
+        if options.unattended is not None:
+            command = [*options.unattended.codex_proof, *command]
     elif not supervisor and provider.id in {"codex-cli", "muse-cli"}:
         from app.services.agent_mail_install_service import MCP_SERVER_NAME, TEAM_MAIL_ENV_NAMES, TEAM_MAIL_SOURCE_ENV
 

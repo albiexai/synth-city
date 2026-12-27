@@ -104,7 +104,7 @@ async def cancel_open(db: AsyncSession, link_id: int, *, reason: str, now: datet
     await _cancel(db, link_id, _NOT_CONFIRMED, reason=reason, now=now)
 
 
-def _request_text(body: str, action: str, target: str) -> str:
+def request_text(body: str, action: str, target: str) -> str:
     """The Supervisor's text and the line that the owner answers. The owner sees exactly what is stored."""
     if not body.strip():
         raise RequestRefused("conversation_body_empty")
@@ -129,7 +129,7 @@ async def create_request(
     ``RequestRefused`` and ``MessageExists`` leave everything as it was. After another error, roll back.
     """
     message = await enqueue(
-        db, link, kind="confirmation_request", body=_request_text(body, action, target), in_reply_to=in_reply_to,
+        db, link, kind="confirmation_request", body=request_text(body, action, target), in_reply_to=in_reply_to,
         now=now, idempotency_key=idempotency_key, request_sha256=request_sha256)
     await _cancel(db, link.id, _NOT_CLAIMED, reason="newer_request", now=now)
     await guarded_write(db, lambda connection: connection.execute(insert(ConversationConfirmation).values(
