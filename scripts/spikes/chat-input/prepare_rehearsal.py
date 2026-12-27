@@ -17,7 +17,6 @@ import json
 import os
 import re
 import sqlite3
-import stat
 import sys
 from collections.abc import Iterable
 from contextlib import ExitStack, closing
@@ -178,21 +177,26 @@ HISTORY = {
     "operations_findings": "subject detail",
 }
 
-# Where the names of the old repositories and the old paths are read, before anything is changed.
-_PAIR = "repo_owner || '/' || repo_name"
-REPOSITORIES = {"team_github_scopes": _PAIR, "github_issue_closures": _PAIR, "campaign_design_reviews": _PAIR,
-                "github_repository_names": "name", "github_check_run_history": "repository",
-                "github_commit_status_history": "repository", "github_merge_attempts": "repository",
-                "github_accepted_source_imports": "accepted_repository"}
-PATHS = {"team_github_scopes": "repo_path", "agent_team_slots": "repo_path", "mail_team_members": "repo_path",
-         "agent_team_launch_items": "repo_path", "github_workspaces": "path", "projects": "path", "backups": "file_path",
-         "mail_agent_sessions": "cwd", "supervisor_sessions": "checkout_path", "usage_cache": "project_path",
-         "bridge_session_attachments": "storage_path"}
+# Where the old repositories and the old paths are read, before anything is changed. An address of an issue counts too.
+_PAIR = "repo_owner||'/'||repo_name"
+REPOSITORIES = {
+    "team_github_scopes": _PAIR, "github_issue_closures": _PAIR, "campaign_design_reviews": _PAIR,
+    "github_repository_names": "name", "github_issue_links": "repository", "github_milestone_waits": "repository",
+    "github_check_run_history": "repository", "github_commit_status_history": "repository",
+    "github_merge_attempts": "repository", "github_accepted_source_imports": "accepted_repository",
+    "github_work_items": "issue_url", "agent_team_presets": "parent_issue_url",
+    "campaign_design_findings": "followup_issue_url"}
+PATHS = {
+    "team_github_scopes": "repo_path", "agent_team_slots": "repo_path workspace_trust_target",
+    "mail_team_members": "repo_path", "agent_team_launch_items": "repo_path", "github_workspaces": "path",
+    "projects": "path", "mail_agent_sessions": "cwd", "supervisor_sessions": "checkout_path",
+    "backups": "file_path", "usage_cache": "project_path", "session_cache": "project_folder",
+    "bridge_session_attachments": "storage_path agent_path"}
 
 # Every table of the application, with a digest of the names of its columns. A test compares them, so that nobody adds
 # one without a decision here. The copy must have exactly these, and can have the ledger that an SQLite upgrade makes.
 LEDGER = "deck_compat_migrations"
-LEDGER_COLUMNS = [("name", "VARCHAR", 0, None, 1), ("applied_at", "DATETIME", 1, None, 0)]
+LEDGER_COLUMNS = [("name", "VARCHAR", 0, None, 1, 0), ("applied_at", "DATETIME", 1, None, 0, 0)]
 TABLES = dict(entry.split(":") for entry in """
 agent_pane_bindings:2a1d42af agent_team_launch_items:2cedfd7a agent_team_launches:b2a64b9b agent_team_presets:1818c168
 agent_team_slots:3902274e backups:8b2b8bd8 bridge_session_attachments:da19ed31 campaign_backlog_readings:bcdc5898
@@ -253,12 +257,9 @@ def _configured_files() -> set[tuple[int, int]]:
 
 
 def _check_file(file: Path) -> tuple[int, int]:
-    try:
-        found = _identity(file)
-        if not stat.S_ISREG(os.stat(file).st_mode):
-            raise _Refused("The database is not a file.")
-    except OSError:
-        raise _Refused("The database was not found.") from None
+    if not file.is_file():
+        raise _Refused("The database was not found, or it is not a file.")
+    found = _identity(file)
     if found in _configured_files():
         raise _Refused("This is the configured database of this installation. Name a copy of a database.")
     return found
@@ -288,12 +289,12 @@ def _open(file: Path, wanted: tuple[int, int]) -> sqlite3.Connection:
 def _columns(db: sqlite3.Connection) -> dict[str, list[str]]:
     names = [name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
                                     "AND lower(substr(name, 1, 7)) <> 'sqlite_'")]  # SQLite reserves this beginning
-    return {name: [row[1] for row in db.execute(f'PRAGMA table_info("{name}")')] for name in names}
+    return {name: [row[1] for row in db.execute(f'PRAGMA table_xinfo("{name}")')] for name in names}
 
 
 def _check_schema(db: sqlite3.Connection) -> None:
     found = {name: _digest(columns) for name, columns in _columns(db).items()}
-    if [row[1:] for row in db.execute(f"PRAGMA table_info({LEDGER})")] == LEDGER_COLUMNS:
+    if [row[1:] for row in db.execute(f"PRAGMA table_xinfo({LEDGER})")] == LEDGER_COLUMNS:
         del found[LEDGER]
     if other := sorted(name for name in found.keys() | TABLES.keys() if found.get(name) != TABLES.get(name)):
         raise _Refused(f"The tables are not those of this version: {', '.join(other)}.")
@@ -301,13 +302,20 @@ def _check_schema(db: sqlite3.Connection) -> None:
 
 def _old_values(db: sqlite3.Connection, repository: str, root: str) -> re.Pattern[str]:
     """What must not be left: an old repository name or path as a whole, also inside a text or in JSON."""
-    def read(places: dict[str, str]) -> set[str]:
-        return {value for table, place in places.items() for value, in db.execute(f"SELECT {place} FROM {table}") if value}
+    def read(places: dict[str, str], keys: str) -> set[str]:
+        queries = [f"SELECT {column} FROM {table}" for table, columns in places.items() for column in columns.split()]
+        # The same in JSON, in every column that is not history.
+        queries += [f'SELECT tree.value FROM "{table}" AS t, json_tree(CASE WHEN json_valid(t."{column}") THEN t."{column}" END)'
+                    f" AS tree WHERE tree.key IN ({keys})" for table, columns in _columns(db).items()
+                    for column in set(columns) - set(HISTORY.get(table, "").split())]
+        return {value for query in queries for value, in db.execute(query) if isinstance(value, str)}
 
-    names = {name for name in read(REPOSITORIES) if name.lower() != repository.lower()}
-    # A path with one part, such as /srv, says nothing.
-    paths = {path for path in read(PATHS) if path.count("/") > 1 and path.startswith("/")
-             and not Path(path).is_relative_to(root)}
+    found = {re.match(r"(?:https://github\.com/)?([\w.-]+/[\w.-]+)", value)
+             for value in read(REPOSITORIES, "'repository', 'repo'")} - {None}
+    names = {name[1] for name in found if name[1].lower() != repository.lower()}
+    # Every path is under "/". It becomes an empty text here, which never counts as found.
+    paths = {path.rstrip("/") for path in read(PATHS, "'checkout', 'checkout_path', 'repo_path', 'cwd', 'path'")
+             if path.startswith("/") and not Path(path).is_relative_to(root)}
 
     def one_of(values: Iterable[str]) -> str:
         spellings = {spelling for value in values for spelling in (value, json.dumps(value)[1:-1])}
@@ -335,8 +343,10 @@ def _leftovers(db: sqlite3.Connection, values: dict[str, str], old: re.Pattern[s
     for rule in RULES:
         if not db.execute(f"SELECT EXISTS (SELECT 1 FROM {rule.table} WHERE {rule.condition})", values).fetchone()[0]:
             continue
-        wrong = [column for column, value in (rule.sets or {}).items() if rule.where is None and db.execute(
-            f"SELECT EXISTS (SELECT 1 FROM {rule.table} WHERE {column} IS NOT ({value}))", values).fetchone()[0]]
+        columns = rule.sets or {}
+        wrong = [column for column in columns if re.search(rf"\b{column}\b", rule.where)] if rule.where else [
+            column for column, value in columns.items() if db.execute(
+                f"SELECT EXISTS (SELECT 1 FROM {rule.table} WHERE {column} IS NOT ({value}))", values).fetchone()[0]]
         left |= {f"{rule.table}.{column}" for column in wrong} or {rule.table}
     db.create_function("has_old", 1, lambda text: isinstance(text, str) and any(
         match["old"] for match in old.finditer(text)), deterministic=True)
