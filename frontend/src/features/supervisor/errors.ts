@@ -20,6 +20,7 @@ export const SUPERVISOR_ERRORS: Record<string, ErrorText> = {
   supervisor_trust_busy: { title: 'Claude Code agents are running on this factory', detail: 'Stop them, or launch the Supervisor with Codex.' },
   supervisor_trust_refused: { title: 'The folder could not be trusted for the agent', detail: 'An admin must check the agent configuration helper on the factory. Then launch again.' },
   supervisor_mail_unavailable: { title: 'Agent Mail could not be set up for this harness', detail: 'Check that the harness is installed on the factory and the factory upgrade is complete. Then launch again, or choose another harness.' },
+  supervisor_mail_server_unproven: { title: 'The factory could not confirm its Mail server in Codex', detail: 'The folder must be trusted in Codex first: launch once with “ask”, trust it in the terminal, then launch again. If that does not help, an admin must check the Codex settings.' },
   supervisor_spawn_failed: { title: 'The Supervisor’s terminal did not start', detail: 'Launch again. If it fails again, an admin can find the cause in the factory log.' },
   supervisor_launch_unconfirmed: { title: 'The factory could not confirm the launch', detail: 'Wait a minute and reload this page before you launch again.' },
   supervisor_launch_context_changed: { title: 'Your teams changed during the launch', detail: 'Nothing was started. Launch again.' },

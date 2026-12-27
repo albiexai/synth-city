@@ -30,11 +30,12 @@ def cli_search_path() -> str:
 
 @dataclass(frozen=True)
 class UnattendedLaunch:
-    """What a Supervisor gets that never asks for permission. Claude Code reads the fields; Codex needs none."""
+    """What a Supervisor gets that never asks for permission. Codex reads only the last field."""
 
     allowed_tools: tuple[str, ...] = ()
     mcp_config: str = ""  # JSON
     settings: str = ""  # JSON
+    codex_mail: tuple[str, ...] = ()  # command-line options
 
 
 @dataclass(frozen=True)

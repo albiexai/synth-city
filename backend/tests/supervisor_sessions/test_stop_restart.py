@@ -326,6 +326,11 @@ async def test_resume_keeps_the_mode_options(env, monkeypatch, provider, mode):
     else:
         assert first[:3] == ["codex", "--cd", str(env.path)] and len(first) > 3
         assert command[3:] == [*first[1:], "resume", session_id]
+    if (provider, mode) == ("codex-cli", "unattended"):
+        # Each start is checked in the checkout, with options that its real command has too.
+        assert env.mail_check.call_count == 2
+        checked = shlex.split(env.mail_check.call_args.args[0][-1])
+        assert checked[3] == str(env.path) and len(checked[6:]) == 10 and set(checked[6:]) <= set(command)
 
 
 @pytest.mark.parametrize("mode,session_id,use_last", [

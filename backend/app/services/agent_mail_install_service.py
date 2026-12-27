@@ -1300,9 +1300,30 @@ async def _add_claude_mail_mcp(base_url: str | None) -> None:
     await mcp_service.add_server(_claude_mail_server(base_url))
 
 
+def _codex_mail_env(base_url: str | None = None) -> dict[str, str]:
+    return {"SYNTH_CITY_URL": _url(base_url), "SYNTH_CITY_PROVIDER": "codex-cli"}
+
+
+def codex_mail_launch() -> tuple[tuple[str, ...], dict]:
+    """Codex options that state the managed Mail server and approve its tools, and the entry Codex must then report."""
+    env, args, forwarded = _codex_mail_env(), [shim_path()], ["SYNTH_CITY_SUPERVISOR_SESSION_ID"]
+    values = {
+        "command": json.dumps(sys.executable), "args": json.dumps(args),
+        "env": "{" + ",".join(f"{key}={json.dumps(value)}" for key, value in env.items()) + "}",
+        "default_tools_approval_mode": '"approve"',
+    }
+    transport = {
+        "type": "stdio", "command": sys.executable, "args": args, "env": env, "env_vars": forwarded, "cwd": None,
+    }
+    return (
+        tuple(part for key, value in values.items() for part in ("--config", f"mcp_servers.{MCP_SERVER_NAME}.{key}={value}")),
+        {"enabled": True, "transport": transport, "enabled_tools": None, "disabled_tools": None},
+    )
+
+
 def _add_codex_mail_mcp(executor, base_url: str | None) -> None:
     args = [
-        "add", "--env", f"SYNTH_CITY_URL={_url(base_url)}", "--env", "SYNTH_CITY_PROVIDER=codex-cli",
+        "add", *(part for key, value in _codex_mail_env(base_url).items() for part in ("--env", f"{key}={value}")),
         MCP_SERVER_NAME, "--", sys.executable, shim_path(),
     ]
     result = executor.execute("mcp", args, timeout=30)
