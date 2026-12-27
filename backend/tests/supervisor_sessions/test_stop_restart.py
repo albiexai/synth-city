@@ -22,7 +22,8 @@ from app.config import settings
 from app.database import get_db
 from app.main import app
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, OperationsFinding, SupervisorSession, TeamDirector,
+    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, MailExternalActor, OperationsFinding,
+    SupervisorSession, TeamDirector,
 )
 from app.services.agent_bridge import spawn
 from app.services.providers.base import SpawnCommandOptions
@@ -294,6 +295,26 @@ async def test_restart_refused_after_binding_moved(env, monkeypatch, state):
     row, probe = await _ended(env, monkeypatch, state)
     await _move_binding(env)
     assert await _refused(env, "supervisor_restart_unbound", _restart(env, row, probe)) == 409
+
+
+@pytest.mark.parametrize("change", ["binding moved", "actor revoked"])
+async def test_restart_refused_when_the_binding_changes_before_the_reservation(env, monkeypatch, change):
+    row, probe = await _ended(env, monkeypatch)
+    launch, changed = service.launch, []
+
+    async def change_then_launch(*args, **options):  # the first check of the restart has passed
+        if change == "binding moved":
+            await _move_binding(env)
+        else:
+            async with env.sessions() as db:
+                (await db.get(MailExternalActor, row.actor_id)).revoked_at = datetime.utcnow()
+                await db.commit()
+        changed.append(True)
+        return await launch(*args, **options)
+
+    monkeypatch.setattr(service, "launch", change_then_launch)
+    assert await _refused(env, "supervisor_restart_unbound", _restart(env, row, probe)) == 409
+    assert changed
 
 
 async def test_restart_refused_for_a_former_director(env, monkeypatch):
