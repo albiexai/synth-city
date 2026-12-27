@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -607,6 +608,32 @@ async def test_browser_actor_sends_follow_the_current_user_scope(client, db, too
                 }))
             assert await _mail_write_counts(db) == before
             assert len(wakes) == wake_count
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_a_tool_that_supervises_no_team_sees_no_members_and_cannot_send(client, db, tool_mail_world, monkeypatch):
+    world, external = tool_mail_world, "/api/v1/external/agent-mail"
+    wake = AsyncMock(return_value={})
+    monkeypatch.setattr(agent_mail_service, "wake_members_with_results", wake)
+    token, _ = await _actor_token(client, "outside-tool", "Outside tool")
+    before = await _mail_write_counts(db)
+
+    assert (await client.get(MEMBERS_PATH, headers=_auth(token))).json()["members"] == []
+    for member_id in world.member_ids:
+        for endpoint in ("messages", "context-requests", "handoffs"):
+            _assert_browser_send_refused(await client.post(f"{external}/{endpoint}", headers=_auth(token), json={
+                "recipient_member_id": member_id, "body_markdown": "Outside every team",
+            }))
+    assert await _mail_write_counts(db) == before
+    wake.assert_not_awaited()
+
+    # A team's Supervisor sees that team and writes to it.
+    members = (await client.get(MEMBERS_PATH, headers=world.headers)).json()["members"]
+    assert [member["id"] for member in members] == [world.member_ids[0]]
+    sent = await client.post(f"{external}/messages", headers=world.headers, json={
+        "recipient_member_id": world.member_ids[0], "body_markdown": "Inside the team"})
+    assert sent.status_code == 200, sent.text
 
 
 async def _seed_browser_actors(db, user_id, count, *, created=None, oldest_offset=0):

@@ -116,6 +116,8 @@ def _http_error_result(exc: httpx.HTTPStatusError) -> dict:
             message = str(detail)
     except ValueError:
         pass
+    if detail_code == "bind_unverifiable":
+        message = "Agent Mail is for agents in a team. Synth City could not verify that this agent runs in one."
     error = {
         "code": detail_code or "synth_city_http_error",
         "status_code": response.status_code,
