@@ -1,6 +1,7 @@
 """Supervisor lifecycle decisions with synthetic process and harness boundaries."""
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
@@ -26,6 +27,7 @@ from app.models.database import (
     SupervisorSession, TeamDirector,
 )
 from app.services.agent_bridge import spawn
+from app.services.providers import get_provider
 from app.services.providers.base import SpawnCommandOptions
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
@@ -259,6 +261,25 @@ async def test_restart_after_lost_with_pane_gone(env, monkeypatch, state):
         assert (await db.get(SupervisorSession, row.id)).state == state
 
 
+@pytest.mark.parametrize("gone, proven, steps", [(False, True, 1), (True, False, 4), (True, True, 5)])
+async def test_restart_proves_the_end_before_the_reservation_and_the_mail_server_before_the_start(
+    env, monkeypatch, gone, proven, steps,
+):
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,unattended")
+    env.payload = env.payload.model_copy(update={"provider": "codex-cli", "permission_mode": "unattended"})
+    row, probe = await _ended(env, monkeypatch, gone=gone)
+    env.mail_check.return_value.returncode, seen = 10 if proven else 1, []
+    for target, name in ((service, "_has_ended"), (service, "_reserve"), (env, "mail_check"),
+                         (env.spawner, "spawn_session")):
+        def noted(*args, real=getattr(target, name), step=name, **options):
+            seen.append(step)
+            return real(*args, **options)
+        monkeypatch.setattr(*((service.subprocess, "run") if name == "mail_check" else (target, name)), noted)
+    with nullcontext() if steps == 5 else pytest.raises(service.SupervisorSessionError, match="_unproven$"):
+        await _restart(env, row, probe)
+    assert seen == ["_has_ended", "_has_ended", "_reserve", "mail_check", "spawn_session"][:steps]
+
+
 async def test_restart_after_host_reboot(env, monkeypatch):
     # The new boot can give the same PID and start time to another process, and tmux may not run yet.
     row, probe = await _ended(env, monkeypatch, gone=False)
@@ -477,9 +498,10 @@ async def test_resume_only_for_exact_recorded_session(env, monkeypatch, provider
         records.claude_session_exists.assert_not_called()
 
 
-@pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
-async def test_verified_resume_reaches_real_launcher_with_exact_argv(env, monkeypatch, provider):
-    row = await _launch(env, payload=env.payload.model_copy(update={"provider": provider}))
+async def _resumed_command(env, monkeypatch, provider, mode="ask"):
+    """Launch, then resume through the real launcher. Returns the command that reaches tmux, and the session id."""
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,unattended,full_access")
+    row = await _launch(env, payload=env.payload.model_copy(update={"provider": provider, "permission_mode": mode}))
     probe = _fake_runtime(env, row, monkeypatch)
     session_id = row.harness_session_id or str(uuid4())
     records = Mock(spec=service.HarnessRecords)
@@ -498,12 +520,71 @@ async def test_verified_resume_reaches_real_launcher_with_exact_argv(env, monkey
     run.assert_called_once()
     argv = run.call_args.args[0]
     assert argv[:3] == ["tmux", "--supervisor-server", "new-session"]
-    command = shlex.split(argv[-1])
+    return shlex.split(argv[-1]), session_id
+
+
+@pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+async def test_verified_resume_reaches_real_launcher_with_exact_argv(env, monkeypatch, provider):
+    command, session_id = await _resumed_command(env, monkeypatch, provider)
     expected = ["claude", "--resume", session_id] if provider == "claude-code" else [
         "codex", "--config", 'mcp_servers.albiex-synth-city-mail.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]',
         "--cd", str(env.path), "resume", session_id,
     ]
     assert command == expected
+
+
+@pytest.mark.parametrize("mode", ["unattended", "full_access"])
+@pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+async def test_resume_keeps_the_mode_options(env, monkeypatch, provider, mode):
+    command, session_id = await _resumed_command(env, monkeypatch, provider, mode)
+    if (provider, mode) == ("codex-cli", "unattended"):
+        proof, command = command[:7], command[7:]
+    first = get_provider(provider).build_spawn_command(env.spawner.calls[0][1])
+    if provider == "claude-code":
+        # The first launch names a new session; a resume names the same one. Everything after it is equal.
+        assert first[:3] == ["claude", "--session-id", session_id] and len(first) > 3
+        assert command == ["claude", "--resume", session_id, *first[3:]]
+    else:
+        assert first[:3] == ["codex", "--cd", str(env.path)] and len(first) > 3
+        assert command[3:] == [*first[1:], "resume", session_id]
+    if (provider, mode) == ("codex-cli", "unattended"):
+        # Each start is checked in the checkout, with options that its real command has too.
+        assert env.mail_check.call_count == 2
+        checked = shlex.split(env.mail_check.call_args.args[0][-1])
+        assert checked[3] == str(env.path) and len(checked[8:]) == 10 and set(checked[8:]) <= set(command)
+        assert (checked[:8], proof[6]) == ([*proof[:6], "check", "codex"], "start")
+
+
+@pytest.mark.parametrize("start, answer", [(a, b) for a in ("launch", "resume") for b in ("same", "other")])
+async def test_pane_runs_only_the_codex_that_it_checked(env, monkeypatch, tmp_path, start, answer):
+    # The tmux server and the new pane can have different PATH values, with a different Codex in each.
+    command, _ = await _resumed_command(env, monkeypatch, "codex-cli", "unattended")
+    if start == "launch":
+        spawn.spawn_session("codex-cli", env.spawner.calls[0][1], session_name="synth-supervisor-1-2", supervisor=True,
+                            extra_env={"SYNTH_CITY_SUPERVISOR_SESSION_ID": "2"})
+        command = shlex.split(spawn.subprocess.run.call_args.args[0][-1])
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".codex/config.toml").write_text(f'[projects."{env.path}"]\ntrust_level = "trusted"\n')
+    for name, entry in (("server", command[5]), ("pane", command[5] if answer == "same" else "{}")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "answer").write_text(entry)
+        codex = tmp_path / name / "codex"
+        codex.write_text(f'''#!/bin/sh
+case " $* " in *" mcp get "*) exec cat "{codex.parent}/answer";; esac
+{{ echo "$$ $0 $PWD"; printf '%s\\n' "$@"; env | grep LC_; grep SigIgn /proc/self/status; }} > "{tmp_path}/ran"
+''')
+        codex.chmod(0o755)
+
+    def run(argv, folder):
+        path = {"HOME": str(tmp_path), "PATH": f"{tmp_path / folder}:/usr/bin:/bin"}
+        process = subprocess.Popen(argv, env=path, cwd="/", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return process.communicate(timeout=30)[0], process.returncode, process.pid
+
+    assert run([*command[:6], "check", *command[7:]], "server")[:2] == (b"", 10)
+    output, code, pid = run(command, "pane")
+    assert (output, code) == (b"", 0 if answer == "same" else 1)
+    ran = [f"{pid} {tmp_path}/pane/codex {env.path}", *command[8:], "SigIgn:\t0000000000000000"]
+    assert [file.read_text().splitlines() for file in tmp_path.glob("ran")] == ([ran] if answer == "same" else [])
 
 
 @pytest.mark.parametrize("mode,session_id,use_last", [

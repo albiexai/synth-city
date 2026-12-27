@@ -4,7 +4,11 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
+import json
 import re
+import shlex
+import subprocess
+import sys
 from typing import Any, Literal, Protocol, get_args
 from uuid import UUID, uuid4
 
@@ -18,7 +22,9 @@ from app import database
 from app.config import listed_permission_modes, settings
 from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryUser, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope
 from app.services import access_revocation
-from app.services.agent_mail_install_service import ensure_supervisor_mail
+from app.services.agent_mail_install_service import (
+    MCP_SERVER_NAME, claude_launch_config, codex_mail_launch, ensure_supervisor_mail, shim_path,
+)
 from app.services import agent_team_supervisor_service as binding
 from app.services import factory_audit_service as audit
 from app.services.agent_bridge import spawn
@@ -29,7 +35,7 @@ from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.factory_supervisor import sync_factory_supervisor
 from app.services.github_workspace_service import GithubWorkspaceError, github_workspace_service
 from app.services.principal import Principal
-from app.services.providers.base import SpawnCommandOptions
+from app.services.providers.base import SpawnCommandOptions, UnattendedLaunch
 from app.services.providers.launch_contract import PROVIDER_REASONING_EFFORTS
 from app.services.providers.platform_env import build_platform_env
 from app.services.supervisor_ownership import is_active_team_director
@@ -40,7 +46,7 @@ from app.utils.peer_process import read_proc_stat
 
 from .private_folders import claude_project_folder
 from .store import ENDED_WITHOUT_STOP, active_for_actor, ended_without_stop
-from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX
+from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX, supervisor_tmux_command
 
 logger = logging.getLogger(__name__)
 _PENDING_REMOVALS = "supervisor_sessions.pending_removals"
@@ -53,6 +59,16 @@ _LOGGABLE_CODES = frozenset({
 PermissionMode = Literal["unattended", "ask", "full_access"]
 OLD_SESSION_MODE: PermissionMode = "ask"  # a session from before v4.7 has no recorded mode
 _UNKNOWN_CHOICE = "unknown"
+# All that Claude Code may use in the unattended mode; it refuses the rest without a question. This is not a sandbox:
+# an allowed git or gh command can start other programs. Add a rule only for a step that failed in a live trial.
+CLAUDE_UNATTENDED_TOOLS = (
+    f"mcp__{MCP_SERVER_NAME}",
+    "Read", "Glob", "Grep", "Edit(./**)", "Write(./**)",
+    "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)", "Bash(git fetch *)",
+    "Bash(git switch *)", "Bash(git add *)", "Bash(git commit *)", "Bash(git push *)", "Bash(git tag *)",
+    "Bash(gh issue *)", "Bash(gh pr *)", "Bash(gh run *)", "Bash(gh release *)",
+    f"Bash({sys.executable} {Path(shim_path()).with_name('supervisor_api.py')} *)",
+)
 
 
 class SupervisorLaunch(BaseModel):
@@ -324,6 +340,42 @@ async def launch_options(
     )
 
 
+def _codex_mail_proof(checkout: str, action: str) -> tuple[str, ...]:
+    script = str(Path(shim_path()).with_name("codex_mail_check.py"))
+    return (sys.executable, "-I", script, checkout, MCP_SERVER_NAME, json.dumps(codex_mail_launch()[1]), action)
+
+
+def _mode_options(provider: str, mode: str | None, directory: str) -> dict[str, Any]:
+    """The launch options of a recorded permission mode. `ask` has none."""
+    if mode == "full_access":
+        return {"skip_permissions" if provider == "claude-code" else "dangerously_bypass_approvals_and_sandbox": True}
+    if mode != "unattended":
+        return {}
+    if provider != "claude-code":
+        proof = _codex_mail_proof(directory, "start")
+        return {"unattended": UnattendedLaunch(codex_mail=codex_mail_launch()[0], codex_proof=proof)}
+    mcp_config, hooks = claude_launch_config()
+    return {"unattended": UnattendedLaunch(CLAUDE_UNATTENDED_TOOLS, mcp_config, hooks)}
+
+
+def _prove_codex_mail(checkout: str) -> None:
+    """Refuse the launch unless Codex will start the factory's own Mail server, whose tools the launch approves."""
+    options, expected = codex_mail_launch()
+    # The launcher adds the last option itself.
+    options += ("--config", f"mcp_servers.{MCP_SERVER_NAME}.env_vars={json.dumps(expected['transport']['env_vars'])}")
+    command = shlex.join([*_codex_mail_proof(checkout, "check"), "codex", *options])
+    # Runs with the user and home of the launch. The new pane can have another PATH, so it checks again.
+    try:
+        result = subprocess.run(
+            [*supervisor_tmux_command(), "start-server", ";", "run-shell", command.replace("#", "##")],
+            capture_output=True, timeout=45, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    if result is None or result.returncode != 10:  # codex_mail_check.PROVEN
+        raise SupervisorSessionError("supervisor_mail_server_unproven")
+
+
 async def _launch_options(db: AsyncSession, record: SupervisorSession, directory: str) -> SpawnCommandOptions:
     configured, _, incompatible = await _team_launch_options(db, record.preset_id, record.provider)
     _require_compatible_model(record.model, incompatible)
@@ -335,6 +387,7 @@ async def _launch_options(db: AsyncSession, record: SupervisorSession, directory
         aws_region=configured.get("aws_region"),
         aws_profile=configured.get("aws_profile"),
         bedrock_model=configured.get("bedrock_model") if not record.model and not configured.get("model") else None,
+        **_mode_options(record.provider, record.permission_mode, directory),
     )
 
 
@@ -446,6 +499,8 @@ async def launch(
             )
         step = "mail"
         await ensure_supervisor_mail(record.provider)
+        if (record.provider, record.permission_mode) == ("codex-cli", "unattended"):
+            await asyncio.to_thread(_prove_codex_mail, str(checkout))
         step = "recheck"
         # Recheck launch authority after the provider and checkout are prepared.
         await serialize_policy_write(db)
