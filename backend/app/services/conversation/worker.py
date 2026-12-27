@@ -1,4 +1,4 @@
-"""Bring the owner's waiting messages into the Supervisor's terminal, one at a time (v4.7, #2750, #3045, #2751).
+"""Bring the owner's waiting messages into the Supervisor's terminal, one at a time (v4.7, #2750, #3045, #2751, #2755).
 
 These are the delivery rules of the v4.7 conversation plan. ``conversation_lifespan`` starts and stops the worker.
 """
@@ -15,11 +15,14 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.models.database import ConversationMessage, SupervisorSession, SupervisorWriterReservation
+from app.models.database import (
+    ConversationConfirmation, ConversationMessage, SupervisorSession, SupervisorWriterReservation,
+)
 from app.services import factory_audit_service as audit
 from app.services.conversation import signals
 from app.services.conversation.authority import resolve_link
-from app.services.conversation.header import render
+from app.services.conversation.confirmations import evaluate
+from app.services.conversation.header import confirmed, not_confirmed, render
 from app.services.conversation.limits import ABANDONED_SWEEP_INTERVAL, DELIVERY_CLEAN_UP, WORKER_TICK
 from app.services.conversation.notices import notify
 from app.services.conversation.outbound import lock_transaction
@@ -186,6 +189,7 @@ class ConversationWorker:
     async def _deliver(self, message: ConversationMessage, session: SupervisorSession) -> bool:
         """False when the message still waits, or when its end could not be stored."""
         progress, result = DeliveryProgress(), DeliveryResult("wait", "not_now")
+        named: list[int] = []  # the confirmation request that the text calls confirmed
         self.running[message.id] = holder_ref = f"chat-{uuid4().hex}"
         try:
             try:
@@ -196,8 +200,8 @@ class ConversationWorker:
                 result = await hub.deliver_chat(
                     provider=session.provider, holder_ref=holder_ref, progress=progress,
                     # A statement that is stopped in the middle keeps SQLite's write lock, and the end needs it.
-                    reserve=lambda: to_the_end(self._reserve(message, session)),
-                    recheck=lambda: to_the_end(self._recheck(message, session)))
+                    reserve=lambda: to_the_end(self._reserve(message, session, named)),
+                    recheck=lambda: to_the_end(self._recheck(message, session, named)))
         except Exception as error:
             # Only the type. The error of a database can quote the text.
             logger.error("Chat message %s: its delivery failed (%s)", message.id, type(error).__name__)
@@ -206,8 +210,13 @@ class ConversationWorker:
             ended = await to_the_end(self._end(message, session, progress, result))
         return ended
 
-    async def _reserve(self, message: ConversationMessage, session: SupervisorSession) -> str | None:
-        """Take the message into delivery and make its text, in one transaction. None when anything has changed."""
+    async def _reserve(
+        self, message: ConversationMessage, session: SupervisorSession, named: list[int],
+    ) -> str | None:
+        """Take the message into delivery and make its text, in one transaction. None when anything has changed.
+
+        A "yes" that counts reserves its request here too, so the text always fits what is stored.
+        """
         async with self._sessions.begin() as db:
             await lock_transaction(db)
             now = self._clock()  # after the wait for the lock
@@ -215,15 +224,31 @@ class ConversationWorker:
             if (found is None or found.message.id != message.id or found.state != "delivering"
                     or _pane(found.session) != _pane(session)):
                 return None
+            answer, note = await evaluate(db, found.message, now=now), None
+            if isinstance(answer, str):
+                note = not_confirmed(answer)
+            elif answer is not None:
+                if not await move(db, ConversationConfirmation, answer.id, from_="open", to="reserved", now=now):
+                    return None
+                answer.answer_message_id = message.id
+                request = await db.get_one(ConversationMessage, answer.message_id)
+                named.append(answer.id)
+                note = confirmed(request.reference, answer)
             await move(db, ConversationMessage, message.id, from_="waiting", to="delivering", now=now)
-            return render(found.message, note=None, now=now)
+            return render(found.message, note=note, now=now)
 
-    async def _recheck(self, message: ConversationMessage, session: SupervisorSession) -> str | None:
+    async def _recheck(
+        self, message: ConversationMessage, session: SupervisorSession, named: list[int],
+    ) -> str | None:
         """``not_now`` when the message may not go on. It only reads. The hub checks the writer reservation."""
         async with self._sessions() as db:
             row = await db.get_one(ConversationMessage, message.id)
             if row.state != "delivering" or row.cancel_requested_at is not None:
                 return "not_now"
+            for number in named:
+                request = await db.get_one(ConversationConfirmation, number)
+                if request.state != "reserved" or request.answer_message_id != message.id:
+                    return "not_now"
             found = await _judge(db, row, self._clock())
         return None if found.state == "delivering" and _pane(found.session) == _pane(session) else "not_now"
 
