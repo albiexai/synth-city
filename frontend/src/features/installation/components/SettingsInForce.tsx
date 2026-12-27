@@ -25,7 +25,6 @@ function Note({ row }: { row: SettingRow }) {
     )
   }
   if (row.no_longer_used) return <span className="text-xs text-muted-foreground">No longer used. You can remove it.</span>
-  if (row.forced_by) return <span className="text-xs text-muted-foreground">Forced to true by {row.forced_by}</span>
   return row.secret ? <span className="text-xs text-muted-foreground">Secret: only whether it is set</span> : null
 }
 

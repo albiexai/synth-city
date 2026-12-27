@@ -4117,8 +4117,6 @@ class GithubVerificationService:
         change committed by another connection while GitHub was awaited is seen at the merge boundary. ``identity``
         is the (PR number, dispatch nonce, scope id) the operation started with.
         """
-        if not settings.mail_capability_tokens_required:
-            return "capability token enforcement is disabled"
         fresh = (await db.execute(select(
             GithubWorkItem.ack_enforcement_epoch, GithubWorkItem.ack_approval_round,
             GithubWorkItem.approval_round_count, GithubWorkItem.ack_approver_member_id,

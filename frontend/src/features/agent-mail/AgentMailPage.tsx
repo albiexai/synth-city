@@ -349,13 +349,6 @@ export function AgentMailPage() {
           <AlertDescription>Set a Director key to protect Director actions. Mail is available without it.</AlertDescription>
         </Alert>
       )}
-      {visibleInstallStatus?.mail_capability_tokens_required === false && (
-        <Alert variant="destructive">
-          <AlertTitle>Agent Mail uses legacy authentication.</AlertTitle>
-          <AlertDescription>The opt-out allows unauthenticated reads and legacy registration.
-            Member writes need a session key. Director writes need the Director key when configured.</AlertDescription>
-        </Alert>
-      )}
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
         <div>
           <h1 className="flex items-center gap-2 text-3xl font-bold">

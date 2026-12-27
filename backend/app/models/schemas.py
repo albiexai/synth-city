@@ -5,7 +5,6 @@ from urllib.parse import urlsplit
 from pydantic import AfterValidator, BaseModel as PydanticBaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 from app.models.api_model import ApiModel as BaseModel, naive_utc_confirmation
 from app.models.repository_test_suites import RepositoryTestSuite, RepositoryTestSuites
-from app.config import settings
 from mcp_shim.work_remaining_protocol import public_generation
 
 
@@ -2630,7 +2629,7 @@ class MailAgentRegisterResponse(BaseModel):
 
 class AgentMailInstallStatus(BaseModel):
     provider_upgrades: Dict[str, Dict[str, str]] = Field(default_factory=dict)
-    mail_capability_tokens_required: bool = Field(default_factory=lambda: settings.mail_capability_tokens_required)
+    mail_capability_tokens_required: bool = True  # always; older clients read it, so it stays until v4.8
     pi_cli_available: bool = False
     pi_mail_ready: bool = False
     pi_mail_reason: Optional[str] = None

@@ -82,7 +82,7 @@ These four process-local controls govern the shared cached Factory read projecti
 | Variable | Type | Default | Notes |
 |---|---|---|---|
 | `OPERATOR_TOKEN` | `str` | `""` | Shared host Director key sent in `X-Synth-City-Operator-Token`; hidden from `repr`. Optional: this is the emergency key, and it acts as the bootstrap admin. Without it, a request that sends a key gets `503 operator_token_unconfigured` |
-| `MAIL_CAPABILITY_TOKENS_REQUIRED` | `bool` | `true` | Requires per-session Agent Mail capability tokens (`X-Synth-City-Session-Token`) and Linux `/proc` pane liveness checks on slot-bound sessions. A value set here is ignored: it is always `true` |
+| `MAIL_CAPABILITY_TOKENS_REQUIRED` | any | none | No longer used: an agent always needs its Agent Mail token (`X-Synth-City-Session-Token`). Any value is accepted and ignored, and the backend logs a warning at startup. Remove the line |
 
 ### GitHub sign-in and user sessions
 

@@ -107,18 +107,9 @@ def load_settings(folder, dotenv, environment, script):
     )
 
 
-@pytest.mark.parametrize(("dotenv", "environment"), [
-    ("", {}), ("MAIL_CAPABILITY_TOKENS_REQUIRED=false\n", {}), ("", {"MAIL_CAPABILITY_TOKENS_REQUIRED": "false"}),
-])
-def test_nothing_turns_the_mail_tokens_off(tmp_path, dotenv, environment):
-    run = load_settings(tmp_path, dotenv, environment,
-                        "from app.config import settings; print(settings.mail_capability_tokens_required)")
-    assert (run.returncode, run.stdout) == (0, "True\n"), run.stderr
-
-
 def test_the_retired_settings():
     """Do not take a name out before v4.8: the controller would not start with an old line in .env."""
-    assert RETIRED_SETTINGS == ("signin_required",)
+    assert RETIRED_SETTINGS == ("signin_required", "mail_capability_tokens_required")
     for name in RETIRED_SETTINGS:
         field = Settings.model_fields[name]
         assert (field.annotation, field.default) == (str | None, None)
