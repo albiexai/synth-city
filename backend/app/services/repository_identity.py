@@ -10,12 +10,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import httpx
-from sqlalchemy import false, func, inspect, or_, select
+from sqlalchemy import String, cast, delete, false, func, inspect, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.database import GithubRepositoryName, GithubWorkItem, TeamGithubScope
+from app.models.database import (
+    GithubIssueClosure, GithubMilestoneWait, GithubRepositoryName, GithubWorkItem, TeamGithubScope,
+)
 from app.services.delivery_records import recorded_issues
 from app.services.github_client import GithubClient, GithubClientResponseError, is_repository_name
 from app.services.github_rate_limit_service import GithubRateLimited
@@ -82,10 +84,67 @@ async def has_unresolved_record(db: AsyncSession, found: Aliases, issue_number: 
     return any(f"{owner}/{name}".lower() in names for owner, name in rows)
 
 
-async def refresh_names(db: AsyncSession, client: GithubClient, *, limit: int = 5) -> None:
+async def confirmed_number(db: AsyncSession, client: GithubClient, old: str, new: str) -> int | None:
+    """The number of a repository that GitHub now calls ``new``, when it is the one that is known as ``old``.
+
+    ``None``: not confirmed, so the names must count as two repositories. Without a number of ``old`` GitHub is not
+    asked. ``db`` must have no pending writes: this ends the transaction.
+    """
+    known = (await known_names(db)).get(old.lower())
+    await db.rollback()  # no request runs in a transaction
+    if known is None or known.conflict or known.repository_id is None or not is_repository_name(new):
+        return None
+    try:
+        answer = await client.resolve_repository(*new.split("/"))
+    except (GithubRateLimited, GithubClientResponseError, httpx.HTTPError):
+        return None
+    # A redirect from ``new`` means that it is an old name too. The next poll could not read it.
+    return known.repository_id if answer and (answer[0], answer[1].lower()) == (
+        known.repository_id, new.lower()) else None
+
+
+async def take_new_name(db: AsyncSession, scope_id: int, old: str, new: str, number: int) -> bool:
+    """Give the live records of a scope the new name of its repository, in the transaction of the caller.
+
+    ``number``: from ``confirmed_number``. The caller has the writer lock, so what is known is read again. False:
+    nothing has changed. Holds need no change, because they belong to the scope and the item. Finished records keep
+    the name of their time, and the number joins them.
+    """
+    known = await known_names(db)
+    before, after = known.get(old.lower()), known.get(new.lower())
+    if before is None or before.conflict or before.repository_id != number or after is not None and (
+            after.conflict or after.repository_id not in (None, number)):
+        return False
+    await _learn(db, new.lower(), number, datetime.utcnow())
+    owner, name = new.split("/")
+    # An open closure is found by the exact name. Under the old one the issue would stay open for ever.
+    await db.execute(update(GithubIssueClosure).where(
+        GithubIssueClosure.work_item_id.in_(select(GithubWorkItem.id).where(GithubWorkItem.scope_id == scope_id)),
+        GithubIssueClosure.completed_at.is_(None),
+        func.lower(GithubIssueClosure.repo_owner + "/" + GithubIssueClosure.repo_name) == old.lower(),
+    ).values(repo_owner=owner, repo_name=name).execution_options(synchronize_session=False))
+    # A wait without this repository can be of an earlier one (#1337).
+    same = func.lower(func.coalesce(GithubMilestoneWait.repository, "")) == old.lower()
+    await db.execute(delete(GithubMilestoneWait).where(
+        GithubMilestoneWait.scope_id == scope_id, ~same).execution_options(synchronize_session=False))
+    await db.execute(update(GithubMilestoneWait).where(
+        GithubMilestoneWait.scope_id == scope_id, same,
+    ).values(repository=new).execution_options(synchronize_session=False))
+    # No poll renews the address of an item. A later item of the same issue is found by it.
+    issue = cast(GithubWorkItem.issue_number, String)
+    await db.execute(update(GithubWorkItem).where(
+        GithubWorkItem.scope_id == scope_id,
+        func.lower(GithubWorkItem.issue_url) == literal(f"https://github.com/{old}/issues/".lower()) + issue,
+    ).values(issue_url=literal(f"https://github.com/{new}/issues/") + issue).execution_options(
+        synchronize_session=False))
+    return True
+
+
+async def refresh_names(db: AsyncSession, client: GithubClient, *, limit: int = 5, first: str | None = None) -> None:
     """Ask GitHub about at most ``limit`` names. ``db`` must have no pending writes: this commits.
 
-    Without a number a name is asked again after an hour, and so is the name of a current scope.
+    Without a number a name is asked again after an hour, and so is the name of a current scope. ``first``: a name to
+    ask now, however short ago it was checked.
     """
     now = datetime.utcnow()
     scopes, recorded, known = await _names(db)
@@ -95,6 +154,8 @@ async def refresh_names(db: AsyncSession, client: GithubClient, *, limit: int = 
     old = sorted((row for row in known.values() if row.checked_at <= now - _RECHECK), key=lambda row: row.checked_at)
     due += [row.name for row in old if row.repository_id is None]
     due += [row.name for row in old if row.repository_id is not None and row.name in scopes]
+    if first is not None:
+        due = [first.lower(), *(name for name in due if name != first.lower())]
     current: dict[str, str | None] = {}
     for name in [name for name in due if is_repository_name(name)][:limit]:
         try:

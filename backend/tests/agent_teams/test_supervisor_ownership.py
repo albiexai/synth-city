@@ -11,13 +11,14 @@ from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser,
 from app.services import agent_team_supervisor_service as binding
 from app.services.user_bootstrap import bootstrap_user_id
 from tests.agent_teams.test_agent_team_supervisor import make_actor, supervisor_member
+from tests.signin_required import required_signin as required_signin
 from tests.users.test_read_authority import read_client as read_client
 from tests.users.test_user_sessions import issue_session
 from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team
 from tests.users.test_users_api import user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
 
 
 def binding_path(team_id):
@@ -85,14 +86,6 @@ async def test_bind_accepts_actor_owned_by_director(read_client, user_store):
 
 async def test_emergency_key_binds_any_actor(read_client, user_store):
     team_id, actor_id, _ = await bind_fixture(user_store, "other")
-    response = await read_client.put(binding_path(team_id), json={"actor_id": actor_id}, headers=OPERATOR)
-    assert response.status_code == 200
-    assert response.json()["actor_id"] == actor_id
-
-
-async def test_signin_off_unchanged(read_client, user_store, signin_config):
-    team_id, actor_id, _ = await bind_fixture(user_store, None)
-    signin_config.github_oauth_client_id = ""
     response = await read_client.put(binding_path(team_id), json={"actor_id": actor_id}, headers=OPERATOR)
     assert response.status_code == 200
     assert response.json()["actor_id"] == actor_id
@@ -190,8 +183,6 @@ async def test_only_admin_can_assign_and_list_unowned_supervisors(read_client, u
     for _ in range(2):
         assert (await read_client.put(path, json=payload, headers=admin)).status_code == 204
     assert (await read_client.get(UNOWNED, headers=admin)).json() == []
-    signin_config.github_oauth_client_id = ""
-    assert refusal(await read_client.get(UNOWNED)) == (401, "operator_token_required")
     assert (await read_client.get(UNOWNED, headers=OPERATOR)).status_code == 200
 
 

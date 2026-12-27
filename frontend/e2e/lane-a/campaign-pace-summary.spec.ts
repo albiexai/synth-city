@@ -1,9 +1,8 @@
-import { DIRECTOR_KEY } from '../support/director-key'
 import { expect, test } from '../support/guard'
+import { AS_ADMIN } from '../support/person'
 
 const campaignId = 2901
 const campaign = `/insights/retrospectives/${campaignId}`
-const director = { 'X-Synth-City-Operator-Token': DIRECTOR_KEY }
 const supervisor = { Authorization: 'Bearer e2e-supervisor-token' }
 const inbox = '/api/v1/external/agent-mail/supervisor-inbox'
 
@@ -13,7 +12,7 @@ test('@active a frozen campaign shows the Supervisor’s checked pace summary at
   const card = page.getByRole('region', { name: 'Pace at a glance' })
   await expect(card).toContainText('No pace summary was requested for this campaign.')
 
-  const created = await request.post(`/api/v1/agent-teams/campaigns/${campaignId}/pace-summary`, { headers: director })
+  const created = await request.post(`/api/v1/agent-teams/campaigns/${campaignId}/pace-summary`, AS_ADMIN)
   expect(created.status()).toBe(201)
   await page.reload()
   await expect(card).toContainText('Waiting for the Supervisor’s summary.')

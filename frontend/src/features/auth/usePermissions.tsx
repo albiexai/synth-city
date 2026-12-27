@@ -90,14 +90,29 @@ export function usePermissions(): Permissions {
   return useContext(PermissionsContext)
 }
 
+/** Whether the first /auth/status has still to answer. This also starts that read, or joins the one that runs. */
+function useFirstStatusPending(): boolean {
+  const { status, statusFailed } = useAuthState()
+  const pending = status === null && !statusFailed
+  useEffect(() => {
+    if (pending) void requestAuthRefresh('credential')
+  }, [pending])
+  return pending
+}
+
+/** Whether the role is still being read for the first time. A read that failed ends the wait: the server then decides. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function useRolePending(): boolean {
+  const { status, session, me, identityReadFinished } = useAuthState()
+  const statusPending = useFirstStatusPending()
+  return statusPending || (status?.signin_enabled === true && session && !usable(me) && !identityReadFinished)
+}
+
 /** Background admin reads hold during sign-in discovery and for known members. */
 // eslint-disable-next-line react-refresh/only-export-components
 export function useAdminReadAccess(): boolean {
   const { status, statusFailed, session, key, me, identityReadFinished } = useAuthState()
-  const needsStatus = status === null && !statusFailed
-  useEffect(() => {
-    if (needsStatus) void requestAuthRefresh('credential')
-  }, [needsStatus])
+  useFirstStatusPending()
   if (status === null) return statusFailed // #2221: let the reads answer when the first status is unavailable.
   if (!status.signin_enabled) return true
   if (!session) return key

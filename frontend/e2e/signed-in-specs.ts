@@ -11,8 +11,20 @@ export const SIGNED_IN_SPECS = [
   'g1/repositories-mobile-390.spec.ts',
   'g1/route-fetch.spec.ts',
   'g1/work-mobile-390.spec.ts',
+  'lane-a/campaign-pace-summary.spec.ts',
+  'lane-a/campaign-page.spec.ts',
   'lane-a/chain-view.spec.ts',
   'lane-a/item-page.spec.ts',
+  'lane-a/main-screen-states.spec.ts',
+  'lane-a/overview-states.spec.ts',
+  'lane-a/overview.spec.ts',
+  'lane-a/repositories.spec.ts',
+  'lane-a/setup-wizard.spec.ts',
+  'lane-a/work-home.spec.ts',
+  'lane-a/work-list.spec.ts',
+  'lane-b/team-page.spec.ts',
+  'lane-b/team-sources.spec.ts',
+  'lane-b/team-url.spec.ts',
   'lane-e/session-list.spec.ts',
   'lane-e/team-lanes.spec.ts',
   'lane-f/controls.spec.ts',
@@ -29,3 +41,6 @@ export const SIGNED_IN_SPECS = [
   'lane-g/release-reminders.spec.ts',
   'lane-g/supervisor-line.spec.ts',
 ].map((spec) => `**/e2e/${spec}`)
+
+// #3225: these run in both projects, because the header differs with a session. SI-C11 removes this list with the old project.
+export const BOTH_PROJECTS_SPECS = ['g1/header-layout.spec.ts'].map((spec) => `**/e2e/${spec}`)

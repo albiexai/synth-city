@@ -16,6 +16,7 @@ from app.services import agent_team_supervisor_service, factory_supervisor, team
 from app.services.factory_audit_service import derive_actor
 from app.services.principal import Principal
 from tests.agent_teams.test_agent_team_supervisor import make_actor
+from tests.signin_required import required_signin as required_signin
 from tests.test_test_instance import startup_calls as startup_calls
 from tests.users.test_read_authority import read_client as read_client
 from tests.users.test_user_sessions import issue_session
@@ -23,7 +24,7 @@ from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team
 from tests.users.test_users_api import user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("required_signin")]
 
 FACTORY = "/api/v1/factory/supervisor"
 PRESETS = "/api/v1/agent-teams/presets"
@@ -220,7 +221,6 @@ async def test_legacy_team_binding_serializes_with_factory_sync(
     assert (await register(read_client, headers, factory_actor)).is_success
     assert await team_binding(user_store, team_id) == (factory_actor, "factory", 1)
 
-    signin_config.github_oauth_client_id = ""
     steps = []
     policy_lock = team_directors_service.serialize_policy_write
     apply_binding = agent_team_supervisor_service.apply_binding
@@ -238,11 +238,12 @@ async def test_legacy_team_binding_serializes_with_factory_sync(
 
     monkeypatch.setattr(team_directors_service, "serialize_policy_write", observe_policy_lock)
     monkeypatch.setattr(agent_team_supervisor_service, "apply_binding", observe_binding)
-    response = await read_client.put(f"{PRESETS}/{team_id}/supervisor", headers=OPERATOR,
-                                     json={"actor_id": explicit_actor})
+    # The service is called directly: with sign-in the route takes the same lock first, which would hide this one.
+    async with user_store() as db:
+        await agent_team_supervisor_service.bind_supervisor(
+            db, team_id, actor_id=explicit_actor, grace_seconds=None, set_grace=False)
     if remove_lock and "omitted" not in steps:
         pytest.fail("The fixture did not reach the legacy binding lock under test.")
-    assert response.status_code == 200
     assert steps == ["policy", "apply"]
     async with user_store.begin() as db:
         await policy_lock(db)
