@@ -4,8 +4,7 @@ import { expectKeyboardReachable } from '../support/keyboard'
 
 // #544 (merged, PR #660): a team URL that names no team shows no team and no
 // editable form; no slot shows a charter under the routing label. PR #660 also
-// gives the backlog assessment age a short form and makes the Plan launch key
-// dialog say why it needs the key.
+// gives the backlog assessment age a short form.
 // Seed (scripts/e2e/scenarios.py, seed_lane_b): B1 Backend has the routing
 // label "backend"; F1 Frontend has no label and an expertise text.
 // Design reference: screen 06 (Teams).
@@ -46,12 +45,15 @@ test('@active the backlog assessment age uses the short form', async ({ page }) 
   expect(line).not.toMatch(/minutes ago|hours ago/)
 })
 
-test('@active Plan launch asks for the key and says why', async ({ page }) => {
+test('@active Plan launch shows the plan and asks for no key', async ({ page }) => {
   await page.goto('/teams/1?tab=roster')
   await page.getByRole('button', { name: 'Plan launch' }).click()
   const dialog = page.getByRole('dialog')
-  await expect(dialog).toContainText('Synth City needs the key to plan a launch.')
-  await dialog.getByRole('button', { name: /cancel/i }).first().click()
+  await expect(dialog.getByRole('heading', { name: 'Launch Plan' })).toBeVisible()
+  await expect(dialog).toContainText(/\d+ reuse, \d+ adopt, \d+ spawn/)
+  await expect(dialog.getByLabel('Director key')).toHaveCount(0)
+  // Escape, because the plan of 8 members is taller than this window and its Close button is outside it (#3282).
+  await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
 })
 
