@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { Play, RotateCcw, Square } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
-import { lookOf, providerLabel, type RestartMode, type SupervisorSession } from './types'
+import { hasEnded, lookOf, providerLabel, type RestartMode, type SupervisorSession } from './types'
 
 
 const TONES = {
@@ -25,15 +25,20 @@ const when = (iso: string | null) => {
 
 const SENTENCES: Record<string, string> = {
   stopped: 'This Supervisor is stopped. Resume it, or start a fresh conversation.',
+  lost: 'The pane was lost. Restart it with the same settings.',
+  failed: 'The launch did not finish. Restart it with the same settings.',
+}
+const LAUNCH_AGAIN: Record<string, string> = {
+  stopped: 'This Supervisor is stopped. Its recorded settings can no longer be used; launch again.',
   lost: 'The pane was lost; launch again.',
-  failed: 'The launch did not finish. Nothing is running.',
+  failed: 'The launch did not finish; launch again.',
 }
 
 export interface StatusActions {
   stop: () => void
   restart: (mode: RestartMode) => void
-  /** Launch again with the same team, repository, harness and model. */
-  relaunch: () => void
+  /** Open the launch form, filled in with the settings of this session. */
+  launchOther: () => void
 }
 
 /** The status of one Supervisor: its badge, its facts and, for its owner, the lifecycle controls. */
@@ -46,11 +51,15 @@ export function SupervisorStatusCard({ session, teamName, waiting, name, mine, b
     <Button type="button" variant={primary ? 'default' : 'outline'} disabled={busy} onClick={onClick}>{icon}{label}</Button>
   )
   const running = session.state === 'running'
+  const ended = hasEnded(session)
+  const sentence = (ended && owner && !session.can_restart ? LAUNCH_AGAIN : SENTENCES)[session.state]
+  const startFresh = actions && button('Start fresh', <Play className="mr-2 size-4" />, () => actions.restart('plain'))
   const controls = !owner || !actions ? null
     : running ? <>{button('Restart', <RotateCcw className="mr-2 size-4" />, () => actions.restart('resume'))}{button('Stop', <Square className="mr-2 size-4" />, actions.stop)}</>
-      : session.state === 'stopped' ? <>{button('Resume', <RotateCcw className="mr-2 size-4" />, () => actions.restart('resume'), true)}{button('Start fresh', <Play className="mr-2 size-4" />, () => actions.restart('plain'))}</>
-        : session.state === 'lost' || session.state === 'failed' ? button(session.state === 'lost' ? 'Launch again' : 'Try again', <Play className="mr-2 size-4" />, actions.relaunch, true)
-          : null
+      : !ended ? null
+        : !session.can_restart ? button('Launch with other settings', <Play className="mr-2 size-4" />, actions.launchOther, true)
+          : session.state === 'stopped' ? <>{button('Resume', <RotateCcw className="mr-2 size-4" />, () => actions.restart('resume'), true)}{startFresh}</>
+            : <>{button('Restart', <RotateCcw className="mr-2 size-4" />, () => actions.restart(session.can_resume ? 'resume' : 'plain'), true)}{session.can_resume && startFresh}</>
   const facts: [string, ReactNode][] = [
     ['Harness', providerLabel(session.provider)],
     ['Model', session.model ?? 'Harness default'],
@@ -66,7 +75,7 @@ export function SupervisorStatusCard({ session, teamName, waiting, name, mine, b
             <h2 className="text-lg font-semibold">{name}</h2>
             <StateBadge session={session} waiting={waiting} />
           </div>
-          {SENTENCES[session.state] && <p className="text-sm text-muted-foreground">{SENTENCES[session.state]}</p>}
+          {sentence && <p className="text-sm text-muted-foreground">{sentence}</p>}
         </div>
         {controls && <div className="flex flex-wrap gap-2">{controls}</div>}
       </div>

@@ -5,7 +5,7 @@ import { expect, test } from '../support/guard'
 const supervisor = {
   id: 21, actor_id: 3, owner_user_id: 1, preset_id: 5, scope_id: 7, provider: 'claude-code', model: 'Sonnet',
   effort: null, created_at: '2026-12-16T07:40:00Z', started_at: '2026-12-16T07:42:00Z', ended_at: null,
-  end_reason: null, my_role: 'type',
+  end_reason: null, my_role: 'type', can_restart: true, can_resume: true,
 }
 const transcript = Buffer.from(
   '\x1b[37mClaude Code · Sonnet · Supervisor for Release team\x1b[0m\r\n\r\n' +
@@ -98,7 +98,7 @@ for (const width of [1440, 390]) {
       await expect(terminal.getByText('The Supervisor’s pane is gone')).toBeVisible()
       state = 'lost'
       await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
-      await expect(page.getByText('The pane was lost; launch again.')).toBeVisible()
+      await expect(page.getByText('The pane was lost. Restart it with the same settings.')).toBeVisible()
       await expect(terminal).toHaveCount(0)
       await capture('lost')
     })
