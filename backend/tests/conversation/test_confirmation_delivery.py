@@ -31,8 +31,7 @@ NOT_CONFIRMED = "This is not a confirmation: {}."
 
 @pytest_asyncio.fixture(autouse=True)
 async def chat(desk, monkeypatch):  # noqa: F811
-    """Requests are on, the channel is connected, and the terminal shows the label of the text that it got."""
-    monkeypatch.setattr(replies, "CONFIRMATION_REQUESTS_ON", True)
+    """The channel is connected, and the terminal shows the label of the text that it got."""
     monkeypatch.setattr(channels, "_connected_since", {"slack": lambda: ASKED - timedelta(minutes=1)})
     await desk.change(ConversationLink, receives_unprompted=ConversationLink.id == 1)
     terminal, show = desk.terminal, desk.terminal.show

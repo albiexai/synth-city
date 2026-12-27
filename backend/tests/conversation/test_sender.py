@@ -241,6 +241,23 @@ async def test_restart_with_a_sending_part(world, recover, found, end, sent):
     assert (world.channel.sent[1], world.channel.looked_up) == (sent, ["(1/3)"])
 
 
+@pytest.mark.parametrize("looks, found, end", [(3, 0, SENT), (3, None, UNCLEAR), (360, Retry(None), UNCLEAR)],
+                         ids=["found", "not found", "too late"])
+async def test_part_waits_while_the_channel_cannot_look_yet(world, looks, found, end):
+    """It stays ``sending`` and is not sent again. After 30 minutes nobody looks any more."""
+    message, after = await world.write("words"), await world.write("after")
+    await stop_during_send(world)
+    world.channel.found = [Retry(None)] * looks + [found]
+    await world.sender.recover()
+    assert await world.state(message) == ("queued", ["sending"], set()) and world.waits == []
+    world.channel.found = [Retry(None)] * looks + [found]
+    await world.run(1)
+    assert world.waits == [5.0] * looks and await world.state(message) == end
+    late = looks == 360
+    assert world.channel.sent[1] == ["words"] + ["after"] * (not late)
+    assert await world.state(after) == (STALE if late else SENT)
+
+
 @pytest.mark.parametrize("answers, found", [([7, 5, 3], []), ([7, 5, Unclear()], [3])], ids=["answer", "look-up"])
 async def test_found_last_part_opens_the_request(world, answers, found):
     """Its time is the latest one of the channel, also when that is not the last part."""
