@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.sql.dml import Update
 
 from app.main import app, spa_not_found_exception_handler
-from app.config import Settings, settings
+from app.config import settings
 from app.models.database import (
     AgentPaneBinding,
     AgentTeamPreset,
@@ -3494,12 +3494,6 @@ async def request_thread(db):
                 MailReceipt(message_id=answer.id, member_id=sender.id)])
     await db.commit()
     return sender, recipient, outsider, root, answer
-
-
-@pytest.mark.invariant
-def test_mail_authentication_is_always_strict():
-    assert Settings.model_fields["mail_capability_tokens_required"].default is True
-    assert Settings(mail_capability_tokens_required=False).mail_capability_tokens_required is True
 
 
 @pytest.mark.invariant

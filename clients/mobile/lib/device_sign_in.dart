@@ -105,12 +105,17 @@ class DeviceSignIn extends StatefulWidget {
     required this.origin,
     required this.onSession,
     required this.changeController,
+    this.again = false,
   });
 
   final FactoryClient client;
   final Uri origin;
   final Future<void> Function(PhoneSession) onSession;
   final VoidCallback changeController;
+
+  /// The phone has a session for this factory and asks for a new one.
+  /// [changeController] then goes back to it.
+  final bool again;
 
   @override
   State<DeviceSignIn> createState() => _DeviceSignInState();
@@ -169,7 +174,7 @@ class _DeviceSignInState extends State<DeviceSignIn>
 
   void _stop([String? problem]) => setState(() => _reset(problem));
 
-  Future<void> _start() async {
+  Future<void> _start({required bool control}) async {
     if (_starting != null ||
         _challenge != null ||
         _confirming ||
@@ -184,7 +189,8 @@ class _DeviceSignInState extends State<DeviceSignIn>
       final response = await widget.client.postAuth(
         widget.origin,
         AuthPost.start,
-        body: const {'client': 'mobile'},
+        // A factory older than 4.7 ignores the second field.
+        body: {'client': 'mobile', if (control) 'supervisor_control': true},
       );
       if (_starting != request) return;
       final challenge = _Challenge.decode(response, widget.client.now());
@@ -323,6 +329,8 @@ class _DeviceSignInState extends State<DeviceSignIn>
         ? 'Checking factory'
         : challenge != null
         ? 'Waiting for approval'
+        : widget.again
+        ? 'Sign in again'
         : 'Sign in needed';
     return PopScope(
       canPop: !active,
@@ -393,8 +401,16 @@ class _DeviceSignInState extends State<DeviceSignIn>
                                   ? 'Confirming the factory’s identity…'
                                   : _starting != null
                                   ? 'Requesting a GitHub code…'
-                                  : 'Check the address above. Sign in with GitHub for read-only access to this factory.',
+                                  : 'Check the address above. Then sign in with GitHub.',
                             ),
+                          if (!active && !_confirming) ...[
+                            const SizedBox(height: 12),
+                            const Text(
+                              'This app can type to your Supervisor, start it and stop it. '
+                              'Starting it can change which Supervisor a team has. '
+                              'Everything else stays read-only.',
+                            ),
+                          ],
                           if (_problem case final message?) ...[
                             const SizedBox(height: 12),
                             Semantics(
@@ -414,12 +430,24 @@ class _DeviceSignInState extends State<DeviceSignIn>
                                 minimumSize: const Size(48, 48),
                               ),
                               onPressed: challenge == null
-                                  ? _start
+                                  ? () => _start(control: true)
                                   : () => _open(challenge),
                               child: Text(
-                                challenge == null ? 'Sign in' : 'Open GitHub',
+                                challenge == null
+                                    ? 'Allow control'
+                                    : 'Open GitHub',
                               ),
                             ),
+                            if (challenge == null) ...[
+                              const SizedBox(height: 8),
+                              OutlinedButton(
+                                style: OutlinedButton.styleFrom(
+                                  minimumSize: const Size(48, 48),
+                                ),
+                                onPressed: () => _start(control: false),
+                                child: const Text('Read only'),
+                              ),
+                            ],
                           ],
                           if (active) ...[
                             const SizedBox(height: 8),
@@ -434,7 +462,7 @@ class _DeviceSignInState extends State<DeviceSignIn>
                     const SizedBox(height: 8),
                     TextButton(
                       onPressed: _confirming ? null : widget.changeController,
-                      child: const Text('Factories'),
+                      child: Text(widget.again ? 'Back' : 'Factories'),
                     ),
                   ],
                 ),

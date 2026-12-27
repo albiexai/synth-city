@@ -1191,15 +1191,8 @@ async def _register_agent(
     existing = await agent_mail_service.peek_session_by_key(db, request.session_key)
     if existing is not None and existing.closed_at is not None:
         raise HTTPException(status_code=409, detail="session_token_closed")
-    hashless_rebind = existing is not None and existing.capability_token_hash is None
-    if hashless_rebind and settings.mail_capability_tokens_required:
-        raise HTTPException(status_code=409, detail="token_required_for_rebind")
-    if (
-        existing is not None
-        and existing.capability_token_hash is not None
-        and settings.mail_capability_tokens_required
-    ):
-        if not presented:
+    if existing is not None:
+        if existing.capability_token_hash is None or not presented:
             raise HTTPException(status_code=409, detail="token_required_for_rebind")
         presented_hash = agent_mail_service.hash_capability_token(presented)
         if not hmac.compare_digest(existing.capability_token_hash, presented_hash):
@@ -1216,7 +1209,6 @@ async def _register_agent(
     if (
         existing is not None
         and existing.team_slot_id is not None
-        and settings.mail_capability_tokens_required
         and (
             pane is None
             or existing.bound_pane_pid is None
@@ -1227,21 +1219,12 @@ async def _register_agent(
     ):
         raise HTTPException(status_code=401, detail="session_token_stale")
 
-    binding = None
     if pane is None:
-        if settings.mail_capability_tokens_required:
-            raise HTTPException(status_code=409, detail="bind_unverifiable")
-    else:
-        binding = await agent_mail_service.resolve_pane_binding(db, pane)
-        if binding is None or binding.slot_id is None or binding.preset_id is None:
-            raise HTTPException(status_code=409, detail="bind_pending")
-
-    derived_slot_id = binding.slot_id if binding is not None else None
-    if (
-        request.team_slot_id is not None
-        and derived_slot_id is not None
-        and request.team_slot_id != derived_slot_id
-    ):
+        raise HTTPException(status_code=409, detail="bind_unverifiable")
+    binding = await agent_mail_service.resolve_pane_binding(db, pane)
+    if binding is None or binding.slot_id is None or binding.preset_id is None:
+        raise HTTPException(status_code=409, detail="bind_pending")
+    if request.team_slot_id is not None and request.team_slot_id != binding.slot_id:
         raise HTTPException(status_code=403, detail="slot_claim_mismatch")
 
     if request.provider == "opencode-cli":
@@ -1254,25 +1237,17 @@ async def _register_agent(
         from app.services.omp_activity_service import omp_registration_matches
 
         if (
-            not settings.mail_capability_tokens_required or request.source != "mcp" or pane is None
-            or not omp_registration_matches(pane, request.pid, request.cwd, derived_slot_id)
+            request.source != "mcp"
+            or not omp_registration_matches(pane, request.pid, request.cwd, binding.slot_id)
         ):
             raise HTTPException(status_code=409, detail="omp_mail_binding_unverified")
 
-    request = request.model_copy(
-        update={
-            "team_slot_id": derived_slot_id,
-            "team_preset_id": binding.preset_id if binding is not None else None,
-        }
-    )
+    request = request.model_copy(update={"team_slot_id": binding.slot_id, "team_preset_id": binding.preset_id})
     try:
         member, session = await agent_mail_service.register_session(
-            db, request, pane=pane, require_existing_token=settings.mail_capability_tokens_required,
-            capability_token=presented, proposed_token=proposed,
+            db, request, pane=pane, capability_token=presented, proposed_token=proposed,
         )
-        capability_token = (
-            None if hashless_rebind else await agent_mail_service.ensure_capability_token(db, session)
-        )
+        capability_token = await agent_mail_service.ensure_capability_token(db, session)
         # Returned only when it is this session's token: the lost reply of a first registration, or its repeat.
         if proposed is not None and session.capability_token_hash == agent_mail_service.hash_capability_token(proposed):
             capability_token = proposed

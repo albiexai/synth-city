@@ -35,6 +35,9 @@ class _Transport implements FactoryTransport {
   Completer<FactoryResponse>? pendingSignOut;
   Completer<FactoryResponse>? lateName;
   Completer<FactoryResponse>? lateOverview;
+  // What the factory says about control, by session. No entry: no field.
+  final control = <String, bool>{};
+  final starts = <Map<String, Object?>>[];
 
   @override
   Future<FactoryResponse> request(
@@ -50,8 +53,10 @@ class _Transport implements FactoryTransport {
         uri.path.startsWith('/api/v1/auth/github/') ||
         uri.scheme == 'http';
     final expected = anonymous ? null : stored[uri.origin] ?? 'fixture-new';
+    // A new session is read once before it takes the place of the stored one.
+    final checking = uri.path == _me && session == 'fixture-new';
     expect(
-      session == expected,
+      session == expected || checking,
       isTrue,
       reason: 'Wrong credential on ${uri.path}',
     );
@@ -60,6 +65,7 @@ class _Transport implements FactoryTransport {
       return pendingSignOut?.future ?? const FactoryResponse(204, []);
     }
     if (uri.path == refuse) return const FactoryResponse(401, []);
+    if (uri.path.endsWith('/device/start')) starts.add(post!);
     return switch (uri.path) {
       '/health' => ok({'status': 'running', if (version != null) 'version': version}),
       _status => authStatus ?? ok({
@@ -73,8 +79,16 @@ class _Transport implements FactoryTransport {
               'instance_id': instanceId,
               'factory_name': 'Workshop ${uri.port}',
               if (signedInVersion != null) 'controller_version': signedInVersion,
+              if (control[session] case final allowed?) 'supervisor_control': allowed,
             }),
       '/api/v1/status' => lateName?.future ?? const FactoryResponse(404, []),
+      '/api/v1/agent-teams/presets' => ok({
+        'presets': [
+          {'id': 1, 'name': 'Crew'},
+        ],
+      }),
+      '/api/v1/agent-teams/presets/1/summary' => ok({'preset_id': 1}),
+      '/api/v1/supervisor-sessions' => FactoryResponse(200, utf8.encode('[]')),
       _overview => lateOverview?.future ?? ok(fixture('overview', 'normal')),
       campaignListPath => liveCampaignPage(const []),
       '/api/v1/auth/github/device/start' => ok({
@@ -160,7 +174,7 @@ void main() {
 
   Iterable<String> paths() => wire.visits.map((uri) => uri.path);
   Future<void> approve(WidgetTester t) async {
-    await t.tap(find.text('Sign in'));
+    await t.tap(find.text('Read only'));
     await t.pumpAndSettle();
     await t.pump(const Duration(seconds: 1));
     await t.pumpAndSettle();
@@ -446,8 +460,128 @@ void main() {
           find.textContaining(enabled ? 'not enabled' : 'sign-in off'),
           findsOneWidget,
         );
-        expect(find.text('Sign in'), findsNothing);
+        expect(find.text('Read only'), findsNothing);
       },
     );
   }
+
+  const offer = 'Sign in again to control it';
+  const tooOld = 'Control from a phone needs a factory with version 4.7 or later.';
+  Future<void> openTeam(WidgetTester t) async {
+    await t.tap(find.text('Teams').hitTestable().last);
+    await t.pumpAndSettle();
+    await t.tap(find.text('Crew'));
+    await t.pumpAndSettle();
+    await t.scrollUntilVisible(find.text('No Supervisor session'), 200);
+    await t.pumpAndSettle();
+  }
+
+  Future<void> signInAgain(WidgetTester t) async {
+    await t.ensureVisible(find.text(offer));
+    await t.tap(find.text(offer));
+    await t.pumpAndSettle();
+    expect(find.text('Sign in again'), findsOneWidget);
+  }
+
+  Future<void> tapAndWait(WidgetTester t, String label) async {
+    await t.ensureVisible(find.text(label));
+    await t.tap(find.text(label));
+    await t.pumpAndSettle();
+    await t.pump(const Duration(seconds: 1));
+    await t.pumpAndSettle();
+  }
+
+  testWidgets('an older factory stays read-only', (t) async {
+    disk = jsonEncode([
+      {'origin': _first},
+    ]);
+    await start(t);
+    await openTeam(t);
+    expect(find.text(tooOld), findsOneWidget);
+    expect(find.text(offer), findsNothing);
+  });
+
+  testWidgets('an existing session offers a new sign-in', (t) async {
+    disk = jsonEncode([
+      {'origin': _first},
+    ]);
+    wire.control.addAll({'fixture-a': false, 'fixture-new': true});
+    await start(t);
+    await openTeam(t);
+    expect(find.text(tooOld), findsNothing);
+    await signInAgain(t);
+    await tapAndWait(t, 'Allow control');
+    expect(wire.starts.single['supervisor_control'], true);
+    // Back on the team page, with the new session and nothing left to offer.
+    expect(find.text('No Supervisor session'), findsOneWidget);
+    expect(find.text(offer), findsNothing);
+    expect(wire.stored[_first], 'fixture-new');
+    expect(paths(), isNot(contains(AuthPost.signOut.path)));
+  });
+
+  testWidgets('a cancelled or failed new sign-in keeps the old session', (
+    t,
+  ) async {
+    disk = jsonEncode([
+      {'origin': _first},
+    ]);
+    wire.control.addAll({'fixture-a': false, 'fixture-new': true});
+    await start(t);
+    await openTeam(t);
+    await signInAgain(t);
+    await tapAndWait(t, 'Back');
+    expect(find.text(offer), findsOneWidget);
+    expect(wire.stored[_first], 'fixture-a');
+
+    await signInAgain(t);
+    wire.instanceId = _otherId; // The new session is from another factory.
+    await tapAndWait(t, 'Allow control');
+    expect(find.text('This is not the factory the code described'), findsOneWidget);
+    expect(wire.stored[_first], 'fixture-a');
+    wire.instanceId = _id;
+    wire.refuse = _me; // The new session does not work.
+    await tapAndWait(t, 'Allow control');
+    expect(find.text('Your sign-in expired. Sign in again.'), findsOneWidget);
+    expect(wire.stored[_first], 'fixture-a');
+    wire.refuse = null;
+    await tapAndWait(t, 'Back');
+    expect(find.text(offer), findsOneWidget);
+  });
+
+  testWidgets('switching factories does not carry control over', (t) async {
+    disk = jsonEncode([
+      {'origin': _first},
+      {'origin': _second},
+    ]);
+    wire.control['fixture-a'] = true;
+    await start(t);
+    await t.tap(find.text(_first));
+    await t.pumpAndSettle();
+    await openTeam(t);
+    expect(find.text(offer), findsNothing);
+    expect(find.text(tooOld), findsNothing);
+    await chooseOverflow(t, 'Factories');
+    await t.pumpAndSettle();
+    await t.tap(find.text('Workshop 9443').evaluate().isEmpty ? find.text(_second) : find.text('Workshop 9443'));
+    await t.pumpAndSettle();
+    await openTeam(t);
+    expect(find.text(tooOld), findsOneWidget);
+  });
+
+  testWidgets('a restored session reads its control again', (t) async {
+    disk = jsonEncode([
+      {'origin': _first},
+    ]);
+    wire.control['fixture-a'] = true;
+    await start(t);
+    await openTeam(t);
+    expect(find.text(offer), findsNothing);
+    await t.pumpWidget(const SizedBox.shrink());
+    wire.control['fixture-a'] = false;
+    wire.visits.clear();
+    await start(t);
+    expect(paths(), contains(_me));
+    await openTeam(t);
+    expect(find.text(offer), findsOneWidget);
+  });
 }

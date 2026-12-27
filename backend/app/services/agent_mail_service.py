@@ -394,8 +394,7 @@ class AgentMailService:
     async def register_session(
         self, db: AsyncSession, request: MailAgentRegisterRequest,
         *, pane: Optional[peer_process.PeerPane] = None,
-        require_existing_token: bool = False, capability_token: str | None = None,
-        proposed_token: str | None = None,
+        capability_token: str | None = None, proposed_token: str | None = None,
     ) -> tuple[MailTeamMember, MailAgentSession]:
         if pane is not None:
             await db.execute(sqlite_insert(MailPaneLifecycle).values(
@@ -437,20 +436,19 @@ class AgentMailService:
             if guard.rowcount != 1:
                 await db.rollback()
                 raise MailAuthorityError("session_token_closed", status_code=409)
-            if require_existing_token:
-                if not capability_token or not session.capability_token_hash:
-                    await db.rollback()
-                    raise MailAuthorityError("token_required_for_rebind", status_code=409)
-                if not hmac.compare_digest(session.capability_token_hash, self.hash_capability_token(capability_token)):
-                    await db.rollback()
-                    raise MailAuthorityError("session_token_invalid", status_code=401)
-                if session.team_slot_id is not None and (
-                    pane is None or session.bound_pane_pid != pane.pane_pid
-                    or session.bound_pane_proc_start != pane.pane_proc_start
-                ):
-                    await db.rollback()
-                    raise MailAuthorityError("session_token_stale", status_code=401)
-                await self._require_registering_process(db, session, pane, proposed_token)
+            if not capability_token or not session.capability_token_hash:
+                await db.rollback()
+                raise MailAuthorityError("token_required_for_rebind", status_code=409)
+            if not hmac.compare_digest(session.capability_token_hash, self.hash_capability_token(capability_token)):
+                await db.rollback()
+                raise MailAuthorityError("session_token_invalid", status_code=401)
+            if session.team_slot_id is not None and (
+                pane is None or session.bound_pane_pid != pane.pane_pid
+                or session.bound_pane_proc_start != pane.pane_proc_start
+            ):
+                await db.rollback()
+                raise MailAuthorityError("session_token_stale", status_code=401)
+            await self._require_registering_process(db, session, pane, proposed_token)
         is_new_session = session is None
         old_member_id = session.member_id if session is not None else None
         old_provider = session.provider if session is not None else None

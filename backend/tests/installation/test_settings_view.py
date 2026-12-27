@@ -8,9 +8,9 @@ import os
 
 import pytest
 from pydantic import AliasChoices, Field, ValidationError
-from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
+from pydantic_settings import SettingsConfigDict, SettingsError
 
-from app.config import RETIRED_SETTINGS, Settings
+from app.config import RETIRED_SETTINGS, Settings, load_settings
 from app.services.installation import settings_view
 from app.services.installation.settings_view import (
     DISPLAYABLE_SETTINGS, SECRET_SETTINGS, UnclassifiedSettingError, classify, settings_in_force,
@@ -150,18 +150,22 @@ def test_value_the_controller_would_refuse_is_not_restart_advice(tmp_path):
     assert overridden.invalid_fields == ["port"]
 
 
-@pytest.fixture
-def real_startup(monkeypatch):
-    """The suite builds every Settings without a .env file. These tests compare with the model's own startup."""
-    monkeypatch.setattr(Settings, "__init__", BaseSettings.__init__)
-
-
-def test_required_sign_in_forces_mail_tokens_without_a_restart(tmp_path, real_startup):
+def test_settings_page_shows_no_value(tmp_path, monkeypatch, real_startup):
+    app, bot = "xapp-invented-app-token", "xoxb-invented-bot-token"
     dotenv = tmp_path / ".env"
-    dotenv.write_text("MAIL_CAPABILITY_TOKENS_REQUIRED=false\n")
-    row = _rows(Settings(_env_file=dotenv), {}, dotenv)["mail_capability_tokens_required"]
-    assert row.is_set and row.forced_by == "required sign-in"
-    assert not row.restart_needed and not row.pending_change
+    dotenv.write_text(f"SLACK_APP_TOKEN={app}\nSLACK_BOT_TOKEN={bot}\n")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-invented-exported-token")
+    # While a name is exported, the next start leaves both tokens empty again: the page promises no change.
+    for current, is_set, bot_source in ((Settings(_env_file=dotenv, slack_bot_token=bot), True, "dotenv"),
+                                        (load_settings(_env_file=dotenv), False, "environment")):
+        rows = [row for row in settings_in_force(current, dict(os.environ), dotenv)
+                if row.name.startswith("slack_")]
+        assert [(row.name, row.secret, row.is_set, row.source) for row in rows] == [
+            ("slack_app_token", True, is_set, "dotenv"), ("slack_bot_token", True, is_set, bot_source)]
+        for row in rows:
+            assert row.value is None and row.env_line == f"{row.env_name}="
+            assert not (row.restart_needed or row.pending_change or row.pending_value)
+            assert "invented" not in row.model_dump_json()
 
 
 @pytest.mark.parametrize("value", ["true", "", "pasted-by-mistake"])

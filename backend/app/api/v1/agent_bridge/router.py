@@ -550,11 +550,7 @@ def spawn_session_endpoint(
     principal: MailAgentSession | None = Depends(route_mail_session),
 ):
     if principal is not None:
-        if (
-            not settings.mail_capability_tokens_required
-            or principal.source != "mcp"
-            or principal.mailbox_status != "connected"
-        ):
+        if principal.source != "mcp" or principal.mailbox_status != "connected":
             raise HTTPException(status_code=403, detail="authenticated_mcp_session_required")
         if (
             request.provider != principal.provider
