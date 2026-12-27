@@ -1,12 +1,14 @@
 """Slack as a channel of the sender, and its connection (v4.7, #3373).
 
-A link belongs to one workspace and one app. Its chat is read and written only after Slack has proved, in this process,
-that both tokens belong to them. `hello` alone names the app of only one token.
+A link belongs to one workspace and one app. A message is sent or looked up only after Slack has proved, in this
+process, that both tokens belong to them. `hello` names the app of only one token. The proof for the other one is an
+event for our bot, or that our bot can read the chat of the link: Slack lets a bot read only the chats it is in.
 """
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -15,7 +17,7 @@ from app.services.conversation import channels
 from app.services.conversation.channels import Refused, Retry, Sent, Unclear
 from app.services.conversation.limits import CLOCK_AHEAD_ACCEPTED
 from app.services.conversation.slack import events
-from app.services.conversation.slack.client import SlackClient
+from app.services.conversation.slack.client import SlackClient, SlackIdentity
 from app.services.conversation.slack.socket import SlackSocket, _utc_now
 from app.services.conversation.store import OutboundPart
 
@@ -27,6 +29,16 @@ def _part_key(part: OutboundPart) -> str:
     return f"{part.message_id}:{part.part_no}:{part.created_at:%Y%m%dT%H%M%S%f}"
 
 
+@dataclass
+class _Proof:
+    """What we know about one account of the socket."""
+
+    account: tuple[SlackIdentity, str] | None
+    done: bool = False
+    unreadable: set[str] = field(default_factory=set)  # chats that Slack refused to the bot
+    not_before: datetime = datetime.min  # the limit that Slack set for the next read
+
+
 class SlackChannel:
     """The adapter and the socket for one pair of tokens. A new pair needs a new object."""
 
@@ -35,23 +47,44 @@ class SlackChannel:
     def __init__(self, client: SlackClient, *, clock: Callable[[], datetime] = _utc_now, **socket_options) -> None:
         self._client, self._clock = client, clock
         self.socket = SlackSocket(client, now=clock, **socket_options)
-        self._proved_account: str | None = None
+        self._last_proof = _Proof(None)
 
-    def _obstacle(self, link: ConversationLink) -> Retry | Refused | None:
-        """Why this link's chat may not be read or written: not yet, or not at all."""
-        status, account = self.socket.status, self.socket.account_key
+    def _proof(self) -> _Proof:
+        if self._last_proof.account is not self.socket.account:
+            self._last_proof = _Proof(self.socket.account)
+        return self._last_proof
+
+    async def _obstacle(self, link: ConversationLink) -> Retry | Refused | None:
+        """Why nothing may be sent to this link's chat or looked up there: not yet, or not at all."""
+        status, proof = self.socket.status, self._proof()
         if status.state == "refused":
             return Refused(status.last_error_code)
-        if account is not None and account != link.account_key:
+        if proof.account is None:
+            return Retry(None)
+        if self.socket.account_key != link.account_key:
             return Refused("link_of_another_app")
-        return Retry(None) if account is None or account != self._proved_account else None
+        if proof.done:
+            return None
+        if link.chat_key in proof.unreadable:
+            return Retry(None)  # Only an event can prove it now.
+        if (left := (proof.not_before - self._clock()).total_seconds()) > 0:
+            return Retry(left)
+        answer = await self._client.can_read(link.chat_key)
+        if answer is True:
+            proof.done = True
+            return await self._obstacle(link)  # The account can have changed during the read.
+        if answer is False:
+            proof.unreadable.add(link.chat_key)
+            return Retry(None)
+        proof.not_before = max(proof.not_before, self._clock() + timedelta(seconds=answer.after_seconds or 0))
+        return answer
 
     async def send(self, link: ConversationLink, part: OutboundPart) -> Sent | Retry | Unclear | Refused:
-        return self._obstacle(link) or await self._client.post_message(
+        return await self._obstacle(link) or await self._client.post_message(
             link.chat_key, part.text, part_key=_part_key(part))
 
     async def find_sent(self, link: ConversationLink, part: OutboundPart) -> Sent | Retry | None:
-        if obstacle := self._obstacle(link):
+        if obstacle := await self._obstacle(link):
             return obstacle if isinstance(obstacle, Retry) else None
         # Our clock can be ahead of Slack's.
         return await self._client.find_part(
@@ -60,7 +93,7 @@ class SlackChannel:
     async def _run(self, sessions: async_sessionmaker[AsyncSession]) -> None:
         async def handle(payload: dict) -> None:
             # The socket passes on only events of the account that it has proved.
-            self._proved_account = self.socket.account_key
+            self._proof().done = True
             await events.store(sessions, payload, clock=self._clock)
 
         channels.register(self.channel, lambda: self.socket.connected_since)

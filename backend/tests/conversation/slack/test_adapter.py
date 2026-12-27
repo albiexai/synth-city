@@ -18,6 +18,7 @@ from tests.conversation.slack.conftest import APP_TOKEN, BOT_TOKEN, Chats, serve
 pytestmark = pytest.mark.asyncio
 OURS = {"team_id": "T1", "user_id": "UBOT", "is_bot": True}
 WORDS = "synthetic words for the owner"
+READ, POST = ("conversations.history", "D1"), ("chat.postMessage", "D1")
 SENT, UNCLEAR, WAITS = ("sent", None), ("failed", "send_unclear"), ("sending", None)
 
 
@@ -46,12 +47,15 @@ class Factory:
 
     @asynccontextmanager
     async def controller(self):
-        """Adapters, ``recover``, then the socket, as the application starts them."""
-        async def no_second_try(_):
-            await asyncio.Event().wait()
+        """Adapters, ``recover``, then the socket, as the application starts them. ``hello`` lets it connect."""
+        self.online = asyncio.Event()
+
+        async def connect(address):
+            await self.online.wait()
+            return await self.slack.connect(address)
 
         self.channel = SlackChannel(
-            self.slack.client(), clock=lambda: self.now, connect=self.slack.connect, sleep=no_second_try)
+            self.slack.client(), clock=lambda: self.now, connect=connect, sleep=lambda _: asyncio.sleep(0))
         self.sender = sender.ConversationSender(self.sessions, {"slack": self.channel}, clock=lambda: self.now)
         async with asyncio.timeout(20):
             await self.sender.recover()
@@ -75,6 +79,7 @@ class Factory:
 
     async def hello(self, *frames):
         """The connection, after Slack got an acknowledgement for each frame."""
+        self.online.set()
         connection = await self.slack.opened.get()
         for frame in frames:
             await connection.send(frame)
@@ -101,6 +106,7 @@ class Factory:
             self.go.put_nowait(timedelta(seconds=5))
             await self.chats.posted.get()
         self.chats.lose_answers = False
+        assert self.chats.calls == [POST]  # after the proof by an event, no other one is made
         self.slack.calls.clear()
         assert await self.part(message) == WAITS and len(self.chats.posts) == 1
         return message
@@ -112,61 +118,123 @@ async def factory(sessions, slack, monkeypatch):
 
 
 async def test_posts_only_to_the_chat_of_the_link(factory, caplog):
-    """Nothing before an event proves the tokens. No conversation is opened, and the time is the one of Slack."""
+    """The Supervisor can write first: one read proves that the bot is in that chat. What it read goes nowhere.
+
+    No conversation is opened, and the time is the one of Slack.
+    """
     caplog.set_level(logging.DEBUG)
+    factory.chats.posts.append({"channel": "D2", "text": "older words", "ts": ts(NOW)})
     message = await factory.write(2)
     async with factory.controller():
-        connection = await factory.hello(event())  # it proves nothing
         assert await factory.waits.get() == 5.0 and factory.chats.calls == []
-        assert channels.status("slack").last_error_code == "app_not_confirmed"
-        await connection.send(event(OURS))
-        await connection.acks.get()
+        await factory.hello(event())  # it proves nothing
         assert await factory.finish() == 2
+        assert channels.status("slack").last_error_code == "app_not_confirmed"
         assert channels.is_set_up("slack") and channels.connected_since("slack") == NOW
     assert not channels.is_set_up("slack") and channels.status("slack").state == "off"
-    [post] = factory.chats.posts
-    assert (post["channel"], post["text"], factory.chats.calls) == ("D2", WORDS, [("chat.postMessage", "D2")])
-    assert {method for method, *_ in factory.slack.calls} == {"auth.test", "apps.connections.open", "chat.postMessage"}
+    [_, post] = factory.chats.posts
+    assert (post["channel"], post["text"]) == ("D2", WORDS)
+    assert [method for method, *_ in factory.slack.calls] == [
+        "auth.test", "apps.connections.open", "conversations.history", "chat.postMessage"]
+    assert factory.slack.calls[2][2] == {"channel": "D2", "limit": "1"}
     async with factory.sessions() as db:
         part = await db.scalar(select(ConversationPart).where(ConversationPart.message_id == message))
         assert (part.state, part.external_message_id, ts(part.sent_at)) == ("sent", post["ts"], post["ts"])
     logged = "\n".join(caplog.handler.format(record) + repr(record.args) for record in caplog.records)
-    assert not any(value in logged for value in (WORDS, BOT_TOKEN, APP_TOKEN, "D2", "D9", "hello", "invented-ticket"))
+    secret = (WORDS, "older words", BOT_TOKEN, APP_TOKEN, "D2", "D9", "hello", "invented-ticket")
+    assert not any(value in logged for value in secret)
 
 
-@pytest.mark.parametrize(("found", "end"), [("yes", SENT), ("no", UNCLEAR), ("error", UNCLEAR)])
-async def test_restart_looks_up_only_after_the_proof(factory, found, end):
-    """No call in ``recover``, after ``hello``, or after an event without a proof. It is never sent again."""
+@pytest.mark.parametrize(("proof", "found", "end"), [
+    ("read", "yes", SENT), ("read", "no", UNCLEAR), ("read", "error", UNCLEAR), ("event", "yes", SENT)])
+async def test_restart_looks_up_only_after_a_proof(factory, proof, found, end):
+    """No call in ``recover`` or before ``hello``. It is never sent again."""
     message = await factory.cut_off()
     if found == "no":
         factory.chats.posts[0]["bot_id"] = "B2"  # a copy by another bot
     elif found == "error":
-        factory.slack.answers["conversations.history"] = {"ok": False, "error": "missing_scope"}
+        factory.slack.answers["conversations.history"] = [{"ok": True}, {"ok": False, "error": "missing_scope"}]
     async with factory.controller():
         assert await factory.waits.get() == 5.0
-        connection = await factory.hello(event())
-        assert await factory.look_again() == 5.0
         assert factory.chats.calls == [] and await factory.part(message) == WAITS
-        await connection.send(event(OURS))
-        await connection.acks.get()
+        await factory.hello(event(OURS) if proof == "event" else event())
         await factory.finish()
-    assert await factory.part(message) == end
-    assert factory.chats.calls == [("conversations.history", "D1")] and len(factory.chats.posts) == 1
+    assert await factory.part(message) == end and len(factory.chats.posts) == 1
+    assert factory.chats.calls == ([READ] if proof == "event" else [READ, READ])
 
 
-@pytest.mark.parametrize("connects", [True, False], ids=["no proof", "no hello"])
-async def test_restart_without_a_proof_ends_after_30_minutes(factory, connects):
-    message = await factory.cut_off()
-    if not connects:
-        factory.slack.answers["apps.connections.open"] = {"ok": False, "error": "internal_error"}
+@pytest.mark.parametrize(("answer", "reads"), [
+    ("another bot", [1, 1, 1]), ({"ok": False, "error": "internal_error"}, [1, 2, 3]),
+    ((429, "Retry-After: 60\r\n", {}), [1, 1, 2]), ("no hello", [0, 0, 0]),
+], ids=["another bot", "failed", "rate limit", "no hello"])
+async def test_without_a_proof_nothing_is_posted_or_looked_up(factory, answer, reads):
+    """The bot of another app cannot read the chat. After 30 minutes nobody tries any more."""
+    message, after = await factory.cut_off(), await factory.write()
+    if answer == "another bot":
+        factory.slack.answers["auth.test"]["bot_id"] = "B2"
+    elif answer != "no hello":
+        factory.slack.answers["conversations.history"] = answer
     async with factory.controller():
         await factory.waits.get()
-        if connects:
-            await factory.hello()
-        assert await factory.look_again(timedelta(minutes=29)) == 5.0 and await factory.part(message) == WAITS
-        await factory.finish(timedelta(minutes=1))
-    assert await factory.part(message) == UNCLEAR
-    assert factory.chats.calls == [] and len(factory.chats.posts) == 1
+        if answer != "no hello":
+            await factory.hello(event())
+        for seconds, number in zip((5, 5, 60), reads):
+            assert await factory.look_again(timedelta(seconds=seconds)) == 5.0
+            assert factory.chats.calls == [READ] * number and await factory.part(message) == WAITS
+        await factory.finish(timedelta(minutes=30))
+    assert await factory.part(message) == UNCLEAR and await factory.part(after) == ("failed", "stale")
+    assert set(factory.chats.calls) <= {READ} and len(factory.chats.posts) == 1
+    assert all(form["limit"] == "1" for method, _, form in factory.slack.calls if method == READ[0])
+
+
+@pytest.mark.parametrize(("answer", "waits", "end"), [
+    ({"ok": False, "error": "channel_not_found"}, [30, 120, 420], ("failed", "attempts_used_up")),
+    ([(429, "Retry-After: 60\r\n", {}), {"ok": True}], [60], SENT),
+], ids=["refused", "rate limit"])
+async def test_unsent_message_keeps_its_attempts(factory, answer, waits, end):
+    message = await factory.write()
+    factory.slack.answers["conversations.history"] = answer
+    async with factory.controller():
+        assert await factory.waits.get() == 5.0
+        await factory.hello(event())
+        before = 5
+        for seconds in waits:
+            assert await factory.look_again(timedelta(seconds=before)) == seconds
+            before = seconds
+        await factory.finish(timedelta(seconds=before))
+    assert await factory.part(message) == end
+    assert factory.chats.calls == ([READ, READ, POST] if end == SENT else [READ])
+
+
+async def test_another_app_ends_the_proof(factory):
+    """Also when the first app comes back. A change during the read makes its answer worthless."""
+    ends = [await factory.write()]
+    async with factory.controller():
+        await factory.waits.get()
+        connection = await factory.hello(event())
+        await factory.finish()
+        for app in ("A2", "A1"):
+            factory.slack.app_id = app
+            await connection.send(json.dumps({"type": "disconnect"}))
+            connection = await factory.hello(event(app=app))
+            ends.append(await factory.write())
+            factory.sender.wake(1)
+            await factory.idle.get()
+        assert factory.chats.calls == [READ, POST] * 2
+        socket, read = factory.channel.socket, factory.slack.answers["conversations.history"]
+        identity, _ = socket.account
+        socket._account = (identity, "A1")  # another object, so without a proof
+
+        def change(form):
+            socket._account = (identity, "A2")
+            return read(form)
+
+        factory.slack.answers["conversations.history"] = change
+        ends.append(await factory.write())
+        factory.sender.wake(1)
+        await factory.idle.get()
+    assert [await factory.part(message) for message in ends] == [SENT, ("failed", "link_of_another_app")] * 2
+    assert factory.chats.calls == [READ, POST] * 2 + [READ]
 
 
 @pytest.mark.parametrize("another", ["app", "workspace"])
