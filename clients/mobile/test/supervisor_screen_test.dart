@@ -1117,6 +1117,21 @@ void _actionTests() {
     expect(find.text('Sign in again to control it'), findsNothing);
   });
 
+  testWidgets('changed teams have their own text and no form', (tester) async {
+    final owned = _Owned()
+      ..answer = (409, '{"detail":"supervisor_launch_context_changed"}');
+    await owned.show(tester);
+    await _choose(tester, _restart, 'Start fresh');
+    expect(
+      find.text(
+        'Your teams changed. The Supervisor was not restarted. Refresh the '
+        'page.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Launch your Supervisor'), findsNothing);
+  });
+
   testWidgets('a 200 claims only what it says', (tester) async {
     final owned = _Owned()..answer = (200, '{"state":"stopping"}');
     await owned.show(tester);

@@ -369,6 +369,57 @@ void main() {
     expect(reads, 1);
   });
 
+  testWidgets('a launch after a refused restart drops the old reason', (
+    tester,
+  ) async {
+    final reason = find.text(
+      launchSolves['supervisor_permission_mode_not_allowed']!,
+    );
+    for (final launched in [true, false]) {
+      final factory = _Factory()
+        ..answer = (409, '{"detail":"supervisor_permission_mode_not_allowed"}')
+        ..sessions = [
+          _session(
+            8,
+            more: {'permission_mode': 'full_access', 'can_restart': true},
+          ),
+        ];
+      SupervisorSession? current;
+      // A team page: each change reads the session again.
+      await _page(
+        tester,
+        factory,
+        (client, first) => StatefulBuilder(
+          builder: (context, rebuild) => SupervisorActions(
+            session: current ?? first!,
+            client: client,
+            origin: _origin,
+            onChanged: () async {
+              final next = (await client.supervisorSessions(_origin)).first;
+              rebuild(() => current = next);
+            },
+            onSignInRequired: () {},
+          ),
+        ),
+      );
+      await _tap(tester, find.text('Restart Supervisor'));
+      await _tap(tester, find.text('Start fresh'));
+      if (launched) {
+        factory
+          ..answer = (201, '{"state":"running"}')
+          ..created = [
+            _session(9, more: {'state': 'running'}),
+          ];
+        await _tap(tester, find.text('Ask in the terminal'));
+        await _tap(tester, _launch);
+        expect(find.text('Your Supervisor is running.'), findsOneWidget);
+      }
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(reason, launched ? findsNothing : findsOneWidget);
+    }
+  });
+
   testWidgets('opens filled in after a refused restart', (tester) async {
     for (final (code, opens) in [
       ('supervisor_model_incompatible', true),
