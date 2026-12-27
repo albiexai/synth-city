@@ -5,6 +5,8 @@ import 'supervisor_card.dart';
 import 'supervisor_launch_words.dart';
 
 const _unreadable = 'The factory could not be read. Open the form again.';
+const _otherSupervisor =
+    'This team has another Supervisor. Choose a team that has none of its own.';
 
 /// Launch your Supervisor: one team that you direct and one of its
 /// repositories.
@@ -44,6 +46,7 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
   SupervisorMark? _pending; // A launch that no answer confirmed.
   String? _message;
   bool _busy = false, _done = false, _refused = false, _oldActive = false;
+  bool _taken = false; // The factory said: the team has another Supervisor.
 
   @override
   void initState() {
@@ -112,6 +115,7 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
       _options = null;
       _now = null;
       _mode = null;
+      _taken = false;
       if (!_done) _message = null;
       _provider = harnessNames.containsKey(source?.provider)
           ? source!.provider!
@@ -135,15 +139,17 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
     });
   }
 
-  static String _describe(SupervisorObservation? now) => switch (now?.status) {
-    null =>
-      'The factory did not say which Supervisor this team has. A launch '
-          'changes it to yours.',
-    'none' => 'This team has no Supervisor now. A launch gives it yours.',
-    _ =>
-      'The Supervisor of this team is now '
-          '${now!.actorName ?? 'not named'}. A launch changes it to yours.',
-  };
+  /// What the phone knows about the team's Supervisor. It does not know who set
+  /// another one, so it does not promise that a launch changes it.
+  String _describe(SupervisorObservation? now) {
+    if (_sessions.any(
+      (s) => s.actorId == now?.actorId && s.role == SupervisorRole.type,
+    )) {
+      return 'This team already uses your Supervisor.';
+    }
+    return "A launch may change this team's Supervisor. The factory does not "
+        'replace one that is set directly for the team.';
+  }
 
   Future<void> _loadOptions() async {
     final team = _team!, provider = _provider;
@@ -227,7 +233,10 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
               when !confirmed:
             ask = true;
           case SupervisorStartRefused(:final code, :final step):
-            _message = launchRefusalText(code, step);
+            _taken = code == 'team_has_other_supervisor';
+            _message = _taken
+                ? '$_otherSupervisor Nothing was changed.'
+                : launchRefusalText(code, step);
           case SupervisorLookedUp():
             _lookedUp(result);
           case SupervisorNotSent():
@@ -333,6 +342,7 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
         _mode != null &&
         !_busy &&
         !_done &&
+        !_taken &&
         !_oldActive;
     final control = context.getInheritedWidgetOfExactType<PhoneControl>();
     return Scaffold(
@@ -364,6 +374,8 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
               _choice('Repository', _scope, {
                 for (final repo in _repositories) repo.id: repo.name,
               }, (scope) => setState(() => _scope = scope)),
+              if (_now != null && _repositories.isEmpty)
+                const Text('This team has no repository.'),
               _choice('Harness', _provider, harnessNames, (provider) {
                 _provider = provider!;
                 if (!_done) _message = null;
@@ -385,7 +397,9 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
                 const Text('When it needs permission'),
                 RadioGroup<String>(
                   groupValue: _mode,
-                  onChanged: (mode) => setState(() => _mode = mode),
+                  onChanged: (mode) {
+                    if (!_busy) setState(() => _mode = mode);
+                  },
                   child: Column(
                     children: [
                       for (final id in options.permissionModes.where(
