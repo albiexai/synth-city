@@ -1,4 +1,4 @@
-import { apiClient, assertMaySend, buildEndpoint, errorFromResponse, notifyApiWrite } from '@/lib/api'
+import { apiClient, assertMaySend, buildEndpoint, CONTROLLER_ONLY, errorFromResponse, notifyApiWrite } from '@/lib/api'
 import { API_BASE_URL } from '@/lib/constants'
 import { credentialHeaders, type DirectorCredential, storedCredential } from '@/lib/authHeaders'
 import type { AgentProviderId } from '@/types/providers'
@@ -36,6 +36,7 @@ async function attachmentRequest<T>(
   const response = await fetch(`${API_BASE_URL}${endpoint}`, {
     ...options,
     headers,
+    ...CONTROLLER_ONLY,
   })
 
   // The shared conversion keeps the server's detail, so a refused key is told from a refused ticket or session.

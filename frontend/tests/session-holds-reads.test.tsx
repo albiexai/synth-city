@@ -5,7 +5,7 @@ import { ProjectProvider } from '../src/contexts/ProjectContext'
 import { ProviderProvider } from '../src/contexts/ProviderContext'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { refreshCredentials, resetAuthState, useSessionGate } from '../src/features/auth/useSession'
-import { resetRequestTracking, setSigninEnabled, signedIn } from '../src/lib/api'
+import { resetRequestTracking, signedIn } from '../src/lib/api'
 import { clearUserSession, setUserSession } from '../src/lib/authHeaders'
 import { jsonResponse } from './helpers/factory'
 
@@ -43,7 +43,6 @@ const renderProviders = () => render(<MemoryRouter><SessionGate /><ProjectProvid
 
 beforeEach(() => {
   resetRequestTracking()
-  setSigninEnabled(null)
   clearUserSession()
   clearOperatorToken()
   resetAuthState()
@@ -51,7 +50,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
-  setSigninEnabled(null)
   clearUserSession()
   clearOperatorToken()
   resetAuthState()

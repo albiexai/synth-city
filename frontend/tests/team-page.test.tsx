@@ -8,7 +8,6 @@ import { PermissionsProvider } from '../src/features/auth/usePermissions'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import { KillSessionDialog } from '../src/features/cc-bridge/KillSessionDialog'
 import { clearUserSession, setUserSession } from '../src/lib/authHeaders'
-import { setSigninEnabled } from '../src/lib/api'
 import { fetchProviderLaunchOptions } from '../src/hooks/useProviders'
 import { ProviderProvider, useProviderContext } from '../src/contexts/ProviderContext'
 import {
@@ -101,7 +100,6 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   clearUserSession()
-  setSigninEnabled(null)
   clearOperatorToken()
   resetAuthState()
   vi.unstubAllGlobals()
@@ -163,7 +161,6 @@ describe('shared OS user warning', () => { // invariant
 
   it.each(['shared', 'separate'] as const)('follows the install in the Kill dialog, which asks for the key with sign-in off (%s)', async (mode) => {
     clearUserSession()
-    setSigninEnabled(false)
     const installationSearch = { controller_user: 'controller', agent_user: mode === 'shared' ? null : 'agent', path: '' }
     fixtureFetch((path) => path === 'providers'
       ? jsonResponse({ providers: [], count: 0, installation_search: installationSearch })

@@ -8,7 +8,7 @@ import { completeLocalSignin } from '../src/features/auth/api'
 import { SessionHeader } from '../src/features/auth/SessionHeader'
 import { SignInPage } from '../src/features/auth/SignInPage'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
-import { endSession, getUserSession, resetRequestTracking, setSigninEnabled, setUserSession, SignedOutError } from '../src/lib/api'
+import { endSession, getUserSession, resetRequestTracking, setUserSession, SignedOutError } from '../src/lib/api'
 
 // SI-A9 (#2642): signing in with a one-time code on the factory's own computer. The backend is faked at fetch.
 
@@ -63,7 +63,7 @@ const redemptions = () => calls.filter(({ path }) => path === COMPLETE)
 const routerAddress = () => document.querySelector('output')!.textContent
 const everythingStored = () => JSON.stringify([{ ...sessionStorage }, { ...localStorage }])
 
-beforeEach(() => { sessionStorage.clear(); localStorage.clear(); resetRequestTracking(); setSigninEnabled(null); resetAuthState() })
+beforeEach(() => { sessionStorage.clear(); localStorage.clear(); resetRequestTracking(); resetAuthState() })
 afterEach(() => { vi.unstubAllGlobals(); window.history.pushState({}, '', '/') })
 
 describe('a sign-in link', () => {
