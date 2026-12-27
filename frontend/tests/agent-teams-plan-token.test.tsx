@@ -38,6 +38,8 @@ import type {
   TeamGithubScope,
 } from "../src/types/agentTeams";
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 vi.mock("../src/features/agent-teams/api", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("../src/features/agent-teams/api")>();

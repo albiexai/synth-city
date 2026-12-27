@@ -79,15 +79,25 @@ afterEach(() => {
 })
 
 describe('modes and the R3 defaults', () => {
-  it('while the status is still loading everything is enabled', async () => {
-    setUserSession('sess-1')
+  it('without a provider everything is refused (#3301)', () => {
+    const { result } = renderHook(() => usePermissions())
+    expect(result.current.mode).toBe('signed_out')
+    expect(allHolders.map(([holder, presetId]) => result.current.canAct(holder, presetId))).toEqual(allHolders.map(() => false))
+    expect(result.current.whyNot('any_user')).toBe('Sign in to do this.')
+  })
+
+  // #3301: unknown is not denied. The server decides, with a session or with nothing held.
+  const HELD = [['with a session', 'sess-1'], ['with nothing held', null]] as const
+
+  it.each(HELD)('while the status is still loading everything is enabled, %s', async (_name, session) => {
+    if (session) setUserSession(session)
     fakeFetch(() => new Promise(() => undefined))
     renderProvider()
     expect(allAllowed()).toBe(true)
   })
 
-  it('when the status read fails everything is enabled', async () => {
-    setUserSession('sess-1')
+  it.each(HELD)('when the status read fails everything is enabled, %s', async (_name, session) => {
+    if (session) setUserSession(session)
     fakeFetch(() => ({ status: 503 }))
     renderProvider()
     await waitFor(() => expect(sent.some((request) => request.path === 'auth/status')).toBe(true))
