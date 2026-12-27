@@ -45,7 +45,7 @@ type tokenNoticer interface {
 
 type tokenIgnored bool
 
-const tokenIgnoredText = "SYNTH_CITY_OPERATOR_TOKEN is ignored: this controller uses sign-in."
+const tokenIgnoredText = "SYNTH_CITY_OPERATOR_TOKEN is ignored: this controller needs sign-in."
 
 // checkToken asks once at start. The notice itself is shown once per run.
 func (m *model) checkToken() tea.Cmd {
