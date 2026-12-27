@@ -4,28 +4,27 @@ These observational routes return versioned Albiex Synth City factory work, mile
 
 ## Route classification
 
-The access column describes v4.5. With sign-in configured, send the user session for user, admin, or assigned Team Director authority. The emergency operator key is accepted where the bootstrap admin can act. An eligible Mail session uses its separate session header. For credentials, exceptions, and the complete route list, see the [v4.5 API authority inventory](/api/v4.5-authority).
+Send the user session for user, admin, or assigned Team Director authority. The emergency key is accepted where the bootstrap admin can act. An eligible Mail session uses its separate session header. For credentials, exceptions, and the complete route list, see the [v4.5 API authority inventory](/api/v4.5-authority).
 
 | Class | Route | Access | Behavior |
 | --- | --- | --- | --- |
-| Safe observation | GET `/api/v1/factory/overview`, `/api/v1/factory/work-items`, `/api/v1/factory/work-items/{item_id}`, `/api/v1/factory/milestone-states`, `/api/v1/factory/repositories`, `/api/v1/factory/repositories/{scope_id}`, `/api/v1/factory/campaigns`, `/api/v1/factory/campaigns/{campaign_id}/bottlenecks`, `/api/v1/factory/campaigns/{campaign_id}/chain`, `/api/v1/factory/campaigns/{campaign_id}/health`, `/api/v1/factory/campaigns/{campaign_id}/snapshot`, `/api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` | User read authority with sign-in on | Reads local records, cached campaign snapshots and a bounded scheduler observation. Shared reads partition their cache by verified visibility and support `ETag` / `If-None-Match` (`304`) |
-| Safe observation | GET `/api/v1/factory/metrics` | User read authority with sign-in on | Reads ledger aggregates |
-| Protected observation | GET `/api/v1/factory/audit-events` | User read authority with sign-in on. Members supply a team filter. Operator key with sign-in off. | Reads ledger history |
-| Protected observation | GET `/api/v1/factory/context-keys` | Admin. Operator key with sign-in off. | Reads context-key lookup tables |
+| Safe observation | GET `/api/v1/factory/overview`, `/api/v1/factory/work-items`, `/api/v1/factory/work-items/{item_id}`, `/api/v1/factory/milestone-states`, `/api/v1/factory/repositories`, `/api/v1/factory/repositories/{scope_id}`, `/api/v1/factory/campaigns`, `/api/v1/factory/campaigns/{campaign_id}/bottlenecks`, `/api/v1/factory/campaigns/{campaign_id}/chain`, `/api/v1/factory/campaigns/{campaign_id}/health`, `/api/v1/factory/campaigns/{campaign_id}/snapshot`, `/api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` | User read authority | Reads local records, cached campaign snapshots and a bounded scheduler observation. Shared reads partition their cache by verified visibility and support `ETag` / `If-None-Match` (`304`) |
+| Safe observation | GET `/api/v1/factory/metrics` | User read authority | Reads ledger aggregates |
+| Protected observation | GET `/api/v1/factory/audit-events` | User read authority. Members supply a team filter | Reads ledger history |
+| Protected observation | GET `/api/v1/factory/context-keys` | Admin | Reads context-key lookup tables |
 | Protected observation | POST `/api/v1/factory/setup-preflight` | Admin | Checks the checkout, GitHub access, labels, base branch and selected authentication presence. It creates or changes no records |
-| Protected observation | GET `/api/v1/agent-teams/github-work-items/{item_id}/scope-revisions` | User, eligible same-team Mail session, or an eligible bound external actor with sign-in on. Operator key or eligible same-team Mail session with sign-in off. | Reads revision history. Private fields are redacted for members and external actors. Private commands require admin, operator, or the matching current Mail owner. |
+| Protected observation | GET `/api/v1/agent-teams/github-work-items/{item_id}/scope-revisions` | User, eligible same-team Mail session, or an eligible bound external actor | Reads revision history. Private fields are redacted for members and external actors. Private commands require an admin, the emergency key, or the matching current Mail owner. |
 | Protected declaration | POST `/api/v1/factory/review-acceptances` | Admin | Records one audit declaration; never changes work state, approvals, merges, retries, leases or counters |
 | Protected mutation | POST `/api/v1/agent-teams/github-work-items/{work_item_id}/retry` | Assigned Team Director, operator key, or the Mail session of the current Leader under the conditions below | Resets the item for retry after current state and eligibility checks |
 
 A Mail session for retry qualifies only when all of these are true:
 
-- The backend enforces Agent Mail capability tokens (`mail_capability_tokens_required=true`).
 - The session comes from MCP and its mailbox is connected.
 - The session belongs to the member of the team's current enabled Leader slot.
 
 Otherwise the route returns 403 `current_leader_required`. Other team and recovery routes are in the [Agent Teams API](/api/agent-teams).
 
-All paths below begin with `/api/v1/factory`. These GET routes read local factory records and a bounded scheduler observation. They do not dispatch, claim a lease, send or acknowledge Mail, launch a provider, change the active project, or fetch GitHub issues. With sign-in on, these observations require user read authority. With sign-in off, the listed observations and metrics have no credential requirement. Recovery reads and mutations apply the authority and state checks in the table above.
+All paths below begin with `/api/v1/factory`. These GET routes read local factory records and a bounded scheduler observation. They do not dispatch, claim a lease, send or acknowledge Mail, launch a provider, change the active project, or fetch GitHub issues. These observations require user read authority. Recovery reads and mutations apply the authority and state checks in the table above.
 
 | Method and path | Response |
 | --- | --- |
@@ -305,13 +304,13 @@ These GET routes read the observation ledger and its context-key index. They nev
 
 | Method and path | Authentication | Parameters |
 | --- | --- | --- |
-| GET `/audit-events` | User read authority with sign-in on. Members supply a team filter. Operator key with sign-in off. | `page` (default 1), `page_size` (1–100, default 25), `event_kind`, `team_context_key`, `scope_context_key`, `item_context_key`, `team_id`, `scope_id`, `item_id`, `occurred_after`, `occurred_before` |
-| GET `/context-keys` | Admin. Operator key with sign-in off. | None |
-| GET `/metrics` | User read authority with sign-in on | `window_start`, `window_end` (required), `filter_scope` (`all` or `scoped`), `team_context_key`, `scope_context_key` |
+| GET `/audit-events` | User read authority. Members supply a team filter | `page` (default 1), `page_size` (1–100, default 25), `event_kind`, `team_context_key`, `scope_context_key`, `item_context_key`, `team_id`, `scope_id`, `item_id`, `occurred_after`, `occurred_before` |
+| GET `/context-keys` | Admin | None |
+| GET `/metrics` | User read authority | `window_start`, `window_end` (required), `filter_scope` (`all` or `scoped`), `team_context_key`, `scope_context_key` |
 
 `GET /api/v1/factory/context-keys` returns `{"teams": [...], "repositories": [...]}` for populating Audit filters across current and retired resources without allocating keys. Each entry has `context_key` (`null` for a live resource with no recorded events yet), `display_name` (current name or last stored snapshot name), `retired_at`, `event_count`, and `current` (`bool`). A renamed team keeps its context key and appears once under its current name.
 
-Audit events accept pagination, context filters, and optional `occurred_after` / `occurred_before` UTC timestamps (naive timestamps are treated as UTC). Metrics accept a required time window and context filters, without pagination. Agent session tokens do not authorize audit reads. With sign-in on, audit reads return 401 for a missing or invalid credential and 403 if a member omits the team filter. With sign-in off, an unconfigured operator key returns 503 and a missing or invalid operator header returns 401.
+Audit events accept pagination, context filters, and optional `occurred_after` / `occurred_before` UTC timestamps (naive timestamps are treated as UTC). Metrics accept a required time window and context filters, without pagination. Agent session tokens do not authorize audit reads. Audit reads return 401 for a missing or invalid credential and 403 if a member omits the team filter.
 
 An audit page has `items`, `total`, `page`, `page_size`, the applied keys and `snapshot_labels` (the observed snapshot keys in the page). Each item has its kind, source, record kind, fact source and fact time, actor kind and reference, live links and context keys, a typed safe `context_snapshot`, a sanitized reason, allowlisted before and after values, and the action, delivery and completion outcomes. Member and session IDs, operation identities and replay keys are not returned. `live_links_available` is false when every live link was removed by deletion.
 

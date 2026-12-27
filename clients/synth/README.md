@@ -66,7 +66,7 @@ Flags may appear before or after the subcommand (for example `synth --server htt
 
 ### Sign in
 
-With sign-in on, `synth` uses a GitHub session for each factory.
+`synth` uses its own session for each factory.
 
 1. Run `synth sign in`, or press `I` on the workboard.
 2. Open the address it prints and enter the code it shows.
@@ -235,7 +235,7 @@ A controller older than 4.5 has no Overview route. The screen then says `Overvie
 
 ## Security and credentials
 
-- **Sign-in session:** A v4.7 controller requires sign-in. With sign-in on, authenticated controller HTTP requests carry your session in `X-Synth-City-User-Session`, and the Director key is ignored. Public reads before sign-in, such as `GET /api/v1/auth/status`, carry no credential. See [Sign in](#sign-in).
+- **Sign-in session:** A v4.7 controller requires sign-in. Authenticated controller HTTP requests carry your session in `X-Synth-City-User-Session`, and the Director key is ignored. Public reads before sign-in, such as `GET /api/v1/auth/status`, carry no credential. See [Sign in](#sign-in).
 - **Director key (`SYNTH_CITY_OPERATOR_TOKEN`):** For a v4.6 controller with sign-in off only. There, it is required only for **Supervisor observation (`S`)** and **interactive terminal attachment (`w`)**. Sent in `X-Synth-City-Operator-Token`. Before each such request, `synth` reads `/health` and needs a 4.6 version there; otherwise it asks for sign-in. A development web server that does not forward `/health` does not pass this check. (Note: the backend itself reads `OPERATOR_TOKEN` from `backend/.env`.)
 - **HTTPS or loopback guard:** `synth` refuses to send `SYNTH_CITY_OPERATOR_TOKEN` over plain HTTP to any non-loopback host (`operator credentials require HTTPS or a loopback controller`). Use HTTPS or an SSH loopback tunnel (`ssh -L 8000:127.0.0.1:8000 ...` with `--server-name`).
 - **Legacy agent terminals:** For interactive attachment to an agent terminal (`m`, then `w`), the credential (your session, or `SYNTH_CITY_OPERATOR_TOKEN` with a v4.6 controller that has sign-in off) is sent only to `GET /api/v1/agent-bridge/token`; the WebSocket uses the single-use `Sec-WebSocket-Protocol: deck-terminal.{token}` grant. Watching and typing into an owned Supervisor (`S`) use the dedicated Supervisor terminal instead.
