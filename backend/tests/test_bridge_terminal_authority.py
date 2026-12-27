@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from starlette.websockets import WebSocketDisconnect
@@ -24,7 +25,7 @@ from app.models.database import (
 from app.services import access_revocation, user_sessions
 from app.services.agent_bridge import discovery, spawn, terminal_access
 from app.services.cc_bridge.pty_relay import PtyRelay
-from app.services.bridge_terminal_tokens import TicketPrincipal
+from app.services.bridge_terminal_tokens import TerminalGrant, TicketPrincipal
 from app.utils import peer_process
 from tests.auth_clients import admin, agent, director, gated_app, member
 from tests.signin_required import required_signin as required_signin
@@ -902,3 +903,26 @@ async def test_attach_holds_no_database_session_during_relay(namespace, caller, 
     # A session-backed attach rechecks the credential before opening the relay.
     opened = 0 if caller == "operator_key" else 1
     assert seen == [(opened, [False] * opened, 0)]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_grant_that_names_nobody_opens_nothing(user_store):
+    user_id, session_id, _ = await issue_session(user_store, "grant-admin", role="admin")
+    somebody = TicketPrincipal(user_id, session_id, False)
+    for supervisor_session_id in (None, 1):
+        nobody = TerminalGrant(0.0, "deck:0.0", "readonly", None, supervisor_session_id=supervisor_session_id)
+        assert await access_revocation.terminal_grant_allowed(nobody, 4242) is False
+    assert await access_revocation.terminal_grant_allowed(TerminalGrant(0.0, "deck:0.0", "readonly", somebody), 4242)
+
+    request = Request({"type": "http", "headers": []})
+    async with user_store() as db:
+        for principal, allowed in ((None, False), (somebody, True)):
+            ticket = agent_bridge._terminal_tokens.issue("deck:0.0", "attachment", principal=principal)
+            attach = agent_bridge._require_attachment_access(request, ticket, "deck:0.0", db)
+            if allowed:
+                await attach
+            else:
+                with pytest.raises(HTTPException) as refused:
+                    await attach
+                assert refused.value.status_code == 401

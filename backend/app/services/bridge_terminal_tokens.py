@@ -60,7 +60,7 @@ class TerminalGrant:
     issued_at: float
     target: str
     purpose: TerminalPurpose | SupervisorTerminalPurpose
-    principal: TerminalPrincipal | None = None
+    principal: TerminalPrincipal
     supervisor_session_id: int | None = None
 
 
@@ -75,7 +75,7 @@ class TerminalTokenStore:
 
     def issue(
         self, target: str, purpose: TerminalPurpose | SupervisorTerminalPurpose, *,
-        principal: TerminalPrincipal | None = None, supervisor_session_id: int | None = None,
+        principal: TerminalPrincipal, supervisor_session_id: int | None = None,
     ) -> str:
         now = time.monotonic()
         self._tokens = {

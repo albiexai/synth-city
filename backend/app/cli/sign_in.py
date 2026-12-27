@@ -136,8 +136,6 @@ async def _end_all(db, user_id: int) -> int:
 
 async def _run(args: argparse.Namespace) -> None:
     settings = _settings()
-    if not settings.signin_required:
-        raise _Refused("Required sign-in is off on this factory (SIGNIN_REQUIRED), so this command does nothing.")
     try:
         url = _read_only_url(settings)
         _check_no_move_is_pending(settings)

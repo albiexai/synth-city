@@ -12,7 +12,7 @@ from pathlib import Path
 
 from dotenv.parser import parse_stream
 
-from app.services.installation.engine import CheckContext, Fix, Severity, State
+from app.services.installation.engine import CheckContext, Fix, Severity
 
 from . import DEDICATED, MachineCheck, Reading, read_command, resolve_tmux_socket
 from .multi_user import oauth_settings_present
@@ -172,7 +172,7 @@ def _settings_file_absent() -> bool:
 
 
 def _inspect_operator_file(ctx: CheckContext) -> Reading:
-    if ctx.settings.signin_required and _settings_file_absent():
+    if _settings_file_absent():
         return Reading("pass", "There is no backend settings file, and so no emergency key in it")
     if not ctx.dotenv_readable:
         return Reading("unknown", "The backend settings file could not be read")
@@ -187,8 +187,8 @@ def _inspect_operator_file(ctx: CheckContext) -> Reading:
                 if binding.error:
                     return Reading("unknown", "The backend settings file could not be parsed")
                 if (binding.key or "").upper() == "OPERATOR_TOKEN":
-                    # v4.6 judged the last line only. The file still holds a key that a later empty line follows.
-                    present = bool(binding.value) or (present and ctx.settings.signin_required)
+                    # The file still holds a key that a later empty line follows.
+                    present = present or bool(binding.value)
     finally:
         os.close(fd)
 
@@ -196,10 +196,7 @@ def _inspect_operator_file(ctx: CheckContext) -> Reading:
     mode = stat.S_IMODE(info.st_mode)
     evidence = {"owner_uid": str(info.st_uid), "mode": oct(mode), "key_present": str(present).lower()}
     if not present:
-        if ctx.settings.signin_required:
-            return Reading("pass", "The backend settings file has no emergency key", evidence)
-        state = "fail" if ctx.layout.layout.mode == "dedicated" else "warn"
-        return Reading(state, "The backend settings file has no operator key", evidence)
+        return Reading("pass", "The backend settings file has no emergency key", evidence)
     if info.st_uid != owner or mode != 0o600:
         return Reading(
             "fail", "Backend settings file ownership or mode is unsafe", evidence,
@@ -225,20 +222,13 @@ class _OperatorKeyCheck(MachineCheck):
 async def _operator_key_present(ctx: CheckContext) -> Reading:
     if ctx.settings.operator_token.strip():
         return Reading("pass", "An operator key is configured")
-    if ctx.settings.signin_required:
-        return Reading("pass", "No emergency key. Local sign-in is the way back in.")
-    state: State = "fail" if _OPERATOR_KEY_CHECK.severity(ctx) == "required" else "warn"
-    return Reading(state, "No operator key is configured")
-
-
-_OPERATOR_KEY_CHECK = _OperatorKeyCheck(
-    "users.operator_key_present", _operator_key_present, frozenset({"mode"}), required_modes=DEDICATED,
-)
+    return Reading("pass", "No emergency key. Local sign-in is the way back in.")
 
 
 CHECKS = (
     MachineCheck("secrets.operator_key_file", _operator_key_file, frozenset({"mode", "controller_user"}),
                  required_modes=DEDICATED),
     MachineCheck("secrets.env_credentials", _credentials),
-    _OPERATOR_KEY_CHECK,
+    _OperatorKeyCheck("users.operator_key_present", _operator_key_present, frozenset({"mode"}),
+                      required_modes=DEDICATED),
 )

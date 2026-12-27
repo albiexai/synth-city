@@ -61,7 +61,7 @@ async def factory(session_maker, monkeypatch):  # noqa: F811
     monkeypatch.setattr(github_team_idle_service, "projection", AsyncMock(return_value=[]))
     monkeypatch.setattr(mail_request_stall_service, "projection", AsyncMock(
         return_value=UnansweredRequestView(items=[], complete=True)))
-    assert settings.signin_required and not settings.operator_token
+    assert not settings.operator_token
     seen = []
     with callers.gated_app(session_maker) as app:
         async def recorded(scope, receive, send):

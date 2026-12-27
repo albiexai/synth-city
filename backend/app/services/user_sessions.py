@@ -34,21 +34,6 @@ class ResolvedSession:
     method: SignInMethod
 
 
-def missing_signin_settings(config: Settings | None = None) -> tuple[str, ...]:
-    if config is None:
-        config = settings
-    return tuple(
-        name for name in (
-            "github_oauth_client_id",
-            "github_oauth_client_secret",
-            "operator_token",
-            "synth_city_public_url",
-            "mail_capability_tokens_required",
-        )
-        if not getattr(config, name)
-    )
-
-
 def required_signin() -> bool:
     """Do the v4.7 rules apply? Always. SI-D8 deletes this function."""
     return True
@@ -60,11 +45,9 @@ def signin_enabled() -> bool:
 
 
 def unusable_github_settings(config: Settings | None = None) -> tuple[str, ...]:
-    """The settings that keep GitHub sign-in off. With the switch off, these are v4.6's five."""
+    """The settings that keep GitHub sign-in off."""
     if config is None:
         config = settings
-    if not config.signin_required:
-        return missing_signin_settings(config)
     address = config.synth_city_public_url
     usable = {
         "github_oauth_client_id": bool(config.github_oauth_client_id.strip()),

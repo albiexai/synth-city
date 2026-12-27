@@ -454,7 +454,6 @@ async def trace_ownership_policy_reads(monkeypatch, operation, *, remove_lock=Fa
         request = SimpleNamespace(state=SimpleNamespace(route_authority_identity=principal))
         current = SimpleNamespace(one_or_none=lambda: SimpleNamespace(supervisor_actor_id=None))
         db = SimpleNamespace(commit=AsyncMock(), execute=AsyncMock(return_value=current))
-        monkeypatch.setattr(agent_teams, "signin_enabled", lambda: True)
         monkeypatch.setattr(supervisor_ownership, "is_active_team_director", read_caller_authority)
         monkeypatch.setattr(supervisor_ownership, "check_bind_owner", read_eligibility)
         monkeypatch.setattr(binding, "bind_supervisor", AsyncMock())

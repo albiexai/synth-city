@@ -564,6 +564,18 @@ def test_http_error_result_preserves_backend_block_code():
 
 
 @pytest.mark.invariant
+def test_an_agent_outside_a_team_is_told_that_mail_is_for_teams():
+    import mcp_shim.agent_mail_server as shim
+
+    request = shim.httpx.Request("POST", "http://deck/api/v1/agent-mail/agent/register")
+    for detail in ("bind_unverifiable", "bind_pending"):
+        response = shim.httpx.Response(409, request=request, json={"detail": detail})
+        error = shim._http_error_result(shim.httpx.HTTPStatusError("conflict", request=request, response=response))["error"]
+        assert (error["code"], error["status_code"]) == (detail, 409)
+        assert ("Agent Mail is for agents in a team" in error["message"]) == (detail == "bind_unverifiable")
+
+
+@pytest.mark.invariant
 def test_http_conflict_preserves_detail_code_without_credentials():
     import mcp_shim.agent_mail_server as shim
 

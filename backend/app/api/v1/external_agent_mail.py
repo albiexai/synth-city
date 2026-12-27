@@ -50,7 +50,6 @@ from app.services.request_locality import is_local_request
 from app.services.sqlite_busy_retry import SqliteBusyExhausted
 from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
 from app.services.supervisor_ownership import SupervisorOwnershipError, assign_owner, unowned_supervisors
-from app.services.user_sessions import required_signin
 
 from app.services.github_coordination_service import CoordinationError
 from app.services.github_issue_difficulty_service import set_issue_difficulty
@@ -156,23 +155,22 @@ async def create_external_actor(
             # Finish any authentication write before entering that transaction.
             await db.commit()
             create = external_agent_mail_service.provision_browser_actor
-            if required_signin():
-                if not isinstance(actor_request.register_external, bool):
-                    raise HTTPException(status_code=422, detail="register_external_must_be_boolean")
-                if actor_request.register_external:
-                    if not is_local_request(request):
-                        raise HTTPException(status_code=403, detail="local_request_required")
-                    create = external_agent_mail_service.register_owned_actor
+            if not isinstance(actor_request.register_external, bool):
+                raise HTTPException(status_code=422, detail="register_external_must_be_boolean")
+            if actor_request.register_external:
+                if not is_local_request(request):
+                    raise HTTPException(status_code=403, detail="local_request_required")
+                create = external_agent_mail_service.register_owned_actor
             return await create(
                 db, actor_request, principal.user_id, principal.session_id, operator_audit_actor(write_context),
             )
         if not _is_loopback_request(request):
             raise HTTPException(status_code=403, detail="External actor tokens can only be created locally")
+        await enforce_director_access_path(db, write_context, operator_token=x_synth_city_operator_token,
+                                           source="director_action.create_external_actor")
+        await require_operator(x_synth_city_operator_token)
         actor_id = await external_agent_mail_service.actor_id_for_key(db, actor_request.actor_key)
         if actor_id is not None:
-            await enforce_director_access_path(db, write_context, operator_token=x_synth_city_operator_token,
-                                               source="director_action.create_external_actor")
-            await require_operator(x_synth_city_operator_token)
             return await _change_actor_credential(db, actor_id, "rotate", write_context, actor_request)
         return await external_agent_mail_service.create_actor(db, actor_request)
     except ExternalAgentMailCredentialError as exc:

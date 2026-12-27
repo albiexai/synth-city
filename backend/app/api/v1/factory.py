@@ -302,11 +302,8 @@ async def setup_preflight(
             code="polling_credential_configured" if settings.github_token else "polling_credential_missing",
         ),
         "operator_credential": SetupPreflightCheck(
-            status="ready" if settings.operator_token or required_signin() else "blocked",
-            code=(
-                "operator_token_configured" if settings.operator_token
-                else "operator_token_not_required" if required_signin() else "operator_token_missing"
-            ),
+            status="ready",
+            code="operator_token_configured" if settings.operator_token else "operator_token_not_required",
         ),
         "repository_read": repository_status,
         "labels": labels_status,
@@ -333,7 +330,6 @@ async def setup_preflight(
         "github_app_configuration_missing": "Configure the GitHub App and its bot login before using App authentication.",
         "github_app_installation_missing": "Install the configured GitHub App on this repository.",
         "dispatch_token_missing": "Configure the dispatch GitHub token or select a configured GitHub App.",
-        "operator_token_missing": "Configure operator_token in the backend environment file (see the Installation guide, Configuration section), then apply the documented backend restart.",
     }
     for name, check in list(checks.items()):
         if check.status == "ready":
