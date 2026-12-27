@@ -53,11 +53,7 @@ def _cached_probe(root: Path, omp: str, bun: str, _time_bucket: int) -> str | No
 
 
 def omp_mail_runtime(*, fresh: bool = False) -> tuple[str, str]:
-    from app.config import settings
-
     root = isolated_omp_root()
-    if not settings.mail_capability_tokens_required:
-        raise ProviderLaunchError("oh-my-pi Agent Mail requires capability tokens", OMP_MAIL_CODE)
     omp = shutil.which("omp", path=cli_search_path())
     bun = shutil.which("bun", path=cli_search_path())
     if not omp or not bun:

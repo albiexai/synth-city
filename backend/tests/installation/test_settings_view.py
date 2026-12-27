@@ -156,14 +156,6 @@ def real_startup(monkeypatch):
     monkeypatch.setattr(Settings, "__init__", BaseSettings.__init__)
 
 
-def test_required_sign_in_forces_mail_tokens_without_a_restart(tmp_path, real_startup):
-    dotenv = tmp_path / ".env"
-    dotenv.write_text("MAIL_CAPABILITY_TOKENS_REQUIRED=false\n")
-    row = _rows(Settings(_env_file=dotenv), {}, dotenv)["mail_capability_tokens_required"]
-    assert row.is_set and row.forced_by == "required sign-in"
-    assert not row.restart_needed and not row.pending_change
-
-
 @pytest.mark.parametrize("value", ["true", "", "pasted-by-mistake"])
 @pytest.mark.parametrize("name", RETIRED_SETTINGS)
 def test_a_retired_setting_has_a_row_only_while_it_is_set(tmp_path, real_startup, name, value):
