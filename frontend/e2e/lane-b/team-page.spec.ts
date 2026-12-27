@@ -1,6 +1,7 @@
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
+import { AS_ADMIN } from '../support/person'
 
 // #542: a team opens as a readable page. At 1440 × 900 the header and all
 // members of a 4-member team are visible without scrolling; no editable field
@@ -27,14 +28,18 @@ for (const width of [1440, 390]) {
         { id: 3, github_login: 'another-member', display_name: 'Another Member', is_bootstrap: false },
       ]
       const addedAt = '2026-12-01T10:00:00Z'
+      const added: unknown[] = []
       await page.route('**/api/v1/users', (route) => route.fulfill({ json: directory }))
-      await page.route('**/api/v1/agent-teams/presets/5/directors', (route) => route.fulfill({ json: {
-        created_by_user_id: 47,
-        directors: [
-          { user_id: 1, display_name: 'Director', added_at: addedAt, added_by_user_id: null },
-          { user_id: 2, display_name: 'Fixture Member', added_at: addedAt, added_by_user_id: 47 },
-        ],
-      } }))
+      await page.route('**/api/v1/agent-teams/presets/5/directors', (route) => {
+        if (route.request().method() === 'POST') added.push(route.request().postDataJSON())
+        return route.fulfill({ json: {
+          created_by_user_id: 47,
+          directors: [
+            { user_id: 1, display_name: 'Director', added_at: addedAt, added_by_user_id: null },
+            { user_id: 2, display_name: 'Fixture Member', added_at: addedAt, added_by_user_id: 47 },
+          ],
+        } })
+      })
 
       await page.goto(`${TEAM}#directors`)
       const panel = page.getByRole('region', { name: 'Directors' })
@@ -48,9 +53,7 @@ for (const width of [1440, 390]) {
 
       await panel.getByRole('combobox', { name: 'Add a Director' }).selectOption('3')
       await panel.getByRole('button', { name: 'Add', exact: true }).click()
-      const prompt = page.getByRole('dialog', { name: 'Director key' })
-      await expect(prompt.getByLabel('Director key')).toBeVisible()
-      await prompt.getByRole('button', { name: 'Cancel' }).click()
+      await expect.poll(() => added).toEqual([{ user_id: 3 }])
     })
   }
 }
@@ -62,8 +65,6 @@ for (const width of [1440, 390]) {
     test(`@active the admin self-add notice comes before the team actions at ${width}px in ${theme}`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 })
       await useTheme(page, theme)
-      await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-admin-session'))
-      await page.route('**/api/v1/auth/status', (route) => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
       await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
         user_id: 25, github_login: 'fixture-admin', display_name: 'Fixture Admin', role: 'admin',
         is_bootstrap: false, credential: 'session', directed_preset_ids: [],
@@ -123,22 +124,6 @@ for (const width of [1440, 390]) {
       if (shared) await expect(page.locator('main').getByText(warning)).toBeVisible()
       else await expect(page.locator('main').getByText(warning)).toHaveCount(0)
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
-
-      await page.getByRole('button', { name: 'From Mail' }).click()
-      const prompt = page.getByRole('dialog', { name: 'Director key' })
-      await expect(prompt).toBeVisible()
-      if (shared) await expect(prompt.getByText(warning)).toBeVisible()
-      else await expect(prompt.getByText(warning)).toHaveCount(0)
-      expect((await prompt.boundingBox())?.width).toBeLessThanOrEqual(width)
-
-      await page.goto('/agent-bridge')
-      await page.getByRole('button', { name: 'More actions for B1 Backend' }).click()
-      await page.getByRole('menuitem', { name: /Kill session/ }).click()
-      const killPrompt = page.getByRole('dialog', { name: /^Kill / })
-      await expect(killPrompt.getByLabel('Director key')).toBeVisible()
-      if (shared) await expect(killPrompt.getByText(warning)).toBeVisible()
-      else await expect(killPrompt.getByText(warning)).toHaveCount(0)
-      await killPrompt.getByRole('button', { name: 'Cancel' }).click()
     })
   }
 
@@ -228,7 +213,9 @@ for (const theme of ['light', 'dark'] as const) {
   test(`@active a busy member queue stays inside its card at 390px in ${theme}`, async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 })
     await useTheme(page, theme)
-    const presets = await (await page.request.get('/api/v1/agent-teams/presets')).json() as { presets: { id: number; slots: { id: number; display_name: string }[] }[] }
+    const response = await page.request.get('/api/v1/agent-teams/presets', AS_ADMIN)
+    expect(response.ok()).toBe(true)
+    const presets = await response.json() as { presets: { id: number; slots: { id: number; display_name: string }[] }[] }
     const member = presets.presets.find(preset => preset.id === 5)!.slots[0]
     const row = (id: number, issue: number, title: string, category: 'active' | 'queued', position?: number) => ({
       category,
