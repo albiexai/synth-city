@@ -304,6 +304,36 @@ async def test_claude_code_apply_adds_user_scope_hooks_and_mcp(monkeypatch, db):
 
 
 @pytest.mark.asyncio
+async def test_claude_unattended_gets_the_managed_mail_server_and_hooks(monkeypatch, tmp_path):
+    # The real installer writes the user's files here. An unattended launch does not load them, so it gets the same data.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(install, "_backup_before_mutation", AsyncMock())
+    monkeypatch.setattr(install, "_require_upgrade_complete", Mock())
+    monkeypatch.setattr(install, "get_install_status", AsyncMock(return_value=SimpleNamespace()))
+    await install.apply_claude_code_install(None)
+    servers = json.loads((tmp_path / ".claude.json").read_text())["mcpServers"]
+    written = json.loads((tmp_path / ".claude" / "settings.json").read_text())["hooks"]
+    for groups in written.values():
+        for group in groups:
+            for hook in group["hooks"]:
+                del hook["id"]  # Synth City's own handle for the entry
+    mcp_config, hooks = map(json.loads, install.claude_launch_config())
+    assert set(servers) == {install.MCP_SERVER_NAME} and mcp_config == {"mcpServers": servers}
+    assert set(written) == set(install.MAIL_HOOK_EVENTS) and hooks == {"hooks": written}
+
+
+def test_given_settings_hold_no_secret(monkeypatch):
+    # The command line of a process can be read by others on the machine.
+    for name in ("operator_token", "github_oauth_client_secret"):
+        monkeypatch.setattr(install.settings, name, f"fixture-secret-{name}")
+    monkeypatch.setenv("SYNTH_CITY_MAIL_TOKEN", "fixture-secret-environment")
+    given = install.claude_launch_config()
+    assert not [text for text in given if "fixture-secret" in text]
+    server = json.loads(given[0])["mcpServers"][install.MCP_SERVER_NAME]
+    assert server["env"] == {"SYNTH_CITY_URL": install.synth_city_base_url(), "SYNTH_CITY_PROVIDER": "claude-code"}
+
+
+@pytest.mark.asyncio
 async def test_claude_code_apply_replaces_stale_agent_mail_hooks(monkeypatch, db):
     # Scenario: the hook command forwards stdin and fails soft (was test_hook_command_forwards_stdin_and_fails_soft)
     with monkeypatch.context() as mp:

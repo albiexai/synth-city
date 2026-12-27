@@ -13,8 +13,8 @@ BUILT_IN_SESSION_LIMITS = {"user_session_max_hours": 168, "user_session_idle_min
 # Settings of an older version that nothing reads now. They stay fields, because an unknown line in .env stops the
 # controller. Each is a string or None, so that any value is accepted. Do not delete one before v4.8.
 RETIRED_SETTINGS = ("signin_required",)
-# The modes an admin can allow. "unattended" is known, but no harness can run with it yet.
-ALLOWABLE_PERMISSION_MODES = ("ask", "full_access")
+# The modes an admin can allow.
+ALLOWABLE_PERMISSION_MODES = ("unattended", "ask", "full_access")
 
 
 def listed_permission_modes(value: str) -> list[str]:

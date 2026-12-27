@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 import re
+import sys
 from typing import Any, Literal, Protocol, get_args
 from uuid import UUID, uuid4
 
@@ -18,7 +19,9 @@ from app import database
 from app.config import listed_permission_modes, settings
 from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryUser, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope
 from app.services import access_revocation
-from app.services.agent_mail_install_service import ensure_supervisor_mail
+from app.services.agent_mail_install_service import (
+    MCP_SERVER_NAME, claude_launch_config, ensure_supervisor_mail, shim_path,
+)
 from app.services import agent_team_supervisor_service as binding
 from app.services import factory_audit_service as audit
 from app.services.agent_bridge import spawn
@@ -29,7 +32,7 @@ from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.factory_supervisor import sync_factory_supervisor
 from app.services.github_workspace_service import GithubWorkspaceError, github_workspace_service
 from app.services.principal import Principal
-from app.services.providers.base import SpawnCommandOptions
+from app.services.providers.base import SpawnCommandOptions, UnattendedLaunch
 from app.services.providers.launch_contract import PROVIDER_REASONING_EFFORTS
 from app.services.providers.platform_env import build_platform_env
 from app.services.supervisor_ownership import is_active_team_director
@@ -53,6 +56,16 @@ _LOGGABLE_CODES = frozenset({
 PermissionMode = Literal["unattended", "ask", "full_access"]
 OLD_SESSION_MODE: PermissionMode = "ask"  # a session from before v4.7 has no recorded mode
 _UNKNOWN_CHOICE = "unknown"
+# All that Claude Code may use in the unattended mode; it refuses the rest without a question. This is not a sandbox:
+# an allowed git or gh command can start other programs. Add a rule only for a step that failed in a live trial.
+CLAUDE_UNATTENDED_TOOLS = (
+    f"mcp__{MCP_SERVER_NAME}",
+    "Read", "Glob", "Grep", "Edit(./**)", "Write(./**)",
+    "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)", "Bash(git fetch *)",
+    "Bash(git switch *)", "Bash(git add *)", "Bash(git commit *)", "Bash(git push *)", "Bash(git tag *)",
+    "Bash(gh issue *)", "Bash(gh pr *)", "Bash(gh run *)", "Bash(gh release *)",
+    f"Bash({sys.executable} {Path(shim_path()).with_name('supervisor_api.py')} *)",
+)
 
 
 class SupervisorLaunch(BaseModel):
@@ -317,6 +330,18 @@ async def launch_options(
     )
 
 
+def _mode_options(provider: str, mode: str | None) -> dict[str, Any]:
+    """The launch options of a recorded permission mode. `ask` has none."""
+    if mode == "full_access":
+        return {"skip_permissions" if provider == "claude-code" else "dangerously_bypass_approvals_and_sandbox": True}
+    if mode != "unattended":
+        return {}
+    if provider != "claude-code":
+        return {"unattended": UnattendedLaunch()}
+    mcp_config, hooks = claude_launch_config()
+    return {"unattended": UnattendedLaunch(CLAUDE_UNATTENDED_TOOLS, mcp_config, hooks)}
+
+
 async def _launch_options(db: AsyncSession, record: SupervisorSession, directory: str) -> SpawnCommandOptions:
     configured, _, incompatible = await _team_launch_options(db, record.preset_id, record.provider)
     _require_compatible_model(record.model, incompatible)
@@ -328,6 +353,7 @@ async def _launch_options(db: AsyncSession, record: SupervisorSession, directory
         aws_region=configured.get("aws_region"),
         aws_profile=configured.get("aws_profile"),
         bedrock_model=configured.get("bedrock_model") if not record.model and not configured.get("model") else None,
+        **_mode_options(record.provider, record.permission_mode),
     )
 
 

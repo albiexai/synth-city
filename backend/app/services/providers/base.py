@@ -29,6 +29,15 @@ def cli_search_path() -> str:
 
 
 @dataclass(frozen=True)
+class UnattendedLaunch:
+    """What a Supervisor gets that never asks for permission. Claude Code reads the fields; Codex needs none."""
+
+    allowed_tools: tuple[str, ...] = ()
+    mcp_config: str = ""  # JSON
+    settings: str = ""  # JSON
+
+
+@dataclass(frozen=True)
 class SpawnCommandOptions:
     """Provider-neutral launch options used by the tmux bridge."""
 
@@ -61,6 +70,7 @@ class SpawnCommandOptions:
     no_ask_user: bool = False
     omp_slot_id: int | None = None
     omp_plain_session_id: str | None = None
+    unattended: UnattendedLaunch | None = None  # only for a managed Supervisor, never for a team slot
 
 
 class ProviderLaunchError(ValueError):

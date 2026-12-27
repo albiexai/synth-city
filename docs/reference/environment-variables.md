@@ -103,7 +103,7 @@ GitHub sign-in is available when the client ID and the client secret are not bla
 | `USER_SESSION_MAX_HOURS` | `int` | `168` | `>= 1`; absolute session lifetime from sign-in. Device sessions are capped at 24 hours; mobile sessions use `MOBILE_SESSION_MAX_HOURS`. A remembered session lasts 7 days (GitHub) or 30 days (local), and a value you set here can only shorten it, `168` included |
 | `MOBILE_SESSION_MAX_HOURS` | `int` | `720` | `>= 1`; absolute lifetime of a read-only mobile session (30 days) |
 | `MOBILE_SESSION_IDLE_MINUTES` | `int` | `10080` | `>= 15`; a mobile session expires after this much inactivity (seven days) |
-| `SUPERVISOR_PERMISSION_MODES` | `str` | `"ask"` | Comma-separated list of the permission modes a Supervisor launch may use: `ask`, `full_access`. The first entry is the default. The backend does not start with any other entry. The mode is recorded with the session; it does not change the launch command yet |
+| `SUPERVISOR_PERMISSION_MODES` | `str` | `"ask"` | Comma-separated list of the permission modes a Supervisor launch may use: `unattended`, `ask`, `full_access`. The first entry is the default. The backend does not start with any other entry. The mode is recorded with the session. `unattended` refuses what is not allowed, without a question; `ask` stops at each prompt; `full_access` refuses nothing |
 
 ### GitHub integration and autonomous dispatch
 

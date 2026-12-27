@@ -1269,13 +1269,35 @@ def _require_upgrade_complete(provider: str) -> None:
         raise ValueError("Provider upgrade must be resolved before changing this setup")
 
 
-async def _add_claude_mail_mcp(base_url: str | None) -> None:
-    await mcp_service.add_server(
-        MCPServerCreate(
-            name=MCP_SERVER_NAME, type="stdio", scope="user", command=sys.executable,
-            args=[shim_path()], env={"SYNTH_CITY_URL": _url(base_url), "SYNTH_CITY_PROVIDER": "claude-code"},
-        )
+def _claude_mail_server(base_url: str | None = None) -> MCPServerCreate:
+    return MCPServerCreate(
+        name=MCP_SERVER_NAME, type="stdio", scope="user", command=sys.executable,
+        args=[shim_path()], env={"SYNTH_CITY_URL": _url(base_url), "SYNTH_CITY_PROVIDER": "claude-code"},
     )
+
+
+def _claude_mail_hook(event: str, slug: str, base_url: str | None = None) -> HookCreate:
+    return HookCreate(
+        event=event, matcher=_claude_matcher(event), type="command", command=hook_command(slug, base_url), scope="user",
+    )
+
+
+def claude_launch_config() -> tuple[str, str]:
+    """The managed Mail server and Mail hooks as JSON, for a launch that loads no settings files."""
+    server = _claude_mail_server()
+    hooks = [_claude_mail_hook(event, slug) for event, slug in MAIL_HOOK_EVENTS.items()]
+    return (
+        json.dumps({"mcpServers": {server.name: server.model_dump(include={"type", "command", "args", "env"})}}),
+        json.dumps({"hooks": {
+            hook.event: [{"matcher": hook.matcher or "", "hooks": [
+                hook.model_dump(include={"type", "matcher", "command"}, exclude_none=True)]}]
+            for hook in hooks
+        }}),
+    )
+
+
+async def _add_claude_mail_mcp(base_url: str | None) -> None:
+    await mcp_service.add_server(_claude_mail_server(base_url))
 
 
 def _add_codex_mail_mcp(executor, base_url: str | None) -> None:
@@ -1318,15 +1340,7 @@ async def apply_claude_code_install(db: AsyncSession | None, base_url: str | Non
             continue
         for hook in event_hooks:
             hook_service.remove_hook(hook.id, hook.scope)
-        hook_service.add_hook(
-            HookCreate(
-                event=event,
-                matcher=_claude_matcher(event),
-                type="command",
-                command=hook_command(slug, base_url),
-                scope="user",
-            )
-        )
+        hook_service.add_hook(_claude_mail_hook(event, slug, base_url))
     installed = await mcp_service.get_server(MCP_SERVER_NAME, "user") is not None
     if installed and base_url is not None:
         # An explicit controller URL replaces our own entry, whatever URL it held; other servers are untouched.
