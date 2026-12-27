@@ -56,6 +56,8 @@ final class SupervisorSession {
     required this.endReason,
     required this.waitingSince,
     required this.waitingReason,
+    required this.canRestart,
+    required this.canResume,
   });
 
   final int id;
@@ -67,6 +69,9 @@ final class SupervisorSession {
   final SupervisorState state;
   final SupervisorRole role;
   final String? endReason;
+
+  /// The controller's hints for the owner. It checks again on the request.
+  final bool canRestart, canResume;
 
   /// Both are set only by a single-session read, while the Supervisor waits
   /// for input.
@@ -91,6 +96,8 @@ final class SupervisorSession {
           ? SupervisorRole.type
           : SupervisorRole.watch,
       endReason: TeamMember._text(row['end_reason']),
+      canRestart: row['can_restart'] == true,
+      canResume: row['can_resume'] == true,
       waitingSince: waiting == null
           ? null
           : _parseInstant(waiting['since'], allowNaiveUtc: true),

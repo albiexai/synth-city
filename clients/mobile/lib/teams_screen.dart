@@ -8,6 +8,7 @@ import 'navigation_controls.dart';
 import 'read_components.dart';
 import 'read_scaffold.dart';
 import 'relative_time.dart';
+import 'supervisor_actions.dart';
 import 'supervisor_card.dart';
 import 'supervisor_screen.dart';
 import 'terminal_screen.dart';
@@ -124,7 +125,7 @@ class TeamsScreen extends StatelessWidget {
               ),
             ],
           ),
-          content: (value, _) => SliverToBoxAdapter(
+          content: (value, refresh) => SliverToBoxAdapter(
             child: value == null
                 ? null
                 : Column(
@@ -144,6 +145,15 @@ class TeamsScreen extends StatelessWidget {
                           client: client,
                           origin: origin,
                           session: session,
+                          onSignInRequired: onSignInRequired,
+                        ),
+                        actions: (session) => SupervisorActions(
+                          // A restart makes a new session of the same actor.
+                          key: ValueKey(session.actorId),
+                          session: session,
+                          client: client,
+                          origin: origin,
+                          onChanged: refresh,
                           onSignInRequired: onSignInRequired,
                         ),
                       ),
