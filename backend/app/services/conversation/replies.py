@@ -18,6 +18,7 @@ from app.models.database import ConversationLink, ConversationMessage, Conversat
 from app.services.conversation import limits
 from app.services.conversation.authority import DeliveryTarget, resolve_link
 from app.services.conversation.confirmations import RequestRefused, cancel_open, create_request, request_text
+from app.services.conversation.images import StoredImage, images_in_a_day
 from app.services.conversation.outbound import enqueue, lock_transaction
 from app.services.conversation.split import split
 from app.services.conversation.states import move
@@ -25,6 +26,7 @@ from app.services.conversation.store import READABLE_ALPHABET
 from app.services.supervisor_caller import SupervisorCaller
 
 CONFIRMATION_REQUESTS_ON = True
+IMAGES_ON = False  # #3405 switches it on
 ReplyKind = Literal["progress", "final", "confirmation_request", "unprompted"]
 
 _KEY = re.compile(limits.IDEMPOTENCY_KEY_PATTERN)
@@ -49,10 +51,13 @@ class Reply:
     reference: str | None = None
     action: str | None = field(default=None, repr=False)
     target: str | None = field(default=None, repr=False)
+    images: tuple[StoredImage, ...] = field(default=(), repr=False)
 
     def digest(self) -> str:
         """The same for a repeat with the same arguments. A new argument of the tool must be added here."""
         arguments = [self.kind, self.body, self.reference, self.action, self.target]
+        if self.images:  # A reply without images keeps the digest that it had before there were images.
+            arguments.append([image.sha256 for image in self.images])
         return sha256(json.dumps(arguments).encode()).hexdigest()
 
 
@@ -80,6 +85,8 @@ def _check_form(reply: Reply) -> str | None:
         return "conversation_reference_required"
     if reply.kind == "unprompted" and reply.reference is not None:
         return "conversation_reference_not_allowed"
+    if asks and reply.images:
+        return "conversation_images_not_allowed"
     body = _clean(reply.body)
     if not body.strip():
         return "conversation_body_empty"
@@ -90,7 +97,8 @@ def _check_form(reply: Reply) -> str | None:
     except RequestRefused as refusal:
         return str(refusal)
     # Long marks of a code fence are repeated in each part, so a short text can need thousands of parts.
-    return "conversation_body_too_long" if len(split(text)) > limits.REPLY_MAX_PARTS else None
+    parts = len(split(text)) + len(reply.images)
+    return "conversation_body_too_long" if parts > limits.REPLY_MAX_PARTS else None
 
 
 async def _state(db: AsyncSession, message: ConversationMessage) -> ReplyState:
@@ -99,6 +107,21 @@ async def _state(db: AsyncSession, message: ConversationMessage) -> ReplyState:
         func.count(), func.coalesce(func.sum(case((part.state == "sent", 1), else_=0)), 0),
     ).where(part.message_id == message.id))).one()
     return ReplyState(message.reference, message.state, sent, total, message.state_reason)
+
+
+async def _earlier(db: AsyncSession, caller: SupervisorCaller, key: str) -> ConversationMessage | None:
+    """The reply that this Supervisor stored with this key."""
+    row = ConversationMessage
+    return await db.scalar(select(row).where(row.actor_id == caller.actor_id, row.idempotency_key == key))
+
+
+async def reply_state(db: AsyncSession, caller: SupervisorCaller, key: str) -> ReplyState:
+    """The state of an earlier reply, for a Supervisor that cannot read its images any more."""
+    if not _KEY.fullmatch(key):
+        raise ReplyRefused("conversation_key_invalid")
+    if (earlier := await _earlier(db, caller, key)) is None:
+        raise ReplyRefused("conversation_image_unreadable")
+    return await _state(db, earlier)
 
 
 async def _answered_message(db: AsyncSession, caller: SupervisorCaller, reference: str) -> ConversationMessage:
@@ -142,9 +165,7 @@ async def send_reply(db: AsyncSession, caller: SupervisorCaller, reply: Reply, *
     refusal = await asyncio.to_thread(_check_form, reply)
     await lock_transaction(db)
     # Read under the lock, so of two equal calls the second one finds the reply of the first.
-    row = ConversationMessage
-    earlier = await db.scalar(select(row).where(
-        row.actor_id == caller.actor_id, row.idempotency_key == reply.idempotency_key))
+    earlier = await _earlier(db, caller, reply.idempotency_key)
     if earlier is not None:
         if earlier.request_sha256 != reply.digest():
             raise ReplyRefused("conversation_key_reused")
@@ -162,6 +183,9 @@ async def send_reply(db: AsyncSession, caller: SupervisorCaller, reply: Reply, *
         raise ReplyRefused("supervisor_pane_not_bound")
     if message is None:
         await _check_limit(db, caller.actor_id, now)
+    if reply.images and (await images_in_a_day(db, caller.actor_id, now) + len(reply.images)
+                         > limits.IMAGES_PER_SUPERVISOR_PER_DAY):
+        raise ReplyRefused("conversation_images_limit")
 
     link = await db.get_one(ConversationLink, link_id)
     stored = {"body": _clean(reply.body), "in_reply_to": message, "now": now,
@@ -170,7 +194,7 @@ async def send_reply(db: AsyncSession, caller: SupervisorCaller, reply: Reply, *
         sent = await create_request(db, link, action=reply.action, target=reply.target, **stored)
     else:
         await cancel_open(db, link_id, reason="later_reply", now=now)
-        sent = await enqueue(db, link, kind=reply.kind, **stored)
+        sent = await enqueue(db, link, kind=reply.kind, images=reply.images, **stored)
     if reply.kind == "final" and message.state != "answered":
-        await move(db, row, message.id, from_=message.state, to="answered", now=now)
+        await move(db, ConversationMessage, message.id, from_=message.state, to="answered", now=now)
     return await _state(db, sent)

@@ -161,6 +161,12 @@ async def test_repeat_sends_once(pane, sessions):
     assert await sent(sessions) == [(2, "final")]
 
 
+async def test_the_digest_of_a_text_reply_never_changes():
+    """A repeat can come after an upgrade."""
+    assert replies.Reply(kind="final", idempotency_key="synthetic-key", body="Done.", reference="ABC234").digest() == (
+        "6b6e4db93d1c515ca8fe28b5a1426c35eeb40c1afb83bc829dfe344ff5cc4600")
+
+
 async def test_repeat_after_an_hour_sends_nothing(pane, sessions, monkeypatch):
     """Also when the same call would be refused now."""
     reference = await heard(sessions)

@@ -33,6 +33,8 @@ SEND_RETRY_DELAYS = tuple(timedelta(seconds=seconds) for seconds in (5, 30, 120,
 UNSENT_PART_MAX_AGE = timedelta(minutes=30)  # from the creation of its message
 UNPROMPTED_PER_HOUR = 6
 UNPROMPTED_PER_DAY = 30
+REPLY_IMAGES_MAX_BYTES = 20 * 1024 * 1024  # all images of one reply together
+REPLY_IMAGES_TIME = timedelta(seconds=60)  # to wait for the turn and to read them
 IDEMPOTENCY_KEY_PATTERN = r"[A-Za-z0-9_-]{8,64}"
 
 # Links
