@@ -1,22 +1,33 @@
 """What a managed Supervisor sends to its owner's chat and claims from it, from its own pane (v4.7, #2752, #2754)."""
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime
-from typing import Annotated, get_args
+from typing import Annotated, Any, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
-from app.api.v1.quiet_json import INVALID, read_quiet_json
+from app.api.v1.quiet_json import INVALID, quiet_fields, read_quiet_json
 from app.database import get_db
-from app.services.conversation import limits
+from app.services.conversation import images, limits, replies
 from app.services.conversation.claims import Claim, ClaimRefused, claim
-from app.services.conversation.replies import Reply, ReplyKind, ReplyRefused, ReplyState, send_reply
+from app.services.conversation.replies import (
+    Reply, ReplyKind, ReplyRefused, ReplyState, reply_state, send_reply,
+)
+from app.services.conversation.tasks import to_the_end
 from app.services.supervisor_caller import OTHER_CREDENTIALS, SupervisorCaller, resolve_supervisor_caller
 
 _NO_STORE = {"Cache-Control": "no-store"}
 # JSON writes a character in at most 12 bytes. The rest is for the short fields and the names.
 _REPLY_MAX_BYTES = 12 * (limits.REPLY_MAX_CHARS + limits.ACTION_MAX_CHARS + limits.TARGET_MAX_CHARS) + 1024
-_REPLY_FIELDS = {"body": str, "kind": str, "idempotency_key": str, "reference": str | None, "action": str | None,
-                 "target": str | None}
+_REPLY_FIELDS = {"body": str | None, "kind": str | None, "idempotency_key": str, "reference": str | None,
+                 "action": str | None, "target": str | None}
+_FORM_FRAME_BYTES = 4096  # the lines between the parts of a form, with the names of the files
+_PIECE_BYTES = 256 * 1024
 _STATUS = {
     INVALID: 400,
     "supervisor_pane_not_bound": 403,
@@ -24,7 +35,11 @@ _STATUS = {
     "conversation_reference_required": 422, "conversation_reference_not_allowed": 422,
     "conversation_body_empty": 422, "conversation_body_too_long": 422, "conversation_key_invalid": 422,
     "conversation_action_invalid": 422, "conversation_target_invalid": 422,
-    "conversation_unprompted_limit": 429,
+    "conversation_unprompted_limit": 429, "conversation_images_limit": 429,
+    "conversation_image_unreadable": 404,
+    "conversation_image_empty": 422, "conversation_image_too_large": 422, "conversation_image_wrong_type": 422,
+    "conversation_images_not_allowed": 422, "conversation_images_too_large": 413,
+    "conversation_images_busy": 503, "conversation_image_storage_failed": 503,
 }  # every other ReplyRefused or ClaimRefused is a 409
 
 
@@ -32,6 +47,7 @@ def _no_store(response: Response) -> None:
     response.headers.update(_NO_STORE)
 
 
+_one_at_a_time = asyncio.Lock()  # for the whole factory, which has one controller
 router = APIRouter(dependencies=[Depends(_no_store)])
 Database = Annotated[AsyncSession, Depends(get_db)]
 
@@ -52,14 +68,115 @@ async def require_replying_supervisor(request: Request, db: Database) -> Supervi
 ReplyingSupervisor = Annotated[SupervisorCaller, Depends(require_replying_supervisor)]
 
 
+def _invalid() -> HTTPException:
+    return HTTPException(400, detail=INVALID, headers=_NO_STORE)
+
+
+def _reply(fields: dict[str, Any]) -> Reply:
+    if fields["kind"] not in get_args(ReplyKind) or fields["body"] is None:
+        raise _invalid()
+    return Reply(**fields)
+
+
+@asynccontextmanager
+async def _turn(db: AsyncSession) -> AsyncIterator[asyncio.Timeout]:
+    """One request with images at a time, from its first byte to its commit. The wait holds no database session.
+
+    A question for a key takes the turn too. While the reply of this key is being stored, the answer would be "unknown",
+    and the Supervisor would send the reply again with a new key. The caller ends the time limit after the reading.
+    """
+    await db.close()
+    try:
+        async with asyncio.timeout(limits.REPLY_IMAGES_TIME.total_seconds()) as limit, _one_at_a_time:
+            yield limit
+    except TimeoutError:
+        raise ReplyRefused("conversation_images_busy") from None
+
+
+@asynccontextmanager
+async def _form(request: Request) -> AsyncIterator[tuple[Reply, list[UploadFile]]]:
+    """The reply and its images, in temporary files that have no name. The names that the caller gave are not used."""
+    async def body() -> AsyncIterator[bytes]:
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limits.REPLY_IMAGES_MAX_BYTES + _REPLY_MAX_BYTES + _FORM_FRAME_BYTES:
+                raise ReplyRefused("conversation_images_too_large")
+            yield chunk
+
+    try:
+        form = await MultiPartParser(request.headers, body(), max_files=limits.IMAGES_PER_MESSAGE, max_fields=1,
+                                     max_part_size=_REPLY_MAX_BYTES).parse()
+    except MultiPartException:
+        raise _invalid() from None
+    try:
+        text, uploads = form.get("reply"), form.getlist("image")
+        # The parser reads text that is no UTF-8 as something else. JSON can write every character in ASCII.
+        if not isinstance(text, str) or not text.isascii() or len(form.multi_items()) != 1 + len(uploads):
+            raise _invalid()
+        fields = quiet_fields(text, _REPLY_FIELDS | {"images": int})
+        # A body that ends too early has fewer images, and the parser does not tell.
+        if not uploads or fields.pop("images") != len(uploads):
+            raise _invalid()
+        if sum(upload.size for upload in uploads) > limits.REPLY_IMAGES_MAX_BYTES:
+            raise ReplyRefused("conversation_images_too_large")
+        yield _reply(fields), uploads
+    finally:
+        await form.close()
+
+
+async def _pieces(upload: UploadFile) -> AsyncIterator[bytes]:
+    while piece := await upload.read(_PIECE_BYTES):
+        yield piece
+
+
+async def _reply_with_images(request: Request, db: AsyncSession, caller: SupervisorCaller) -> ReplyState:
+    """Store the images first and then the reply, which checks everything again under the policy lock."""
+    if not replies.IMAGES_ON:
+        raise ReplyRefused("conversation_images_off")
+    address = db.get_bind().engine.url  # of the database that gets the rows, and not a setting
+    if not images.images_available(address):
+        raise ReplyRefused("conversation_images_unavailable")
+    async with _turn(db) as limit, _form(request) as (reply, uploads):
+        folder, stored, keep = None, [], False
+        try:
+            folder = await asyncio.to_thread(images.image_folder, address)
+            for position, upload in enumerate(uploads, 1):
+                stored.append(await images.write_image(folder, _pieces(upload), position=position))
+            limit.reschedule(None)
+            state = await send_reply(db, caller, replace(reply, images=tuple(stored)), now=datetime.utcnow())
+            # A repeat does not use them. After a commit that fails nobody knows, so the clean-up decides.
+            keep = await images.is_used(db, stored[0])
+            await db.commit()
+            return state
+        except images.ImageRefused as refusal:
+            raise ReplyRefused(f"conversation_{refusal.code}") from None
+        except images.ImageStorageFailed:
+            raise ReplyRefused("conversation_image_storage_failed") from None
+        finally:
+            if stored and not keep:
+                try:
+                    await to_the_end(db.rollback())  # The disk must not hold up the policy lock.
+                finally:
+                    await images.delete_files(folder, stored)
+
+
 @router.post("/replies")
 async def reply_to_owner(caller: ReplyingSupervisor, request: Request, db: Database) -> ReplyState:
-    """Send a reply once, or read the state of the reply that the same key sent before."""
-    fields = await read_quiet_json(request, max_bytes=_REPLY_MAX_BYTES, fields=_REPLY_FIELDS)
-    if fields["kind"] not in get_args(ReplyKind):
-        raise HTTPException(400, detail=INVALID, headers=_NO_STORE)
+    """Send a reply once, or read the state of the reply that the same key sent before.
+
+    With images it is a form: ``reply`` has the JSON with the number of the images, and each ``image`` one file. A JSON
+    with only the key asks for the state.
+    """
     try:
-        return await send_reply(db, caller, Reply(**fields), now=datetime.utcnow())
+        if request.headers.get("content-type", "").partition(";")[0].strip().lower() == "multipart/form-data":
+            return await _reply_with_images(request, db, caller)
+        fields = await read_quiet_json(request, max_bytes=_REPLY_MAX_BYTES, fields=_REPLY_FIELDS)
+        if replies.IMAGES_ON and [name for name in fields if fields[name] is not None] == ["idempotency_key"]:
+            async with _turn(db) as limit:
+                limit.reschedule(None)
+                return await reply_state(db, caller, fields["idempotency_key"])
+        return await send_reply(db, caller, _reply(fields), now=datetime.utcnow())
     except ReplyRefused as refusal:
         code, wait = refusal.code, refusal.retry_after_seconds
         detail = code if wait is None else {"code": code, "retry_after_seconds": wait}
