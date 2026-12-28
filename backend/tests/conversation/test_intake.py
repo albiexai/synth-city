@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 
 import pytest
 import pytest_asyncio
@@ -303,6 +304,19 @@ async def test_notice_for_a_code_goes_to_the_live_link(chats, linked_again):
     notices = [row for row in await rows(chats, ConversationMessage) if row.kind == "notice"]
     assert [(row.link_id, row.body[12:27]) for row in notices] == [(103, "That was a link")] * linked_again
     assert [code.cancelled_at for code in await rows(chats, ConversationLinkCode)] == [NOW if linked_again else None]
+
+
+async def test_code_in_a_thread(chats):
+    """It links a new chat. In a linked chat it is cancelled, also when it comes by an edit or after its deletion."""
+    code = partial(message, thread_id="1.0")
+    assert await take(chats, code(1, await new_code(chats), chat_key="D9")) == ["linked"]
+    assert await take(chats, code(2, await new_code(chats))) == ["stored"]
+    await edit(chats, code(3, await new_code(chats)))
+    late = code(4, await new_code(chats))
+    await edit(chats, late, "deleted")
+    assert await take(chats, late) == ["repeated"]
+    assert [(row.used_at, row.cancelled_at) for row in await rows(chats, ConversationLinkCode)] == [
+        (NOW, None), *[(None, NOW)] * 3]
 
 
 async def test_repeated_code_event_after_linking(chats):

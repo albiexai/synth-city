@@ -70,6 +70,12 @@ def test_text_is_what_the_owner_sees(sent, shown):
     assert events.read(payload(text=sent))[0].text == shown
 
 
+@pytest.mark.parametrize("thread_ts, thread_id", [(None, None), (ID, None), (LATER, LATER), ("", ""), (5, ""), ([], "")])
+def test_thread_of_a_message(thread_ts, thread_id):
+    """The first message of a thread names itself. A thread that cannot be read is still a thread, of no message."""
+    assert events.read(payload(thread_ts=thread_ts))[0].thread_id == thread_id
+
+
 @pytest.mark.parametrize("mark", ["is_share", "is_msg_unfurl"])
 def test_forwarded_message(mark):
     assert events.read(payload(attachments=[{"text": "other"}, {mark: True}]))[0].forwarded

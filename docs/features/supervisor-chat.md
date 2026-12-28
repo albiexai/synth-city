@@ -59,6 +59,7 @@ Before a [reserved action](/guide/supervisor-guide#reserved-actions), for exampl
 Your yes counts only if all of this is true:
 
 - it is your next message in that chat after the request arrived, typed, and not forwarded or edited;
+- you wrote it in the main chat, or in the thread of that request;
 - you sent it at most 10 minutes after the request;
 - the Supervisor sent nothing else to the chat in between;
 - the connection and the controller did not restart since the request.
