@@ -305,16 +305,22 @@ async def test_the_folder_of_a_postgresql_database_does_not_depend_on_who_signs_
 
     hashed, sha256 = [], hashlib.sha256
     monkeypatch.setattr(images.hashlib, "sha256", lambda value: hashed.append(value) or sha256(value))
-    same = [of("one:private-word@h/db"), of("two@h:5432/db"), of("two@/db?host=h")]
+    same = [of("one:private-word@h:5432/db"), of("two@h:5432/db"), of("two@/db?host=h&port=5432")]
     assert same[0] == same[1] == same[2] and set(hashed) == {b"postgresql\nh\n5432\ndb"}
-    others = [of("one@h/other"), of("one@h:5433/db"), of("one@i/db")]
+    others = [of("one@h:5432/other"), of("one@h:5433/db"), of("one@i:5432/db")]
     assert len({folder.path for folder in [same[0], *others]}) == 4
 
 
 @pytest.mark.parametrize("address", [
-    "sqlite+aiosqlite://", "sqlite+aiosqlite:///:memory:", "postgresql+asyncpg://one@h", "postgresql+asyncpg:///db"])
-async def test_a_database_without_a_fixed_place_has_no_folder(layout, address):
-    """Without a name PostgreSQL takes that of the user, so two databases could have the same place."""
+    "sqlite+aiosqlite://", "sqlite+aiosqlite:///:memory:", "postgresql+asyncpg://one@h:5432",
+    "postgresql+asyncpg:///db?port=5432", "postgresql+asyncpg://one@h/db", "postgresql+asyncpg://one@h/db?port=",
+    "postgresql+asyncpg://one@h:0/db"])
+@pytest.mark.parametrize("port", [None, "5433"])
+async def test_a_database_without_a_fixed_place_has_no_folder(layout, monkeypatch, address, port):
+    """PostgreSQL then takes the name of the user, or what the environment says. So two could have the same place."""
+    monkeypatch.delenv("PGPORT", raising=False)
+    if port:
+        monkeypatch.setenv("PGPORT", port)
     assert folder_of(layout, address) is None and not images.images_available(address)
 
 
@@ -338,7 +344,13 @@ async def test_the_layout_of_the_installation_is_read_or_the_folder_is_not_known
     ("delivered", {"days": 6.99}, True),
     ("delivered before", {"days": 7}, False),
     ("maybe arrived", {"state": "may_not_have_arrived", "days": 6}, True),
+    ("answered", {"state": "answered", "days": 6}, True),
     ("answered now", {"state": "answered", "days": 7, "state_changed_at": NOW}, False),
+    ("taken back", {"state": "failed", "state_reason": "deleted", "days": 0}, False),
+    ("changed", {"state": "failed", "state_reason": "edited", "days": 0}, False),
+    ("failed", {"state": "failed", "state_reason": "link_lost", "days": 0}, False),
+    ("expired", {"state": "expired", "days": 0}, False),
+    ("not from the owner", {"days": 0, "direction": "out"}, False),
     ("link removed", {"days": 1, "link_id": 3}, False),
 ])
 async def test_a_file_stays_while_its_row_needs_it(layout, sessions, name, columns, stays):
