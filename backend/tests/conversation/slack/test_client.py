@@ -41,7 +41,13 @@ async def test_rate_limit_uses_retry_after(slack, answer, result):
     assert await slack.client().post_message("D1", "text", part_key="7:1") == result
 
 
+# With status 200, and with an error that would be a clear "no" after ``ok: false``.
+NO_YES_AND_NO_NO = [
+    {"error": "missing_scope"}, *({"ok": ok, "error": "missing_scope"} for ok in (None, 0, 1, "false", [])), {}]
+
+
 @pytest.mark.parametrize("answer, result", [
+    *((answer, Unclear()) for answer in NO_YES_AND_NO_NO), ({"ok": False}, Refused("slack_error")),
     ({"ok": False, "error": "channel_not_found"}, Refused("channel_not_found")),
     ({"ok": False, "error": "words of <somebody>"}, Refused("slack_error")),
     ({"ok": False, "error": "fatal_error"}, Unclear()),
@@ -50,7 +56,7 @@ async def test_rate_limit_uses_retry_after(slack, answer, result):
     ((503, "", {"ok": False, "error": "channel_not_found"}), Unclear()),
     ({"ok": True}, Unclear()),
     ((302, "Location: http://127.0.0.1:1/\r\n", ""), Unclear()),
-], ids=["known", "unknown", "partly", "too-many", "unavailable", "server", "no-ts", "redirect"])
+])
 async def test_other_answers_to_a_post(slack, answer, result):
     slack.answers["chat.postMessage"] = answer
     assert await slack.client().post_message("D1", "text", part_key="7:1") == result
