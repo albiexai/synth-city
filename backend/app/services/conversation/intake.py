@@ -157,15 +157,15 @@ async def _store(
 
 
 async def _refusal(db: AsyncSession, link: ConversationLink, event: InboundEvent, now: datetime) -> str | None:
-    with_images = IMAGES_ON and event.content_kind == "image" and bool(event.images)
+    with_images = IMAGES_ON and event.content_kind == "file" and bool(event.images)
     if not with_images and (event.content_kind != "text" or not (event.text or "").strip()):
         return "not_text"
     if event.forwarded:
         return "forwarded"
     if with_images and not images_available(db.get_bind().engine.url):
-        return "images_unavailable"
+        return "files_unavailable"
     if with_images and len(event.images) > limits.IMAGES_PER_MESSAGE:
-        return "too_many_images"
+        return "too_many_files"
     if len(event.text or "") > limits.MESSAGE_MAX_CHARS:
         return "too_long"
     table = ConversationMessage
@@ -181,7 +181,7 @@ async def _refusal(db: AsyncSession, link: ConversationLink, event: InboundEvent
         return "queue_full"
     if with_images and (await images_in_a_day(db, link.actor_id, now) + len(event.images)
                         > limits.IMAGES_PER_SUPERVISOR_PER_DAY):
-        return "too_many_images_today"
+        return "too_many_files_today"
     return None
 
 

@@ -18,9 +18,9 @@ from mcp_shim import agent_mail_server as shim
 pytestmark = pytest.mark.invariant
 
 KEY, SECRET = "synthetic-key", "synthetic-secret"
-UNREADABLE, TOO_LARGE = "conversation_image_unreadable", "conversation_images_too_large"
+UNREADABLE, TOO_LARGE = "conversation_file_unreadable", "conversation_files_too_large"
 STATE = {"reply_reference": "ABCDEF", "state": "queued", "parts_sent": 0, "parts_total": 2, "failure": None}
-AGAIN = "Repeat this call with the same idempotency_key, text and images. It never sends twice."
+AGAIN = "Repeat this call with the same idempotency_key, text and files. It never sends twice."
 UNKNOWN = {"ok": False, "error": {"code": "synth_city_unreachable"}, "outcome": "unknown", "suggestion": AGAIN}
 
 
@@ -59,7 +59,7 @@ def picture(tmp_path):
 
 
 def reply(*images, kind="unprompted", **fields):
-    return shim.synth_city_reply_to_owner("Dóne.", kind, KEY, images=list(images), **fields)
+    return shim.synth_city_reply_to_owner("Dóne.", kind, KEY, files=list(images), **fields)
 
 
 def test_text_and_images_go_in_one_request(calls, picture, tmp_path):
@@ -72,9 +72,9 @@ def test_text_and_images_go_in_one_request(calls, picture, tmp_path):
     [sent] = calls
     assert sent["data"]["reply"].isascii() and json.loads(sent["data"]["reply"]) == {
         "body": "Dóne.", "kind": "final", "idempotency_key": KEY, "reference": "K7M2QX", "action": None, "target": None,
-        "images": 2}
+        "files": 2}
     assert [(field, name, content) for field, (name, content, _) in sent["files"]] == [
-        ("image", "image-1", b"one"), ("image", "image-2", b"two")]
+        ("file", "file-1", b"one"), ("file", "file-2", b"two")]
     assert sent["limits"] == (90, 90, 90) and SECRET not in repr(sent)
     assert shim.REPLY_IMAGES_MAX_BYTES == limits.REPLY_IMAGES_MAX_BYTES
     assert shim.IMAGES_PER_REPLY == limits.IMAGES_PER_MESSAGE
@@ -85,7 +85,7 @@ def test_a_reply_without_images_is_the_one_of_before(calls, monkeypatch, images)
     sent = []
     monkeypatch.setattr(shim.httpx, "request", lambda method, url, **options: sent.append(options) or httpx.Response(
         200, json=STATE, request=httpx.Request(method, url)))
-    assert shim.synth_city_reply_to_owner("Done.", "unprompted", KEY, images=images)["ok"]
+    assert shim.synth_city_reply_to_owner("Done.", "unprompted", KEY, files=images)["ok"]
     assert sent[0]["json"] == {"body": "Done.", "kind": "unprompted", "idempotency_key": KEY, "reference": None,
                                "action": None, "target": None}
     assert sent[0]["timeout"] == shim.DECK_HTTP_TIMEOUT and calls == []
@@ -162,7 +162,7 @@ def test_nothing_is_opened_for_a_call_that_is_refused(calls, picture, monkeypatc
     monkeypatch.setattr(shim, "_SUPERVISOR_SESSION", None)
     refused.append(reply(picture))
     assert [answer["error"] for answer in refused] == [
-        {"code": "conversation_images_not_allowed"}, {"code": "conversation_request_invalid"},
+        {"code": "conversation_files_not_allowed"}, {"code": "conversation_request_invalid"},
         {"code": "supervisor_session_required"}]
     assert calls == []
 
@@ -185,15 +185,15 @@ def test_after_an_unknown_result_the_same_call_is_the_repeat(calls, picture, mon
 
 
 @pytest.mark.parametrize("answer, error, more", [
-    ((503, "conversation_images_busy"), {"code": "conversation_images_busy", "status_code": 503}, {"suggestion": AGAIN}),
+    ((503, "conversation_files_busy"), {"code": "conversation_files_busy", "status_code": 503}, {"suggestion": AGAIN}),
     ((409, "conversation_key_reused"), {"code": "conversation_key_reused", "status_code": 409}, {}),
-    ((429, {"code": "conversation_images_limit", "retry_after_seconds": 90}),
-     {"code": "conversation_images_limit", "status_code": 429, "retry_after_seconds": 90}, {}),
+    ((429, {"code": "conversation_files_limit", "retry_after_seconds": 90}),
+     {"code": "conversation_files_limit", "status_code": 429, "retry_after_seconds": 90}, {}),
     ((403, "supervisor_pane_not_bound"), {"code": "supervisor_pane_not_bound", "status_code": 403}, {}),
     ((400, f"{SECRET} in /a/path"), {"code": "synth_city_http_error", "status_code": 400}, {}),
     ((400, SECRET.replace("-", "_")), {"code": "synth_city_http_error", "status_code": 400}, {}),
     ((422, [{"input": SECRET}]), {"code": "synth_city_http_error", "status_code": 422}, {}),
-    ((500, ["conversation_images_busy"]), {"code": "synth_city_http_error", "status_code": 500},
+    ((500, ["conversation_files_busy"]), {"code": "synth_city_http_error", "status_code": 500},
      {"outcome": "unknown", "suggestion": AGAIN}),
     ((502, SECRET.encode()), {"code": "synth_city_http_error", "status_code": 502},
      {"outcome": "unknown", "suggestion": AGAIN}),
@@ -216,7 +216,7 @@ def factory(monkeypatch):
         while more:
             message = await receive()
             seen.got, more = seen.got + len(message.get("body", b"")), message.get("more_body")
-        body = json.dumps(STATE if seen.read else {"detail": "conversation_images_off"}).encode()
+        body = json.dumps(STATE if seen.read else {"detail": "conversation_files_off"}).encode()
         await send({"type": "http.response.start", "status": 200 if seen.read else 409,
                     "headers": [(b"content-length", str(len(body)).encode())]})
         await send({"type": "http.response.body", "body": body})
@@ -249,7 +249,7 @@ def test_a_refusal_during_the_upload_is_no_unknown_result(factory, picture):
     with open(picture, "wb") as file:
         file.write(b"x" * 8 * 1024 * 1024)
     factory.read = False
-    assert reply(picture) == {"ok": False, "error": {"code": "conversation_images_off", "status_code": 409}}
+    assert reply(picture) == {"ok": False, "error": {"code": "conversation_files_off", "status_code": 409}}
 
 
 def test_the_whole_call_has_one_limit(factory, picture, monkeypatch):

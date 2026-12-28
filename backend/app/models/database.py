@@ -1371,7 +1371,7 @@ class ConversationMessage(Base):
     speaker: Mapped[str] = mapped_column(String)  # owner, supervisor, factory
     # in: text, link_code; out: progress, final, confirmation_request, unprompted, notice
     kind: Mapped[str] = mapped_column(String)
-    content_kind: Mapped[str] = mapped_column(String, default="text")  # text, image, voice, other
+    content_kind: Mapped[str] = mapped_column(String, default="text")  # text, file, voice, other
     entry_method: Mapped[str] = mapped_column(String, default="unknown")  # typed, voice, unknown
     channel: Mapped[str] = mapped_column(String)
     account_key: Mapped[str] = mapped_column(String)
@@ -1426,7 +1426,7 @@ class ConversationPart(Base):
 
 
 class ConversationImage(Base):
-    """One image of a message. The file is in its ``image_folder``, and its row goes with the message or the part.
+    """One image or file of a message. It is in its ``image_folder``, and its row goes with the message or the part.
 
     Never a file name, an address or a token of the chat service.
     """

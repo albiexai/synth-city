@@ -66,14 +66,14 @@ You see a state through its notice and through the Supervisor's answer. All noti
 | The Supervisor runs outside the factory | Chat cannot reach it |
 | This message was sent before this chat was linked to its present Supervisor. Nothing was delivered. Send it again if it is for this Supervisor. | Send it again if it is for the Supervisor that the chat is linked to now |
 | Only typed text and images work | Send text, or PNG, JPEG, GIF or WebP images. Other files, voice messages, reactions and forwarded messages are not delivered |
-| Your message has more than 5 images | Send it again with fewer |
-| The limit of images in 24 hours is reached | Send the message without images, or later |
-| An image could not be loaded | Send the message again |
-| An image is too large | Send it again with a smaller one |
+| Your message has more than 5 files | Send it again with fewer |
+| The limit of files in 24 hours is reached | Send the message without files, or later |
+| A file could not be loaded | Send the message again |
+| A file is too large | Send it again with a smaller one |
 | The Slack app may not read files, or may not send files | [Add the permissions](/guide/connect-slack#if-your-app-is-from-before-images) |
-| This factory cannot take images | Its database has no fixed place: it is in memory, or its PostgreSQL address has no host, port or name. Send text |
-| An image of this answer could not be sent | Ask the Supervisor to send it again |
-| An image of this answer may not have arrived | Look in the chat before you ask for it again |
+| This factory cannot take files | Its database has no fixed place: it is in memory, or its PostgreSQL address has no host, port or name. Send text |
+| A file of this answer could not be sent | Ask the Supervisor to send it again |
+| A file of this answer may not have arrived | Look in the chat before you ask for it again |
 | Too long, too many waiting, or too fast | Send it later or shorter. The limits are 4,000 characters, 20 waiting messages, 10 messages a minute and 60 an hour |
 | That was a link code | It was not sent to the Supervisor. Make a new code if you still need one |
 | Its harness does not support chat | Use Claude Code or Codex CLI |

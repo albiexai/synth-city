@@ -86,7 +86,7 @@ def _check_form(reply: Reply) -> str | None:
     if reply.kind == "unprompted" and reply.reference is not None:
         return "conversation_reference_not_allowed"
     if asks and reply.images:
-        return "conversation_images_not_allowed"
+        return "conversation_files_not_allowed"
     body = _clean(reply.body)
     if not body.strip():
         return "conversation_body_empty"
@@ -120,7 +120,7 @@ async def reply_state(db: AsyncSession, caller: SupervisorCaller, key: str) -> R
     if not _KEY.fullmatch(key):
         raise ReplyRefused("conversation_key_invalid")
     if (earlier := await _earlier(db, caller, key)) is None:
-        raise ReplyRefused("conversation_image_unreadable")
+        raise ReplyRefused("conversation_file_unreadable")
     return await _state(db, earlier)
 
 
@@ -185,7 +185,7 @@ async def send_reply(db: AsyncSession, caller: SupervisorCaller, reply: Reply, *
         await _check_limit(db, caller.actor_id, now)
     if reply.images and (await images_in_a_day(db, caller.actor_id, now) + len(reply.images)
                          > limits.IMAGES_PER_SUPERVISOR_PER_DAY):
-        raise ReplyRefused("conversation_images_limit")
+        raise ReplyRefused("conversation_files_limit")
 
     link = await db.get_one(ConversationLink, link_id)
     stored = {"body": _clean(reply.body), "in_reply_to": message, "now": now,

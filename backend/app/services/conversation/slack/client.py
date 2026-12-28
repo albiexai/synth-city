@@ -225,9 +225,9 @@ class SlackClient:
         if user != owner:
             raise SlackError("file_of_another_user")
         if not size:
-            raise SlackError("image_empty")
+            raise SlackError("file_empty")
         if size > settings.bridge_attachment_max_bytes:
-            raise SlackError("image_too_large")
+            raise SlackError("file_too_large")
         if not isinstance(address, str) or not address.startswith(_FILES):
             raise SlackError("foreign_file_address")
         return SlackFile(file_id, size, address)
@@ -259,7 +259,7 @@ class SlackClient:
             while (piece := await wait(anext(arriving, None))) is not None:
                 seen += len(piece)
                 if seen > settings.bridge_attachment_max_bytes:
-                    raise SlackError("image_too_large")
+                    raise SlackError("file_too_large")
                 yield piece
             if seen != file.size:
                 raise SlackError("no_clear_answer")

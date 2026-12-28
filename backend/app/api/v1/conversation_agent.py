@@ -38,11 +38,11 @@ _STATUS = {
     "conversation_reference_required": 422, "conversation_reference_not_allowed": 422,
     "conversation_body_empty": 422, "conversation_body_too_long": 422, "conversation_key_invalid": 422,
     "conversation_action_invalid": 422, "conversation_target_invalid": 422,
-    "conversation_unprompted_limit": 429, "conversation_images_limit": 429,
-    "conversation_image_unreadable": 404,
-    "conversation_image_empty": 422, "conversation_image_too_large": 422, "conversation_image_wrong_type": 422,
-    "conversation_images_not_allowed": 422, "conversation_images_too_large": 413,
-    "conversation_images_busy": 503, "conversation_image_storage_failed": 503,
+    "conversation_unprompted_limit": 429, "conversation_files_limit": 429,
+    "conversation_file_unreadable": 404,
+    "conversation_file_empty": 422, "conversation_file_too_large": 422, "conversation_file_wrong_type": 422,
+    "conversation_files_not_allowed": 422, "conversation_files_too_large": 413,
+    "conversation_files_busy": 503, "conversation_file_storage_failed": 503,
 }  # every other ReplyRefused or ClaimRefused is a 409
 
 
@@ -93,14 +93,14 @@ async def _turn(db: AsyncSession) -> AsyncIterator[asyncio.Timeout]:
         async with asyncio.timeout(limits.REPLY_IMAGES_TIME.total_seconds()) as limit, _one_at_a_time:
             yield limit
     except TimeoutError:
-        raise ReplyRefused("conversation_images_busy") from None
+        raise ReplyRefused("conversation_files_busy") from None
 
 
 def _no_disk(error: OSError) -> ReplyRefused:
     # Never its text: it can hold a path.
     logger.warning("The temporary files of an upload cannot be used: %s",
                    errno.errorcode.get(error.errno, type(error).__name__))
-    return ReplyRefused("conversation_image_storage_failed")
+    return ReplyRefused("conversation_file_storage_failed")
 
 
 def _close_all(files: Iterable[IO[bytes]]) -> None:
@@ -117,7 +117,7 @@ async def _form(request: Request) -> AsyncIterator[tuple[Reply, list[UploadFile]
         async for chunk in request.stream():
             size += len(chunk)
             if size > limits.REPLY_IMAGES_MAX_BYTES + _REPLY_MAX_BYTES + _FORM_FRAME_BYTES:
-                raise ReplyRefused("conversation_images_too_large")
+                raise ReplyRefused("conversation_files_too_large")
             yield chunk
 
     parser = MultiPartParser(request.headers, body(), max_files=limits.IMAGES_PER_MESSAGE, max_fields=1,
@@ -129,17 +129,17 @@ async def _form(request: Request) -> AsyncIterator[tuple[Reply, list[UploadFile]
             raise _invalid() from None
         except OSError as error:
             raise _no_disk(error) from None
-        text, uploads = form.get("reply"), form.getlist("image")
+        text, uploads = form.get("reply"), form.getlist("file")
         # The parser reads text that is no UTF-8 as something else. JSON can write every character in ASCII.
         if not isinstance(text, str) or not text.isascii() or len(form.multi_items()) != 1 + len(uploads):
             raise _invalid()
-        fields = quiet_fields(text, _REPLY_FIELDS | {"images": int})
+        fields = quiet_fields(text, _REPLY_FIELDS | {"files": int})
         # A body that ends too early has fewer images, and the parser does not tell.
-        number = fields.pop("images")
+        number = fields.pop("files")
         if not uploads or type(number) is not int or number != len(uploads):  # ``True`` is an int and equals 1
             raise _invalid()
         if sum(upload.size for upload in uploads) > limits.REPLY_IMAGES_MAX_BYTES:
-            raise ReplyRefused("conversation_images_too_large")
+            raise ReplyRefused("conversation_files_too_large")
         yield _reply(fields), uploads
     finally:
         # The parser stops at the first close that fails. Only this private list of it has every file, also after an
@@ -158,10 +158,10 @@ async def _pieces(upload: UploadFile) -> AsyncIterator[bytes]:
 async def _reply_with_images(request: Request, db: AsyncSession, caller: SupervisorCaller) -> ReplyState:
     """Store the images first and then the reply, which checks everything again under the policy lock."""
     if not replies.IMAGES_ON:
-        raise ReplyRefused("conversation_images_off")
+        raise ReplyRefused("conversation_files_off")
     address = db.get_bind().engine.url  # of the database that gets the rows, and not a setting
     if not images.images_available(address):
-        raise ReplyRefused("conversation_images_unavailable")
+        raise ReplyRefused("conversation_files_unavailable")
     async with _turn(db) as limit, _form(request) as (reply, uploads):
         folder, stored, keep = None, [], False
         try:
@@ -177,7 +177,7 @@ async def _reply_with_images(request: Request, db: AsyncSession, caller: Supervi
         except images.ImageRefused as refusal:
             raise ReplyRefused(f"conversation_{refusal.code}") from None
         except images.ImageStorageFailed:
-            raise ReplyRefused("conversation_image_storage_failed") from None
+            raise ReplyRefused("conversation_file_storage_failed") from None
         finally:
             if stored and not keep:
                 try:
@@ -190,7 +190,7 @@ async def _reply_with_images(request: Request, db: AsyncSession, caller: Supervi
 async def reply_to_owner(caller: ReplyingSupervisor, request: Request, db: Database) -> ReplyState:
     """Send a reply once, or read the state of the reply that the same key sent before.
 
-    With images it is a form: ``reply`` has the JSON with the number of the images, and each ``image`` one file. A JSON
+    With images it is a form: ``reply`` has the JSON with their number in ``files``, and each ``file`` is one. A JSON
     with only the key asks for the state.
     """
     try:
