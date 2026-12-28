@@ -96,11 +96,11 @@ def _meaning(error: SlackError) -> Retry | Unclear | Refused:
 
 
 def _is_shared(file: object, file_id: str, channel: str) -> bool:
-    """Whether Slack shows this file in this private chat. ``ims`` alone is no proof."""
+    """Whether Slack shows this file in this private chat: a share with the id of its message. ``ims`` is no proof."""
     shares = file.get("shares") if isinstance(file, dict) and file.get("id") == file_id else None
     private = shares.get("private") if isinstance(shares, dict) else None
     places = private.get(channel) if isinstance(private, dict) else None
-    return isinstance(places, list) and bool(places)
+    return isinstance(places, list) and any(isinstance(place, dict) and _time_of(place.get("ts")) for place in places)
 
 
 def _is_slack_address(address: object) -> bool:
