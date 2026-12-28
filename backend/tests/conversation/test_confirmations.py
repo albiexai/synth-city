@@ -35,12 +35,18 @@ def connection(monkeypatch):
 async def ask(db, link_id=1, *, sent=(ASKED,), now=NOW, **columns) -> ConversationMessage:
     """Send a request. Its parts arrive at these times."""
     message = await create_request(db, await db.get_one(ConversationLink, link_id), **{**ASK, **columns}, now=now)
+    await arrive(db, message, *sent, now=now)
+    return message
+
+
+async def arrive(db, message, *sent, now=NOW) -> list[str]:
+    """The channel accepts the parts at these times. Returns their ids there."""
     parts = (await db.scalars(select(ConversationPart.id).where(
         ConversationPart.message_id == message.id).order_by(ConversationPart.part_no))).all()
     for part, seconds in zip(parts, sent, strict=True):
         await db.execute(update(ConversationPart).where(ConversationPart.id == part).values(state="sending"))
         assert await sender.record_sent(db, part, channels.Sent(f"part-{part}", at(seconds)), now=now)
-    return message
+    return [f"part-{part}" for part in parts]
 
 
 async def say(db, seconds: float = 60, body: str | None = "yes", link_id=1, **columns) -> ConversationMessage:
@@ -162,6 +168,41 @@ async def test_yes_after_a_later_reply(sessions):
         request = await ask(db)
         await enqueue(db, await db.get_one(ConversationLink, 1), kind="progress", body="more", now=NOW)
         await check(db, request, await say(db), "later_reply")
+
+
+@pytest.mark.parametrize("parent", ["reply", "notice", "own message", "older request", "other chat", "unknown", ""])
+async def test_yes_in_the_thread_of_another_message(sessions, parent):
+    """Everything else is right. Outside the thread, the same "yes" counts."""
+    async with sessions.begin() as db:
+        chat = await db.get_one(ConversationLink, 1)
+        own = await say(db, 1, "words", external_message_id="own")
+        await notify(db, own, "rate", now=NOW)
+        notice = await db.scalar(select(ConversationMessage).where(ConversationMessage.kind == "notice"))
+        found = {"own message": "own", "reply": (await arrive(db, await enqueue(
+            db, chat, kind="final", body="A question.", now=NOW), 2))[0], "notice": (await arrive(db, notice, 3))[0]}
+        for name, number in (("older request", 1), ("other chat", 2)):
+            asked = await ask(db, number, sent=(4,))
+            found[name] = await db.scalar(select(ConversationPart.external_message_id).where(
+                ConversationPart.message_id == asked.id))
+        request = await ask(db)
+        yes = await say(db, thread_id=found.get(parent, parent))
+        await check(db, request, yes, "other_thread")
+        yes.thread_id = None
+        await db.flush()
+        await check(db, request, yes)
+
+
+@pytest.mark.parametrize("number", [0, 1])
+async def test_yes_in_the_thread_of_the_request(sessions, number):
+    """Each part of the request is right, when it was sent."""
+    async with sessions.begin() as db:
+        request = await ask(db, body="synthetic words\n" * 400, sent=(1, ASKED))
+        part = (await db.scalars(select(ConversationPart).order_by(ConversationPart.part_no))).all()[number]
+        yes = await say(db, thread_id=part.external_message_id)
+        await check(db, request, yes)
+        part.state = "failed"
+        await db.flush()
+        await check(db, request, yes, "other_thread")
 
 
 async def test_factory_notice_does_not_cancel(sessions):

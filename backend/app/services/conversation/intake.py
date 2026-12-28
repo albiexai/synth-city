@@ -40,6 +40,7 @@ class InboundEvent:
     text: str | None = field(repr=False)  # of an edit: the new text, when the channel gives it
     forwarded: bool = False
     edited: bool = False
+    thread_id: str | None = None  # the first message of the thread that it was written in; None outside a thread
 
 
 @asynccontextmanager
@@ -69,6 +70,13 @@ def _chat(event: InboundEvent) -> dict[str, str]:
 async def _known(db: AsyncSession, event: InboundEvent) -> ConversationMessage | None:
     return await db.scalar(select(ConversationMessage).filter_by(
         **_chat(event), external_message_id=event.external_message_id).execution_options(populate_existing=True))
+
+
+async def _redeem(db: AsyncSession, event: InboundEvent, now: datetime) -> ConversationLink | None:
+    """The place of a code does not matter: a thread is no reason against it."""
+    values = asdict(event)
+    del values["thread_id"]
+    return await redeem_code(db, **values, now=now)
 
 
 def _original_never_came(message: ConversationMessage) -> bool:
@@ -116,7 +124,7 @@ async def _store(
         body=event.text if state == "waiting" else None, content_kind=event.content_kind,
         entry_method=event.entry_method, external_message_id=event.external_message_id, sent_at=event.sent_at,
         received_at=now, expires_at=event.sent_at + limits.MESSAGE_EXPIRY, forwarded=event.forwarded,
-        edited=event.edited)
+        edited=event.edited, thread_id=event.thread_id)
     await _cancel_passed_requests(db, link, event.sent_at, now)
     return message
 
@@ -145,11 +153,11 @@ async def _receive(db: AsyncSession, event: InboundEvent, now: datetime) -> tupl
     if known is not None:
         if _original_never_came(known) and is_code_text(event.text or ""):
             # As for an edit: the code never links and counts no attempt, but it can be cancelled.
-            await redeem_code(db, **asdict(replace(event, edited=True)), now=now)
+            await _redeem(db, replace(event, edited=True), now)
         return "repeated", None
     link = await _link_of_sender(db, event)
     if is_code_text(event.text or ""):
-        if await redeem_code(db, **asdict(event), now=now) is not None:
+        if await _redeem(db, event, now) is not None:
             return "linked", None
         if not await _works(db, link):
             return "ignored", None
@@ -193,7 +201,7 @@ async def _change(db: AsyncSession, event: InboundEvent, change: Change, now: da
         await db.execute(update(ConversationMessage).where(ConversationMessage.id == message.id).values(
             cancel_requested_at=now, cancel_reason=change))
     if event.edited and is_code_text(event.text or ""):
-        await redeem_code(db, **asdict(event), now=now)  # an edited code never links, but it can be cancelled
+        await _redeem(db, event, now)  # an edited code never links, but it can be cancelled
         if await _works(db, link):
             # The message can belong to an older link of this chat. Nothing is sent on that one.
             await notify(db, message, "code_not_sent", link=link, now=now)
