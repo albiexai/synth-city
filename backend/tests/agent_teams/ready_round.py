@@ -45,11 +45,15 @@ class _Round:
         return getattr(self._client, name)
 
 
-async def dispatch_ready(db, scope, slots, *, labels=None, details=None, client=None, **options):
-    """``labels``: of each issue, beside the ready label. ``details``: other fields. Both by issue number."""
+async def dispatch_ready(db, scope, slots, *, labels=None, details=None, client=None, read_at=None, **options):
+    """``labels``: of each issue, beside the ready label. ``details``: other fields. Both by issue number.
+
+    Rounds that run at the same time need the same ``read_at``. A round does not see an item with an older time.
+    """
     pending = (await db.execute(select(GithubWorkItem.issue_number, GithubWorkItem.github_updated_at).where(
         GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status == "pending"))).all()
-    repository, now = f"{scope.repo_owner}/{scope.repo_name}", datetime.utcnow() - timedelta(minutes=1)
+    repository = f"{scope.repo_owner}/{scope.repo_name}"
+    now = read_at or datetime.utcnow() - timedelta(minutes=1)
     issues = {number: {
         "number": number, "title": f"Issue {number}", "state": "open", "milestone": None,
         "html_url": f"https://github.com/{repository}/issues/{number}",
