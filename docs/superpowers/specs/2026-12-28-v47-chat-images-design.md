@@ -80,7 +80,7 @@ The rule about words inside an image (a screenshot can show any web page) is in 
 
 **The address for the bytes** comes from Slack and must be `https://files.slack.com` without a port or a user name (measured). It gets no bot token, and no redirect is followed.
 
-**When an image failed,** the owner gets one notice for the reply, if its text arrived and the link still exists: "An image of this answer could not be sent", with the missing permission when that is the reason, or "An image of this answer may not have arrived" for `send_unclear`. The Supervisor reads the same in the state of the reply.
+**When an image failed,** the owner gets one notice for the reply, if its text arrived and the link still exists: "An image of this answer could not be sent", with the missing permission when that is the reason, or "An image of this answer may not have arrived. Any images after it were not sent." for `send_unclear`. The notice is stored together with the failure of the reply, so it comes once, also after a restart. When the notice cannot be stored, the failure is stored without it, so the messages after it do not wait. The Supervisor reads the fixed code of the failure in the state of the reply.
 
 **Where it can go:** only to the linked private chat, as with text. The tool has no destination. The check of the type prevents mistakes, not a Supervisor with bad intent: it can already send text there.
 

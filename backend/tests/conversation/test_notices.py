@@ -124,6 +124,7 @@ async def test_notice_has_no_message_text(sessions):
     ("queue_full", None, "20 messages already wait"),
     ("rate", None, "10 messages a minute and 60 an hour"),
     ("confirmation_expired", None, "in 30 minutes"),
+    ("reply_image_permission_missing", None, "the permission files:write"),
 ])
 async def test_notice_names_the_time_and_the_numbers(sessions, reason, detail, words):
     message = await receive(sessions)
