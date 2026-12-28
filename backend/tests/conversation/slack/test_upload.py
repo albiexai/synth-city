@@ -50,6 +50,7 @@ def seen(**shares) -> dict:
     return {"ok": True, "file": {"id": "F1", "ims": ["D1"], "shares": shares}}
 
 
+BROKEN = [None, False, "1766577600.000200", {}, {"ts": None}, {"ts": 1766577600.0002}, {"ts": "words"}]  # no share
 SHARED = seen(private={"D1": [{"ts": "1766577600.000200"}]})
 
 
@@ -202,8 +203,9 @@ def short(monkeypatch):
     seen(private={"D2": [{"ts": "1766577600.000200"}]}), seen(public={"D1": [{"ts": "1766577600.000200"}]}),
     {"ok": True, "file": SHARED["file"] | {"id": "F2"}}, {"ok": True, "file": SHARED["file"] | {"shares": "D1"}},
     {"ok": True, "file": None}, {"ok": True}, "no object",
+    *(seen(private={"D1": [entry]}) for entry in BROKEN),
 ], ids=["no share", "no chat", "empty", "nothing", "a list", "another chat", "public", "another file", "no shares",
-        "no file", "no answer", "no object"])
+        "no file", "no answer", "no object", *(f"entry {entry}" for entry in BROKEN)])
 async def test_only_this_file_in_this_chat_is_proof(slack, short, monkeypatch, answer):
     slack.answers["files.info"] = answer
     assert await slack.client().find_file("D1", "F1") is None
@@ -215,10 +217,11 @@ async def test_only_this_file_in_this_chat_is_proof(slack, short, monkeypatch, a
 
 async def test_the_search_goes_on_after_not_found(slack, monkeypatch):
     monkeypatch.setattr(slack_client, "SEEN_PAUSE", timedelta(seconds=0.01))
-    before = [GONE, {"ok": False, "error": "file_not_found"}, (503, "", {}), "no object", seen(), GONE]
-    slack.answers["files.info"] = [*before, SHARED]
+    before = [GONE, {"ok": False, "error": "file_not_found"}, (503, "", {}), "no object", seen(),
+              seen(private={"D1": BROKEN}), GONE]
+    slack.answers["files.info"] = [*before, seen(private={"D1": [*BROKEN, {"ts": "1766577600.000200"}]})]
     assert is_now(await slack.client().find_file("D1", "F1"))
-    assert [method for method, *_ in slack.calls] == ["files.info"] * 7  # it only looks
+    assert [method for method, *_ in slack.calls] == ["files.info"] * 8  # it only looks
 
 
 @pytest.mark.parametrize("answer", [GONE, None], ids=["not found", "hangs"])
