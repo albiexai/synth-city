@@ -54,6 +54,12 @@ _TEXTS = {
     "edited": _CANCELLED.format(did="changed"),
     "deleted": _CANCELLED.format(did="deleted"),
     "not_text": "Only typed text works in this version. Nothing was delivered.",
+    "too_many_images": (
+        f"Your message has more than {limits.IMAGES_PER_MESSAGE} images, so nothing of it was delivered. "
+        "Send it again with fewer."),
+    "too_many_images_today": (
+        f"Your Supervisor and you can send {limits.IMAGES_PER_SUPERVISOR_PER_DAY} images in 24 hours together, "
+        "so your message was not delivered. Send it without images, or later."),
     "too_long": (
         f"Your message is longer than {limits.MESSAGE_MAX_CHARS:,} characters, so it was not delivered. "
         "Send a shorter one."),
