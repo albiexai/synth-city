@@ -26,6 +26,7 @@ from app.services.conversation.claims import expire_unclaimed
 from app.services.conversation.confirmations import evaluate
 from app.services.conversation.header import confirmed, not_confirmed, render
 from app.services.conversation.limits import ABANDONED_SWEEP_INTERVAL, DELIVERY_CLEAN_UP, WORKER_TICK
+from app.services.conversation.loader import ImageLoader
 from app.services.conversation.notices import notify
 from app.services.conversation.outbound import lock_transaction
 from app.services.conversation.sender import ConversationSender
@@ -393,18 +394,20 @@ async def _cancel(tasks: Collection[asyncio.Task]) -> None:
 async def conversation_lifespan(
     session_factory: async_sessionmaker[AsyncSession], adapters: Mapping[str, ChannelAdapter],
 ) -> AsyncIterator[None]:
-    """Recover, then start the sweep, the worker and the sender. The caller starts the channels after that."""
+    """Recover, then start the sweep, the worker, the sender and the loader. The caller starts the channels after that."""
     worker, sender = ConversationWorker(session_factory), ConversationSender(session_factory, adapters)
+    loader = ImageLoader(session_factory, adapters)
     for recover in (worker.recover, sender.recover):
         try:
             await recover()
         except Exception as error:  # Chat must not stop the controller. The sweep and the sender look again.
             logger.error("Chat was not recovered after the start (%s)", type(error).__name__)
-    signals.register(worker=worker.wake, sender=sender.wake)
+    signals.register(worker=worker.wake, sender=sender.wake, loader=loader.wake)
     working, sending = asyncio.create_task(worker.run()), asyncio.create_task(sender.run())
+    loading = asyncio.create_task(loader.run())
     try:
         yield
     finally:
         signals.unregister()
         await worker.stop(working)
-        await _cancel({sending})
+        await _cancel({sending, loading})

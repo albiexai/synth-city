@@ -63,6 +63,14 @@ _TEXTS = {
     "too_many_images_today": (
         f"Your Supervisor and you can send {limits.IMAGES_PER_SUPERVISOR_PER_DAY} images in 24 hours together, "
         "so your message was not delivered. Send it without images, or later."),
+    "image_not_loaded": (
+        "An image of your message could not be loaded, so nothing of the message was delivered. Send it again."),
+    "image_too_large": (
+        "An image of your message is too large, so nothing of the message was delivered. "
+        "Send it again with a smaller one."),
+    "image_permission_missing": (
+        "The Slack app may not read files, so your message was not delivered. Install the app again with the "
+        "permission files:read. Text works as before."),
     "too_long": (
         f"Your message is longer than {limits.MESSAGE_MAX_CHARS:,} characters, so it was not delivered. "
         "Send a shorter one."),

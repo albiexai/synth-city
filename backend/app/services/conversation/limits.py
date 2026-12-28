@@ -9,6 +9,9 @@ MESSAGES_PER_LINK_PER_HOUR = 60
 MESSAGE_EXPIRY = timedelta(minutes=20)  # from the time it was sent
 IMAGES_PER_MESSAGE = 5
 IMAGES_PER_SUPERVISOR_PER_DAY = 100  # in the last 24 hours, both directions together
+IMAGE_LOADS_AT_ONCE = 3  # for the whole factory
+IMAGE_LOAD_LIMIT = timedelta(seconds=60)  # one try, with the time for the disk
+IMAGE_LOOK_INTERVAL = timedelta(seconds=15)  # for a wake that was lost
 CLOCK_AHEAD_ACCEPTED = timedelta(minutes=2)  # beyond it, the received time is used
 
 # Delivery to the terminal
