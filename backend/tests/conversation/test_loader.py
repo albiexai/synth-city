@@ -26,7 +26,10 @@ READY = ("waiting", None, ["ready"])
 
 
 class Channel:
-    """It gives every image, except where ``answers`` has something for the next load. ``during`` is a step in it."""
+    """It gives every image, except where ``answers`` has something for the next load. Bytes are another file.
+
+    ``during`` is a step in it.
+    """
 
     def __init__(self, world):
         self.world, self.proved_from, self.answers, self.during = world, NOW, [], {}
@@ -46,6 +49,8 @@ class Channel:
             if step := self.during.get(file_id):
                 await step()
             answer = self.answers.pop(0) if self.answers else None
+            if isinstance(answer, bytes):
+                return await write(pieces(answer, 4096))
             if answer in (None, "after the file"):
                 await write(pieces(PNG, 4096))
             if answer == "after the file":
@@ -275,11 +280,13 @@ async def test_the_limit_includes_the_disk(world, monkeypatch):
 @pytest.mark.parametrize("answer, reason, notice", [
     (Refused("file_refused"), "image_not_loaded", "An image of your message could not be loaded"),
     (images.ImageRefused("image_wrong_type"), "image_not_loaded", "An image of your message could not be loaded"),
+    (b"%PDF-1.7\nsynthetic", "image_not_loaded", "An image of your message could not be loaded"),
+    (b"A synthetic report", "image_not_loaded", "An image of your message could not be loaded"),
     (images.ImageRefused("image_too_large"), "image_too_large", "An image of your message is too large"),
     (Refused("missing_scope"), "image_permission_missing", "The Slack app may not read files"),
     (RuntimeError(SECRET), "image_not_loaded", "An image of your message could not be loaded"),
     ("after the file", "image_not_loaded", "An image of your message could not be loaded"),
-], ids=["refused", "wrong type", "too large", "permission", "error", "error after the file"])
+], ids=["refused", "wrong type", "a PDF", "a text", "too large", "permission", "error", "error after the file"])
 async def test_one_refused_image_ends_the_message(world, caplog, answer, reason, notice):
     """The message after it goes on. Nothing of the error is in a log."""
     caplog.set_level(logging.DEBUG)
