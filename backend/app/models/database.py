@@ -1377,6 +1377,7 @@ class ConversationMessage(Base):
     account_key: Mapped[str] = mapped_column(String)
     chat_key: Mapped[str] = mapped_column(String)
     external_message_id: Mapped[str | None] = mapped_column(String)
+    thread_id: Mapped[str | None] = mapped_column(String)  # the channel's id of the thread's first message
     reference: Mapped[str] = mapped_column(String(6), unique=True)
     # A reply can be younger than its message. The clean-up after 30 days deletes the message first.
     in_reply_to_id: Mapped[int | None] = mapped_column(

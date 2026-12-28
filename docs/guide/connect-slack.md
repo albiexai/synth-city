@@ -62,7 +62,7 @@ If the page says **Chat needs a fresh start**, select **Start fresh**. A Supervi
 Write an ordinary message in the same Slack chat, for example `What is the team doing?` The Supervisor answers there.
 
 - Send typed text. Files, images, voice messages and reactions are not delivered. You get a notice.
-- A plain answer in a thread is delivered as text. The Supervisor's reply comes in the main chat. If you also select **Also send to …**, you get a notice instead.
+- A plain answer in a thread is delivered as text. The Supervisor's reply comes in the main chat. If you also select **Also send to …**, you get a notice instead. A "yes" in a thread confirms a request only in the thread of that request.
 - Slack runs a message that starts with `/` as a command of Slack. The Supervisor does not get it. A `/me` message gets a notice.
 
 ## Remove a chat

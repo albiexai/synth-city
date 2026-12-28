@@ -10,15 +10,15 @@ from typing import Literal
 from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.database import ConversationConfirmation, ConversationLink, ConversationMessage
+from app.models.database import ConversationConfirmation, ConversationLink, ConversationMessage, ConversationPart
 from app.services.conversation import channels, limits
 from app.services.conversation.outbound import enqueue, lock_transaction
 from app.services.conversation.states import MOVES, move
 from app.services.conversation.store import guarded_write
 
 YesRefusal = Literal[
-    "not_text", "not_typed", "forwarded", "edited", "no_open_request", "too_early", "too_late", "other_message",
-    "later_reply", "connection_gap"]
+    "not_text", "not_typed", "forwarded", "edited", "no_open_request", "other_thread", "too_early", "too_late",
+    "other_message", "later_reply", "connection_gap"]
 
 _YES = re.compile(limits.ACCEPTED_YES_PATTERN)
 _NOT_CLAIMED = tuple(state for state, targets in MOVES[ConversationConfirmation].items() if "cancelled" in targets)
@@ -70,6 +70,11 @@ async def evaluate(
     if len(requests) != 1:
         return "no_open_request"
     request, stored_at = requests[0]
+    part = ConversationPart
+    if message.thread_id is not None and await db.scalar(select(part.id).where(
+            part.message_id == request.message_id, part.state == "sent",
+            part.external_message_id == message.thread_id)) is None:
+        return "other_thread"  # it answers something else
     asked, answered = _second(request.fully_sent_at), _second(message.sent_at)
     if answered <= asked:
         return "too_early"

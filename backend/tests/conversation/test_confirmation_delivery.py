@@ -71,12 +71,12 @@ async def reply(desk, key="synthetic-key", kind="confirmation_request", *, at=AS
     return sent.reply_reference
 
 
-async def say(desk, text="yes", *, sent=SENT, now=SENT):  # noqa: F811
+async def say(desk, text="yes", *, sent=SENT, now=SENT, thread_id=None):  # noqa: F811
     async with desk.sessions() as db:
         assert await intake.receive(db, intake.InboundEvent(
             channel="slack", account_key="T1:A1", chat_key="D1", sender_key="U1", sender_alt_key=None,
             external_message_id=f"owner-{sent:%H%M%S}", sent_at=sent, text=text, content_kind="text",
-            entry_method="typed", forwarded=False, edited=False), now=now) == "stored"
+            entry_method="typed", forwarded=False, edited=False, thread_id=thread_id), now=now) == "stored"
 
 
 async def requests(desk) -> list[tuple]:  # noqa: F811
@@ -97,15 +97,18 @@ async def owners(desk) -> tuple:  # noqa: F811
 late_message = partial(say, text="Wait, not yet.", sent=SENT - timedelta(minutes=1), now=NOW)
 
 
-async def test_new_request_between_reserve_and_paste(desk):  # noqa: F811
+@pytest.mark.parametrize("thread_id, reason", [
+    (None, "it was sent before the request had arrived"),
+    ("part-1", "it was written in the thread of another message")])
+async def test_new_request_between_reserve_and_paste(desk, thread_id, reason):  # noqa: F811
     """The "yes" was for the older request. It goes back in line, and then it is an ordinary text."""
     await reply(desk)
-    await say(desk)
+    await say(desk, thread_id=thread_id)
     desk.terminal.at[BEFORE_PASTE] = partial(reply, desk, "synthetic-key-2", at=NOW)
     await desk.tick()
     assert texts(desk) == [] and await owners(desk) == WAITS
     await desk.tick()
-    assert notes(desk) == [NOT_CONFIRMED.format("it was sent before the request had arrived")]
+    assert notes(desk) == [NOT_CONFIRMED.format(reason)]
     assert await owners(desk) == ("delivered", None)
     assert await requests(desk) == [("cancelled", "newer_request"), ("open", None)]
 
@@ -148,6 +151,26 @@ async def test_late_earlier_message_while_reserve_waits_for_the_lock(desk, monke
     await desk.tick()
     assert notes(desk) == [NOT_CONFIRMED.format("the owner sent another message in between"), None]
     assert await owners(desk) == ("delivered", None) and await requests(desk) == [("open", None)]
+
+
+async def test_yes_in_a_thread(desk):  # noqa: F811
+    """In another thread it is text, and it stands before the next "yes". So the Supervisor asks again."""
+    await reply(desk, "synthetic-key-0", "unprompted", at=ASKED - timedelta(minutes=1))
+    await reply(desk)
+    await say(desk, thread_id="part-1")
+    await desk.tick()
+    assert await owners(desk) == ("delivered", None)
+    await say(desk, sent=NOW, now=NOW)
+    await desk.tick()
+    assert notes(desk) == [NOT_CONFIRMED.format("it was written in the thread of another message"),
+                           NOT_CONFIRMED.format("the owner sent another message in between")]
+    assert await requests(desk) == [("open", None)]
+    reference = await reply(desk, "synthetic-key-2", at=NOW + timedelta(seconds=1))
+    later = NOW + timedelta(seconds=30)
+    desk.now = later
+    await say(desk, sent=later, now=later, thread_id="part-3")
+    await desk.tick()
+    assert notes(desk)[2:] == [CONFIRMED.format(reference)]
 
 
 async def test_not_written_opens_the_request_again(desk):  # noqa: F811

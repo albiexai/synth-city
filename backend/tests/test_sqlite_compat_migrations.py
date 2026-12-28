@@ -2709,6 +2709,29 @@ async def test_supervisor_sessions_from_an_older_database_get_the_permission_mod
 
 
 @pytest.mark.asyncio
+async def test_chat_messages_from_an_older_database_are_in_no_thread():
+    """#3392: the column is added, a message that was there keeps its text, and a second start changes nothing."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("ALTER TABLE conversation_messages DROP COLUMN thread_id"))
+            await conn.execute(text(
+                "INSERT INTO conversation_messages (id, format_version, link_id, actor_id, conversation_id, seq, "
+                "direction, speaker, kind, content_kind, entry_method, channel, account_key, chat_key, reference, body, "
+                "created_at, state, state_changed_at, notified_reasons, waiting_notices, forwarded, edited) "
+                "VALUES (4, 1, 1, 1, 'c', 1, 'in', 'owner', 'text', 'text', 'typed', 'slack', 'T1:A1', 'D1', 'K7M2QX', "
+                "'yes', CURRENT_TIMESTAMP, 'waiting', CURRENT_TIMESTAMP, '[]', 0, 0, 0)"
+            ))
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            rows = (await conn.execute(text("SELECT id, body, thread_id FROM conversation_messages"))).all()
+            assert rows == [(4, "yes", None)]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_wake_attempts_from_an_older_database_get_the_resubmit_time():
     """#2725: the column is added, a row that was there keeps no time, and a second start changes nothing."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
