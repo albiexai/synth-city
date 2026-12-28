@@ -137,6 +137,7 @@ async def desk(sessions, layout, monkeypatch):  # noqa: F811
         return opened
 
     monkeypatch.setattr(chat_delivery, "_pause", pause)
+    monkeypatch.setattr(chat_delivery, "CLEAN_UP_SECONDS", 10)  # a slow runner still releases the reservation
     monkeypatch.setattr(pane_hub, "_hubs", {})
     desk = Desk(sessions, terminal, hub)
     desk.limit = operation_limit(monkeypatch)
