@@ -15,6 +15,7 @@ import pytest
 from app.services.conversation.channels import Prepared, Refused, Retry, Sent, Unclear
 from app.services.conversation.slack import client as slack_client
 from tests.conversation.slack.conftest import APP_TOKEN, BOT_TOKEN
+from tests.conversation.slack.test_client import NO_YES_AND_NO_NO
 
 pytestmark = pytest.mark.asyncio
 
@@ -98,6 +99,7 @@ async def test_a_redirect_is_not_followed(slack):
     ({"ok": False, "error": "words of <somebody>"}, Refused("slack_error")),
     ({"ok": False, "error": "internal_error"}, Retry(None)), (LIMITED, Retry(30)), ((503, "", {}), Retry(None)),
     ("no object", Retry(None)), ({"ok": True}, Retry(None)), (PLACE | {"file_id": None}, Retry(None)),
+    ({"error": "missing_scope"}, Retry(None)),
     (PLACE | {"file_id": "words of <somebody>"}, Retry(None)), (PLACE | {"upload_url": 7}, Retry(None)),
     (None, Retry(None)),
 ])
@@ -167,6 +169,7 @@ async def test_the_share_is_asked_once(slack):
     ({"ok": False, "error": "words of <somebody>"}, Refused("slack_error")),
     ({"ok": False, "error": "fatal_error"}, Unclear()), ({"ok": False, "error": "file_update_failed"}, Unclear()),
     ((503, "", {"ok": False, "error": "file_not_found"}), Unclear()), ((302, "Location: /\r\n", ""), Unclear()),
+    *((answer, Unclear()) for answer in NO_YES_AND_NO_NO), ({"ok": False}, Refused("slack_error")),
     ("no object", Unclear()), ({"ok": True}, Unclear()), ({"ok": True, "files": "F1"}, Unclear()),
     ({"ok": True, "files": [None, "F1", {"id": "F2"}]}, Unclear()), (None, Unclear()),
 ])

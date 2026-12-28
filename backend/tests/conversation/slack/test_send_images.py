@@ -129,14 +129,15 @@ async def test_an_image_is_sent(files):
     assert len(times) == 2 and all(timedelta(0) <= now - at < timedelta(minutes=1) for at in times)
 
 
+@pytest.mark.parametrize("answer", [NO_ANSWER, {"error": "missing_scope"}], ids=["no answer", "no yes and no no"])
 @pytest.mark.parametrize("chat, end", [
     ("D1", ("sent", None, "F1")), ("D2", ("failed", "send_unclear", None)), (None, ("failed", "send_unclear", None))],
     ids=["proof", "another chat", "no proof"])
-async def test_an_unknown_answer(files, monkeypatch, chat, end):
+async def test_an_unknown_answer(files, monkeypatch, chat, end, answer):
     """The file is looked up and never shared again. Only a share in this chat is proof."""
     monkeypatch.setattr(slack_client, "SEEN_LIMIT", timedelta(seconds=10 if chat == "D1" else 0.3))
     message = await files.write(PNG)
-    files.on_share = [(chat, NO_ANSWER)]
+    files.on_share = [(chat, answer)]
     await files.run()
     assert files.steps == [*SHARED, "look F1"] and await files.parts(message) == [end]
     assert files.posts == ([WORDS] if chat == "D1" else [WORDS, UNCLEAR])
