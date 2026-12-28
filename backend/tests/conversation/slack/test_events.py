@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import select
 
-from app.models.database import ConversationLink, ConversationMessage
+from app.models.database import ConversationImage, ConversationLink, ConversationMessage
 from app.services.conversation import channels, intake
 from app.services.conversation.confirmations import evaluate
 from app.services.conversation.slack import events
@@ -90,6 +90,44 @@ def test_forwarded_message(mark):
 ])
 def test_file_is_not_text(subtype, files, kind):
     assert events.read(payload(subtype=subtype, files=files))[0].content_kind == kind
+
+
+PNG = {"id": "F1", "mimetype": "image/png", "name": "private.png", "mode": "hosted"}
+JPG = {"id": "F2", "mimetype": "image/jpeg", "mode": "hosted"}
+
+
+@pytest.mark.parametrize("files, images", [
+    ([PNG], ("F1",)), ([JPG, PNG], ("F2", "F1")), ([PNG, {"id": "F3", "mimetype": "application/pdf"}], ()),
+    ([PNG, {"id": "F3", "mimetype": "image/svg+xml"}], ()), ([PNG, {"mimetype": "image/png"}], ()),
+    ([{**PNG, "id": 5}], ()), ([{**PNG, "id": "F1/../x"}], ()), ([PNG, "F2"], ()), (None, ()),
+    ([{**PNG, "id": each} for each in "ABCDEF"], tuple("ABCDEF")),
+    ([{**PNG, "mimetype": "image/gif"}, {**JPG, "mimetype": "image/webp"}], ("F1", "F2"))])
+def test_images_of_a_message(files, images):
+    """All files or none: then nothing of the message is taken."""
+    event, _ = events.read(payload(subtype=files and "file_share", files=files))
+    assert event.images == images and "private.png" not in repr(event.__dict__)
+
+
+@pytest.mark.parametrize("fields", [{"subtype": "a_subtype_of_next_year", "event_ts": ID}, {"channel_type": None}])
+def test_images_of_an_unclear_message_are_not_taken(fields):
+    assert events.read(payload(files=[PNG], **fields))[0].images == ()
+
+
+# Synthetic, in the form that Slack documents. IM-0 (#3394) has not measured it yet.
+@pytest.mark.parametrize("before, after, changed", [
+    ([PNG, JPG], [PNG], True), ([PNG], None, True), ([PNG, JPG], [PNG, {"id": "F2", "mode": "tombstone"}], True),
+    ([PNG], [JPG], True), ([PNG], [{**PNG, "thumb_64": "synthetic"}], False), (None, None, False)])
+def test_other_images_are_an_edit(before, after, changed):
+    """Also with the same text and without Slack's mark of an edit."""
+    report = later("message_changed", message={**GONE, "files": after}, previous_message={**GONE, "files": before})
+    found = events.read(report)
+    assert (found is not None) == changed
+    if changed:
+        assert (found[1], found[0].external_message_id, found[0].images) == ("edited", ID, ())
+
+
+def test_images_without_the_old_message_are_not_an_edit():
+    assert events.read(later("message_changed", message={**GONE, "files": [PNG]})) is None
 
 
 @pytest.mark.parametrize("old", ["synthetic words", None])  # Slack does not promise the old text
@@ -196,6 +234,20 @@ async def test_events_reach_the_queue(sessions):
     assert await store(sessions, sent, sent) == [("waiting", None, "text", WORDS)]
     gone = later("message_deleted", deleted_ts=ts(60))
     assert await store(sessions, gone) == [("failed", "deleted", "text", WORDS)]
+
+
+@pytest.mark.asyncio
+async def test_event_with_images_reaches_the_queue(sessions, monkeypatch):
+    monkeypatch.setattr(intake, "IMAGES_ON", True)
+    sent = payload(subtype="file_share", text="", ts=ts(60), files=[PNG, JPG])
+    assert await store(sessions, sent, sent) == [("waiting", None, "image", "")]
+    row = ConversationImage
+    async with sessions() as db:
+        found = (await db.execute(select(row.position, row.external_file_id).order_by(row.position))).all()
+    assert [tuple(each) for each in found] == [(1, "F1"), (2, "F2")]
+    fewer = later("message_changed", message={**GONE, "ts": ts(60), "text": "", "files": [PNG]},
+                  previous_message={**GONE, "ts": ts(60), "text": "", "files": [PNG, JPG]})
+    assert await store(sessions, fewer) == [("failed", "edited", "image", "")]
 
 
 @pytest.mark.asyncio
