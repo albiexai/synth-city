@@ -15,6 +15,8 @@ from app.services.conversation.slack.client import _time_of
 from app.services.conversation.tasks import to_the_end
 
 _MARK = re.compile(r"<([^<>]+)>")
+_FILE_ID = re.compile(r"[A-Z0-9]{1,40}")
+_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")  # the loader looks at the bytes, too
 _ADDED_BY_SLACK = ("", "http://", "https://", "mailto:", "tel:")
 
 
@@ -55,13 +57,28 @@ def _content_kind(message: dict) -> str:
     return {"image": "image", "audio": "voice", "voice": "voice"}.get(kind, "other")
 
 
+def _images(message: dict) -> tuple[str, ...]:
+    """Slack's ids of the images, or nothing when one file is something else or cannot be read."""
+    files = _dicts(message.get("files"))
+    if message.get("subtype") not in (None, "file_share") or not all(
+            file.get("mimetype") in _IMAGE_TYPES and isinstance(file.get("id"), str) and _FILE_ID.fullmatch(file["id"])
+            for file in files):
+        return ()
+    return tuple(file["id"] for file in files)
+
+
+def _files_left(message: dict) -> list:
+    """A file that the owner removed can stay in the list as a "tombstone"."""
+    return [file.get("id") for file in _dicts(message.get("files")) if file.get("mode") != "tombstone"]
+
+
 def _by_a_person_of(team_id: str, message: dict) -> bool:
     return not message.get("bot_id") and message.get("user_team") in (None, team_id)
 
 
 def _event(payload: dict, chat: object, sender: object, time: object, *, message_id: str | None = None,
            kind: str = "text", text: object = None, forwarded: bool = False, edited: bool = False,
-           thread_id: str | None = None) -> InboundEvent:
+           thread_id: str | None = None, images: tuple[str, ...] = ()) -> InboundEvent:
     sent_at = _time_of(time)
     if sent_at is None or not isinstance(chat, str) or not isinstance(sender, str):
         # The socket does not acknowledge it, and a "yes" after this gap does not count.
@@ -69,7 +86,8 @@ def _event(payload: dict, chat: object, sender: object, time: object, *, message
     return InboundEvent(
         channel="slack", account_key=f"{payload['team_id']}:{payload['api_app_id']}", chat_key=chat, sender_key=sender,
         sender_alt_key=None, external_message_id=message_id or time, sent_at=sent_at, content_kind=kind,
-        entry_method="typed", text=_text(text), forwarded=forwarded, edited=edited, thread_id=thread_id)
+        entry_method="typed", text=_text(text), forwarded=forwarded, edited=edited, thread_id=thread_id,
+        images=images)
 
 
 def _read_change(payload: dict, event: dict) -> tuple[InboundEvent, Change] | None:
@@ -82,7 +100,9 @@ def _read_change(payload: dict, event: dict) -> tuple[InboundEvent, Change] | No
         original = event.get("deleted_ts") or old.get("ts") or new.get("ts")
         # Without a sender, only a message that is stored can be cancelled.
         return _event(payload, event.get("channel"), old.get("user") or "", original), "deleted"
-    if new and (not new.get("edited") or new.get("text") == old.get("text")):
+    # Slack does not promise the old message. Without it, nobody can say that a file is gone.
+    same_files = not old or _files_left(old) == _files_left(new)
+    if new and same_files and (not new.get("edited") or new.get("text") == old.get("text")):
         return None  # Slack added a preview, for example
     return _event(payload, event.get("channel"), new.get("user") or "", new.get("ts"), text=new.get("text")), "edited"
 
@@ -119,7 +139,7 @@ def read(payload: dict) -> tuple[InboundEvent, Change | None] | None:
         payload, chat, user, time if about_another else sent, message_id=f"other:{time}" if about_another else None,
         # Without a type it can come from a group. So it is not silent, but it cannot link that chat or be a "yes".
         kind=_content_kind(event) if chat_type else "other", text=event.get("text"), forwarded=forwarded,
-        edited=bool(event.get("edited")), thread_id=thread_id), None
+        edited=bool(event.get("edited")), thread_id=thread_id, images=_images(event) if chat_type else ()), None
 
 
 async def store(sessions: async_sessionmaker[AsyncSession], payload: dict, *, clock: Callable[[], datetime]) -> None:

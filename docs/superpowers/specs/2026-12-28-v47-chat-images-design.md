@@ -23,13 +23,13 @@
 
 `conversation_images`: `id`, `message_id`, `part_id` (only for an image to the owner), `position`, `state`, `external_file_id`, `mime_type`, `size_bytes`, `sha256`, `file_name` (made by the factory), `created_at`. States: `waiting`, `ready`, `failed`. It is a new table and no existing table changes, so an existing database needs no column, and v4.6 can open it. `start` and `end` of an image part are 0. Both references delete the image row with its message or part, so the clean-up after 30 days works as today. Never stored and never logged: a name of a file from Slack, an address, a token, the text of an answer.
 
-**The folder.** Each database has its own, so the clean-up of one factory never deletes the images of another one, or of the original of a trial copy. The name ends with a key: the first 16 hex characters of a SHA-256 of the place of the database. For SQLite this is the resolved path of its file. For PostgreSQL it is the host, the port and the name of the database, never the user or the password. A database without a fixed place, in memory or with a PostgreSQL address that has no host or no name, has text chat only, and the start writes one line about it. After a database moves to another place, its old folder stays behind, and images that still waited fail with their notice.
+**The folder.** Each database has its own, so the clean-up of one factory never deletes the images of another one, or of the original of a trial copy. The name ends with a key: the first 16 hex characters of a SHA-256 of the place of the database. For SQLite this is the resolved path of its file. For PostgreSQL it is the host, the port and the name of the database, never the user or the password. A database without a fixed place, in memory or with a PostgreSQL address that has no host, no port or no name, has text chat only, and the start writes one line about it. After a database moves to another place, its old folder stays behind, and images that still waited fail with their notice.
 
 On a dedicated factory the folder is `.chat-images-<key>` in the shared work root, beside the folder of the terminal streams and made by the same function: it belongs to the controller, with the shared group and mode `2750`, and its files have `0640`. With one user it is `chat-images-<key>` in the private data folder of the factory, beside the pasted screenshots, with `0700` and `0600`. It is never in the git checkout. The controller works through the opened folder, not through its path.
 
 **A file is complete or it does not exist.** The controller writes to a temporary name in the same folder, checks type and size, computes the `sha256`, renames, and only then stores `ready`.
 
-**One rule deletes files.** At the start and each hour, the clean-up looks through the folder. It deletes each file that is older than one hour and that no row needs. A row needs its file while its message can still be delivered or sent, and an image from the owner until 7 days after the factory got its message, unless the link was removed. So the rule also covers a controller that stopped between the file and the row. When the folder or the rows cannot be read, nothing is deleted. The step that closes chat before a return to v4.6 deletes all files in the folder of its database, and does not report `FINISHED` while one is left. Rows go with their message after 30 days.
+**One rule deletes files.** At the start and each hour, the clean-up looks through the folder. It deletes each file that is older than one hour and that no row needs. A row needs its file while its message can still be delivered or sent, and an image from the owner until 7 days after the factory got its message, when the Supervisor got that message or may have got it, and unless the link was removed. So an image that the owner takes back, by deleting or editing a message that still waits, goes with the next clean-up. So the rule also covers a controller that stopped between the file and the row. When the folder or the rows cannot be read, nothing is deleted. The step that closes chat before a return to v4.6 deletes all files in the folder of its database, and does not report `FINISHED` while one is left. Rows go with their message after 30 days.
 
 ### 2. Images in: store first, load after that, deliver together
 
@@ -95,7 +95,7 @@ The manifest gets `files:read` and `files:write`. An app that was installed befo
 | All images of one reply together | 20 MB |
 | Images each day for one Supervisor, both directions together | 100 |
 | Loading one image | 60 seconds for each try, until the message expires; 3 at once for the factory |
-| Files from the owner kept | 7 days from the receipt of the message |
+| Files from the owner kept | 7 days from the receipt of the message, if it was or may have been delivered |
 | Files to the owner kept | until the reply is sent or has failed |
 
 ## Not included

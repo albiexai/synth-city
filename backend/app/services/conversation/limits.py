@@ -7,6 +7,8 @@ WAITING_MESSAGES_PER_SUPERVISOR = 20
 MESSAGES_PER_LINK_PER_MINUTE = 10
 MESSAGES_PER_LINK_PER_HOUR = 60
 MESSAGE_EXPIRY = timedelta(minutes=20)  # from the time it was sent
+IMAGES_PER_MESSAGE = 5
+IMAGES_PER_SUPERVISOR_PER_DAY = 100  # in the last 24 hours, both directions together
 CLOCK_AHEAD_ACCEPTED = timedelta(minutes=2)  # beyond it, the received time is used
 
 # Delivery to the terminal

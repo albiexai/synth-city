@@ -1,8 +1,9 @@
 """Chat images as complete files in a folder of the factory (v4.7, #3395, #3396).
 
 Each database has a folder of its own. ``write_image`` makes the file and ``mark_ready`` tells its row, in this order.
-A stop between them leaves a file that no row means, and ``delete_unneeded`` deletes it. Every step works through the opened folder, never through its path. Errors
-have fixed texts: no name of a file, no address and nothing that a chat service answered.
+A stop between them leaves a file that no row means, and ``delete_unneeded`` deletes it. Every step works through the
+opened folder, never through its path. Errors have fixed texts: no name of a file, no address and nothing that a chat
+service answered.
 """
 import asyncio
 import errno
@@ -19,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO, NamedTuple, TypeVar
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -33,7 +34,7 @@ from app.services.supervisor_sessions import pane_hub
 from app.upgrade_bootstrap import _database_choice
 
 FILE_NAME = re.compile(r"[0-9a-f]{32}-[0-9]{1,2}\.(?:png|jpg|gif|webp)")
-KEEP = timedelta(days=7)  # an image from the owner, from the receipt of its message
+KEEP = timedelta(days=7)  # an image that the Supervisor got from the owner, from the receipt of its message
 UNUSED_KEEP = timedelta(hours=1)  # any file, from its last write
 logger = logging.getLogger(__name__)
 _Result = TypeVar("_Result")
@@ -82,9 +83,9 @@ def _place(address: URL | str) -> str | None:
     if url.get_backend_name() == "sqlite":
         return file and str(file)
     values = url.get_dialect()().create_connect_args(url)[1]
-    host, name = values.get("host"), values.get("database")
-    # Without them the driver takes the user's name, or what the environment says.
-    return f"{url.get_backend_name()}\n{host}\n{values.get('port', 5432)}\n{name}" if host and name else None
+    host, port, name = values.get("host"), values.get("port"), values.get("database")
+    # Without one of them the driver takes the user's name, or what the environment says.
+    return f"{url.get_backend_name()}\n{host}\n{port}\n{name}" if host and port and name else None
 
 
 def images_available(address: URL | str) -> bool:
@@ -213,6 +214,13 @@ async def mark_ready(db: AsyncSession, image_id: int, stored: StoredImage) -> bo
     return changed.scalar_one_or_none() is not None
 
 
+async def images_in_a_day(db: AsyncSession, actor_id: int, now: datetime) -> int:
+    """The images of this Supervisor in the last 24 hours, both directions. The caller holds the policy lock."""
+    return await db.scalar(select(func.count(ConversationImage.id)).join(
+        ConversationMessage, ConversationMessage.id == ConversationImage.message_id).where(
+        ConversationMessage.actor_id == actor_id, ConversationImage.created_at > now - timedelta(days=1)))
+
+
 def _open_checked(folder: ImageFolder, image: StoredImage | ConversationImage) -> BinaryIO:
     if not FILE_NAME.fullmatch(image.file_name or ""):
         raise ImageUnavailable
@@ -307,7 +315,10 @@ async def _needed(sessions: async_sessionmaker[AsyncSession], now: datetime) -> 
             select(image.file_name).join(message, message.id == image.message_id)
             .join(link, link.id == message.link_id).where(image.state == "ready", or_(
                 message.state.in_(("waiting", "delivering", "queued")),
-                and_(message.direction == "in", message.created_at > now - KEEP, link.removed_at.is_(None))))))
+                # The Supervisor got it, or may have got it. One that the owner took back needs its images no more.
+                and_(message.direction == "in",
+                     message.state.in_(("delivered", "answered", "may_not_have_arrived")),
+                     message.created_at > now - KEEP, link.removed_at.is_(None))))))
 
 
 async def delete_unneeded(folder: ImageFolder, sessions: async_sessionmaker[AsyncSession], *, now: datetime) -> None:
