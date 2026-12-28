@@ -156,18 +156,20 @@ class ConversationSender:
                 await self._send_next(link_id)
             except Exception as error:  # ``run`` looks again
                 logger.warning("Chat link %s was not recovered (%s)", link_id, type(error).__name__)
-        await _with_notice(self._end_old)
+        while await _with_notice(self._end_next_old):
+            pass
 
-    async def _end_old(self, *, tell: bool = True) -> None:
+    async def _end_next_old(self, *, tell: bool = True) -> bool:
+        """End the first message that is too old. Each one has its own transaction, so a notice that fails is alone."""
         part, message = ConversationPart, ConversationMessage
         async with self._sessions.begin() as db:
             await lock_transaction(db)
             # For every channel. A part that a connector has taken can still arrive, so its message stays.
             taken = select(part.message_id).where(part.state == "sending")
-            for part_id in (await db.scalars(select(func.min(part.id)).join(message).where(
-                    part.state == "waiting", message.created_at <= self._clock() - UNSENT_PART_MAX_AGE,
-                    message.id.not_in(taken)).group_by(message.id))).all():
-                await record_failed(db, part_id, "stale", now=self._clock(), tell=tell)
+            part_id = await db.scalar(select(part.id).join(message).where(
+                part.state == "waiting", message.created_at <= self._clock() - UNSENT_PART_MAX_AGE,
+                message.id.not_in(taken)).order_by(message.id, part.part_no).limit(1))
+            return part_id is not None and await record_failed(db, part_id, "stale", now=self._clock(), tell=tell)
 
     async def run(self) -> None:
         """One task for each link that has parts to send. They stop with this call."""

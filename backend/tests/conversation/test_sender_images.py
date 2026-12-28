@@ -449,3 +449,22 @@ async def test_a_failure_is_stored_without_its_notice(world, monkeypatch, caplog
     notice = UNCLEAR if code == "send_unclear" else NOT_SENT
     assert await told(world) == ([(message, "sent", notice)] if notice_works else [])
     assert SECRET not in caplog.text and SECRET.replace("-", "_") not in caplog.text
+
+
+async def test_a_notice_that_cannot_be_stored_costs_only_its_own_reply(world, monkeypatch):
+    """Three replies got too old while the controller was off. Only the notice of the second one fails."""
+    old, notify = [await write(world, body) for body in ("one", "two", "three")], sender.notify
+    await change(world, update(ConversationPart).where(ConversationPart.part_no == 1).values(state="sent"))
+    world.now += timedelta(minutes=30)
+
+    async def second_fails(db, reply, *args, **options):
+        if reply.id == old[1]:
+            await db.execute(text("SELECT 1 FROM no_such_table"))
+        await notify(db, reply, *args, **options)
+
+    monkeypatch.setattr(sender, "notify", second_fails)
+    await world.sender.recover()
+    assert [await world.state(reply) for reply in old] == [("failed", ["sent", "failed"], {"stale"})] * 3
+    assert await told(world) == [(old[0], "queued", NOT_SENT), (old[2], "queued", NOT_SENT)]
+    await world.run(1)
+    assert world.channel.notices == [NOT_SENT] * 2 and world.channel.uploaded == 0
