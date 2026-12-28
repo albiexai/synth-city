@@ -26,7 +26,7 @@ from app.services.conversation.store import READABLE_ALPHABET
 from app.services.supervisor_caller import SupervisorCaller
 
 CONFIRMATION_REQUESTS_ON = True
-IMAGES_ON = False  # #3405 switches it on
+IMAGES_ON = True  # The reply tool can send images.
 ReplyKind = Literal["progress", "final", "confirmation_request", "unprompted"]
 
 _KEY = re.compile(limits.IDEMPOTENCY_KEY_PATTERN)

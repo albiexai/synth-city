@@ -165,7 +165,11 @@ def spawn_session(
 
         # Codex clears the stdio child's environment. Forward the name from this
         # managed launch without persisting the pane's session identifier.
-        command[1:1] = ["--config", f'mcp_servers.{MCP_SERVER_NAME}.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]']
+        # A reply with images can take 90 seconds, and Codex ends a call after 60 by itself.
+        command[1:1] = [
+            "--config", f'mcp_servers.{MCP_SERVER_NAME}.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]',
+            "--config", f"mcp_servers.{MCP_SERVER_NAME}.tool_timeout_sec=120",
+        ]
         if options.unattended is not None:
             command = [*options.unattended.codex_proof, *command]
     elif not supervisor and provider.id in {"codex-cli", "muse-cli"}:

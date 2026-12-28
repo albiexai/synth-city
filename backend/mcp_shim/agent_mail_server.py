@@ -4,7 +4,9 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
+import stat
 import sys
 import threading
 import time
@@ -32,6 +34,10 @@ DECK_API = f"{DECK_URL}/api/v1"
 API = f"{DECK_API}/agent-mail"
 DECK_HTTP_TIMEOUT = httpx.Timeout(connect=0.5, read=15.0, write=5.0, pool=0.5)
 OFFLINE_BACKOFF_SECONDS = 2.0
+IMAGES_PER_REPLY = 5
+REPLY_IMAGES_MAX_BYTES = 20 * 1024 * 1024  # all images of one reply together; the factory limits each one
+# In all, also for writing: the factory waits up to 60 seconds for the turn of a reply before it reads the images.
+IMAGE_REPLY_SECONDS = 90.0
 HEARTBEAT_INTERVAL_SECONDS = 60.0
 HEARTBEAT_REQUEST_BUDGET_SECONDS = 15.0
 HEARTBEAT_UNAVAILABLE_INTERVAL_SECONDS = 300.0
@@ -199,6 +205,7 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
         if actor_token:
             headers.setdefault("Authorization", f"Bearer {actor_token}")
         kwargs["headers"] = headers
+    error_result = kwargs.pop("error_result", _http_error_result)
     budget = kwargs.pop("total_timeout", None)
     deadline = getattr(_request_budget, "deadline", None)
     if deadline is not None:
@@ -224,7 +231,7 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
     except httpx.HTTPStatusError as exc:
         _state["offline_until"] = 0.0
         _state["last_error"] = None
-        result = _http_error_result(exc)
+        result = error_result(exc)
         return _redact_actor_credential(result, actor_token) if actor_token else result
     except (httpx.HTTPError, TimeoutError) as exc:
         message = str(exc)
@@ -307,6 +314,96 @@ def synth_city_supervisor_checkin(preset_id: int, next_check_at: str, note: Opti
         return {"ok": False, "error": {"code": "supervisor_response_invalid"}, "outcome": "unknown"}
 
 
+_SAME_IMAGES = "Repeat this call with the same idempotency_key, text and images. It never sends twice."
+_FACTORY_CODE = re.compile(r"(?:conversation|supervisor)_[a-z_]{1,60}|signin_required")
+
+
+class _ImageRefused(Exception):
+    """Its text is a fixed code, never a path."""
+
+
+def _read_images(paths: list[str]) -> list[bytes]:
+    """Read the files as the user of this process, so an agent can send only what it can read itself.
+
+    The last part of a path must not be a link, so nobody can swap the file for one. A pipe does not hold up the call.
+    """
+    contents, left = [], REPLY_IMAGES_MAX_BYTES
+    for path in paths:
+        content = bytearray()
+        try:
+            if not os.path.isabs(path):
+                raise _ImageRefused("conversation_image_unreadable")
+            opened = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+            try:
+                if not stat.S_ISREG(os.fstat(opened).st_mode):
+                    raise _ImageRefused("conversation_image_unreadable")
+                # The file can grow meanwhile, so only what was read counts.
+                while len(content) <= left and (piece := os.read(opened, min(left + 1 - len(content), 1 << 20))):
+                    content += piece
+            finally:
+                os.close(opened)
+        except (OSError, ValueError):  # ValueError: a character that no path can have
+            raise _ImageRefused("conversation_image_unreadable") from None
+        left -= len(content)
+        if left < 0:
+            raise _ImageRefused("conversation_images_too_large")
+        contents.append(bytes(content))
+    return contents
+
+
+def _image_error(exc: httpx.HTTPStatusError) -> dict:
+    """Only a fixed code of the factory, and no text of the answer."""
+    status, detail = exc.response.status_code, None
+    try:
+        detail = exc.response.json()["detail"]
+    except (ValueError, KeyError, TypeError):
+        pass  # not an answer of the factory
+    given = detail if isinstance(detail, dict) else {"code": detail}
+    code, wait = given.get("code"), given.get("retry_after_seconds")
+    known = isinstance(code, str) and _FACTORY_CODE.fullmatch(code) is not None
+    error = {"code": code if known else "synth_city_http_error", "status_code": status}
+    if type(wait) is int:
+        error["retry_after_seconds"] = wait
+    result = {"ok": False, "error": error}
+    if status >= 500:
+        result |= {"suggestion": _SAME_IMAGES} if known else {"outcome": "unknown", "suggestion": _SAME_IMAGES}
+    return result
+
+
+def _image_request(**body) -> dict:
+    """Send images, or ask for the state of a key. An error has only fixed codes, and no text from anywhere."""
+    try:
+        result = _synth_city_request(
+            "POST", "conversation", "/replies", total_timeout=IMAGE_REPLY_SECONDS, error_result=_image_error,
+            timeout=httpx.Timeout(IMAGE_REPLY_SECONDS, connect=0.5, pool=0.5), **body)
+    except Exception:  # an answer that cannot be read
+        result = _unreachable_result("")
+    if not result["ok"] and result["error"]["code"] == "synth_city_unreachable":
+        # Also when nothing was asked now: an earlier call can have arrived.
+        return {"ok": False, "error": {"code": "synth_city_unreachable"}, "outcome": "unknown",
+                "suggestion": _SAME_IMAGES}
+    return result
+
+
+def _reply_with_images(reply: dict, paths: list[str]) -> dict:
+    if reply["kind"] == "confirmation_request":
+        return {"ok": False, "error": {"code": "conversation_images_not_allowed"}}
+    if len(paths) > IMAGES_PER_REPLY:
+        return {"ok": False, "error": {"code": "conversation_request_invalid"}}
+    try:
+        contents = _read_images(paths)
+    except _ImageRefused as refusal:
+        # An earlier call with this key can have been sent, when the files were still there.
+        answer = _image_request(json={"idempotency_key": reply["idempotency_key"]})
+        if not answer["ok"] and answer["error"]["code"] == "conversation_image_unreadable":
+            return {"ok": False, "error": {"code": str(refusal)}}  # The factory does not know the key.
+        return answer
+    return _image_request(
+        data={"reply": json.dumps({**reply, "images": len(contents)})},
+        files=[("image", (f"image-{number}", content, "application/octet-stream"))
+               for number, content in enumerate(contents, 1)])
+
+
 @mcp.tool()
 def synth_city_reply_to_owner(
     body: str,
@@ -315,6 +412,7 @@ def synth_city_reply_to_owner(
     reference: Optional[str] = None,
     action: Optional[str] = None,
     target: Optional[str] = None,
+    images: Optional[list[str]] = None,
 ) -> dict:
     """Send a message to your owner's chat. Only a managed Supervisor can call this, from its own terminal.
 
@@ -325,15 +423,19 @@ def synth_city_reply_to_owner(
     idempotency_key is 8 to 64 characters of A-Z a-z 0-9 _ -. Make a new key for each new message. If the outcome is
     unknown, repeat the call with the same key and the same arguments: it never sends twice. The same call later
     reads the state again: queued, sent or failed.
+    images are absolute paths of up to 5 PNG, JPEG, GIF or WebP files, not links, 10 MB each and 20 MB together. They
+    arrive after the body, which is still required. Not with confirmation_request. Such a call can take 90 seconds.
+    If it ends without an answer, repeat it with the same key, body and images.
     The body is plain text of at most 20,000 characters and 20 parts. Very long code fence marks can need more
     parts, and are refused.
     """
     if not _actor_mode():
         return {"ok": False, "error": {"code": "supervisor_session_required"}}
-    result = _synth_city_request("POST", "conversation", "/replies", json={
-        "body": body, "kind": kind, "idempotency_key": idempotency_key, "reference": reference, "action": action,
-        "target": target,
-    })
+    reply = {"body": body, "kind": kind, "idempotency_key": idempotency_key, "reference": reference, "action": action,
+             "target": target}
+    if images:
+        return _reply_with_images(reply, images)
+    result = _synth_city_request("POST", "conversation", "/replies", json=reply)
     if result.get("outcome") == "unknown":
         result["suggestion"] = "Repeat this call with the same idempotency_key and arguments. It never sends twice."
     return result
