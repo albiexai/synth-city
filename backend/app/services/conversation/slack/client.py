@@ -267,7 +267,7 @@ class SlackClient:
         async with httpx.AsyncClient(follow_redirects=False, timeout=waits, transport=self._file_transport) as http:
             try:
                 request = http.build_request("GET", file.address, headers={"Accept-Encoding": "identity"})
-            except httpx.InvalidURL:
+            except (httpx.InvalidURL, UnicodeEncodeError):  # the second one for half of a surrogate pair
                 raise SlackError("foreign_file_address") from None
             # The address that is really used, right before it gets the token.
             if not str(request.url).startswith(_FILES):

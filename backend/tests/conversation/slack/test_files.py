@@ -30,6 +30,7 @@ FOREIGN = {
     "no slash": "https://files.slack.com",
 }
 UNREADABLE = "https://files.slack.com/F1\n"
+UNENCODABLE = "https://files.slack.com/invented-name\ud800"  # JSON can carry half of a surrogate pair
 
 
 class Body(httpx.AsyncByteStream):
@@ -138,12 +139,16 @@ async def test_download_gives_the_bytes_and_ends_its_connection(slack):
     assert slack.calls == []
 
 
-@pytest.mark.parametrize("address", [*FOREIGN.values(), UNREADABLE], ids=[*FOREIGN, "unreadable"])
-async def test_no_request_to_another_address(slack, address):
+@pytest.mark.parametrize(
+    "address", [*FOREIGN.values(), UNREADABLE, UNENCODABLE], ids=[*FOREIGN, "unreadable", "unencodable"])
+async def test_no_request_to_another_address(slack, address, caplog):
     """Also when the object was not made by ``file_info``."""
+    caplog.set_level(logging.DEBUG)
     host = Host(PNG)
-    assert (await refused(slack, host, SlackFile("F1", len(PNG), address))).code == "foreign_file_address"
-    assert host.requests == []
+    error = await refused(slack, host, SlackFile("F1", len(PNG), address))
+    assert error.code == "foreign_file_address" and host.requests == []
+    shown = caplog.text + "".join(traceback.format_exception(error))  # as a log would show it
+    assert "files.slack" not in shown and "invented-name" not in shown and BOT_TOKEN not in shown
 
 
 @pytest.mark.parametrize("status, headers, code, seconds", [
