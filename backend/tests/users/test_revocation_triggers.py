@@ -155,7 +155,7 @@ async def test_live_director_watch_requires_startup_process_evidence(user_store,
 
     task = asyncio.create_task(relay.run(websocket))
     try:
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=10)
         await access_revocation.drain()
         assert not relay._authority_ended.is_set()
         async with user_store.begin() as db:

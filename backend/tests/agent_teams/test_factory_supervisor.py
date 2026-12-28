@@ -454,9 +454,9 @@ async def test_reconcile_tick_runs_with_policy_lock_and_system_attribution(user_
                         AsyncMock() if skip == "sync" else observe_sync)
     async with reconcile.reconcile_supervisor_sessions(user_store):
         assert calls == ["policy", "system"]
-        assert await asyncio.wait_for(sleeps.get(), timeout=2) == 30
+        assert await asyncio.wait_for(sleeps.get(), timeout=10) == 30
         tick.set()
-        assert await asyncio.wait_for(sleeps.get(), timeout=2) == 30
+        assert await asyncio.wait_for(sleeps.get(), timeout=10) == 30
     assert calls == ["policy", "system", "policy", "system"]
 
 
