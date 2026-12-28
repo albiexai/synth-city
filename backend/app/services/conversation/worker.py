@@ -1,10 +1,10 @@
-"""Bring the owner's waiting messages into the Supervisor's terminal, one at a time (v4.7, #2750, #3045, #2751, #2755).
+"""Bring the owner's waiting messages into the Supervisor's terminal, one at a time (v4.7, #2750, #3045, #2751, #3401).
 
 These are the delivery rules of the v4.7 conversation plan. ``conversation_lifespan`` starts and stops the worker.
 """
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -12,11 +12,11 @@ from functools import partial
 from typing import TypeVar
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import Row, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.database import (
-    ConversationConfirmation, ConversationMessage, SupervisorSession, SupervisorWriterReservation,
+    ConversationConfirmation, ConversationImage, ConversationMessage, SupervisorSession, SupervisorWriterReservation,
 )
 from app.services import factory_audit_service as audit
 from app.services.conversation import images, retention, signals
@@ -48,6 +48,7 @@ _STOP_LIMIT = 2 * DELIVERY_CLEAN_UP
 _NOT_TOLD = {"link_removed", "user_removed"}  # The chat is gone.
 # These reasons of a delivery have their own notice. ``not_now`` has none: the next look finds out what changed.
 _WAITS = {"unsent_text", "typing", "narrow_terminal", "no_bracketed_paste", "not_now"}
+_LOADING = "images_loading"  # The owner is not told: the loader ends this wait, or the expiry does.
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,14 @@ class _Next:
 
 def _pane(session: SupervisorSession) -> tuple:
     return session.id, session.pane_id, session.pane_pid, session.pane_proc_start, session.boot_id
+
+
+async def _images(db: AsyncSession, message_id: int) -> Sequence[Row]:
+    """The images of a message in order, with all that tells one file from another."""
+    image = ConversationImage
+    return (await db.execute(select(
+        image.id, image.state, image.file_name, image.size_bytes, image.sha256,
+    ).where(image.message_id == message_id).order_by(image.position))).all()
 
 
 async def _judge(db: AsyncSession, message: ConversationMessage, now: datetime) -> _Next:
@@ -77,6 +86,8 @@ async def _judge(db: AsyncSession, message: ConversationMessage, now: datetime) 
         return _Next(message, "failed", "harness_unsupported")
     if target.session.chat_revision != CHAT_REVISION:  # Its conversation started without the chat rules of the charter.
         return _Next(message, "failed", "start_fresh")
+    if any(image.state != "ready" for image in await _images(db, message.id)):
+        return _Next(message, "waiting", _LOADING)
     return _Next(message, "delivering", session=target.session)
 
 
@@ -156,16 +167,42 @@ class ConversationWorker:
         while ended:
             stop_if_cancelled()
             found = await to_the_end(self._read(_first, actor_id, self._clock()))
-            if found is None or found.state == "waiting" and found.reason in found.message.notified_reasons:
+            if found is None or found.state == "waiting" and found.reason in (
+                    _LOADING, *found.message.notified_reasons):
                 return
+            lost = False
             if found.state == "delivering":
-                ended = await self._deliver(found.message, found.session)
-            else:
-                ended = await to_the_end(self._with_notice(found.message.id, partial(self._settle, found.message)))
+                try:
+                    checked = await self._check_images(found.message.id)
+                except images.ImageStorageFailed:
+                    return  # The log has the reason. It says nothing about the files, so the next look tries again.
+                except images.ImageUnavailable:
+                    lost = True
+                else:
+                    ended = await self._deliver(found.message, found.session, checked)
+                    continue
+            ended = await to_the_end(self._with_notice(
+                found.message.id, partial(self._settle, found.message, lost=lost)))
 
     async def _read(self, look: Callable[..., Awaitable[_Result]], *args) -> _Result:
         async with self._sessions() as db:
             return await look(db, *args)
+
+    async def _check_images(self, message_id: int) -> tuple[Sequence[Row], list[str]]:
+        """Read every file once more, with no session and no lock. The images, and the paths for the Supervisor.
+
+        ``ImageUnavailable`` when one is missing or is not the file that was stored.
+        """
+        found = await to_the_end(self._read(_images, message_id))
+        if not found:
+            return found, []
+        # The address of the database whose rows are read, and not a setting.
+        folder = await asyncio.to_thread(images.image_folder, self._sessions.kw["bind"].url)
+        if folder is None:
+            raise images.ImageUnavailable
+        for image in found:
+            (await images.open_image(folder, image)).close()
+        return found, [str(folder.path / image.file_name) for image in found]
 
     async def _with_notice(self, message_id: int, change: Callable[..., Awaitable[bool]]) -> bool:
         """Store a change and its notice together. When that fails, store the change alone: it matters more."""
@@ -175,13 +212,21 @@ class ConversationWorker:
             logger.warning("Chat message %s: not stored with its notice (%s)", message_id, type(error).__name__)
         return await change(tell=_tell_nothing)
 
-    async def _settle(self, message: ConversationMessage, *, tell: Callable[..., Awaitable[None]]) -> bool:
-        """End the message without the terminal, or say why it waits. False when it waits."""
+    async def _settle(
+        self, message: ConversationMessage, *, lost: bool, tell: Callable[..., Awaitable[None]],
+    ) -> bool:
+        """End the message without the terminal, or say why it waits. False when it waits.
+
+        ``lost``: one of its files is missing or damaged. Any other reason that it has by now comes first.
+        """
         async with self._sessions.begin() as db:
             await lock_transaction(db)
             now = self._clock()  # after the wait for the lock
             found = await _first(db, message.actor_id, now)
-            if found is None or found.message.id != message.id or found.state == "delivering":
+            if found is not None and lost and found.message.id == message.id and found.state == "delivering":
+                found = _Next(found.message, "failed", "image_not_loaded")
+            if (found is None or found.message.id != message.id or found.state == "delivering"
+                    or found.reason == _LOADING):
                 return True  # It changed since the first look.
             if found.state != "waiting":
                 await move(db, ConversationMessage, found.message.id, from_="waiting", to=found.state,
@@ -189,7 +234,9 @@ class ConversationWorker:
             await tell(db, found.message, found.reason, now)
             return found.state != "waiting"
 
-    async def _deliver(self, message: ConversationMessage, session: SupervisorSession) -> bool:
+    async def _deliver(
+        self, message: ConversationMessage, session: SupervisorSession, checked: tuple[Sequence[Row], list[str]],
+    ) -> bool:
         """False when the message still waits, or when its end could not be stored."""
         progress, result = DeliveryProgress(), DeliveryResult("wait", "not_now")
         named: list[int] = []  # the confirmation request that the text calls confirmed
@@ -203,7 +250,7 @@ class ConversationWorker:
                 result = await hub.deliver_chat(
                     provider=session.provider, holder_ref=holder_ref, progress=progress,
                     # A statement that is stopped in the middle keeps SQLite's write lock, and the end needs it.
-                    reserve=lambda: to_the_end(self._reserve(message, session, named)),
+                    reserve=lambda: to_the_end(self._reserve(message, session, named, *checked)),
                     recheck=lambda: to_the_end(self._recheck(message, session, named)))
         except Exception as error:
             # Only the type. The error of a database can quote the text.
@@ -215,6 +262,7 @@ class ConversationWorker:
 
     async def _reserve(
         self, message: ConversationMessage, session: SupervisorSession, named: list[int],
+        pictures: Sequence[Row], paths: list[str],
     ) -> str | None:
         """Take the message into delivery and make its text, in one transaction. None when anything has changed.
 
@@ -225,7 +273,8 @@ class ConversationWorker:
             now = self._clock()  # after the wait for the lock
             found = await _first(db, message.actor_id, now)
             if (found is None or found.message.id != message.id or found.state != "delivering"
-                    or _pane(found.session) != _pane(session)):
+                    or _pane(found.session) != _pane(session)
+                    or await _images(db, message.id) != pictures):  # not the files that were checked
                 return None
             answer, note = await evaluate(db, found.message, now=now), None
             if isinstance(answer, str):
@@ -238,7 +287,7 @@ class ConversationWorker:
                 named.append(answer.id)
                 note = confirmed(request.reference, answer)
             await move(db, ConversationMessage, message.id, from_="waiting", to="delivering", now=now)
-            return render(found.message, note=note, now=now)
+            return render(found.message, note=note, images=paths, now=now)
 
     async def _recheck(
         self, message: ConversationMessage, session: SupervisorSession, named: list[int],
