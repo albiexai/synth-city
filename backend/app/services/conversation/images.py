@@ -15,13 +15,14 @@ import stat
 from collections.abc import AsyncIterable, Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
 from typing import BinaryIO, TypeVar
 
-from sqlalchemy import update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.models.database import ConversationImage
+from app.models.database import ConversationImage, ConversationMessage
 from app.services.agent_bridge.attachments import IMAGE_HEAD_BYTES, image_type
 from app.services.conversation.tasks import to_the_end
 from app.services.installation.layout import InstallationLayout
@@ -157,6 +158,13 @@ async def mark_ready(db: AsyncSession, image_id: int, stored: StoredImage) -> bo
         update(ConversationImage).where(ConversationImage.id == image_id, ConversationImage.state == "waiting")
         .values(state="ready", **asdict(stored)).returning(ConversationImage.id))
     return changed.scalar_one_or_none() is not None
+
+
+async def images_in_a_day(db: AsyncSession, actor_id: int, now: datetime) -> int:
+    """The images of this Supervisor in the last 24 hours, both directions. The caller holds the policy lock."""
+    return await db.scalar(select(func.count(ConversationImage.id)).join(
+        ConversationMessage, ConversationMessage.id == ConversationImage.message_id).where(
+        ConversationMessage.actor_id == actor_id, ConversationImage.created_at > now - timedelta(days=1)))
 
 
 def _open_checked(layout: InstallationLayout, image: StoredImage | ConversationImage) -> BinaryIO:
