@@ -35,7 +35,7 @@ The owner's side is described in [Chat with your Supervisor](/features/superviso
 
 ### Reserved actions
 
-Before one of these actions, the Supervisor sends its owner a `confirmation_request`, waits for the "yes", and claims it with `synth_city_claim_confirmation`. The "yes" counts once, for that action on that target.
+Before one of these actions, the Supervisor sends its owner a `confirmation_request`, waits for the "yes", and claims it with `synth_city_claim_confirmation`. The "yes" counts once, for that action on that target. Until the owner writes, the Supervisor sends nothing else to the chat: any other message from it cancels the request.
 
 1. Publish, tag or delete a release, or announce one.
 2. Merge into the default branch, or change its protection. Merges that the team's policy makes in a release branch are not reserved.

@@ -419,7 +419,8 @@ def synth_city_reply_to_owner(
     progress and final answer a message of the owner: give its reference. final also marks it as answered.
     unprompted starts a message yourself, without a reference. It goes to the chat your owner chose, at most 6 in
     an hour and 30 in a day. confirmation_request asks the owner to confirm one action on one target; only this
-    kind has action and target.
+    kind has action and target. After it, send nothing else until the owner writes: any other message, also a final,
+    cancels the request.
     idempotency_key is 8 to 64 characters of A-Z a-z 0-9 _ -. Make a new key for each new message. If the outcome is
     unknown, repeat the call with the same key and the same arguments: it never sends twice. The same call later
     reads the state again: queued, sent or failed.
@@ -438,6 +439,11 @@ def synth_city_reply_to_owner(
     result = _synth_city_request("POST", "conversation", "/replies", json=reply)
     if result.get("outcome") == "unknown":
         result["suggestion"] = "Repeat this call with the same idempotency_key and arguments. It never sends twice."
+    elif kind == "confirmation_request" and result["ok"] and result["data"].get("state") in ("queued", "sent"):
+        # Not after "failed": the factory has cancelled that request, and the owner may never write.
+        result["suggestion"] = (
+            "Send nothing else to the chat until your owner writes, also no final. "
+            "Any other message cancels this request.")
     return result
 
 

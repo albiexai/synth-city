@@ -66,6 +66,25 @@ def test_reply_to_owner_sends_every_argument_by_pane_identity(actor_transport):
     assert options["headers"] == {"X-Synth-City-Supervisor-Session": "17"}
 
 
+@pytest.mark.parametrize("kind, status, answer, waits", [
+    ("confirmation_request", 200, {"state": "queued"}, True), ("confirmation_request", 200, {"state": "sent"}, True),
+    # It did not arrive, and the factory has cancelled it. The owner would never write.
+    ("confirmation_request", 200, {"state": "failed"}, False),
+    ("confirmation_request", 409, {"detail": "conversation_confirmation_off"}, False),
+    *((kind, 200, {"state": "queued"}, False) for kind in ("progress", "final", "unprompted"))])
+def test_only_a_stored_request_says_to_send_nothing_else(actor_transport, monkeypatch, kind, status, answer, waits):
+    monkeypatch.setattr(shim.httpx, "request", lambda method, url, **_: httpx.Response(
+        status, json=answer, request=httpx.Request(method, url)))
+    first, repeated = (shim.synth_city_reply_to_owner("Done.", kind, "synthetic-key") for _ in range(2))
+    assert first == repeated and first["ok"] == (status == 200)
+    assert ("cancels this request" in first.get("suggestion", "")) == waits
+
+
+def test_the_reply_tool_says_what_cancels_a_request():
+    text = " ".join(shim.synth_city_reply_to_owner.__doc__.split())
+    assert "send nothing else until the owner writes: any other message, also a final, cancels the request." in text
+
+
 def test_reply_with_an_unknown_outcome_can_be_repeated(actor_transport, monkeypatch):
     def lost(*_args, **_kwargs):
         raise httpx.ReadTimeout("fixture")
