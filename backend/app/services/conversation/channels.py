@@ -1,5 +1,5 @@
 """The chat channels that run in this controller. A channel that did not register is off."""
-from collections.abc import Callable
+from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import BinaryIO, Literal, Protocol
@@ -48,6 +48,17 @@ class ChannelAdapter(Protocol):
 
     async def find_sent(self, link: ConversationLink, part: OutboundPart) -> Sent | Retry | None:
         """``Retry``: the channel cannot look yet. The part is not sent again in the meantime."""
+
+    def is_proved(self, link: ConversationLink) -> bool:
+        """Whether the channel has proved the account of this link, and still has it. It asks nobody."""
+
+    async def load(
+        self, link: ConversationLink, file_id: str, write: Callable[[AsyncIterable[bytes]], Awaitable[None]],
+    ) -> Retry | Refused | None:
+        """Give the bytes of a file of the owner to ``write``, once. None: all of them. ``Retry``: also without a proof.
+
+        The errors of ``write`` pass through.
+        """
 
 
 @dataclass(frozen=True)

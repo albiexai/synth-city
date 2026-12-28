@@ -199,6 +199,8 @@ async def receive(db: AsyncSession, event: InboundEvent, *, now: datetime) -> In
         result, actor_id = await _receive(db, _with_clock_rule(event, now), now)
     if actor_id is not None:
         signals.wake_worker(actor_id)
+        if event.images:
+            signals.wake_loader()
     return result
 
 
