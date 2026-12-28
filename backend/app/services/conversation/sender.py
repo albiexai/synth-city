@@ -1,18 +1,25 @@
 """Send the stored messages to the owner: in order, and never twice on a guess (v4.7, #2748).
 
 These are the delivery rules of the v4.7 conversation plan. No transaction is open during a call to a channel.
+
+An image takes two calls. ``prepare`` uploads it while its part is still ``waiting``, so after a stop it can be done
+again. ``send`` shares it, and like a text it is never done again unless the channel clearly refused it for now.
 """
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
-from typing import TypeVar
+from functools import partial
+from typing import BinaryIO, TypeVar
 
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.models.database import ConversationConfirmation, ConversationLink, ConversationMessage, ConversationPart
-from app.services.conversation.channels import ChannelAdapter, Refused, Retry, Sent, Unclear
+from app.models.database import (
+    ConversationConfirmation, ConversationImage, ConversationLink, ConversationMessage, ConversationPart,
+)
+from app.services.conversation import images
+from app.services.conversation.channels import ChannelAdapter, Prepared, Refused, Retry, Sent, Unclear
 from app.services.conversation.limits import SEND_ATTEMPTS_PER_PART, SEND_RETRY_DELAYS, UNSENT_PART_MAX_AGE
 from app.services.conversation.outbound import lock_transaction
 from app.services.conversation.states import move
@@ -176,6 +183,15 @@ class ConversationSender:
             return taken
         chat, to_send, was_sending, attempt, deadline = taken
         adapter = self._adapters[chat.channel]
+        if to_send.image and not was_sending:
+            uploaded = await self._prepare(adapter, chat, to_send)
+            if not isinstance(uploaded, Prepared):
+                await to_the_end(self._store(uploaded, to_send, attempt, deadline, preparing=True))
+                return _AT_ONCE
+            taken = await to_the_end(self._take(link_id, (to_send.part_id, attempt, uploaded.external_file_id)))
+            if not isinstance(taken, tuple):
+                return taken
+            chat, to_send, *_ = taken
         answer = Unclear() if was_sending else await _ask(adapter.send, chat, to_send)
         if not isinstance(answer, (Sent, Retry, Refused)):
             found = await _ask(adapter.find_sent, chat, to_send)
@@ -185,10 +201,35 @@ class ConversationSender:
         await to_the_end(self._store(answer, to_send, attempt, deadline))
         return _AT_ONCE
 
+    async def _prepare(
+        self, adapter: ChannelAdapter, chat: ConversationLink, to_send: OutboundPart,
+    ) -> Prepared | Retry | Refused:
+        """Upload the image. Nobody sees it yet, so every failure without a clear answer can be tried again."""
+        file = await self._open(to_send.image)
+        if isinstance(file, (Retry, Refused)):
+            return file
+        with file:
+            answer = await _ask(partial(adapter.prepare, file=file), chat, to_send)
+        return answer if isinstance(answer, (Prepared, Retry, Refused)) else Retry(None)
+
+    async def _open(self, image: ConversationImage) -> BinaryIO | Retry | Refused:
+        try:
+            # The address of the database whose rows are sent, and not a setting.
+            folder = await asyncio.to_thread(images.image_folder, self._sessions.kw["bind"].url)
+            return Refused("image_unavailable") if folder is None else await images.open_image(folder, image)
+        except images.ImageUnavailable:
+            return Refused("image_unavailable")
+        except images.ImageStorageFailed:
+            return Retry(None)
+
     async def _take(
-        self, link_id: int,
+        self, link_id: int, uploaded: tuple[int, int, str] | None = None,
     ) -> tuple[ConversationLink, OutboundPart, bool, int, datetime] | timedelta | None:
-        """The part to send now, after its state is ``sending``. Else what ``_send_next`` answers."""
+        """The part to send now, after its state is ``sending``. Else what ``_send_next`` answers.
+
+        An image is first taken to be uploaded, and stays ``waiting``. ``uploaded`` is the result: the part, the
+        attempt and the id of the file. It counts only when both are still the same.
+        """
         part, message, link = ConversationPart, ConversationMessage, ConversationLink
         async with self._sessions.begin() as db:
             await lock_transaction(db)
@@ -203,32 +244,45 @@ class ConversationSender:
             chat, first, attempt = row.ConversationLink, row.ConversationPart, row.ConversationPart.attempts
             to_send, deadline = await outbound_part(db, first), row.created_at + UNSENT_PART_MAX_AGE
             was_sending = first.state == "sending"
+            if uploaded and (was_sending or uploaded[:2] != (first.id, attempt)):
+                return _AT_ONCE
             if not was_sending:
                 if chat.removed_at is not None or now >= deadline:
                     code = "stale" if chat.removed_at is None else "link_removed"
                     await record_failed(db, first.id, code, now=now)
                     return _AT_ONCE
-                if first.next_attempt_at is not None and first.next_attempt_at > now:
-                    return first.next_attempt_at - now
-                attempt += 1
-                await move(db, part, first.id, from_="waiting", to="sending", now=now)
-                await db.execute(update(part).where(part.id == first.id).values(attempts=attempt))
+                if not uploaded:
+                    if first.next_attempt_at is not None and first.next_attempt_at > now:
+                        return first.next_attempt_at - now
+                    if attempt >= SEND_ATTEMPTS_PER_PART:  # The controller stopped during the last upload.
+                        await record_failed(db, first.id, "attempts_used_up", now=now)
+                        return _AT_ONCE
+                    attempt += 1
+                    await db.execute(update(part).where(part.id == first.id).values(attempts=attempt))
+                if uploaded or not to_send.image:
+                    await move(db, part, first.id, from_="waiting", to="sending", now=now)
+                if uploaded:
+                    to_send.image.external_file_id = uploaded[2]
         return chat, to_send, was_sending, attempt, deadline
 
     async def _store(
-        self, answer: Sent | Retry | Refused, to_send: OutboundPart, attempt: int, deadline: datetime,
+        self, answer: Sent | Retry | Refused, to_send: OutboundPart, attempt: int, deadline: datetime, *,
+        preparing: bool = False,
     ) -> None:
         part = ConversationPart
         async with self._sessions.begin() as db:
             await lock_transaction(db)
             now = self._clock()
+            if preparing and not await db.scalar(select(part.id).where(
+                    part.id == to_send.part_id, part.state == "waiting", part.attempts == attempt)):
+                return
             if isinstance(answer, Sent):
                 await record_sent(db, to_send.part_id, answer, now=now)
             elif isinstance(answer, Refused):
                 await record_failed(db, to_send.part_id, answer.code, now=now)
             elif attempt >= SEND_ATTEMPTS_PER_PART:
                 await record_failed(db, to_send.part_id, "attempts_used_up", now=now)
-            elif await move(db, part, to_send.part_id, from_="sending", to="waiting", now=now):
+            elif preparing or await move(db, part, to_send.part_id, from_="sending", to="waiting", now=now):
                 # The longer time counts. In this order, a time that is no number does not.
                 wait = max(SEND_RETRY_DELAYS[attempt - 1].total_seconds(), answer.after_seconds or 0)
                 wait = min((deadline - now).total_seconds(), wait)

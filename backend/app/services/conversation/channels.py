@@ -2,7 +2,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import BinaryIO, Literal, Protocol
 
 from app.models.database import ConversationLink
 from app.services.conversation.store import OutboundPart
@@ -31,8 +31,18 @@ class Refused:
     code: str
 
 
+@dataclass(frozen=True)
+class Prepared:
+    """The channel has the bytes of an image, and nobody can see it yet."""
+
+    external_file_id: str
+
+
 class ChannelAdapter(Protocol):
     channel: str
+
+    async def prepare(self, link: ConversationLink, part: OutboundPart, file: BinaryIO) -> Prepared | Retry | Refused:
+        """Upload the image of this part without showing it. ``send`` then shares it. Each call is a new upload."""
 
     async def send(self, link: ConversationLink, part: OutboundPart) -> Sent | Retry | Unclear | Refused: ...
 

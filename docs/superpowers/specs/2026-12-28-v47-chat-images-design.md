@@ -69,11 +69,12 @@ The rule about words inside an image (a screenshot can show any web page) is in 
 7. **Each image is a part of its own after the parts of the text.** The sender keeps its order and its rules. The mark "(1/3)" counts only the parts of the text. The limit of 20 parts counts all.
 
 **Never twice.** An upload to Slack has three steps: get an address and a file id, send the bytes, share the file in the chat. Nothing is visible before the third step, and Slack throws away an upload that is not finished. So an image part gets a step before `send`:
-- **`prepare` does steps 1 and 2,** while the part is still `waiting`. It counts as an attempt before it starts, and a part that has used its 5 attempts fails without a new one, also after a restart. A failure or a timeout is an ordinary retry: 5 attempts with the pauses that exist. It compares the file with its `sha256` first.
-- **Then, under the lock,** the sender checks that the part is still the first one, still `waiting`, its link still exists and the 30 minutes are not over. It stores the file id and `sending` together.
+- **`prepare` does steps 1 and 2,** while the part is still `waiting`. It counts as an attempt before it starts, and a part that has used its 5 attempts fails without a new one, also after a restart. One attempt is one `prepare` and the `send` after it, so there are 5 for both together. A failure or a timeout of `prepare` is an ordinary retry with the pauses that exist. It compares the file with its `sha256` first.
+- **Then, under the lock,** the sender checks that the part is still the first one, still `waiting`, still in the attempt that this `prepare` belongs to, its link still exists and the 30 minutes are not over. It stores the file id and `sending` together. Otherwise it does not use the upload.
 - **`send` does only step 3.** So `sending` still means "it can have arrived". `prepare` and `send` each have the limit of 60 seconds.
+- **When Slack clearly refuses step 3 only for now,** for example because of a rate limit, the image was not shared. The part waits again, and the next attempt makes a new upload with a new file id and shares that one. Any other refusal ends the part.
 - **The answer of step 3** has no time and no message id. For an image part, `Sent` has the file id and the controller's time. No image part belongs to a confirmation request, so nothing depends on that time.
-- **When the answer is unknown,** the sender looks up the stored file id, as often as it does for a text. Only this file in this chat is proof. No proof does not mean "not shared": the part fails with `send_unclear`. Step 3 is never done twice.
+- **When the answer is unknown,** also after an error or a timeout, the sender only looks up the stored file id, as often as it does for a text. Only this file in this chat is proof. No proof does not mean "not shared": the part fails with `send_unclear`. Step 3 is never done again after an unknown answer.
 
 **The address for the bytes** comes from Slack and must be `https://files.slack.com` without a port or a user name (the measurement confirms the host). It gets no bot token, and no redirect is followed.
 
