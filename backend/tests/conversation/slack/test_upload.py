@@ -76,12 +76,14 @@ async def test_the_bytes_go_without_the_token(slack):
     "http://files.slack.com/F1", "https://files.slack.com.example.org/F1", "https://notfiles.slack.com/F1",
     "https://slack.com/F1", "https://files.slack.com:444/F1", "https://somebody@files.slack.com/F1",
     "https://files.slack.com@example.org/F1", "https://files.slack.com\\@example.org/F1", "https://files.slack.com",
-    "https://files.slack.com/F1\n"])
-async def test_no_bytes_to_another_address(slack, address):
+    "https://files.slack.com/F1\n", "https://files.slack.com/invented-secret\ud800"])
+async def test_no_bytes_to_another_address(slack, address, caplog):
+    caplog.set_level(logging.DEBUG)
     slack.answers["files.getUploadURLExternal"] = PLACE | {"upload_url": address}
     host = Host()
-    assert await upload(slack, host) == Refused("foreign_file_address")
-    assert host.requests == []
+    shown = await upload(slack, host)
+    assert shown == Refused("foreign_file_address") and host.requests == []
+    assert "files.slack" not in caplog.text + repr(shown) and "invented-secret" not in caplog.text + repr(shown)
 
 
 async def test_a_redirect_is_not_followed(slack):
