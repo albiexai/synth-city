@@ -13,15 +13,20 @@ INVALID = "conversation_request_invalid"
 async def read_quiet_json(
     request: Request, *, max_bytes: int, fields: Mapping[str, type | UnionType],
 ) -> dict[str, Any]:
-    """The value of each field. One that is missing is None, so its type must allow that.
-
-    The refusals are 413 and 400 with one fixed code. A field that is not in ``fields`` is also refused.
-    """
+    """The fields of the body, as in ``quiet_fields``. A body that is too long is refused with 413."""
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > max_bytes:
             raise HTTPException(413, detail=INVALID, headers=_NO_STORE)
         body.extend(chunk)
+    return quiet_fields(body, fields)
+
+
+def quiet_fields(body: str | bytes | bytearray, fields: Mapping[str, type | UnionType]) -> dict[str, Any]:
+    """The value of each field. One that is missing is None, so its type must allow that.
+
+    The refusal is 400 with one fixed code. A field that is not in ``fields`` is also refused.
+    """
     try:
         payload = json.loads(body)
     except (ValueError, RecursionError):
