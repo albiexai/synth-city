@@ -5,7 +5,7 @@ process, that both tokens belong to them. `hello` names the app of only one toke
 event for our bot, or that our bot can read the chat of the link: Slack lets a bot read only the chats it is in.
 """
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -19,11 +19,15 @@ from app.services.conversation import channels
 from app.services.conversation.channels import Prepared, Refused, Retry, Sent, Unclear
 from app.services.conversation.limits import CLOCK_AHEAD_ACCEPTED
 from app.services.conversation.slack import events
-from app.services.conversation.slack.client import SlackClient, SlackIdentity
+from app.services.conversation.slack.client import (
+    _NOT_ACCEPTED, _UNCLEAR, TOKEN_REFUSED, SlackClient, SlackError, SlackIdentity,
+)
 from app.services.conversation.slack.socket import SlackSocket, _utc_now
 from app.services.conversation.store import OutboundPart
 
 _STOP_LIMIT = 10  # seconds
+# An image waits also when Slack refuses the bot token: a restart with the right one can still load it.
+_LOAD_LATER = _NOT_ACCEPTED | _UNCLEAR | TOKEN_REFUSED | {"token_expired", "not_authed"}
 
 
 def _part_key(part: OutboundPart) -> str:
@@ -102,6 +106,25 @@ class SlackChannel:
         # Our clock can be ahead of Slack's.
         return await self._client.find_part(
             link.chat_key, _part_key(part), since=part.created_at - CLOCK_AHEAD_ACCEPTED)
+
+    def is_proved(self, link: ConversationLink) -> bool:
+        """What ``_obstacle`` found, without a question to Slack."""
+        return (self.socket.status.state != "refused" and self.socket.account_key == link.account_key
+                and self._proof().done)
+
+    async def load(
+        self, link: ConversationLink, file_id: str, write: Callable[[AsyncIterable[bytes]], Awaitable[None]],
+    ) -> Retry | Refused | None:
+        """An image of the owner. An account that is not proved decides nothing, so the image waits."""
+        if obstacle := await self._obstacle(link):
+            return obstacle if isinstance(obstacle, Retry) else Retry(None)
+        try:
+            file = await self._client.file_info(file_id, owner=link.sender_key)
+            async with self._client.download(file) as pieces:
+                await write(pieces)
+        except SlackError as error:
+            return Retry(error.after_seconds) if error.code in _LOAD_LATER else Refused(error.code)
+        return None
 
     async def _run(self, sessions: async_sessionmaker[AsyncSession]) -> None:
         async def handle(payload: dict) -> None:
