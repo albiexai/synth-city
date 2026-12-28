@@ -213,7 +213,8 @@ class BadDisk:
 
 @pytest.mark.parametrize("what", ["address", "disk"])
 async def test_an_error_before_the_share_ends_after_five_attempts(files, monkeypatch, caplog, what):
-    """An error that the client does not know. Nothing was shared, so nobody looks."""
+    """An error that the client does not know gets all its attempts. An address that cannot be encoded is refused at
+    once. Nothing was shared, so nobody looks."""
     caplog.set_level(logging.DEBUG)
     message = await files.write(PNG)
     if what == "address":
@@ -225,8 +226,10 @@ async def test_an_error_before_the_share_ends_after_five_attempts(files, monkeyp
         monkeypatch.setattr(images, "open_image", opened)
     async with files.factory.sessions.begin() as db:  # the text has its own attempts
         await db.execute(update(ConversationPart).where(ConversationPart.part_no == 1).values(state="sent"))
-    await files.run(30, 120, 420)
-    assert files.steps == [UP[0]] * 4 and await files.parts(message) == [("failed", "attempts_used_up", None)]
+    refused, retried = ((), 1, "foreign_file_address"), ((30, 120, 420), 4, "attempts_used_up")
+    waits, tries, code = refused if what == "address" else retried
+    await files.run(*waits)
+    assert files.steps == [UP[0]] * tries and await files.parts(message) == [("failed", code, None)]
     assert files.posts == [NOT_SENT] and "invented-secret" not in caplog.text
 
 
