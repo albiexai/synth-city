@@ -214,6 +214,12 @@ async def mark_ready(db: AsyncSession, image_id: int, stored: StoredImage) -> bo
     return changed.scalar_one_or_none() is not None
 
 
+async def is_used(db: AsyncSession, stored: StoredImage) -> bool:
+    """Whether a row means this file, also one that the caller has not committed yet."""
+    return await db.scalar(
+        select(ConversationImage.id).where(ConversationImage.file_name == stored.file_name)) is not None
+
+
 async def images_in_a_day(db: AsyncSession, actor_id: int, now: datetime) -> int:
     """The images of this Supervisor in the last 24 hours, both directions. The caller holds the policy lock."""
     return await db.scalar(select(func.count(ConversationImage.id)).join(
@@ -298,6 +304,12 @@ def _delete(folder: ImageFolder, names: Iterable[str]) -> int:
     finally:
         os.close(directory)
     return left
+
+
+async def delete_files(folder: ImageFolder, stored: Iterable[StoredImage]) -> None:
+    """Delete files that no row means. What cannot be deleted now goes with the clean-up."""
+    with suppress(ImageStorageFailed):
+        await _on_disk(_delete, folder, [image.file_name for image in stored])
 
 
 def delete_all(folder: ImageFolder) -> tuple[int, int]:
