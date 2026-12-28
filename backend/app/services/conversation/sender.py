@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import BinaryIO, TypeVar
 
-from sqlalchemy import func, select, update
+from sqlalchemy import exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.database import (
@@ -21,6 +21,7 @@ from app.models.database import (
 from app.services.conversation import images
 from app.services.conversation.channels import ChannelAdapter, Prepared, Refused, Retry, Sent, Unclear
 from app.services.conversation.limits import SEND_ATTEMPTS_PER_PART, SEND_RETRY_DELAYS, UNSENT_PART_MAX_AGE
+from app.services.conversation.notices import notify
 from app.services.conversation.outbound import lock_transaction
 from app.services.conversation.states import move
 from app.services.conversation.store import OutboundPart, outbound_part
@@ -31,6 +32,12 @@ T = TypeVar("T")
 UNFINISHED = ("waiting", "sending")
 _CALL_LIMIT = timedelta(seconds=60)  # A channel has shorter limits of its own. This one ends a call that hangs.
 _AT_ONCE = timedelta(0)
+# What the owner reads when an image of a reply failed with this code. For every other one: reply_image_not_sent.
+_IMAGE_NOTICES = {"missing_scope": "reply_image_permission_missing", "send_unclear": "reply_image_unclear"}
+
+
+class _NoticeFailed(Exception):
+    """The transaction cannot be used any more. ``_with_notice`` does its work again without the notice."""
 
 
 def _utc_now() -> datetime:
@@ -59,10 +66,22 @@ async def record_sent(db: AsyncSession, part_id: int, sent: Sent, *, now: dateti
     return True
 
 
-async def record_failed(db: AsyncSession, part_id: int, code: str, *, now: datetime) -> bool:
+async def _tell_about_image(db: AsyncSession, message_id: int, code: str, now: datetime) -> None:
+    """The notice for a failed reply, when all its text has arrived and the link still exists."""
+    part, image, message, link = ConversationPart, ConversationImage, ConversationMessage, ConversationLink
+    text_is_missing = exists().where(
+        part.message_id == message_id, part.state != "sent", ~exists().where(image.part_id == part.id))
+    reply = await db.scalar(select(message).join(link, link.id == message.link_id).where(
+        message.id == message_id, link.removed_at.is_(None), ~text_is_missing))
+    if reply:
+        await notify(db, reply, _IMAGE_NOTICES.get(code, "reply_image_not_sent"), now=now)
+
+
+async def record_failed(db: AsyncSession, part_id: int, code: str, *, now: datetime, tell: bool = True) -> bool:
     """The part will not arrive, so its message fails, and its confirmation request is cancelled.
 
     The code is fixed, never chat text. False, and no change, when the part has its result already. The caller commits.
+    With ``tell``, the owner gets a notice when only images are missing.
     """
     part, confirmation = ConversationPart, ConversationConfirmation
     await lock_transaction(db)
@@ -75,7 +94,22 @@ async def record_failed(db: AsyncSession, part_id: int, code: str, *, now: datet
     await move(db, ConversationMessage, message_id, from_="queued", to="failed", reason=code, now=now)
     if request := await db.scalar(select(confirmation.id).where(confirmation.message_id == message_id)):
         await move(db, confirmation, request, from_="sending", to="cancelled", reason=code, now=now)
+    if tell:
+        try:
+            await _tell_about_image(db, message_id, code, now)
+        except Exception as error:
+            raise _NoticeFailed(type(error).__name__) from None
     return True
+
+
+async def _with_notice(work: Callable[..., Awaitable[T]], *args, **options) -> T:
+    """Store a failure and its notice together. When the notice fails, store the failure alone: it matters more."""
+    try:
+        return await work(*args, **options)
+    except _NoticeFailed as error:
+        logger.warning("A failed chat message is stored without its notice (%s)", error)
+        stop_if_cancelled()
+    return await work(*args, **options, tell=False)
 
 
 async def _pause(woken: asyncio.Event, time: timedelta) -> None:
@@ -117,20 +151,25 @@ class ConversationSender:
 
     async def recover(self) -> None:
         """Look up the parts that a stopped controller was sending. Then end the parts that are too old."""
-        part, message = ConversationPart, ConversationMessage
         for link_id in await self._links_with_parts("sending"):
             try:
                 await self._send_next(link_id)
             except Exception as error:  # ``run`` looks again
                 logger.warning("Chat link %s was not recovered (%s)", link_id, type(error).__name__)
+        while await _with_notice(self._end_next_old):
+            pass
+
+    async def _end_next_old(self, *, tell: bool = True) -> bool:
+        """End the first message that is too old. Each one has its own transaction, so a notice that fails is alone."""
+        part, message = ConversationPart, ConversationMessage
         async with self._sessions.begin() as db:
             await lock_transaction(db)
             # For every channel. A part that a connector has taken can still arrive, so its message stays.
             taken = select(part.message_id).where(part.state == "sending")
-            for part_id in (await db.scalars(select(func.min(part.id)).join(message).where(
-                    part.state == "waiting", message.created_at <= self._clock() - UNSENT_PART_MAX_AGE,
-                    message.id.not_in(taken)).group_by(message.id))).all():
-                await record_failed(db, part_id, "stale", now=self._clock())
+            part_id = await db.scalar(select(part.id).join(message).where(
+                part.state == "waiting", message.created_at <= self._clock() - UNSENT_PART_MAX_AGE,
+                message.id.not_in(taken)).order_by(message.id, part.part_no).limit(1))
+            return part_id is not None and await record_failed(db, part_id, "stale", now=self._clock(), tell=tell)
 
     async def run(self) -> None:
         """One task for each link that has parts to send. They stop with this call."""
@@ -178,7 +217,7 @@ class ConversationSender:
 
     async def _send_next(self, link_id: int) -> timedelta | None:
         """Bring the link's first unfinished part one step on. The time until the next step, or None without a part."""
-        taken = await to_the_end(self._take(link_id))
+        taken = await to_the_end(_with_notice(self._take, link_id))
         if not isinstance(taken, tuple):
             return taken
         chat, to_send, was_sending, attempt, deadline = taken
@@ -186,9 +225,10 @@ class ConversationSender:
         if to_send.image and not was_sending:
             uploaded = await self._prepare(adapter, chat, to_send)
             if not isinstance(uploaded, Prepared):
-                await to_the_end(self._store(uploaded, to_send, attempt, deadline, preparing=True))
+                await to_the_end(_with_notice(self._store, uploaded, to_send, attempt, deadline, preparing=True))
                 return _AT_ONCE
-            taken = await to_the_end(self._take(link_id, (to_send.part_id, attempt, uploaded.external_file_id)))
+            taken = await to_the_end(_with_notice(
+                self._take, link_id, (to_send.part_id, attempt, uploaded.external_file_id)))
             if not isinstance(taken, tuple):
                 return taken
             chat, to_send, *_ = taken
@@ -198,7 +238,7 @@ class ConversationSender:
             if isinstance(found, Retry) and self._clock() < deadline:
                 return SEND_RETRY_DELAYS[0]  # It stays ``sending``, so the next step only looks again.
             answer = found if isinstance(found, Sent) else Refused("send_unclear")
-        await to_the_end(self._store(answer, to_send, attempt, deadline))
+        await to_the_end(_with_notice(self._store, answer, to_send, attempt, deadline))
         return _AT_ONCE
 
     async def _prepare(
@@ -223,7 +263,7 @@ class ConversationSender:
             return Retry(None)
 
     async def _take(
-        self, link_id: int, uploaded: tuple[int, int, str] | None = None,
+        self, link_id: int, uploaded: tuple[int, int, str] | None = None, *, tell: bool = True,
     ) -> tuple[ConversationLink, OutboundPart, bool, int, datetime] | timedelta | None:
         """The part to send now, after its state is ``sending``. Else what ``_send_next`` answers.
 
@@ -249,13 +289,13 @@ class ConversationSender:
             if not was_sending:
                 if chat.removed_at is not None or now >= deadline:
                     code = "stale" if chat.removed_at is None else "link_removed"
-                    await record_failed(db, first.id, code, now=now)
+                    await record_failed(db, first.id, code, now=now, tell=tell)
                     return _AT_ONCE
                 if not uploaded:
                     if first.next_attempt_at is not None and first.next_attempt_at > now:
                         return first.next_attempt_at - now
                     if attempt >= SEND_ATTEMPTS_PER_PART:  # The controller stopped during the last upload.
-                        await record_failed(db, first.id, "attempts_used_up", now=now)
+                        await record_failed(db, first.id, "attempts_used_up", now=now, tell=tell)
                         return _AT_ONCE
                     attempt += 1
                     await db.execute(update(part).where(part.id == first.id).values(attempts=attempt))
@@ -267,7 +307,7 @@ class ConversationSender:
 
     async def _store(
         self, answer: Sent | Retry | Refused, to_send: OutboundPart, attempt: int, deadline: datetime, *,
-        preparing: bool = False,
+        preparing: bool = False, tell: bool = True,
     ) -> None:
         part = ConversationPart
         async with self._sessions.begin() as db:
@@ -279,9 +319,9 @@ class ConversationSender:
             if isinstance(answer, Sent):
                 await record_sent(db, to_send.part_id, answer, now=now)
             elif isinstance(answer, Refused):
-                await record_failed(db, to_send.part_id, answer.code, now=now)
+                await record_failed(db, to_send.part_id, answer.code, now=now, tell=tell)
             elif attempt >= SEND_ATTEMPTS_PER_PART:
-                await record_failed(db, to_send.part_id, "attempts_used_up", now=now)
+                await record_failed(db, to_send.part_id, "attempts_used_up", now=now, tell=tell)
             elif preparing or await move(db, part, to_send.part_id, from_="sending", to="waiting", now=now):
                 # The longer time counts. In this order, a time that is no number does not.
                 wait = max(SEND_RETRY_DELAYS[attempt - 1].total_seconds(), answer.after_seconds or 0)
