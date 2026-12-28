@@ -1425,6 +1425,33 @@ class ConversationPart(Base):
     failure_code: Mapped[str | None] = mapped_column(String)
 
 
+class ConversationImage(Base):
+    """One image of a message. The file is in ``chat_image_dir``, and its row goes with the message or the part.
+
+    Never a file name, an address or a token of the chat service.
+    """
+
+    __tablename__ = "conversation_images"
+    __table_args__ = (
+        UniqueConstraint("message_id", "position"),
+        CheckConstraint("state <> 'ready' OR (file_name IS NOT NULL AND mime_type IS NOT NULL "
+                        "AND size_bytes IS NOT NULL AND sha256 IS NOT NULL)", name="ck_conversation_images_ready"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    message_id: Mapped[int] = mapped_column(ForeignKey("conversation_messages.id", ondelete="CASCADE"))
+    # Only for an image to the owner
+    part_id: Mapped[int | None] = mapped_column(ForeignKey("conversation_parts.id", ondelete="CASCADE"), unique=True)
+    position: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(String)  # waiting, ready, failed
+    external_file_id: Mapped[str | None] = mapped_column(String)
+    mime_type: Mapped[str | None] = mapped_column(String)
+    size_bytes: Mapped[int | None] = mapped_column(Integer)
+    sha256: Mapped[str | None] = mapped_column(String(64))
+    file_name: Mapped[str | None] = mapped_column(String)  # made by the factory
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class ConversationConfirmation(Base):
     """An action that the Supervisor asked the owner to confirm."""
 

@@ -113,14 +113,14 @@ def _stream_owner(layout: InstallationLayout) -> tuple[int, int | None]:
     if layout.mode != "dedicated":
         return owner, None
     if not layout.shared_group:
-        raise OSError("Supervisor streams require the installation shared group")
+        raise OSError("Folders of the controller require the installation shared group")
     try:
         controller = pwd.getpwnam(layout.controller_user)
         group = grp.getgrnam(layout.shared_group).gr_gid
     except KeyError as exc:
-        raise OSError("Supervisor stream accounts are unavailable") from exc
+        raise OSError("The accounts of the installation are unavailable") from exc
     if controller.pw_uid != owner:
-        raise OSError("Supervisor stream owner must be the configured controller")
+        raise OSError("The owner of this folder must be the configured controller")
     return owner, group
 
 
@@ -138,7 +138,7 @@ def _rename_noreplace(source: str, target: str, directory: int) -> None:
     except FileNotFoundError:
         os.rename(source, target, src_dir_fd=directory, dst_dir_fd=directory)
         return
-    raise FileExistsError(errno.EEXIST, "Supervisor stream directory appeared during creation")
+    raise FileExistsError(errno.EEXIST, "Folder appeared during creation")
 
 
 def _create_stream_root(parent: int, name: str, owner: int, group: int | None) -> None:
@@ -156,7 +156,7 @@ def _create_stream_root(parent: int, name: str, owner: int, group: int | None) -
         except FileExistsError:
             continue
     else:
-        raise OSError("Supervisor stream directory could not be created")
+        raise OSError("Folder could not be created")
     created = None
     try:
         directory = os.open(temporary, _DIRECTORY_FLAGS, dir_fd=parent)
@@ -164,7 +164,7 @@ def _create_stream_root(parent: int, name: str, owner: int, group: int | None) -
             info = os.fstat(directory)
             # A setgid parent passes its setgid bit to the new folder; nothing else may differ from mkdir's 0700.
             if info.st_uid != owner or stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o700 or os.listdir(directory):
-                raise StreamFolderRefused("Supervisor stream directory changed during creation")
+                raise StreamFolderRefused("Folder changed during creation")
             created = (info.st_dev, info.st_ino)
             if group is not None:
                 os.fchown(directory, -1, group)
@@ -211,14 +211,18 @@ def _open_folder(parent: int, name: str, owner: int, group: int | None) -> int:
 
 
 def _open_stream_root(layout: InstallationLayout, *, create: bool) -> tuple[int, int | None]:
-    """Open the stream root once and check it on the fd (#2568).
+    return open_controller_folder(layout, layout.supervisor_stream_dir, create=create)
+
+
+def open_controller_folder(layout: InstallationLayout, path: Path, *, create: bool) -> tuple[int, int | None]:
+    """Open a folder that only the controller writes, once, and check it on the fd (#2568). Its group comes with it.
 
     In Dedicated mode the root sits in the group-writable work root, so the agent user can rename or replace it. An
     existing folder is used only when it already has the expected owner, group and mode, and is never changed, so a
-    swap can only deny live output. Every later controller operation goes through this fd.
+    swap can only deny live output or images. Every later controller operation goes through this fd.
     """
     owner, group = _stream_owner(layout)
-    path = layout.supervisor_stream_dir.absolute()
+    path = path.absolute()
     parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         try:
@@ -233,7 +237,7 @@ def _open_stream_root(layout: InstallationLayout, *, create: bool) -> tuple[int,
         try:
             problem = _root_problem(os.fstat(root), owner, group)
             if problem is not None:
-                raise StreamFolderRefused(f"Supervisor stream directory {problem}")
+                raise StreamFolderRefused(f"Folder {problem}")
         except BaseException:
             os.close(root)
             raise
