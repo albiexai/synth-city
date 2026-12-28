@@ -116,7 +116,8 @@ async def _form(request: Request) -> AsyncIterator[tuple[Reply, list[UploadFile]
             raise _invalid()
         fields = quiet_fields(text, _REPLY_FIELDS | {"images": int})
         # A body that ends too early has fewer images, and the parser does not tell.
-        if not uploads or fields.pop("images") != len(uploads):
+        number = fields.pop("images")
+        if not uploads or type(number) is not int or number != len(uploads):  # ``True`` is an int and equals 1
             raise _invalid()
         if sum(upload.size for upload in uploads) > limits.REPLY_IMAGES_MAX_BYTES:
             raise ReplyRefused("conversation_images_too_large")
