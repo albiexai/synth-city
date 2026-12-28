@@ -1,12 +1,15 @@
-"""Close chat before the factory goes back to 4.6, which does not know the chat tables (v4.7, #2763).
+"""Close chat before the factory goes back to 4.6, which does not know the chat tables or images (v4.7, #2763, #3396).
 
 Run it with 4.7 still installed, after the Supervisors and the controller were stopped, in the backend folder and as
 the user of the controller: ``python -m app.services.conversation.close_for_downgrade``. A second run changes nothing.
 
-No controller may use the database from the first check until the last folder is moved. Two locks keep it out: the one
-that every start takes, and on SQLite also that of the database file. Importing ``app.database`` can move the files of
-an older installation, so what needs it is imported only after ``_database`` has taken care of that.
+No controller may use the database from the first check until the last folder is moved and the last image is deleted.
+Two locks keep it out: the one that every start takes, and on SQLite also that of the database file. Importing
+``app.database`` can move the files of an older installation, so what needs it is imported only after ``_database`` has
+taken care of that.
 """
+from __future__ import annotations
+
 import asyncio
 import os
 import pwd
@@ -17,12 +20,16 @@ from collections.abc import Collection, Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from sqlalchemy import DateTime, column, event, func, inspect, select, table, text, update
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
 from app.cli import dependencies, sign_in
+
+if TYPE_CHECKING:
+    from app.services.installation.layout import InstallationLayout
 
 REASON = "closed_for_downgrade"
 FOLDER = "supervisor-projects-4.7"
@@ -40,8 +47,8 @@ def _user_name(uid: int) -> str:
         return f"#{uid}"
 
 
-def _homes(settings) -> list[Path]:
-    """The homes where Supervisors keep their conversations. It refuses when this is not the controller's user."""
+def _homes(settings) -> tuple[InstallationLayout, list[Path]]:
+    """The layout, and the homes where Supervisors keep their conversations. It refuses another user."""
     from app.services.installation.layout import load_layout
     from app.utils.path_utils import scope_users
 
@@ -56,7 +63,7 @@ def _homes(settings) -> list[Path]:
             homes.append(Path(pwd.getpwnam(found.layout.agent_user).pw_dir))
     except LookupError:
         raise _Refused("The user of the agents does not exist on this computer.") from None
-    return list(dict.fromkeys(homes))
+    return found.layout, list(dict.fromkeys(homes))
 
 
 @contextmanager
@@ -246,7 +253,20 @@ def _move_folders(homes: Collection[Path], private: Collection[str]) -> tuple[in
     return moved, left
 
 
-async def _close(settings, homes: Collection[Path]) -> int:
+def _delete_images(database: str | URL, layout: InstallationLayout) -> tuple[int, list[str]]:
+    """Delete the chat images of this database. It returns how many, and what is left to do."""
+    from app.services.conversation.images import delete_all, image_folder
+
+    if (folder := image_folder(database, layout)) is None:
+        return 0, []  # such a database never had images
+    try:
+        deleted, left = delete_all(folder)
+    except OSError as error:
+        return 0, [f"The folder with chat images cannot be used ({type(error).__name__}): {folder.path}"]
+    return deleted, [f"Not every chat image could be deleted. This folder must be empty: {folder.path}"] if left else []
+
+
+async def _close(settings, layout: InstallationLayout, homes: Collection[Path]) -> int:
     database = dependencies._database(settings, write=True)
     from app.services.supervisor_sessions.private_folders import supervisor_project_folders
 
@@ -269,12 +289,13 @@ async def _close(settings, homes: Collection[Path]) -> int:
         print("Ended: " + ", ".join(f"{name} {number}" for name, number in ended.items()) + ".")
         # The connection is still open, and with it the lock of an SQLite file.
         moved, left = _move_folders(homes, private)
+        deleted, images_left = _delete_images(database, layout)
     finally:
         if connection.sync_connection is not None:
             await connection.close()
         await engine.dispose()
-    print(f"Moved folders: {moved}.")
-    if left:
+    print(f"Moved folders: {moved}. Deleted chat images: {deleted}.")
+    if left := left + images_left:
         print(*left, sep="\n")
         print("NOT FINISHED. Keep the controller stopped, do the steps above, and run this command again.")
         return 1
@@ -285,9 +306,9 @@ async def _close(settings, homes: Collection[Path]) -> int:
 def main() -> int:
     try:
         settings = sign_in._settings()
-        homes = _homes(settings)
+        layout, homes = _homes(settings)
         with _no_start(settings):
-            return asyncio.run(_close(settings, homes))
+            return asyncio.run(_close(settings, layout, homes))
     except (_Refused, dependencies._Refused, sign_in._Refused) as refusal:
         print(f"REFUSED: {refusal} {_AGAIN}", file=sys.stderr)
     except Exception as error:  # Only the type. The error of a database can quote the text.

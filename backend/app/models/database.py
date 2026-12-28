@@ -1426,7 +1426,7 @@ class ConversationPart(Base):
 
 
 class ConversationImage(Base):
-    """One image of a message. The file is in ``chat_image_dir``, and its row goes with the message or the part.
+    """One image of a message. The file is in its ``image_folder``, and its row goes with the message or the part.
 
     Never a file name, an address or a token of the chat service.
     """
