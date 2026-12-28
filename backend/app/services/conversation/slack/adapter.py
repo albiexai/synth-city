@@ -19,12 +19,14 @@ from app.services.conversation.channels import Refused, Retry, Sent, Unclear
 from app.services.conversation.limits import CLOCK_AHEAD_ACCEPTED
 from app.services.conversation.slack import events
 from app.services.conversation.slack.client import (
-    _NOT_ACCEPTED, _UNCLEAR, SlackClient, SlackError, SlackIdentity,
+    _NOT_ACCEPTED, _UNCLEAR, TOKEN_REFUSED, SlackClient, SlackError, SlackIdentity,
 )
 from app.services.conversation.slack.socket import SlackSocket, _utc_now
 from app.services.conversation.store import OutboundPart
 
 _STOP_LIMIT = 10  # seconds
+# An image waits also when Slack refuses the bot token: a restart with the right one can still load it.
+_LOAD_LATER = _NOT_ACCEPTED | _UNCLEAR | TOKEN_REFUSED | {"token_expired", "not_authed"}
 
 
 def _part_key(part: OutboundPart) -> str:
@@ -113,7 +115,7 @@ class SlackChannel:
             async with self._client.download(file) as pieces:
                 await write(pieces)
         except SlackError as error:
-            return Retry(error.after_seconds) if error.code in _NOT_ACCEPTED | _UNCLEAR else Refused(error.code)
+            return Retry(error.after_seconds) if error.code in _LOAD_LATER else Refused(error.code)
         return None
 
     async def _run(self, sessions: async_sessionmaker[AsyncSession]) -> None:

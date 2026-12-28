@@ -337,9 +337,10 @@ async def test_an_account_without_a_proof_is_not_asked_for_a_file(factory, why):
     ((429, "Retry-After: 60\r\n", {}), 200, Retry(60)), ({"ok": False, "error": "internal_error"}, 200, Retry(None)),
     ({"ok": False, "error": "missing_scope"}, 200, Refused("missing_scope")),
     (info(user="U9"), 200, Refused("file_of_another_user")), (info(mode="external"), 200, Refused("file_not_at_slack")),
+    *[({"ok": False, "error": code}, 200, Retry(None)) for code in ("token_revoked", "token_expired", "not_authed")],
     (info(), 503, Retry(None)), (info(), 302, Refused("file_refused")), (info(size=len(PNG) + 1), 200, Retry(None)),
-], ids=["rate limit", "no clear answer", "permission", "another user", "another place", "host fails", "sign-in page",
-        "not complete"])
+], ids=["rate limit", "no clear answer", "permission", "another user", "another place", "token revoked",
+        "token expired", "no token", "host fails", "sign-in page", "not complete"])
 async def test_what_slack_answers_ends_the_try_or_the_image(factory, answer, status, end):
     loading = Loading(factory, PNG, status=status)
     factory.slack.answers["files.info"] = answer
