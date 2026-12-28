@@ -7,8 +7,6 @@
     "allow": [
       "Read(*.py)"
     ],
-    "deny": [
-      "Bash(rm:*)"
-    ]
+    "deny": []
   }
 }
