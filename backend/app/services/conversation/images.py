@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO, NamedTuple, TypeVar
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -211,6 +211,13 @@ async def mark_ready(db: AsyncSession, image_id: int, stored: StoredImage) -> bo
         update(ConversationImage).where(ConversationImage.id == image_id, ConversationImage.state == "waiting")
         .values(state="ready", **asdict(stored)).returning(ConversationImage.id))
     return changed.scalar_one_or_none() is not None
+
+
+async def images_in_a_day(db: AsyncSession, actor_id: int, now: datetime) -> int:
+    """The images of this Supervisor in the last 24 hours, both directions. The caller holds the policy lock."""
+    return await db.scalar(select(func.count(ConversationImage.id)).join(
+        ConversationMessage, ConversationMessage.id == ConversationImage.message_id).where(
+        ConversationMessage.actor_id == actor_id, ConversationImage.created_at > now - timedelta(days=1)))
 
 
 def _open_checked(folder: ImageFolder, image: StoredImage | ConversationImage) -> BinaryIO:

@@ -8,20 +8,22 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Literal
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.models.database import ConversationConfirmation, ConversationLink, ConversationMessage
+from app.models.database import ConversationConfirmation, ConversationImage, ConversationLink, ConversationMessage
 from app.services.conversation import limits, signals
+from app.services.conversation.images import images_available, images_in_a_day
 from app.services.conversation.links import is_code_text, redeem_code, users_supervisors
 from app.services.conversation.notices import notify
 from app.services.conversation.outbound import lock_transaction
 from app.services.conversation.states import move
-from app.services.conversation.store import add_message
+from app.services.conversation.store import add_message, guarded_write
 
 IntakeResult = Literal["stored", "repeated", "linked", "ignored"]
 Change = Literal["edited", "deleted"]
+IMAGES_ON = False  # #3401 switches it on: only then does the worker wait for the images
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,8 @@ class InboundEvent:
     forwarded: bool = False
     edited: bool = False
     thread_id: str | None = None  # the first message of the thread that it was written in; None outside a thread
+    # The channel's ids of the images. Empty when one of the files is something else: then nothing is taken.
+    images: tuple[str, ...] = field(default=(), repr=False)
 
 
 @asynccontextmanager
@@ -75,7 +79,7 @@ async def _known(db: AsyncSession, event: InboundEvent) -> ConversationMessage |
 async def _redeem(db: AsyncSession, event: InboundEvent, now: datetime) -> ConversationLink | None:
     """The place of a code does not matter: a thread is no reason against it."""
     values = asdict(event)
-    del values["thread_id"]
+    del values["thread_id"], values["images"]
     return await redeem_code(db, **values, now=now)
 
 
@@ -118,23 +122,32 @@ async def _store(
     db: AsyncSession, link: ConversationLink, event: InboundEvent, *, state: str, reason: str | None = None,
     kind: str = "text", now: datetime,
 ) -> ConversationMessage:
-    """Only a message that waits keeps its text. The others count as a message in between."""
+    """Only a message that waits keeps its text and its images. The others count as a message in between."""
     message = await add_message(
         db, link, direction="in", speaker="owner", kind=kind, state=state, state_reason=reason, now=now,
-        body=event.text if state == "waiting" else None, content_kind=event.content_kind,
+        body=(event.text or "") if state == "waiting" else None, content_kind=event.content_kind,
         entry_method=event.entry_method, external_message_id=event.external_message_id, sent_at=event.sent_at,
         received_at=now, expires_at=event.sent_at + limits.MESSAGE_EXPIRY, forwarded=event.forwarded,
         edited=event.edited, thread_id=event.thread_id)
+    if state == "waiting" and event.images:
+        images = [{"message_id": message.id, "position": position, "state": "waiting", "external_file_id": file_id,
+                   "created_at": now} for position, file_id in enumerate(event.images, start=1)]
+        await guarded_write(db, lambda connection: connection.execute(insert(ConversationImage), images))
     await _cancel_passed_requests(db, link, event.sent_at, now)
     return message
 
 
 async def _refusal(db: AsyncSession, link: ConversationLink, event: InboundEvent, now: datetime) -> str | None:
-    if event.content_kind != "text" or not (event.text or "").strip():
+    with_images = IMAGES_ON and event.content_kind == "image" and bool(event.images)
+    if not with_images and (event.content_kind != "text" or not (event.text or "").strip()):
         return "not_text"
     if event.forwarded:
         return "forwarded"
-    if len(event.text) > limits.MESSAGE_MAX_CHARS:
+    if with_images and not images_available(db.get_bind().engine.url):
+        return "images_unavailable"
+    if with_images and len(event.images) > limits.IMAGES_PER_MESSAGE:
+        return "too_many_images"
+    if len(event.text or "") > limits.MESSAGE_MAX_CHARS:
         return "too_long"
     table = ConversationMessage
     count = select(func.count()).select_from(table).where(table.direction == "in")
@@ -145,7 +158,12 @@ async def _refusal(db: AsyncSession, link: ConversationLink, event: InboundEvent
         if await db.scalar(accepted.where(table.created_at > now - window)) >= most:
             return "rate"
     waiting = count.where(table.actor_id == link.actor_id, table.state == "waiting", table.expires_at > now)
-    return "queue_full" if await db.scalar(waiting) >= limits.WAITING_MESSAGES_PER_SUPERVISOR else None
+    if await db.scalar(waiting) >= limits.WAITING_MESSAGES_PER_SUPERVISOR:
+        return "queue_full"
+    if with_images and (await images_in_a_day(db, link.actor_id, now) + len(event.images)
+                        > limits.IMAGES_PER_SUPERVISOR_PER_DAY):
+        return "too_many_images_today"
+    return None
 
 
 async def _receive(db: AsyncSession, event: InboundEvent, now: datetime) -> tuple[IntakeResult, int | None]:
