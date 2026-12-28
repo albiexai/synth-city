@@ -254,10 +254,36 @@ async def test_an_image_is_not_lost_while_the_work_root_is_away(layout, monkeypa
         assert file.read() == PNG
 
 
-@pytest.mark.parametrize("name", ["../secret.png", "/etc/hostname", ".hidden", None])
+@pytest.mark.parametrize("kind, content, mime_type, extension", [
+    ("pdf", b"%PDF-1.7\nsynthetic", "application/pdf", "pdf"),
+    ("text", "Año;1\n".encode() * 9, "text/plain", "txt")])
+async def test_a_file_is_stored_only_for_a_caller_that_allows_its_kind(layout, kind, content, mime_type, extension):
+    folder, others = folder_of(layout), {"image", "pdf", "text"} - {kind}
+    for refusing in ({}, {"allowed": frozenset(others - {"text"})}):
+        with pytest.raises(images.ImageRefused, match="^image_wrong_type$"):
+            await images.write_image(folder, pieces(content), position=1, **refusing)
+    assert files(layout) == []
+    stored = await images.write_image(folder, pieces(content), position=3, allowed=frozenset({"image", kind}))
+    assert stored.mime_type == mime_type and stored.file_name.endswith(f"-3.{extension}")
+    assert files(layout) == [stored.file_name]
+    with await images.open_image(folder, stored) as opened:
+        assert opened.read() == content
+
+
+@pytest.mark.parametrize("extension", ["md", "csv", "json"])
+async def test_a_file_with_every_known_ending_opens_again(layout, extension):
+    stored = await write(layout)
+    renamed = replace(stored, file_name=f"{stored.file_name.removesuffix('png')}{extension}")
+    os.rename(folder_of(layout).path / stored.file_name, folder_of(layout).path / renamed.file_name)
+    with await images.open_image(folder_of(layout), renamed) as opened:
+        assert opened.read() == PNG
+
+
+@pytest.mark.parametrize("name", [f"{'0' * 32}-1.html", "../secret.png", "/etc/hostname", ".hidden", None])
 async def test_only_a_name_that_the_factory_made_is_opened(layout, name):
     await write(layout)
-    (folder_of(layout).path / ".hidden").write_bytes(PNG)
+    for made in (".hidden", f"{'0' * 32}-1.html"):
+        (folder_of(layout).path / made).write_bytes(PNG)
     (folder_of(layout).path.parent / "secret.png").write_bytes(PNG)
     image = images.StoredImage(name, "image/png", len(PNG), hashlib.sha256(PNG).hexdigest())
     with pytest.raises(images.ImageUnavailable):
