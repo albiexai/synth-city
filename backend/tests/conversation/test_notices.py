@@ -1,6 +1,8 @@
 """What the factory tells the owner about their message, and how often (v4.7, #2741)."""
 import asyncio
+import re
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
@@ -11,6 +13,7 @@ from app.services.conversation.limits import MESSAGE_EXPIRY
 from tests.conversation.conftest import NOW
 
 pytestmark = pytest.mark.asyncio
+ROOT = Path(__file__).resolve().parents[3]
 
 WORDS = "synthetic words of the owner"
 LATER = NOW + timedelta(seconds=15)
@@ -119,17 +122,30 @@ async def test_notice_has_no_message_text(sessions):
     ("no_bracketed_paste", "tmux 3.4", "this terminal runs in tmux 3.4. Your message waits until 12:20 UTC."),
     ("no_bracketed_paste", "tmux ", "this terminal runs in an unknown version of tmux. "),
     ("too_long", None, "longer than 4,000 characters"),
-    ("too_many_images", None, "more than 5 images"),
-    ("too_many_images_today", None, "100 images in 24 hours"),
+    ("too_many_files", None, "more than 5 files"),
+    ("too_many_files_today", None, "100 files in 24 hours"),
     ("queue_full", None, "20 messages already wait"),
     ("rate", None, "10 messages a minute and 60 an hour"),
     ("confirmation_expired", None, "in 30 minutes"),
-    ("reply_image_permission_missing", None, "the permission files:write"),
+    ("reply_file_permission_missing", None, "the permission files:write"),
 ])
 async def test_notice_names_the_time_and_the_numbers(sessions, reason, detail, words):
     message = await receive(sessions)
     await tell(sessions, message, reason, detail=detail)
     assert words in (await told(sessions, message))[0]
+
+
+async def test_no_old_name_is_left():
+    """What a caller or a person reads says "file". The table and the names in Python stay (#3479)."""
+    old = re.compile(
+        r"\b(?:conversation_images?_[a-z]|reply_image_|too_many_images|images?_unavailable|image_(?:not_loaded|"
+        r"too_large|permission_missing|wrong_type|empty|load_failed)\b)|[Aa]n image (?:of (?:your|this)|could|is too)")
+    assert old.search('"conversation_image_empty"') and not old.search('"conversation_images"')
+    places = ["backend/app/api/v1/conversation_agent.py", "backend/mcp_shim/agent_mail_server.py",
+              "backend/app/services/tool_catalog_schemas.json", "integrations/pi-agent-mail/manifest.ts",
+              "docs/api/agent-mail.md", "docs/features/supervisor-chat.md",
+              *(ROOT / "backend/app/services/conversation").rglob("*.py")]
+    assert [found for place in places if (found := old.findall((ROOT / place).read_text()))] == []
 
 
 async def test_unknown_reason_is_an_error_without_its_value(sessions):

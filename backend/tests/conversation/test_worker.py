@@ -228,7 +228,7 @@ async def test_unsupported_harness(desk):
         "failed", "harness_unsupported", "This Supervisor's harness does not support chat yet")
 
 
-@pytest.mark.parametrize("revision", [None, worker.CHAT_REVISION - 1])
+@pytest.mark.parametrize("revision", [None, 1])
 async def test_session_from_before_the_upgrade_gets_no_chat(desk, revision):
     await desk.change(SupervisorSession, chat_revision=revision)
     await desk.receive()

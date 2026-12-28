@@ -32,8 +32,8 @@ T = TypeVar("T")
 UNFINISHED = ("waiting", "sending")
 _CALL_LIMIT = timedelta(seconds=60)  # A channel has shorter limits of its own. This one ends a call that hangs.
 _AT_ONCE = timedelta(0)
-# What the owner reads when an image of a reply failed with this code. For every other one: reply_image_not_sent.
-_IMAGE_NOTICES = {"missing_scope": "reply_image_permission_missing", "send_unclear": "reply_image_unclear"}
+# What the owner reads when an image of a reply failed with this code. For every other one: reply_file_not_sent.
+_IMAGE_NOTICES = {"missing_scope": "reply_file_permission_missing", "send_unclear": "reply_file_unclear"}
 
 
 class _NoticeFailed(Exception):
@@ -74,7 +74,7 @@ async def _tell_about_image(db: AsyncSession, message_id: int, code: str, now: d
     reply = await db.scalar(select(message).join(link, link.id == message.link_id).where(
         message.id == message_id, link.removed_at.is_(None), ~text_is_missing))
     if reply:
-        await notify(db, reply, _IMAGE_NOTICES.get(code, "reply_image_not_sent"), now=now)
+        await notify(db, reply, _IMAGE_NOTICES.get(code, "reply_file_not_sent"), now=now)
 
 
 async def record_failed(db: AsyncSession, part_id: int, code: str, *, now: datetime, tell: bool = True) -> bool:
@@ -256,9 +256,9 @@ class ConversationSender:
         try:
             # The address of the database whose rows are sent, and not a setting.
             folder = await asyncio.to_thread(images.image_folder, self._sessions.kw["bind"].url)
-            return Refused("image_unavailable") if folder is None else await images.open_image(folder, image)
+            return Refused("file_unavailable") if folder is None else await images.open_image(folder, image)
         except images.ImageUnavailable:
-            return Refused("image_unavailable")
+            return Refused("file_unavailable")
         except images.ImageStorageFailed:
             return Retry(None)
 

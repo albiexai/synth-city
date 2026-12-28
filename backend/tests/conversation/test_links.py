@@ -135,7 +135,7 @@ async def test_expired_and_cancelled_codes_fail(factory):
 
 
 @pytest.mark.parametrize("columns", [
-    {"forwarded": True}, {"edited": True}, {"content_kind": "image"}, {"entry_method": "voice"},
+    {"forwarded": True}, {"edited": True}, {"content_kind": "file"}, {"entry_method": "voice"},
     {"entry_method": "unknown"},
 ])
 async def test_forwarded_or_edited_code_fails(factory, columns):
@@ -228,7 +228,7 @@ async def test_dead_link_is_replaced_by_its_owner_only(factory):
     ({}, []), ({}, ["U1"] * limits.LINK_ATTEMPTS_PER_SENDER),
     ({}, [f"S{number}" for number in range(limits.LINK_ATTEMPTS_PER_FACTORY)]),
     ({"forwarded": True}, []), ({"edited": True}, []), ({"entry_method": "unknown"}, []),
-    ({"content_kind": "image"}, []),
+    ({"content_kind": "file"}, []),
 ], ids=["plain", "sender limit", "factory limit", "forwarded", "edited", "not typed", "not text"])
 async def test_code_in_a_linked_chat_is_cancelled(factory, columns, attempts_of):
     """It was shown in the wrong place. The chat keeps its link, and nothing there counts as an attempt."""

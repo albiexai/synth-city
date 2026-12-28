@@ -35,7 +35,7 @@ def switched_on(monkeypatch):
 
 def picture(number=1, text=WORDS, count=1, **columns) -> intake.InboundEvent:
     return message(number, text, **{
-        "content_kind": "image", "images": tuple(f"F{number}X{each}" for each in range(1, count + 1)), **columns})
+        "content_kind": "file", "images": tuple(f"F{number}X{each}" for each in range(1, count + 1)), **columns})
 
 
 async def images(sessions) -> list[tuple]:
@@ -49,7 +49,7 @@ async def test_one_waiting_message_with_its_images(chats, woken, text, body, cou
     sent = picture(text=text, count=count)
     assert await take(chats, sent, sent) == ["stored", "repeated"]
     [row] = await inbound(chats)
-    assert (row.state, row.content_kind, row.body) == ("waiting", "image", body)
+    assert (row.state, row.content_kind, row.body) == ("waiting", "file", body)
     assert await images(chats) == [(row.id, each, "waiting", f"F1X{each}") for each in range(1, count + 1)]
     [first, *_] = await rows(chats, ConversationImage)
     assert (first.created_at, first.part_id, first.file_name) == (NOW, None, None)
@@ -57,7 +57,7 @@ async def test_one_waiting_message_with_its_images(chats, woken, text, body, cou
 
 
 @pytest.mark.parametrize("columns, reason, notice", [
-    ({"count": 6}, "too_many_images", "Your message ha"), ({"images": ()}, "not_text", "Only typed text"),
+    ({"count": 6}, "too_many_files", "Your message ha"), ({"images": ()}, "not_text", "Only typed text"),
     ({"content_kind": "other"}, "not_text", "Only typed text"), ({"forwarded": True}, "forwarded", "Only typed text"),
     ({"text": "x" * 4_001}, "too_long", "Your message is"),
 ])
@@ -94,7 +94,7 @@ async def test_a_database_without_a_fixed_place_takes_no_images():
             await db.flush()
             db.add(link(1))
         await take(sessions, picture(), message(2))
-        assert await states(sessions) == [("failed", "images_unavailable"), ("waiting", None)]
+        assert await states(sessions) == [("failed", "files_unavailable"), ("waiting", None)]
         assert await images(sessions) == [] and await told(sessions) == ["This factory ca"]
     finally:
         await engine.dispose()
@@ -138,7 +138,7 @@ async def test_images_of_a_day(chats, before, count, age, taken):
                         for each in range(many)])
     await take(chats, picture(count=count), message(2))
     [*_, first, second] = await states(chats)
-    assert (first, second) == (("waiting", None) if taken else ("failed", "too_many_images_today"), ("waiting", None))
+    assert (first, second) == (("waiting", None) if taken else ("failed", "too_many_files_today"), ("waiting", None))
     assert await told(chats) == ([] if taken else ["Your Supervisor"])
 
 

@@ -84,7 +84,7 @@ def test_forwarded_message(mark):
 
 @pytest.mark.parametrize("subtype", ["file_share", None])
 @pytest.mark.parametrize("files, kind", [
-    ([{"mimetype": "image/png"}], "image"), ([{"mimetype": "audio/mp4"}], "voice"),
+    ([{"mimetype": "image/png"}], "file"), ([{"mimetype": "audio/mp4"}], "voice"),
     ([{"mimetype": "video/mp4", "subtype": "slack_audio"}], "voice"), ([{"mimetype": "application/pdf"}], "other"),
     ([{"mimetype": "image/png"}, {"mimetype": "audio/mp4"}], "other"), ([{}], "other"),
 ])
@@ -247,7 +247,7 @@ async def test_events_reach_the_queue(sessions):
 async def test_event_with_images_reaches_the_queue(sessions, monkeypatch):
     monkeypatch.setattr(intake, "IMAGES_ON", True)
     sent = payload(subtype="file_share", text="", ts=ts(60), files=[PNG, JPG])
-    assert await store(sessions, sent, sent) == [("waiting", None, "image", "")]
+    assert await store(sessions, sent, sent) == [("waiting", None, "file", "")]
     row = ConversationImage
     async with sessions() as db:
         found = (await db.execute(select(row.position, row.external_file_id).order_by(row.position))).all()
@@ -267,13 +267,13 @@ async def test_removed_image_takes_a_waiting_message_back_once(sessions, monkeyp
 
     preview = {"attachments": [{"title": "A page"}]}
     await store(sessions, payload(subtype="file_share", text="", ts=ts(60), files=[PNG, JPG, GIF]))
-    assert await store(sessions, report(PNG, JPG, GIF, **preview)) == [("waiting", None, "image", "")]
+    assert await store(sessions, report(PNG, JPG, GIF, **preview)) == [("waiting", None, "file", "")]
     row = ConversationMessage
     async with sessions.begin() as db:
         await db.execute(update(row).values(state=state))
     removed = report(PNG, REMOVED, GIF)
     for each in (removed, removed, report(PNG, REMOVED, GIF, **preview)):
-        assert await store(sessions, each) == [(after, reason, "image", "")]
+        assert await store(sessions, each) == [(after, reason, "file", "")]
         async with sessions() as db:
             told = (await db.scalars(select(row.body).where(row.kind == "notice"))).all()
         assert len(told) == notices and all("You changed the message" in text for text in told)

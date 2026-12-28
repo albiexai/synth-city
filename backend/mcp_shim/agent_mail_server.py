@@ -314,7 +314,7 @@ def synth_city_supervisor_checkin(preset_id: int, next_check_at: str, note: Opti
         return {"ok": False, "error": {"code": "supervisor_response_invalid"}, "outcome": "unknown"}
 
 
-_SAME_IMAGES = "Repeat this call with the same idempotency_key, text and images. It never sends twice."
+_SAME_IMAGES = "Repeat this call with the same idempotency_key, text and files. It never sends twice."
 _FACTORY_CODE = re.compile(r"(?:conversation|supervisor)_[a-z_]{1,60}|signin_required")
 
 
@@ -332,21 +332,21 @@ def _read_images(paths: list[str]) -> list[bytes]:
         content = bytearray()
         try:
             if not os.path.isabs(path):
-                raise _ImageRefused("conversation_image_unreadable")
+                raise _ImageRefused("conversation_file_unreadable")
             opened = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
             try:
                 if not stat.S_ISREG(os.fstat(opened).st_mode):
-                    raise _ImageRefused("conversation_image_unreadable")
+                    raise _ImageRefused("conversation_file_unreadable")
                 # The file can grow meanwhile, so only what was read counts.
                 while len(content) <= left and (piece := os.read(opened, min(left + 1 - len(content), 1 << 20))):
                     content += piece
             finally:
                 os.close(opened)
         except (OSError, ValueError):  # ValueError: a character that no path can have
-            raise _ImageRefused("conversation_image_unreadable") from None
+            raise _ImageRefused("conversation_file_unreadable") from None
         left -= len(content)
         if left < 0:
-            raise _ImageRefused("conversation_images_too_large")
+            raise _ImageRefused("conversation_files_too_large")
         contents.append(bytes(content))
     return contents
 
@@ -387,7 +387,7 @@ def _image_request(**body) -> dict:
 
 def _reply_with_images(reply: dict, paths: list[str]) -> dict:
     if reply["kind"] == "confirmation_request":
-        return {"ok": False, "error": {"code": "conversation_images_not_allowed"}}
+        return {"ok": False, "error": {"code": "conversation_files_not_allowed"}}
     if len(paths) > IMAGES_PER_REPLY:
         return {"ok": False, "error": {"code": "conversation_request_invalid"}}
     try:
@@ -395,12 +395,12 @@ def _reply_with_images(reply: dict, paths: list[str]) -> dict:
     except _ImageRefused as refusal:
         # An earlier call with this key can have been sent, when the files were still there.
         answer = _image_request(json={"idempotency_key": reply["idempotency_key"]})
-        if not answer["ok"] and answer["error"]["code"] == "conversation_image_unreadable":
+        if not answer["ok"] and answer["error"]["code"] == "conversation_file_unreadable":
             return {"ok": False, "error": {"code": str(refusal)}}  # The factory does not know the key.
         return answer
     return _image_request(
-        data={"reply": json.dumps({**reply, "images": len(contents)})},
-        files=[("image", (f"image-{number}", content, "application/octet-stream"))
+        data={"reply": json.dumps({**reply, "files": len(contents)})},
+        files=[("file", (f"file-{number}", content, "application/octet-stream"))
                for number, content in enumerate(contents, 1)])
 
 
@@ -412,7 +412,7 @@ def synth_city_reply_to_owner(
     reference: Optional[str] = None,
     action: Optional[str] = None,
     target: Optional[str] = None,
-    images: Optional[list[str]] = None,
+    files: Optional[list[str]] = None,
 ) -> dict:
     """Send a message to your owner's chat. Only a managed Supervisor can call this, from its own terminal.
 
@@ -424,9 +424,9 @@ def synth_city_reply_to_owner(
     idempotency_key is 8 to 64 characters of A-Z a-z 0-9 _ -. Make a new key for each new message. If the outcome is
     unknown, repeat the call with the same key and the same arguments: it never sends twice. The same call later
     reads the state again: queued, sent or failed.
-    images are absolute paths of up to 5 PNG, JPEG, GIF or WebP files, not links, 10 MB each and 20 MB together. They
+    files are absolute paths of up to 5 PNG, JPEG, GIF or WebP images, not links, 10 MB each and 20 MB together. They
     arrive after the body, which is still required. Not with confirmation_request. Such a call can take 90 seconds.
-    If it ends without an answer, repeat it with the same key, body and images.
+    If it ends without an answer, repeat it with the same key, body and files.
     The body is plain text of at most 20,000 characters and 20 parts. Very long code fence marks can need more
     parts, and are refused.
     """
@@ -434,8 +434,8 @@ def synth_city_reply_to_owner(
         return {"ok": False, "error": {"code": "supervisor_session_required"}}
     reply = {"body": body, "kind": kind, "idempotency_key": idempotency_key, "reference": reference, "action": action,
              "target": target}
-    if images:
-        return _reply_with_images(reply, images)
+    if files:
+        return _reply_with_images(reply, files)
     result = _synth_city_request("POST", "conversation", "/replies", json=reply)
     if result.get("outcome") == "unknown":
         result["suggestion"] = "Repeat this call with the same idempotency_key and arguments. It never sends twice."

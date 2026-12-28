@@ -106,8 +106,9 @@ async def test_a_stored_image_has_the_rights_of_the_mode_and_opens_again(layout,
 
 
 @pytest.mark.parametrize("content, code", [
-    (b"", "image_empty"), (b"<!DOCTYPE html><title>Sign in</title>", "image_wrong_type"),
-    (b"\x89PN", "image_wrong_type"), (PNG + b"x" * 1000, "image_too_large")], ids=["empty", "a page", "too short", "too large"])
+    (b"", "file_empty"), (b"<!DOCTYPE html><title>Sign in</title>", "file_wrong_type"),
+    (b"\x89PN", "file_wrong_type"), (PNG + b"x" * 1000, "file_too_large")],
+    ids=["empty", "a page", "too short", "too large"])
 async def test_another_file_is_refused_and_nothing_stays(layout, monkeypatch, content, code):
     monkeypatch.setattr(settings, "bridge_attachment_max_bytes", len(PNG))
     read = 0
@@ -122,7 +123,7 @@ async def test_another_file_is_refused_and_nothing_stays(layout, monkeypatch, co
         await images.write_image(folder_of(layout), counted(), position=1)
     assert refused.value.code == code and files(layout) == []
     # It stops at the first piece that decides, not at the end of the file.
-    assert read <= {"image_wrong_type": 14, "image_too_large": len(PNG) + 7}.get(code, 0)
+    assert read <= {"file_wrong_type": 14, "file_too_large": len(PNG) + 7}.get(code, 0)
     assert (await write(layout)).size_bytes == len(PNG)  # exactly the limit
 
 
@@ -260,7 +261,7 @@ async def test_an_image_is_not_lost_while_the_work_root_is_away(layout, monkeypa
 async def test_a_file_is_stored_only_for_a_caller_that_allows_its_kind(layout, kind, content, mime_type, extension):
     folder, others = folder_of(layout), {"image", "pdf", "text"} - {kind}
     for refusing in ({}, {"allowed": frozenset(others - {"text"})}):
-        with pytest.raises(images.ImageRefused, match="^image_wrong_type$"):
+        with pytest.raises(images.ImageRefused, match="^file_wrong_type$"):
             await images.write_image(folder, pieces(content), position=1, **refusing)
     assert files(layout) == []
     stored = await images.write_image(folder, pieces(content), position=3, allowed=frozenset({"image", kind}))

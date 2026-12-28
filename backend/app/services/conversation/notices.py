@@ -57,21 +57,21 @@ _TEXTS = {
         "This message was sent before this chat was linked to its present Supervisor. Nothing was delivered. "
         "Send it again if it is for this Supervisor."),
     "not_text": "Only typed text and images (PNG, JPEG, GIF or WebP) work in this version. Nothing was delivered.",
-    "images_unavailable": (
-        "This factory cannot take images, because its database has no fixed place. Nothing was delivered. "
+    "files_unavailable": (
+        "This factory cannot take files, because its database has no fixed place. Nothing was delivered. "
         "Text works as before."),
-    "too_many_images": (
-        f"Your message has more than {limits.IMAGES_PER_MESSAGE} images, so nothing of it was delivered. "
+    "too_many_files": (
+        f"Your message has more than {limits.IMAGES_PER_MESSAGE} files, so nothing of it was delivered. "
         "Send it again with fewer."),
-    "too_many_images_today": (
-        f"Your Supervisor and you can send {limits.IMAGES_PER_SUPERVISOR_PER_DAY} images in 24 hours together, "
-        "so your message was not delivered. Send it without images, or later."),
-    "image_not_loaded": (
-        "An image of your message could not be loaded, so nothing of the message was delivered. Send it again."),
-    "image_too_large": (
-        "An image of your message is too large, so nothing of the message was delivered. "
+    "too_many_files_today": (
+        f"Your Supervisor and you can send {limits.IMAGES_PER_SUPERVISOR_PER_DAY} files in 24 hours together, "
+        "so your message was not delivered. Send it without files, or later."),
+    "file_not_loaded": (
+        "A file of your message could not be loaded, so nothing of the message was delivered. Send it again."),
+    "file_too_large": (
+        "A file of your message is too large, so nothing of the message was delivered. "
         "Send it again with a smaller one."),
-    "image_permission_missing": (
+    "file_permission_missing": (
         "The Slack app may not read files, so your message was not delivered. Install the app again with the "
         "permission files:read. Text works as before."),
     "too_long": (
@@ -84,12 +84,12 @@ _TEXTS = {
         f"This chat takes {limits.MESSAGES_PER_LINK_PER_MINUTE} messages a minute and "
         f"{limits.MESSAGES_PER_LINK_PER_HOUR} an hour, so this one was not delivered. Send it again later."),
     "harness_unsupported": "This Supervisor's harness does not support chat yet.",
-    "reply_image_not_sent": "An image of this answer could not be sent.",
-    "reply_image_permission_missing": (
-        "An image of this answer could not be sent, because the Slack app may not send files. "
+    "reply_file_not_sent": "A file of this answer could not be sent.",
+    "reply_file_permission_missing": (
+        "A file of this answer could not be sent, because the Slack app may not send files. "
         "Install the app again with the permission files:write. Text works as before."),
-    "reply_image_unclear": (
-        "An image of this answer may not have arrived. Any images after it were not sent."),
+    "reply_file_unclear": (
+        "A file of this answer may not have arrived. Any files after it were not sent."),
 }
 # What a detail may look like, and the words when it does not.
 _DETAILS = {

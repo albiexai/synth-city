@@ -14,6 +14,7 @@ from app.models.database import (
 )
 from app.services.agent_mail_service import agent_mail_service
 from app.services.conversation import limits, replies
+from app.services.conversation.images import StoredImage
 from app.services.conversation.split import split
 from app.services.conversation.store import add_message
 from app.services.supervisor_caller import SESSION_HEADER
@@ -161,10 +162,13 @@ async def test_repeat_sends_once(pane, sessions):
     assert await sent(sessions) == [(2, "final")]
 
 
-async def test_the_digest_of_a_text_reply_never_changes():
+async def test_the_digest_of_a_reply_never_changes():
     """A repeat can come after an upgrade."""
     assert replies.Reply(kind="final", idempotency_key="synthetic-key", body="Done.", reference="ABC234").digest() == (
         "6b6e4db93d1c515ca8fe28b5a1426c35eeb40c1afb83bc829dfe344ff5cc4600")
+    assert replies.Reply(kind="final", idempotency_key="synthetic-key", body="Done.", reference="ABC234", images=(
+        StoredImage("synthetic.png", "image/png", 9, "0" * 64),)).digest() == (
+            "ce5546ca8210c9d5413c5fba7cc9a0f77a5ceaf3d2e04f611b95906068fb222b")
 
 
 async def test_repeat_after_an_hour_sends_nothing(pane, sessions, monkeypatch):
