@@ -73,6 +73,12 @@ _TEXTS = {
         f"This chat takes {limits.MESSAGES_PER_LINK_PER_MINUTE} messages a minute and "
         f"{limits.MESSAGES_PER_LINK_PER_HOUR} an hour, so this one was not delivered. Send it again later."),
     "harness_unsupported": "This Supervisor's harness does not support chat yet.",
+    "reply_image_not_sent": "An image of this answer could not be sent.",
+    "reply_image_permission_missing": (
+        "An image of this answer could not be sent, because the Slack app may not send files. "
+        "Install the app again with the permission files:write. Text works as before."),
+    "reply_image_unclear": (
+        "An image of this answer may not have arrived. Any images after it were not sent."),
 }
 # What a detail may look like, and the words when it does not.
 _DETAILS = {

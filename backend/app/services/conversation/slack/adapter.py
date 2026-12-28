@@ -9,13 +9,14 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import PurePath
 from typing import BinaryIO
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.database import ConversationLink
 from app.services.conversation import channels
-from app.services.conversation.channels import Refused, Retry, Sent, Unclear
+from app.services.conversation.channels import Prepared, Refused, Retry, Sent, Unclear
 from app.services.conversation.limits import CLOCK_AHEAD_ACCEPTED
 from app.services.conversation.slack import events
 from app.services.conversation.slack.client import SlackClient, SlackIdentity
@@ -80,17 +81,24 @@ class SlackChannel:
         proof.not_before = max(proof.not_before, self._clock() + timedelta(seconds=answer.after_seconds or 0))
         return answer
 
-    async def prepare(self, link: ConversationLink, part: OutboundPart, file: BinaryIO) -> Refused:
-        """Images to the owner are off until IM-7b (#3403)."""
-        return Refused("image_unavailable")
+    async def prepare(self, link: ConversationLink, part: OutboundPart, file: BinaryIO) -> Prepared | Retry | Refused:
+        """The owner can see the name of the file, so it says only the position and the type."""
+        image = part.image
+        name = f"image-{image.position}{PurePath(image.file_name).suffix}"
+        return await self._obstacle(link) or await self._client.upload_file(file, name=name, size=image.size_bytes)
 
     async def send(self, link: ConversationLink, part: OutboundPart) -> Sent | Retry | Unclear | Refused:
-        return await self._obstacle(link) or await self._client.post_message(
-            link.chat_key, part.text, part_key=_part_key(part))
+        if obstacle := await self._obstacle(link):
+            return obstacle
+        if part.image:
+            return await self._client.share_file(link.chat_key, part.image.external_file_id)
+        return await self._client.post_message(link.chat_key, part.text, part_key=_part_key(part))
 
     async def find_sent(self, link: ConversationLink, part: OutboundPart) -> Sent | Retry | None:
         if obstacle := await self._obstacle(link):
             return obstacle if isinstance(obstacle, Retry) else None
+        if part.image:
+            return await self._client.find_file(link.chat_key, part.image.external_file_id)
         # Our clock can be ahead of Slack's.
         return await self._client.find_part(
             link.chat_key, _part_key(part), since=part.created_at - CLOCK_AHEAD_ACCEPTED)
