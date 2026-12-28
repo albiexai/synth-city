@@ -6,12 +6,16 @@ import asyncio
 import json
 import logging
 import re
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from typing import TypeVar
 from urllib.parse import urlsplit
 
 import httpx
 
+from app.config import settings
 from app.services.conversation.channels import Refused, Retry, Sent, Unclear
 
 # These libraries write addresses and headers to the log at lower levels.
@@ -20,6 +24,8 @@ for _library in ("httpx", "httpcore"):
 
 CALL_LIMIT = timedelta(seconds=15)
 FIND_LIMIT = timedelta(seconds=30)
+DOWNLOAD_LIMIT = timedelta(seconds=60)  # all waits for the network together
+FILE_PIECE = 64 * 1024
 HISTORY_PAGES = 5
 PART_EVENT = "synth_city_part"
 TOKEN_REFUSED = frozenset({"invalid_auth", "account_inactive", "token_revoked", "not_allowed_token_type"})
@@ -27,9 +33,12 @@ _NOT_ACCEPTED = frozenset({"no_connection", "ratelimited", "rate_limited"})  # S
 # At an internal or fatal error, a part of the work can be done. An unavailable service does not say what it did.
 _UNCLEAR = frozenset({"no_clear_answer", "internal_error", "fatal_error", "service_unavailable"})
 _KNOWN = TOKEN_REFUSED | _NOT_ACCEPTED | _UNCLEAR | {
-    "access_denied", "channel_not_found", "is_archived", "missing_scope", "msg_too_long", "no_permission", "not_authed",
-    "not_in_channel", "restricted_action", "team_added_to_org", "token_expired",
+    "access_denied", "channel_not_found", "file_deleted", "file_not_found", "is_archived", "missing_scope",
+    "msg_too_long", "no_permission", "not_authed", "not_in_channel", "restricted_action", "team_added_to_org",
+    "token_expired",
 }
+_FILES = "https://files.slack.com/"  # With the slash, nothing can follow the name of the host.
+_T = TypeVar("_T")
 
 
 class SlackError(Exception):
@@ -45,6 +54,20 @@ class SlackIdentity:
     team_id: str
     bot_user_id: str
     bot_id: str
+
+
+@dataclass(frozen=True)
+class SlackFile:
+    """A file that ``file_info`` has checked."""
+
+    id: str
+    size: int
+    address: str = field(repr=False)
+
+
+def _rate_limited(answer: httpx.Response) -> SlackError:
+    seconds = answer.headers.get("Retry-After", "")
+    return SlackError("ratelimited", float(seconds) if re.fullmatch(r"[0-9]{1,6}", seconds) else None)
 
 
 def _time_of(ts: object) -> datetime | None:
@@ -65,8 +88,11 @@ def _is_slack_address(address: object) -> bool:
 
 
 class SlackClient:
-    def __init__(self, bot_token: str, app_token: str, *, api_url: str = "https://slack.com/api"):
+    def __init__(self, bot_token: str, app_token: str, *, api_url: str = "https://slack.com/api",
+                 file_transport: httpx.AsyncBaseTransport | None = None):
+        """``file_transport`` is for tests. Without it, files come over the network."""
         self._bot_token, self._app_token, self._api_url = bot_token, app_token, api_url
+        self._file_transport = file_transport
         self._identity: SlackIdentity | None = None
 
     async def _call(self, method: str, token: str, **fields: str) -> dict:
@@ -81,8 +107,7 @@ class SlackClient:
         except (httpx.HTTPError, TimeoutError):
             raise SlackError("no_clear_answer") from None
         if answer.status_code == 429:
-            seconds = answer.headers.get("Retry-After", "")
-            raise SlackError("ratelimited", float(seconds) if re.fullmatch(r"[0-9]{1,6}", seconds) else None)
+            raise _rate_limited(answer)
         try:
             body = answer.json()
         except ValueError:
@@ -162,3 +187,77 @@ class SlackClient:
         except (SlackError, TimeoutError):
             pass
         return None
+
+    async def file_info(self, file_id: str, *, owner: str) -> SlackFile:
+        """The image that this user put into the chat. ``SlackError`` when it may not or cannot be loaded."""
+        file = (await self._call("files.info", self._bot_token, file=file_id)).get("file")
+        if not isinstance(file, dict) or file.get("id") != file_id or not isinstance(file.get("mode"), str):
+            raise SlackError("no_clear_answer")
+        if file["mode"] != "hosted":  # a link to another place, or the rest of a removed file
+            raise SlackError("file_not_at_slack")
+        user, size, address = (file.get(name) for name in ("user", "size", "url_private"))
+        if not isinstance(user, str) or type(size) is not int or size < 0:
+            raise SlackError("no_clear_answer")
+        if user != owner:
+            raise SlackError("file_of_another_user")
+        if not size:
+            raise SlackError("image_empty")
+        if size > settings.bridge_attachment_max_bytes:
+            raise SlackError("image_too_large")
+        if not isinstance(address, str) or not address.startswith(_FILES):
+            raise SlackError("foreign_file_address")
+        return SlackFile(file_id, size, address)
+
+    @asynccontextmanager
+    async def download(self, file: SlackFile) -> AsyncIterator[AsyncIterator[bytes]]:
+        """The bytes of the file as they arrive, for ``write_image``. ``SlackError`` when they are not all there.
+
+        The time of the caller does not count, and the limit never stops the caller. The type is not checked here.
+        """
+        clock, left = asyncio.get_running_loop().time, DOWNLOAD_LIMIT.total_seconds()
+
+        async def wait(work: Awaitable[_T]) -> _T:
+            nonlocal left
+            began = clock()
+            try:
+                async with asyncio.timeout(left):
+                    return await work
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                raise SlackError("no_connection") from None
+            except (httpx.HTTPError, TimeoutError):
+                raise SlackError("no_clear_answer") from None
+            finally:
+                left -= clock() - began
+
+        async def pieces(answer: httpx.Response) -> AsyncIterator[bytes]:
+            # As sent: a small compressed answer cannot become a large one.
+            seen, arriving = 0, answer.aiter_raw(FILE_PIECE)
+            while (piece := await wait(anext(arriving, None))) is not None:
+                seen += len(piece)
+                if seen > settings.bridge_attachment_max_bytes:
+                    raise SlackError("image_too_large")
+                yield piece
+            if seen != file.size:
+                raise SlackError("no_clear_answer")
+
+        waits = httpx.Timeout(left, connect=5)
+        async with httpx.AsyncClient(follow_redirects=False, timeout=waits, transport=self._file_transport) as http:
+            try:
+                request = http.build_request("GET", file.address, headers={"Accept-Encoding": "identity"})
+            except httpx.InvalidURL:
+                raise SlackError("foreign_file_address") from None
+            # The address that is really used, right before it gets the token.
+            if not str(request.url).startswith(_FILES):
+                raise SlackError("foreign_file_address")
+            request.headers["Authorization"] = f"Bearer {self._bot_token}"
+            answer = await wait(http.send(request, stream=True))
+            try:
+                if answer.status_code == 429:
+                    raise _rate_limited(answer)
+                if answer.status_code != 200:
+                    refused = answer.is_redirect or answer.status_code in (401, 403, 404)
+                    raise SlackError("file_refused" if refused else "no_clear_answer")
+                async with aclosing(pieces(answer)) as arriving:
+                    yield arriving
+            finally:
+                await answer.aclose()
