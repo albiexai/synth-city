@@ -72,6 +72,7 @@ class ImageLoader:
 
     async def _start(self, loads: asyncio.TaskGroup) -> timedelta:
         """Start the loads that may start now. The time until the next look."""
+        busy = frozenset(self._busy)  # A load can end while the list is read, and its image is still in the list.
         waiting = await to_the_end(self._waiting())
         self._tries = {image.id: self._tries[image.id] for image, _ in waiting if image.id in self._tries}
         now, wait, seen = self._clock(), IMAGE_LOOK_INTERVAL, set()
@@ -80,8 +81,8 @@ class ImageLoader:
                 continue  # Only the first image of a chat: the others keep their place.
             seen.add(link.id)
             _, next_at = self._tries.get(image.id, (0, now))
-            if link.id in self._busy:
-                continue
+            if link.id in busy:
+                continue  # The end of its load wakes the loader.
             if next_at > now:
                 wait = min(wait, next_at - now)
             elif len(self._busy) < IMAGE_LOADS_AT_ONCE:
