@@ -64,6 +64,7 @@ You see a state through its notice and through the Supervisor's answer. All noti
 | Start it fresh | Select **Start fresh** on the Supervisor page, then send again |
 | It no longer serves a team, or lost a team | Link the chat again, or send again |
 | The Supervisor runs outside the factory | Chat cannot reach it |
+| This message was sent before this chat was linked to its present Supervisor. Nothing was delivered. Send it again if it is for this Supervisor. | Send it again if it is for the Supervisor that the chat is linked to now |
 | Only typed text and images work | Send text, or PNG, JPEG, GIF or WebP images. Other files, voice messages, reactions and forwarded messages are not delivered |
 | Your message has more than 5 images | Send it again with fewer |
 | The limit of images in 24 hours is reached | Send the message without images, or later |
