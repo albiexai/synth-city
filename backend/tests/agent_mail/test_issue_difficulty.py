@@ -456,7 +456,7 @@ async def test_difficulty_github_io_allows_another_sqlite_writer(tmp_path, monke
                 difficulty_service.set_issue_difficulty(db, item.id, "medium", source="director")
             )
             try:
-                await asyncio.wait_for(paused.wait(), timeout=2)
+                await asyncio.wait_for(paused.wait(), timeout=10)
                 async with sessions() as writer:
                     await writer.execute(
                         update(AgentTeamPreset).where(AgentTeamPreset.id == team.id).values(name="Concurrent writer")

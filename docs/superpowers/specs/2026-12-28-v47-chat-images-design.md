@@ -41,7 +41,7 @@ On a dedicated factory the folder is `.chat-images-<key>` in the shared work roo
 3. **After the download it looks again, under the policy lock:** the message and the image still wait, the account of Slack is still the proved one, the link is the same one and exists, and the message has not expired. Otherwise the result is thrown away, and the reason that the message has stays.
 4. **The worker delivers the message when all its images are `ready`** and each file is still there with its size. When a file is missing or damaged, for example after the database was restored without the folder, the message fails at once with a notice. Until then the messages after it wait too, so the order stays. The 20 minutes until expiry do not start again.
 5. **When one image cannot be loaded,** the whole message fails and the owner is told. The Supervisor never gets half a message. Temporary errors are tried again with the pauses of the sender, or the longer one that Slack asks for, until the message expires. After a restart, `waiting` images are loaded again.
-6. **An edit or a deletion** of a waiting message cancels it. A change of its images counts as an edit when Slack reports it with the message. If the measurement shows that Slack does not, the guide says: to take an image back, delete the message.
+6. **An edit or a deletion** of a waiting message cancels it. A change of its images counts as an edit. Slack reports a removed image, but as measured, the old and the new version of the message are then the same: both already show the image as a `tombstone`, and there is no mark of an edit. So a new version with a `tombstone` counts as an edit, whatever the old one says.
 7. **Reasons and notices.** The wait has a reason of its own, `images_loading`, without a notice. These get a notice: an image that could not be loaded, too many images, an image that is too large, the daily limit, a missing permission of the Slack app.
 
 The block for the Supervisor gets one more line for each image, before the owner's words:
@@ -74,9 +74,9 @@ The rule about words inside an image (a screenshot can show any web page) is in 
 - **`send` does only step 3.** So `sending` still means "it can have arrived". `prepare` and `send` each have the limit of 60 seconds.
 - **When Slack clearly refuses step 3 only for now,** for example because of a rate limit, the image was not shared. The part waits again, and the next attempt makes a new upload with a new file id and shares that one. Any other refusal ends the part.
 - **The answer of step 3** has no time and no message id. For an image part, `Sent` has the file id and the controller's time. No image part belongs to a confirmation request, so nothing depends on that time.
-- **When the answer is unknown,** also after an error or a timeout, the sender only looks up the stored file id, as often as it does for a text. Only this file in this chat is proof. No proof does not mean "not shared": the part fails with `send_unclear`. Step 3 is never done again after an unknown answer.
+- **When the answer is unknown,** also after an error or a timeout, the sender only looks up the stored file id. The lookup of the Slack client asks again with short pauses, for about 10 seconds, because the share is not shown at once. Only this file in this chat is proof. As measured, the share is not there at once: after 0.3 seconds it was missing, after 0.9 seconds it was there. Before the share, `files.info` answers `file_deleted` for a file that is only uploaded. That is an answer like "not found", and it does not end the search. No proof does not mean "not shared": the part fails with `send_unclear`. Step 3 is never done again after an unknown answer.
 
-**The address for the bytes** comes from Slack and must be `https://files.slack.com` without a port or a user name (the measurement confirms the host). It gets no bot token, and no redirect is followed.
+**The address for the bytes** comes from Slack and must be `https://files.slack.com` without a port or a user name (measured). It gets no bot token, and no redirect is followed.
 
 **When an image failed,** the owner gets one notice for the reply, if its text arrived and the link still exists: "An image of this answer could not be sent", with the missing permission when that is the reason, or "An image of this answer may not have arrived" for `send_unclear`. The Supervisor reads the same in the state of the reply.
 
@@ -105,14 +105,26 @@ The manifest gets `files:read` and `files:write`. An app that was installed befo
 - Making images smaller or removing data such as the place of a photo. The guide says so.
 - Protection between agents of the same user. Another agent can read these images, as it can read pasted screenshots, and can replace them. The Supervisor has the same user as the other agents, so this gives them no new power over it. The guide says so. It also says that the folder needs no backup: after a restore without it, messages with images that still waited fail with a notice.
 
-## To measure first (IM-0, Supervisor, with the trial app)
+## Measured (IM-0, 2026-12-28, with the trial app in a private chat)
 
-1. Which event comes for one and for three images in one message, with and without text, and when one of three images is removed. Whether `files.info` names the sender.
-2. The download with the bot token: host, redirect, and the answer without the permission.
-3. The host of the upload address. After the third step: how soon and in which form `files.info` shows the share in a private chat.
-4. With separate users, in a container: the user of the agents opens an image in the new folder and cannot write to it.
+| Question | Result |
+| --- | --- |
+| One or three images in one message, with or without text, or in a thread | One `message` event with the subtype `file_share` and all files in its list. `text` is empty when there is none. |
+| One of three images removed | `message_changed` without a mark of an edit. The old and the new version have the same three files, one of them as a `tombstone`. |
+| Only the text edited | `message_changed` with the mark of an edit. Both versions have the list of files. |
+| The whole message deleted | `message_deleted`, with the old version and its files. |
+| An image together with a link | One event. No `message_changed` for a preview came in this test, so its form is not known. |
+| `files.info` for an image of the owner | It names the sender, the size, the type and that Slack stores the file. |
+| Download with the bot token | `200` from `https://files.slack.com`, the complete file, no redirect. |
+| Download without a token | A redirect to the sign-in page of the workspace, to another host. |
+| Host of the upload address | `https://files.slack.com`. The bytes need no token and get no redirect. |
+| `files.info` before the third step | Not ok, `file_deleted`, before and after the bytes were sent. |
+| The answer of the third step | It has the file, but no share. |
+| `files.info` after the third step | After 0.3 seconds no share yet. After 0.9 seconds `shares.private` and `ims` name the chat, and it stayed so. |
+| The message of the app itself | It comes back as an event with a `bot_id`. Intake ignores those already. |
+| Separate users, in a container | The user of the agents opens an image and cannot write to it. |
 
-If point 3 gives no proof, an unknown answer always ends in `send_unclear`. The rest of the design stays.
+Not measured: the answer when the app has no permission for files, and other types than JPEG from the owner.
 
 ## Items
 

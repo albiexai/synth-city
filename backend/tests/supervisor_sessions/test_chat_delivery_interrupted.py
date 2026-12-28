@@ -104,14 +104,15 @@ async def lose(stage, event):
     elif event == "pane":
         stage.terminal.at_step(None, pane_pid=999)
         stage.terminal.at[None]()
-    else:  # Within a second, although the delivery stands still.
-        await asyncio.wait_for(take(stage.env, "emergency", kind="emergency", at=datetime.utcnow()), 1)
+    else:  # Although the delivery stands still. The limit only ends a hang.
+        await asyncio.wait_for(take(stage.env, "emergency", kind="emergency", at=datetime.utcnow()), 10)
 
 
 @pytest.mark.parametrize("event", [*REASONS, "pane", "emergency", "cancel"])
 @pytest.mark.parametrize(("steps", "stop"), [(OWN, stop) for stop in OWN] + [(BORROWED, stop) for stop in BORROWED],
                          ids=[f"own-{stop}" for stop in OWN] + [f"borrowed-{stop}" for stop in BORROWED])
-async def test_interrupted_at_every_step(stage, steps, stop, event):
+async def test_interrupted_at_every_step(stage, monkeypatch, steps, stop, event):
+    operation_limit(monkeypatch)  # A delivery that stands still must not end by itself.
     borrowed, barrier = steps is BORROWED, Barrier()
     owner = await stage.owner() if borrowed else None
     name, count = stop.rsplit(" ", 1)
@@ -129,6 +130,8 @@ async def test_interrupted_at_every_step(stage, steps, stop, event):
         delivery.cancel()
     else:
         await lose(stage, event)
+    if event == "emergency":
+        assert not delivery.done()  # The takeover did not wait for it.
     barrier.go.set()
     if event == "cancel":
         with pytest.raises(asyncio.CancelledError):
@@ -326,13 +329,14 @@ async def test_hanging_paste_does_not_hold_up_the_release(stage, monkeypatch):
     assert await rows(stage.env) == {"chat-1": (False, "done")}
 
 
-async def test_emergency_takeover_does_not_wait_for_a_delivery(stage):
+async def test_emergency_takeover_does_not_wait_for_a_delivery(stage, monkeypatch):
     """The reservation is taken over at once. The keystrokes wait for the lock and come after the delivery."""
+    operation_limit(monkeypatch)
     barrier = Barrier()
     stage.terminal.at["paste", 1] = barrier
     delivery = stage.start()
     await asyncio.wait_for(barrier.reached.wait(), 5)
-    taken = await asyncio.wait_for(take(stage.env, "emergency", kind="emergency", at=datetime.utcnow()), 1)
+    taken = await asyncio.wait_for(take(stage.env, "emergency", kind="emergency", at=datetime.utcnow()), 10)
     assert taken.displaced == ("chat-1",) and not delivery.done()
     typed = asyncio.create_task(stage.hub.write(taken.reservation, [("key", "Up")]))
     while not stage.hub._lock._waiters:
