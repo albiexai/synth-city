@@ -553,7 +553,7 @@ async def test_existing_stream_root_requires_each_layout_property(layout, monkey
     with caplog.at_level("WARNING", logger=pane_hub.logger.name), pytest.raises(OSError, match=cause):
         pane_hub._Stream.open(layout, 17)
     # Supervisor decision on V2 1311: the controller log names the folder and the cause.
-    assert f"live output is unavailable for {root}: Supervisor stream directory {cause}" in caplog.text
+    assert f"live output is unavailable for {root}: Folder {cause}" in caplog.text
     monkeypatch.undo()
     # #2568 (d): a folder that does not match is refused and left exactly as it was.
     info = root.stat()

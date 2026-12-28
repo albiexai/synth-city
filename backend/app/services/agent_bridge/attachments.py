@@ -36,6 +36,20 @@ _PROMPT_TEMPLATES = {
     "unknown": "Please inspect this image: {path}",
 }
 _MAX_PROMPT_LENGTH = 4000
+IMAGE_HEAD_BYTES = 12  # what ``image_type`` needs
+
+
+def image_type(head: bytes) -> tuple[str, str] | None:
+    """The type and the file extension of an image by its first bytes, or None."""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", "jpg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif", "gif"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    return None
 
 
 def _utcnow() -> datetime:
@@ -249,15 +263,9 @@ class AgentBridgeAttachmentService:
             raise ValueError("Attachment file is empty")
         if len(content) > max_bytes:
             raise ValueError(f"Attachment exceeds maximum size of {max_bytes} bytes")
-        if content.startswith(b"\x89PNG\r\n\x1a\n"):
-            return "image/png", "png"
-        if content.startswith(b"\xff\xd8\xff"):
-            return "image/jpeg", "jpg"
-        if content.startswith((b"GIF87a", b"GIF89a")):
-            return "image/gif", "gif"
-        if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
-            return "image/webp", "webp"
-        raise ValueError("Unsupported image type")
+        if (found := image_type(content[:IMAGE_HEAD_BYTES])) is None:
+            raise ValueError("Unsupported image type")
+        return found
 
     def _storage_path(
         self,
