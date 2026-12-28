@@ -91,6 +91,15 @@ async def test_charter_names_existing_tools():
     assert '"conversation_confirmation_open"' in (ROOT / "backend/app/services/conversation/claims.py").read_text()
 
 
+@pytest.mark.parametrize("provider", HARNESSES)
+async def test_nothing_is_sent_after_a_confirmation_request(provider):
+    """Any other message of the Supervisor cancels the request, so its charter must not ask for a final."""
+    text = charter.charter(provider, "ask", API_COMMAND)
+    section = text[text.index("**Before a reserved action.**"):text.index("**The reserved actions.**")]
+    assert "send nothing else to the chat, also no `final`, until your owner writes" in section
+    assert "Anything you send cancels the request." in section
+
+
 async def test_guide_and_charter_have_the_same_list():
     text = charter.charter("codex-cli", "ask", API_COMMAND)
     actions = _reserved(text[text.index("**The reserved actions.**"):])
