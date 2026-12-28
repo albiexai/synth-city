@@ -84,8 +84,12 @@ async def _redeem(db: AsyncSession, event: InboundEvent, now: datetime) -> Conve
 
 
 def _original_never_came(message: ConversationMessage) -> bool:
-    """``changed`` stored this row. A message that was accepted keeps its text, and a refused one has another reason."""
-    return message.state == "failed" and message.state_reason in ("edited", "deleted") and message.body is None
+    """``changed`` can have stored this row. A message that was accepted keeps its text.
+
+    ``before_link`` is also the reason of an original. That one had no code in it, so its repeat cancels none.
+    """
+    return message.state == "failed" and message.state_reason in ("edited", "deleted", "before_link") and (
+        message.body is None)
 
 
 async def _link_of_sender(db: AsyncSession, event: InboundEvent) -> ConversationLink | None:
@@ -96,6 +100,19 @@ async def _link_of_sender(db: AsyncSession, event: InboundEvent) -> Conversation
         return None
     names = {link.sender_key, link.sender_alt_key} & {event.sender_key, event.sender_alt_key}
     return link if any(names) else None
+
+
+async def _sent_before_link(db: AsyncSession, link: ConversationLink, sent_at: datetime) -> bool:
+    """Whether the owner sent this before the code that made the link, so for whoever had the chat then.
+
+    Both are the channel's own times. The controller's clock can be wrong. A later code in the chat has a row too,
+    but only the first one was received when the link was made. That row goes after 30 days: a message from before it
+    has expired long ago.
+    """
+    row = ConversationMessage
+    linked = await db.scalar(select(row.sent_at).where(
+        row.link_id == link.id, row.kind == "link_code", row.received_at == link.linked_at).order_by(row.id).limit(1))
+    return linked is not None and sent_at < linked
 
 
 async def _works(db: AsyncSession, link: ConversationLink | None) -> bool:
@@ -133,6 +150,8 @@ async def _store(
         images = [{"message_id": message.id, "position": position, "state": "waiting", "external_file_id": file_id,
                    "created_at": now} for position, file_id in enumerate(event.images, start=1)]
         await guarded_write(db, lambda connection: connection.execute(insert(ConversationImage), images))
+    if reason == "before_link":
+        return message  # it is older than every request of this link
     await _cancel_passed_requests(db, link, event.sent_at, now)
     return message
 
@@ -166,7 +185,8 @@ async def _refusal(db: AsyncSession, link: ConversationLink, event: InboundEvent
     return None
 
 
-async def _receive(db: AsyncSession, event: InboundEvent, now: datetime) -> tuple[IntakeResult, int | None]:
+async def _receive(db: AsyncSession, given: InboundEvent, now: datetime) -> tuple[IntakeResult, int | None]:
+    event = _with_clock_rule(given, now)
     known = await _known(db, event)
     if known is not None:
         if _original_never_came(known) and is_code_text(event.text or ""):
@@ -175,7 +195,7 @@ async def _receive(db: AsyncSession, event: InboundEvent, now: datetime) -> tupl
         return "repeated", None
     link = await _link_of_sender(db, event)
     if is_code_text(event.text or ""):
-        if await _redeem(db, event, now) is not None:
+        if await _redeem(db, given, now) is not None:  # its row keeps the channel's time, for _sent_before_link
             return "linked", None
         if not await _works(db, link):
             return "ignored", None
@@ -183,6 +203,9 @@ async def _receive(db: AsyncSession, event: InboundEvent, now: datetime) -> tupl
         await notify(db, message, "code_not_sent", now=now)
     elif link is None:
         return "ignored", None
+    elif await _sent_before_link(db, link, given.sent_at):
+        message = await _store(db, link, event, state="failed", reason="before_link", now=now)
+        await notify(db, message, "before_link", now=now)
     elif reason := await _refusal(db, link, event, now):
         message = await _store(db, link, event, state="failed", reason=reason, now=now)
         await notify(db, message, "not_text" if reason == "forwarded" else reason, now=now)
@@ -196,7 +219,7 @@ async def _receive(db: AsyncSession, event: InboundEvent, now: datetime) -> tupl
 async def receive(db: AsyncSession, event: InboundEvent, *, now: datetime) -> IntakeResult:
     """Store one message and commit. When it raises, nothing is stored and the channel must send it again."""
     async with _transaction(db):
-        result, actor_id = await _receive(db, _with_clock_rule(event, now), now)
+        result, actor_id = await _receive(db, event, now)
     if actor_id is not None:
         signals.wake_worker(actor_id)
         if event.images:
@@ -204,14 +227,17 @@ async def receive(db: AsyncSession, event: InboundEvent, *, now: datetime) -> In
     return result
 
 
-async def _change(db: AsyncSession, event: InboundEvent, change: Change, now: datetime) -> int | None:
+async def _change(db: AsyncSession, given: InboundEvent, change: Change, now: datetime) -> int | None:
+    event = _with_clock_rule(given, now)
     message, link = await _known(db, event), await _link_of_sender(db, event)
     actor_id = None
     if message is None:
         if link is not None:  # the original can still arrive: then it is a repeat, and nobody carries it out
-            message, actor_id = await _store(db, link, event, state="failed", reason=change, now=now), link.actor_id
+            before_link = change == "edited" and await _sent_before_link(db, link, given.sent_at)
+            reason = "before_link" if before_link else change
+            message, actor_id = await _store(db, link, event, state="failed", reason=reason, now=now), link.actor_id
             if not _too_old(event, now):
-                await notify(db, message, change, now=now)
+                await notify(db, message, reason, now=now)
     elif message.state == "waiting":
         actor_id = message.actor_id
         await move(db, ConversationMessage, message.id, from_="waiting", to="failed", reason=change, now=now)
@@ -230,7 +256,7 @@ async def _change(db: AsyncSession, event: InboundEvent, change: Change, now: da
 
 async def changed(db: AsyncSession, event: InboundEvent, *, change: Change, now: datetime) -> None:
     """The owner edited or deleted a message. It is cancelled when its delivery has not ended. Then commit."""
-    event = replace(_with_clock_rule(event, now), edited=change == "edited")
+    event = replace(event, edited=change == "edited")
     async with _transaction(db):
         actor_id = await _change(db, event, change, now)
     if actor_id is not None:

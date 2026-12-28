@@ -53,6 +53,9 @@ _TEXTS = {
         "The confirmation has ended. It must ask you again."),
     "edited": _CANCELLED.format(did="changed"),
     "deleted": _CANCELLED.format(did="deleted"),
+    "before_link": (
+        "This message was sent before this chat was linked to its present Supervisor. Nothing was delivered. "
+        "Send it again if it is for this Supervisor."),
     "not_text": "Only typed text and images (PNG, JPEG, GIF or WebP) work in this version. Nothing was delivered.",
     "images_unavailable": (
         "This factory cannot take images, because its database has no fixed place. Nothing was delivered. "
