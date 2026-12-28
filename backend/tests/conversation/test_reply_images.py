@@ -212,6 +212,7 @@ async def test_the_state_of_a_key_alone(app, pane, sessions):  # noqa: F811
     ([], {"number": 1}, INVALID),
     ([ONE], {"number": 2}, INVALID),
     ([ONE], {"number": None, "images": MARK}, INVALID),
+    ([ONE], {"number": True}, INVALID),  # JSON true is an int for Python, and equals 1
     ([ONE], {"kind": MARK}, INVALID),
     ([ONE], {"body": None}, INVALID),
     ([ONE], {MARK: MARK}, INVALID),
