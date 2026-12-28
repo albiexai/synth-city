@@ -73,7 +73,7 @@ These four process-local controls govern the shared cached Factory read projecti
 |---|---|---|---|
 | `BRIDGE_ATTACHMENT_DIR` | `str` | `"~/.albiex-synth-city/bridge-attachments"` | Controller storage directory for uploaded terminal image attachments |
 | `BRIDGE_ATTACHMENT_AGENT_ROOT` | `str \| null` | `null` | Optional path prefix mapping controller storage paths to the path visible inside the agent session (for cross-user or remapped mounts) |
-| `BRIDGE_ATTACHMENT_MAX_BYTES` | `int` | `10485760` | Maximum attachment upload size in bytes (10 MiB) |
+| `BRIDGE_ATTACHMENT_MAX_BYTES` | `int` | `10485760` | Maximum size in bytes (10 MiB) of an uploaded terminal image, and of each [chat image](/features/supervisor-chat#images) in both directions |
 | `BRIDGE_ATTACHMENT_RETENTION_DAYS` | `int` | `7` | Retention window before expired attachments are pruned on startup and cleanup |
 | `BRIDGE_ATTACHMENT_MAX_PER_SESSION_PER_DAY` | `int` | `100` | Daily attachment upload cap per live session target |
 
