@@ -20,7 +20,7 @@ from app.services.supervisor_sessions.chat_screen import box_holds
 from app.services.supervisor_sessions.pane_tmux import clean_chat_text
 from tests.conversation.conftest import ACTOR, NOW as LINKED, link
 from tests.conversation.test_confirmations import ask, at
-from tests.conversation.test_images import PNG, pieces
+from tests.conversation.test_images import PNG, dedicated, pieces
 from tests.conversation.test_intake import message as event, take
 from tests.conversation.test_worker import (
     EXPIRED, MAYBE, NOW, PASTED, SENT, STOPPED, WAITS, WORDS, Barrier, desk as desk, layout as layout,
@@ -196,6 +196,24 @@ async def test_a_disk_that_does_not_work_now_fails_nothing(desk, folder, monkeyp
     assert await desk.end() == WAITS and desk.terminal.steps == [] and os.path.basename(path) not in caplog.text
     await desk.tick()
     assert await desk.end() == DELIVERED
+
+
+@pytest.mark.parametrize("users", [1, 2])
+async def test_a_message_waits_while_the_work_root_is_away(desk, folder, layout, monkeypatch, tmp_path, users):  # noqa: F811
+    """With one user there is no work root, so the files are lost."""
+    if users == 2:
+        folder = dedicated(layout, tmp_path / "work")
+        monkeypatch.setattr(images, "image_folder", lambda address: folder)
+    await desk.receive()
+    await attach(desk, 1)
+    await load(desk, folder)
+    root = folder.path.parent
+    away = root.rename(root.with_name("away"))
+    await desk.tick()
+    assert await desk.end() == (LOST if users == 1 else WAITS) and desk.terminal.steps == []
+    away.rename(root)
+    await desk.tick()
+    assert await desk.end() == (LOST if users == 1 else DELIVERED)
 
 
 @pytest.mark.parametrize("change, end", [

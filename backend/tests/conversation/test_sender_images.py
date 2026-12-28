@@ -14,7 +14,7 @@ from app.models.database import (
 from app.services.conversation import images, links, outbound, replies, sender
 from app.services.conversation.channels import Prepared, Refused, Retry, Unclear
 from tests.conversation.conftest import NOW
-from tests.conversation.test_images import PNG, layout as layout, pieces
+from tests.conversation.test_images import PNG, dedicated, layout as layout, pieces
 from tests.conversation.test_sender import LONG, SECRET, SENT, STALE, Channel, World
 
 # One mode of installation is enough here: ``test_images`` has both.
@@ -361,6 +361,27 @@ async def test_folder_that_does_not_work_now_is_tried_again(world, monkeypatch):
     await world.run(1)
     assert world.channel.log == ["words", "prepare 1", "share F1"] and world.waits == [5, 30]
     assert await world.state(message) == BOTH and await attempts(world) == 3
+
+
+@pytest.mark.parametrize("users, waits, end", [
+    (1, [], ("failed", ["sent", "failed"], {"image_unavailable"})), (2, [5, 30], BOTH)])
+async def test_a_reply_waits_while_the_work_root_is_away(world, layout, monkeypatch, tmp_path, users, waits, end):  # noqa: F811
+    """It is back for the third attempt. With one user there is no work root, so the file is lost."""
+    if users == 2:
+        world.folder = dedicated(layout, tmp_path / "work")
+    message, root, looks = await write(world), world.folder.path.parent, []
+    away = root.rename(root.with_name("away"))
+
+    def find(address):
+        looks.append(address)
+        if len(looks) == 3:
+            away.rename(root)
+        return world.folder
+
+    monkeypatch.setattr(images, "image_folder", find)
+    await world.run(1)
+    assert await world.state(message) == end and world.waits == waits
+    assert world.channel.log == ["words", "prepare 1", "share F1"][:3 if users == 2 else 1]
 
 
 @pytest.mark.parametrize("uploads, answers, code, notice", [

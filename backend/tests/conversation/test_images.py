@@ -44,6 +44,15 @@ def layout(request, tmp_path, monkeypatch):
         state_dir=tmp_path / "checkout" / "backend", work_root=work, controller_unit=None, tmux_unit=None, wsl=False)
 
 
+def dedicated(layout, work) -> images.ImageFolder:
+    """The folder for images when the same installation has two users, and so a work root."""
+    work.mkdir(exist_ok=True)
+    work.chmod(0o2770)
+    layout = layout.model_copy(update={
+        "mode": "dedicated", "work_root": work, "shared_group": grp.getgrgid(os.getegid()).gr_name})
+    return images.ImageFolder(layout, layout.chat_image_dir(KEY))
+
+
 async def pieces(content: bytes, size: int = 7):
     for start in range(0, len(content), size):
         yield content[start:start + size]
@@ -217,6 +226,32 @@ async def test_a_changed_file_is_not_opened(layout, monkeypatch, tmp_path, chang
     with pytest.raises(images.ImageUnavailable) as error:
         await asyncio.wait_for(images.open_image(folder_of(layout), stored), 5)
     assert stored.file_name not in str(error.value)
+
+
+@pytest.mark.parametrize("back", ["later", "between two looks"])
+async def test_an_image_is_not_lost_while_the_work_root_is_away(layout, monkeypatch, back):
+    """With one user there is no work root, so there a missing folder is lost."""
+    stored, folder, find = await write(layout), folder_of(layout), images._open_folder
+    root, elsewhere = folder.path.parent, folder.path.parent.with_name("elsewhere")
+
+    def away_for_a_moment(*args, **options):
+        root.rename(elsewhere)
+        try:
+            return find(*args, **options)
+        finally:
+            elsewhere.rename(root)
+
+    with monkeypatch.context() as patch:
+        if back == "later":
+            root.rename(elsewhere)
+        else:
+            patch.setattr(images, "_open_folder", away_for_a_moment)
+        with pytest.raises(images.ImageStorageFailed if layout.mode == "dedicated" else images.ImageUnavailable):
+            await images.open_image(folder, stored)
+    if back == "later":
+        elsewhere.rename(root)
+    with await images.open_image(folder, stored) as file:
+        assert file.read() == PNG
 
 
 @pytest.mark.parametrize("name", ["../secret.png", "/etc/hostname", ".hidden", None])

@@ -230,10 +230,8 @@ async def images_in_a_day(db: AsyncSession, actor_id: int, now: datetime) -> int
 def _open_checked(folder: ImageFolder, image: StoredImage | ConversationImage) -> BinaryIO:
     if not FILE_NAME.fullmatch(image.file_name or ""):
         raise ImageUnavailable
-    try:
-        directory, _ = _open_folder(folder, create=False)
-    except FileNotFoundError:
-        raise ImageUnavailable from None
+    if (directory := _open_existing(folder)) is None:
+        raise ImageUnavailable
     try:
         # A pipe in the place of the file must not hold up the controller.
         opened = os.open(image.file_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -263,12 +261,20 @@ async def open_image(folder: ImageFolder, image: StoredImage | ConversationImage
 
 
 def _open_existing(folder: ImageFolder) -> int | None:
+    """None when there is no folder. While a work root is not there, nobody can tell: that is an error."""
     try:
         return _open_folder(folder, create=False)[0]
     except FileNotFoundError:
-        if folder.layout.mode == "dedicated" and not folder.path.parent.is_dir():
-            raise  # The work root itself is not there now, so nobody can tell what is in it.
-        return None
+        if folder.layout.mode != "dedicated":
+            return None
+        root = os.open(folder.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.stat(folder.path.name, dir_fd=root, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        finally:
+            os.close(root)
+        raise  # The work root came back between the two looks, with the folder.
 
 
 def _files(folder: ImageFolder, before: float | None = None) -> set[str]:

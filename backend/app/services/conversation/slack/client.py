@@ -137,9 +137,10 @@ class SlackClient:
             body = answer.json()
         except ValueError:
             body = None
-        if answer.status_code != 200 or not isinstance(body, dict):
+        ok = body.get("ok") if isinstance(body, dict) else None
+        if answer.status_code != 200 or not isinstance(ok, bool):  # Slack may have done it
             raise SlackError("no_clear_answer")
-        if body.get("ok") is not True:
+        if not ok:
             code = body.get("error")
             raise SlackError(code if isinstance(code, str) and code in _KNOWN else "slack_error")
         return body

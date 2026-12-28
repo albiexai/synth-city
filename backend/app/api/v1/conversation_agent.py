@@ -1,10 +1,12 @@
 """What a managed Supervisor sends to its owner's chat and claims from it, from its own pane (v4.7, #2752, #2754)."""
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+import errno
+import logging
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import datetime
-from typing import Annotated, Any, get_args
+from typing import IO, Annotated, Any, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +23,7 @@ from app.services.conversation.replies import (
 from app.services.conversation.tasks import to_the_end
 from app.services.supervisor_caller import OTHER_CREDENTIALS, SupervisorCaller, resolve_supervisor_caller
 
+logger = logging.getLogger(__name__)
 _NO_STORE = {"Cache-Control": "no-store"}
 # JSON writes a character in at most 12 bytes. The rest is for the short fields and the names.
 _REPLY_MAX_BYTES = 12 * (limits.REPLY_MAX_CHARS + limits.ACTION_MAX_CHARS + limits.TARGET_MAX_CHARS) + 1024
@@ -93,6 +96,19 @@ async def _turn(db: AsyncSession) -> AsyncIterator[asyncio.Timeout]:
         raise ReplyRefused("conversation_images_busy") from None
 
 
+def _no_disk(error: OSError) -> ReplyRefused:
+    # Never its text: it can hold a path.
+    logger.warning("The temporary files of an upload cannot be used: %s",
+                   errno.errorcode.get(error.errno, type(error).__name__))
+    return ReplyRefused("conversation_image_storage_failed")
+
+
+def _close_all(files: Iterable[IO[bytes]]) -> None:
+    for file in files:
+        with suppress(OSError):  # On a full disk a close can fail too. The file is closed then.
+            file.close()
+
+
 @asynccontextmanager
 async def _form(request: Request) -> AsyncIterator[tuple[Reply, list[UploadFile]]]:
     """The reply and its images, in temporary files that have no name. The names that the caller gave are not used."""
@@ -104,12 +120,15 @@ async def _form(request: Request) -> AsyncIterator[tuple[Reply, list[UploadFile]
                 raise ReplyRefused("conversation_images_too_large")
             yield chunk
 
+    parser = MultiPartParser(request.headers, body(), max_files=limits.IMAGES_PER_MESSAGE, max_fields=1,
+                             max_part_size=_REPLY_MAX_BYTES)
     try:
-        form = await MultiPartParser(request.headers, body(), max_files=limits.IMAGES_PER_MESSAGE, max_fields=1,
-                                     max_part_size=_REPLY_MAX_BYTES).parse()
-    except MultiPartException:
-        raise _invalid() from None
-    try:
+        try:
+            form = await parser.parse()
+        except MultiPartException:
+            raise _invalid() from None
+        except OSError as error:
+            raise _no_disk(error) from None
         text, uploads = form.get("reply"), form.getlist("image")
         # The parser reads text that is no UTF-8 as something else. JSON can write every character in ASCII.
         if not isinstance(text, str) or not text.isascii() or len(form.multi_items()) != 1 + len(uploads):
@@ -123,12 +142,17 @@ async def _form(request: Request) -> AsyncIterator[tuple[Reply, list[UploadFile]
             raise ReplyRefused("conversation_images_too_large")
         yield _reply(fields), uploads
     finally:
-        await form.close()
+        # The parser stops at the first close that fails. Only this private list of it has every file, also after an
+        # error. ``test_a_full_disk_for_temporary_files`` fails when a new version of Starlette has no such list.
+        await to_the_end(asyncio.to_thread(_close_all, parser._files_to_close_on_error))
 
 
 async def _pieces(upload: UploadFile) -> AsyncIterator[bytes]:
-    while piece := await upload.read(_PIECE_BYTES):
-        yield piece
+    try:
+        while piece := await upload.read(_PIECE_BYTES):
+            yield piece
+    except OSError as error:
+        raise _no_disk(error) from None
 
 
 async def _reply_with_images(request: Request, db: AsyncSession, caller: SupervisorCaller) -> ReplyState:
