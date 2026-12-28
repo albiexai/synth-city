@@ -44,6 +44,13 @@ class InstallationLayout(BaseModel):
             return self.work_root / ".supervisor-streams"
         return self.state_dir / "supervisor-streams"
 
+    @property
+    def chat_image_dir(self) -> Path:
+        # #3395: the agents read these files too. With one user, state_dir is in the git checkout, so not there.
+        if self.mode == "dedicated":
+            return self.work_root / ".chat-images"
+        return Path.home() / ".albiex-synth-city" / "chat-images"
+
 
 def supervisor_stream_directory_matches(info: os.stat_result, owner: int, group: int | None) -> bool:
     mode = 0o700 if group is None else 0o2750

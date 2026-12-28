@@ -60,6 +60,7 @@ ALIVE = {
     "conversation_link_codes": {"used_at": (None, None), "cancelled_at": (None, SET)},
     "conversation_messages": {"state": ("waiting", "failed")}, "conversation_parts": {"state": ("sending", "failed")},
     "conversation_confirmations": {"state": ("open", "cancelled"), "cancelled_at": (None, SET)},
+    "conversation_images": {"state": ("waiting", "failed")},
     "mail_messages": {"request_status": ("pending", "superseded")},
     "github_approval_requests": {"status": ("pending", "superseded")},
     "github_attempt_scope_revisions": {"status": ("active", "cancelled")},

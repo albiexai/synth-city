@@ -103,6 +103,7 @@ RULES = (
     Rule("conversation_messages", {"state": "'failed'", "state_reason": "'rehearsal'", "state_changed_at": ":now"},
          "state IN ('waiting', 'queued')"),
     Rule("conversation_parts", {"state": "'failed'", "failure_code": "'rehearsal'"}, "state IN ('waiting', 'sending')"),
+    Rule("conversation_images", {"state": "'failed'"}, "state = 'waiting'"),
     Rule("mail_messages", {"request_status": "'superseded'"}, "request_status = 'pending'"),
     Rule("github_approval_requests", {"status": "'superseded'", "superseded_at": ":now"}, "status = 'pending'"),
     Rule("github_attempt_scope_revisions",
@@ -203,7 +204,7 @@ agent_team_slots:3902274e backups:8b2b8bd8 bridge_session_attachments:da19ed31 c
 campaign_design_delivery_acceptances:a14f6bb0 campaign_design_findings:32bf0753 campaign_design_reviews:92699305
 campaign_finish_runs:b4bb642e campaign_pace_requests:61efb8af campaign_snapshots:46541a98
 campaign_upgrade_backfill:20f74e55 campaign_upgrade_coverage:7fe4ca1f campaigns:8ea7c071
-conversation_confirmations:60a80505 conversation_link_codes:179d17fb conversation_links:0235af26
+conversation_confirmations:60a80505 conversation_images:314bbe1f conversation_link_codes:179d17fb conversation_links:0235af26
 conversation_messages:813620b2 conversation_parts:f682a7c9
 dependency_display_decisions:8673ad0f factory_audit_events:453e120d factory_context_keys:98964c0f
 factory_instance:f6a87c4e factory_result_cursors:fcd35727 factory_supervisor_binding:092f6f7b factory_users:e044a5b8

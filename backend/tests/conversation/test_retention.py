@@ -8,7 +8,8 @@ import pytest
 from sqlalchemy import select
 
 from app.models.database import (
-    ConversationConfirmation, ConversationLink, ConversationLinkCode, ConversationMessage, ConversationPart,
+    ConversationConfirmation, ConversationImage, ConversationLink, ConversationLinkCode, ConversationMessage,
+    ConversationPart,
 )
 from app.services.conversation import retention, worker
 from tests.conversation.conftest import ACTOR, NOW, link
@@ -16,7 +17,7 @@ from tests.conversation.conftest import ACTOR, NOW, link
 pytestmark = pytest.mark.asyncio
 
 _TABLES = {"messages": ConversationMessage, "parts": ConversationPart, "confirmations": ConversationConfirmation,
-           "links": ConversationLink, "codes": ConversationLinkCode}
+           "links": ConversationLink, "codes": ConversationLinkCode, "images": ConversationImage}
 
 
 def ago(days=0, **more):
@@ -42,10 +43,15 @@ def confirmation(number, message_id, *, days, **columns) -> ConversationConfirma
                                     created_at=ago(days), **columns)
 
 
+def image(number, message_id, **columns) -> ConversationImage:
+    return ConversationImage(id=number, message_id=message_id, position=number, state="waiting", created_at=ago(29),
+                             **columns)
+
+
 async def store(sessions, *rows):
     async with sessions.begin() as db:
         for table in (ConversationLink, ConversationMessage, ConversationPart, ConversationConfirmation,
-                      ConversationLinkCode):
+                      ConversationLinkCode, ConversationImage):
             db.add_all([row for row in rows if type(row) is table])
             await db.flush()
 
@@ -67,6 +73,15 @@ async def test_day_29_stays_day_31_goes(sessions):
                 message(5, days=29), confirmation(5, 5, days=29))
     await clean(sessions)
     assert await kept(sessions, "messages", "parts", "confirmations") == [[1, 3, 5], [1], [1, 5]]
+
+
+async def test_images_go_with_their_message_or_part(sessions):
+    """The row of an image never holds an old message, whatever its own age is (#3395)."""
+    await store(sessions, message(1, days=31), image(1, 1), message(2, days=29), image(2, 2),
+                message(3, days=29), part(3, 3, days=31), part(4, 3, days=29), image(3, 3, part_id=3),
+                image(4, 3, part_id=4))
+    await clean(sessions)
+    assert await kept(sessions, "messages", "parts", "images") == [[2, 3], [4], [2, 4]]
 
 
 async def test_an_old_message_waits_for_its_newer_rows(sessions):
