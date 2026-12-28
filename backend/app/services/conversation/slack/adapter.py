@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import BinaryIO
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -78,6 +79,10 @@ class SlackChannel:
             return Retry(None)
         proof.not_before = max(proof.not_before, self._clock() + timedelta(seconds=answer.after_seconds or 0))
         return answer
+
+    async def prepare(self, link: ConversationLink, part: OutboundPart, file: BinaryIO) -> Refused:
+        """Images to the owner are off until IM-7b (#3403)."""
+        return Refused("image_unavailable")
 
     async def send(self, link: ConversationLink, part: OutboundPart) -> Sent | Retry | Unclear | Refused:
         return await self._obstacle(link) or await self._client.post_message(

@@ -10,7 +10,7 @@ from weakref import WeakKeyDictionary
 from sqlalchemy import and_, func, insert, or_, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
-from app.models.database import ConversationLink, ConversationMessage, ConversationPart
+from app.models.database import ConversationImage, ConversationLink, ConversationMessage, ConversationPart
 from app.services.conversation.split import part_text
 from app.services.team_directors_service import serialize_policy_write
 
@@ -37,9 +37,10 @@ class OutboundPart:
     part_id: int
     message_id: int
     part_no: int
-    parts_total: int
+    parts_total: int  # of the text
     text: str = field(repr=False)
     created_at: datetime  # of the message
+    image: ConversationImage | None = field(default=None, repr=False)  # then there is no text
 
 
 def storable_text(text: str) -> str:
@@ -133,8 +134,11 @@ async def next_waiting(db: AsyncSession, actor_id: int) -> ConversationMessage |
 
 async def outbound_part(db: AsyncSession, part: ConversationPart) -> OutboundPart:
     """The part with its text. The text comes only from stored values, so it is the same after a restart."""
-    message = await db.get_one(ConversationMessage, part.message_id)
-    total = await db.scalar(select(func.count()).where(ConversationPart.message_id == message.id))
+    message, image = await db.get_one(ConversationMessage, part.message_id), ConversationImage
+    images = (await db.scalars(select(image).where(image.message_id == message.id))).all()
+    total = await db.scalar(select(func.count()).where(ConversationPart.message_id == message.id)) - len(images)
+    if own := next((each for each in images if each.part_id == part.id), None):
+        return OutboundPart(part.id, message.id, part.part_no, total, "", message.created_at, own)
     text = message.body or ""
     if total > 1:
         text = part_text(text, part.start, part.end, f"({part.part_no}/{total})")
