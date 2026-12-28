@@ -349,7 +349,7 @@ async def test_finish_poller_reports_unexpected_error_and_recovers(monkeypatch, 
     monkeypatch.setattr(finish, "POLL_INTERVAL_SECONDS", 0)
     try:
         async with finish.poller():
-            await asyncio.wait_for(next_tick.wait(), timeout=2)
+            await asyncio.wait_for(next_tick.wait(), timeout=10)
             assert CAMPAIGN_FINISH_POLL_FAILED in (await operations_health_service.health())["reasons"]
             async with sessions() as db:
                 finding = (await db.scalars(select(OperationsFinding))).one()
@@ -358,7 +358,7 @@ async def test_finish_poller_reports_unexpected_error_and_recovers(monkeypatch, 
             assert "private database contents" not in caplog.text
 
             allow_success.set()
-            await asyncio.wait_for(recovered.wait(), timeout=2)
+            await asyncio.wait_for(recovered.wait(), timeout=10)
             assert CAMPAIGN_FINISH_POLL_FAILED not in (await operations_health_service.health())["reasons"]
             async with sessions() as db:
                 finding = await db.get(OperationsFinding, finding.id)

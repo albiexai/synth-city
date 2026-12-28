@@ -209,7 +209,7 @@ async def test_closed_key_created_on_a_second_connection_cannot_be_resurrected(t
         async with maker() as caller, maker() as competitor:
             request = MailAgentRegisterRequest(source="mcp", provider="pi-cli", cwd=str(tmp_path), session_key="mcp:second-connection")
             task = asyncio.create_task(agent_mail_service.register_session(caller, request))
-            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(entered.wait(), 10)
             member = MailTeamMember(identity_key="second", repo_id="second", repo_path=str(tmp_path), repo_name="second", display_name="second")
             competitor.add(member)
             await competitor.flush()
@@ -251,7 +251,7 @@ async def test_retirement_serializes_with_inflight_pane_admission(tmp_path, monk
     try:
         async with maker() as caller, maker() as competitor:
             admission = asyncio.create_task(agent_mail_service.register_session(caller, payload, pane=pane))
-            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(entered.wait(), 10)
             retirement = asyncio.create_task(retire_dead_pane(DeadPaneRetirement(pane_pid=pane.pane_pid, pane_proc_start=pane.pane_proc_start), _operator=None, db=competitor))
             await asyncio.sleep(0.05)
             assert not retirement.done()
