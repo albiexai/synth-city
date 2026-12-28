@@ -8,6 +8,7 @@ from urllib.parse import parse_qsl
 import httpx
 import pytest_asyncio
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosedError
 from websockets.protocol import State
 
 from app.services.conversation import sender
@@ -48,6 +49,8 @@ class FakeSlack:
             data = json.dumps(body).encode()
             writer.write(f"HTTP/1.1 {status} X\r\n{extra}Connection: close\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
             await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass  # The connection ended first: the client gave up, or the fake ends.
         finally:
             writer.close()
 
@@ -55,17 +58,34 @@ class FakeSlack:
         self.open_before.append(sum(other.state is State.OPEN for other in self._connections))
         self._connections.append(connection)
         connection.acks = asyncio.Queue()
-        await connection.send(json.dumps({"type": "hello", "connection_info": {"app_id": self.app_id}}))
-        self.opened.put_nowait(connection)
-        async for frame in connection:
-            connection.acks.put_nowait(json.loads(frame)["envelope_id"])
+        try:
+            await connection.send(json.dumps({"type": "hello", "connection_info": {"app_id": self.app_id}}))
+            self.opened.put_nowait(connection)
+            async for frame in connection:
+                connection.acks.put_nowait(json.loads(frame)["envelope_id"])
+        except ConnectionClosedError:
+            pass  # The connection ended without a close frame, as when the fake ends.
 
     @asynccontextmanager
     async def running(self):
-        async with await asyncio.start_server(self._api, "127.0.0.1", 0) as api, serve(self._socket, "127.0.0.1", 0) as socket:
+        requests: list[asyncio.StreamWriter] = []
+
+        def accept(reader, writer):  # Runs when the connection is made, so that none is missed at the end.
+            requests.append(writer)
+            return self._api(reader, writer)
+
+        async with await asyncio.start_server(accept, "127.0.0.1", 0) as api, serve(self._socket, "127.0.0.1", 0) as socket:
             self.api_url = f"http://127.0.0.1:{api.sockets[0].getsockname()[1]}/api"
             self.socket_url = f"ws://127.0.0.1:{socket.sockets[0].getsockname()[1]}/link"
-            yield self
+            try:
+                yield self
+            finally:
+                # Since Python 3.12 a server that closes waits for all its connections, also for a silent one.
+                api.close()
+                socket.server.close()
+                await asyncio.sleep(0)  # A connection that was just accepted is registered now.
+                for connection in [*requests, *socket.handlers]:
+                    connection.transport.abort()
 
     def client(self, file_transport: httpx.AsyncBaseTransport | None = None) -> SlackClient:
         return SlackClient(BOT_TOKEN, APP_TOKEN, api_url=self.api_url, file_transport=file_transport)

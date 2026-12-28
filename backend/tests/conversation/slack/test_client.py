@@ -1,15 +1,17 @@
 """The calls to Slack's Web API, and what their answers mean for a part of a message."""
+import asyncio
 import json
 import logging
 import socket
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
 import pytest
 
 from app.services.conversation.channels import Refused, Retry, Sent, Unclear
 from app.services.conversation.slack import client as slack_client
 from app.services.conversation.slack.client import SlackError, SlackIdentity
-from tests.conversation.slack.conftest import ADDRESS, APP_TOKEN, BOT_TOKEN
+from tests.conversation.slack.conftest import ADDRESS, APP_TOKEN, BOT_TOKEN, FakeSlack
 
 pytestmark = pytest.mark.asyncio
 SENT = Sent("1766577600.000200", datetime(2025, 12, 24, 12, 0, 0, 200))
@@ -121,3 +123,14 @@ async def test_no_secret_in_logs(slack, caplog):
     assert not {record.name.split(".")[0] for record in caplog.records} & {"httpx", "httpcore"}
     for private in ("words of the owner", BOT_TOKEN, APP_TOKEN, "invented-ticket", slack.api_url):
         assert private not in caplog.text
+
+
+@pytest.mark.parametrize("listener", ["api_url", "socket_url"])
+async def test_the_fake_ends_although_a_connection_is_silent(listener):
+    """A client that gives up while it connects can leave this. The fixture must not wait for it (#3435)."""
+    async with asyncio.timeout(5):  # The test can fail here, and it never hangs.
+        async with FakeSlack().running() as fake:
+            address = urlsplit(getattr(fake, listener))
+            _reader, writer = await asyncio.open_connection(address.hostname, address.port)
+            await asyncio.sleep(0.05)  # The fake accepts the connection.
+    writer.close()
