@@ -3,7 +3,7 @@ import asyncio
 from datetime import datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.models.database import ConversationImage, ConversationLink, ConversationMessage
 from app.services.conversation import channels, intake
@@ -94,6 +94,8 @@ def test_file_is_not_text(subtype, files, kind):
 
 PNG = {"id": "F1", "mimetype": "image/png", "name": "private.png", "mode": "hosted"}
 JPG = {"id": "F2", "mimetype": "image/jpeg", "mode": "hosted"}
+GIF = {"id": "F3", "mimetype": "image/gif", "mode": "hosted"}
+REMOVED = {"id": "F2", "mode": "tombstone"}
 
 
 @pytest.mark.parametrize("files, images", [
@@ -113,10 +115,12 @@ def test_images_of_an_unclear_message_are_not_taken(fields):
     assert events.read(payload(files=[PNG], **fields))[0].images == ()
 
 
-# Synthetic, in the form that Slack documents. IM-0 (#3394) has not measured it yet.
+# The first row is what Slack sends for a removed image, as measured in #3394: both versions are the same. The others
+# are synthetic: lists that differ, and a preview.
 @pytest.mark.parametrize("before, after, changed", [
-    ([PNG, JPG], [PNG], True), ([PNG], None, True), ([PNG, JPG], [PNG, {"id": "F2", "mode": "tombstone"}], True),
-    ([PNG], [JPG], True), ([PNG], [{**PNG, "thumb_64": "synthetic"}], False), (None, None, False)])
+    ([PNG, REMOVED, GIF], [PNG, REMOVED, GIF], True), ([PNG, JPG, GIF], [PNG, REMOVED, GIF], True),
+    ([PNG, JPG], [PNG], True), ([PNG], None, True), ([PNG], [JPG], True),
+    ([PNG], [{**PNG, "thumb_64": "synthetic"}], False), (None, None, False)])
 def test_other_images_are_an_edit(before, after, changed):
     """Also with the same text and without Slack's mark of an edit."""
     report = later("message_changed", message={**GONE, "files": after}, previous_message={**GONE, "files": before})
@@ -126,8 +130,11 @@ def test_other_images_are_an_edit(before, after, changed):
         assert (found[1], found[0].external_message_id, found[0].images) == ("edited", ID, ())
 
 
-def test_images_without_the_old_message_are_not_an_edit():
-    assert events.read(later("message_changed", message={**GONE, "files": [PNG]})) is None
+def test_images_without_the_old_message():
+    """Only a removed image is an edit then."""
+    assert events.read(later("message_changed", message={**GONE, "files": [PNG, JPG]})) is None
+    event, change = events.read(later("message_changed", message={**GONE, "files": [PNG, REMOVED]}))
+    assert (change, event.external_message_id) == ("edited", ID)
 
 
 @pytest.mark.parametrize("old", ["synthetic words", None])  # Slack does not promise the old text
@@ -245,9 +252,31 @@ async def test_event_with_images_reaches_the_queue(sessions, monkeypatch):
     async with sessions() as db:
         found = (await db.execute(select(row.position, row.external_file_id).order_by(row.position))).all()
     assert [tuple(each) for each in found] == [(1, "F1"), (2, "F2")]
-    fewer = later("message_changed", message={**GONE, "ts": ts(60), "text": "", "files": [PNG]},
-                  previous_message={**GONE, "ts": ts(60), "text": "", "files": [PNG, JPG]})
-    assert await store(sessions, fewer) == [("failed", "edited", "image", "")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state, after, reason, notices", [
+    ("waiting", "failed", "edited", 1), ("delivered", "delivered", None, 0)])
+async def test_removed_image_takes_a_waiting_message_back_once(sessions, monkeypatch, state, after, reason, notices):
+    """The report comes again, and then once more with a preview. Before that, a preview alone changes nothing."""
+    monkeypatch.setattr(intake, "IMAGES_ON", True)
+
+    def report(*files, **fields):
+        version = {**GONE, "ts": ts(60), "text": "", "files": [*files]}
+        return later("message_changed", message={**version, **fields}, previous_message=version)
+
+    preview = {"attachments": [{"title": "A page"}]}
+    await store(sessions, payload(subtype="file_share", text="", ts=ts(60), files=[PNG, JPG, GIF]))
+    assert await store(sessions, report(PNG, JPG, GIF, **preview)) == [("waiting", None, "image", "")]
+    row = ConversationMessage
+    async with sessions.begin() as db:
+        await db.execute(update(row).values(state=state))
+    removed = report(PNG, REMOVED, GIF)
+    for each in (removed, removed, report(PNG, REMOVED, GIF, **preview)):
+        assert await store(sessions, each) == [(after, reason, "image", "")]
+        async with sessions() as db:
+            told = (await db.scalars(select(row.body).where(row.kind == "notice"))).all()
+        assert len(told) == notices and all("You changed the message" in text for text in told)
 
 
 @pytest.mark.asyncio

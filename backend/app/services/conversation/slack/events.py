@@ -67,9 +67,13 @@ def _images(message: dict) -> tuple[str, ...]:
     return tuple(file["id"] for file in files)
 
 
+def _removed(file: dict) -> bool:
+    """A file that the owner removed stays in the list as a "tombstone"."""
+    return file.get("mode") == "tombstone"
+
+
 def _files_left(message: dict) -> list:
-    """A file that the owner removed can stay in the list as a "tombstone"."""
-    return [file.get("id") for file in _dicts(message.get("files")) if file.get("mode") != "tombstone"]
+    return [file.get("id") for file in _dicts(message.get("files")) if not _removed(file)]
 
 
 def _by_a_person_of(team_id: str, message: dict) -> bool:
@@ -100,8 +104,8 @@ def _read_change(payload: dict, event: dict) -> tuple[InboundEvent, Change] | No
         original = event.get("deleted_ts") or old.get("ts") or new.get("ts")
         # Without a sender, only a message that is stored can be cancelled.
         return _event(payload, event.get("channel"), old.get("user") or "", original), "deleted"
-    # Slack does not promise the old message. Without it, nobody can say that a file is gone.
-    same_files = not old or _files_left(old) == _files_left(new)
+    # A removed file is in the old version, too, so only the new one counts. Without an old one, no lists are compared.
+    same_files = not any(map(_removed, _dicts(new.get("files")))) and (not old or _files_left(old) == _files_left(new))
     if new and same_files and (not new.get("edited") or new.get("text") == old.get("text")):
         return None  # Slack added a preview, for example
     return _event(payload, event.get("channel"), new.get("user") or "", new.get("ts"), text=new.get("text")), "edited"
