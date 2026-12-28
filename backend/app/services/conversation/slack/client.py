@@ -321,7 +321,10 @@ class SlackClient:
         try:
             async with asyncio.timeout(limit), httpx.AsyncClient(
                     follow_redirects=False, timeout=waits, transport=self._file_transport) as http:
-                request = http.build_request("POST", address, content=pieces(), headers=headers)
+                try:
+                    request = http.build_request("POST", address, content=pieces(), headers=headers)
+                except UnicodeEncodeError:  # half of a surrogate pair
+                    raise SlackError("foreign_file_address") from None
                 # The address that is really used, right before it gets the bytes.
                 if not str(request.url).startswith(_FILES):
                     raise SlackError("foreign_file_address")
