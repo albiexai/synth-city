@@ -9,6 +9,7 @@ import re
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import aiosqlite
@@ -29,6 +30,7 @@ from tests.supervisor_sessions.test_chat_delivery import PERMISSION, Terminal, l
 from tests.supervisor_sessions.test_chat_screen import TEXTS
 
 pytestmark = pytest.mark.asyncio
+ROOT = Path(__file__).resolve().parents[3]
 
 SENT, NOW = datetime(2026, 12, 23, 14, 2), datetime(2026, 12, 23, 14, 5)  # as in the captured header
 WORDS = TEXTS["texts"]["one_line"]
@@ -236,6 +238,19 @@ async def test_session_from_before_the_upgrade_gets_no_chat(desk, revision):
     assert await desk.end() == (
         "failed", "start_fresh",
         "This Supervisor was started before chat was available, or continues an old conversation")
+
+
+async def test_no_old_name_is_left():
+    """What a caller or a person reads says "file". The table and the names in Python stay (#3479)."""
+    old = re.compile(
+        r"\b(?:conversation_images?_[a-z]|reply_image_|too_many_images|images?_unavailable|image_(?:not_loaded|"
+        r"too_large|permission_missing|wrong_type|empty|load_failed)\b)|[Aa]n image (?:of (?:your|this)|could|is too)")
+    assert old.search('"conversation_image_empty"') and not old.search('"conversation_images"')
+    places = ["backend/app/api/v1/conversation_agent.py", "backend/mcp_shim/agent_mail_server.py",
+              "backend/app/services/tool_catalog_schemas.json", "integrations/pi-agent-mail/manifest.ts",
+              "docs/api/agent-mail.md", "docs/features/supervisor-chat.md",
+              *(ROOT / "backend/app/services/conversation").rglob("*.py")]
+    assert [found for place in places if (found := old.findall((ROOT / place).read_text()))] == []
 
 
 @pytest.mark.parametrize("change", ["deleted", "deleted_after_a_failed_notice", "fresh_session"])
