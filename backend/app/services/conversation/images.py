@@ -1,4 +1,4 @@
-"""Chat images as complete files in a folder of the factory (v4.7, #3395, #3396).
+"""Chat images and files as complete files in a folder of the factory (v4.7, #3395, #3396, #3480).
 
 Each database has a folder of its own. ``write_image`` makes the file and ``mark_ready`` tells its row, in this order.
 A stop between them leaves a file that no row means, and ``delete_unneeded`` deletes it. Every step works through the
@@ -26,26 +26,19 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import settings
 from app.models.database import ConversationImage, ConversationLink, ConversationMessage
-from app.services.agent_bridge.attachments import IMAGE_HEAD_BYTES, image_type
+from app.services.conversation.file_types import FileCheck, FileKind, ImageRefused
 from app.services.conversation.tasks import to_the_end
 from app.services.installation import layout as installation
 from app.services.installation.layout import InstallationLayout
 from app.services.supervisor_sessions import pane_hub
 from app.upgrade_bootstrap import _database_choice
 
-FILE_NAME = re.compile(r"[0-9a-f]{32}-[0-9]{1,2}\.(?:png|jpg|gif|webp)")
+FILE_NAME = re.compile(r"[0-9a-f]{32}-[0-9]{1,2}\.(?:png|jpg|gif|webp|pdf|txt|md|csv|json)")
+IMAGES_ONLY: frozenset[FileKind] = frozenset({"image"})
 KEEP = timedelta(days=7)  # an image that the Supervisor got from the owner, from the receipt of its message
 UNUSED_KEEP = timedelta(hours=1)  # any file, from its last write
 logger = logging.getLogger(__name__)
 _Result = TypeVar("_Result")
-
-
-class ImageRefused(Exception):
-    """This is no image that the chat takes. ``code``: image_empty, image_too_large or image_wrong_type."""
-
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
-        self.code = code
 
 
 class ImageStorageFailed(Exception):
@@ -134,12 +127,12 @@ def _open_folder(folder: ImageFolder, *, create: bool) -> tuple[int, int | None]
 class _Upload:
     """One file on its way. Until ``finish`` it has a name that is not the name of an image."""
 
-    def __init__(self) -> None:
+    def __init__(self, allowed: frozenset[FileKind]) -> None:
         self._limit = settings.bridge_attachment_max_bytes
         self._folder: int | None = None
         self._file: BinaryIO | None = None
         self._name: str | None = None
-        self._head, self._size, self._digest = b"", 0, hashlib.sha256()
+        self._check, self._size, self._digest = FileCheck(allowed), 0, hashlib.sha256()
 
     def open(self, folder: ImageFolder) -> None:
         self._folder, self._group = _open_folder(folder, create=True)
@@ -152,21 +145,14 @@ class _Upload:
         self._size += len(piece)
         if self._size > self._limit:
             raise ImageRefused("image_too_large")
-        self._head += piece[:IMAGE_HEAD_BYTES - len(self._head)]
-        if len(self._head) == IMAGE_HEAD_BYTES:
-            self._type()
+        self._check.add(piece)
         self._digest.update(piece)
         self._file.write(piece)
-
-    def _type(self) -> tuple[str, str]:
-        if (found := image_type(self._head)) is None:
-            raise ImageRefused("image_wrong_type")
-        return found
 
     def finish(self, position: int) -> StoredImage:
         if not self._size:
             raise ImageRefused("image_empty")
-        mime_type, extension = self._type()
+        mime_type, extension = self._check.finish()
         self._file.flush()
         if self._group is not None:
             # The file has the group of its folder, by the setgid bit that the check of the folder requires.
@@ -190,12 +176,16 @@ class _Upload:
             os.close(self._folder)
 
 
-async def write_image(folder: ImageFolder, pieces: AsyncIterable[bytes], *, position: int) -> StoredImage:
-    """Store one image while it arrives. After an error there is no file, and after a cancellation no half of one.
+async def write_image(
+    folder: ImageFolder, pieces: AsyncIterable[bytes], *, position: int, allowed: frozenset[FileKind] = IMAGES_ONLY,
+) -> StoredImage:
+    """Store one image, or a file of a kind that the caller allows, while it arrives.
+
+    After an error there is no file, and after a cancellation no half of one.
 
     A cancellation at the very end can leave the complete file. No row means it, so the clean-up deletes it.
     """
-    upload, stored = _Upload(), None
+    upload, stored = _Upload(allowed), None
     try:
         await _on_disk(upload.open, folder)
         async for piece in pieces:

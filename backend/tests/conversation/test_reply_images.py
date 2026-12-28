@@ -208,6 +208,7 @@ async def test_the_state_of_a_key_alone(app, pane, sessions):  # noqa: F811
 
 @pytest.mark.parametrize("pictures, fields, expected", [
     ([ONE, MARK.encode() * 9], {}, (422, "conversation_image_wrong_type")),
+    ([ONE, f"%PDF-1.7 {MARK}".encode()], {}, (422, "conversation_image_wrong_type")),
     ([ONE, b""], {}, (422, "conversation_image_empty")),
     ([ONE, TWO + b"2" * 100], {}, (422, "conversation_image_too_large")),
     ([TWO, TWO, TWO], {}, (413, "conversation_images_too_large")),
