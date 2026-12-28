@@ -354,7 +354,7 @@ def test_codex_mail_check_proves_only_the_factory_server(tmp_path, change, trust
     answer = change
     if isinstance(change, dict):
         transport = expected["transport"] | change.get("transport", {})
-        answer = json.dumps(expected | change | {"transport": transport, "name": "x", "tool_timeout_sec": None})
+        answer = json.dumps(expected | change | {"transport": transport, "name": "x", "tool_timeout_sec": 120.0})
     (tmp_path / "answer").write_text(answer)
     codex = tmp_path / "codex"
     codex.write_text(f'#!/bin/sh\n[ "$PWD" = "{checkout}" ] && exec cat "{tmp_path}/answer"\n')
@@ -362,7 +362,8 @@ def test_codex_mail_check_proves_only_the_factory_server(tmp_path, change, trust
     script = Path(install.shim_path()).with_name("codex_mail_check.py")
     result = subprocess.run(
         [sys.executable, "-I", str(script), str(checkout), install.MCP_SERVER_NAME, json.dumps(expected),
-         "check", "codex", *options],
+         "check", "codex", *options,
+         "--config", f"mcp_servers.{install.MCP_SERVER_NAME}.tool_timeout_sec=120"],  # as in the launch
         env={"HOME": str(home), "PATH": f"{tmp_path}:/usr/bin:/bin"}, capture_output=True, text=True, cwd="/",
     )
     assert ((result.returncode == 10), result.stdout, result.stderr) == (proven, "", "")

@@ -90,6 +90,7 @@ Synth City passes some settings of a Codex session with `--config` (`-c`), for t
 | `model_reasoning_effort` | The launch sets a reasoning effort |
 | `env_vars` of the Agent Mail server, with the team variable names | A team member that is not a managed Supervisor starts with a complete team context |
 | `env_vars` of the Agent Mail server, with `SYNTH_CITY_SUPERVISOR_SESSION_ID` | A managed Supervisor starts with its session ID |
+| `tool_timeout_sec=120` of the Agent Mail server | The same launch. A reply with images can take 90 seconds, and Codex ends a tool call after 60 seconds by itself |
 
 ### Tested Codex versions
 

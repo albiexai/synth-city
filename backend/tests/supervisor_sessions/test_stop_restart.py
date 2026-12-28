@@ -528,7 +528,7 @@ async def test_verified_resume_reaches_real_launcher_with_exact_argv(env, monkey
     given = _charter(provider, "ask")
     expected = ["claude", "--resume", session_id, *given] if provider == "claude-code" else [
         "codex", "--config", 'mcp_servers.albiex-synth-city-mail.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]',
-        "--cd", str(env.path), *given, "resume", session_id,
+        "--config", "mcp_servers.albiex-synth-city-mail.tool_timeout_sec=120", "--cd", str(env.path), *given, "resume", session_id,
     ]
     assert command == expected
 
@@ -546,7 +546,8 @@ async def test_resume_keeps_the_mode_options(env, monkeypatch, provider, mode):
         assert command == ["claude", "--resume", session_id, *first[3:]]
     else:
         assert first[:3] == ["codex", "--cd", str(env.path)] and len(first) > 3
-        assert command[3:] == [*first[1:], "resume", session_id]
+        assert command[3:5] == ["--config", "mcp_servers.albiex-synth-city-mail.tool_timeout_sec=120"]
+        assert command[5:] == [*first[1:], "resume", session_id]
     if (provider, mode) == ("codex-cli", "unattended"):
         # Each start is checked in the checkout, with options that its real command has too.
         assert env.mail_check.call_count == 2
