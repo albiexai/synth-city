@@ -8,7 +8,8 @@ MANIFEST = Path(__file__).resolve().parents[4] / "docs/guide/slack-app-manifest.
 
 def test_app_asks_only_for_the_private_chat():
     manifest = yaml.safe_load(MANIFEST.read_text(encoding="utf-8"))
-    assert manifest["oauth_config"] == {"scopes": {"bot": ["chat:write", "im:history", "reactions:read"]}}
+    assert manifest["oauth_config"] == {"scopes": {"bot": [
+        "chat:write", "files:read", "files:write", "im:history", "reactions:read"]}}
     settings, tab = manifest["settings"], manifest["features"]["app_home"]
     assert settings["event_subscriptions"] == {"bot_events": ["message.im", "reaction_added"]}
     assert settings["socket_mode_enabled"] and not settings["org_deploy_enabled"]

@@ -23,7 +23,7 @@ from app.services.conversation.store import add_message, guarded_write
 
 IntakeResult = Literal["stored", "repeated", "linked", "ignored"]
 Change = Literal["edited", "deleted"]
-IMAGES_ON = False  # #3401 switches it on: only then does the worker wait for the images
+IMAGES_ON = True  # The worker waits for the images of a message.
 
 
 @dataclass(frozen=True)
