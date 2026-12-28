@@ -297,7 +297,7 @@ async def test_reaction_between_request_and_yes(sessions, monkeypatch, between):
         row = ConversationMessage
         yes = await db.scalar(select(row).where(row.body == "yes"))
         assert await evaluate(db, yes, now=at(130)) == "other_message"
-        assert "Only typed text works" in await db.scalar(select(row.body).where(row.kind == "notice"))
+        assert "Only typed text and images (PNG, " in await db.scalar(select(row.body).where(row.kind == "notice"))
 
 
 @pytest.mark.asyncio
