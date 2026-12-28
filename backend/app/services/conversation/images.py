@@ -1,7 +1,7 @@
-"""Chat images as complete files in a folder of the factory (v4.7, #3395).
+"""Chat images as complete files in a folder of the factory (v4.7, #3395, #3396).
 
-``write_image`` makes the file and ``mark_ready`` tells its row, in this order. A stop between them leaves a file that
-no row means, and the clean-up deletes it. Every step works through the opened folder, never through its path. Errors
+Each database has a folder of its own. ``write_image`` makes the file and ``mark_ready`` tells its row, in this order.
+A stop between them leaves a file that no row means, and ``delete_unneeded`` deletes it. Every step works through the opened folder, never through its path. Errors
 have fixed texts: no name of a file, no address and nothing that a chat service answered.
 """
 import asyncio
@@ -12,22 +12,29 @@ import os
 import re
 import secrets
 import stat
-from collections.abc import AsyncIterable, Callable
+from collections.abc import AsyncIterable, Callable, Iterable
 from contextlib import suppress
 from dataclasses import asdict, dataclass
-from typing import BinaryIO, TypeVar
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import BinaryIO, NamedTuple, TypeVar
 
-from sqlalchemy import update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import and_, or_, select, update
+from sqlalchemy.engine import URL
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import settings
-from app.models.database import ConversationImage
+from app.models.database import ConversationImage, ConversationLink, ConversationMessage
 from app.services.agent_bridge.attachments import IMAGE_HEAD_BYTES, image_type
 from app.services.conversation.tasks import to_the_end
+from app.services.installation import layout as installation
 from app.services.installation.layout import InstallationLayout
 from app.services.supervisor_sessions import pane_hub
+from app.upgrade_bootstrap import _database_choice
 
 FILE_NAME = re.compile(r"[0-9a-f]{32}-[0-9]{1,2}\.(?:png|jpg|gif|webp)")
+KEEP = timedelta(days=7)  # an image from the owner, from the receipt of its message
+UNUSED_KEEP = timedelta(hours=1)  # any file, from its last write
 logger = logging.getLogger(__name__)
 _Result = TypeVar("_Result")
 
@@ -62,6 +69,50 @@ class StoredImage:
     sha256: str
 
 
+class ImageFolder(NamedTuple):
+    """Where the images of one database are."""
+
+    layout: InstallationLayout
+    path: Path
+
+
+def _place(address: URL | str) -> str | None:
+    """What tells this database from every other one, also from a copy of it. Never a user or a password."""
+    url, file = _database_choice(address, None)
+    if url.get_backend_name() == "sqlite":
+        return file and str(file)
+    values = url.get_dialect()().create_connect_args(url)[1]
+    host, name = values.get("host"), values.get("database")
+    # Without them the driver takes the user's name, or what the environment says.
+    return f"{url.get_backend_name()}\n{host}\n{values.get('port', 5432)}\n{name}" if host and name else None
+
+
+def images_available(address: URL | str) -> bool:
+    """Whether the database with this address has a fixed place for images. If not, the factory has text chat only.
+
+    Without a query and without opening a file, so it can be asked under the policy lock. ``address`` is the one of the
+    engine whose rows are used, never a setting.
+    """
+    return _place(address) is not None
+
+
+def image_folder(address: URL | str, layout: InstallationLayout | None = None) -> ImageFolder | None:
+    """The folder for the images of this database, or None as in ``images_available``. It does not make the folder.
+
+    ``ImageStorageFailed`` when the layout of the installation cannot be read now. It opens a file, so call it in a
+    thread.
+    """
+    if (place := _place(address)) is None:
+        return None
+    if layout is None:
+        found = installation.load_layout()
+        if found.errors:
+            logger.warning("The folder for chat images cannot be used: the installation layout is unavailable")
+            raise ImageStorageFailed
+        layout = found.layout
+    return ImageFolder(layout, layout.chat_image_dir(hashlib.sha256(place.encode()).hexdigest()[:16]))
+
+
 async def _on_disk(step: Callable[..., _Result], *args) -> _Result:
     try:
         return await to_the_end(asyncio.to_thread(step, *args))
@@ -72,8 +123,8 @@ async def _on_disk(step: Callable[..., _Result], *args) -> _Result:
         raise ImageStorageFailed from None
 
 
-def _open_folder(layout: InstallationLayout, *, create: bool) -> tuple[int, int | None]:
-    path = layout.chat_image_dir
+def _open_folder(folder: ImageFolder, *, create: bool) -> tuple[int, int | None]:
+    layout, path = folder
     if create and layout.mode != "dedicated":
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     return pane_hub.open_controller_folder(layout, path, create=create)
@@ -89,8 +140,8 @@ class _Upload:
         self._name: str | None = None
         self._head, self._size, self._digest = b"", 0, hashlib.sha256()
 
-    def open(self, layout: InstallationLayout) -> None:
-        self._folder, self._group = _open_folder(layout, create=True)
+    def open(self, folder: ImageFolder) -> None:
+        self._folder, self._group = _open_folder(folder, create=True)
         name = f".{secrets.token_hex(16)}.part"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         self._file = os.fdopen(os.open(name, flags, 0o600, dir_fd=self._folder), "wb")
@@ -138,11 +189,14 @@ class _Upload:
             os.close(self._folder)
 
 
-async def write_image(layout: InstallationLayout, pieces: AsyncIterable[bytes], *, position: int) -> StoredImage:
-    """Store one image while it arrives. After an error or a cancellation there is no file."""
+async def write_image(folder: ImageFolder, pieces: AsyncIterable[bytes], *, position: int) -> StoredImage:
+    """Store one image while it arrives. After an error there is no file, and after a cancellation no half of one.
+
+    A cancellation at the very end can leave the complete file. No row means it, so the clean-up deletes it.
+    """
     upload, stored = _Upload(), None
     try:
-        await _on_disk(upload.open, layout)
+        await _on_disk(upload.open, folder)
         async for piece in pieces:
             await _on_disk(upload.add, piece)
         stored = await _on_disk(upload.finish, position)
@@ -159,22 +213,22 @@ async def mark_ready(db: AsyncSession, image_id: int, stored: StoredImage) -> bo
     return changed.scalar_one_or_none() is not None
 
 
-def _open_checked(layout: InstallationLayout, image: StoredImage | ConversationImage) -> BinaryIO:
+def _open_checked(folder: ImageFolder, image: StoredImage | ConversationImage) -> BinaryIO:
     if not FILE_NAME.fullmatch(image.file_name or ""):
         raise ImageUnavailable
     try:
-        folder, _ = _open_folder(layout, create=False)
+        directory, _ = _open_folder(folder, create=False)
     except FileNotFoundError:
         raise ImageUnavailable from None
     try:
         # A pipe in the place of the file must not hold up the controller.
-        opened = os.open(image.file_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        opened = os.open(image.file_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENXIO):
             raise ImageUnavailable from None
         raise
     finally:
-        os.close(folder)
+        os.close(directory)
     try:
         info = os.fstat(opened)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size != image.size_bytes:
@@ -189,6 +243,81 @@ def _open_checked(layout: InstallationLayout, image: StoredImage | ConversationI
         raise
 
 
-async def open_image(layout: InstallationLayout, image: StoredImage | ConversationImage) -> BinaryIO:
+async def open_image(folder: ImageFolder, image: StoredImage | ConversationImage) -> BinaryIO:
     """Open the file of a ready image, at its start, after a check of all its bytes. The caller closes it."""
-    return await _on_disk(_open_checked, layout, image)
+    return await _on_disk(_open_checked, folder, image)
+
+
+def _open_existing(folder: ImageFolder) -> int | None:
+    try:
+        return _open_folder(folder, create=False)[0]
+    except FileNotFoundError:
+        if folder.layout.mode == "dedicated" and not folder.path.parent.is_dir():
+            raise  # The work root itself is not there now, so nobody can tell what is in it.
+        return None
+
+
+def _files(folder: ImageFolder, before: float | None = None) -> set[str]:
+    """The names in the folder, of any kind and also temporary ones. With a time: only those last written before."""
+    if (directory := _open_existing(folder)) is None:
+        return set()
+    found = set()
+    try:
+        for name in os.listdir(directory):
+            with suppress(FileNotFoundError):
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if before is None or info.st_mtime < before:
+                    found.add(name)
+    finally:
+        os.close(directory)
+    return found
+
+
+def _delete(folder: ImageFolder, names: Iterable[str]) -> int:
+    """Delete these files and return how many are left. One that fails does not stop the others."""
+    if (directory := _open_existing(folder)) is None:
+        return 0
+    left = 0
+    try:
+        for name in names:
+            try:
+                os.unlink(name, dir_fd=directory)  # never a folder
+            except FileNotFoundError:
+                pass
+            except OSError:
+                left += 1
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return left
+
+
+def delete_all(folder: ImageFolder) -> tuple[int, int]:
+    """Delete every file. It returns how many are gone and, after a second look, how many are left."""
+    names = _files(folder)
+    _delete(folder, names)
+    left = len(_files(folder))
+    return max(0, len(names) - left), left
+
+
+async def _needed(sessions: async_sessionmaker[AsyncSession], now: datetime) -> set[str]:
+    image, message, link = ConversationImage, ConversationMessage, ConversationLink
+    async with sessions() as db:
+        return set(await db.scalars(
+            select(image.file_name).join(message, message.id == image.message_id)
+            .join(link, link.id == message.link_id).where(image.state == "ready", or_(
+                message.state.in_(("waiting", "delivering", "queued")),
+                and_(message.direction == "in", message.created_at > now - KEEP, link.removed_at.is_(None))))))
+
+
+async def delete_unneeded(folder: ImageFolder, sessions: async_sessionmaker[AsyncSession], *, now: datetime) -> None:
+    """Delete each file that is older than one hour and that no row needs. ``sessions`` are of the same database.
+
+    The files are listed before the rows are read. So a file that gets its row meanwhile is not in the list.
+    """
+    old = await _on_disk(_files, folder, (now - UNUSED_KEEP).replace(tzinfo=UTC).timestamp())
+    if not old:
+        return
+    unneeded = old - await to_the_end(_needed(sessions, now))
+    if left := await _on_disk(_delete, folder, unneeded):
+        logger.warning("%s files in the folder for chat images could not be deleted", left)

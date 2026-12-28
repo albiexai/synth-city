@@ -19,7 +19,7 @@ from app.models.database import (
     ConversationConfirmation, ConversationMessage, SupervisorSession, SupervisorWriterReservation,
 )
 from app.services import factory_audit_service as audit
-from app.services.conversation import retention, signals
+from app.services.conversation import images, retention, signals
 from app.services.conversation.authority import resolve_link
 from app.services.conversation.channels import ChannelAdapter
 from app.services.conversation.claims import expire_unclaimed
@@ -118,7 +118,7 @@ class ConversationWorker:
         self.running: dict[int, str] = {}
         self._woken: dict[int, asyncio.Event] = {}  # one for each actor that has a task
         self._tasks: set[asyncio.Task] = set()
-        self._deleted_at: datetime | None = None  # the last run of the clean-up after 30 days
+        self._deleted_at: datetime | None = None  # the last run of the clean-up
 
     def wake(self, actor_id: int) -> None:
         if actor_id in self._woken:
@@ -292,7 +292,7 @@ class ConversationWorker:
     async def run(self) -> None:
         """Look every 15 seconds, also when no message waits: for abandoned deliveries, and for a wake that was lost.
 
-        The first round, and then one round each hour, also deletes what is older than 30 days.
+        The first round, and then one round each hour, also deletes what is older than 30 days, and unneeded images.
         """
         while True:
             await self._delete_old()
@@ -313,12 +313,22 @@ class ConversationWorker:
         now = self._clock()
         if self._deleted_at is not None and now - self._deleted_at < retention.INTERVAL:
             return
-        self._deleted_at = now  # also after a failure: the next try is one hour later
-        try:
-            await retention.delete_old(self._sessions, now=now)
-        except Exception as error:
-            logger.error("Old chat messages were not deleted (%s)", type(error).__name__)
-            stop_if_cancelled()
+        first, self._deleted_at = self._deleted_at is None, now  # also after a failure: the next try is one hour later
+        for what, delete in (("messages", partial(retention.delete_old, self._sessions, now=now)),
+                             ("images", partial(self._delete_images, now, first))):
+            try:
+                await delete()
+            except Exception as error:
+                logger.error("Old chat %s were not deleted (%s)", what, type(error).__name__)
+                stop_if_cancelled()
+
+    async def _delete_images(self, now: datetime, first: bool) -> None:
+        # The address of the database whose rows decide, and not a setting.
+        folder = await asyncio.to_thread(images.image_folder, self._sessions.kw["bind"].url)
+        if folder is not None:
+            await images.delete_unneeded(folder, self._sessions, now=now)
+        elif first:
+            logger.warning("Chat takes text only: the address of the database does not name a fixed place for images")
 
     async def recover(self) -> None:
         """After a start, every delivery is abandoned. Nobody knows how far it came, so it is not sent again."""
