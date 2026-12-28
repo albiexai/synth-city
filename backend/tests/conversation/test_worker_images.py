@@ -281,6 +281,7 @@ async def test_a_restart_at_each_step(desk, folder, monkeypatch, stops, end, pas
         await asyncio.wait({old, reached}, timeout=20, return_when=asyncio.FIRST_COMPLETED)
         reached.cancel()
         assert old.done() == (stops == "loading")
+        assert stops != "loading" or desk.blocks == []
     new_process(desk, monkeypatch)
     try:
         await desk.worker.recover()
