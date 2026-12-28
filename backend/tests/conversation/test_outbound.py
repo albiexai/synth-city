@@ -3,8 +3,9 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from app.models.database import ConversationLink, ConversationMessage, ConversationPart
+from app.models.database import ConversationImage, ConversationLink, ConversationMessage, ConversationPart
 from app.services.conversation import notices, outbound, signals, store
+from app.services.conversation.images import StoredImage
 from tests.conversation.conftest import NOW
 
 pytestmark = pytest.mark.asyncio
@@ -69,6 +70,32 @@ async def test_message_without_its_parts_is_not_stored(sessions, woken, monkeypa
             await enqueue(db)
     async with sessions() as db:
         assert (await db.scalars(select(ConversationMessage.id))).all() == [] and woken == []
+
+
+@pytest.mark.parametrize("count, stored", [(17, True), (18, False)])
+async def test_twenty_parts_count_text_and_images(sessions, woken, count, stored):
+    """BODY has three parts. A refused message leaves nothing, and the transaction goes on."""
+    files = [StoredImage(f"{number:032x}-1.png", "image/png", number, f"{number:064x}")
+             for number in range(1, count + 1)]
+    async with sessions.begin() as db:
+        if stored:
+            message = await enqueue(db, images=files)
+        else:
+            with pytest.raises(outbound.TooManyParts, match="^conversation_too_many_parts$"):
+                await enqueue(db, images=files)
+    async with sessions() as db:
+        parts = (await db.scalars(select(ConversationPart).order_by(ConversationPart.part_no))).all()
+        rows = (await db.scalars(select(ConversationImage).order_by(ConversationImage.position))).all()
+        messages = (await db.scalars(select(ConversationMessage.id))).all()
+        assert (len(messages), len(parts), len(rows), woken) == ((1, 20, 17, [1]) if stored else (0, 0, 0, []))
+        if stored:
+            assert [part.part_no for part in parts] == list(range(1, 21)) and {row.state for row in rows} == {"ready"}
+            assert {(part.start, part.end) for part in parts[3:]} == {(0, 0)}
+            assert [(row.part_id, row.message_id, row.file_name) for row in rows] == [
+                (part.id, message.id, file.file_name) for part, file in zip(parts[3:], files, strict=True)]
+            shown = [await store.outbound_part(db, part) for part in parts]
+            assert [part.text[:7] for part in shown[:3]] == ["(1/3)\ns", "(2/3)\ns", "(3/3)\ns"]
+            assert [(part.text, part.image) for part in shown[3:]] == [("", row) for row in rows]
 
 
 @pytest.mark.parametrize("wrote_before", [False, True])
