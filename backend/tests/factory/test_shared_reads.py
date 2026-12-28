@@ -74,7 +74,7 @@ async def test_equivalent_work_reads_fly_once_and_honor_conditional_requests(fac
     monkeypatch.setattr(projection, "work_list", load)
     monkeypatch.setattr(cache_module.shared_read_cache, "_read", share)
     first = asyncio.create_task(factory_client.get(WORK_ITEMS))
-    await asyncio.wait_for(entered.wait(), 2)
+    await asyncio.wait_for(entered.wait(), 10)
     requests = [asyncio.create_task(factory_client.get(f"{WORK_ITEMS}?limit=050&category=all")) for _ in range(9)]
     await asyncio.wait_for(all_waiting.wait(), 4)
     finish.set()

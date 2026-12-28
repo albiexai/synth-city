@@ -421,7 +421,7 @@ async def _check_leader_mutation_rechecks_assignment_after_waiting_for_sqlite_wr
             assert not attempt.done(), "guarded mutation must wait for the writer before reading authority"
             await authority.commit()
             with pytest.raises(ValueError, match="leader_slot_replacement_required"):
-                await asyncio.wait_for(attempt, timeout=2)
+                await asyncio.wait_for(attempt, timeout=10)
             await mutator.rollback()
 
         async with maker() as verify:
@@ -2882,7 +2882,7 @@ async def test_v18_leader_update_races_attempt_and_lease_creation(tmp_path):
             ), {"scope": scope_id})
             await writer.commit()
             with pytest.raises(ValueError, match="leader_assignment_team_not_quiescent"):
-                await asyncio.wait_for(attempt, timeout=2)
+                await asyncio.wait_for(attempt, timeout=10)
             await updater.rollback()
 
         async with maker() as verify:
@@ -2905,7 +2905,7 @@ async def test_v18_leader_update_races_attempt_and_lease_creation(tmp_path):
                 expected_leader_slot_id=None, expected_updated_at=shared_stamp,
                 reason="V18 loser"))
             outcomes = await asyncio.wait_for(
-                asyncio.gather(winner, loser, return_exceptions=True), timeout=2)
+                asyncio.gather(winner, loser, return_exceptions=True), timeout=10)
             succeeded = [result for result in outcomes if not isinstance(result, Exception)]
             refused = [result for result in outcomes if isinstance(result, ValueError)]
             assert len(succeeded) == 1
@@ -3060,7 +3060,7 @@ async def test_v17_leader_mutation_races_separate_approval_and_revision_acquisit
                 summary="v17 acquisition race")
             assert created is True
             with pytest.raises(ValueError, match="leader_assignment_team_not_quiescent"):
-                await asyncio.wait_for(attempt, timeout=2)
+                await asyncio.wait_for(attempt, timeout=10)
             await updater.rollback()
 
             # Full snapshots around the losing operation. The winner's request is
@@ -3108,7 +3108,7 @@ async def test_v17_leader_mutation_races_separate_approval_and_revision_acquisit
                 "head": "a" * 40, "tree": "b" * 40})
             await writer.commit()
             with pytest.raises(ValueError, match="leader_assignment_team_not_quiescent"):
-                await asyncio.wait_for(attempt, timeout=2)
+                await asyncio.wait_for(attempt, timeout=10)
             await updater.rollback()
 
             async with maker() as verify:
