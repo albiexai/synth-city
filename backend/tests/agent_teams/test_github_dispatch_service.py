@@ -8244,15 +8244,34 @@ async def test_concurrent_dispatch_claims_before_workspace_effects(tmp_path, mon
     monkeypatch.setattr(github_workspace_service, "reset_workspace", reset)
     monkeypatch.setattr(github_workspace_service, "configure_dispatch_worktree", configure)
 
+    written, read_at = (asyncio.Event(), asyncio.Event()), datetime.utcnow() - timedelta(minutes=1)
+
+    def write_in_the_bad_order(db, index):
+        """The round that began first writes its time last, and only then the other one goes on."""
+        execute, commit = db.execute, db.commit
+
+        async def execute_in_order(statement, *args, **kwargs):
+            if index == 0 and statement.is_update:
+                await asyncio.wait_for(written[1].wait(), timeout=10)
+            return await execute(statement, *args, **kwargs)
+
+        async def commit_in_order():
+            await commit()
+            written[index].set()
+            await asyncio.wait_for(written[0].wait(), timeout=10)
+
+        db.execute, db.commit = execute_in_order, commit_in_order
+
     async def dispatch(index):
         async with maker() as db:
+            write_in_the_bad_order(db, index)
             scope = await db.get(TeamGithubScope, scope_ids[index])
             slots = list((await db.scalars(select(AgentTeamSlot).where(
                 AgentTeamSlot.preset_id == preset_id))).all())
             label = "area:website" if index == 1 and case in {"distinct_owners", "repo_cap"} else "area:backend"
             labels = {9000: ["area:backend"], 9001: ["area:website"]} if case == "repo_cap" else {9000: [label]}
             await dispatch_ready(db, scope, slots, launcher=launcher,
-                labels=labels)
+                labels=labels, read_at=read_at)
 
     try:
         await asyncio.wait_for(asyncio.gather(dispatch(0), dispatch(1)), timeout=20)
