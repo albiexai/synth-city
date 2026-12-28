@@ -11,7 +11,7 @@ from app.models.database import (
     ConversationConfirmation, ConversationImage, ConversationLink, ConversationLinkCode, ConversationMessage,
     ConversationPart,
 )
-from app.services.conversation import retention, worker
+from app.services.conversation import images, retention, worker
 from tests.conversation.conftest import ACTOR, NOW, link
 
 pytestmark = pytest.mark.asyncio
@@ -44,8 +44,8 @@ def confirmation(number, message_id, *, days, **columns) -> ConversationConfirma
 
 
 def image(number, message_id, **columns) -> ConversationImage:
-    return ConversationImage(id=number, message_id=message_id, position=number, state="waiting", created_at=ago(29),
-                             **columns)
+    return ConversationImage(**{"id": number, "message_id": message_id, "position": number, "state": "waiting",
+                                "created_at": ago(29), **columns})
 
 
 async def store(sessions, *rows):
@@ -134,7 +134,23 @@ async def test_more_than_one_batch_goes_in_one_run(sessions, monkeypatch):
     assert await kept(sessions, "messages", "parts") == [[], []]
 
 
-async def test_the_worker_deletes_at_start_and_then_once_an_hour(sessions, monkeypatch):
+@pytest.mark.parametrize("broken", [None, "messages", "images"])
+async def test_the_worker_deletes_at_start_and_then_once_an_hour(sessions, monkeypatch, caplog, broken):
+    """Also the images of the database whose rows it reads. A failure of one does not stop the other."""
+    looked, address = [], str(sessions.kw["bind"].url)
+    monkeypatch.setattr(images, "image_folder", lambda url: str(url))
+
+    async def delete_unneeded(folder, given, *, now):
+        looked.append((folder, given is sessions, now))
+        if broken == "images":
+            raise OSError("private name")
+
+    async def fails(*_, **__):
+        raise OSError("private name")
+
+    monkeypatch.setattr(images, "delete_unneeded", delete_unneeded)
+    if broken == "messages":
+        monkeypatch.setattr(retention, "delete_old", fails)
     now, paused, go = [NOW], asyncio.Queue(), asyncio.Queue()
 
     async def pause(_seconds):
@@ -152,11 +168,25 @@ async def test_the_worker_deletes_at_start_and_then_once_an_hour(sessions, monke
     running = asyncio.create_task(worker.ConversationWorker(sessions, clock=lambda: now[0]).run())
     try:
         await asyncio.wait_for(paused.get(), 10)
-        assert await kept(sessions, "messages") == [[]]
+        gone = broken != "messages"
+        assert await kept(sessions, "messages") == [[] if gone else [1]]
         await store(sessions, message(2, days=31))
-        assert await turn(minutes=59) == [2]
-        assert await turn(minutes=2) == []
+        assert await turn(minutes=59) == ([2] if gone else [1, 2])
+        assert await turn(minutes=2) == ([] if gone else [1, 2])
+        assert looked == [(address, True, NOW), (address, True, NOW + timedelta(minutes=61))]
+        assert ("were not deleted (OSError)" in caplog.text, "private name" in caplog.text) == (broken is not None, False)
     finally:
         running.cancel()
         with suppress(asyncio.CancelledError):
             await running
+
+
+async def test_text_only_is_said_once(sessions, monkeypatch, caplog):
+    """A database without a fixed place has no folder for images."""
+    monkeypatch.setattr(images, "image_folder", lambda _: None)
+    now = [NOW]
+    running = worker.ConversationWorker(sessions, clock=lambda: now[0])
+    for _ in range(2):
+        await running._delete_old()
+        now[0] += timedelta(hours=2)
+    assert caplog.text.count("Chat takes text only") == 1
