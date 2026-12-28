@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from urllib.parse import parse_qsl
 
+import httpx
 import pytest_asyncio
 from websockets.asyncio.server import serve
 from websockets.protocol import State
@@ -66,8 +67,8 @@ class FakeSlack:
             self.socket_url = f"ws://127.0.0.1:{socket.sockets[0].getsockname()[1]}/link"
             yield self
 
-    def client(self) -> SlackClient:
-        return SlackClient(BOT_TOKEN, APP_TOKEN, api_url=self.api_url)
+    def client(self, file_transport: httpx.AsyncBaseTransport | None = None) -> SlackClient:
+        return SlackClient(BOT_TOKEN, APP_TOKEN, api_url=self.api_url, file_transport=file_transport)
 
     async def connect(self, _):
         return await slack_socket.connect(self.socket_url)
