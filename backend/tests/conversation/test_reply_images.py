@@ -1,8 +1,10 @@
 """A reply with images is stored as a whole and once (v4.7, #3404). Every call goes through the real app and gates."""
 import asyncio
+import errno
 import json
 import os
 from datetime import datetime
+from tempfile import SpooledTemporaryFile
 
 import httpx
 import pytest
@@ -280,6 +282,51 @@ async def test_without_a_place_for_images_nothing_is_stored(pane, sessions, fold
         patch.setattr(images, "images_available", lambda address: False)
         assert said(await post(pane, fields)) == (409, "conversation_images_unavailable")
     assert files(folder) == [] and await sent(sessions) == []
+
+
+@pytest.mark.parametrize("step, number", [("rollover", 1), ("write", 2), ("read", 1), ("read", 2), (None, 0)],
+                         ids=["start", "middle", "first read", "second read", "only the close"])
+async def test_a_full_disk_for_temporary_files(pane, sessions, folder, monkeypatch, caplog, step, number):
+    """Nothing is stored, and the same call works later. Each close fails too, and that alone changes no answer."""
+    fields, made = form(await heard(sessions), ONE, TWO), []
+
+    class Full(SpooledTemporaryFile):
+        def __init__(self, *args, **options):
+            super().__init__(*args, **options)
+            made.append(self)
+
+        def fails(self, now):
+            if (now, made.index(self) + 1) == (step, number):
+                raise OSError(errno.ENOSPC, f"No space in /{MARK}")
+
+        def rollover(self):
+            self.fails("rollover")
+            super().rollover()
+
+        def write(self, data):
+            self.fails("write")
+            return super().write(data)
+
+        def read(self, *size):
+            self.fails("read")
+            return super().read(*size)
+
+        def close(self):
+            super().close()
+            raise OSError(errno.ENOSPC, f"No space in /{MARK}")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("starlette.formparsers.SpooledTemporaryFile", Full)
+        patch.setattr(conversation_agent.MultiPartParser, "spool_max_size", 100)  # so that both are on the disk
+        answer = await post(pane, fields)
+    assert len(made) == (1 if step == "rollover" else 2) and all(file.closed for file in made)
+    if step:
+        assert said(answer) == (503, "conversation_image_storage_failed")
+        assert "ENOSPC" in caplog.text and MARK not in answer.text + caplog.text
+        assert files(folder) == [] and await sent(sessions) == []
+        answer = await post(pane, fields)
+    assert (answer.status_code, answer.json()["parts_total"]) == (200, 3), answer.text
+    assert len(files(folder)) == 2 and await sent(sessions) == [(2, "final")]
 
 
 async def test_a_stopped_call_leaves_no_file(pane, sessions, folder, monkeypatch):
