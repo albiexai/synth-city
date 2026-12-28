@@ -73,9 +73,8 @@ async def test_too_old_keeps_no_image(chats):
     assert await states(chats) == [("expired", None)] and await images(chats) == []
 
 
-async def test_switched_off_is_the_notice_of_today(chats, monkeypatch):
-    monkeypatch.undo()
-    assert intake.IMAGES_ON is False  # IM-6 switches it on, when the worker can wait for the images
+async def test_switched_off_takes_no_image(chats, monkeypatch):
+    monkeypatch.setattr(intake, "IMAGES_ON", False)
     await take(chats, picture())
     assert await states(chats) == [("failed", "not_text")] and await images(chats) == []
     assert await told(chats) == ["Only typed text"]

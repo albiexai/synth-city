@@ -53,7 +53,7 @@ _TEXTS = {
         "The confirmation has ended. It must ask you again."),
     "edited": _CANCELLED.format(did="changed"),
     "deleted": _CANCELLED.format(did="deleted"),
-    "not_text": "Only typed text works in this version. Nothing was delivered.",
+    "not_text": "Only typed text and images (PNG, JPEG, GIF or WebP) work in this version. Nothing was delivered.",
     "images_unavailable": (
         "This factory cannot take images, because its database has no fixed place. Nothing was delivered. "
         "Text works as before."),
