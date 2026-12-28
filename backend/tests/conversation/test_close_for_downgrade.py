@@ -19,7 +19,7 @@ import pytest_asyncio
 from app.config import settings
 from app.models.base import configure_sqlite_connection
 from app.models.database import SessionCache, SupervisorWriterReservation
-from app.services.conversation import close_for_downgrade as command, links
+from app.services.conversation import close_for_downgrade as command, images, links
 from app.services.installation import layout
 from app.services.supervisor_sessions import private_folders
 from app.services.supervisor_sessions.tmux import PaneProbe
@@ -294,6 +294,43 @@ async def test_user_readded_afterwards_has_no_link(factory, stopped):  # noqa: F
         entry_method="typed", forwarded=False, edited=False, now=NOW) is None
 
 
+@pytest.mark.parametrize("problem", [None, "a file stays", "a folder inside", "another mode"])
+async def test_no_image_is_left(factory, stopped, monkeypatch, problem):  # noqa: F811
+    """The folder that the controller uses is empty at the end, and the one of another database is as before."""
+    address, copy = factory.kw["bind"].url, f"sqlite+aiosqlite:///{stopped.home}/copy.db"
+    mine, other = (images.image_folder(each, stopped.layout).path for each in (address, copy))
+    for folder in (mine, other):
+        folder.mkdir(parents=True, mode=0o700)
+        for name in (f"{'0' * 32}-1.png", ".half.part"):
+            (folder / name).write_bytes(b"synthetic")
+    unlink = os.unlink
+
+    def refuse(name, **where):
+        if name == ".half.part":
+            raise PermissionError
+        unlink(name, **where)
+
+    with monkeypatch.context() as broken:
+        if problem == "a file stays":
+            broken.setattr(images.os, "unlink", refuse)
+        elif problem == "a folder inside":
+            (mine / "inside").mkdir()
+        elif problem == "another mode":
+            mine.chmod(0o755)
+        code, text = await stopped.run()
+    assert "-1.png" not in text and ".part" not in text
+    if problem:
+        assert (code, "NOT FINISHED" in text, str(mine) in text) == (1, True, True)
+        if problem == "a folder inside":
+            (mine / "inside").rmdir()
+        mine.chmod(0o700)
+        code, text = await stopped.run()
+    assert (code, "FINISHED: chat is closed" in text, os.listdir(mine)) == (0, True, [])
+    left = {None: 2, "a file stays": 1, "a folder inside": 0, "another mode": 2}[problem]
+    assert f"Deleted chat images: {left}." in text
+    assert sorted(os.listdir(other)) == [".half.part", f"{'0' * 32}-1.png"]
+
+
 async def test_works_without_the_connector_table(stopped):
     code, text = await stopped.run()
     assert (code, "connectors" in text) == (0, False)
@@ -304,7 +341,7 @@ async def test_output_has_no_text_or_ids(stopped, monkeypatch):
     """``stopped.run`` looks for them in every test. Here the output is known, and the database quotes the text."""
     assert await stopped.run() == (0, (
         "Ended: links 2, codes 4, confirmations 12, waiting messages 3, unsent replies 3, unsent parts 6, "
-        "chat reservations 1, deliveries 3, cached summaries 2.\nMoved folders: 2.\n"
+        "chat reservations 1, deliveries 3, cached summaries 2.\nMoved folders: 2. Deleted chat images: 0.\n"
         "FINISHED: chat is closed. Do not start 4.7 again before you go back.\n"))
 
     async def fails(*_):
