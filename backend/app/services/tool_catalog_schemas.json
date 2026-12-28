@@ -1334,6 +1334,21 @@
         "title": "Idempotency Key",
         "type": "string"
       },
+      "images": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Images"
+      },
       "kind": {
         "enum": [
           "progress",

@@ -814,6 +814,8 @@ def test_codex_supervisor_forwards_session_name_to_the_mail_entry(tmp_path, monk
     from app.services.agent_mail_install_service import MCP_SERVER_NAME
     from app.services.providers.base import SpawnCommandOptions
 
+    from mcp_shim import agent_mail_server as shim
+
     calls = []
 
     def fake_run(args, **kwargs):
@@ -837,6 +839,10 @@ def test_codex_supervisor_forwards_session_name_to_the_mail_entry(tmp_path, monk
     passed_to_mcp = {name: pane_env[name] for name in effective["env_vars"] if name in pane_env}
     assert passed_to_mcp == {"SYNTH_CITY_SUPERVISOR_SESSION_ID": "2"}
     assert override == {"env_vars": ["SYNTH_CITY_SUPERVISOR_SESSION_ID"]}
+    # Codex ends a call after 60 seconds by itself. A reply with images can take longer.
+    [limit] = [part for part in codex_argv if "timeout" in part]
+    [(server, options)] = tomllib.loads(limit)["mcp_servers"].items()
+    assert (server, options) == (MCP_SERVER_NAME, {"tool_timeout_sec": 120}) and 120 > shim.IMAGE_REPLY_SECONDS
     assert original.get("env_vars") == (["OTHER_FIXTURE"] if installed else None)
 
 
@@ -876,6 +882,7 @@ def test_team_mail_inheritance(tmp_path, monkeypatch, provider, extra_env, compl
                         extra_env=extra_env, workspace_trust_prepared=False)
     [tmux_argv] = calls
     command = shlex.split(tmux_argv[-1])
+    assert not [part for part in command if "timeout" in part]  # only for a Supervisor
     pane_env = _tmux_env(tmux_argv)
     # The original pane environment is still available to the hooks.
     for key, value in (extra_env or {}).items():

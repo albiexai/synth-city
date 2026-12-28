@@ -4,6 +4,7 @@ import json
 import os
 from datetime import datetime
 
+import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +15,7 @@ from app.models.database import (
     AgentTeamPreset, ConversationImage, ConversationLink, ConversationPart, SupervisorSession,
 )
 from app.services.conversation import images, limits, replies
+from mcp_shim import agent_mail_server as shim
 from tests import auth_clients as callers
 from tests.conversation.test_images import PNG, layout as layout
 from tests.conversation.test_replies import (
@@ -35,7 +37,6 @@ UNREADABLE = (404, "conversation_image_unreadable")
 def folder(sessions, monkeypatch, layout):  # noqa: F811
     find = images.image_folder
     monkeypatch.setattr(images, "image_folder", lambda address: find(address, layout))
-    monkeypatch.setattr(replies, "IMAGES_ON", True)
     monkeypatch.setattr(conversation_agent, "_one_at_a_time", asyncio.Lock())  # each test has its own loop
     return images.image_folder(sessions.kw["bind"].url).path
 
@@ -311,6 +312,33 @@ async def test_after_a_commit_without_an_answer_the_files_stay(pane, sessions, f
     monkeypatch.undo()
     async with sessions() as db:
         assert files(folder) == [await db.scalar(select(ConversationImage.file_name))]
+
+
+async def test_the_tool_and_the_route_understand_each_other(pane, sessions, folder, tmp_path, monkeypatch):
+    """The Mail server of the harness sends its real form. A repeat, with or without the files, sends nothing again."""
+    loop, picture = asyncio.get_running_loop(), tmp_path / f"{MARK}.png"
+
+    def request(method, url, budget, timeout, kwargs):
+        kwargs.pop("headers")  # the pane has its own
+        return asyncio.run_coroutine_threadsafe(
+            pane.request(method, httpx.URL(url).path, **kwargs), loop).result(20)
+
+    async def tool(key, *paths):
+        return await asyncio.to_thread(
+            shim.synth_city_reply_to_owner, "Dóne.", "final", key, reference, images=[str(path) for path in paths])
+
+    monkeypatch.setattr(shim, "_SUPERVISOR_SESSION", str(SESSION))
+    monkeypatch.setattr(shim, "_state", {**shim._state, "offline_until": 0.0, "closing": False})
+    monkeypatch.setattr(shim, "_run_bounded_http_request", request)
+    reference = await heard(sessions)
+    picture.write_bytes(ONE)
+    first = await tool("synthetic-key-1", picture, picture)
+    assert first["ok"] and first["data"]["parts_total"] == 3 and len(files(folder)) == 2
+    assert await tool("synthetic-key-1", picture, picture) == first
+    picture.unlink()
+    assert await tool("synthetic-key-1", picture, picture) == first
+    assert await tool("synthetic-key-2", picture) == {"ok": False, "error": {"code": UNREADABLE[1]}}
+    assert await sent(sessions) == [(2, "final")] and len(files(folder)) == 2
 
 
 async def test_while_images_are_off_nothing_changes(pane, sessions, folder, monkeypatch):
