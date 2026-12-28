@@ -44,12 +44,12 @@ class InstallationLayout(BaseModel):
             return self.work_root / ".supervisor-streams"
         return self.state_dir / "supervisor-streams"
 
-    @property
-    def chat_image_dir(self) -> Path:
+    def chat_image_dir(self, key: str) -> Path:
         # #3395: the agents read these files too. With one user, state_dir is in the git checkout, so not there.
+        # #3396: the key names the database, because the clean-up deletes every file that its rows do not need.
         if self.mode == "dedicated":
-            return self.work_root / ".chat-images"
-        return Path.home() / ".albiex-synth-city" / "chat-images"
+            return self.work_root / f".chat-images-{key}"
+        return Path.home() / ".albiex-synth-city" / f"chat-images-{key}"
 
 
 def supervisor_stream_directory_matches(info: os.stat_result, owner: int, group: int | None) -> bool:
