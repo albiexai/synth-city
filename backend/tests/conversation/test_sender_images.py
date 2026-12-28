@@ -6,12 +6,13 @@ from datetime import timedelta
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
-from app.models.database import ConversationImage, ConversationLink, ConversationPart, MailExternalActor
-from app.services.conversation import images, links, outbound, sender
+from app.models.database import (
+    ConversationImage, ConversationLink, ConversationMessage, ConversationPart, MailExternalActor,
+)
+from app.services.conversation import images, links, outbound, replies, sender
 from app.services.conversation.channels import Prepared, Refused, Retry, Unclear
-from app.services.conversation.slack.adapter import SlackChannel
 from tests.conversation.conftest import NOW
 from tests.conversation.test_images import PNG, layout as layout, pieces
 from tests.conversation.test_sender import LONG, SECRET, SENT, STALE, Channel, World
@@ -20,15 +21,20 @@ from tests.conversation.test_sender import LONG, SECRET, SENT, STALE, Channel, W
 pytestmark = [pytest.mark.asyncio, pytest.mark.parametrize("layout", ["quick_start"], indirect=True)]
 
 BOTH = ("sent", ["sent", "sent"], set())  # a text and its image
+NOT_SENT = "Synth City: An image of this answer could not be sent."
+UNCLEAR = "Synth City: An image of this answer may not have arrived. Any images after it were not sent."
+NO_PERMISSION = (
+    "Synth City: An image of this answer could not be sent, because the Slack app may not send files. "
+    "Install the app again with the permission files:write. Text works as before.")
 
 
 class Images(Channel):
-    """Its log has each step in order. The upload with number n gets the file id "Fn"."""
+    """Its log has each step in order, without the notices. The upload with number n gets the file id "Fn"."""
 
     def __init__(self, sessions):
         super().__init__(sessions)
         self.log, self.files, self.contents, self.open_sessions, self.uploads = [], [], [], [], []
-        self.uploaded, self.during_prepare = 0, None
+        self.uploaded, self.during_prepare, self.notices = 0, None, []
 
     async def prepare(self, link, part, file):
         self.open_sessions.append(self.sessions.kw["bind"].pool.checkedout())
@@ -48,6 +54,9 @@ class Images(Channel):
         return answer
 
     async def send(self, link, part):
+        if part.text.startswith("Synth City: "):
+            self.notices.append(part.text)
+            return await Channel(self.sessions).send(link, part)
         if part.image:
             assert await self._stored(part) == ("sending", part.image.external_file_id)
         self.log.append(f"share {part.image.external_file_id}" if part.image else part.text[:5])
@@ -80,6 +89,14 @@ async def write(world, body="words", count=1, link_id=1) -> int:
     async with world.sessions.begin() as db:
         link = await db.get_one(ConversationLink, link_id)
         return (await outbound.enqueue(db, link, kind="final", body=body, images=files, now=NOW)).id
+
+
+async def told(world) -> list[tuple]:
+    """Each notice: the message that it is about, its state and its text. They are in the database, sent or not."""
+    row = ConversationMessage
+    async with world.sessions() as db:
+        found = await db.execute(select(row.in_reply_to_id, row.state, row.body).where(row.kind == "notice"))
+        return [tuple(notice) for notice in found]
 
 
 async def attempts(world, part=2) -> int:
@@ -265,6 +282,8 @@ async def test_nothing_is_shared_when_it_ends_during_the_upload(world, answer, w
     expected = "synthetic_code" if isinstance(answer, Refused) and what != "removed" else reason
     assert await world.state(message) == ("failed", ["sent", "failed"], {expected})
     assert await world.state(other) in (SENT, STALE)
+    # Without the link there is no notice, also when Slack's refusal and not the link ended the reply.
+    assert await told(world) == ([(message, "sent", NOT_SENT)] if what == "late" else [])
 
 
 @pytest.mark.parametrize("answer", [Prepared("F1"), Retry(600), Refused("synthetic_code")],
@@ -344,9 +363,89 @@ async def test_folder_that_does_not_work_now_is_tried_again(world, monkeypatch):
     assert await world.state(message) == BOTH and await attempts(world) == 3
 
 
-async def test_slack_takes_no_image_yet(world):
-    message = await write(world)
-    await change(world, update(ConversationPart).where(ConversationPart.id == 1).values(state="sent"))
-    world.sender = sender.ConversationSender(world.sessions, {"slack": SlackChannel(None)}, clock=lambda: world.now)
+@pytest.mark.parametrize("uploads, answers, code, notice", [
+    ([Refused("missing_scope")], [], "missing_scope", NO_PERMISSION),
+    ([Refused("synthetic_code")], [], "synthetic_code", NOT_SENT),
+    ([Retry(None)] * 5, [], "attempts_used_up", NOT_SENT),
+    ([], [Refused("missing_scope")], "missing_scope", NO_PERMISSION),
+    ([], [Unclear()], "send_unclear", UNCLEAR),
+], ids=["permission", "upload refused", "attempts", "permission to share", "unclear"])
+async def test_the_notice_for_each_reason(world, uploads, answers, code, notice):
+    """The second of three images fails. The notice comes once, after what was written before the failure."""
+    message, after = await write(world, count=3), await world.write("after")
+    world.channel.uploads, world.channel.answers = [Prepared("F1"), *uploads], [0, 0, *answers]
+    world.channel.found = [None]
     await world.run(1)
-    assert await world.state(message) == ("failed", ["sent", "failed"], {"image_unavailable"})
+    assert await world.state(message) == ("failed", ["sent", "sent", "failed", "failed"], {code})
+    assert await world.state(after) == SENT and world.channel.sent[1][-1] == "after"
+    assert await told(world) == [(message, "sent", notice)] and world.channel.notices == [notice]
+    async with world.sessions() as db:  # what the Supervisor reads
+        state = await replies._state(db, await db.get_one(ConversationMessage, message))
+    assert (state.state, state.parts_sent, state.parts_total, state.failure) == ("failed", 2, 4, code)
+
+
+@pytest.mark.parametrize("answers", [[Refused("missing_scope")], [0, Unclear()], [0, 0, Refused("synthetic_code")]],
+                         ids=["first part", "second part unclear", "last part"])
+async def test_no_notice_when_the_text_did_not_arrive(world, answers):
+    message = await write(world, LONG)
+    world.channel.answers, world.channel.found = answers, [None]
+    await world.run(1)
+    assert (await world.state(message))[0] == "failed" and world.channel.uploaded == 0
+    assert await told(world) == []
+
+
+async def test_a_notice_that_fails_makes_no_other_one(world):
+    message = await write(world)
+    world.channel.uploads = [Refused("synthetic_code")]
+
+    async def refuse(self, link, part):
+        if part.text.startswith("Synth City: "):
+            return Refused("synthetic_code")
+        return await Images.send(self, link, part)
+
+    world.channel.send = refuse.__get__(world.channel)
+    await world.run(1)
+    assert await told(world) == [(message, "failed", NOT_SENT)]
+
+
+@pytest.mark.parametrize("fails", [True, False], ids=["not stored", "stored"])
+async def test_the_notice_comes_once_after_a_restart(world, monkeypatch, fails):
+    """The controller stops when it stores the refusal. Both are stored, or none of them."""
+    message = await write(world)
+    world.channel.uploads = [Refused("synthetic_code")] * 2
+    await stop_at(world, monkeypatch, 5, fails)
+    assert (await world.state(message))[0] == ("queued" if fails else "failed")
+    assert len(await told(world)) == (0 if fails else 1)
+    await world.sender.recover()
+    await world.run(1)
+    assert await told(world) == [(message, "sent", NOT_SENT)] and world.channel.notices == [NOT_SENT]
+
+
+@pytest.mark.parametrize("notice_works", [True, False], ids=["with the notice", "without it"])
+@pytest.mark.parametrize("where", ["refused", "too old", "too old at the start", "not found at the start"])
+async def test_a_failure_is_stored_without_its_notice(world, monkeypatch, caplog, where, notice_works):
+    """When the notice cannot be stored, the failure is. Otherwise the messages after it would wait for ever."""
+    message = await write(world)
+    if where != "refused":
+        state = "sending" if where == "not found at the start" else "waiting"
+        await change(world, update(ConversationPart).where(ConversationPart.id == 1).values(state="sent"))
+        await change(world, update(ConversationPart).where(ConversationPart.id == 2).values(state=state))
+        world.now += timedelta(minutes=30)
+    world.channel.uploads, world.channel.found = [Refused("synthetic_code")], [None]
+    if not notice_works:
+        async def broken(db, *_, **__):
+            await db.execute(text(f"SELECT 1 FROM {SECRET.replace('-', '_')}"))
+
+        monkeypatch.setattr(sender, "notify", broken)
+    if where.endswith("at the start"):
+        await world.sender.recover()
+        assert (await world.state(message))[0] == "failed"
+    async with world.sessions.begin() as db:
+        after = (await outbound.enqueue(db, await db.get_one(ConversationLink, 1), kind="final", body="after",
+                                        now=world.now)).id
+    await world.run(1)
+    code = {"refused": "synthetic_code", "not found at the start": "send_unclear"}.get(where, "stale")
+    assert await world.state(message) == ("failed", ["sent", "failed"], {code}) and await world.state(after) == SENT
+    notice = UNCLEAR if code == "send_unclear" else NOT_SENT
+    assert await told(world) == ([(message, "sent", notice)] if notice_works else [])
+    assert SECRET not in caplog.text and SECRET.replace("-", "_") not in caplog.text
