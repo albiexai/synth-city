@@ -5,15 +5,19 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import timedelta
 
+import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
 
 from app.models.database import ConversationLink, ConversationPart
 from app.services.conversation import channels, outbound, sender
+from app.services.conversation.channels import Refused, Retry
 from app.services.conversation.slack.adapter import SlackChannel
 from tests.conversation.conftest import NOW
 from tests.conversation.slack.conftest import APP_TOKEN, BOT_TOKEN, Chats, served_links, ts
+from tests.conversation.slack.test_files import Host, info
+from tests.conversation.test_images import PNG
 
 pytestmark = pytest.mark.asyncio
 OURS = {"team_id": "T1", "user_id": "UBOT", "is_bot": True}
@@ -268,3 +272,78 @@ async def test_tokens_of_two_apps_send_nothing(factory):
         assert not channels.is_set_up("slack")  # nobody can make a link code any more
     assert await factory.part(message) == UNCLEAR and await factory.part(after) == ("failed", "tokens_of_two_apps")
     assert factory.chats.calls == [] and len(factory.chats.posts) == 1
+
+
+class Loading:
+    """The adapter with a host for the files, and what it gave to ``write``."""
+
+    def __init__(self, factory, *pieces, **host):
+        self.factory, self.host, self.written = factory, Host(*pieces, **host), b""
+        client = factory.slack.client
+        factory.slack.client = lambda: client(httpx.MockTransport(self.host))
+
+    async def write(self, pieces):
+        self.written = b"".join([piece async for piece in pieces])
+
+    async def load(self, link_id=1):
+        async with self.factory.sessions() as db:
+            self.link = await db.get_one(ConversationLink, link_id)
+        return await self.factory.channel.load(self.link, "F1", self.write)
+
+    @property
+    def asked(self) -> list[str]:
+        return [method for method, *_ in self.factory.slack.calls if method in ("conversations.history", "files.info")]
+
+
+@pytest.mark.parametrize("proof", ["event", "read"])
+async def test_an_image_is_loaded_after_the_proof(factory, proof):
+    """Before the connection nobody is asked. The proof is an event, or one read of the chat of the link."""
+    loading = Loading(factory, PNG)
+    factory.slack.answers["files.info"] = info()
+    async with factory.controller():
+        assert await loading.load() == Retry(None) and not factory.channel.is_proved(loading.link)
+        assert loading.asked == [] and loading.host.requests == []
+        await factory.hello(event(OURS) if proof == "event" else event())
+        assert factory.channel.is_proved(loading.link) == (proof == "event")
+        assert await loading.load() is None and loading.written == PNG
+        assert factory.channel.is_proved(loading.link) and len(loading.host.requests) == 1
+        assert loading.asked == ["conversations.history", "files.info"][proof == "event":]
+        socket = factory.channel.socket
+        identity, _ = socket.account
+        for app in ("A2", "A1"):  # another app, and then the first one again, without a proof
+            socket._account = (identity, app)
+            assert not factory.channel.is_proved(loading.link)
+
+
+@pytest.mark.parametrize("why", ["another app", "another bot", "tokens refused"])
+async def test_an_account_without_a_proof_is_not_asked_for_a_file(factory, why):
+    """It does not end the image either: with the right tokens it can still be loaded."""
+    loading = Loading(factory, PNG)
+    if why == "another app":
+        factory.slack.app_id = "A2"
+    elif why == "another bot":
+        factory.slack.answers["auth.test"]["bot_id"] = "B2"
+    async with factory.controller():
+        if why == "tokens refused":
+            await factory.hello(event(OURS))
+            factory.channel.socket._report("refused", "invalid_auth")
+        else:
+            await factory.hello(event(OURS, app="A2") if why == "another app" else event())
+        assert await loading.load() == Retry(None) and not factory.channel.is_proved(loading.link)
+    assert "files.info" not in loading.asked and loading.host.requests == [] and loading.written == b""
+
+
+@pytest.mark.parametrize(("answer", "status", "end"), [
+    ((429, "Retry-After: 60\r\n", {}), 200, Retry(60)), ({"ok": False, "error": "internal_error"}, 200, Retry(None)),
+    ({"ok": False, "error": "missing_scope"}, 200, Refused("missing_scope")),
+    (info(user="U9"), 200, Refused("file_of_another_user")), (info(mode="external"), 200, Refused("file_not_at_slack")),
+    (info(), 503, Retry(None)), (info(), 302, Refused("file_refused")), (info(size=len(PNG) + 1), 200, Retry(None)),
+], ids=["rate limit", "no clear answer", "permission", "another user", "another place", "host fails", "sign-in page",
+        "not complete"])
+async def test_what_slack_answers_ends_the_try_or_the_image(factory, answer, status, end):
+    loading = Loading(factory, PNG, status=status)
+    factory.slack.answers["files.info"] = answer
+    async with factory.controller():
+        await factory.hello(event(OURS))
+        assert await loading.load() == end
+        assert factory.channel.is_proved(loading.link)
