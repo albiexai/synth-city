@@ -14,6 +14,7 @@ _REASONS: dict[YesRefusal, str] = {
     "forwarded": "it was forwarded",
     "edited": "it was edited",
     "no_open_request": "no confirmation request is open",
+    "other_thread": "it was written in the thread of another message",
     "too_early": "it was sent before the request had arrived",
     "too_late": f"it came more than {_MINUTES} minutes after the request",
     "other_message": "the owner sent another message in between",

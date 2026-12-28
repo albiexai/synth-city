@@ -60,7 +60,8 @@ def _by_a_person_of(team_id: str, message: dict) -> bool:
 
 
 def _event(payload: dict, chat: object, sender: object, time: object, *, message_id: str | None = None,
-           kind: str = "text", text: object = None, forwarded: bool = False, edited: bool = False) -> InboundEvent:
+           kind: str = "text", text: object = None, forwarded: bool = False, edited: bool = False,
+           thread_id: str | None = None) -> InboundEvent:
     sent_at = _time_of(time)
     if sent_at is None or not isinstance(chat, str) or not isinstance(sender, str):
         # The socket does not acknowledge it, and a "yes" after this gap does not count.
@@ -68,7 +69,7 @@ def _event(payload: dict, chat: object, sender: object, time: object, *, message
     return InboundEvent(
         channel="slack", account_key=f"{payload['team_id']}:{payload['api_app_id']}", chat_key=chat, sender_key=sender,
         sender_alt_key=None, external_message_id=message_id or time, sent_at=sent_at, content_kind=kind,
-        entry_method="typed", text=_text(text), forwarded=forwarded, edited=edited)
+        entry_method="typed", text=_text(text), forwarded=forwarded, edited=edited, thread_id=thread_id)
 
 
 def _read_change(payload: dict, event: dict) -> tuple[InboundEvent, Change] | None:
@@ -109,11 +110,16 @@ def read(payload: dict) -> tuple[InboundEvent, Change | None] | None:
     # A subtype that we do not know can be about an older message. Then the id of that one would make it a repeat.
     about_another = subtype not in (None, "file_share") and time not in (None, sent)
     forwarded = any(each.get("is_share") or each.get("is_msg_unfurl") for each in _dicts(event.get("attachments")))
+    thread = event.get("thread_ts")  # the first message of a thread names itself
+    if thread in (None, sent):
+        thread_id = None
+    else:  # no message has the empty id, so a "yes" in a thread that we cannot read never counts
+        thread_id = thread if isinstance(thread, str) else ""
     return _event(
         payload, chat, user, time if about_another else sent, message_id=f"other:{time}" if about_another else None,
         # Without a type it can come from a group. So it is not silent, but it cannot link that chat or be a "yes".
         kind=_content_kind(event) if chat_type else "other", text=event.get("text"), forwarded=forwarded,
-        edited=bool(event.get("edited"))), None
+        edited=bool(event.get("edited")), thread_id=thread_id), None
 
 
 async def store(sessions: async_sessionmaker[AsyncSession], payload: dict, *, clock: Callable[[], datetime]) -> None:
