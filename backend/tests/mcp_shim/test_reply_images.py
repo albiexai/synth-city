@@ -92,7 +92,10 @@ def test_a_reply_without_images_is_the_one_of_before(calls, monkeypatch, images)
 
 
 def a_link(path):
-    os.symlink(f"{path}/../{SECRET}.png", path)
+    """To the good image of the test, which can be read through the link."""
+    os.symlink(f"{os.path.dirname(path)}/{SECRET}.png", path)
+    with open(path, "rb") as file:
+        assert file.read() == b"one"
 
 
 def a_socket(path):
