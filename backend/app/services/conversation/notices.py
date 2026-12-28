@@ -54,6 +54,9 @@ _TEXTS = {
     "edited": _CANCELLED.format(did="changed"),
     "deleted": _CANCELLED.format(did="deleted"),
     "not_text": "Only typed text works in this version. Nothing was delivered.",
+    "images_unavailable": (
+        "This factory cannot take images, because its database has no fixed place. Nothing was delivered. "
+        "Text works as before."),
     "too_many_images": (
         f"Your message has more than {limits.IMAGES_PER_MESSAGE} images, so nothing of it was delivered. "
         "Send it again with fewer."),

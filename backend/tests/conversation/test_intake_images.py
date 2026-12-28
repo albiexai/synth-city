@@ -3,10 +3,15 @@ from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, event, select, update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
+from app.database import Base
+from app.models.base import configure_sqlite_connection
 from app.models.database import (
     ConversationConfirmation, ConversationImage, ConversationLink, ConversationLinkCode, ConversationMessage,
+    FactoryUser, MailExternalActor,
 )
 from app.services.conversation import channels, intake, limits, store
 from app.services.conversation.confirmations import evaluate
@@ -41,14 +46,14 @@ async def images(sessions) -> list[tuple]:
 @pytest.mark.parametrize("text, body", [(WORDS, WORDS), ("", ""), (None, "")])
 @pytest.mark.parametrize("count", [1, 5])
 async def test_one_waiting_message_with_its_images(chats, woken, text, body, count):
-    event = picture(text=text, count=count)
-    assert await take(chats, event, event) == ["stored", "repeated"]
+    sent = picture(text=text, count=count)
+    assert await take(chats, sent, sent) == ["stored", "repeated"]
     [row] = await inbound(chats)
     assert (row.state, row.content_kind, row.body) == ("waiting", "image", body)
     assert await images(chats) == [(row.id, each, "waiting", f"F1X{each}") for each in range(1, count + 1)]
     [first, *_] = await rows(chats, ConversationImage)
     assert (first.created_at, first.part_id, first.file_name) == (NOW, None, None)
-    assert await told(chats) == [] and woken == [ACTOR] and "F1X1" not in repr(event)
+    assert await told(chats) == [] and woken == [ACTOR] and "F1X1" not in repr(sent)
 
 
 @pytest.mark.parametrize("columns, reason, notice", [
@@ -74,6 +79,26 @@ async def test_switched_off_is_the_notice_of_today(chats, monkeypatch):
     await take(chats, picture())
     assert await states(chats) == [("failed", "not_text")] and await images(chats) == []
     assert await told(chats) == ["Only typed text"]
+
+
+async def test_a_database_without_a_fixed_place_takes_no_images():
+    """A database in memory. Text goes through, and no image row is stored that nobody could load."""
+    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool, hide_parameters=True)
+    event.listen(engine.sync_engine, "connect", lambda connection, _: configure_sqlite_connection(connection))
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+        async with sessions.begin() as db:
+            db.add_all([FactoryUser(id=1, display_name="Owner", role="admin"),
+                        MailExternalActor(id=ACTOR, actor_key="chat", display_name="Supervisor", token_hash="x")])
+            await db.flush()
+            db.add(link(1))
+        await take(sessions, picture(), message(2))
+        assert await states(sessions) == [("failed", "images_unavailable"), ("waiting", None)]
+        assert await images(sessions) == [] and await told(sessions) == ["This factory ca"]
+    finally:
+        await engine.dispose()
 
 
 async def test_message_and_images_are_stored_together(chats, woken):

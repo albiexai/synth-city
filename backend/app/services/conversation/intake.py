@@ -14,7 +14,7 @@ from sqlalchemy.orm import aliased
 
 from app.models.database import ConversationConfirmation, ConversationImage, ConversationLink, ConversationMessage
 from app.services.conversation import limits, signals
-from app.services.conversation.images import images_in_a_day
+from app.services.conversation.images import images_available, images_in_a_day
 from app.services.conversation.links import is_code_text, redeem_code, users_supervisors
 from app.services.conversation.notices import notify
 from app.services.conversation.outbound import lock_transaction
@@ -143,6 +143,8 @@ async def _refusal(db: AsyncSession, link: ConversationLink, event: InboundEvent
         return "not_text"
     if event.forwarded:
         return "forwarded"
+    if with_images and not images_available(db.get_bind().engine.url):
+        return "images_unavailable"
     if with_images and len(event.images) > limits.IMAGES_PER_MESSAGE:
         return "too_many_images"
     if len(event.text or "") > limits.MESSAGE_MAX_CHARS:
