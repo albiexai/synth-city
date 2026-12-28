@@ -114,7 +114,7 @@ The manifest gets `files:read` and `files:write`. An app that was installed befo
 
 ## Not included
 
-- Voice clips (planned for v4.8), PDF and other files, images from the terminal client or the Android app.
+- Voice clips (planned for v4.8), images from the terminal client or the Android app. PDF and text files have [a design of their own](2026-12-28-v47-chat-files-design.md).
 - A view of the images in the web app.
 - Making images smaller or removing data such as the place of a photo. The guide says so.
 - Protection between agents of the same user. Another agent can read these images, as it can read pasted screenshots, and can replace them. The Supervisor has the same user as the other agents, so this gives them no new power over it. The guide says so. It also says that the folder needs no backup: after a restore without it, messages with images that still waited fail with a notice.
