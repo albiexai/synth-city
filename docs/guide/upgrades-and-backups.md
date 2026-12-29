@@ -29,7 +29,7 @@ A complete v4.x factory backup consists of:
    - `provider-upgrades/` and `provider-upgrade-status.json` — durable provider MCP upgrade records
    - `memory-diagnostics.jsonl` (and rotated `memory-diagnostics.jsonl.1`) — opt-in controller memory diagnostic samples (if enabled)
 
-**Chat images need no backup.** They are in `~/.albiex-synth-city/chat-images-<key>`, or with a dedicated installation in `.chat-images-<key>` in the shared work root. In the first case, an archive of `~/.albiex-synth-city/` holds a copy, which you do not need. After a restore without the folder, messages with images that still waited fail with a notice.
+**Images and files of the chat need no backup.** They are in `~/.albiex-synth-city/chat-images-<key>`, or with a dedicated installation in `.chat-images-<key>` in the shared work root. In the first case, an archive of `~/.albiex-synth-city/` holds a copy, which you do not need. After a restore without the folder, messages with images or files that still waited fail with a notice.
 
 The `<key>` comes from the place of the database. After you move the database, its new place gets a new folder, and images that still waited fail with their notice. The old folder stays. You can delete it by hand when no database is at the old place. For SQLite, this command prints the key for the path of a database file. Use the full path without symbolic links:
 
@@ -78,7 +78,7 @@ v4.7 changes what a factory needs. Read this section before you upgrade.
 - **Agent Mail is for team agents only.** An agent registers only from a pane that its team launched, so launch each agent from its team. Outside tools keep their own tokens.
 - **Every person signs in.** On the factory's computer, the first admin signs in with a [link](/guide/users-and-team-directors#from-the-factory-s-own-computer). The link works only on that computer or through an SSH tunnel. For any address other than `localhost`, turn on GitHub sign-in or use a tunnel.
 - **Upgrade `synth` with the factory.**
-- **Chat with a Supervisor is new, and optional.** To use it, see [Connect Slack](/guide/connect-slack). A Slack app from a trial without the file permissions must be [installed again](/guide/connect-slack#if-your-app-is-from-before-images). A Supervisor from before the upgrade has no chat until you start it fresh once; the Supervisor page and the chat say so. A conversation that you open again inside the harness may not know the chat rules.
+- **Chat with a Supervisor is new, and optional.** To use it, see [Connect Slack](/guide/connect-slack). A Slack app from a trial without the file permissions must be [installed again](/guide/connect-slack#if-your-app-has-no-file-permissions). A Supervisor from before the upgrade has no chat until you start it fresh once, also one from a trial of v4.7; the Supervisor page and the chat say so. A conversation that you open again inside the harness may not know the chat rules.
 
 The emergency key (`OPERATOR_TOKEN`) is now optional. The setting `SIGNIN_REQUIRED` does nothing: a line that sets it can stay.
 
@@ -240,7 +240,7 @@ This way keeps your database: v4.6.1 starts on the same file that v4.7 used. The
    cd backend && ./venv/bin/python -m app.services.conversation.close_for_downgrade
    ```
 
-   Go on only when it says `FINISHED`. It ends the chat links, codes, waiting messages and open requests, moves the Supervisors' conversation folders out of the way of v4.6, and deletes the chat images of this database.
+   Go on only when it says `FINISHED`. It ends the chat links, codes, waiting messages and open requests, moves the Supervisors' conversation folders out of the way of v4.6, and deletes the chat's images and files of this database.
 
    - `REFUSED` means that nothing was changed. Solve what the message says, and run the command again. If a Supervisor still runs, start v4.7, stop it in the app, and stop the controller first.
    - `NOT FINISHED` lists what is left to do. Keep the controller stopped, do it, and run the command again. With separate system users it can print `sudo` commands for an administrator, or ask for access to a closed project folder.
