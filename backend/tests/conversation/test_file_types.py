@@ -7,7 +7,7 @@ from app.services.conversation.file_types import FileCheck, ImageRefused
 
 ALL = frozenset({"image", "pdf", "text"})
 PDF, TEXT, PNG = ("application/pdf", "pdf"), ("text/plain", "txt"), ("image/png", "png")
-UNSAFE, NOT_UTF8, WRONG, EMPTY = "file_unsafe_characters", "file_not_utf8", "image_wrong_type", "image_empty"
+UNSAFE, NOT_UTF8, WRONG, EMPTY = "file_unsafe_characters", "file_not_utf8", "file_wrong_type", "file_empty"
 LONG = "<!-- " + "a synthetic comment " * 9 + "-->"
 
 

@@ -30,8 +30,8 @@ from tests.supervisor_sessions.test_chat_screen import BOTH, HELLO, lines_of, ru
 
 pytestmark = pytest.mark.asyncio
 
-LOST = ("failed", "image_not_loaded",
-        "An image of your message could not be loaded, so nothing of the message was delivered")
+LOST = ("failed", "file_not_loaded",
+        "A file of your message could not be loaded, so nothing of the message was delivered")
 DELIVERED = ("delivered", None)
 ABANDONED = ("may_not_have_arrived", None, MAYBE)
 
@@ -68,11 +68,11 @@ async def folder(desk, layout, monkeypatch, tmp_path):  # noqa: F811
     return images.image_folder(desk.sessions.kw["bind"].url)
 
 
-async def attach(desk, number, count=2, body=WORDS):
+async def attach(desk, number, count=2, body=WORDS, kind="file"):
     """Images that nobody has loaded yet, at a message that waits."""
     async with desk.sessions.begin() as db:
         await db.execute(update(ConversationMessage).where(ConversationMessage.id == number).values(
-            content_kind="image", body=body))
+            content_kind=kind, body=body))
         await db.execute(insert(ConversationImage), [
             {"message_id": number, "position": each, "state": "waiting", "external_file_id": f"F{number}X{each}",
              "created_at": SENT} for each in range(1, count + 1)])
@@ -89,10 +89,11 @@ async def load(desk, folder, number=1, most=5) -> list[str]:
     return [str(folder.path / each.file_name) for each in stored]
 
 
-async def test_a_message_and_those_after_it_wait_for_all_images(desk, folder, caplog):
+@pytest.mark.parametrize("kind", ["file", "image"])  # "image": stored by a trial version
+async def test_a_message_and_those_after_it_wait_for_all_images(desk, folder, caplog, kind):
     """Also those of the other chat. Nobody is told, and the block names the files in order."""
     await desk.receive("K7M2Q2")
-    await attach(desk, 1)
+    await attach(desk, 1, kind=kind)
     await desk.receive("K7M2Q3", chat=2)
     paths = []
     for _ in range(2):
@@ -321,7 +322,7 @@ async def test_a_yes_with_an_image_is_an_ordinary_message(desk, folder, monkeypa
     async with desk.sessions.begin() as db:
         await ask(db)
     desk.now = at(60)
-    assert await take(desk.sessions, event(1, "yes", content_kind="image", images=("F1",), sent_at=desk.now),
+    assert await take(desk.sessions, event(1, "yes", content_kind="file", images=("F1",), sent_at=desk.now),
                       now=desk.now) == ["stored"]
     async with desk.sessions() as db:
         number = await db.scalar(select(ConversationMessage.id).filter_by(direction="in"))
@@ -341,7 +342,7 @@ async def test_images_are_on_and_a_delivered_one_stays_seven_days(desk, folder):
         db.add(link(9))
     desk.now = LINKED
     assert intake.IMAGES_ON
-    assert await take(desk.sessions, event(1, None, chat_key="D9", content_kind="image", images=("F1", "F2"),
+    assert await take(desk.sessions, event(1, None, chat_key="D9", content_kind="file", images=("F1", "F2"),
                                            sent_at=desk.now), now=desk.now) == ["stored"]
     paths = await load(desk, folder)
     await desk.tick()

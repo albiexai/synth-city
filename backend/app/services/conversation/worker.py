@@ -224,7 +224,7 @@ class ConversationWorker:
             now = self._clock()  # after the wait for the lock
             found = await _first(db, message.actor_id, now)
             if found is not None and lost and found.message.id == message.id and found.state == "delivering":
-                found = _Next(found.message, "failed", "image_not_loaded")
+                found = _Next(found.message, "failed", "file_not_loaded")
             if (found is None or found.message.id != message.id or found.state == "delivering"
                     or found.reason == _LOADING):
                 return True  # It changed since the first look.

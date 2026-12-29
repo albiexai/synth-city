@@ -52,7 +52,7 @@ class ImageUnavailable(Exception):
     """The stored file is missing, or it is not the one that was stored."""
 
     def __init__(self) -> None:
-        super().__init__("image_unavailable")
+        super().__init__("file_unavailable")
 
 
 @dataclass(frozen=True)
@@ -144,14 +144,14 @@ class _Upload:
     def add(self, piece: bytes) -> None:
         self._size += len(piece)
         if self._size > self._limit:
-            raise ImageRefused("image_too_large")
+            raise ImageRefused("file_too_large")
         self._check.add(piece)
         self._digest.update(piece)
         self._file.write(piece)
 
     def finish(self, position: int) -> StoredImage:
         if not self._size:
-            raise ImageRefused("image_empty")
+            raise ImageRefused("file_empty")
         mime_type, extension = self._check.finish()
         self._file.flush()
         if self._group is not None:

@@ -31,8 +31,8 @@ pytestmark = [
 
 ONE, TWO = PNG + b"1", b"\xff\xd8\xff" + b"2" * 900
 INVALID = (400, "conversation_request_invalid")
-BUSY = (503, "conversation_images_busy")
-UNREADABLE = (404, "conversation_image_unreadable")
+BUSY = (503, "conversation_files_busy")
+UNREADABLE = (404, "conversation_file_unreadable")
 
 
 @pytest.fixture(autouse=True)
@@ -48,9 +48,9 @@ def files(folder) -> list[str]:
 
 
 def form(reference, *pictures, number=None, **fields) -> dict:
-    reply = call(reference, **fields) | {"images": len(pictures) if number is None else number}
+    reply = call(reference, **fields) | {"files": len(pictures) if number is None else number}
     return {"data": {"reply": json.dumps(reply)},
-            "files": [("image", (f"{MARK}.png", picture, f"image/{MARK}")) for picture in pictures]}
+            "files": [("file", (f"{MARK}.png", picture, f"image/{MARK}")) for picture in pictures]}
 
 
 async def raw(caller, fields) -> tuple[bytes, dict]:
@@ -133,7 +133,7 @@ async def test_the_daily_limit_does_not_count_a_repeat(pane, sessions, folder, m
     first, repeat = [await post(pane, form(reference, ONE, TWO)) for _ in range(2)]
     assert first.status_code == 200 and first.json() == repeat.json()
     more = form(reference, ONE, TWO, idempotency_key="synthetic-key-2")
-    assert said(await post(pane, more)) == (429, "conversation_images_limit") and len(files(folder)) == 2
+    assert said(await post(pane, more)) == (429, "conversation_files_limit") and len(files(folder)) == 2
     assert (await post(pane, form(reference, ONE, idempotency_key="synthetic-key-2"))).status_code == 200
     assert (await pane.post(REPLIES, json=call(reference, idempotency_key="synthetic-key-3"))).status_code == 200
 
@@ -207,30 +207,30 @@ async def test_the_state_of_a_key_alone(app, pane, sessions):  # noqa: F811
 
 
 @pytest.mark.parametrize("pictures, fields, expected", [
-    ([ONE, MARK.encode() * 9], {}, (422, "conversation_image_wrong_type")),
-    ([ONE, f"%PDF-1.7 {MARK}".encode()], {}, (422, "conversation_image_wrong_type")),
-    ([ONE, b""], {}, (422, "conversation_image_empty")),
-    ([ONE, TWO + b"2" * 100], {}, (422, "conversation_image_too_large")),
-    ([TWO, TWO, TWO], {}, (413, "conversation_images_too_large")),
+    ([ONE, MARK.encode() * 9], {}, (422, "conversation_file_wrong_type")),
+    ([ONE, f"%PDF-1.7 {MARK}".encode()], {}, (422, "conversation_file_wrong_type")),
+    ([ONE, b""], {}, (422, "conversation_file_empty")),
+    ([ONE, TWO + b"2" * 100], {}, (422, "conversation_file_too_large")),
+    ([TWO, TWO, TWO], {}, (413, "conversation_files_too_large")),
     ([ONE] * 6, {}, INVALID),
     ([], {"number": 1}, INVALID),
     ([ONE], {"number": 2}, INVALID),
-    ([ONE], {"number": None, "images": MARK}, INVALID),
+    ([ONE], {"number": None, "files": MARK}, INVALID),
     ([ONE], {"number": True}, INVALID),  # JSON true is an int for Python, and equals 1
     ([ONE], {"kind": MARK}, INVALID),
     ([ONE], {"body": None}, INVALID),
     ([ONE], {MARK: MARK}, INVALID),
     ([ONE], {"body": " \n"}, (422, "conversation_body_empty")),
-    ([ONE], ASK, (422, "conversation_images_not_allowed")),
+    ([ONE], ASK, (422, "conversation_files_not_allowed")),
     ([ONE, ONE], {"body": body_of(19)}, (422, "conversation_body_too_long")),
 ])
 async def test_a_refusal_leaves_no_file_and_repeats_no_input(
         pane, sessions, folder, monkeypatch, caplog, pictures, fields, expected):
     monkeypatch.setattr(settings, "bridge_attachment_max_bytes", 1_000)
     monkeypatch.setattr(limits, "REPLY_IMAGES_MAX_BYTES", 2_500)
-    sending = form(await heard(sessions), *pictures, **{name: fields[name] for name in fields if name != "images"})
-    if "images" in fields:
-        sending["data"]["reply"] = sending["data"]["reply"].replace('"images": 1', f'"images": "{MARK}"')
+    sending = form(await heard(sessions), *pictures, **{name: fields[name] for name in fields if name != "files"})
+    if "files" in fields:
+        sending["data"]["reply"] = sending["data"]["reply"].replace('"files": 1', f'"files": "{MARK}"')
     if not pictures:
         sending["files"] = [("other", (MARK, ONE))]
     answer = await post(pane, sending)
@@ -242,7 +242,7 @@ async def test_a_broken_form_is_refused(pane, sessions, folder, caplog):
     body, headers = await raw(pane, form(await heard(sessions), ONE, TWO))
     assert body.isascii() is False and b'"body": "Done."' in body
     for content in (body[:-500], b"", MARK.encode(), body.replace(b"Done.", b"D\xffne."),
-                    body.replace(b'name="image"', b'name="reply"')):
+                    body.replace(b'name="file"', b'name="reply"')):
         answer = await pane.post(REPLIES, content=content, headers=headers)
         assert said(answer) == INVALID and MARK not in answer.text + caplog.text
     assert files(folder) == [] and await sent(sessions) == []
@@ -260,7 +260,7 @@ async def test_a_body_without_an_end_is_not_read_to_the_end(pane, sessions, monk
             yield b"2" * 10_000
 
     answer = await pane.post(REPLIES, content=content(), headers=headers)
-    assert said(answer) == (413, "conversation_images_too_large") and len(read) < 100
+    assert said(answer) == (413, "conversation_files_too_large") and len(read) < 100
 
 
 async def test_twenty_parts_with_the_images_are_accepted(pane, sessions):
@@ -278,10 +278,10 @@ async def test_without_a_place_for_images_nothing_is_stored(pane, sessions, fold
 
     with monkeypatch.context() as patch:
         patch.setattr(images, "write_image", second_fails)
-        assert said(await post(pane, fields)) == (503, "conversation_image_storage_failed")
+        assert said(await post(pane, fields)) == (503, "conversation_file_storage_failed")
     with monkeypatch.context() as patch:
         patch.setattr(images, "images_available", lambda address: False)
-        assert said(await post(pane, fields)) == (409, "conversation_images_unavailable")
+        assert said(await post(pane, fields)) == (409, "conversation_files_unavailable")
     assert files(folder) == [] and await sent(sessions) == []
 
 
@@ -322,7 +322,7 @@ async def test_a_full_disk_for_temporary_files(pane, sessions, folder, monkeypat
         answer = await post(pane, fields)
     assert len(made) == (1 if step == "rollover" else 2) and all(file.closed for file in made)
     if step:
-        assert said(answer) == (503, "conversation_image_storage_failed")
+        assert said(answer) == (503, "conversation_file_storage_failed")
         assert "ENOSPC" in caplog.text and MARK not in answer.text + caplog.text
         assert files(folder) == [] and await sent(sessions) == []
         answer = await post(pane, fields)
@@ -373,7 +373,7 @@ async def test_the_tool_and_the_route_understand_each_other(pane, sessions, fold
 
     async def tool(key, *paths):
         return await asyncio.to_thread(
-            shim.synth_city_reply_to_owner, "Dóne.", "final", key, reference, images=[str(path) for path in paths])
+            shim.synth_city_reply_to_owner, "Dóne.", "final", key, reference, files=[str(path) for path in paths])
 
     monkeypatch.setattr(shim, "_SUPERVISOR_SESSION", str(SESSION))
     monkeypatch.setattr(shim, "_state", {**shim._state, "offline_until": 0.0, "closing": False})
@@ -398,7 +398,7 @@ async def test_while_images_are_off_nothing_changes(pane, sessions, folder, monk
         stop.reached.set()
         yield body
 
-    assert said(await pane.post(REPLIES, content=content(), headers=headers)) == (409, "conversation_images_off")
+    assert said(await pane.post(REPLIES, content=content(), headers=headers)) == (409, "conversation_files_off")
     assert not stop.reached.is_set() and files(folder) == []
     assert said(await pane.post(REPLIES, json={"idempotency_key": "synthetic-key"})) == INVALID
     assert (await pane.post(REPLIES, json=call(reference))).json()["parts_total"] == 1

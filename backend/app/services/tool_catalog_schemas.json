@@ -1330,11 +1330,7 @@
         "title": "Body",
         "type": "string"
       },
-      "idempotency_key": {
-        "title": "Idempotency Key",
-        "type": "string"
-      },
-      "images": {
+      "files": {
         "anyOf": [
           {
             "items": {
@@ -1347,7 +1343,11 @@
           }
         ],
         "default": null,
-        "title": "Images"
+        "title": "Files"
+      },
+      "idempotency_key": {
+        "title": "Idempotency Key",
+        "type": "string"
       },
       "kind": {
         "enum": [

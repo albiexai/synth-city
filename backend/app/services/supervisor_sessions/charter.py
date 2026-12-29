@@ -6,7 +6,7 @@ from pathlib import Path
 
 # The chat rules of the charter and the tools it names. Raise it only when a change makes old conversations unsafe:
 # every Supervisor then needs a fresh start before it gets chat again.
-CHAT_REVISION = 1
+CHAT_REVISION = 2
 
 # Read once with this module, so that the text and the number are always from the same version.
 _TEXT = Path(__file__).with_name("charter.md").read_text(encoding="utf-8").strip()

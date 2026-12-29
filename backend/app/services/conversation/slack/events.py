@@ -54,7 +54,7 @@ def _content_kind(message: dict) -> str:
     types = {"voice" if file.get("subtype") == "slack_audio" else str(file.get("mimetype")).partition("/")[0]
              for file in files}
     kind = types.pop() if len(types) == 1 else ""
-    return {"image": "image", "audio": "voice", "voice": "voice"}.get(kind, "other")
+    return {"image": "file", "audio": "voice", "voice": "voice"}.get(kind, "other")
 
 
 def _images(message: dict) -> tuple[str, ...]:

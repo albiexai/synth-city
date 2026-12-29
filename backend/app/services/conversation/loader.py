@@ -25,7 +25,7 @@ from app.services.conversation.tasks import stop_if_cancelled, to_the_end
 
 logger = logging.getLogger(__name__)
 # What the owner is told. Every other code is an image that could not be loaded.
-_REASONS = {"image_too_large": "image_too_large", "missing_scope": "image_permission_missing"}
+_REASONS = {"file_too_large": "file_too_large", "missing_scope": "file_permission_missing"}
 
 
 class ImageLoader:
@@ -129,7 +129,7 @@ class ImageLoader:
                 # The address of the database whose rows are read, and not a setting.
                 folder = await asyncio.to_thread(images.image_folder, self._sessions.kw["bind"].url)
                 if folder is None:
-                    return Refused("image_unavailable"), None
+                    return Refused("file_unavailable"), None
                 answer = await self._adapters[link.channel].load(link, image.external_file_id, write)
                 return answer or (written.pop() if written else Retry(None)), folder
         except (TimeoutError, images.ImageStorageFailed):
@@ -140,7 +140,7 @@ class ImageLoader:
             stop_if_cancelled()
             # Only the type. The error can quote an address.
             logger.warning("Chat image %s: the channel failed (%s)", image.id, type(error).__name__)
-            return Refused("image_load_failed"), folder
+            return Refused("file_load_failed"), folder
         finally:
             if written:
                 await images.delete_files(folder, written)
@@ -159,7 +159,7 @@ class ImageLoader:
                 return False
             if isinstance(result, images.StoredImage):
                 return await images.mark_ready(db, image.id, result)
-            reason, message = _REASONS.get(result.code, "image_not_loaded"), row.ConversationMessage
+            reason, message = _REASONS.get(result.code, "file_not_loaded"), row.ConversationMessage
             await db.execute(update(ConversationImage).where(ConversationImage.id == image.id).values(state="failed"))
             await move(db, ConversationMessage, message.id, from_="waiting", to="failed", reason=reason, now=now)
             await notify(db, message, reason, now=now)

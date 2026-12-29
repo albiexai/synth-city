@@ -21,7 +21,7 @@ _COMMENT = "<!--"
 
 
 class ImageRefused(Exception):
-    """This is no file that the caller takes. ``code``: image_empty, image_too_large, image_wrong_type, file_not_utf8
+    """This is no file that the caller takes. ``code``: file_empty, file_too_large, file_wrong_type, file_not_utf8
     or file_unsafe_characters."""
 
     def __init__(self, code: str) -> None:
@@ -68,7 +68,7 @@ class FileCheck:
         """It returns the bytes that no check of a text has seen."""
         found, head, self._head = file_type(self._head), self._head, b""
         if found[0] not in self._allowed:
-            raise ImageRefused("image_wrong_type")
+            raise ImageRefused("file_wrong_type")
         self._found = found
         return head
 
@@ -93,7 +93,7 @@ class _TextCheck:
         if broken:
             raise ImageRefused("file_not_utf8")
         if last and not self._started:
-            raise ImageRefused("image_empty")
+            raise ImageRefused("file_empty")
 
     def _look_for_web_page(self, text: str) -> None:
         """A web page can start with spaces and comments. The end of a long comment is looked for piece by piece."""
@@ -116,5 +116,5 @@ class _TextCheck:
             self._in_comment, rest = True, rest[2:]  # "<!-->" is a complete comment for a browser
         start = rest[:len(_WEB_PAGE[0])].lower()
         if start.startswith(_WEB_PAGE):
-            raise ImageRefused("image_wrong_type")
+            raise ImageRefused("file_wrong_type")
         self._start = rest if any(mark.startswith(start) for mark in (*_WEB_PAGE, _COMMENT)) else None
