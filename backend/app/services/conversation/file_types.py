@@ -11,6 +11,7 @@ from app.services.agent_bridge.attachments import IMAGE_HEAD_BYTES, image_type
 
 FileKind = Literal["image", "pdf", "text"]
 
+_IMAGES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 _PDF = re.compile(rb"%PDF-[12]\.[0-9]")
 # A terminal can obey a control character. The tags and the marks for the direction of writing are invisible, so the
 # owner would pass on something that they cannot see. Allowed: tab, line feed, form feed and carriage return.
@@ -27,6 +28,16 @@ class ImageRefused(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def declared_kind(mime_type: object) -> FileKind | None:
+    """The kind of a file by the type that somebody says it has, or None for a file that the chat does not take."""
+    kind = mime_type.partition(";")[0].strip().lower() if isinstance(mime_type, str) else ""
+    if kind in _IMAGES:
+        return "image"
+    if kind == "application/pdf":
+        return "pdf"
+    return "text" if kind == "application/json" or kind.startswith("text/") and kind != "text/html" else None
 
 
 def file_type(head: bytes) -> tuple[FileKind, str, str]:

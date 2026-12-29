@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import BinaryIO, Literal, Protocol
 
 from app.models.database import ConversationLink
+from app.services.conversation.file_types import FileKind
 from app.services.conversation.store import OutboundPart
 
 
@@ -53,11 +54,11 @@ class ChannelAdapter(Protocol):
         """Whether the channel has proved the account of this link, and still has it. It asks nobody."""
 
     async def load(
-        self, link: ConversationLink, file_id: str, write: Callable[[AsyncIterable[bytes]], Awaitable[None]],
+        self, link: ConversationLink, file_id: str, write: Callable[[AsyncIterable[bytes], FileKind], Awaitable[None]],
     ) -> Retry | Refused | None:
-        """Give the bytes of a file of the owner to ``write``, once. None: all of them. ``Retry``: also without a proof.
+        """Give the bytes of a file of the owner to ``write``, once, with the kind that the channel says it has.
 
-        The errors of ``write`` pass through.
+        None: all of them. ``Retry``: also without a proof. The errors of ``write`` pass through.
         """
 
 

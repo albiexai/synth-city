@@ -43,7 +43,7 @@ class InboundEvent:
     forwarded: bool = False
     edited: bool = False
     thread_id: str | None = None  # the first message of the thread that it was written in; None outside a thread
-    # The channel's ids of the images. Empty when one of the files is something else: then nothing is taken.
+    # The channel's ids of the images and files. Empty when one of the files is something else: then nothing is taken.
     images: tuple[str, ...] = field(default=(), repr=False)
 
 

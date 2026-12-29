@@ -17,6 +17,7 @@ import httpx
 
 from app.config import settings
 from app.services.conversation.channels import Prepared, Refused, Retry, Sent, Unclear
+from app.services.conversation.file_types import FileKind, declared_kind
 
 # These libraries write addresses and headers to the log at lower levels.
 for _library in ("httpx", "httpcore"):
@@ -68,6 +69,7 @@ class SlackFile:
 
     id: str
     size: int
+    kind: FileKind  # as Slack says. The bytes must agree.
     address: str = field(repr=False)
 
 
@@ -213,30 +215,34 @@ class SlackClient:
         return None
 
     async def file_info(self, file_id: str, *, owner: str) -> SlackFile:
-        """The image that this user put into the chat. ``SlackError`` when it may not or cannot be loaded."""
+        """The file that this user put into the chat. ``SlackError`` when it may not or cannot be loaded."""
         file = (await self._call("files.info", self._bot_token, file=file_id)).get("file")
         if not isinstance(file, dict) or file.get("id") != file_id or not isinstance(file.get("mode"), str):
             raise SlackError("no_clear_answer")
-        if file["mode"] != "hosted":  # a link to another place, or the rest of a removed file
+        # Slack makes a snippet of a text. The others: a link to another place, or the rest of a removed file.
+        if file["mode"] not in ("hosted", "snippet"):
             raise SlackError("file_not_at_slack")
-        user, size, address = (file.get(name) for name in ("user", "size", "url_private"))
-        if not isinstance(user, str) or type(size) is not int or size < 0:
+        user, size, address, mime_type = (file.get(name) for name in ("user", "size", "url_private", "mimetype"))
+        if not isinstance(user, str) or type(size) is not int or size < 0 or not isinstance(mime_type, str):
             raise SlackError("no_clear_answer")
         if user != owner:
             raise SlackError("file_of_another_user")
+        if (kind := declared_kind(mime_type)) is None:
+            raise SlackError("file_wrong_type")
         if not size:
             raise SlackError("file_empty")
         if size > settings.bridge_attachment_max_bytes:
             raise SlackError("file_too_large")
         if not isinstance(address, str) or not address.startswith(_FILES):
             raise SlackError("foreign_file_address")
-        return SlackFile(file_id, size, address)
+        return SlackFile(file_id, size, kind, address)
 
     @asynccontextmanager
     async def download(self, file: SlackFile) -> AsyncIterator[AsyncIterator[bytes]]:
         """The bytes of the file as they arrive, for ``write_image``. ``SlackError`` when they are not all there.
 
-        The time of the caller does not count, and the limit never stops the caller. The type is not checked here.
+        The time of the caller does not count, and the limit never stops the caller. Of the types, only a web page is
+        refused here: Slack can send one to sign in, in the place of the file.
         """
         clock, left = asyncio.get_running_loop().time, DOWNLOAD_LIMIT.total_seconds()
 
@@ -281,6 +287,8 @@ class SlackClient:
                 if answer.status_code != 200:
                     refused = answer.is_redirect or answer.status_code in (401, 403, 404)
                     raise SlackError("file_refused" if refused else "no_clear_answer")
+                if answer.headers.get("Content-Type", "").partition(";")[0].strip().lower() == "text/html":
+                    raise SlackError("file_refused")
                 async with aclosing(pieces(answer)) as arriving:
                     yield arriving
             finally:

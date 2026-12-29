@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import select, update
 
-from app.models.database import ConversationImage, ConversationLink, ConversationMessage
+from app.models.database import ConversationConfirmation, ConversationImage, ConversationLink, ConversationMessage
 from app.services.conversation import channels, intake
 from app.services.conversation.confirmations import evaluate
 from app.services.conversation.slack import events
@@ -84,8 +84,8 @@ def test_forwarded_message(mark):
 
 @pytest.mark.parametrize("subtype", ["file_share", None])
 @pytest.mark.parametrize("files, kind", [
-    ([{"mimetype": "image/png"}], "file"), ([{"mimetype": "audio/mp4"}], "voice"),
-    ([{"mimetype": "video/mp4", "subtype": "slack_audio"}], "voice"), ([{"mimetype": "application/pdf"}], "other"),
+    ([{"id": "F1", "mimetype": "image/png"}], "file"), ([{"mimetype": "audio/mp4"}], "voice"),
+    ([{"mimetype": "video/mp4", "subtype": "slack_audio"}], "voice"), ([{"mimetype": "application/zip"}], "other"),
     ([{"mimetype": "image/png"}, {"mimetype": "audio/mp4"}], "other"), ([{}], "other"),
 ])
 def test_file_is_not_text(subtype, files, kind):
@@ -96,18 +96,39 @@ PNG = {"id": "F1", "mimetype": "image/png", "name": "private.png", "mode": "host
 JPG = {"id": "F2", "mimetype": "image/jpeg", "mode": "hosted"}
 GIF = {"id": "F3", "mimetype": "image/gif", "mode": "hosted"}
 REMOVED = {"id": "F2", "mode": "tombstone"}
+# The types and modes of Slack for .txt, .md, .csv, .json, .log and .pdf, as measured for the design.
+TYPES = ["text/plain", "text/plain", "text/csv", "text/plain", "text/plain", "application/pdf"]
+SIX = [{"id": f"F1{number}", "mimetype": mime_type, "name": "private.png",
+        "mode": "snippet" if mime_type.startswith("text/") else "hosted"} for number, mime_type in enumerate(TYPES)]
+PDF = SIX[5]
+OTHER_TYPES = ["text/html", "TEXT/HTML; charset=utf-8", "image/svg+xml", "application/zip", "application/pdfx", "text",
+               "application/octet-stream", "application/xhtml+xml", "", None, 5]
 
 
 @pytest.mark.parametrize("files, images", [
-    ([PNG], ("F1",)), ([JPG, PNG], ("F2", "F1")), ([PNG, {"id": "F3", "mimetype": "application/pdf"}], ()),
-    ([PNG, {"id": "F3", "mimetype": "image/svg+xml"}], ()), ([PNG, {"mimetype": "image/png"}], ()),
+    ([PNG], ("F1",)), ([JPG, PNG], ("F2", "F1")), (SIX, ("F10", "F11", "F12", "F13", "F14", "F15")),
+    ([PDF, PNG, SIX[0]], ("F15", "F1", "F10")), ([{**PDF, "mimetype": "application/json"}], ("F15",)),
+    *[([PNG, {**PDF, "mimetype": mime_type}, SIX[0]], ()) for mime_type in OTHER_TYPES],
+    ([PNG, {"mimetype": "image/png"}], ()), ([PDF, {"id": "F3", "mimetype": "audio/mp4"}], ()), ([PDF, REMOVED], ()),
     ([{**PNG, "id": 5}], ()), ([{**PNG, "id": "F1/../x"}], ()), ([PNG, "F2"], ()), (None, ()),
     ([{**PNG, "id": each} for each in "ABCDEF"], tuple("ABCDEF")),
     ([{**PNG, "mimetype": "image/gif"}, {**JPG, "mimetype": "image/webp"}], ("F1", "F2"))])
-def test_images_of_a_message(files, images):
+def test_files_of_a_message(files, images):
     """All files or none: then nothing of the message is taken."""
     event, _ = events.read(payload(subtype=files and "file_share", files=files))
     assert event.images == images and "private.png" not in repr(event.__dict__)
+    assert event.content_kind == ("file" if images else "other" if files else "text")
+
+
+UNREADABLE = [None, {}, {"0": PNG}, "F1", "", 0, False]  # JSON can have each of them where a list belongs
+
+
+@pytest.mark.parametrize("files", UNREADABLE)
+def test_a_list_of_files_that_cannot_be_read_is_no_text(files):
+    sent = payload()
+    sent["event"]["files"] = files
+    event, _ = events.read(sent)
+    assert (event.content_kind, event.images) == ("other", ())
 
 
 @pytest.mark.parametrize("fields", [{"subtype": "a_subtype_of_next_year", "event_ts": ID}, {"channel_type": None}])
@@ -255,6 +276,32 @@ async def test_event_with_images_reaches_the_queue(sessions, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("files, stored, taken", [
+    ([PDF], ("waiting", None, "file", "yes"), 1), ([PNG, PDF, SIX[2]], ("waiting", None, "file", "yes"), 3),
+    (SIX, ("failed", "too_many_files", "file", None), 0),
+    ([PDF, {**PNG, "mimetype": "text/html"}], ("failed", "not_text", "other", None), 0),
+    *[(files, ("failed", "not_text", "other", None), 0) for files in UNREADABLE]])
+async def test_a_yes_with_files_never_confirms(sessions, monkeypatch, files, stored, taken):
+    """A refused message keeps no words, and its kind alone would stop it, too. A deletion takes back what waits."""
+    monkeypatch.setattr(channels, "_connected_since", {"slack": lambda: at(-1)})
+    async with sessions.begin() as db:
+        await ask(db)
+    sent = payload(subtype="file_share", text="yes", ts=ts(60))
+    sent["event"]["files"] = files
+    assert await store(sessions, sent) == [stored]
+    async with sessions() as db:
+        yes = await db.scalar(select(ConversationMessage).filter_by(external_message_id=ts(60)))
+        assert await evaluate(db, yes, now=at(130)) == ("not_text" if taken else None)
+        yes.body = "yes"
+        assert await evaluate(db, yes, now=at(130)) == "not_text"
+        yes.content_kind = "text"  # the same words without a file
+        assert isinstance(await evaluate(db, yes, now=at(130)), ConversationConfirmation)
+        assert len((await db.scalars(select(ConversationImage))).all()) == taken
+    deleted = ("failed", "deleted", "file", "yes") if taken else stored
+    assert await store(sessions, later("message_deleted", deleted_ts=ts(60))) == [deleted]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("state, after, reason, notices", [
     ("waiting", "failed", "edited", 1), ("delivered", "delivered", None, 0)])
 async def test_removed_image_takes_a_waiting_message_back_once(sessions, monkeypatch, state, after, reason, notices):
@@ -297,7 +344,7 @@ async def test_reaction_between_request_and_yes(sessions, monkeypatch, between):
         row = ConversationMessage
         yes = await db.scalar(select(row).where(row.body == "yes"))
         assert await evaluate(db, yes, now=at(130)) == "other_message"
-        assert "Only typed text and images (PNG, " in await db.scalar(select(row.body).where(row.kind == "notice"))
+        assert "Only typed text, images (PNG, " in await db.scalar(select(row.body).where(row.kind == "notice"))
 
 
 @pytest.mark.asyncio
