@@ -56,7 +56,9 @@ _TEXTS = {
     "before_link": (
         "This message was sent before this chat was linked to its present Supervisor. Nothing was delivered. "
         "Send it again if it is for this Supervisor."),
-    "not_text": "Only typed text and images (PNG, JPEG, GIF or WebP) work in this version. Nothing was delivered.",
+    "not_text": (
+        "Only typed text, images (PNG, JPEG, GIF or WebP), PDF and plain text files work in this version. "
+        "Nothing was delivered."),
     "files_unavailable": (
         "This factory cannot take files, because its database has no fixed place. Nothing was delivered. "
         "Text works as before."),
@@ -71,6 +73,9 @@ _TEXTS = {
     "file_too_large": (
         "A file of your message is too large, so nothing of the message was delivered. "
         "Send it again with a smaller one."),
+    "file_wrong_type": "This file is not what its type says.",
+    "file_not_utf8": "This text file is not in UTF-8. Save it as UTF-8 and send it again.",
+    "file_unsafe_characters": "This text file has control or hidden characters, so it was not delivered.",
     "file_permission_missing": (
         "The Slack app may not read files, so your message was not delivered. Install the app again with the "
         "permission files:read. Text works as before."),

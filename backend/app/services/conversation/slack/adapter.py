@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.models.database import ConversationLink
 from app.services.conversation import channels
 from app.services.conversation.channels import Prepared, Refused, Retry, Sent, Unclear
+from app.services.conversation.file_types import FileKind
 from app.services.conversation.limits import CLOCK_AHEAD_ACCEPTED
 from app.services.conversation.slack import events
 from app.services.conversation.slack.client import (
@@ -113,15 +114,15 @@ class SlackChannel:
                 and self._proof().done)
 
     async def load(
-        self, link: ConversationLink, file_id: str, write: Callable[[AsyncIterable[bytes]], Awaitable[None]],
+        self, link: ConversationLink, file_id: str, write: Callable[[AsyncIterable[bytes], FileKind], Awaitable[None]],
     ) -> Retry | Refused | None:
-        """An image of the owner. An account that is not proved decides nothing, so the image waits."""
+        """A file of the owner. An account that is not proved decides nothing, so the file waits."""
         if obstacle := await self._obstacle(link):
             return obstacle if isinstance(obstacle, Retry) else Retry(None)
         try:
             file = await self._client.file_info(file_id, owner=link.sender_key)
             async with self._client.download(file) as pieces:
-                await write(pieces)
+                await write(pieces, file.kind)
         except SlackError as error:
             return Retry(error.after_seconds) if error.code in _LOAD_LATER else Refused(error.code)
         return None
