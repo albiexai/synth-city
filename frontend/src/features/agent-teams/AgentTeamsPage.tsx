@@ -582,10 +582,11 @@ function SlotDialog({
             <Label htmlFor="slot-role">Role</Label>
             <Input
               id="slot-role"
+              aria-describedby="slot-role-help"
               value={form.role ?? ''}
               onChange={(event) => update({ role: event.target.value })}
             />
-            <p className="text-xs text-muted-foreground">Role text is descriptive. Set the Leader explicitly in the roster. Reordering does not change Leader authority.</p>
+            <p id="slot-role-help" className="text-xs text-muted-foreground">By default, the Verifier role makes a member eligible to record a review verdict, and a Verifier can receive build work only when one of their area labels matches the issue. Set the Leader explicitly in the roster. Reordering does not change Leader authority.</p>
           </div>
           <div className="grid gap-2">
             <Label>Color</Label>
