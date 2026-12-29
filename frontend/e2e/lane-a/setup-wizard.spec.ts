@@ -120,10 +120,10 @@ test('@active a saved setup can be left and opened again from the repository pag
   await main.getByRole('link', { name: finish }).click()
   await expect(saved).toBeVisible()
   await expect(main.getByText(`Repository record #${scope} is disabled.`, { exact: false })).toBeVisible()
-  await main.getByRole('button', { name: 'Refresh access and label check' }).click()
+  await main.getByRole('button', { name: 'Check access and labels' }).click()
   await expect(main.getByText(/Current result/)).toBeVisible()
-  await main.getByRole('button', { name: 'Review current activation and overlap' }).click()
-  await expect(main.getByRole('button', { name: 'Enable this scope' })).toBeVisible()
+  await main.getByRole('button', { name: 'Review before switching on' }).click()
+  await expect(main.getByRole('button', { name: 'Switch on this repository' })).toBeVisible()
 })
 
 for (const theme of ['light', 'dark'] as Theme[]) {

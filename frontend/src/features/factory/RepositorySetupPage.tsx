@@ -59,6 +59,7 @@ type Recovery = {
 } | null;
 type ScopeOverlap = { key: string; first: TeamGithubScope; second: TeamGithubScope; active: boolean };
 type UncertainLaunch = { slotIds: number[]; planHash: string } | null;
+type Blocker = { code: string; message: string; slot_ids?: number[]; slot_names?: string[] };
 type ReadinessObservation = {
   sequence: number;
   scopeId: number;
@@ -91,6 +92,40 @@ function normalized(value: Draft) {
     owner: value.owner.trim().toLowerCase(), repo: value.repo.trim().toLowerCase(), path: value.path.trim(),
     dispatch: value.dispatch.trim(), design: value.design.trim(), baseRef: value.baseRef.trim(), authMode: value.authMode,
   });
+}
+
+// The blockers that starting the agents solves.
+const NOT_STARTED = ["leader_binding_missing", "owner_binding_missing", "provider_mail_not_ready"];
+
+// "Leader Ada", and only "Leader" for a member that is called so.
+function leaderText(name: string) {
+  return name.trim().toLowerCase() === "leader" ? name : `Leader ${name}`;
+}
+
+function incompleteBlocker(message: string): Blocker {
+  return { code: "configuration_observation_incomplete", message };
+}
+
+// What a person reads for the blockers. The codes and the answer of the API stay as they are.
+function readinessEntries(blockers: Blocker[], team: AgentTeamPreset): { text: string; codes: string }[] {
+  const nameOf = (matches: (slot: AgentTeamPreset["slots"][number]) => boolean) =>
+    team.slots.filter(matches).map((slot) => slot.display_name);
+  // An agent that another blocker names needs that remedy, not a start.
+  const other = new Set(blockers.filter((item) => !NOT_STARTED.includes(item.code)).flatMap((item) =>
+    item.code.startsWith("leader_binding_")
+      ? nameOf((slot) => slot.id === team.leader_slot_id)
+      : nameOf((slot) => item.slot_ids?.includes(slot.id) ?? false)));
+  const waiting = (blockers.find((item) => item.code === "provider_mail_not_ready")?.slot_names ?? [])
+    .filter((name) => !other.has(name));
+  const [leader] = nameOf((slot) => slot.id === team.leader_slot_id);
+  // A start solves the Leader's blocker only when the Leader waits for one, and a missing owner only when
+  // another agent does.
+  const grouped = waiting.length ? blockers.filter((item) => NOT_STARTED.includes(item.code)
+    && (item.code !== "leader_binding_missing" || waiting.includes(leader))
+    && (item.code !== "owner_binding_missing" || waiting.some((name) => name !== leader))) : [];
+  const rest = blockers.filter((item) => !grouped.includes(item)).map((item) => ({ text: item.message, codes: item.code }));
+  if (!grouped.length) return rest;
+  return [{ text: `Start the agents first (step 1): ${waiting.join(", ")}.`, codes: grouped.map((item) => item.code).join(", ") }, ...rest];
 }
 
 function scopePreflightInput(scope: TeamGithubScope) {
@@ -294,7 +329,7 @@ function RepositorySetup({ address }: { address: string | null }) {
   const [teamOverlaps, setTeamOverlaps] = useState<ScopeOverlap[]>([]);
   const [scopeOverlapAcks, setScopeOverlapAcks] = useState<string[]>([]);
   const [teamOverlapAcks, setTeamOverlapAcks] = useState<string[]>([]);
-  const [activationReadiness, setActivationReadiness] = useState<string[]>([]);
+  const [activationReadiness, setActivationReadiness] = useState<Blocker[]>([]);
   const [installationReadiness, setInstallationReadiness] = useState<ReadinessObservation | null>(null);
   const readinessSequence = useRef(0);
   const [teamActivationAck, setTeamActivationAck] = useState(false);
@@ -399,7 +434,7 @@ function RepositorySetup({ address }: { address: string | null }) {
   const liveLaunchSlots = useRef<number[]>([]);
   liveLaunchSlots.current = launchSlots;
 
-  async function readTeamActivationBlockers(currentScope: TeamGithubScope, credential: DirectorCredential): Promise<string[]> {
+  async function readTeamActivationBlockers(currentScope: TeamGithubScope, credential: DirectorCredential): Promise<Blocker[]> {
     // Server-derived authenticated bindings. Hook sessions and spawn-only
     // plans are not readiness. The route names stale, ambiguous,
     // unauthenticated and wrong-member bindings as blockers.
@@ -407,7 +442,7 @@ function RepositorySetup({ address }: { address: string | null }) {
     setInstallationReadiness(null);
     const readiness = await apiClient<Partial<InstallationAdvisories> & {
       status: string;
-      blockers: Array<{ code: string; message: string }>;
+      blockers: Blocker[];
     }>(`agent-teams/github-scopes/${currentScope.id}/activation-readiness`, {
       headers: credentialHeaders(credential),
     });
@@ -419,7 +454,7 @@ function RepositorySetup({ address }: { address: string | null }) {
         credential, advisories: { cache_state, would_block, warnings },
       });
     }
-    return readiness.blockers.map((blocker) => `${blocker.message} (${blocker.code})`);
+    return [...readiness.blockers];
   }
 
   async function acknowledgeInstallationWarning(observation: ReadinessObservation, code: string, reason: string) {
@@ -958,7 +993,7 @@ function RepositorySetup({ address }: { address: string | null }) {
       setTeamActivationAck(false);
       const reviewBlockers = await withOperatorToken((operatorToken) => readTeamActivationBlockers(freshScope, operatorToken));
       if (!fresh.complete) {
-        reviewBlockers.push("The configuration check is incomplete. Collisions may be missing. (configuration_observation_incomplete)");
+        reviewBlockers.push(incompleteBlocker("The configuration check is incomplete. Collisions may be missing."));
       }
       setActivationReadiness(reviewBlockers);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not refresh activation checks."); }
@@ -991,7 +1026,7 @@ function RepositorySetup({ address }: { address: string | null }) {
       // overlap recheck follows the last slow await (R2).
       const blockers = await withOperatorToken((operatorToken) => readTeamActivationBlockers(scope, operatorToken));
       if (!initial.complete) {
-        blockers.push("The configuration check is incomplete. Collisions may be missing. (configuration_observation_incomplete)");
+        blockers.push(incompleteBlocker("The configuration check is incomplete. Collisions may be missing."));
       }
       // Re-read configuration after the GitHub checks and readiness wait, then
       // compare the reviewed set and invalidate stale acknowledgements.
@@ -999,7 +1034,7 @@ function RepositorySetup({ address }: { address: string | null }) {
       if (!fresh.complete) {
         // A final incomplete observation blocks the write even when the
         // truncated snapshot matches the reviewed set.
-        blockers.push("The final configuration check is incomplete. Collisions may be missing. (configuration_observation_incomplete)");
+        blockers.push(incompleteBlocker("The final configuration check is incomplete. Collisions may be missing."));
       }
       setActivationReadiness(blockers);
       if (blockers.length) throw new Error("Shared readiness requirements are not met. Resolve the listed blockers before activation.");
@@ -1018,7 +1053,7 @@ function RepositorySetup({ address }: { address: string | null }) {
       if (scopeOverlaps.some((item) => !scopeOverlapAcks.includes(item.key))) {
         throw new Error("Acknowledge each listed overlap, active collisions and prospective overlaps, before activation.");
       }
-      if (!refreshedTeam.autonomy_enabled) throw new Error("Enable team automation as a separate reviewed action before enabling this scope.");
+      if (!refreshedTeam.autonomy_enabled) throw new Error("Switch on the team as a separate reviewed action before switching on this repository.");
       adminAccess.assertAllowed();
       launchAccess.assertAllowed();
       const updatedScope = await updateTeamGithubScope(refreshedScope.id, { enabled: true }, credential);
@@ -1106,7 +1141,7 @@ function RepositorySetup({ address }: { address: string | null }) {
       const blockers = await withOperatorToken((operatorToken) => readTeamActivationBlockers(scope, operatorToken));
       const reviewed = await refreshConfiguration();
       if (!reviewed.complete) {
-        blockers.push("The final configuration check is incomplete. Collisions may be missing. (configuration_observation_incomplete)");
+        blockers.push(incompleteBlocker("The final configuration check is incomplete. Collisions may be missing."));
       }
       setActivationReadiness(blockers);
       if (blockers.length) throw new Error("Shared readiness requirements are not met. Resolve the listed blockers before activation.");
@@ -1272,7 +1307,7 @@ function RepositorySetup({ address }: { address: string | null }) {
         </>
       )}
     </div>}
-    {step === 5 && team && scope && <div className={panelClass}><h3 className="font-semibold">Saved configuration</h3><p>Team {team.name} (#{team.id}) is {team.autonomy_enabled ? "active" : "paused"}. Repository record #{scope.id} is {scope.enabled ? "enabled" : "disabled"}.</p><p>Worker launch and scope activation are separate actions.</p>
+    {step === 5 && team && scope && <div className={panelClass}><h3 className="font-semibold">Saved configuration</h3><p>Team {team.name} (#{team.id}) is {team.autonomy_enabled ? "active" : "paused"}. Repository record #{scope.id} is {scope.enabled ? "enabled" : "disabled"}.</p>
       <section className="space-y-2 rounded border p-3" aria-live="polite"><h4 className="font-semibold">Saved-stage preflight</h4>
         {preflight ? (<>
           <p className="text-sm">{currentPreflight ? "Current result" : "Stale result"}; observed {new Date(preflight.value.observed_at ?? preflight.value.checked_at ?? "").toLocaleString()}; status {preflight.value.status}.</p>
@@ -1281,12 +1316,12 @@ function RepositorySetup({ address }: { address: string | null }) {
             <p className="text-sm">Gaps remain in the checks above. Complete each remedy, then repeat the check before activation.</p>
           )}
         </>) : (<p className="text-sm">No preflight result is saved for this stage. Run the access and label check to record one.</p>)}
-      </section><p>Confirmed values bound to team #{team.id} and scope #{scope.id}: provider {team.slots.find((slot) => slot.id === team.leader_slot_id)?.provider ?? "unknown"}; Leader {team.slots.find((slot) => slot.id === team.leader_slot_id)?.display_name ?? "unassigned"}; slots {team.slots.length}. A cached fallback is not current evidence. Make a separately reviewed edit to change these saved values.</p>
+      </section><p>Confirmed values bound to team #{team.id} and scope #{scope.id}: provider {team.slots.find((slot) => slot.id === team.leader_slot_id)?.provider ?? "unknown"}; {leaderText(team.slots.find((slot) => slot.id === team.leader_slot_id)?.display_name ?? "unassigned")}; slots {team.slots.length}. A cached fallback is not current evidence. Make a separately reviewed edit to change these saved values.</p>
       <CharterTemplateSources values={charterValues()} />
       <Link to={`/teams/${team.id}?tab=roster`} className="inline-block text-sm underline">Edit member charters in Teams</Link>
-      <section className="space-y-2 border-t pt-3"><h4 className="font-semibold">Separate worker launch</h4>{team.slots.filter((slot) => slot.id === team.leader_slot_id && slot.enabled).map((slot) => <label key={slot.id} className="flex gap-2 text-sm"><input type="checkbox" checked={includeLeader} onChange={(event) => { if (launchUncertain) return; setIncludeLeader(event.target.checked); setLaunchPlan(null); setLaunchReconciliationReady(false); setLaunchSlots((current) => event.target.checked ? [...new Set([...current, slot.id])] : current.filter((id) => id !== slot.id)); }} />Include Leader {slot.display_name} in this reviewed launch plan</label>)}{team.slots.filter((slot) => slot.enabled && slot.id !== team.leader_slot_id).map((slot) => <label key={slot.id} className="flex gap-2 text-sm"><input type="checkbox" checked={launchSlots.includes(slot.id)} onChange={(event) => { if (launchUncertain) return; setLaunchPlan(null); setLaunchReconciliationReady(false); setLaunchSlots((current) => event.target.checked ? [...new Set([...current, slot.id])] : current.filter((id) => id !== slot.id)); }} />{slot.display_name} ({slot.provider})</label>)}<Button disabled={busy || launchUncertain || launchSlots.length === 0} {...(launchAccess.aria)} onClick={() => void reviewLaunch()}>Review current launch plan</Button>{launchUncertain && <><p role="status">Launch outcome needs operator reconciliation. This flow will not repeat the launch request.</p><Button disabled={busy || !uncertainLaunch} {...(launchAccess.aria)} onClick={() => void reconcileLaunch()}>Reconcile current sessions</Button>{launchReconciliationReady && <Button disabled={busy} onClick={() => { setLaunchUncertain(false); setUncertainLaunch(null); setLaunchReconciliationReady(false); setLaunchPlan(null); setError("Current sessions were reconciled. Review a new launch plan before any further launch action."); }}>Confirm reconciled sessions</Button>}</>}{launchPlan && <div className="rounded border p-3"><p>Plan {launchPlan.can_launch ? "ready" : "blocked"}: spawn {launchPlan.spawn_count}, reuse {launchPlan.reuse_count}, blocked {launchPlan.blocked_count}.</p>{launchPlan.items.map((item) => <p key={item.slot_id}>{item.slot_name}: {item.action}{item.reasons.length ? ` (${item.reasons.join(", ")})` : ""}</p>)}<Button disabled={busy || launchUncertain || !launchPlan.can_launch} {...(launchAccess.aria)} onClick={() => void launchSelected()}>Launch reviewed slots</Button></div>}</section>
-      <section className="space-y-2 border-t pt-3"><h4 className="font-semibold">Separate activation</h4><p>Run a current ready access and label check before activation. Overlap detection is advisory. It is not an atomic cross-scope ownership guarantee.</p><Button disabled={busy} {...(adminAccess.aria)} onClick={() => void checkPrerequisites()}>Refresh access and label check</Button><Button disabled={busy || currentPreflight?.status !== "ready"} {...adminAccess.aria} onClick={() => void reviewActivation()}>Review current activation and overlap</Button>{activationSnapshot && <div className="space-y-2 rounded border p-3"><p>Scopes affected or overlapping: {activationScopes.map((item) => `team ${item.preset_id}/scope ${item.id} (${item.repo_owner}/${item.repo_name}, ${item.dispatch_label})`).join(", ") || "none"}.</p>
-      {activationReadiness.length > 0 && <div className="rounded border p-2" role="status"><p className="font-medium">Shared readiness blockers</p>{activationReadiness.map((item) => <p key={item} className="text-sm">{item}</p>)}</div>}
+      <section className="space-y-2 border-t pt-3"><h4 className="font-semibold">Step 1: Start the agents</h4><p className="text-sm">Opens a terminal for each agent you select, or uses the one that already runs. It switches nothing on.</p>{team.slots.filter((slot) => slot.id === team.leader_slot_id && slot.enabled).map((slot) => <label key={slot.id} className="flex gap-2 text-sm"><input type="checkbox" checked={includeLeader} onChange={(event) => { if (launchUncertain) return; setIncludeLeader(event.target.checked); setLaunchPlan(null); setLaunchReconciliationReady(false); setLaunchSlots((current) => event.target.checked ? [...new Set([...current, slot.id])] : current.filter((id) => id !== slot.id)); }} />Include {slot.display_name.trim().toLowerCase() === "leader" ? "the Leader" : `Leader ${slot.display_name}`} in this reviewed launch plan</label>)}{team.slots.filter((slot) => slot.enabled && slot.id !== team.leader_slot_id).map((slot) => <label key={slot.id} className="flex gap-2 text-sm"><input type="checkbox" checked={launchSlots.includes(slot.id)} onChange={(event) => { if (launchUncertain) return; setLaunchPlan(null); setLaunchReconciliationReady(false); setLaunchSlots((current) => event.target.checked ? [...new Set([...current, slot.id])] : current.filter((id) => id !== slot.id)); }} />{slot.display_name} ({slot.provider})</label>)}{team.slots.some((slot) => slot.provider === "codex-cli" && launchSlots.includes(slot.id)) && <p className="rounded border p-2 text-sm">{'At its first start, Codex asks in each terminal whether it may use the hooks of Synth City ("Hooks need review"). "Trust all and continue" trusts every new or changed hook, not only Synth City\'s. Select it only after you have checked the listed hooks with "Review hooks".'}</p>}<div className="flex flex-wrap gap-2"><Button disabled={busy || launchUncertain || launchSlots.length === 0} {...(launchAccess.aria)} onClick={() => void reviewLaunch()}>Review current launch plan</Button></div>{launchUncertain && <><p role="status">Launch outcome needs operator reconciliation. This flow will not repeat the launch request.</p><div className="flex flex-wrap gap-2"><Button disabled={busy || !uncertainLaunch} {...(launchAccess.aria)} onClick={() => void reconcileLaunch()}>Reconcile current sessions</Button>{launchReconciliationReady && <Button disabled={busy} onClick={() => { setLaunchUncertain(false); setUncertainLaunch(null); setLaunchReconciliationReady(false); setLaunchPlan(null); setError("Current sessions were reconciled. Review a new launch plan before any further launch action."); }}>Confirm reconciled sessions</Button>}</div></>}{launchPlan && <div className="space-y-2 rounded border p-3"><p>Plan {launchPlan.can_launch ? "ready" : "blocked"}: spawn {launchPlan.spawn_count}, reuse {launchPlan.reuse_count}, blocked {launchPlan.blocked_count}.</p>{launchPlan.items.map((item) => <p key={item.slot_id}>{item.slot_name}: {item.action}{item.reasons.length ? ` (${item.reasons.join(", ")})` : ""}</p>)}<Button disabled={busy || launchUncertain || !launchPlan.can_launch} {...(launchAccess.aria)} onClick={() => void launchSelected()}>Launch reviewed slots</Button></div>}</section>
+      <section className="space-y-2 border-t pt-3"><h4 className="font-semibold">Step 2: Switch on the factory</h4><p className="text-sm">Lets the team take work from this repository. Do step 1 first.</p><p className="text-sm">The review needs a current, ready check of access and labels. The check for other teams that use the same repository and label is a help, not a guarantee.</p><div className="flex flex-wrap gap-2"><Button disabled={busy} {...(adminAccess.aria)} onClick={() => void checkPrerequisites()}>Check access and labels</Button><Button disabled={busy || currentPreflight?.status !== "ready"} {...adminAccess.aria} onClick={() => void reviewActivation()}>Review before switching on</Button></div>{activationSnapshot && <div className="space-y-2 rounded border p-3"><p>Scopes affected or overlapping: {activationScopes.map((item) => `team ${item.preset_id}/scope ${item.id} (${item.repo_owner}/${item.repo_name}, ${item.dispatch_label})`).join(", ") || "none"}.</p>
+      {activationReadiness.length > 0 && <div className="rounded border p-2" role="status" aria-label="Shared readiness blockers"><p className="font-medium">Shared readiness blockers</p><ul className="space-y-1">{readinessEntries(activationReadiness, team).map((entry, index) => <li key={index} className="text-sm">{entry.text} <span className="text-xs text-muted-foreground">{entry.codes}</span></li>)}</ul></div>}
       {currentAdvisories && <InstallationReadinessPanel
         key={currentAdvisories.sequence}
         advisories={currentAdvisories.advisories}
@@ -1296,7 +1331,7 @@ function RepositorySetup({ address }: { address: string | null }) {
       />}
       {scopeOverlaps.length > 0 && <div className="space-y-1"><p className="font-medium">Scope activation overlaps</p>{scopeOverlaps.map((overlap) => <label key={overlap.key} className="flex gap-2 text-sm"><input type="checkbox" checked={scopeOverlapAcks.includes(overlap.key)} onChange={(e) => setScopeOverlapAcks((current) => e.target.checked ? [...current, overlap.key] : current.filter((key) => key !== overlap.key))} /><span>{overlap.active ? "Active collision" : "Prospective overlap"}: {overlapDescription(overlap)}. {overlapWarning}.</span></label>)}</div>}
       {teamOverlaps.length > 0 && <div className="space-y-1"><p className="font-medium">Team activation overlaps</p>{teamOverlaps.map((overlap) => <label key={overlap.key} className="flex gap-2 text-sm"><input type="checkbox" checked={teamOverlapAcks.includes(overlap.key)} onChange={(e) => setTeamOverlapAcks((current) => e.target.checked ? [...current, overlap.key] : current.filter((key) => key !== overlap.key))} /><span>{overlap.active ? "Active collision" : "Prospective overlap"}: {overlapDescription(overlap)}. {overlapWarning}.</span></label>)}</div>}
-      {!team.autonomy_enabled && <><label className="flex gap-2 text-sm"><input type="checkbox" checked={teamActivationAck} onChange={(e) => setTeamActivationAck(e.target.checked)} />Enable team automation. This also resumes each listed enabled sibling scope.</label><Button disabled={busy || !teamActivationAck || teamOverlaps.some((item) => !teamOverlapAcks.includes(item.key)) || activationReadiness.length > 0} {...(adminAccess.aria ?? launchAccess.aria)} onClick={() => void activateTeam()}>Enable team automation</Button></>}<Button disabled={busy || !team.autonomy_enabled || scopeOverlaps.some((item) => !scopeOverlapAcks.includes(item.key)) || activationReadiness.length > 0} {...(adminAccess.aria ?? launchAccess.aria)} onClick={() => void activateScope()}>Enable this scope</Button></div>}</section>
+      {!team.autonomy_enabled && <label className="flex gap-2 text-sm"><input type="checkbox" checked={teamActivationAck} onChange={(e) => setTeamActivationAck(e.target.checked)} />Enable team automation. This also resumes each listed enabled sibling scope.</label>}<div className="flex flex-wrap gap-2">{!team.autonomy_enabled && <Button disabled={busy || !teamActivationAck || teamOverlaps.some((item) => !teamOverlapAcks.includes(item.key)) || activationReadiness.length > 0} {...(adminAccess.aria ?? launchAccess.aria)} onClick={() => void activateTeam()}>Switch on the team</Button>}<Button disabled={busy || !team.autonomy_enabled || scopeOverlaps.some((item) => !scopeOverlapAcks.includes(item.key)) || activationReadiness.length > 0} {...(adminAccess.aria ?? launchAccess.aria)} onClick={() => void activateScope()}>Switch on this repository</Button></div></div>}</section>
     </div>}
     {step > 0 && step < 5 && <Button variant="outline" onClick={() => setStep((value) => Math.max(0, value - 1))}>Back</Button>}
     <OperatorTokenDialog

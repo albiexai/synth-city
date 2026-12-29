@@ -403,13 +403,13 @@ describe("guided repository setup", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
 
     await screen.findByText(/Saved configuration/);
-    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
 
     await screen.findByText(/The current authenticated Leader binding is not confirmed/);
     expect(screen.getByText(/A distinct eligible owner binding is required/)).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText(/Enable team automation/));
-    expect(screen.getByRole("button", { name: "Enable team automation" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Enable this scope" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Switch on the team" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Switch on this repository" })).toBeDisabled();
   });
 
   const connectedRoster = {
@@ -648,12 +648,12 @@ describe("guided repository setup", () => {
       const app = <MemoryRouter><RepositorySetupPage /></MemoryRouter>;
       const view = render(app);
       await runDraftToSavedSetupWithExistingTeam(12);
-      fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+      fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
       await waitFor(() => expect(mocks.apiClient).toHaveBeenCalledWith(
         "agent-teams/github-scopes/55/activation-readiness",
         expect.objectContaining({ headers: { "X-Synth-City-User-Session": "synthetic-readiness-admin" } }),
       ));
-      await waitFor(() => expect(screen.getByRole("button", { name: "Enable this scope" })).toBeEnabled());
+      await waitFor(() => expect(screen.getByRole("button", { name: "Switch on this repository" })).toBeEnabled());
       if (variant === "member Director") {
         expect(screen.queryByText("Backup is overdue")).not.toBeInTheDocument();
         return;
@@ -678,7 +678,7 @@ describe("guided repository setup", () => {
         { method: "POST", headers: { "X-Synth-City-User-Session": "synthetic-readiness-admin" }, body: JSON.stringify({ reason: "An operator reason" }) },
       );
       if (variant === "new observation") {
-        fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+        fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
         expect(await screen.findByText("Backup needs another check")).toBeVisible();
       } else if (variant === "changed credential") {
         setUserSession("another-synthetic-readiness-admin");
@@ -718,7 +718,7 @@ describe("guided repository setup", () => {
       render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
       await runDraftToSavedSetupWithExistingTeam(12);
 
-      const review = screen.getByRole("button", { name: "Review current activation and overlap" });
+      const review = screen.getByRole("button", { name: "Review before switching on" });
       fireEvent.click(review);
       fireEvent.click(await screen.findByRole("button", { name: "Acknowledge Backup is overdue" }));
       expect(screen.getByRole("form", { name: "Acknowledge Backup is overdue" })).toBeVisible();
@@ -765,14 +765,14 @@ describe("guided repository setup", () => {
     render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
     await runDraftToSavedSetup();
 
-    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
     await screen.findByText(/Team activation overlaps/);
     expect(screen.getByText(/Prospective overlap/)).toBeInTheDocument();
     expect(screen.getByText(/This can dispatch the same issue more than once/)).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText(/Enable team automation/));
-    expect(screen.getByRole("button", { name: "Enable team automation" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Switch on the team" })).toBeDisabled();
     fireEvent.click(screen.getByRole("checkbox", { name: /Prospective overlap/ }));
-    expect(screen.getByRole("button", { name: "Enable team automation" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Switch on the team" })).toBeEnabled();
     expect(mocks.updateAgentTeamPreset).not.toHaveBeenCalled();
   });
 
@@ -799,17 +799,17 @@ describe("guided repository setup", () => {
     render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
     await runDraftToSavedSetup();
 
-    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
-    await screen.findByRole("button", { name: "Enable this scope" });
-    expect(screen.getByRole("button", { name: "Enable this scope" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
+    await screen.findByRole("button", { name: "Switch on this repository" });
+    expect(screen.getByRole("button", { name: "Switch on this repository" })).toBeEnabled();
 
     // A conflicting external scope appears between review and activation.
     scopes = [ownScope, scopeFixture(77, 20, true, "synthetic-product", "albiex-synth-city-ready")];
-    fireEvent.click(screen.getByRole("button", { name: "Enable this scope" }));
+    fireEvent.click(screen.getByRole("button", { name: "Switch on this repository" }));
 
     await screen.findByText(/changed after the checks/);
     expect(screen.getByText(/Prospective overlap/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Enable this scope" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Switch on this repository" })).toBeDisabled();
     expect(mocks.updateTeamGithubScope).not.toHaveBeenCalled();
   });
 
@@ -958,7 +958,7 @@ describe("guided repository setup", () => {
     // recovery used fresh reads that still observe both existing scopes.
     const scopeReads = mocks.fetchTeamGithubScopes.mock.calls.length;
     expect(scopeReads).toBeGreaterThanOrEqual(3);
-    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
     await screen.findByText(/Scopes affected or overlapping:/);
     // The affected list is scope-only: the new scope, with no resumed siblings
     // on the already-active team.
@@ -1089,8 +1089,8 @@ describe("guided repository setup", () => {
     mocks.updateTeamGithubScope.mockResolvedValue({ ...ownScope, enabled: true });
     render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
     await runDraftToSavedSetup();
-    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
-    await screen.findByRole("button", { name: "Enable this scope" });
+    fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
+    await screen.findByRole("button", { name: "Switch on this repository" });
   }
   const sessionHeaders = { "X-Synth-City-User-Session": "sess-1" };
   /** The page's own protected POSTs (the preflight checks) carried the session alone. */
@@ -1104,7 +1104,7 @@ describe("guided repository setup", () => {
       await runActivationWithSession(false);
       mocks.apiClient.mockClear();
       fireEvent.click(screen.getByLabelText(/Enable team automation\. This also/));
-      fireEvent.click(screen.getByRole("button", { name: "Enable team automation" }));
+      fireEvent.click(screen.getByRole("button", { name: "Switch on the team" }));
       await waitFor(() => expect(mocks.updateAgentTeamPreset).toHaveBeenCalled());
       expect(mocks.updateAgentTeamPreset.mock.calls.at(-1)![2]).toEqual({ kind: "session", token: "sess-1" });
       expect(preflightPosts().length).toBeGreaterThan(0);
@@ -1120,7 +1120,7 @@ describe("guided repository setup", () => {
     try {
       await runActivationWithSession(true);
       mocks.apiClient.mockClear();
-      fireEvent.click(screen.getByRole("button", { name: "Enable this scope" }));
+      fireEvent.click(screen.getByRole("button", { name: "Switch on this repository" }));
       await waitFor(() => expect(mocks.updateTeamGithubScope).toHaveBeenCalled());
       expect(mocks.updateTeamGithubScope.mock.calls.at(-1)![2]).toEqual({ kind: "session", token: "sess-1" });
       expect(preflightPosts().length).toBeGreaterThan(0);
@@ -1248,11 +1248,11 @@ describe("guided repository setup", () => {
     render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
     await runDraftToSavedSetupWithExistingTeam(12);
 
-    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
     await screen.findByText(/The configuration check is incomplete/);
     // Observed collisions are still shown while readiness is blocked.
     expect(screen.getByText(/Prospective overlap/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Enable this scope" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Switch on this repository" })).toBeDisabled();
   });
 
   // invariant
@@ -1273,13 +1273,13 @@ describe("guided repository setup", () => {
     mocks.updateTeamGithubScope.mockResolvedValue({ ...ownScope, enabled: true });
     render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
     await runDraftToSavedSetupWithExistingTeam(12);
-    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
-    await screen.findByRole("button", { name: "Enable this scope" });
+    fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
+    await screen.findByRole("button", { name: "Switch on this repository" });
 
     // A complete-to-incomplete final read must block the write even when the
     // truncated snapshot matches the reviewed set.
     incomplete = true;
-    fireEvent.click(screen.getByRole("button", { name: "Enable this scope" }));
+    fireEvent.click(screen.getByRole("button", { name: "Switch on this repository" }));
     await screen.findByText(/The final configuration check is incomplete/);
     expect(mocks.updateTeamGithubScope).not.toHaveBeenCalled();
   });
@@ -1391,10 +1391,10 @@ describe("guided repository setup", () => {
     mocks.planAgentTeamLaunch.mockResolvedValue(readyPlan);
     render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
     await runDraftToSavedSetupWithExistingTeam(12);
-    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
     await waitFor(() => expect(readinessResolvers).toHaveLength(1));
     readinessResolvers[0]({ status: "ready", observed_at: "2026-10-05T00:00:00Z", blockers: [] });
-    const enableScope = await screen.findByRole("button", { name: "Enable this scope" });
+    const enableScope = await screen.findByRole("button", { name: "Switch on this repository" });
     await waitFor(() => expect(enableScope).toBeEnabled());
 
     fireEvent.click(enableScope);
@@ -1916,9 +1916,9 @@ describe("guided repository setup", () => {
     render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
     await runDraftToSavedSetupWithExistingTeam(12);
 
-    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
-    await screen.findByRole("button", { name: "Enable this scope" });
-    fireEvent.click(screen.getByRole("button", { name: "Enable this scope" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
+    await screen.findByRole("button", { name: "Switch on this repository" });
+    fireEvent.click(screen.getByRole("button", { name: "Switch on this repository" }));
 
     await waitFor(() => expect(mocks.updateTeamGithubScope).toHaveBeenCalledTimes(1));
     expect(mocks.updateTeamGithubScope.mock.calls[0][0]).toBe(55);
@@ -1943,15 +1943,15 @@ describe("guided repository setup", () => {
     render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
     await runDraftToSavedSetupWithExistingTeam(12);
 
-    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
     await screen.findByText(/Scopes affected or overlapping:/);
     // V28: every already-enabled sibling that team activation resumes is listed.
     expect(screen.getByText(/team 12\/scope 56/)).toBeInTheDocument();
     expect(screen.getByText(/team 12\/scope 57/)).toBeInTheDocument();
     // The team-wide effect needs its own acknowledgement before activation.
-    expect(screen.getByRole("button", { name: "Enable team automation" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Switch on the team" })).toBeDisabled();
     fireEvent.click(screen.getByLabelText(/Enable team automation/));
-    expect(screen.getByRole("button", { name: "Enable team automation" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Switch on the team" })).toBeEnabled();
     expect(mocks.updateAgentTeamPreset).not.toHaveBeenCalled();
   });
 
@@ -1974,16 +1974,16 @@ describe("guided repository setup", () => {
     render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
     await runDraftToSavedSetupWithExistingTeam(12);
 
-    fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
     const boxes = await screen.findAllByRole("checkbox", { name: /Prospective overlap/ });
     expect(boxes).toHaveLength(2);
     fireEvent.click(screen.getByLabelText(/Enable team automation/));
-    expect(screen.getByRole("button", { name: "Enable team automation" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Switch on the team" })).toBeDisabled();
     // V36: every overlap.key needs its own acknowledgement.
     fireEvent.click(boxes[0]);
-    expect(screen.getByRole("button", { name: "Enable team automation" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Switch on the team" })).toBeDisabled();
     fireEvent.click(boxes[1]);
-    expect(screen.getByRole("button", { name: "Enable team automation" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Switch on the team" })).toBeEnabled();
     expect(mocks.updateAgentTeamPreset).not.toHaveBeenCalled();
   });
 
@@ -2629,10 +2629,10 @@ describe("guided repository setup", () => {
     }
     async function reviewCurrentActivation() {
       await screen.findByRole("heading", { name: "Saved configuration" });
-      fireEvent.click(screen.getByRole("button", { name: "Refresh access and label check" }));
+      fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
       await screen.findByText(/Current result/);
-      fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
-      return screen.findByRole("button", { name: "Enable this scope" });
+      fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
+      return screen.findByRole("button", { name: "Switch on this repository" });
     }
 
     it.each([
@@ -2695,7 +2695,7 @@ describe("guided repository setup", () => {
         open(address);
         await screen.findByRole("heading", { name: "Saved configuration" });
         expect(screen.getAllByText("Only an admin or a team director can do this.").length).toBeGreaterThan(0);
-        fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+        fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
         expect(mocks.fetchConfigurationObservation).not.toHaveBeenCalled();
         expectNoWrite();
       } finally {
@@ -2712,6 +2712,111 @@ describe("guided repository setup", () => {
 
       expect(await screen.findByRole("alert")).toHaveTextContent(/saved scope changed/i);
       expectNoWrite();
+    });
+  });
+
+  describe("the saved step says what to do (#3506)", () => {
+    const address = "/repositories/new?scope_id=55";
+    const savedScope = () => scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
+    async function openSaved(team: ReturnType<typeof teamFixture>, readiness: Record<string, unknown> = { status: "ready", blockers: [] }) {
+      mockReadyPreflightAndRoster();
+      mocks.apiClient.mockImplementation((endpoint: string) => {
+        if (endpoint.startsWith("factory/setup-preflight")) return Promise.resolve({ status: "ready", observed_at: "2026-10-05T00:00:00Z", checks: {} });
+        return Promise.resolve({ observed_at: "2026-10-05T00:00:00Z", ...readiness });
+      });
+      mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [team] });
+      mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [savedScope()] });
+      render(<MemoryRouter initialEntries={[address]}><RepositorySetupPage /></MemoryRouter>);
+      await screen.findByRole("heading", { name: "Saved configuration" });
+    }
+    async function review() {
+      fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
+      await screen.findByText(/Current result/);
+      fireEvent.click(screen.getByRole("button", { name: "Review before switching on" }));
+      await screen.findByRole("button", { name: "Switch on this repository" });
+    }
+    const blocker = (code: string, message: string, extra: Record<string, unknown> = {}) => ({ code, message, ...extra });
+    const unbound = (...names: string[]) => blocker("provider_mail_not_ready", "Sessions are required.", { slot_names: names });
+    const listed = () => within(screen.getByRole("status", { name: "Shared readiness blockers" })).getAllByRole("listitem")
+      .map((item) => item.textContent);
+
+    it.each([
+      ["no agent was started", [
+        blocker("leader_binding_missing", "Leader is not confirmed."),
+        blocker("owner_binding_missing", "An owner is required."),
+        unbound("Leader", "Worker A"),
+      ], ["Start the agents first (step 1): Leader, Worker A. leader_binding_missing, owner_binding_missing, provider_mail_not_ready"]],
+      ["the Leader has another problem and a worker was not started", [
+        blocker("leader_binding_stale", "Leader is not confirmed."),
+        blocker("owner_binding_missing", "An owner is required."),
+        unbound("Leader", "Worker A"),
+      ], [
+        "Start the agents first (step 1): Worker A. owner_binding_missing, provider_mail_not_ready",
+        "Leader is not confirmed. leader_binding_stale",
+      ]],
+      ["the Leader is missing, changed during the check, and a worker was not started", [
+        blocker("leader_binding_missing", "Leader is not confirmed."),
+        blocker("owner_binding_missing", "An owner is required."),
+        unbound("Leader", "Worker A"),
+        blocker("binding_changed_during_observation", "The binding changed.", { slot_ids: [101] }),
+      ], [
+        "Start the agents first (step 1): Worker A. owner_binding_missing, provider_mail_not_ready",
+        "Leader is not confirmed. leader_binding_missing",
+        "The binding changed. binding_changed_during_observation",
+      ]],
+      ["every unconnected agent has another problem", [
+        blocker("owner_binding_stale", "An owner session is not current.", { slot_ids: [102] }),
+        blocker("owner_binding_missing", "An owner is required."),
+        unbound("Worker A"),
+      ], [
+        "An owner session is not current. owner_binding_stale",
+        "An owner is required. owner_binding_missing",
+        "Sessions are required. provider_mail_not_ready",
+      ]],
+    ])("says what solves the blockers when %s", async (_case, blockers, expected) => {
+      await openSaved(teamFixture(true), { status: "blocked", blockers });
+      await review();
+      expect(listed()).toEqual(expected);
+      expect(screen.getByRole("button", { name: "Switch on this repository" })).toBeDisabled();
+    });
+
+    it("sends an installation check without a result to Check now", async () => {
+      const entry = (code: string, summary: string, checked_at: string | null) => ({ code, state: "unknown", summary, checked_at });
+      await openSaved(teamFixture(true), {
+        status: "ready", blockers: [], cache_state: "fresh", warnings: [],
+        would_block: [entry("github.ci_on_base", "No check result is available", null),
+          entry("scope.ready_label", "Ready label is unknown", "2026-10-05T00:00:00Z")],
+      });
+      await review();
+      const region = screen.getByRole("region", { name: "Unknown checks" });
+      const [without, checked] = within(region).getAllByRole("listitem");
+      expect(within(without).getByRole("link", { name: "Open Installation and select Check now" })).toHaveAttribute("href", "/installation");
+      expect(within(checked).queryByRole("link")).not.toBeInTheDocument();
+    });
+
+    it("warns about the Codex hook question only while a Codex agent is selected", async () => {
+      const team = teamFixture(true);
+      team.slots[0].provider = "claude-code";
+      await openSaved(team);
+      const note = () => screen.queryByText(/Hooks need review/);
+      expect(note()).not.toBeInTheDocument();
+      fireEvent.click(screen.getByLabelText(/Include the Leader/));
+      expect(note()).not.toBeInTheDocument();
+      fireEvent.click(screen.getByLabelText("Worker A (codex-cli)"));
+      expect(note()).toHaveTextContent(/"Trust all and continue" trusts every new or changed hook/);
+      fireEvent.click(screen.getByLabelText("Worker A (codex-cli)"));
+      expect(note()).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ["Leader", "Include the Leader in this reviewed launch plan"],
+      ["Ada", "Include Leader Ada in this reviewed launch plan"],
+    ])("names the Leader %s without repeating the word", async (name, label) => {
+      const team = teamFixture(true);
+      team.slots[0].display_name = name;
+      await openSaved(team);
+      expect(screen.getByLabelText(label)).toBeInTheDocument();
+      expect(screen.queryByText(/Leader Leader/)).not.toBeInTheDocument();
     });
   });
 });
