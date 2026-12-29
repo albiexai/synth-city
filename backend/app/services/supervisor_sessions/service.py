@@ -47,7 +47,7 @@ from app.utils.peer_process import read_proc_stat
 from .charter import CHAT_REVISION, charter
 from .private_folders import claude_project_folder
 from .store import ENDED_WITHOUT_STOP, active_for_actor, ended_without_stop
-from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX, supervisor_tmux_command
+from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX, supervisor_tmux_command, supervisor_tmux_problem
 
 logger = logging.getLogger(__name__)
 _PENDING_REMOVALS = "supervisor_sessions.pending_removals"
@@ -490,8 +490,11 @@ async def launch(
 
     session_id, name = record.id, record.tmux_session
     spawned = None
-    step = "checkout"
+    step = "terminal"
     try:
+        if (problem := await asyncio.to_thread(supervisor_tmux_problem)) is not None:
+            raise SupervisorSessionError(problem)
+        step = "checkout"
         scope_identity = _scope_identity(scope)
         checkout = await github_workspace_service.prepare_supervisor_checkout(
             scope, record.actor_id, actor_display_name=display_name,

@@ -35,7 +35,7 @@ from app.services.installation.settings_view import settings_report
 from app.services.principal import Principal
 from app.services.providers import get_provider
 from app.services.providers.launch_contract import PROVIDER_REASONING_EFFORTS
-from app.services.supervisor_sessions import service
+from app.services.supervisor_sessions import service, tmux
 from app.services.supervisor_sessions.charter import charter
 from app.services.user_sessions import create_session
 from tests.users.test_user_sessions import signin_config as signin_config
@@ -84,6 +84,7 @@ async def env(tmp_path, monkeypatch, signin_config):
     install_mail = AsyncMock()
     monkeypatch.setattr(service, "uses_agent_config", lambda provider: False)
     monkeypatch.setattr(service, "ensure_supervisor_mail", install_mail)
+    monkeypatch.setattr(service, "supervisor_tmux_problem", lambda: None)
     mail_check = Mock(return_value=SimpleNamespace(returncode=10))
     monkeypatch.setattr(service, "subprocess", SimpleNamespace(run=mail_check, SubprocessError=subprocess.SubprocessError))
     monkeypatch.setattr(service.github_workspace_service, "prepare_supervisor_checkout", checkout)
@@ -131,6 +132,37 @@ async def test_launch_prepares_mail_before_starting_the_supervisor(env, provider
     env.install_mail.assert_awaited_once_with(provider)
     [(_, _, spawn_options)] = env.spawner.calls
     assert set(spawn_options["extra_env"]) == {"SYNTH_CITY_SUPERVISOR_SESSION_ID"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer,problem", [
+    ("absent", None), ("present", None), ("usage", "supervisor_tmux_wrapper_missing"), ("", "supervisor_tmux_unavailable"),
+])
+async def test_launch_asks_the_wrapper_after_the_authority_and_before_the_checkout(env, monkeypatch, answer, problem):
+    calls = []
+
+    def run(argv, **options):
+        calls.append(argv)
+        usage = answer == "usage"
+        return subprocess.CompletedProcess(argv, int(usage), "" if usage else answer, "usage: tmux [-2]\n" if usage else "")
+
+    monkeypatch.setattr(service, "supervisor_tmux_problem", tmux.supervisor_tmux_problem)
+    monkeypatch.setattr(tmux, "subprocess", SimpleNamespace(run=run, SubprocessError=subprocess.SubprocessError))
+    with pytest.raises(service.SupervisorSessionError, match="^not_team_director$"):
+        await _launch(env, principal=Principal(3, "member", "session", "api"))
+    assert calls == []
+    if problem is None:
+        assert (await _launch(env)).state == "running"
+    else:
+        with pytest.raises(service.SupervisorSessionError) as caught:
+            await _launch(env)
+        assert (caught.value.code, caught.value.failure_code) == (problem, None)
+        async with env.sessions() as db:
+            assert (await db.scalar(select(SupervisorSession))).state == "failed"
+        env.checkout.assert_not_awaited()
+        env.install_mail.assert_not_awaited()
+        assert not env.spawner.calls
+    assert calls == [["tmux", "--supervisor-server", "--probe-socket-state"]]
 
 
 @pytest.mark.asyncio

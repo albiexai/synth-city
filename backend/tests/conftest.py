@@ -110,7 +110,7 @@ def real_startup(monkeypatch):
 def isolated_supervisor_stream_layout(monkeypatch, request):
     """Keep the Supervisor cleanup and hub away from the installation layout."""
     from app.services.installation import layout as installation_layout
-    from app.services.supervisor_sessions import pane_hub, reconcile
+    from app.services.supervisor_sessions import pane_hub, reconcile, tmux
 
     @cache
     def load_test_layout():
@@ -132,6 +132,9 @@ def isolated_supervisor_stream_layout(monkeypatch, request):
 
     monkeypatch.setattr(reconcile, "load_layout", load_test_layout)
     monkeypatch.setattr(pane_hub, "load_layout", load_test_layout)
+    # The command of a Dedicated installation. test_quick_start_tmux.py tests the other one.
+    monkeypatch.setattr(tmux, "load_layout", lambda: installation_layout.LayoutResult(
+        SimpleNamespace(mode="dedicated"), "file", None, []))
     return load_test_layout
 
 
