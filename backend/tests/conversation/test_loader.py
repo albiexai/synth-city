@@ -22,13 +22,14 @@ from tests.conversation.test_intake import edit, message, take
 pytestmark = [pytest.mark.asyncio, pytest.mark.parametrize("layout", ["quick_start"], indirect=True)]
 
 SECRET = "synthetic-secret"
+FILES = {"image": PNG, "pdf": b"%PDF-1.7\nsynthetic", "text": b"A synthetic report"}
 READY = ("waiting", None, ["ready"])
 
 
 class Channel:
-    """It gives every image, except where ``answers`` has something for the next load. Bytes are another file.
+    """It gives every image, except where ``answers`` has something for the next load.
 
-    ``during`` is a step in it.
+    A pair is the kind that the channel says and the bytes. ``during`` is a step in it.
     """
 
     def __init__(self, world):
@@ -49,10 +50,10 @@ class Channel:
             if step := self.during.get(file_id):
                 await step()
             answer = self.answers.pop(0) if self.answers else None
-            if isinstance(answer, bytes):
-                return await write(pieces(answer, 4096))
+            if isinstance(answer, tuple):
+                return await write(pieces(answer[1], 4096), answer[0])
             if answer in (None, "after the file"):
-                await write(pieces(PNG, 4096))
+                await write(pieces(PNG, 4096), "image")
             if answer == "after the file":
                 raise RuntimeError(SECRET)
             if isinstance(answer, Exception):
@@ -158,6 +159,17 @@ async def test_images_become_ready_in_order_and_only_when_switched_on(world, mon
     for row in rows:
         with await images.open_image(world.folder, row) as file:
             assert file.read() == PNG
+
+
+async def test_each_kind_is_stored_with_its_own_type(world):
+    await world.write(count=3)
+    world.channel.answers = list(FILES.items())
+    await world.run()
+    assert await world.state() == ("waiting", None, ["ready"] * 3)
+    async with world.sessions() as db:
+        rows = (await db.scalars(select(ConversationImage).order_by(ConversationImage.position))).all()
+    assert [(row.mime_type, row.file_name.partition("-")[2]) for row in rows] == [
+        ("image/png", "1.png"), ("application/pdf", "2.pdf"), ("text/plain", "3.txt")]
 
 
 @pytest.mark.parametrize("answer", [None, Refused("file_refused"), images.ImageRefused("file_wrong_type")],
@@ -279,14 +291,16 @@ async def test_the_limit_includes_the_disk(world, monkeypatch):
 
 @pytest.mark.parametrize("answer, reason, notice", [
     (Refused("file_refused"), "file_not_loaded", "A file of your message could not be loaded"),
-    (images.ImageRefused("file_wrong_type"), "file_not_loaded", "A file of your message could not be loaded"),
-    (b"%PDF-1.7\nsynthetic", "file_not_loaded", "A file of your message could not be loaded"),
-    (b"A synthetic report", "file_not_loaded", "A file of your message could not be loaded"),
+    *[((kind, content), "file_wrong_type", "This file is not what its type says.")
+      for kind in FILES for other, content in FILES.items() if other != kind],
+    (("text", "año".encode("latin-1")), "file_not_utf8", "This text file is not in UTF-8. Save it as UTF-8"),
+    (("text", b"\x1b[31mred"), "file_unsafe_characters", "This text file has control or hidden characters, so it was "),
     (images.ImageRefused("file_too_large"), "file_too_large", "A file of your message is too large"),
     (Refused("missing_scope"), "file_permission_missing", "The Slack app may not read files"),
     (RuntimeError(SECRET), "file_not_loaded", "A file of your message could not be loaded"),
     ("after the file", "file_not_loaded", "A file of your message could not be loaded"),
-], ids=["refused", "wrong type", "a PDF", "a text", "too large", "permission", "error", "error after the file"])
+], ids=["refused", *[f"{other} as {kind}" for kind in FILES for other in FILES if other != kind], "no UTF-8", "unsafe",
+        "too large", "permission", "error", "error after the file"])
 async def test_one_refused_image_ends_the_message(world, caplog, answer, reason, notice):
     """The message after it goes on. Nothing of the error is in a log."""
     caplog.set_level(logging.DEBUG)

@@ -16,6 +16,7 @@ from app.models.database import (
     ConversationConfirmation, ConversationImage, ConversationLink, ConversationMessage, SupervisorSession,
 )
 from app.services.conversation import channels, images, intake, states, worker
+from app.services.conversation.header import Attached
 from app.services.supervisor_sessions.chat_screen import box_holds
 from app.services.supervisor_sessions.pane_tmux import clean_chat_text
 from tests.conversation.conftest import ACTOR, NOW as LINKED, link
@@ -33,6 +34,7 @@ pytestmark = pytest.mark.asyncio
 LOST = ("failed", "file_not_loaded",
         "A file of your message could not be loaded, so nothing of the message was delivered")
 DELIVERED = ("delivered", None)
+ALL = frozenset({"image", "pdf", "text"})
 ABANDONED = ("may_not_have_arrived", None, MAYBE)
 
 
@@ -42,6 +44,8 @@ def showing(provider: str, text: str) -> str:
     top, bottom = rules(lines)
     if provider == "claude-code":
         shown = [re.sub(r"\+\d+ lines", f"+{text.count(chr(10))} lines", line) for line in lines[top + 1:bottom]]
+    elif len(text) > 1000:
+        shown = [f"› [Pasted Content {len(text)} chars]"]
     else:
         glyph = lines[top + 1][:lines[top + 1].index("[Synth City chat]")]
         first, *rest = text.split("\n")
@@ -78,12 +82,13 @@ async def attach(desk, number, count=2, body=WORDS, kind="file"):
              "created_at": SENT} for each in range(1, count + 1)])
 
 
-async def load(desk, folder, number=1, most=5) -> list[str]:
+async def load(desk, folder, number=1, most=5, contents=(PNG,) * 5) -> list[str]:
     """What the loader does. The paths of the files."""
     async with desk.sessions.begin() as db:
         rows = (await db.scalars(select(ConversationImage).filter_by(message_id=number, state="waiting").order_by(
             ConversationImage.position).limit(most))).all()
-        stored = [await images.write_image(folder, pieces(PNG, 4096), position=row.position) for row in rows]
+        stored = [await images.write_image(folder, pieces(content, 4096), position=row.position, allowed=ALL)
+                  for row, content in zip(rows, contents)]
         for row, each in zip(rows, stored):
             assert await images.mark_ready(db, row.id, each)
     return [str(folder.path / each.file_name) for each in stored]
@@ -354,14 +359,28 @@ async def test_images_are_on_and_a_delivered_one_stays_seven_days(desk, folder):
         assert sum(map(os.path.exists, paths)) == left
 
 
+async def test_files_and_images_reach_the_supervisor_in_order(desk, folder):
+    """With their sizes, as the loader stored them."""
+    await desk.receive("K7M2Q2")
+    await attach(desk, 1, 3)
+    paths = await load(desk, folder, contents=(b"%PDF-1.7\nsynthetic", PNG, b"a;b\n" * 1000))
+    await desk.tick()
+    assert await desk.end(1) == DELIVERED
+    assert "\n".join([f"File 1 (1 KB): {paths[0]}", f"Image 2 (1 KB): {paths[1]}", f"File 3 (4 KB): {paths[2]}",
+                      "The owner's words:", WORDS]) in desk.blocks[0]
+    assert "The owner attached 3 files. " in desk.blocks[0]
+
+
 @BOTH
 @pytest.mark.parametrize("count", [1, 5])
 @pytest.mark.parametrize("words", [WORDS, ""], ids=["words", "no words"])
-async def test_both_harnesses_show_the_block_in_a_known_form(provider, count, words):
+@pytest.mark.parametrize("pictures", [5, 1, 0], ids=["images", "mixed", "files"])
+async def test_both_harnesses_show_the_block_in_a_known_form(provider, count, words, pictures):
     """It is composed from a captured screen. That a real harness takes such a block was measured for the design."""
     paths = [f"/srv/factory/chat-images-0123456789abcdef/{each:032x}-{each}.png" for each in range(1, count + 1)]
     message = ConversationMessage(reference="K7M2QX", channel="slack", sent_at=SENT, body=words)
-    block = worker.render(message, note=None, images=paths, now=NOW)
+    files = [Attached(path, 9, number < pictures) for number, path in enumerate(paths)]
+    block = worker.render(message, note=None, files=files, now=NOW)
     text = clean_chat_text(block)
     assert box_holds(provider, showing(provider, text), text, line_was_empty=True)
     assert not box_holds(provider, showing(provider, text), HELLO, line_was_empty=True)
