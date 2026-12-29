@@ -7,8 +7,6 @@ import subprocess
 import sys
 from typing import TYPE_CHECKING
 
-from app.config import Settings
-
 if TYPE_CHECKING:
     from app.services.installation.layout import LayoutResult
 
@@ -34,6 +32,8 @@ def supervisor_tmux_command(found: "LayoutResult | None" = None) -> tuple[str, .
     # be read may be a Dedicated one.
     if errors or layout.mode != "quick_start":
         return _WRAPPED
+    from app.config import Settings  # not at the top: the upgrade check must also run with a damaged .env
+
     # #3547: a quick start has a server of its own. Its panes do not get the controller's settings.
     settings = ",".join(sorted(name for name in os.environ if name.lower() in Settings.model_fields))
     return (sys.executable, "-I", str(_OWN_SERVER), str(layout.supervisor_tmux_socket), settings)
