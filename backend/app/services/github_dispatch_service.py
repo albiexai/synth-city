@@ -37,7 +37,7 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.models.schemas import AgentTeamLaunchRequest
-from app.models.schemas import MailMessageCreate
+from app.models.schemas import MailMessageCreate, _normalize_verifier_role
 from app.services.agent_mail_service import MailDeliveryIntegrityError, agent_mail_service
 from app.services.continuation_phase_guidance import PHASE_GUIDANCE
 from app.services.agent_team_service import LAUNCH_OUTCOME_UNKNOWN, agent_team_service
@@ -306,7 +306,7 @@ def builders_for(
     has_leader = any(slot.id == leader_slot_id and slot.enabled for slot in slots)
     unlabelled = has_leader and not any(slot.area_labels or slot.expertise for slot in enabled)
     if unlabelled:
-        enabled = [slot for slot in enabled if (slot.role or "").strip(_ROLE_TRIM).lower() not in reviewers]
+        enabled = [slot for slot in enabled if _normalize_verifier_role(slot.role or "") not in reviewers]
     eligible = [slot for slot in enabled if tier_allows_difficulty(slot.capability_tier, difficulty)]
     if unlabelled:
         return enabled, eligible, eligible

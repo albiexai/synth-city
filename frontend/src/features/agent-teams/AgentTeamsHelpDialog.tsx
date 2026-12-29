@@ -36,7 +36,7 @@ function HelpSection({
 export function AgentTeamsHelpDialog({ open, onOpenChange }: AgentTeamsHelpDialogProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className={MODAL_SIZES.MD}>
+      <DialogContent className={`${MODAL_SIZES.MD} overflow-y-auto`}>
         <DialogHeader>
           <DialogTitle>Teams guide</DialogTitle>
         </DialogHeader>

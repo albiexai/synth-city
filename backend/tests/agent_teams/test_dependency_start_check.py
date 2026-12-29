@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkItem, TeamGithubScope
+from app.models.schemas import TeamGithubScopeUpdate
 from app.services import dependency_gate
 from app.services.dependency_facts import ProofRound
 from app.services.dependency_gate import GateRound, check_start
@@ -300,12 +301,17 @@ async def test_a_leader_and_a_coordinator_never_take_an_issue(team, unlabelled, 
 
 @pytest.mark.parametrize("role, configured", [
     ("verifier", None), (" Verifier ", None), ("reviewer", None), ("design-verifier", None),
-    ("verifier", ["security"]), ("Security", ["security"])])
+    ("verifier", ["security"]), ("Security", ["Security"]), ("Évaluation", ["Évaluation"]),
+    (" évaluation ", ["évaluation"])])
 async def test_a_reviewer_never_takes_an_issue_only_because_labels_are_missing(
         team, unlabelled, role, configured):  # noqa: F811
-    """Guided setup adds a verifier without labels. The owner of an item cannot accept its head."""
+    """Guided setup adds a verifier without labels. The owner of an item cannot accept its head.
+
+    The settings store a configured role in their own form: only the letters A to Z become small.
+    """
     await unlabelled()
-    await team.change(TeamGithubScope, team.ids.scope, verifier_roles=configured)
+    stored = TeamGithubScopeUpdate(verifier_roles=configured).verifier_roles
+    await team.change(TeamGithubScope, team.ids.scope, verifier_roles=stored)
     await add_slot(team, 0, "Checker", role=role)
     assert await route(team) == (team.ids.builder, "no_area_labels")
 
