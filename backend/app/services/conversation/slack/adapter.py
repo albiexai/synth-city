@@ -89,7 +89,8 @@ class SlackChannel:
     async def prepare(self, link: ConversationLink, part: OutboundPart, file: BinaryIO) -> Prepared | Retry | Refused:
         """The owner can see the name of the file, so it says only the position and the type."""
         image = part.image
-        name = f"image-{image.position}{PurePath(image.file_name).suffix}"
+        kind = "image" if image.mime_type.startswith("image/") else "file"
+        name = f"{kind}-{image.position}{PurePath(image.file_name).suffix}"
         return await self._obstacle(link) or await self._client.upload_file(file, name=name, size=image.size_bytes)
 
     async def send(self, link: ConversationLink, part: OutboundPart) -> Sent | Retry | Unclear | Refused:

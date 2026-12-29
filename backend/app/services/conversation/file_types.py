@@ -5,13 +5,19 @@ the size of the pieces changes no answer. No error quotes the file.
 """
 import codecs
 import re
-from typing import Literal
+from typing import Literal, get_args
 
 from app.services.agent_bridge.attachments import IMAGE_HEAD_BYTES, image_type
 
 FileKind = Literal["image", "pdf", "text"]
+EVERY_KIND: frozenset[FileKind] = frozenset(get_args(FileKind))
+# What a caller can declare, with the kind and the file extension.
+CONTENT_TYPES: dict[str, tuple[FileKind, str]] = {
+    "image/png": ("image", "png"), "image/jpeg": ("image", "jpg"), "image/gif": ("image", "gif"),
+    "image/webp": ("image", "webp"), "application/pdf": ("pdf", "pdf"), "text/plain": ("text", "txt"),
+    "text/markdown": ("text", "md"), "text/csv": ("text", "csv"), "application/json": ("text", "json"),
+}
 
-_IMAGES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 _PDF = re.compile(rb"%PDF-[12]\.[0-9]")
 # A terminal can obey a control character. The tags and the marks for the direction of writing are invisible, so the
 # owner would pass on something that they cannot see. Allowed: tab, line feed, form feed and carriage return.
@@ -33,11 +39,9 @@ class ImageRefused(Exception):
 def declared_kind(mime_type: object) -> FileKind | None:
     """The kind of a file by the type that somebody says it has, or None for a file that the chat does not take."""
     kind = mime_type.partition(";")[0].strip().lower() if isinstance(mime_type, str) else ""
-    if kind in _IMAGES:
-        return "image"
-    if kind == "application/pdf":
-        return "pdf"
-    return "text" if kind == "application/json" or kind.startswith("text/") and kind != "text/html" else None
+    if kind in CONTENT_TYPES:
+        return CONTENT_TYPES[kind][0]
+    return "text" if kind.startswith("text/") and kind != "text/html" else None
 
 
 def file_type(head: bytes) -> tuple[FileKind, str, str]:
@@ -50,10 +54,14 @@ def file_type(head: bytes) -> tuple[FileKind, str, str]:
 
 
 class FileCheck:
-    """Whether a file has one of the allowed kinds. ``add`` and ``finish`` raise ``ImageRefused``."""
+    """Whether a file has one of the allowed kinds. ``add`` and ``finish`` raise ``ImageRefused``.
 
-    def __init__(self, allowed: frozenset[FileKind]) -> None:
-        self._allowed = allowed
+    With a ``content_type``, one of ``CONTENT_TYPES``, the bytes must agree with it. It names the format of a text,
+    which the bytes do not tell.
+    """
+
+    def __init__(self, allowed: frozenset[FileKind], content_type: str | None = None) -> None:
+        self._allowed, self._declared = allowed, content_type
         self._head = b""
         self._found: tuple[FileKind, str, str] | None = None
         self._text = _TextCheck()
@@ -80,6 +88,11 @@ class FileCheck:
         found, head, self._head = file_type(self._head), self._head, b""
         if found[0] not in self._allowed:
             raise ImageRefused("file_wrong_type")
+        if self._declared is not None:
+            kind, extension = CONTENT_TYPES[self._declared]
+            if kind != found[0] or (kind != "text" and self._declared != found[1]):
+                raise ImageRefused("file_wrong_type")
+            found = kind, self._declared, extension
         self._found = found
         return head
 

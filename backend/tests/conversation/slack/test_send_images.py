@@ -13,6 +13,7 @@ from sqlalchemy import select, update
 
 from app.models.database import ConversationLink, ConversationMessage, ConversationPart
 from app.services.conversation import images, outbound
+from app.services.conversation.file_types import EVERY_KIND
 from app.services.conversation.slack import client as slack_client
 from tests.conversation.slack.conftest import APP_TOKEN, BOT_TOKEN
 from tests.conversation.slack.test_adapter import OURS, WORDS, event, factory as factory
@@ -72,8 +73,10 @@ class Files:
 
     async def write(self, *contents) -> int:
         folder = images.image_folder(self.factory.sessions.kw["bind"].url)
-        stored = [await images.write_image(folder, pieces(content, 4096), position=number)
-                  for number, content in enumerate(contents, 1)]
+        typed = [content if isinstance(content, tuple) else (content, None) for content in contents]
+        stored = [await images.write_image(folder, pieces(content, 4096), position=number, allowed=EVERY_KIND,
+                                           content_type=content_type)
+                  for number, (content, content_type) in enumerate(typed, 1)]
         self.names = [image.file_name for image in stored]
         async with self.factory.sessions.begin() as db:
             link = await db.get_one(ConversationLink, 1)
@@ -127,6 +130,17 @@ async def test_an_image_is_sent(files):
         assert (await db.get_one(ConversationMessage, message)).state == "sent"
     now = datetime.now(UTC).replace(tzinfo=None)
     assert len(times) == 2 and all(timedelta(0) <= now - at < timedelta(minutes=1) for at in times)
+
+
+async def test_a_file_that_is_no_image_is_called_file(files):
+    """The position counts images and files together."""
+    pdf, table = b"%PDF-1.7 synthetic", b"a;1\n"
+    message = await files.write((pdf, "application/pdf"), PNG, (table, "text/csv"), (table, "text/markdown"))
+    await files.run()
+    assert [step.split()[1] for step in files.steps if step.startswith("place")] == [
+        "file-1.pdf", "image-2.png", "file-3.csv", "file-4.md"]
+    assert files.contents == [pdf, PNG, table, table]
+    assert await files.parts(message) == [("sent", None, f"F{number}") for number in range(1, 5)]
 
 
 @pytest.mark.parametrize("answer", [NO_ANSWER, {"error": "missing_scope"}], ids=["no answer", "no yes and no no"])

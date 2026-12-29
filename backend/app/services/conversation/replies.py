@@ -18,6 +18,7 @@ from app.models.database import ConversationLink, ConversationMessage, Conversat
 from app.services.conversation import limits
 from app.services.conversation.authority import DeliveryTarget, resolve_link
 from app.services.conversation.confirmations import RequestRefused, cancel_open, create_request, request_text
+from app.services.conversation.file_types import CONTENT_TYPES
 from app.services.conversation.images import StoredImage, images_in_a_day
 from app.services.conversation.outbound import enqueue, lock_transaction
 from app.services.conversation.split import split
@@ -56,7 +57,10 @@ class Reply:
     def digest(self) -> str:
         """The same for a repeat with the same arguments. A new argument of the tool must be added here."""
         arguments = [self.kind, self.body, self.reference, self.action, self.target]
-        if self.images:  # A reply without images keeps the digest that it had before there were images.
+        # A reply without files, or with only images, keeps the digest that it had before there were other files.
+        if any(CONTENT_TYPES[image.mime_type][0] != "image" for image in self.images):
+            arguments.append([[image.mime_type, image.sha256] for image in self.images])
+        elif self.images:
             arguments.append([image.sha256 for image in self.images])
         return sha256(json.dumps(arguments).encode()).hexdigest()
 
