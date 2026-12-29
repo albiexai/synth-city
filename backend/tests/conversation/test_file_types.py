@@ -11,9 +11,9 @@ UNSAFE, NOT_UTF8, WRONG, EMPTY = "file_unsafe_characters", "file_not_utf8", "fil
 LONG = "<!-- " + "a synthetic comment " * 9 + "-->"
 
 
-def judged(content: bytes, size: int, allowed=ALL):
+def judged(content: bytes, size: int, allowed=ALL, content_type=None):
     """The type, or the code of the refusal."""
-    check = FileCheck(allowed)
+    check = FileCheck(allowed, content_type)
     try:
         for start in range(0, len(content), size):
             check.add(content[start:start + size])
@@ -74,6 +74,16 @@ def test_a_web_page_is_no_text(size, expected, contents):
 def test_only_an_allowed_kind(allowed, expected):
     contents = [b"\x89PNG\r\n\x1a\n and more", b"%PDF-1.7 and more", b"A report and more"]
     assert [judged(content, 5, frozenset(allowed)) for content in contents] == expected
+
+
+@pytest.mark.parametrize("content_type, expected", [
+    ("image/png", [PNG, WRONG, WRONG]), ("image/jpeg", [WRONG, WRONG, WRONG]), ("application/pdf", [WRONG, PDF, WRONG]),
+    ("text/csv", [WRONG, WRONG, ("text/csv", "csv")]), ("text/plain", [WRONG, WRONG, TEXT])])
+def test_the_bytes_must_agree_with_the_declared_type(content_type, expected):
+    """And the caller must allow its kind."""
+    contents = [b"\x89PNG\r\n\x1a\n and more", b"%PDF-1.7 and more", b"A report and more"]
+    assert [judged(content, 5, content_type=content_type) for content in contents] == expected
+    assert {judged(content, 5, frozenset(), content_type) for content in contents} == {WRONG}
 
 
 @pytest.mark.parametrize("start", [b"A report ", b"<!-- ", b" "], ids=["text", "comment", "spaces"])
