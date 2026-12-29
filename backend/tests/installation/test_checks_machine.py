@@ -3,6 +3,7 @@ import pty
 import pwd
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from app.services.installation import checks, layout as layout_module
 from app.services.installation.checks import layout_checks, permissions, resources, secrets_env, services
 from app.services.installation.engine import CheckContext, run_checks
 from app.services.installation.layout import InstallationLayout, LayoutResult, load_layout
+from app.services.supervisor_sessions.tmux import supervisor_tmux_command
 
 
 @pytest.fixture
@@ -467,17 +469,18 @@ async def test_tmux_permissions_checks_the_signin_supervisor_socket(
         calls.append(argv)
         if argv[-1] == "--probe-socket-state":
             return status
-        if "--supervisor-server" in argv:
+        if argv[0] != wrapper or "--supervisor-server" in argv:
             return sessions
         return "$1\n"
 
     monkeypatch.setattr(checks, "read_command", read)
     row = await check(machine, "permissions.tmux_socket_reachable")
     assert row.state == expected
-    expected_calls = [(wrapper, "list-sessions", "-F", "#{session_id}"),
-                      (wrapper, "--supervisor-server", "--probe-socket-state")]
+    # A quick start asks as its launch does (#3547).
+    supervisor = supervisor_tmux_command(machine.layout) if mode == "quick_start" else (wrapper, "--supervisor-server")
+    expected_calls = [(wrapper, "list-sessions", "-F", "#{session_id}"), (*supervisor, "--probe-socket-state")]
     if status == "present":
-        expected_calls.append((wrapper, "--supervisor-server", "list-sessions", "-F", "#{session_id}"))
+        expected_calls.append((*supervisor, "list-sessions", "-F", "#{session_id}"))
     assert calls == expected_calls
 
 
@@ -499,23 +502,29 @@ ORDINARY_ANSWERS = {
     "reachable": "echo '$1'",
     "refused": "echo 'error connecting to /fixture/socket (Permission denied)' >&2; exit 1",
 }
-PLAIN_TMUX = "The tmux server is reachable. Plain tmux cannot run managed Supervisors"
 UNVERIFIED = "The Supervisor tmux server could not be verified"
 BOTH_REACHABLE = "The ordinary and Supervisor tmux servers are reachable"
 ON_LAUNCH = "The Supervisor tmux server is configured to start on launch"
 real_run = subprocess.run
 
 
-def fake_tmux(install_root, monkeypatch, supervisor, ordinary="reachable"):
+def fake_tmux(layout, monkeypatch, supervisor, ordinary="reachable"):
     """Resolve tmux to a path without a program, and run a small script in its place: these tests start no tmux."""
+    install_root = layout.layout.install_root
     (install_root / "bin").mkdir(exist_ok=True)
     tmux, script = str(install_root / "bin/tmux"), install_root / "bin/fixture-program"
     script.write_text(
         f'#!/bin/sh\nif [ "$1" = --supervisor-server ]; then\n{SUPERVISOR_ANSWERS[supervisor]}\n'
         f"else\n{ORDINARY_ANSWERS[ordinary]}\nfi\n", encoding="utf-8")
     script.chmod(0o700)
+    (install_root / "path").mkdir(exist_ok=True)
+    (install_root / "path/tmux").unlink(missing_ok=True)
+    (install_root / "path/tmux").symlink_to(script)
 
     def run(argv, **options):
+        if argv[0] == sys.executable:  # a quick start: the real program of this installation, with the script as tmux
+            assert argv[:5] == supervisor_tmux_command(layout)
+            return real_run(argv, **options | {"env": {"PATH": f"{install_root / 'path'}{os.pathsep}{os.defpath}"}})
         assert argv[0] == tmux
         if supervisor == "timeout" and argv[1] == "--supervisor-server":
             raise subprocess.TimeoutExpired(argv, options["timeout"], stderr=b"usage: tmux [-2CDlNuVv]\n")
@@ -527,18 +536,18 @@ def fake_tmux(install_root, monkeypatch, supervisor, ordinary="reachable"):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("supervisor,quick_start,dedicated", [
-    ("plain", ("pass", PLAIN_TMUX), ("unknown", UNVERIFIED)),
-    ("plain, option named first", ("pass", PLAIN_TMUX), ("unknown", UNVERIFIED)),
+    ("plain", ("pass", ON_LAUNCH), ("unknown", UNVERIFIED)),
+    ("plain, option named first", ("pass", ON_LAUNCH), ("unknown", UNVERIFIED)),
     ("wrapper, no server", ("pass", ON_LAUNCH), ("fail", "The dedicated Supervisor tmux server is not running")),
     ("wrapper, server", ("pass", BOTH_REACHABLE), ("pass", BOTH_REACHABLE)),
     *((name, ("unknown", UNVERIFIED), ("unknown", UNVERIFIED)) for name in (
         "socket refused", "socket refused with a reason", "wrapper refuses", "usage of another program",
         "usage, but no failure", "usage and output", "timeout")),
 ])
-async def test_only_plain_tmux_in_a_quick_start_passes_without_a_supervisor_server(
-    machine, monkeypatch, tmp_path, supervisor, quick_start, dedicated,
+async def test_a_quick_start_has_a_supervisor_server_with_plain_tmux(
+    machine, monkeypatch, supervisor, quick_start, dedicated,
 ):
-    fake_tmux(tmp_path, monkeypatch, supervisor)
+    fake_tmux(machine.layout, monkeypatch, supervisor)
     for mode, expected in (("quick_start", quick_start), ("dedicated", dedicated)):
         machine.layout.layout.mode = mode
         row = await check(machine, "permissions.tmux_socket_reachable")
@@ -546,7 +555,7 @@ async def test_only_plain_tmux_in_a_quick_start_passes_without_a_supervisor_serv
         assert row.evidence == {}
 
     # An ordinary server that cannot be reached is never a pass, whatever the program is.
-    fake_tmux(tmp_path, monkeypatch, supervisor, ordinary="refused")
+    fake_tmux(machine.layout, monkeypatch, supervisor, ordinary="refused")
     for mode in ("quick_start", "dedicated"):
         machine.layout.layout.mode = mode
         row = await check(machine, "permissions.tmux_socket_reachable")

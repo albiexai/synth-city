@@ -1,7 +1,7 @@
-"""A disposable E2E instance starts a Supervisor on its own second tmux server (#2810).
+"""A disposable E2E instance starts a Supervisor on its own second tmux server (#2810), without a shim for it (#3547).
 
 The instance runs from a temporary tree, so that it needs no built frontend. Every tmux call here
-goes through scripts/e2e/supervisor-tmux.py, which uses only the socket that it is given.
+goes through scripts/supervisor-tmux.py, which uses only the socket that it is given.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import pytest
 from websockets.sync.client import connect
 
 ROOT = Path(__file__).resolve().parents[2]
-HELPER = ROOT / "scripts" / "e2e" / "supervisor-tmux.py"
+HELPER = ROOT / "scripts" / "supervisor-tmux.py"
 TMUX = shutil.which("tmux", path=os.defpath)
 PREFIX = "synth-supervisor-"
 
@@ -29,8 +29,8 @@ pytestmark = pytest.mark.skipif(TMUX is None, reason="The system tmux executable
 
 def tmux(sock: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(HELPER), TMUX, str(sock), *args],
-        cwd=sock.parent, capture_output=True, text=True, timeout=20,
+        [sys.executable, str(HELPER), str(sock), "", *args],
+        cwd=sock.parent, env={**os.environ, "PATH": os.defpath}, capture_output=True, text=True, timeout=20,
     )
 
 
@@ -41,7 +41,19 @@ def state(sock: Path) -> str:
 def stop_server(sock: Path) -> None:
     """A failed test must not leave a server."""
     if sock.parent.is_dir() and state(sock) == "present":
-        tmux(sock, "kill-server")
+        for name in tmux(sock, "list-sessions", "-F", "#{session_name}").stdout.split():
+            tmux(sock, "kill-session", "-t", f"={name}")
+
+
+def supervisor_sockets(root: Path) -> list[Path]:
+    return list((root / "home" / ".albiex-synth-city").glob("tmux-*/supervisor.sock"))
+
+
+def supervisor_socket(root: Path) -> Path:
+    """A place where clean-up and the start of the instance look."""
+    folder = root / "home" / ".albiex-synth-city" / "tmux-fixture"
+    folder.mkdir(parents=True, mode=0o700)
+    return folder / "supervisor.sock"
 
 
 def free_port() -> int:
@@ -69,8 +81,8 @@ def root():
     path = Path(tempfile.mkdtemp(prefix="sc-e2e-", dir="/tmp"))
     (path / ".deck-e2e-root").touch()
     yield path
-    for name in ("deck-e2e.sock", "deck-e2e-supervisor.sock"):
-        stop_server(path / "tmux" / name)
+    for sock in (path / "tmux" / "deck-e2e.sock", *supervisor_sockets(path)):
+        stop_server(sock)
     shutil.rmtree(path, ignore_errors=True)
 
 
@@ -162,19 +174,20 @@ def output_after_snapshot(client: httpx.Client, session_id: int) -> None:
 
 def test_supervisor_runs_on_its_own_server_with_the_instance_layout(instance, root):
     process, client, log = instance
-    agents, supervisors = root / "tmux" / "deck-e2e.sock", root / "tmux" / "deck-e2e-supervisor.sock"
+    agents = root / "tmux" / "deck-e2e.sock"
     # The fake GitHub alone turns sign-in on; only required sign-in remembers sessions.
     assert client.get("/api/v1/auth/status").raise_for_status().json()["remembered_sessions"] is True
     user_id = sign_in(client)
     # The Quiet team: the Release team already has an outside Supervisor.
     client.post("/api/v1/agent-teams/presets/2/directors", json={"user_id": user_id}).raise_for_status()
-    assert state(supervisors) == "absent"
+    assert supervisor_sockets(root) == []
 
     request = {"preset_id": 2, "scope_id": 2, "provider": "claude-code"}
     launched = client.post("/api/v1/supervisor-sessions", json=request)
     assert launched.status_code == 201, f"{launched.text}\n{log.read_text()[-4000:]}"
     session_id = launched.json()["id"]
     assert client.get(f"/api/v1/supervisor-sessions/{session_id}").raise_for_status().json()["state"] == "running"
+    [supervisors] = supervisor_sockets(root)
     assert state(supervisors) == "present"
     mine = tmux(supervisors, "list-sessions", "-F", "#{session_name}").stdout.split()
     theirs = tmux(agents, "list-sessions", "-F", "#{session_name}").stdout.split()
@@ -193,10 +206,11 @@ def test_supervisor_runs_on_its_own_server_with_the_instance_layout(instance, ro
 
 def test_clean_up_leaves_a_server_outside_the_instance(instance, root, tmp_path):
     process, _client, _log = instance
-    outside = tmp_path / "o"
+    outside = tmp_path / "o" / "s"
+    outside.parent.mkdir(mode=0o700)
     try:
         assert tmux(outside, "new-session", "-d", "sleep 60").returncode == 0
-        (root / "tmux" / "deck-e2e-supervisor.sock").symlink_to(outside)
+        supervisor_socket(root).symlink_to(outside)
         stop(process)
         assert state(outside) == "present"
     finally:
@@ -204,14 +218,13 @@ def test_clean_up_leaves_a_server_outside_the_instance(instance, root, tmp_path)
 
 
 def test_instance_refuses_a_root_that_already_has_a_supervisor_socket(tmp_path, root):
-    (root / "tmux").mkdir()
-    (root / "tmux" / "deck-e2e-supervisor.sock").touch()
+    supervisor_socket(root).touch()
     process, log = start_script(tmp_path, root, free_port())
     try:
         assert process.wait(timeout=30) == 2
     finally:
         stop(process)
-    assert "deck-e2e-supervisor.sock exists already" in log.read_text()
+    assert "a Supervisor socket exists already" in log.read_text()
 
 
 @pytest.mark.parametrize("override", [["-S", "{other}"], ["-S{other}"], ["-L", "o"], ["-uLo"], ["-u", "-S", "{other}"]])

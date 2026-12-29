@@ -17,6 +17,8 @@ export const SUPERVISOR_ERRORS: Record<string, ErrorText> = {
   supervisor_pane_fenced: { title: "The Supervisor's terminal is closed to input", detail: 'The factory is checking it again after a restart. Watch it, and try again in a minute.' },
   supervisor_stop_pending: { title: 'The Supervisor is still stopping', detail: 'Wait a minute, then try again.' },
   supervisor_launch_failed: { title: 'The Supervisor did not start', detail: 'Try again. If it fails again, ask an admin to look at the factory.' },
+  supervisor_tmux_wrapper_missing: { title: 'This factory’s tmux cannot run a Supervisor', detail: 'Nothing was started. An admin must put the installation’s tmux wrapper on the controller’s PATH and check its layout file.' },
+  supervisor_tmux_unavailable: { title: 'The factory could not reach the Supervisors’ tmux', detail: 'Nothing was started. Launch again in a minute. If it fails again, an admin can check tmux under Installation → Checks.' },
   supervisor_checkout_failed: { title: 'The Supervisor’s copy of the repository could not be prepared', detail: 'Check that the team’s repository is reachable, then launch again. If it fails again, an admin can find the cause in the factory log.' },
   supervisor_checkout_mismatch: { title: 'The repository folder does not match the team’s GitHub repository', detail: 'An admin must check that the team’s repository folder is a clone of its GitHub repository. Then launch again.' },
   supervisor_trust_busy: { title: 'Claude Code agents are running on this factory', detail: 'Stop them, or launch the Supervisor with Codex.' },
