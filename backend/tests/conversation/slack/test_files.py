@@ -21,7 +21,7 @@ from tests.conversation.test_images import PNG, files, folder_of, layout as layo
 pytestmark = pytest.mark.asyncio
 
 ADDRESS = "https://files.slack.com/files-pri/T1-F1/invented-name.png"
-IMAGE = SlackFile("F1", len(PNG), ADDRESS)
+IMAGE = SlackFile("F1", len(PNG), "image", ADDRESS)
 FOREIGN = {
     "http": "http://files.slack.com/F1", "longer": "https://files.slack.com.example.org/F1",
     "similar": "https://notfiles.slack.com/F1", "parent": "https://slack.com/F1",
@@ -84,7 +84,7 @@ async def refused(slack, host, file=IMAGE) -> SlackError:
 
 def info(**changes) -> dict:
     return {"ok": True, "file": {
-        "id": "F1", "user": "U1", "size": len(PNG), "mode": "hosted", "url_private": ADDRESS,
+        "id": "F1", "user": "U1", "size": len(PNG), "mode": "hosted", "url_private": ADDRESS, "mimetype": "image/png",
         "name": "invented-name.png", **changes}}
 
 
@@ -94,10 +94,20 @@ async def test_file_of_the_owner_is_found(slack):
     assert slack.calls == [("files.info", f"bearer {BOT_TOKEN}", {"file": "F1"})]
 
 
+@pytest.mark.parametrize("mode, mime_type, kind", [
+    ("snippet", "text/plain", "text"), ("snippet", "text/csv", "text"), ("hosted", "application/pdf", "pdf"),
+    ("hosted", "application/json", "text"), ("hosted", "image/webp", "image")])
+async def test_the_declared_type_goes_with_the_file(slack, mode, mime_type, kind):
+    slack.answers["files.info"] = info(mode=mode, mimetype=mime_type)
+    assert (await slack.client().file_info("F1", owner="U1")).kind == kind
+
+
 @pytest.mark.parametrize("change, code", [
     ({"id": "F2"}, "no_clear_answer"), ({"mode": None}, "no_clear_answer"), ({"user": None}, "no_clear_answer"),
     ({"size": "9"}, "no_clear_answer"), ({"size": True}, "no_clear_answer"), ({"size": -1}, "no_clear_answer"),
-    ({"mode": "external"}, "file_not_at_slack"),
+    ({"mode": "external"}, "file_not_at_slack"), ({"mode": "canvas"}, "file_not_at_slack"),
+    ({"mimetype": None}, "no_clear_answer"), ({"mimetype": "text/html"}, "file_wrong_type"),
+    ({"mode": "snippet", "mimetype": "text/html"}, "file_wrong_type"), ({"mimetype": "audio/mp4"}, "file_wrong_type"),
     ({"mode": "tombstone", "user": None, "size": None}, "file_not_at_slack"),
     ({"user": "U2"}, "file_of_another_user"), ({"size": 0}, "file_empty"),
     ({"size": settings.bridge_attachment_max_bytes + 1}, "file_too_large"),
@@ -145,7 +155,7 @@ async def test_no_request_to_another_address(slack, address, caplog):
     """Also when the object was not made by ``file_info``."""
     caplog.set_level(logging.DEBUG)
     host = Host(PNG)
-    error = await refused(slack, host, SlackFile("F1", len(PNG), address))
+    error = await refused(slack, host, SlackFile("F1", len(PNG), "image", address))
     assert error.code == "foreign_file_address" and host.requests == []
     shown = caplog.text + "".join(traceback.format_exception(error))  # as a log would show it
     assert "files.slack" not in shown and "invented-name" not in shown and BOT_TOKEN not in shown
@@ -177,13 +187,13 @@ async def test_reading_stops_at_the_limit(slack, monkeypatch):
     host = Host(*[piece] * 9)
     assert (await refused(slack, host)).code == "file_too_large"
     assert host.body.read == 3 and host.body.closed
-    assert await load(slack, Host(piece, piece), SlackFile("F1", 2 * len(piece), ADDRESS)) == piece * 2
+    assert await load(slack, Host(piece, piece), SlackFile("F1", 2 * len(piece), "image", ADDRESS)) == piece * 2
 
 
 async def test_compressed_answer_is_not_unpacked(slack):
     packed = gzip.compress(b"x" * 100_000)
     host = Host(packed, content_encoding="gzip")
-    assert await load(slack, host, SlackFile("F1", len(packed), ADDRESS)) == packed
+    assert await load(slack, host, SlackFile("F1", len(packed), "image", ADDRESS)) == packed
 
 
 @pytest.mark.parametrize("host", [
@@ -200,14 +210,14 @@ async def test_limit_counts_all_waits_together(slack, monkeypatch):
     monkeypatch.setattr(slack_client, "DOWNLOAD_LIMIT", timedelta(seconds=0.5))
     piece = b"x" * slack_client.FILE_PIECE
     host = Host(*[0.2, piece] * 8)
-    assert (await refused(slack, host, SlackFile("F1", 8 * len(piece), ADDRESS))).code == "no_clear_answer"
+    assert (await refused(slack, host, SlackFile("F1", 8 * len(piece), "image", ADDRESS))).code == "no_clear_answer"
     assert host.body.read < 4
 
 
 async def test_limit_does_not_count_or_stop_the_caller(slack, monkeypatch):
     monkeypatch.setattr(slack_client, "DOWNLOAD_LIMIT", timedelta(seconds=3))  # room for a busy runner
     pieces = [b"x" * slack_client.FILE_PIECE] * 3
-    file, got = SlackFile("F1", 3 * slack_client.FILE_PIECE, ADDRESS), []
+    file, got = SlackFile("F1", 3 * slack_client.FILE_PIECE, "image", ADDRESS), []
     host = Host(pieces[0], 0.05, pieces[1], 0.05, pieces[2])
     async with slack.client(httpx.MockTransport(host)).download(file) as arriving:
         async for piece in arriving:
@@ -226,19 +236,30 @@ async def test_caller_that_stops_early_ends_the_connection(slack):
 
 
 @pytest.mark.parametrize("layout", ["quick_start"], indirect=True)
-@pytest.mark.parametrize("content, code", [
-    (PNG, None), (b"<!DOCTYPE html><title>Sign in</title>", "file_wrong_type")], ids=["image", "web page"])
-async def test_only_an_image_becomes_a_file(slack, layout, content, code):  # noqa: F811
+@pytest.mark.parametrize("allowed", ["image", "pdf", "text"])
+@pytest.mark.parametrize("content_type", ["image/png", "application/force-download"])
+async def test_a_sign_in_page_never_becomes_a_file(slack, layout, allowed, content_type):  # noqa: F811
     """Without the permission, Slack can answer with a web page. That is no temporary error, whatever its size is."""
-    host = Host(content, content_type="image/png")
+    host = Host(b" <!-- a --><!DOCTYPE html><title>Sign in</title>", content_type=content_type)
     async with slack.client(httpx.MockTransport(host)).download(IMAGE) as pieces:
-        if code is None:
-            stored = await images.write_image(folder_of(layout), pieces, position=1)
-            assert files(layout) == [stored.file_name]
-        else:
-            with pytest.raises(images.ImageRefused, match=f"^{code}$"):
-                await images.write_image(folder_of(layout), pieces, position=1)
-            assert files(layout) == []
+        with pytest.raises(images.ImageRefused, match="^file_wrong_type$"):
+            await images.write_image(folder_of(layout), pieces, position=1, allowed=frozenset({allowed}))
+    assert files(layout) == []
+
+
+@pytest.mark.parametrize("content_type", ["text/html", "Text/HTML; charset=utf-8", "text/html ;charset=utf-8"])
+async def test_a_web_page_is_refused_before_it_is_read(slack, content_type):
+    host = Host(PNG, content_type=content_type)
+    assert (await refused(slack, host)).code == "file_refused"
+    assert host.body.read == 0 and host.body.closed
+
+
+@pytest.mark.parametrize("layout", ["quick_start"], indirect=True)
+async def test_an_image_becomes_a_file(slack, layout):  # noqa: F811
+    host = Host(PNG, content_type="image/png")
+    async with slack.client(httpx.MockTransport(host)).download(IMAGE) as pieces:
+        stored = await images.write_image(folder_of(layout), pieces, position=1)
+    assert files(layout) == [stored.file_name]
 
 
 async def test_nothing_private_in_logs_or_errors(slack, caplog):

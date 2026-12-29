@@ -24,7 +24,7 @@ from app.services.conversation.authority import resolve_link
 from app.services.conversation.channels import ChannelAdapter
 from app.services.conversation.claims import expire_unclaimed
 from app.services.conversation.confirmations import evaluate
-from app.services.conversation.header import confirmed, not_confirmed, render
+from app.services.conversation.header import Attached, confirmed, not_confirmed, render
 from app.services.conversation.limits import ABANDONED_SWEEP_INTERVAL, DELIVERY_CLEAN_UP, WORKER_TICK
 from app.services.conversation.loader import ImageLoader
 from app.services.conversation.notices import notify
@@ -68,7 +68,7 @@ async def _images(db: AsyncSession, message_id: int) -> Sequence[Row]:
     """The images of a message in order, with all that tells one file from another."""
     image = ConversationImage
     return (await db.execute(select(
-        image.id, image.state, image.file_name, image.size_bytes, image.sha256,
+        image.id, image.state, image.file_name, image.mime_type, image.size_bytes, image.sha256,
     ).where(image.message_id == message_id).order_by(image.position))).all()
 
 
@@ -188,8 +188,8 @@ class ConversationWorker:
         async with self._sessions() as db:
             return await look(db, *args)
 
-    async def _check_images(self, message_id: int) -> tuple[Sequence[Row], list[str]]:
-        """Read every file once more, with no session and no lock. The images, and the paths for the Supervisor.
+    async def _check_images(self, message_id: int) -> tuple[Sequence[Row], list[Attached]]:
+        """Read every file once more, with no session and no lock. The rows, and what the Supervisor gets.
 
         ``ImageUnavailable`` when one is missing or is not the file that was stored.
         """
@@ -202,7 +202,8 @@ class ConversationWorker:
             raise images.ImageUnavailable
         for image in found:
             (await images.open_image(folder, image)).close()
-        return found, [str(folder.path / image.file_name) for image in found]
+        return found, [Attached(str(folder.path / image.file_name), image.size_bytes,
+                                image.mime_type.startswith("image/")) for image in found]
 
     async def _with_notice(self, message_id: int, change: Callable[..., Awaitable[bool]]) -> bool:
         """Store a change and its notice together. When that fails, store the change alone: it matters more."""
@@ -235,7 +236,8 @@ class ConversationWorker:
             return found.state != "waiting"
 
     async def _deliver(
-        self, message: ConversationMessage, session: SupervisorSession, checked: tuple[Sequence[Row], list[str]],
+        self, message: ConversationMessage, session: SupervisorSession,
+        checked: tuple[Sequence[Row], list[Attached]],
     ) -> bool:
         """False when the message still waits, or when its end could not be stored."""
         progress, result = DeliveryProgress(), DeliveryResult("wait", "not_now")
@@ -262,7 +264,7 @@ class ConversationWorker:
 
     async def _reserve(
         self, message: ConversationMessage, session: SupervisorSession, named: list[int],
-        pictures: Sequence[Row], paths: list[str],
+        rows: Sequence[Row], files: list[Attached],
     ) -> str | None:
         """Take the message into delivery and make its text, in one transaction. None when anything has changed.
 
@@ -274,7 +276,7 @@ class ConversationWorker:
             found = await _first(db, message.actor_id, now)
             if (found is None or found.message.id != message.id or found.state != "delivering"
                     or _pane(found.session) != _pane(session)
-                    or await _images(db, message.id) != pictures):  # not the files that were checked
+                    or await _images(db, message.id) != rows):  # not the files that were checked
                 return None
             answer, note = await evaluate(db, found.message, now=now), None
             if isinstance(answer, str):
@@ -287,7 +289,7 @@ class ConversationWorker:
                 named.append(answer.id)
                 note = confirmed(request.reference, answer)
             await move(db, ConversationMessage, message.id, from_="waiting", to="delivering", now=now)
-            return render(found.message, note=note, images=paths, now=now)
+            return render(found.message, note=note, files=files, now=now)
 
     async def _recheck(
         self, message: ConversationMessage, session: SupervisorSession, named: list[int],

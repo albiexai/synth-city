@@ -10,13 +10,13 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.services.conversation import intake
+from app.services.conversation.file_types import declared_kind
 from app.services.conversation.intake import Change, InboundEvent
 from app.services.conversation.slack.client import _time_of
 from app.services.conversation.tasks import to_the_end
 
 _MARK = re.compile(r"<([^<>]+)>")
 _FILE_ID = re.compile(r"[A-Z0-9]{1,40}")
-_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")  # the loader looks at the bytes, too
 _ADDED_BY_SLACK = ("", "http://", "https://", "mailto:", "tel:")
 
 
@@ -47,24 +47,29 @@ def _dicts(value: object) -> list[dict]:
     return [_dict(entry) for entry in value] if isinstance(value, list) else []
 
 
-def _content_kind(message: dict) -> str:
-    files, subtype = _dicts(message.get("files")), message.get("subtype")
-    if not files:
-        return "text" if subtype is None else "other"
-    types = {"voice" if file.get("subtype") == "slack_audio" else str(file.get("mimetype")).partition("/")[0]
-             for file in files}
-    kind = types.pop() if len(types) == 1 else ""
-    return {"image": "file", "audio": "voice", "voice": "voice"}.get(kind, "other")
+def _is_voice(file: dict) -> bool:
+    return file.get("subtype") == "slack_audio" or str(file.get("mimetype")).startswith("audio/")
 
 
-def _images(message: dict) -> tuple[str, ...]:
-    """Slack's ids of the images, or nothing when one file is something else or cannot be read."""
-    files = _dicts(message.get("files"))
-    if message.get("subtype") not in (None, "file_share") or not all(
-            file.get("mimetype") in _IMAGE_TYPES and isinstance(file.get("id"), str) and _FILE_ID.fullmatch(file["id"])
-            for file in files):
-        return ()
-    return tuple(file["id"] for file in files)
+def _content(message: dict) -> tuple[str, tuple[str, ...]]:
+    """The kind of the message, and Slack's ids of all its files in order. No ids when one file is not taken.
+
+    A list that cannot be read is never "text": its words could be a "yes".
+    """
+    files, subtype = message.get("files", []), message.get("subtype")
+    if files == []:
+        return "text" if subtype is None else "other", ()
+    if not isinstance(files, list) or subtype not in (None, "file_share"):
+        return "other", ()
+    ids = []
+    for file in map(_dict, files):
+        file_id = file.get("id")
+        # The loader looks at the bytes, too.
+        if declared_kind(file.get("mimetype")) and isinstance(file_id, str) and _FILE_ID.fullmatch(file_id):
+            ids.append(file_id)
+    if len(ids) == len(files):
+        return "file", tuple(ids)
+    return "voice" if all(map(_is_voice, map(_dict, files))) else "other", ()
 
 
 def _removed(file: dict) -> bool:
@@ -139,11 +144,12 @@ def read(payload: dict) -> tuple[InboundEvent, Change | None] | None:
         thread_id = None
     else:  # no message has the empty id, so a "yes" in a thread that we cannot read never counts
         thread_id = thread if isinstance(thread, str) else ""
+    # Without a type it can come from a group. So it is not silent, but it cannot link that chat or be a "yes".
+    kind, files = _content(event) if chat_type else ("other", ())
     return _event(
         payload, chat, user, time if about_another else sent, message_id=f"other:{time}" if about_another else None,
-        # Without a type it can come from a group. So it is not silent, but it cannot link that chat or be a "yes".
-        kind=_content_kind(event) if chat_type else "other", text=event.get("text"), forwarded=forwarded,
-        edited=bool(event.get("edited")), thread_id=thread_id, images=_images(event) if chat_type else ()), None
+        kind=kind, text=event.get("text"), forwarded=forwarded, edited=bool(event.get("edited")), thread_id=thread_id,
+        images=files), None
 
 
 async def store(sessions: async_sessionmaker[AsyncSession], payload: dict, *, clock: Callable[[], datetime]) -> None:
