@@ -119,12 +119,12 @@ async def test_notice_has_no_message_text(sessions):
     ("no_bracketed_paste", "tmux 3.4", "this terminal runs in tmux 3.4. Your message waits until 12:20 UTC."),
     ("no_bracketed_paste", "tmux ", "this terminal runs in an unknown version of tmux. "),
     ("too_long", None, "longer than 4,000 characters"),
-    ("too_many_images", None, "more than 5 images"),
-    ("too_many_images_today", None, "100 images in 24 hours"),
+    ("too_many_files", None, "more than 5 files"),
+    ("too_many_files_today", None, "100 files in 24 hours"),
     ("queue_full", None, "20 messages already wait"),
     ("rate", None, "10 messages a minute and 60 an hour"),
     ("confirmation_expired", None, "in 30 minutes"),
-    ("reply_image_permission_missing", None, "the permission files:write"),
+    ("reply_file_permission_missing", None, "the permission files:write"),
 ])
 async def test_notice_names_the_time_and_the_numbers(sessions, reason, detail, words):
     message = await receive(sessions)

@@ -98,8 +98,9 @@ async def broken_yes(sessions, expected, **columns):
         await check(db, request, await say(db, **columns), expected)
 
 
-async def test_image_with_yes(sessions):
-    await broken_yes(sessions, "not_text", content_kind="image")
+@pytest.mark.parametrize("kind", ["file", "image"])  # "image": stored by a trial version
+async def test_image_with_yes(sessions, kind):
+    await broken_yes(sessions, "not_text", content_kind=kind)
 
 
 @pytest.mark.parametrize("method", ["voice", "unknown"])
@@ -146,7 +147,7 @@ async def test_yes_before_the_last_part(sessions):
 
 
 @pytest.mark.parametrize("columns", [
-    {"body": "wait"}, {"body": None, "state": "failed", "content_kind": "image"}, {"state": "expired", "body": None},
+    {"body": "wait"}, {"body": None, "state": "failed", "content_kind": "file"}, {"state": "expired", "body": None},
     {"kind": "link_code", "state": "failed", "body": None}], ids=["text", "image", "expired", "link code"])
 async def test_yes_after_another_message(sessions, columns):
     async with sessions.begin() as db:

@@ -102,7 +102,7 @@ class World:
 
     async def write(self, number=1, count=1, chat=1):
         """The images of message 1 are F1X1, F1X2 and so on."""
-        event = message(number, chat_key=f"D{chat}", content_kind="image",
+        event = message(number, chat_key=f"D{chat}", content_kind="file",
                         images=tuple(f"F{number}X{each}" for each in range(1, count + 1)))
         assert await take(self.sessions, event, now=self.now) == ["stored"]
         return event
@@ -160,7 +160,7 @@ async def test_images_become_ready_in_order_and_only_when_switched_on(world, mon
             assert file.read() == PNG
 
 
-@pytest.mark.parametrize("answer", [None, Refused("file_refused"), images.ImageRefused("image_wrong_type")],
+@pytest.mark.parametrize("answer", [None, Refused("file_refused"), images.ImageRefused("file_wrong_type")],
                          ids=["loaded", "refused", "no image"])
 @pytest.mark.parametrize("change, state, notice", [
     ("edited", ("failed", "edited"), ["You changed"]), ("deleted", ("failed", "deleted"), ["You deleted"]),
@@ -278,14 +278,14 @@ async def test_the_limit_includes_the_disk(world, monkeypatch):
 
 
 @pytest.mark.parametrize("answer, reason, notice", [
-    (Refused("file_refused"), "image_not_loaded", "An image of your message could not be loaded"),
-    (images.ImageRefused("image_wrong_type"), "image_not_loaded", "An image of your message could not be loaded"),
-    (b"%PDF-1.7\nsynthetic", "image_not_loaded", "An image of your message could not be loaded"),
-    (b"A synthetic report", "image_not_loaded", "An image of your message could not be loaded"),
-    (images.ImageRefused("image_too_large"), "image_too_large", "An image of your message is too large"),
-    (Refused("missing_scope"), "image_permission_missing", "The Slack app may not read files"),
-    (RuntimeError(SECRET), "image_not_loaded", "An image of your message could not be loaded"),
-    ("after the file", "image_not_loaded", "An image of your message could not be loaded"),
+    (Refused("file_refused"), "file_not_loaded", "A file of your message could not be loaded"),
+    (images.ImageRefused("file_wrong_type"), "file_not_loaded", "A file of your message could not be loaded"),
+    (b"%PDF-1.7\nsynthetic", "file_not_loaded", "A file of your message could not be loaded"),
+    (b"A synthetic report", "file_not_loaded", "A file of your message could not be loaded"),
+    (images.ImageRefused("file_too_large"), "file_too_large", "A file of your message is too large"),
+    (Refused("missing_scope"), "file_permission_missing", "The Slack app may not read files"),
+    (RuntimeError(SECRET), "file_not_loaded", "A file of your message could not be loaded"),
+    ("after the file", "file_not_loaded", "A file of your message could not be loaded"),
 ], ids=["refused", "wrong type", "a PDF", "a text", "too large", "permission", "error", "error after the file"])
 async def test_one_refused_image_ends_the_message(world, caplog, answer, reason, notice):
     """The message after it goes on. Nothing of the error is in a log."""

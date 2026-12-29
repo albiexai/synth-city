@@ -99,8 +99,8 @@ async def test_file_of_the_owner_is_found(slack):
     ({"size": "9"}, "no_clear_answer"), ({"size": True}, "no_clear_answer"), ({"size": -1}, "no_clear_answer"),
     ({"mode": "external"}, "file_not_at_slack"),
     ({"mode": "tombstone", "user": None, "size": None}, "file_not_at_slack"),
-    ({"user": "U2"}, "file_of_another_user"), ({"size": 0}, "image_empty"),
-    ({"size": settings.bridge_attachment_max_bytes + 1}, "image_too_large"),
+    ({"user": "U2"}, "file_of_another_user"), ({"size": 0}, "file_empty"),
+    ({"size": settings.bridge_attachment_max_bytes + 1}, "file_too_large"),
     ({"url_private": None}, "foreign_file_address"),
     *(({"url_private": address}, "foreign_file_address") for address in FOREIGN.values()),
 ])
@@ -175,7 +175,7 @@ async def test_reading_stops_at_the_limit(slack, monkeypatch):
     monkeypatch.setattr(settings, "bridge_attachment_max_bytes", 2 * slack_client.FILE_PIECE)
     piece = b"x" * slack_client.FILE_PIECE
     host = Host(*[piece] * 9)
-    assert (await refused(slack, host)).code == "image_too_large"
+    assert (await refused(slack, host)).code == "file_too_large"
     assert host.body.read == 3 and host.body.closed
     assert await load(slack, Host(piece, piece), SlackFile("F1", 2 * len(piece), ADDRESS)) == piece * 2
 
@@ -227,7 +227,7 @@ async def test_caller_that_stops_early_ends_the_connection(slack):
 
 @pytest.mark.parametrize("layout", ["quick_start"], indirect=True)
 @pytest.mark.parametrize("content, code", [
-    (PNG, None), (b"<!DOCTYPE html><title>Sign in</title>", "image_wrong_type")], ids=["image", "web page"])
+    (PNG, None), (b"<!DOCTYPE html><title>Sign in</title>", "file_wrong_type")], ids=["image", "web page"])
 async def test_only_an_image_becomes_a_file(slack, layout, content, code):  # noqa: F811
     """Without the permission, Slack can answer with a web page. That is no temporary error, whatever its size is."""
     host = Host(content, content_type="image/png")

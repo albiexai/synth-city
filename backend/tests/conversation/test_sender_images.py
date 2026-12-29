@@ -21,10 +21,10 @@ from tests.conversation.test_sender import LONG, SECRET, SENT, STALE, Channel, W
 pytestmark = [pytest.mark.asyncio, pytest.mark.parametrize("layout", ["quick_start"], indirect=True)]
 
 BOTH = ("sent", ["sent", "sent"], set())  # a text and its image
-NOT_SENT = "Synth City: An image of this answer could not be sent."
-UNCLEAR = "Synth City: An image of this answer may not have arrived. Any images after it were not sent."
+NOT_SENT = "Synth City: A file of this answer could not be sent."
+UNCLEAR = "Synth City: A file of this answer may not have arrived. Any files after it were not sent."
 NO_PERMISSION = (
-    "Synth City: An image of this answer could not be sent, because the Slack app may not send files. "
+    "Synth City: A file of this answer could not be sent, because the Slack app may not send files. "
     "Install the app again with the permission files:write. Text works as before.")
 
 
@@ -343,7 +343,7 @@ async def test_only_the_stored_file_is_uploaded(world, monkeypatch, caplog, what
         monkeypatch.setattr(images, "image_folder", lambda address: None)
     await world.run(1)
     assert world.channel.log == ["words", "after"] and await world.state(after) == SENT
-    assert await world.state(message) == ("failed", ["sent", "failed"], {"image_unavailable"})
+    assert await world.state(message) == ("failed", ["sent", "failed"], {"file_unavailable"})
     assert name not in caplog.text
 
 
@@ -364,7 +364,7 @@ async def test_folder_that_does_not_work_now_is_tried_again(world, monkeypatch):
 
 
 @pytest.mark.parametrize("users, waits, end", [
-    (1, [], ("failed", ["sent", "failed"], {"image_unavailable"})), (2, [5, 30], BOTH)])
+    (1, [], ("failed", ["sent", "failed"], {"file_unavailable"})), (2, [5, 30], BOTH)])
 async def test_a_reply_waits_while_the_work_root_is_away(world, layout, monkeypatch, tmp_path, users, waits, end):  # noqa: F811
     """It is back for the third attempt. With one user there is no work root, so the file is lost."""
     if users == 2:

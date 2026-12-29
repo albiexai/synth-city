@@ -92,7 +92,7 @@ async def test_stored_before_it_returns(chats, woken):
 
 
 async def test_repeat_is_one_row_and_no_notice(chats, woken):
-    picture = message(2, content_kind="image")
+    picture = message(2, content_kind="file")
     assert await take(chats, message(), message(), picture, picture) == ["stored", "repeated"] * 2
     assert len(await inbound(chats)) == 2 and len(await told(chats)) == 1 and woken == [ACTOR] * 2
 
@@ -121,7 +121,7 @@ async def test_unlinked_sender_gets_nothing(chats, woken):
 
 
 @pytest.mark.parametrize("columns, reason, notice", [
-    ({"content_kind": "image"}, "not_text", "Only typed text"), ({"text": None}, "not_text", "Only typed text"),
+    ({"content_kind": "file"}, "not_text", "Only typed text"), ({"text": None}, "not_text", "Only typed text"),
     ({"text": " \n"}, "not_text", "Only typed text"),
     ({"text": "x" * 4_001}, "too_long", "Your message is"), ({"text": "x" * 4_000}, None, None),
 ])
@@ -252,7 +252,7 @@ async def test_code_that_arrives_after_its_change(chats, how, works):
     assert await told(chats) == [TAKEN_BACK[how]] and await live(chats) == before and not links._attempts
 
 
-@pytest.mark.parametrize("columns, how", [({}, "edited"), ({}, "deleted"), ({"content_kind": "image"}, None)])
+@pytest.mark.parametrize("columns, how", [({}, "edited"), ({}, "deleted"), ({"content_kind": "file"}, None)])
 async def test_repeat_of_a_handled_message_cancels_no_code(chats, columns, how):
     """Also when the channel repeats it with the text that it has now."""
     await take(chats, message(**columns))
@@ -264,7 +264,7 @@ async def test_repeat_of_a_handled_message_cancels_no_code(chats, columns, how):
     assert await states(chats) == before and await told(chats) == notices
 
 
-@pytest.mark.parametrize("columns", [{}, {"forwarded": True}, {"content_kind": "image"}])
+@pytest.mark.parametrize("columns", [{}, {"forwarded": True}, {"content_kind": "file"}])
 async def test_code_in_a_linked_chat_is_never_an_instruction(chats, columns):
     code = await new_code(chats)
     assert await take(chats, message(text=code.lower(), **columns)) == ["stored"]
@@ -392,7 +392,7 @@ async def test_late_earlier_message_cancels_a_confirmed_request(chats, state, of
                                         target="t", created_at=NOW, fully_sent_at=asked))
     later = NOW + 2 * MINUTE
     await take(chats, message(1, sent_at=NOW + SECOND, **WHATSAPP), now=later)
-    late = message(9, content_kind="image", sent_at=asked + timedelta(seconds=offset))
+    late = message(9, content_kind="file", sent_at=asked + timedelta(seconds=offset))
     await (take(chats, late, now=later) if arrives == "text" else edit(chats, late, now=later))
     [row] = await rows(chats, ConversationConfirmation)
     assert (row.state, row.cancel_reason, row.cancelled_at) == (
@@ -402,7 +402,7 @@ async def test_late_earlier_message_cancels_a_confirmed_request(chats, state, of
 @pytest.mark.parametrize("step", ["add_message", "notify", "commit"])
 async def test_restart_after_each_commit(chats, woken, monkeypatch, step):
     """Before the commit nothing is kept, also when the caller commits. After it, a repeat changes nothing."""
-    events = [message(content_kind="image"), message(2, await new_code(chats))]
+    events = [message(content_kind="file"), message(2, await new_code(chats))]
 
     async def fails(*args, **kwargs):
         raise RuntimeError("synthetic")
