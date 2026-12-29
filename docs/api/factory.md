@@ -363,6 +363,7 @@ The response has:
 - `status`: `ready`, `blocked` or `unknown`.
 - `observed_at` and `checked_at`.
 - `checks`: one entry for each check, with `status` (`ready`, `blocked` or `unknown`), a short `code` and a `remedy`.
+- `checks.checks_read`: whether the polling credential can read the check runs of the base branch. `checks_not_readable` means that it cannot, so nothing could merge.
 - `test_suite_suggestions`: list of suggested repository test suites (empty unless `include_suite_suggestions` is `true`).
 - `configuration_presence`: allowlisted setting names mapped to `true` or `false` only. It never contains values, key-file paths, hashes or raw environment output.
 - `host_guidance`: static host-procedure steps.
