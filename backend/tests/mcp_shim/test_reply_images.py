@@ -12,8 +12,10 @@ import httpx
 import pytest
 import uvicorn
 
+from app.services.agent_bridge.attachments import image_type
 from app.services.conversation import limits
 from mcp_shim import agent_mail_server as shim
+from tests.conversation.test_images import TYPES
 
 pytestmark = pytest.mark.invariant
 
@@ -73,11 +75,23 @@ def test_text_and_images_go_in_one_request(calls, picture, tmp_path):
     assert sent["data"]["reply"].isascii() and json.loads(sent["data"]["reply"]) == {
         "body": "Dóne.", "kind": "final", "idempotency_key": KEY, "reference": "K7M2QX", "action": None, "target": None,
         "files": 2}
-    assert [(field, name, content) for field, (name, content, _) in sent["files"]] == [
-        ("file", "file-1", b"one"), ("file", "file-2", b"two")]
+    assert sent["files"] == [("file", ("file-1", b"one", "application/octet-stream")),
+                             ("file", ("file-2", b"two", "application/octet-stream"))]
     assert sent["limits"] == (90, 90, 90) and SECRET not in repr(sent)
     assert shim.REPLY_IMAGES_MAX_BYTES == limits.REPLY_IMAGES_MAX_BYTES
     assert shim.IMAGES_PER_REPLY == limits.IMAGES_PER_MESSAGE
+
+
+def test_each_image_goes_with_the_type_of_its_bytes(calls, tmp_path):
+    """Not the one of its name. The factory looks at the bytes, too, and refuses a file that is no image."""
+    contents = [content for _, content in TYPES.values()]
+    contents += [b"GIF87a", b"", b"%PDF-1.7", b"RIFF\x10\0\0\0WAVEfmt ", *(content[1:] for content in contents)]
+    for number, content in enumerate(contents):
+        path = tmp_path / f"{number}.jpg"
+        path.write_bytes(content)
+        assert reply(str(path))["ok"]
+        [(_, (_, sent, content_type))] = calls[-1]["files"]
+        assert (sent, content_type) == (content, (image_type(content) or ("application/octet-stream",))[0])
 
 
 @pytest.mark.parametrize("images", [None, []])
@@ -187,6 +201,7 @@ def test_after_an_unknown_result_the_same_call_is_the_repeat(calls, picture, mon
 @pytest.mark.parametrize("answer, error, more", [
     ((503, "conversation_files_busy"), {"code": "conversation_files_busy", "status_code": 503}, {"suggestion": AGAIN}),
     ((409, "conversation_key_reused"), {"code": "conversation_key_reused", "status_code": 409}, {}),
+    ((422, "conversation_file_not_utf8"), {"code": "conversation_file_not_utf8", "status_code": 422}, {}),
     ((429, {"code": "conversation_files_limit", "retry_after_seconds": 90}),
      {"code": "conversation_files_limit", "status_code": 429, "retry_after_seconds": 90}, {}),
     ((403, "supervisor_pane_not_bound"), {"code": "supervisor_pane_not_bound", "status_code": 403}, {}),

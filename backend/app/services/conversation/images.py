@@ -127,12 +127,12 @@ def _open_folder(folder: ImageFolder, *, create: bool) -> tuple[int, int | None]
 class _Upload:
     """One file on its way. Until ``finish`` it has a name that is not the name of an image."""
 
-    def __init__(self, allowed: frozenset[FileKind]) -> None:
+    def __init__(self, allowed: frozenset[FileKind], content_type: str | None) -> None:
         self._limit = settings.bridge_attachment_max_bytes
         self._folder: int | None = None
         self._file: BinaryIO | None = None
         self._name: str | None = None
-        self._check, self._size, self._digest = FileCheck(allowed), 0, hashlib.sha256()
+        self._check, self._size, self._digest = FileCheck(allowed, content_type), 0, hashlib.sha256()
 
     def open(self, folder: ImageFolder) -> None:
         self._folder, self._group = _open_folder(folder, create=True)
@@ -178,14 +178,17 @@ class _Upload:
 
 async def write_image(
     folder: ImageFolder, pieces: AsyncIterable[bytes], *, position: int, allowed: frozenset[FileKind] = IMAGES_ONLY,
+    content_type: str | None = None,
 ) -> StoredImage:
     """Store one image, or a file of a kind that the caller allows, while it arrives.
+
+    With a ``content_type``, one of ``CONTENT_TYPES``, the bytes must agree with it. Without one they decide alone.
 
     After an error there is no file, and after a cancellation no half of one.
 
     A cancellation at the very end can leave the complete file. No row means it, so the clean-up deletes it.
     """
-    upload, stored = _Upload(allowed), None
+    upload, stored = _Upload(allowed, content_type), None
     try:
         await _on_disk(upload.open, folder)
         async for piece in pieces:

@@ -17,6 +17,7 @@ from app.api.v1.quiet_json import INVALID, quiet_fields, read_quiet_json
 from app.database import get_db
 from app.services.conversation import images, limits, replies
 from app.services.conversation.claims import Claim, ClaimRefused, claim
+from app.services.conversation.file_types import CONTENT_TYPES, EVERY_KIND
 from app.services.conversation.replies import (
     Reply, ReplyKind, ReplyRefused, ReplyState, reply_state, send_reply,
 )
@@ -41,6 +42,7 @@ _STATUS = {
     "conversation_unprompted_limit": 429, "conversation_files_limit": 429,
     "conversation_file_unreadable": 404,
     "conversation_file_empty": 422, "conversation_file_too_large": 422, "conversation_file_wrong_type": 422,
+    "conversation_file_not_utf8": 422, "conversation_file_unsafe_characters": 422,
     "conversation_files_not_allowed": 422, "conversation_files_too_large": 413,
     "conversation_files_busy": 503, "conversation_file_storage_failed": 503,
 }  # every other ReplyRefused or ClaimRefused is a 409
@@ -111,7 +113,10 @@ def _close_all(files: Iterable[IO[bytes]]) -> None:
 
 @asynccontextmanager
 async def _form(request: Request) -> AsyncIterator[tuple[Reply, list[UploadFile]]]:
-    """The reply and its images, in temporary files that have no name. The names that the caller gave are not used."""
+    """The reply and its files, in temporary files that have no name. The names that the caller gave are not used.
+
+    Each file has one of ``CONTENT_TYPES``. The bytes are compared with it when they are stored.
+    """
     async def body() -> AsyncIterator[bytes]:
         size = 0
         async for chunk in request.stream():
@@ -140,7 +145,13 @@ async def _form(request: Request) -> AsyncIterator[tuple[Reply, list[UploadFile]
             raise _invalid()
         if sum(upload.size for upload in uploads) > limits.REPLY_IMAGES_MAX_BYTES:
             raise ReplyRefused("conversation_files_too_large")
-        yield _reply(fields), uploads
+        reply = _reply(fields)
+        for upload in uploads:
+            if not upload.size:
+                raise ReplyRefused("conversation_file_empty")
+            if upload.content_type not in CONTENT_TYPES:
+                raise ReplyRefused("conversation_file_wrong_type")
+        yield reply, uploads
     finally:
         # The parser stops at the first close that fails. Only this private list of it has every file, also after an
         # error. ``test_a_full_disk_for_temporary_files`` fails when a new version of Starlette has no such list.
@@ -167,7 +178,8 @@ async def _reply_with_images(request: Request, db: AsyncSession, caller: Supervi
         try:
             folder = await asyncio.to_thread(images.image_folder, address)
             for position, upload in enumerate(uploads, 1):
-                stored.append(await images.write_image(folder, _pieces(upload), position=position))
+                stored.append(await images.write_image(
+                    folder, _pieces(upload), position=position, allowed=EVERY_KIND, content_type=upload.content_type))
             limit.reschedule(None)
             state = await send_reply(db, caller, replace(reply, images=tuple(stored)), now=datetime.utcnow())
             # A repeat does not use them. After a commit that fails nobody knows, so the clean-up decides.
@@ -190,8 +202,8 @@ async def _reply_with_images(request: Request, db: AsyncSession, caller: Supervi
 async def reply_to_owner(caller: ReplyingSupervisor, request: Request, db: Database) -> ReplyState:
     """Send a reply once, or read the state of the reply that the same key sent before.
 
-    With images it is a form: ``reply`` has the JSON with their number in ``files``, and each ``file`` is one. A JSON
-    with only the key asks for the state.
+    With images or files it is a form: ``reply`` has the JSON with their number in ``files``, and each ``file`` is one,
+    with its content type. A JSON with only the key asks for the state.
     """
     try:
         if request.headers.get("content-type", "").partition(";")[0].strip().lower() == "multipart/form-data":

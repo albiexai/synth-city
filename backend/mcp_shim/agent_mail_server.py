@@ -315,7 +315,7 @@ def synth_city_supervisor_checkin(preset_id: int, next_check_at: str, note: Opti
 
 
 _SAME_IMAGES = "Repeat this call with the same idempotency_key, text and files. It never sends twice."
-_FACTORY_CODE = re.compile(r"(?:conversation|supervisor)_[a-z_]{1,60}|signin_required")
+_FACTORY_CODE = re.compile(r"(?:conversation|supervisor)_[a-z0-9_]{1,60}|signin_required")
 
 
 class _ImageRefused(Exception):
@@ -349,6 +349,15 @@ def _read_images(paths: list[str]) -> list[bytes]:
             raise _ImageRefused("conversation_files_too_large")
         contents.append(bytes(content))
     return contents
+
+
+def _image_content_type(content: bytes) -> str:
+    """The type by the first bytes, because a name can be wrong. The factory refuses a file that is no image."""
+    for start, content_type in ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
+                                (b"GIF87a", "image/gif"), (b"GIF89a", "image/gif")):
+        if content.startswith(start):
+            return content_type
+    return "image/webp" if content[:4] == b"RIFF" and content[8:12] == b"WEBP" else "application/octet-stream"
 
 
 def _image_error(exc: httpx.HTTPStatusError) -> dict:
@@ -400,7 +409,7 @@ def _reply_with_images(reply: dict, paths: list[str]) -> dict:
         return answer
     return _image_request(
         data={"reply": json.dumps({**reply, "files": len(contents)})},
-        files=[("file", (f"file-{number}", content, "application/octet-stream"))
+        files=[("file", (f"file-{number}", content, _image_content_type(content)))
                for number, content in enumerate(contents, 1)])
 
 
