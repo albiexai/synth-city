@@ -278,12 +278,12 @@ class Loading:
     """The adapter with a host for the files, and what it gave to ``write``."""
 
     def __init__(self, factory, *pieces, **host):
-        self.factory, self.host, self.written = factory, Host(*pieces, **host), b""
+        self.factory, self.host, self.written, self.kind = factory, Host(*pieces, **host), b"", None
         client = factory.slack.client
         factory.slack.client = lambda: client(httpx.MockTransport(self.host))
 
-    async def write(self, pieces):
-        self.written = b"".join([piece async for piece in pieces])
+    async def write(self, pieces, kind):
+        self.kind, self.written = kind, b"".join([piece async for piece in pieces])
 
     async def load(self, link_id=1):
         async with self.factory.sessions() as db:
@@ -305,7 +305,7 @@ async def test_an_image_is_loaded_after_the_proof(factory, proof):
         assert loading.asked == [] and loading.host.requests == []
         await factory.hello(event(OURS) if proof == "event" else event())
         assert factory.channel.is_proved(loading.link) == (proof == "event")
-        assert await loading.load() is None and loading.written == PNG
+        assert await loading.load() is None and (loading.written, loading.kind) == (PNG, "image")
         assert factory.channel.is_proved(loading.link) and len(loading.host.requests) == 1
         assert loading.asked == ["conversations.history", "files.info"][proof == "event":]
         socket = factory.channel.socket
@@ -337,9 +337,10 @@ async def test_an_account_without_a_proof_is_not_asked_for_a_file(factory, why):
     ((429, "Retry-After: 60\r\n", {}), 200, Retry(60)), ({"ok": False, "error": "internal_error"}, 200, Retry(None)),
     ({"ok": False, "error": "missing_scope"}, 200, Refused("missing_scope")),
     (info(user="U9"), 200, Refused("file_of_another_user")), (info(mode="external"), 200, Refused("file_not_at_slack")),
+    (info(mimetype="text/html"), 200, Refused("file_wrong_type")),
     *[({"ok": False, "error": code}, 200, Retry(None)) for code in ("token_revoked", "token_expired", "not_authed")],
     (info(), 503, Retry(None)), (info(), 302, Refused("file_refused")), (info(size=len(PNG) + 1), 200, Retry(None)),
-], ids=["rate limit", "no clear answer", "permission", "another user", "another place", "token revoked",
+], ids=["rate limit", "no clear answer", "permission", "another user", "another place", "another type", "token revoked",
         "token expired", "no token", "host fails", "sign-in page", "not complete"])
 async def test_what_slack_answers_ends_the_try_or_the_image(factory, answer, status, end):
     loading = Loading(factory, PNG, status=status)
