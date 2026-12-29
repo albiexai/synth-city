@@ -220,6 +220,31 @@ async def test_three_at_once_and_one_for_each_chat(world):
     assert world.channel.most == 3 and len(world.channel.calls) == len(world.files()) == 8
 
 
+async def test_a_load_that_ends_while_the_list_is_read_is_not_repeated(world, monkeypatch):
+    """The list still has the image, but its chat has no load any more."""
+    read, end, reads = world.loader._waiting, asyncio.Event(), []
+
+    async def first_load():
+        world.loader.wake()  # the second look
+        await end.wait()
+
+    async def waiting():
+        rows = await read()
+        reads.append([image.external_file_id for image, _ in rows])
+        if len(reads) == 2:
+            end.set()
+            await world.loader._woken.wait()  # the end of the load
+        return rows
+
+    monkeypatch.setattr(world.loader, "_waiting", waiting)
+    world.channel.during = {"F1X1": first_load}
+    await world.write(count=2)
+    await world.run()
+    assert reads[:3] == [["F1X1", "F1X2"], ["F1X1", "F1X2"], ["F1X2"]]
+    assert world.channel.calls == [("F1X1", 0), ("F1X2", 0)]
+    assert await world.state() == ("waiting", None, ["ready"] * 2) and len(world.files()) == 2
+
+
 @pytest.mark.parametrize("answers, proved_after, times", [
     ([Retry(None)] * 9, 0, [0, 5, 35, 155, 575, 995]),  # the message expires after 1200
     ([Retry(60)] * 2, 0, [0, 60, 120]), ([Retry(999_999)], 0, [0]), ([images.ImageStorageFailed()], 0, [0, 5]),
