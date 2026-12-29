@@ -186,6 +186,20 @@ describe("Repository page", () => {
     ]) expect(screen.getByRole("button", { name })).toBeInTheDocument();
   });
 
+  it.each([
+    ["the repository is disabled", { scope_enabled: false }, true],
+    ["team automation is off", { team_automation_enabled: false }, true],
+    ["both are on", {}, false],
+  ])("links to the saved setup step when %s", async (_case, change, shown) => {
+    const response = repository.fresh_overlap.response;
+    serve({ "factory/repositories/1": () => jsonResponse({ ...response, repository: { ...response.repository, ...change } }) });
+    renderRepository();
+    await screen.findByRole("heading", { name: "fixture/shared" });
+    const link = screen.queryByRole("link", { name: "Finish setup: start the agents and switch on" });
+    if (shown) expect(link).toHaveAttribute("href", "/repositories/new?scope_id=1");
+    else expect(link).not.toBeInTheDocument();
+  });
+
   // invariant
   it("opens the edit dialog without asking for the Director key until Save", async () => {
     serve();

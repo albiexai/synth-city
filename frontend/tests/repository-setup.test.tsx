@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { Link, MemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Permissions } from "@/features/auth/usePermissions";
 
@@ -2605,6 +2605,113 @@ describe("guided repository setup", () => {
       await screen.findByText(/Reconcile uncertain create/);
       fireEvent.click(screen.getByRole("button", { name: /Use Synthetic team/ }));
       await screen.findByText(/no longer matches this draft/);
+    });
+  });
+
+  describe("the saved step has an address (#3504)", () => {
+    const address = "/repositories/new?scope_id=55";
+    const savedScope = (extra: Record<string, unknown> = {}) =>
+      ({ ...scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready"), ...extra });
+    function serveSaved(scope = savedScope()) {
+      mockReadyPreflightAndRoster();
+      mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [teamFixture(true)] });
+      mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [scope] });
+    }
+    function Address() {
+      const location = useLocation();
+      return <><output data-testid="address">{location.pathname + location.search}</output><Link to="/repositories/new">Plain wizard</Link></>;
+    }
+    const open = (entry: string) =>
+      render(<MemoryRouter initialEntries={[entry]}><RepositorySetupPage /><Address /></MemoryRouter>);
+    function expectNoWrite() {
+      for (const write of [mocks.createAgentTeamPreset, mocks.createTeamGithubScope, mocks.updateAgentTeamPreset,
+        mocks.updateAgentTeamLeader, mocks.updateTeamGithubScope, mocks.launchAgentTeam]) expect(write).not.toHaveBeenCalled();
+    }
+    async function reviewCurrentActivation() {
+      await screen.findByRole("heading", { name: "Saved configuration" });
+      fireEvent.click(screen.getByRole("button", { name: "Refresh access and label check" }));
+      await screen.findByText(/Current result/);
+      fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+      return screen.findByRole("button", { name: "Enable this scope" });
+    }
+
+    it.each([
+      ["a person merges", {}],
+      ["another daily cap and an old access record", { merge_policy: "auto", max_auto_merges_per_day: 2, github_auth_mode: "unknown" }],
+    ] as const)("opens from the address, writes nothing, and can finish the setup (%s)", async (_case, extra) => {
+      serveSaved(savedScope(extra));
+      mocks.updateTeamGithubScope.mockResolvedValue(savedScope({ ...extra, enabled: true }));
+      open(address);
+
+      await screen.findByRole("heading", { name: "Saved configuration" });
+      expect(screen.getByText(/Repository record #55 is disabled/)).toBeInTheDocument();
+      expect(screen.queryByLabelText("Repository owner")).not.toBeInTheDocument();
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(mocks.apiClient).not.toHaveBeenCalled();
+      expectNoWrite();
+
+      fireEvent.click(await reviewCurrentActivation());
+      await waitFor(() => expect(mocks.updateTeamGithubScope).toHaveBeenCalledWith(55, { enabled: true }, expect.anything()));
+    });
+
+    it("puts the address on the page after a save, and a reload shows the same step", async () => {
+      serveSaved();
+      mocks.createAgentTeamPreset.mockResolvedValue(teamFixture(true));
+      open("/repositories/new");
+      await runDraftToSavedSetup();
+      await waitFor(() => expect(screen.getByTestId("address")).toHaveTextContent(address));
+      // The page that saved stays as it is: its current check is not thrown away.
+      expect(screen.getByText(/Current result/)).toBeInTheDocument();
+
+      cleanup();
+      open(address);
+      await screen.findByRole("heading", { name: "Saved configuration" });
+
+      fireEvent.click(screen.getByRole("link", { name: "Plain wizard" }));
+      expect(await screen.findByLabelText("Repository owner")).toHaveValue("");
+    });
+
+    it.each([
+      ["gone", "This saved repository does not exist."],
+      ["unreadable", "The saved repository could not be read."],
+    ])("says so for a repository that is %s, with no empty form", async (variant, message) => {
+      serveSaved();
+      if (variant === "gone") mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [] });
+      else mocks.fetchAgentTeamPresets.mockRejectedValue(new mocks.ApiHttpError("Server said no", 500));
+      open(address);
+
+      expect(await screen.findByText(message, { exact: false })).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Repositories" })).toHaveAttribute("href", "/repositories");
+      expect(screen.queryByLabelText("Repository owner")).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Saved configuration" })).not.toBeInTheDocument();
+    });
+
+    it("shows a person without the permission the step and what is missing", async () => {
+      const allowed = mocks.permissions.whyNot;
+      mocks.permissions.whyNot = () => "Only an admin or a team director can do this.";
+      mocks.permissions.role = "member";
+      try {
+        serveSaved();
+        open(address);
+        await screen.findByRole("heading", { name: "Saved configuration" });
+        expect(screen.getAllByText("Only an admin or a team director can do this.").length).toBeGreaterThan(0);
+        fireEvent.click(screen.getByRole("button", { name: "Review current activation and overlap" }));
+        expect(mocks.fetchConfigurationObservation).not.toHaveBeenCalled();
+        expectNoWrite();
+      } finally {
+        mocks.permissions.whyNot = allowed;
+      }
+    });
+
+    it("refuses to enable a repository that changed after the page was opened", async () => {
+      serveSaved();
+      open(address);
+      const enable = await reviewCurrentActivation();
+      mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [savedScope({ base_ref: "origin/another" })] });
+      fireEvent.click(enable);
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(/saved scope changed/i);
+      expectNoWrite();
     });
   });
 });
