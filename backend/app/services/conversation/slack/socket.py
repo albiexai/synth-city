@@ -207,6 +207,10 @@ class SlackSocket:
         if bots and not self._proved:
             self._proved = True
             self._report("connected")
-        elif not self._proved:  # Slack does not repeat this event, so what the owner wrote is lost: a gap
+        event = payload.get("event")
+        if isinstance(event, dict) and event.get("type") == "reaction_added" and (
+                event.get("user") == identity.bot_user_id):
+            return False  # Our own eyes, not an act of a person. Nothing of the owner is lost, so this is no gap.
+        if not self._proved:  # Slack does not repeat this event, so what the owner wrote is lost: a gap
             self._report("connected", "app_not_confirmed", again=True)
         return self._proved

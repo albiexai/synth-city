@@ -56,7 +56,7 @@ Your message waits while the factory loads its files. This wait has no notice. Y
 | Failed | It was not delivered. The notice says why | Correct the cause and send it again |
 | Expired | It waited for 20 minutes | Send it again if you still need it |
 
-You see a state through its notice and through the Supervisor's answer. All notices start with `Synth City:`.
+You see a state through its notice and through the Supervisor's answer. In Slack, [the eyes 👀 on your message](/guide/connect-slack#the-eyes-on-your-message) show that it was delivered and has no answer yet. All notices start with `Synth City:`.
 
 | The notice says | What to do |
 |---|---|

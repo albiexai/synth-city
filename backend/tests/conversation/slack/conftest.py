@@ -11,7 +11,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosedError
 from websockets.protocol import State
 
-from app.services.conversation import sender
+from app.services.conversation import seen_sign, sender
 from app.services.conversation.slack import socket as slack_socket
 from app.services.conversation.slack.client import SlackClient
 
@@ -110,13 +110,27 @@ def served_links(monkeypatch) -> asyncio.Queue:
     return served
 
 
+def shown_signs(monkeypatch) -> asyncio.Queue:
+    """It gets the number of each message whose sign needs nothing more."""
+    shown, serve = asyncio.Queue(), seen_sign.SeenSigns._serve
+
+    async def serve_and_tell(this, message_id):
+        await serve(this, message_id)
+        shown.put_nowait(message_id)
+
+    monkeypatch.setattr(seen_sign.SeenSigns, "_serve", serve_and_tell)
+    return shown
+
+
 class Chats:
     """The direct messages of the workspace. Slack lets a bot only into its own ones."""
 
     def __init__(self, slack: FakeSlack, now, **bots: str):
         self.slack, self.now, self.bots, self.posts = slack, now, {"D1": "B1", "D2": "B1", **bots}, []
         self.lose_answers, self.posted = False, asyncio.Queue()
-        slack.answers |= {"chat.postMessage": self._post, "conversations.history": self._history}
+        self.eyes: set[tuple[str, str]] = set()  # the chats and messages that have them now
+        slack.answers |= {"chat.postMessage": self._post, "conversations.history": self._history,
+                          "reactions.add": self.add, "reactions.remove": self.remove}
 
     def _is_in(self, form):
         return self.bots.get(form["channel"]) == self.slack.answers["auth.test"]["bot_id"]
@@ -130,11 +144,31 @@ class Chats:
         self.posted.put_nowait(form["channel"])
         return None if self.lose_answers else {"ok": True, "ts": self.posts[-1]["ts"]}
 
+    def add(self, form):
+        return self._react(form, "already_reacted", self.eyes.add, (form["channel"], form["timestamp"]) in self.eyes)
+
+    def remove(self, form):
+        return self._react(form, "no_reaction", self.eyes.discard,
+                           (form["channel"], form["timestamp"]) not in self.eyes)
+
+    def _react(self, form, done, change, is_done):
+        assert form["name"] == "eyes"
+        if not self._is_in(form):
+            return {"ok": False, "error": "channel_not_found"}
+        change((form["channel"], form["timestamp"]))
+        return {"ok": False, "error": done} if is_done else {"ok": True}
+
     def _history(self, form):
         if not self._is_in(form):
             return {"ok": False, "error": "channel_not_found"}
         return {"ok": True, "messages": [
             post for post in self.posts if post["channel"] == form["channel"] and post["ts"] >= form.get("oldest", "")]}
+
+    @property
+    def signs(self) -> list[tuple[str, str]]:
+        """Each call for a sign, and the message."""
+        return [(method.removeprefix("reactions."), form["timestamp"]) for method, _, form in self.slack.calls
+                if method.startswith("reactions.")]
 
     @property
     def calls(self) -> list[tuple[str, str]]:

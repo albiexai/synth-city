@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.config import settings
-from app.services.conversation.channels import Prepared, Refused, Retry, Sent, Unclear
+from app.services.conversation.channels import NotShown, Prepared, Refused, Retry, Sent, Unclear
 from app.services.conversation.file_types import FileKind, declared_kind
 
 # These libraries write addresses and headers to the log at lower levels.
@@ -39,9 +39,9 @@ _NOT_ACCEPTED = frozenset({"no_connection", "ratelimited", "rate_limited"})  # S
 _UNCLEAR = frozenset({
     "no_clear_answer", "internal_error", "fatal_error", "file_update_failed", "service_unavailable"})
 _KNOWN = TOKEN_REFUSED | _NOT_ACCEPTED | _UNCLEAR | {
-    "access_denied", "channel_not_found", "file_deleted", "file_not_found", "is_archived", "missing_scope",
-    "msg_too_long", "no_permission", "not_authed", "not_in_channel", "restricted_action", "team_added_to_org",
-    "token_expired",
+    "access_denied", "already_reacted", "channel_not_found", "file_deleted", "file_not_found", "is_archived",
+    "message_not_found", "missing_scope", "msg_too_long", "no_permission", "no_reaction", "not_authed",
+    "not_in_channel", "restricted_action", "team_added_to_org", "token_expired", "too_many_reactions",
 }
 _FILES = "https://files.slack.com/"  # With the slash, nothing can follow the name of the host.
 _FILE_ID = re.compile(r"[A-Z0-9]{1,40}")
@@ -176,6 +176,16 @@ class SlackClient:
             return _meaning(error)
         sent_at = _time_of(body.get("ts"))
         return Sent(body["ts"], sent_at) if sent_at else Unclear()
+
+    async def react(self, channel: str, ts: str, *, on: bool) -> NotShown | None:
+        """Put our eyes on this message, or take them away. None also when that was done before."""
+        method, done = ("reactions.add", "already_reacted") if on else ("reactions.remove", "no_reaction")
+        try:
+            await self._call(method, self._bot_token, channel=channel, timestamp=ts, name="eyes")
+        except SlackError as error:
+            if error.code != done:
+                return NotShown(error.code, error.code in _NOT_ACCEPTED | _UNCLEAR, error.after_seconds)
+        return None
 
     async def can_read(self, channel: str) -> bool | Retry:
         """Whether the bot is in this chat: Slack lets it read no other one. What it read is not used.

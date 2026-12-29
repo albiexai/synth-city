@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.database import ConversationLink
 from app.services.conversation import channels
-from app.services.conversation.channels import Prepared, Refused, Retry, Sent, Unclear
+from app.services.conversation.channels import NotShown, Prepared, Refused, Retry, Sent, Unclear
 from app.services.conversation.file_types import FileKind
 from app.services.conversation.limits import CLOCK_AHEAD_ACCEPTED
 from app.services.conversation.slack import events
@@ -113,6 +113,12 @@ class SlackChannel:
         """What ``_obstacle`` found, without a question to Slack."""
         return (self.socket.status.state != "refused" and self.socket.account_key == link.account_key
                 and self._proof().done)
+
+    async def show_seen(self, link: ConversationLink, external_message_id: str, *, on: bool) -> NotShown | None:
+        """The eyes. It never asks Slack for the proof: a limit or a refusal there would hold back the next answer."""
+        if not self.is_proved(link):
+            return NotShown("account_not_proved", again=self.socket.account_key in (None, link.account_key))
+        return await self._client.react(link.chat_key, external_message_id, on=on)
 
     async def load(
         self, link: ConversationLink, file_id: str, write: Callable[[AsyncIterable[bytes], FileKind], Awaitable[None]],
