@@ -122,6 +122,16 @@ def command_names(argv):
     return names
 
 
+def is_kill_server(name):
+    """True when tmux reads this command name as kill-server.
+
+    tmux takes any unique prefix of a command name. "kill-s" and "kill-se" are
+    shared with kill-session, so the shortest unique form is "kill-ser".
+    Aliases that a tmux configuration file defines are out of scope.
+    """
+    return len(name) >= len("kill-ser") and "kill-server".startswith(name)
+
+
 def targets_live(socket, *, deny_legacy=False):
     if socket is None:
         return True
@@ -177,7 +187,7 @@ def main(argv=None):
         return 0
     socket = caller_socket(args)
     commands = command_names(args)
-    if "kill-server" in commands and targets_live(socket, deny_legacy=True):
+    if any(is_kill_server(name) for name in commands) and targets_live(socket, deny_legacy=True):
         print("agent-tmux: refusing kill-server against the live agent server", file=sys.stderr)
         return 1
     if socket is not None and not targets_live(socket):
