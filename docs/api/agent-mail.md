@@ -179,6 +179,8 @@ A member gets at most one automatic wake in 30 seconds. A wake that this cooldow
 
 Otherwise the wake waits for a later poll, without a time limit. An unknown native state also waits. A wake that the terminal refused is not repeated. If the server stopped in between, the audit decides: with only a `claimed` row, a later poll sends the wake after 5 minutes; with an `attempted` row as well, its outcome is unknown and it is not sent again. Without an active repository scope there is no poll, so nothing is sent later.
 
+A late wake can find a box that refuses it (see the table above). The audit then has one `deferred` attempt. Later polls write nothing while the box stays so, and a poll that finds the box free sends the wake. The Leader and the Supervisor get the silent-member notice once, after the wake follow-up delay, if the member has no Mail action since that attempt and its native state is known to be idle from before it. The notice says that the box holds unsent input or shows an open question. When the harness itself reports an open question before the first attempt, the wake is not tried, so there is no notice.
+
 ### Retire Dead Pane
 
 ```http

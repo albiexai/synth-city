@@ -23,13 +23,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.config import settings
 from app.database import Base
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, GithubOwnerObservationPause, GithubWorkItem, MailAgentSession, MailReceipt,
-    MailTeamMember, MailWakeAttempt, TeamGithubScope,
+    AgentTeamPreset, AgentTeamSlot, GithubOwnerObservationPause, GithubWorkItem, MailAgentSession, MailMessage,
+    MailReceipt, MailTeamMember, MailWakeAttempt, TeamGithubScope,
 )
 from app.models.schemas import MailMessageCreate
 from app.services import wake_followup_service as followup_module
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_status_service import agent_status_service
+from app.services.agent_team_supervisor_service import is_supervisor_message
 from app.services.wake_followup_service import WakeFollowupService
 from app.utils import peer_process
 
@@ -84,6 +85,31 @@ def outside(monkeypatch):
     yield state
     for model in (MailReceipt, MailWakeAttempt):
         event.remove(model, "before_insert", stamp)
+
+
+QUESTION = (Path(__file__).resolve().parents[1] / "fixtures/native_screens/claude-question-form.txt").read_text()
+
+
+@pytest.fixture
+def pane(outside, monkeypatch):
+    """A Claude Code input box that shows what was typed, until Enter. ``screen`` replaces the whole screen."""
+    state = SimpleNamespace(typed="", question=False, screen=None, typings=0)
+    run = subprocess.run
+
+    def claude(args, **options):
+        if args[1] == "capture-pane":
+            rule = "─" * 40
+            shown = state.screen or (QUESTION if state.question else f"{rule}\n❯ {state.typed}\n{rule}\n")
+            return SimpleNamespace(returncode=0, stdout=shown)
+        if "-l" in args:
+            state.typings += 1
+            state.typed += args[-1]
+        elif args[-1] == "Enter":
+            state.typed = ""
+        return run(args, **options)
+
+    monkeypatch.setattr(subprocess, "run", claude)
+    return state
 
 
 async def seed(db):
@@ -258,6 +284,48 @@ async def test_a_held_back_wake_that_names_no_message_is_only_recorded(db, outsi
     assert outside.wakes == 1
 
 
+async def test_a_second_wake_for_the_pane_waits_for_the_first_enter(store, outside, pane, monkeypatch):
+    async with store() as first, store() as second:
+        world = await seed(first)
+        await mail(world, "12:00:00", nudge=False)
+        loop, events = asyncio.get_running_loop(), []
+        at_enter, release = asyncio.Event(), asyncio.Event()
+        run = subprocess.run
+
+        def tmux(args, **options):
+            if "-l" in args:
+                events.append("type")
+            elif args[-1] == "Enter":
+                if not at_enter.is_set():  # the first Enter waits here, in the send's own thread
+                    loop.call_soon_threadsafe(at_enter.set)
+                    asyncio.run_coroutine_threadsafe(release.wait(), loop).result(timeout=10)
+                events.append("enter")
+            return run(args, **options)
+
+        def wake(db, **options):
+            return agent_mail_service._wake_member(db, world.member.id, Clock.current, **options)
+
+        async def guard():
+            events.append("guard of the second")
+            if len(events) == 1:  # the pane is still free: the first wake takes it now
+                started.append(asyncio.create_task(wake(first)))
+                async with asyncio.timeout(10):
+                    await at_enter.wait()
+            return True
+
+        monkeypatch.setattr(subprocess, "run", tmux)
+        started = []
+        waiting = asyncio.create_task(wake(second, delivery_guard=guard))
+        async with asyncio.timeout(10):
+            await at_enter.wait()
+        done, _ = await asyncio.wait({waiting}, timeout=1)
+        assert not done and events == ["guard of the second", "type"]
+        release.set()
+        async with asyncio.timeout(10):
+            await asyncio.gather(waiting, *started)
+    assert events == ["guard of the second", "type", "enter", "guard of the second", "type", "enter"]
+
+
 WAKES = {  # each call and the message that it names; a wake with "bypass" has no cooldown and is never held back
     "api/v1/agent_mail.py": ["[response.request_message_id]", "[message.id]", "[linked.id]"],
     "services/agent_mail_service.py": ["[message.id]"],
@@ -357,21 +425,105 @@ async def test_a_wake_that_the_transport_refused_is_not_repeated(held, outside):
     assert (await held.db.get(MailWakeAttempt, 2)).failure_code == "wake_transport_failed"
 
 
-async def test_a_late_wake_that_finds_other_input_is_tried_again(held, outside, monkeypatch):
-    box, run = ["a note of my own"], subprocess.run
-
-    def claude(args, **options):
-        if args[1] == "capture-pane":
-            rule = "─" * 40
-            return SimpleNamespace(returncode=0, stdout=f"{rule}\n❯ {box[0]}\n{rule}\n")
-        if "-l" in args:
-            box[0] += args[-1]
-        return run(args, **options)
-
-    monkeypatch.setattr(subprocess, "run", claude)
+async def test_a_late_wake_that_finds_other_input_is_tried_again(held, outside, pane):
+    pane.typed = "a note of my own"
     assert await sweep(held, "12:04:00") == [] and outside.wakes == 1
-    box[0] = ""
+    pane.typed = ""
     assert await sweep(held, "12:05:00") == [held.member.id] and outside.wakes == 2
+
+
+async def add_leader(world):
+    """A Leader and a Supervisor for the team, and a follow-up delay of 5 minutes."""
+    where = {"repo_id": "r", "repo_path": "/tmp/r", "repo_name": "r"}
+    slot = AgentTeamSlot(preset_id=world.preset.id, display_name="lead", provider="claude-code", **where)
+    world.db.add(slot)
+    await world.db.flush()
+    world.db.add(MailTeamMember(identity_key="slot:lead", display_name="lead", participant_kind="team_slot",
+                                team_preset_id=world.preset.id, team_slot_id=slot.id, **where))
+    world.preset.leader_slot_id, world.preset.supervisor_actor_id = slot.id, 6
+    world.preset.wake_followup_delay_seconds = 300
+    await world.db.commit()
+
+
+async def notices(world):
+    """The Leader's notice and then the Supervisor's one."""
+    return list((await world.db.scalars(select(MailMessage).where(
+        MailMessage.delivery_key.like("rewake-notice:%")).order_by(MailMessage.delivery_key))).all())
+
+
+async def audit(world):
+    return list((await world.db.execute(select(MailWakeAttempt.reason_code, MailWakeAttempt.result)
+                                        .order_by(MailWakeAttempt.id))).all())
+
+
+@pytest.mark.parametrize("holds", ["a draft", "an open question"])
+async def test_a_late_wake_that_input_blocks_ends_in_one_notice_to_each(held, outside, pane, holds):
+    await add_leader(held)
+    pane.typed, pane.question = "a note of my own", holds == "an open question"
+    await sweep(held, "12:04:00")
+    rows = await audit(held)
+    assert rows[-2:] == [("held_back:2", "cancelled"), ("held_back:2", "deferred")]
+
+    await sweep(held, "12:08:59")
+    assert await notices(held) == []
+    for minute in range(9, 19):
+        await sweep(held, f"12:{minute:02}:00")
+
+    assert await audit(held) == rows
+    leader, supervisor = await notices(held)
+    assert leader.delivery_key.endswith(":leader") and supervisor.delivery_key.endswith(":supervisor")
+    for message in (leader, supervisor):
+        assert "b2" in message.body_markdown and "#1" in message.body_markdown
+        assert "unsent input or shows an open question" in message.body_markdown
+        assert "re-w" not in message.body_markdown.lower()
+    assert leader.subject == "A wake cannot be sent: b2"
+    assert supervisor.subject == "Re-wake without activity" and is_supervisor_message(supervisor)
+    assert (pane.typings, outside.wakes) == (0, 1)
+
+
+@pytest.mark.parametrize("freed_at, sent", [("12:05:00", 0), ("12:10:00", 2)])
+async def test_the_late_wake_goes_out_once_when_the_box_is_free(held, outside, pane, freed_at, sent):
+    await add_leader(held)
+    pane.typed = "a note of my own"
+    await sweep(held, "12:04:00")
+    if sent:
+        await sweep(held, "12:09:30")
+    pane.typed = ""
+    assert await sweep(held, freed_at) == [held.member.id]
+    outside.native.idle_since = datetime(2026, 12, 26, 12, 30, tzinfo=timezone.utc)  # the member then acted
+    for at in ("12:20:00", "12:40:00"):
+        assert await sweep(held, at) == []
+    assert (outside.wakes, len(await notices(held))) == (2, sent)
+
+
+@pytest.mark.parametrize("instead", ["read the Mail", "unknown state", "acted", "box unreadable"])
+async def test_a_blocked_wake_gives_no_notice_without_proof(held, outside, pane, instead):
+    await add_leader(held)
+    pane.typed = "a note of my own"
+    await sweep(held, "12:04:00")
+    known = vars(outside.native).copy()
+    if instead == "read the Mail":
+        Clock.current += timedelta(minutes=1)
+        await read_new(held)
+        pane.typed = ""
+    elif instead == "unknown state":
+        outside.native.activity_state = "unknown"
+    elif instead == "acted":
+        outside.native.idle_since = datetime(2026, 12, 26, 12, 5, tzinfo=timezone.utc)
+    else:  # the late wake cannot go now, the member is idle, and the screen is not recognised
+        held.pause.status, pane.screen = "paused", "a screen of a later version"
+        await held.db.commit()
+
+    await sweep(held, "12:10:00")
+
+    assert await notices(held) == []
+    assert outside.wakes == 1
+    if instead != "read the Mail":  # the control: with the proof the notice goes out
+        vars(outside.native).update(known)
+        pane.screen, held.pause.status = None, "ended"
+        await held.db.commit()
+        await sweep(held, "12:11:00")
+        assert len(await notices(held)) == 2
 
 
 @pytest_asyncio.fixture(params=["sqlite", "postgresql"])
@@ -398,13 +550,18 @@ async def store(request, tmp_path):
         await admin.dispose()
 
 
-async def test_two_overlapping_sweeps_send_one_late_wake(store, outside, monkeypatch):
+@pytest.mark.parametrize("after_a_deferral", [False, True])
+async def test_two_overlapping_sweeps_send_one_late_wake(store, outside, pane, monkeypatch, after_a_deferral):
     async with store() as first, store() as second:
         world = await seed(first)
         member_id = world.member.id
         await mail(world, "12:02:51")
         await read_new(world)
         await mail(world, "12:03:08")
+        if after_a_deferral:
+            pane.typed = "a note of my own"
+            assert await sweep(world, "12:03:40") == []
+            pane.typed = ""
         Clock.current = datetime(2026, 12, 26, 12, 4)
         chosen, checked, both_checked = asyncio.Barrier(2), [], asyncio.Event()
         ready = WakeFollowupService._may_wake_held_back
@@ -435,5 +592,7 @@ async def test_two_overlapping_sweeps_send_one_late_wake(store, outside, monkeyp
         # Two services: the lock inside one process does not help two processes.
         woken = await asyncio.gather(WakeFollowupService().tick(first), WakeFollowupService().tick(second))
         rows = await second.scalars(select(MailWakeAttempt.result).where(MailWakeAttempt.reason_code == "held_back:2"))
-        assert (sorted(woken), checked, sorted(rows)) == ([[], [member_id]], [False, True], ["claimed", "delivered"])
+        earlier = ["cancelled", "deferred"] if after_a_deferral else []
+        assert (sorted(woken), checked) == ([[], [member_id]], [False, True])
+        assert sorted(rows) == sorted([*earlier, "claimed", "delivered"])
     assert outside.wakes == 2
