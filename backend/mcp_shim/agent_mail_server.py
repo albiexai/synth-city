@@ -35,8 +35,9 @@ API = f"{DECK_API}/agent-mail"
 DECK_HTTP_TIMEOUT = httpx.Timeout(connect=0.5, read=15.0, write=5.0, pool=0.5)
 OFFLINE_BACKOFF_SECONDS = 2.0
 IMAGES_PER_REPLY = 5
-REPLY_IMAGES_MAX_BYTES = 20 * 1024 * 1024  # all images of one reply together; the factory limits each one
-# In all, also for writing: the factory waits up to 60 seconds for the turn of a reply before it reads the images.
+REPLY_IMAGES_MAX_BYTES = 20 * 1024 * 1024  # all files of one reply together; the factory limits each one
+# For the whole call, also for writing: the factory waits up to 60 seconds for the turn of a reply before it reads
+# the files.
 IMAGE_REPLY_SECONDS = 90.0
 HEARTBEAT_INTERVAL_SECONDS = 60.0
 HEARTBEAT_REQUEST_BUDGET_SECONDS = 15.0
@@ -315,11 +316,47 @@ def synth_city_supervisor_checkin(preset_id: int, next_check_at: str, note: Opti
 
 
 _SAME_IMAGES = "Repeat this call with the same idempotency_key, text and files. It never sends twice."
+_OTHER_CALL = (
+    "data is the state of an earlier call with this key, which had another text or other files. This call sent "
+    "nothing. For a new message, make a new key.")
+_IMAGE_ENDINGS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+_FILE_TYPES = {".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/markdown", ".csv": "text/csv",
+               ".json": "application/json", ".log": "text/plain"}
+# From app/utils/safe_paths.py, because this server runs alone. A test compares them. The endings and folders of that
+# list need no copy: no such ending is allowed here, and every such folder starts with a dot.
+_SECRET_NAMES = frozenset({
+    ".credentials.json", "credentials.json", "auth.json", ".env", ".netrc", ".git-credentials", ".pgpass",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+})
+_SECRET_PREFIXES = (".env.", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")
 _FACTORY_CODE = re.compile(r"(?:conversation|supervisor)_[a-z0-9_]{1,60}|signin_required")
 
 
 class _ImageRefused(Exception):
     """Its text is a fixed code, never a path."""
+
+
+def _ending(path: str) -> str:
+    return os.path.splitext(path)[1].lower()
+
+
+def _check_path(path: str) -> None:
+    """Refuse a path that must not be sent, without opening it. This prevents mistakes with the usual places.
+
+    It cannot know what is inside an ordinary file.
+    """
+    ending = _ending(path)
+    if ending in _IMAGE_ENDINGS:
+        return
+    if ending not in _FILE_TYPES:
+        raise _ImageRefused("conversation_file_wrong_type")
+    try:
+        parts = os.path.realpath(path).lower().split(os.sep)
+    except (OSError, ValueError):  # ValueError: a character that no path can have
+        raise _ImageRefused("conversation_file_not_allowed") from None
+    if (any(part.startswith(".") for part in parts) or parts[-1] in _SECRET_NAMES
+            or parts[-1].startswith(_SECRET_PREFIXES)):
+        raise _ImageRefused("conversation_file_not_allowed")
 
 
 def _read_images(paths: list[str]) -> list[bytes]:
@@ -379,12 +416,13 @@ def _image_error(exc: httpx.HTTPStatusError) -> dict:
     return result
 
 
-def _image_request(**body) -> dict:
-    """Send images, or ask for the state of a key. An error has only fixed codes, and no text from anywhere."""
+def _image_request(deadline: float, **body) -> dict:
+    """Send files, or ask for the state of a key. An error has only fixed codes, and no text from anywhere."""
+    seconds = max(0.01, deadline - time.monotonic())
     try:
         result = _synth_city_request(
-            "POST", "conversation", "/replies", total_timeout=IMAGE_REPLY_SECONDS, error_result=_image_error,
-            timeout=httpx.Timeout(IMAGE_REPLY_SECONDS, connect=0.5, pool=0.5), **body)
+            "POST", "conversation", "/replies", total_timeout=seconds, error_result=_image_error,
+            timeout=httpx.Timeout(seconds, connect=0.5, pool=0.5), **body)
     except Exception:  # an answer that cannot be read
         result = _unreachable_result("")
     if not result["ok"] and result["error"]["code"] == "synth_city_unreachable":
@@ -400,17 +438,29 @@ def _reply_with_images(reply: dict, paths: list[str]) -> dict:
     if len(paths) > IMAGES_PER_REPLY:
         return {"ok": False, "error": {"code": "conversation_request_invalid"}}
     try:
+        for path in paths:
+            _check_path(path)
+    except _ImageRefused as refusal:
+        return {"ok": False, "error": {"code": str(refusal)}}
+    deadline, only_key = time.monotonic() + IMAGE_REPLY_SECONDS, {"idempotency_key": reply["idempotency_key"]}
+    try:
         contents = _read_images(paths)
     except _ImageRefused as refusal:
         # An earlier call with this key can have been sent, when the files were still there.
-        answer = _image_request(json={"idempotency_key": reply["idempotency_key"]})
+        answer = _image_request(deadline, json=only_key)
         if not answer["ok"] and answer["error"]["code"] == "conversation_file_unreadable":
             return {"ok": False, "error": {"code": str(refusal)}}  # The factory does not know the key.
         return answer
-    return _image_request(
-        data={"reply": json.dumps({**reply, "files": len(contents)})},
-        files=[("file", (f"file-{number}", content, _image_content_type(content)))
-               for number, content in enumerate(contents, 1)])
+    answer = _image_request(
+        deadline, data={"reply": json.dumps({**reply, "files": len(contents)})},
+        files=[("file", (f"file-{number}", content, _FILE_TYPES.get(_ending(path)) or _image_content_type(content)))
+               for number, (path, content) in enumerate(zip(paths, contents), 1)])
+    if not answer["ok"] and answer["error"]["code"] == "conversation_key_reused":
+        # A file can have changed since a call without an answer. It stays an error: this call was not sent.
+        state = _image_request(deadline, json=only_key)
+        if state["ok"]:
+            answer |= {"data": state["data"], "suggestion": _OTHER_CALL}
+    return answer
 
 
 @mcp.tool()
@@ -433,9 +483,12 @@ def synth_city_reply_to_owner(
     idempotency_key is 8 to 64 characters of A-Z a-z 0-9 _ -. Make a new key for each new message. If the outcome is
     unknown, repeat the call with the same key and the same arguments: it never sends twice. The same call later
     reads the state again: queued, sent or failed.
-    files are absolute paths of up to 5 PNG, JPEG, GIF or WebP images, not links, 10 MB each and 20 MB together. They
-    arrive after the body, which is still required. Not with confirmation_request. Such a call can take 90 seconds.
-    If it ends without an answer, repeat it with the same key, body and files.
+    files are absolute paths of up to 5 files, not links, 10 MB each and 20 MB together: images (.png .jpg .jpeg .gif
+    .webp), .pdf, and text in UTF-8 (.txt .md .csv .json .log). A PDF or text from a hidden folder, or with the name
+    of a credential file, is refused. So copy a file that you received into your checkout first. Look through a log
+    before you send it. The files arrive after the body, which is still required. Not with confirmation_request.
+    Such a call can take 90 seconds. If it ends without an answer, repeat it with the same key, body and files. The
+    files must not change until then, so copy a log that still grows and send the copy.
     The body is plain text of at most 20,000 characters and 20 parts. Very long code fence marks can need more
     parts, and are refused.
     """

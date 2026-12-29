@@ -61,7 +61,8 @@ async def test_resume_passes_the_charter(env, monkeypatch, provider, mode):
 
 @each_launch
 async def test_charter_is_under_8000_bytes(provider, mode):
-    assert 3000 < len(charter.charter(provider, mode, API_COMMAND).encode()) < 8000
+    text = charter.charter(provider, mode, API_COMMAND)
+    assert 3000 < len(text.encode()) < 8000 and "Never send a secret by chat, also not in a file." in text
 
 
 async def test_the_script_path_is_filled_in():

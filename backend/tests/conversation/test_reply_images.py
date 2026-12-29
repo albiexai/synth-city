@@ -443,6 +443,17 @@ async def test_the_tool_and_the_route_understand_each_other(pane, sessions, fold
     assert await tool("synthetic-key-1", picture, picture) == first
     assert await tool("synthetic-key-2", picture) == {"ok": False, "error": {"code": UNREADABLE[1]}}
     assert await sent(sessions) == [(2, "final")] and len(files(folder)) == 2
+    table, log = tmp_path / f"{MARK}.csv", tmp_path / f"{MARK}.log"
+    table.write_bytes(TABLE)
+    log.write_bytes(b"one\n")
+    other = await tool("synthetic-key-3", table, log)
+    async with sessions() as db:
+        assert (await db.scalars(select(ConversationImage.mime_type).order_by(ConversationImage.id))).all()[2:] == [
+            "text/csv", "text/plain"]
+    log.write_bytes(b"one\ntwo\n")
+    again = await tool("synthetic-key-3", table, log)
+    assert (again["ok"], again["error"]["code"], again["data"]) == (False, "conversation_key_reused", other["data"])
+    assert len(await sent(sessions)) == 2 and len(files(folder)) == 4
 
 
 async def test_while_images_are_off_nothing_changes(pane, sessions, folder, monkeypatch):
