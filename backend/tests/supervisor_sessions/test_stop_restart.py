@@ -32,7 +32,9 @@ from app.services.providers.base import SpawnCommandOptions
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from tests.auth_clients import gated_app
-from tests.supervisor_sessions.test_launch import _api, _charter, _launch, _model_slot, _owned_binding, env as env
+from tests.supervisor_sessions.test_launch import (
+    ASKS, _api, _charter, _launch, _model_slot, _owned_binding, env as env,
+)
 from tests.users.test_mobile_sessions import mobile_config as mobile_config
 from tests.users.test_user_sessions import signin_config as signin_config
 
@@ -195,11 +197,18 @@ async def _change(env, row, **values):
         await db.commit()
 
 
-async def test_restart_reuses_the_recorded_mode(env, monkeypatch):
-    monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,full_access")
-    row = await _launch(env, payload=env.payload.model_copy(update={"permission_mode": "full_access"}))
+@pytest.mark.parametrize("mode", ["unattended", "ask", "full_access"])
+@pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+async def test_restart_reuses_the_recorded_mode(env, monkeypatch, provider, mode):
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,unattended,full_access")
+    row = await _launch(env, payload=env.payload.model_copy(update={"provider": provider, "permission_mode": mode}))
     new = await _restart(env, row, _fake_runtime(env, row, monkeypatch))
-    assert new.id != row.id and new.permission_mode == "full_access"
+    assert new.id != row.id and new.permission_mode == mode
+    # The new conversation gets the same command, apart from its own session id.
+    first, second = (get_provider(provider).build_spawn_command(replace(options, session_id=None))
+                     for _, options, _ in env.spawner.calls)
+    assert second == first
+    assert (first[-len(ASKS[provider]):] == ASKS[provider]) == (mode == "ask")
 
 
 @pytest.mark.parametrize("setting, recorded, code, status", [
@@ -446,6 +455,28 @@ async def test_old_session_reads_as_ask(env, monkeypatch):
     assert (await _restart(env, row, _fake_runtime(env, row, monkeypatch))).permission_mode == "ask"
 
 
+@pytest.mark.parametrize("start", ["plain", "resume"])
+@pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+async def test_session_without_a_recorded_mode_asks_after_a_restart(env, monkeypatch, provider, start):
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "full_access,ask")
+    row = await _launch(env, payload=env.payload.model_copy(update={"provider": provider}))
+    await _change(env, row, permission_mode=None, harness_session_id=row.harness_session_id or str(uuid4()))
+    records = Mock(spec=service.HarnessRecords)
+    records.claude_session_exists.return_value = True
+    async with env.sessions() as db:
+        new = await service.restart(db, env.principal, row.id, service.SupervisorRestart(mode=start),
+                                    probe=_fake_runtime(env, row, monkeypatch), spawner=env.spawner, records=records)
+    options = env.spawner.calls[-1][1]
+    command = get_provider(provider).build_spawn_command(options)
+    assert (new.permission_mode, options.mode) == ("ask", start)
+    expected = [*_charter(provider, "ask"), *ASKS[provider]]
+    if provider == "claude-code":
+        assert command == ["claude", "--session-id" if start == "plain" else "--resume", options.session_id, *expected]
+    else:
+        assert command == ["codex", "--cd", str(env.path), *expected,
+                           *(["resume", options.session_id] if start == "resume" else [])]
+
+
 async def test_every_session_answer_has_the_mode(env, monkeypatch):
     monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,full_access")
     url = "/api/v1/supervisor-sessions"
@@ -525,7 +556,7 @@ async def _resumed_command(env, monkeypatch, provider, mode="ask"):
 @pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
 async def test_verified_resume_reaches_real_launcher_with_exact_argv(env, monkeypatch, provider):
     command, session_id = await _resumed_command(env, monkeypatch, provider)
-    given = _charter(provider, "ask")
+    given = [*_charter(provider, "ask"), *ASKS[provider]]
     expected = ["claude", "--resume", session_id, *given] if provider == "claude-code" else [
         "codex", "--config", 'mcp_servers.albiex-synth-city-mail.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]',
         "--config", "mcp_servers.albiex-synth-city-mail.tool_timeout_sec=120", "--cd", str(env.path), *given, "resume", session_id,

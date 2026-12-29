@@ -6,7 +6,8 @@ import 'factory_client.dart';
 
 const harnessNames = {'claude-code': 'Claude Code', 'codex-cli': 'Codex CLI'};
 const _asks =
-    'It stops at each prompt until you answer. Chat messages wait too.';
+    'It stops at each prompt until you answer. Chat messages wait too. What '
+    'your own settings already allow, and ';
 
 /// Each permission mode with its limits per harness, in the words of the web
 /// form. Full access is not offered on a phone.
@@ -15,16 +16,24 @@ const permissionModeWords = {
     'Work without asking',
     {
       'claude-code':
-          'It can use Mail, git, GitHub and its own checkout. Everything else '
-          'is refused, without a question. It does not load your own Claude '
-          'settings, plugins or skills. This is not a security barrier: an '
-          'allowed git or gh command can start other programs.',
+          'It can use Mail, git, GitHub and its own checkout. Read-only '
+          'commands also run. Everything else is refused, without a question. '
+          'It does not load your own Claude settings, plugins or skills. This '
+          'is not a security barrier: an allowed git or gh command can start '
+          'other programs.',
       'codex-cli':
           'It can use Mail, GitHub and its own checkout, and it can reach the '
-          'network. It cannot commit; it hands code changes to a builder.',
+          'network. It cannot commit, stage changes or create a branch; it '
+          'hands code changes to a builder.',
     },
   ),
-  'ask': ('Ask in the terminal', {'claude-code': _asks, 'codex-cli': _asks}),
+  'ask': (
+    'Ask in the terminal',
+    {
+      'claude-code': '${_asks}reads in its checkout, run without a prompt.',
+      'codex-cli': '${_asks}commands that only read, run without a prompt.',
+    },
+  ),
 };
 
 /// The restart refusals that another launch can solve.

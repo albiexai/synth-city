@@ -131,6 +131,11 @@ async def test_mode_text_for_each_mode_and_harness():
         assert ("You stop at a permission prompt" in text) == (mode == "ask")
         assert ("Nothing is refused" in text) == (mode == "full_access")
         assert ("You cannot open question screens" in text) == ((harness, mode) == ("claude-code", "unattended"))
+    # What runs without a question in `ask`. Codex can only read there.
+    for harness, free in (("claude-code", "reads in your checkout"), ("codex-cli", "commands that only read")):
+        assert f"What your owner's settings already allow, and {free}, need no prompt." in given[harness, "ask"]
+    assert "Read-only commands also run. Every other command is refused" in given["claude-code", "unattended"]
+    assert "You cannot commit, run `git add` or create a branch" in given["codex-cli", "unattended"]
     # The limited mode names exactly the git commands that its list allows.
     named = re.search(r"`git` only with ([a-z, ]+), `gh`", given["claude-code", "unattended"]).group(1)
     allowed = [rule.split()[1] for rule in service.CLAUDE_UNATTENDED_TOOLS if rule.startswith("Bash(git ")]
@@ -185,11 +190,13 @@ async def test_resume_of_a_new_conversation_keeps_it(env, monkeypatch):
 
 async def test_team_agents_do_not_get_it(tmp_path):
     for provider in HARNESSES:
-        # Not even a stored option of a team slot can set instructions.
-        slot = AgentTeamSlot(provider=provider, repo_path=str(tmp_path), launch_options={"instructions": "fixture-text"})
+        # Not even a stored option of a team slot can set instructions, or the mode of a Supervisor.
+        slot = AgentTeamSlot(provider=provider, repo_path=str(tmp_path),
+                             launch_options={"instructions": "fixture-text", "ask_permissions": True})
         options = agent_team_service._spawn_options_for_slot(slot, prompt=None)
         command = get_provider(provider).build_spawn_command(options)
-        assert options.instructions is None
+        assert options.instructions is None and options.ask_permissions is False
+        assert not {"--permission-mode", "--ask-for-approval", 'approvals_reviewer="user"'} & set(command)
         assert not [part for part in command if "append-system-prompt" in part or "developer_instructions" in part]
 
 

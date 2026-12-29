@@ -351,11 +351,11 @@ def _codex_mail_proof(checkout: str, action: str) -> tuple[str, ...]:
 
 
 def _mode_options(provider: str, mode: str | None, directory: str) -> dict[str, Any]:
-    """The launch options of a recorded permission mode. `ask` has none."""
+    """The launch options of a recorded permission mode. A session without one, from before v4.7, asks."""
     if mode == "full_access":
         return {"skip_permissions" if provider == "claude-code" else "dangerously_bypass_approvals_and_sandbox": True}
     if mode != "unattended":
-        return {}
+        return {"ask_permissions": True}
     if provider != "claude-code":
         proof = _codex_mail_proof(directory, "start")
         return {"unattended": UnattendedLaunch(codex_mail=codex_mail_launch()[0], codex_proof=proof)}
