@@ -349,6 +349,7 @@ async def record_revision_review(db, item, *, revision_number, dispatch_nonce, h
     import httpx
     from app.models.database import GithubRevisionReview
     from app.services.github_approval_service import GithubApprovalError, github_approval_service as approval
+    from app.services.github_app_auth_service import GithubAppAuthError
     from app.services.github_client import GithubClientResponseError
     from app.services.github_head_acceptance_service import evidence_refusal, review_link_prefix
     from app.services.github_review_causes import (
@@ -367,7 +368,7 @@ async def record_revision_review(db, item, *, revision_number, dispatch_nonce, h
             context, *_ = await _review_context(db, item, revision_number=revision_number,
                 dispatch_nonce=dispatch_nonce, head_sha=head_sha, reviewer_member_id=reviewer_member_id,
                 actor=actor, recording=True)
-        except (ValueError, httpx.HTTPError, GithubClientResponseError):
+        except (ValueError, httpx.HTTPError, GithubClientResponseError, GithubAppAuthError):
             raise evidence_refusal() from None
         raise evidence_refusal(review_link_prefix(scope, context['pr_number']))
     context, revision, watch, _ = await _review_context(db, item, revision_number=revision_number,

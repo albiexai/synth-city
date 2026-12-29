@@ -21,7 +21,7 @@ from app.models.database import (
 from app.models.schemas import MailApprovalRequestCreate, MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
-from app.services.github_app_auth_service import github_app_auth_service
+from app.services.github_app_auth_service import GithubAppMintError, github_app_auth_service
 from app.services.github_client import GithubClientResponseError, GithubCommitSnapshot, GithubTreeEntry, github_client
 from app.services.github_verification_service import _InitialPlanUnverifiable, github_verification_service
 from app.services.initial_path_wait import InitialPathReason
@@ -1358,7 +1358,9 @@ async def test_tightened_continuation_reasons_are_enforced_at_each_grant(
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_refused_revision_review_link_names_the_form_only_for_the_assigned_reviewer(db, submitted_attempt):
+async def test_a_refused_revision_review_link_names_the_form_only_for_the_assigned_reviewer(
+    db, submitted_attempt, monkeypatch,
+):
     a = submitted_attempt
     refused = "https://github.com/o/approval/pull/5#issuecomment-4242"
     with pytest.raises(GithubApprovalError) as error:
@@ -1373,6 +1375,14 @@ async def test_a_refused_revision_review_link_names_the_form_only_for_the_assign
         with pytest.raises(GithubApprovalError) as error:
             await record_changes(db, a, evidence_url=refused, **wrong)
         assert error.value.detail == "revision_review_evidence_invalid", wrong
+    # A GitHub App that cannot give a token for the hint does not change the refusal.
+    await db.refresh(a.item)
+    with monkeypatch.context() as patch:
+        patch.setattr(github_approval_service, "github_read_token",
+                      AsyncMock(side_effect=GithubAppMintError("o", "approval")))
+        with pytest.raises(GithubApprovalError) as error:
+            await record_changes(db, a, evidence_url=refused)
+    assert (error.value.status_code, error.value.detail) == (400, "revision_review_evidence_invalid")
     await db.refresh(a.item)
     assert (await record_changes(db, a)).reviewer_member_id == a.reviewer.id
 
