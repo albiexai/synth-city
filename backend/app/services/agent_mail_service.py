@@ -2867,14 +2867,16 @@ class AgentMailService:
         try:
             before = unsent.look_before_typing(session.provider, session.pane_id, key)
             if before != "enter_only":
-                unsent.remember_typed(key, nudge_prompt)
                 for command in literal_send_commands(session.pane_id, nudge_prompt):
                     require_current_pane()
                     subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
-            unsent.wait_for_text(session.provider, session.pane_id, nudge_prompt, before, key,
-                                 fixed_wait=TMUX_ENTER_DELAY_SECONDS, sleep=time.sleep, clock=time.monotonic)
-            require_current_pane()
-            unsent.require_safe_enter(session.provider, session.pane_id, nudge_prompt, before, key)
+                unsent.remember_typed(key, nudge_prompt)  # only text that was written is ours
+            waited = unsent.wait_for_text(
+                session.provider, session.pane_id, nudge_prompt, before, key,
+                fixed_wait=TMUX_ENTER_DELAY_SECONDS, sleep=time.sleep, clock=time.monotonic)
+            unsent.require_safe_enter(session.provider, session.pane_id, nudge_prompt, before, key,
+                                      short_by=TMUX_ENTER_DELAY_SECONDS - waited, sleep=time.sleep)
+            require_current_pane()  # after the last read, which can take seconds
             entered_at = time.monotonic()  # before the command: a slow one must not move the follow-up's window later
             subprocess.run(
                 ["tmux", "send-keys", "-t", session.pane_id, "Enter"],
@@ -2943,18 +2945,20 @@ class AgentMailService:
         try:
             before = await asyncio.to_thread(unsent.look_before_typing, provider, session.pane_id, key)
             if before != "enter_only":
-                unsent.remember_typed(key, nudge_prompt)
                 for command in literal_send_commands(session.pane_id, nudge_prompt):
                     await current()
                     # Once text may have been written, a failed guard or syscall is uncertain.
                     staged = True
                     await asyncio.to_thread(
                         subprocess.run, command, capture_output=True, text=True, timeout=5, check=True)
-            await asyncio.to_thread(
+                unsent.remember_typed(key, nudge_prompt)
+            waited = await asyncio.to_thread(
                 unsent.wait_for_text, provider, session.pane_id, nudge_prompt, before, key,
                 fixed_wait=TMUX_ENTER_DELAY_SECONDS, sleep=time.sleep, clock=time.monotonic)
-            await current()
-            await asyncio.to_thread(unsent.require_safe_enter, provider, session.pane_id, nudge_prompt, before, key)
+            await asyncio.to_thread(
+                unsent.require_safe_enter, provider, session.pane_id, nudge_prompt, before, key,
+                short_by=TMUX_ENTER_DELAY_SECONDS - waited, sleep=time.sleep)
+            await current()  # authority and pane again, after the last read
             staged, entered_at = True, time.monotonic()  # also for a text that waited in the box
             await asyncio.to_thread(subprocess.run,
                 ["tmux", "send-keys", "-t", session.pane_id, "Enter"],

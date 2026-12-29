@@ -466,6 +466,17 @@ def test_a_shell_line_is_never_typed_into(provider, build, sign):
     assert unsent.read_box(provider, "! ls\n" + build(""))[0] == "empty"
 
 
+@pytest.mark.parametrize("provider,build", [("claude-code", _claude), ("codex-cli", _codex)])
+@pytest.mark.invariant
+def test_a_wrap_inside_a_word_is_still_our_wake(provider, build):
+    """Spaces are not compared, on purpose: the harnesses wrap long words at different places."""
+    wake = unsent.INBOX_CHECK_PROMPT
+    cut = wake.index("inbox") + 2  # the display breaks the row inside a word
+    assert unsent_wake_prompt_visible(provider, build(f"{wake[:cut]}\n  {wake[cut:]}"), typed=()) is True
+    for other in (wake.replace("inbox", "inboy"), wake.replace("inbox", "inbo"), wake.replace("inbox", "inboxs")):
+        assert unsent_wake_prompt_visible(provider, build(other), typed=()) is False
+
+
 MEASURED = Path(__file__).resolve().parents[1] / "fixtures/chat_screens"
 
 
