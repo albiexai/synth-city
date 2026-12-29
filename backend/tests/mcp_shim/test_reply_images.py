@@ -1,4 +1,4 @@
-"""The Mail server reads the images of a reply as its own user and sends them once (v4.7, #3405)."""
+"""The Mail server reads the files of a reply as its own user and sends them once (v4.7, #3405, #3483)."""
 import asyncio
 import json
 import logging
@@ -14,12 +14,14 @@ import uvicorn
 
 from app.services.agent_bridge.attachments import image_type
 from app.services.conversation import limits
+from app.utils import safe_paths
 from mcp_shim import agent_mail_server as shim
 from tests.conversation.test_images import TYPES
 
 pytestmark = pytest.mark.invariant
 
 KEY, SECRET = "synthetic-key", "synthetic-secret"
+WRONG_TYPE, NOT_ALLOWED = "conversation_file_wrong_type", "conversation_file_not_allowed"
 UNREADABLE, TOO_LARGE = "conversation_file_unreadable", "conversation_files_too_large"
 STATE = {"reply_reference": "ABCDEF", "state": "queued", "parts_sent": 0, "parts_total": 2, "failure": None}
 AGAIN = "Repeat this call with the same idempotency_key, text and files. It never sends twice."
@@ -38,7 +40,7 @@ def calls(monkeypatch):
     def request(method, url, budget, timeout, kwargs):
         assert (method, url.endswith("/api/v1/conversation/replies")) == ("POST", True)
         assert kwargs.pop("headers") == {"X-Synth-City-Supervisor-Session": "17"}
-        calls.append(kwargs | {"limits": (budget, timeout.read, timeout.write)})
+        calls.append(kwargs | {"limits": (round(budget), round(timeout.read), round(timeout.write))})
         answer = calls.answers.pop(0) if calls.answers else (200, STATE)
         if isinstance(answer, Exception):
             raise answer
@@ -94,6 +96,73 @@ def test_each_image_goes_with_the_type_of_its_bytes(calls, tmp_path):
         assert (sent, content_type) == (content, (image_type(content) or ("application/octet-stream",))[0])
 
 
+def test_each_ending_is_sent_with_its_type(calls, tmp_path):
+    """A text has its type from its ending, and the factory compares it with the bytes. ``.hidden`` is only a link."""
+    (tmp_path / ".hidden").symlink_to(tmp_path)
+    for name, content_type in {
+            "1.pdf": "application/pdf", "2.txt": "text/plain", "3.md": "text/markdown", "4.csv": "text/csv",
+            "5.json": "application/json", "6.log": "text/plain", "7.LOG": "text/plain",
+            ".hidden/8.old.txt": "text/plain",
+            **{f"9.{ending}": "image/png" for ending in ("png", "jpg", "jpeg", "gif", "webp", "PNG")}}.items():
+        (tmp_path / name).write_bytes(TYPES["png"][1])
+        assert reply(str(tmp_path / name))["ok"]
+        assert calls[-1]["files"] == [("file", ("file-1", TYPES["png"][1], content_type))]
+
+
+REFUSED = {
+    **dict.fromkeys(["notes", ".env", "app.env", "key.pem", "id_rsa", "page.html", "app.log.1", "a.txt/", "a.pdf\0"],
+                    WRONG_TYPE),
+    **dict.fromkeys(["auth.json", "Auth.JSON", "credentials.json", "id_rsa.txt", ".env.json", ".notes.md",
+                     ".hidden/a.txt", ".hidden/deep/a.pdf", "folder/a.txt", "folder/../a.csv", "to_env.txt",
+                     "to_auth.json", "zero\0.txt"], NOT_ALLOWED),
+}
+
+
+@pytest.mark.parametrize("name, code", [*REFUSED.items(), ("/dev/zero", WRONG_TYPE)])
+def test_a_path_that_must_not_be_sent_is_never_opened(calls, picture, tmp_path, monkeypatch, caplog, name, code):
+    """Also after a good image. ``folder`` and ``to_*`` are links. Nothing is asked, and no name is in the answer."""
+    caplog.set_level(logging.DEBUG)
+    (tmp_path / ".hidden" / "deep").mkdir(parents=True)
+    (tmp_path / "folder").symlink_to(tmp_path / ".hidden" / "deep")
+    path = os.path.join(tmp_path, name)
+    if name.startswith("to_"):
+        (tmp_path / "to_env.txt").symlink_to(tmp_path / ".env")
+        (tmp_path / "to_auth.json").symlink_to(tmp_path / "auth.json")
+    if "\0" not in name and not name.endswith("/") and name != "/dev/zero":
+        with open(path, "wb") as file:
+            file.write(b"synthetic")
+    with monkeypatch.context() as patch:
+        patch.setattr(shim.os, "open", lambda *_args, **_options: pytest.fail("opened"))
+        answer = reply(picture, path)
+    assert answer == {"ok": False, "error": {"code": code}}
+    assert calls == [] and SECRET not in caplog.text and str(tmp_path) not in caplog.text
+
+
+def test_the_list_of_credential_files_is_the_one_of_the_factory():
+    assert (shim._SECRET_NAMES, shim._SECRET_PREFIXES) == (safe_paths.SECRET_NAMES, safe_paths.SECRET_PREFIXES)
+    # The other two lists have no copy, because the rules for endings and hidden folders refuse all of it.
+    assert not [ending for ending in shim._FILE_TYPES if ending.endswith(safe_paths.SECRET_SUFFIXES)]
+    assert all(folder.startswith(".") for folder in safe_paths.SECRET_DIRS)
+
+
+@pytest.mark.parametrize("state", [(200, STATE), (503, "conversation_files_busy"), httpx.ReadError(SECRET)])
+def test_a_log_that_grew_after_a_lost_answer_shows_the_first_call(calls, tmp_path, monkeypatch, state):
+    """It stays an error, because this call sent nothing. Each request takes 60 seconds, and both have one limit."""
+    log = tmp_path / "app.log"
+    log.write_bytes(b"one\n")
+    calls.answers = [httpx.ReadError(SECRET), (409, "conversation_key_reused"), state]
+    assert reply(str(log)) == UNKNOWN
+    monkeypatch.setitem(shim._state, "offline_until", 0.0)
+    log.write_bytes(b"one\ntwo\n")
+    monkeypatch.setattr(shim, "time", SimpleNamespace(monotonic=lambda: 1000 + 60 * len(calls)))
+    answer = reply(str(log))
+    assert answer.pop("error") == {"code": "conversation_key_reused", "status_code": 409}
+    assert answer == {"ok": False} | (
+        {"data": STATE, "suggestion": shim._OTHER_CALL} if state == (200, STATE) else {})
+    assert [sent["limits"][0] for sent in calls] == [90, 90, 30]
+    assert calls[-1] == {"json": {"idempotency_key": KEY}, "limits": (30, 30, 30)}
+
+
 @pytest.mark.parametrize("images", [None, []])
 def test_a_reply_without_images_is_the_one_of_before(calls, monkeypatch, images):
     sent = []
@@ -125,14 +194,15 @@ BAD = {"link": a_link, "folder": os.mkdir, "pipe": os.mkfifo, "socket": a_socket
        "missing": lambda path: None}
 
 
-@pytest.mark.parametrize("kind", [*BAD, "device", "relative", "home", "zero character", "half a character"])
+@pytest.mark.parametrize("kind", [*BAD, "relative", "home", "zero character", "half a character"])
 @pytest.mark.parametrize("known", [False, True])
 def test_a_file_that_cannot_be_read_only_asks_for_the_state(calls, picture, tmp_path, monkeypatch, caplog, kind, known):
     """Also when the other image is good. Nothing waits, and no name is in the answer or in a log."""
     monkeypatch.chdir(tmp_path)
     caplog.set_level(logging.DEBUG)
-    path = {"device": "/dev/zero", "relative": f"{SECRET}.png", "home": f"~/{SECRET}.png",
-            "zero character": f"{picture}\0", "half a character": f"{picture}\ud800"}.get(kind, str(tmp_path / "s"))
+    path = {"relative": f"{SECRET}.png", "home": f"~/{SECRET}.png",
+            "zero character": f"{tmp_path}/\0.png", "half a character": f"{tmp_path}/\ud800.png"}.get(
+                kind, str(tmp_path / "s.png"))
     if kind in BAD:
         BAD[kind](path)
     if kind == "no permission" and os.access(path, os.R_OK):
@@ -214,7 +284,7 @@ def test_after_an_unknown_result_the_same_call_is_the_repeat(calls, picture, mon
      {"outcome": "unknown", "suggestion": AGAIN}),
 ])
 def test_an_error_is_a_fixed_code(calls, picture, answer, error, more):
-    calls.answers = [answer, answer]
+    calls.answers = [answer] * 3
     assert reply(picture) == {"ok": False, "error": error, **more}
     os.unlink(picture)
     assert reply(picture) == {"ok": False, "error": error, **more}
