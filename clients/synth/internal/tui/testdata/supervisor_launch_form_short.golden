@@ -5,6 +5,6 @@ Launch your Supervisor · Core (#3)
   Model       ‹ Harness default ›
   Effort      ‹ Harness default ›
   Mode        ‹ Work without asking ›
-It can use Mail, git, GitHub and its own checkout. Everything else is refused,
-without a question. It does not load your own Claude settings, plugins or
+It can use Mail, git, GitHub and its own checkout. Read-only commands also run.
+Everything else is refused, without a question. It does not load your own Claude
 Esc cancel  PgUp/PgDn page  ↑/↓ field  ←/→ change  Enter launch

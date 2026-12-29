@@ -5,9 +5,9 @@ Launch your Supervisor · Core (#3)
   Model       ‹ Harness default ›
   Effort      ‹ Harness default ›
   Mode        ‹ Work without asking ›
-It can use Mail, git, GitHub and its own checkout. Everything else is refused, without a question.
-It does not load your own Claude settings, plugins or skills. This is not a security barrier: an
-allowed git or gh command can start other programs.
+It can use Mail, git, GitHub and its own checkout. Read-only commands also run. Everything else is
+refused, without a question. It does not load your own Claude settings, plugins or skills. This is
+not a security barrier: an allowed git or gh command can start other programs.
 Limits: https://albiex.org/docs/guide/supervisor-guide
 
 
