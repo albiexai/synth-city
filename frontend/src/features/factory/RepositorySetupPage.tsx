@@ -118,8 +118,10 @@ function readinessEntries(blockers: Blocker[], team: AgentTeamPreset): { text: s
   const waiting = (blockers.find((item) => item.code === "provider_mail_not_ready")?.slot_names ?? [])
     .filter((name) => !other.has(name));
   const [leader] = nameOf((slot) => slot.id === team.leader_slot_id);
-  // A missing owner is solved by a start only when an agent besides the Leader waits for one.
+  // A start solves the Leader's blocker only when the Leader waits for one, and a missing owner only when
+  // another agent does.
   const grouped = waiting.length ? blockers.filter((item) => NOT_STARTED.includes(item.code)
+    && (item.code !== "leader_binding_missing" || waiting.includes(leader))
     && (item.code !== "owner_binding_missing" || waiting.some((name) => name !== leader))) : [];
   const rest = blockers.filter((item) => !grouped.includes(item)).map((item) => ({ text: item.message, codes: item.code }));
   if (!grouped.length) return rest;
