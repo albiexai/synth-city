@@ -131,6 +131,17 @@ it.each(['session', 'key'])('shows autonomy setup instructions with %s credentia
   }
 })
 
+it.each([
+  ['the repository is disabled', false, true, true],
+  ['team automation is off', true, false, true],
+  ['both are on', true, true, false],
+])('links a repository card to its saved setup step when %s', (_case, enabled, autonomy, shown) => {
+  renderPanel({ preset: { ...preset, autonomy_enabled: autonomy }, scopes: [{ ...scope, enabled }] })
+  const link = screen.queryByRole('link', { name: 'Finish setup: start the agents and switch on' })
+  if (shown) expect(link?.getAttribute('href')).toBe('/repositories/new?scope_id=2')
+  else expect(link).toBeNull()
+})
+
 describe('AutonomyPanel item count', () => { // invariant
   it('words the count by total (truncated, complete, unknown never zero, empty) and links each watched scope to its workspaces', () => {
     const cases: [Partial<PanelProps>, string][] = [

@@ -347,6 +347,9 @@ export function AutonomyPanel({
                   <Link className="font-medium underline underline-offset-4" to={`/repositories/${scope.id}#workspaces`} aria-label={`Workspaces for ${scope.repo_owner}/${scope.repo_name}`}>Workspaces ›</Link>
                 </div>
               </div>
+              {(!scope.enabled || !preset.autonomy_enabled) && (
+                <Link className="font-medium underline underline-offset-4" to={`/repositories/new?scope_id=${scope.id}`}>Finish setup: start the agents and switch on</Link>
+              )}
               <BacklogCoordination scopeId={scope.id} permission={director} withOperatorToken={withOperatorToken} />
             </CardContent>
           </Card>
