@@ -135,7 +135,7 @@ X-Synth-City-Terminal-Token: {token}
 }
 ```
 
-`submit: true` sends Enter after a short delay. Generated prompt text strips newlines so `submit: false` cannot submit accidentally.
+`submit: true` sends Enter when the text shows in the input box of Claude Code or Codex, and after 1 second where the box cannot be read. It sends no Enter, and answers `submitted: false`, when the box held other input before the paste or does not hold exactly the pasted text. Generated prompt text strips newlines so `submit: false` cannot submit accidentally.
 
 An admin can paste to any target. A current MCP Agent Mail session can paste only into its own live bound pane. The origin and the target-bound attachment ticket are checked first: a mismatched origin returns `403 Invalid origin`, and a missing, expired or mismatched ticket returns `401 Invalid or expired token`. After the ticket is accepted, a session whose ownership check fails for the target returns `403 attachment_target_not_owned`.
 
