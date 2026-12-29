@@ -41,7 +41,7 @@ Use [Harnesses](/features/harnesses) for guarded native pages. Local projects sc
 
 Before connecting a repository:
 
-1. Set `GITHUB_TOKEN` in `backend/.env` (`chmod 600 backend/.env`), then restart the backend. See [Configure the factory](/guide/configure-the-factory#server-settings). For a private repository, read [Private repositories](/guide/configure-the-factory#private-repositories) first: a fine-grained token does not work there.
+1. Set `GITHUB_TOKEN` in `backend/.env` (`chmod 600 backend/.env`), then restart the backend. See [Configure the factory](/guide/configure-the-factory#server-settings). For a private repository, read [Private repositories](/guide/configure-the-factory#private-repositories) first: a fine-grained token cannot be its `GITHUB_TOKEN`.
 2. Clone your target repository under `$HOME` and run `gh auth login` as the agent user (ambient mode; see [Which GitHub account the factory uses](/guide/configure-the-factory#which-github-account-the-factory-uses)).
 3. Connect Agent Mail for each harness you plan to launch under **Harnesses → `<harness>` → Set up** (Pi and oh-my-pi have no **Set up** button: Synth City adds Agent Mail at launch, and their harness page checks readiness).
 
