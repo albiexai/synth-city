@@ -93,7 +93,7 @@ Every action on GitHub is done as some account. The factory has three kinds of a
 
 | GitHub action | Done by | As which account |
 |---|---|---|
-| Read issues, PRs and checks | The backend | The owner of `GITHUB_TOKEN` |
+| Read issues, PRs and checks, for the setup check, the polls and the automatic merge | The backend | The owner of `GITHUB_TOKEN`, also in App mode |
 | Merge, and close an issue after a merge | The backend | The owner of `GITHUB_TOKEN`, also in App mode |
 | Push the branch | The builder | **Ambient mode:** the agent user's own `git` and `gh` login. **App mode:** a short-lived App token from a credential helper. The helper works only while the builder holds the lease of its workspace. |
 | Open the draft PR | The builder (ambient mode), or the backend (App mode) | Ambient mode: the agent's login. App mode: the App's bot. |
@@ -130,32 +130,33 @@ GitHub has two kinds of personal token. Which one works for `GITHUB_TOKEN` depen
 | Public, and the account is only an invited collaborator (not the owner, not a member of the organisation) | A **classic** token with the `public_repo` scope |
 | Public, and the account owns it or is a member of its organisation | A **fine-grained** token, only for the factory's repositories |
 
-The reason: GitHub [does not support the Checks API](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations) for fine-grained tokens, and offers no "Checks" permission for them. In a public repository everyone can read the checks, so nothing is missing. In a private one, the factory cannot see that a check passed, and nothing can merge. The setup check says so (`checks_not_readable`). The same GitHub page lists the limit for invited collaborators.
+The reason: GitHub [does not support the Checks API](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations) for fine-grained tokens, and offers no "Checks" permission for them. In a public repository everyone can read the checks, so nothing is missing. In a private one, the factory cannot see that a check passed, and it cannot merge. The setup check says so (`checks_not_readable`). The same GitHub page lists the limit for invited collaborators.
 
-A fine-grained token needs these permissions:
+The factory and its agents do different things on GitHub. When one account does both, its fine-grained token needs both columns:
 
-| Permission | Access | Why |
+| Permission | `GITHUB_TOKEN` (the backend) | The agents' login (ambient mode) |
 |---|---|---|
-| Contents | Read and write | Push branches, and merge |
-| Pull requests | Read and write | Open PRs, mark them ready, and merge |
-| Issues | Read and write | Labels, comments, and closing issues |
-| Commit statuses, Actions | Read | Required checks and their jobs |
-| Workflows | Read and write | Only when agents change files in `.github/workflows/`. A classic token needs the `workflow` scope for this. |
-| Metadata | Read | Required by GitHub |
+| Contents | Read and write, to merge | Read and write, to push branches |
+| Pull requests | Read | Read and write, to open PRs and mark them ready |
+| Issues | Read and write, for labels and comments, also on PRs, and to close an issue | Read and write, for labels and comments |
+| Commit statuses | Read | Read |
+| Actions | Read, for workflow runs and jobs | Read, for workflow runs. In a private repository this is the only way for the agents to see the checks. |
+| Workflows | Not needed | Read and write, only when agents change files in `.github/workflows/`. A classic token needs the `workflow` scope for this. |
+| Metadata | Read, set by GitHub | Read, set by GitHub |
 
-::: warning A classic token reaches every repository of its account
-With your own account, that is all your private repositories. Use a machine user that is invited only to the factory's repositories. Give the token an expiry date.
+::: warning A classic token with `repo` reaches every repository of its account
+With your own account, that includes all your private repositories. Use a machine user that is invited only to the factory's repositories. Give the token an expiry date.
 :::
 
 ### Private repositories
 
 The factory works with private repositories. Before the first issue, check these points:
 
-- **The token.** `GITHUB_TOKEN` is a classic token with the `repo` scope, as above. App settings do not replace it: the factory always reads the checks with `GITHUB_TOKEN`.
-- **The agents.** The `gh` login of the agent user, or the App, needs write access to the repository. The agents' login can be a fine-grained token when the account owns the repository or is a member of its organisation. The agents then cannot read the check runs, but they can read the workflow runs.
-- **Protection of the main branch.** On the free GitHub plan, a private repository has no branch protection and no rulesets. Nothing on GitHub then stops a merge with a failed check, or a direct push to the main branch. Use the merge policy **Human** at the start, or a plan that includes branch protection.
-- **Minutes.** GitHub Actions is free in public repositories. In private ones, each run uses the minutes of your plan. A factory runs the checks on every push of every pull request, so look at the usage after the first day. A [self-hosted runner](https://docs.github.com/en/actions/concepts/runners/self-hosted-runners) uses no minutes, but it runs the agents' code on your machine.
-- **Who can read the code.** The agents send parts of the code to the providers of their models. Everybody who can sign in to Synth City can see issue titles, plans and messages. Add only people who may see the private repository.
+- **The token of the backend.** `GITHUB_TOKEN` is a classic token with the `repo` scope, as above. App settings do not replace it: the setup check and the check before an automatic merge use `GITHUB_TOKEN` in App mode too.
+- **The login of the agents.** It is separate from `GITHUB_TOKEN`. It can be a fine-grained token when the account owns the repository or is a member of its organisation. An organisation can require approval of the token first. The normal browser login of `gh auth login` works too.
+- **Protection of the main branch.** On the free GitHub plan, a private repository has no branch protection and no rulesets. The factory still waits for the checks before it merges by itself. But GitHub does not stop a person, or an agent with write access, from merging with a failed check or pushing to the main branch. Use the merge policy **Human** at the start, or a plan that includes branch protection.
+- **Minutes.** Standard GitHub-hosted runners are free in public repositories. In private ones, they use the limited minutes of your plan. The triggers in your workflow files decide which pushes start a run, and a factory pushes often, so look at the usage after the first day. A [self-hosted runner](https://docs.github.com/en/actions/concepts/runners/self-hosted-runners) uses no minutes, but it runs the agents' code on your machine.
+- **Who can read the code.** GitHub stores the code and the PRs. The agents send parts of the code to the providers of their models. Everybody who can sign in to Synth City can see issue titles, plans and messages. Add only people who may see the private repository.
 
 ## The team
 
