@@ -262,6 +262,32 @@ async def setup_preflight(
             for label in (request.dispatch_label, request.design_label)
         )
 
+    def observed_branch() -> str | None:
+        branch = (repository_info.get("default_branch") if request.base_ref == "origin/HEAD"
+                  else request.base_ref.removeprefix("origin/"))
+        return branch if isinstance(branch, str) and branch else None
+
+    async def checks_read_check() -> SetupPreflightCheck:
+        # #3499: a fine-grained token cannot read the check runs of a private repository, and then nothing can merge.
+        # The merge gate reads them with the polling credential, also with App authentication.
+        if repository_status.status != "ready" or checks["base_branch"].status != "ready":
+            return SetupPreflightCheck(status="unknown", code="checks_not_observed")
+        try:
+            await asyncio.wait_for(github_client.probe_check_runs(
+                request.repo_owner, request.repo_name, observed_branch(), token=settings.github_token,
+            ), timeout=5.0)
+        except asyncio.TimeoutError:
+            return SetupPreflightCheck(status="unknown", code="checks_read_timeout")
+        except httpx.HTTPStatusError as exc:
+            if _github_rate_limited(exc):
+                return SetupPreflightCheck(status="unknown", code="github_rate_limited")
+            if exc.response.status_code in (403, 404):
+                return SetupPreflightCheck(status="blocked", code="checks_not_readable")
+            return SetupPreflightCheck(status="unknown", code="checks_read_failed")
+        except Exception:
+            return SetupPreflightCheck(status="unknown", code="checks_read_failed")
+        return SetupPreflightCheck(status="ready", code="checks_readable")
+
     if request.dispatch_auth_mode == "token":
         dispatch_auth = SetupPreflightCheck(
             status="ready" if settings.github_token else "blocked",
@@ -311,6 +337,7 @@ async def setup_preflight(
         "base_branch": await base_branch_check(),
         "dispatch_auth": dispatch_auth,
     }
+    checks["checks_read"] = await checks_read_check()
     if all(check.status == "ready" for check in checks.values()):
         status = "ready"
     elif any(check.status == "blocked" for check in checks.values()):
@@ -329,6 +356,11 @@ async def setup_preflight(
         "github_app_configuration_missing": "Configure the GitHub App and its bot login before using App authentication.",
         "github_app_installation_missing": "Install the configured GitHub App on this repository.",
         "dispatch_token_missing": "Configure the dispatch GitHub token or select a configured GitHub App.",
+        "checks_not_readable": (
+            "The GitHub token cannot read the checks of this private repository. Fine-grained tokens cannot do this. "
+            "Use a classic token with the `repo` scope, if possible from an account that can reach only the factory's "
+            "repositories."),
+        "checks_not_observed": "Resolve the repository and base branch checks, then run this check again.",
     }
     for name, check in list(checks.items()):
         if check.status == "ready":
@@ -363,9 +395,8 @@ async def setup_preflight(
                          *([labels_step] if checks["labels"].status != "ready" else [])]
     suggestions: list[RepositoryTestSuite] = []
     if request.include_suite_suggestions and repository_info and checks["base_branch"].status == "ready":
-        branch = (repository_info.get("default_branch") if request.base_ref == "origin/HEAD"
-                  else request.base_ref.removeprefix("origin/"))
-        if isinstance(branch, str) and branch:
+        branch = observed_branch()
+        if branch:
             try:
                 jobs = await asyncio.wait_for(
                     github_client.sample_workflow_jobs(request.repo_owner, request.repo_name, branch),
