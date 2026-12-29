@@ -104,7 +104,7 @@ for (const { width, theme, directsTeam } of cases) {
     } else {
       await page.getByRole("button", { name: "Open saved configuration" }).click();
     }
-    await page.getByRole("button", { name: "Review current activation and overlap" }).click();
+    await page.getByRole("button", { name: "Review before switching on" }).click();
 
     const advisory = page.getByRole("region", { name: "Installation checks that would block" });
     await expect(advisory.getByText("CI misses the base branch")).toBeVisible();
@@ -125,7 +125,7 @@ for (const { width, theme, directsTeam } of cases) {
       expect(linkBox.x).toBeGreaterThan(detailsBox.x + detailsBox.width - 1);
     }
     await expect(page.getByRole("region", { name: "Unknown checks" }).getByText("Ready label is unknown")).toBeVisible();
-    const enableScope = page.getByRole("button", { name: "Enable this scope" });
+    const enableScope = page.getByRole("button", { name: "Switch on this repository" });
     const warnings = page.getByRole("region", { name: "Warnings" });
     const acknowledge = warnings.getByRole("button", { name: "Acknowledge Backup is overdue" });
     if (directsTeam) {
