@@ -333,10 +333,11 @@ class AgentBridgeAttachmentService:
             for command in literal_send_commands(target, prompt_text):
                 subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
             if before in ("empty", "unknown"):
-                unsent.wait_for_text(provider, target, prompt_text, before, None,
-                                     fixed_wait=TMUX_ENTER_DELAY_SECONDS, sleep=time.sleep)
+                waited = unsent.wait_for_text(provider, target, prompt_text, before, None,
+                                              fixed_wait=TMUX_ENTER_DELAY_SECONDS, sleep=time.sleep)
                 try:
-                    unsent.require_safe_enter(provider, target, prompt_text, before, None)
+                    unsent.require_safe_enter(provider, target, prompt_text, before, None,
+                                              short_by=TMUX_ENTER_DELAY_SECONDS - waited, sleep=time.sleep)
                 except MailWakeError:
                     return False
                 subprocess.run(

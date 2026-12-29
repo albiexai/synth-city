@@ -173,7 +173,11 @@ def read_box(provider: str, screen: str) -> tuple[str, str, int]:
 
 
 def is_factory_text(box: str, typed: Sequence[str]) -> bool:
-    """The whole box is the standard inbox text, once or several times, or the latest texts typed into this pane."""
+    """The whole box is the standard inbox text, once or several times, or the latest texts typed into this pane.
+
+    Spaces are not compared, on purpose: a text that differs only in them is the same message, and the two
+    harnesses wrap long words at different places. Any other changed, added or missing character is a person's.
+    """
     box, standard = _compact(box), _compact(INBOX_CHECK_PROMPT)
     if not box:
         return False
@@ -256,25 +260,38 @@ def _is_wake(provider: str, state: tuple[str, str], prompt: str, before: str, ke
 def wait_for_text(
     provider: str, pane_id: str, prompt: str, before: str, key: tuple | None, *,
     fixed_wait: float, sleep=time.sleep, clock=time.monotonic,
-) -> None:
-    """Wait for the typed text, at most the limit. The end of the wait is never a reason to press Enter."""
+) -> float:
+    """Wait for the typed text, at most the limit. The end of the wait is never a reason to press Enter.
+
+    Returns the seconds that passed since the typing.
+    """
     if before == "unknown":
         sleep(fixed_wait)
-        return
-    deadline = clock() + ENTER_WAIT_LIMIT_SECONDS
+        return fixed_wait
+    started = clock()
+    deadline = started + ENTER_WAIT_LIMIT_SECONDS
     for _ in range(round(ENTER_WAIT_LIMIT_SECONDS / ENTER_POLL_SECONDS)):
         if _is_wake(provider, read_pane(provider, pane_id), prompt, before, key):
             sleep(ENTER_SETTLE_SECONDS)
-            return
+            break
         if clock() >= deadline:
-            return
+            break
         sleep(ENTER_POLL_SECONDS)
+    return clock() - started
 
 
-def require_safe_enter(provider: str, pane_id: str, prompt: str, before: str, key: tuple | None) -> None:
-    """The last read before the Enter. It raises when the box does not allow it."""
+def require_safe_enter(
+    provider: str, pane_id: str, prompt: str, before: str, key: tuple | None, *, short_by: float, sleep=time.sleep,
+) -> None:
+    """The last read before the Enter. It raises when the box does not allow it.
+
+    ``short_by`` is what the fixed wait still lacks: a send on a screen that cannot be read waits it out.
+    """
     global _unrecognised_sends
     state = read_pane(provider, pane_id)
+    if state[0] == "unknown" and before != "enter_only" and short_by > 0:
+        sleep(short_by)
+        state = read_pane(provider, pane_id)
     if state[0] == "unknown" and before != "enter_only":
         # A harness update that changes the screen must not silence every member.
         if provider in SUPPORTED_PROVIDERS:

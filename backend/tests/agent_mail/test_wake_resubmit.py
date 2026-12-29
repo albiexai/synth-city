@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
@@ -472,6 +473,81 @@ async def test_an_unreadable_screen_gets_one_enter_after_the_fixed_wait(world, m
 
     assert waits == [1.0] and (world.pane.typings, world.pane.enters) == (1, 1)
     assert "not recognised" in caplog.text and "a screen of a later version" not in caplog.text
+
+
+@pytest.mark.parametrize("path", ["ordinary", "guarded"])
+async def test_a_change_during_the_last_read_stops_the_enter(world, path):
+    allowed = [True]
+
+    async def guard():
+        return allowed[0]
+
+    def capture(count):
+        if count == 3:  # the last read before the Enter
+            if path == "guarded":
+                allowed[0] = False
+            else:
+                world.pane.identity = "%8|99999"
+
+    world.pane.on_capture = capture
+    options = {"expected_session_id": world.mcp.id, "delivery_guard": guard} if path == "guarded" else {}
+    with pytest.raises(MailWakeError):
+        await wake(world, **options)
+
+    assert (world.pane.typings, world.pane.enters) == (1, 0)
+
+
+@pytest.mark.parametrize("failure", ["refused before the typing", "the write fails"])
+async def test_text_that_was_not_written_is_not_ours(world, monkeypatch, failure):
+    monkeypatch.setattr(peer_process, "read_proc_stat", lambda pid: (1, "27"))
+    unsent._typed.clear()
+    note, run, answers, options = "Collect the dispatch brief.", world.pane.run, [True], {}
+
+    async def guard():
+        return bool(answers and answers.pop())
+
+    def fail(args, **kwargs):
+        if "-l" in args:
+            raise subprocess.CalledProcessError(1, args)
+        return run(args, **kwargs)
+
+    if failure == "the write fails":
+        monkeypatch.setattr(subprocess, "run", fail)
+    else:
+        options = {"expected_session_id": world.mcp.id, "delivery_guard": guard}
+    with pytest.raises(MailWakeError):
+        await wake(world, nudge_prompt=note, **options)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    world.pane.typed = note  # the same words, typed by a person
+    with pytest.raises(MailWakeError, match="wake_input_not_clear"):
+        await wake(world, nudge_prompt=note)
+    assert (world.pane.typings, world.pane.enters) == (0, 0)
+
+
+@pytest.mark.parametrize("after,enters", [("unreadable", 1), ("a person's note", 0)])
+@pytest.mark.parametrize("path", ["ordinary", "guarded"])
+async def test_a_lost_last_read_waits_the_full_time_from_the_typing(world, monkeypatch, path, after, enters):
+    waits, run = [], world.pane.run
+    monkeypatch.setattr(agent_mail_module.time, "sleep", waits.append)
+
+    def lost(args, **options):
+        shown = run(args, **options)
+        count = world.pane.captures
+        if args[1] == "capture-pane" and (count == 3 or (count > 3 and after == "unreadable")):
+            return SimpleNamespace(returncode=0, stdout="a screen of a later version\n")
+        return shown
+
+    def note(count):
+        if count == 4 and after != "unreadable":
+            world.pane.typed = after
+
+    world.pane.on_capture = note
+    monkeypatch.setattr(subprocess, "run", lost)
+    with contextlib.suppress(MailWakeError):
+        await wake(world, **await options_for(world, path))
+
+    assert world.pane.enters == enters and sum(waits) >= 1.0
 
 
 async def test_a_working_member_is_woken(world):
