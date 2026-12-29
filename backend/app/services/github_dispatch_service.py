@@ -276,6 +276,10 @@ DIFFICULTY_ABOVE_TIER_NOTE = "Issue difficulty exceeds the capability tier of th
 
 
 _ROLE_TRIM = " \t\r\n"
+# Slots that review. They take an issue only when one of their area labels names it (#3503).
+_REVIEWER_ROLES = frozenset({"verifier", "design-verifier", "reviewer"})
+NO_AREA_LABELS = "no_area_labels"  # the routing method of a team that has no area labels
+_NOTED_LABELS = 10
 
 
 def _ineligible_owner(slot: AgentTeamSlot, leader_slot_id: int | None) -> bool:
@@ -283,14 +287,45 @@ def _ineligible_owner(slot: AgentTeamSlot, leader_slot_id: int | None) -> bool:
     return slot.id == leader_slot_id or (slot.role or "").strip(_ROLE_TRIM).lower() == "coordinator"
 
 
+def reviewer_roles(scope: TeamGithubScope) -> frozenset[str]:
+    return _REVIEWER_ROLES.union(scope.verifier_roles or ())
+
+
 def builders_for(
     slots: Iterable[AgentTeamSlot], labels: Collection[str], difficulty: str | None, leader_slot_id: int | None,
+    reviewers: Collection[str],
 ) -> tuple[list[AgentTeamSlot], list[AgentTeamSlot], list[AgentTeamSlot]]:
-    """The enabled builders by position, those that may take this difficulty, and those that an area label names."""
+    """The enabled builders by position, those that may take this difficulty, and those that may take this issue.
+
+    An area label names the builders of an issue. When no builder has an area label or an expertise text, each one may
+    take it, except the ``reviewers``: the owner of an item cannot accept its head (#3503).
+    """
+    slots = list(slots)
     enabled = sorted((slot for slot in slots if slot.enabled and not _ineligible_owner(slot, leader_slot_id)),
                      key=lambda slot: slot.position)
+    has_leader = any(slot.id == leader_slot_id and slot.enabled for slot in slots)
+    unlabelled = has_leader and not any(slot.area_labels or slot.expertise for slot in enabled)
+    if unlabelled:
+        enabled = [slot for slot in enabled if (slot.role or "").strip(_ROLE_TRIM).lower() not in reviewers]
     eligible = [slot for slot in enabled if tier_allows_difficulty(slot.capability_tier, difficulty)]
+    if unlabelled:
+        return enabled, eligible, eligible
     return enabled, eligible, [slot for slot in eligible if set(labels).intersection(slot.area_labels or [])]
+
+
+def _no_owner_note(slots: Iterable[AgentTeamSlot], leader_slot_id: int | None, reviewers: Collection[str]) -> str:
+    """What is missing, and where to change it."""
+    builders = builders_for(slots, (), None, leader_slot_id, reviewers)[0]
+    if not builders:
+        return ("No eligible owner: the team has no enabled builder. The Leader, coordinators and reviewers do not "
+                "build. Enable or add a builder on the Members tab of the team.")
+    labels = list(dict.fromkeys(label for slot in builders for label in slot.area_labels or ()))
+    if not labels:
+        return ("No eligible owner: no builder has an area label, and an expertise text does not route an issue. "
+                "Set area labels on the Members tab of the team.")
+    more = f" and {len(labels) - _NOTED_LABELS} more" if len(labels) > _NOTED_LABELS else ""
+    return (f"No eligible owner: the issue has none of the area labels of the team "
+            f"({', '.join(labels[:_NOTED_LABELS])}{more}). Add one of them to the issue.")
 
 
 def _eligible_owner_condition(preset_id: int):
@@ -1134,18 +1169,21 @@ class GithubDispatchService:
         *,
         busy_slots: set[int] | None = None,
         session_notes: dict[int, str | None] | None = None,
+        reviewers: Collection[str] = _REVIEWER_ROLES,
     ) -> tuple[int | None, str]:
         issue_label_set = set(issue_labels)
         difficulty = difficulty_from_labels(issue_labels) if issue_labels else item.issue_difficulty
-        enabled, eligible, area_slots = builders_for(preset_slots, issue_label_set, difficulty, leader_slot_id)
+        enabled, eligible, area_slots = builders_for(
+            preset_slots, issue_label_set, difficulty, leader_slot_id, reviewers)
         if not enabled:
             return None, "no_eligible_owner"
         area_matches = [slot.id for slot in area_slots]
         if area_matches:
+            method = "label" if area_slots[0].area_labels else NO_AREA_LABELS
             if len(area_matches) == 1:
-                return area_matches[0], "label"
+                return area_matches[0], method
             chosen = await self._route_shared_area(db, item.id, area_matches, busy_slots, session_notes)
-            return chosen, "label"
+            return chosen, method
 
         classifiable = [slot for slot in eligible if slot.expertise]
         if classifiable and classify is not None:
@@ -1422,6 +1460,15 @@ class GithubDispatchService:
             item.status_note = DIFFICULTY_ABOVE_TIER_NOTE
             await db.commit()
             return False
+        if routing_method == NO_AREA_LABELS and item.first_brief_at is None:
+            # The poll read the team at its start. An area label or a role can have changed since then.
+            slots = (await db.scalars(select(AgentTeamSlot).where(
+                AgentTeamSlot.preset_id == preset_id).execution_options(populate_existing=True))).all()
+            if owner not in builders_for(
+                    slots, (), item.issue_difficulty, preset.leader_slot_id, reviewer_roles(scope))[2]:
+                item.pending_reason = None  # the next poll routes it again
+                await db.commit()
+                return False
         if await self.slot_is_busy(db, owner_slot_id, exclude_item_id=item_id):
             item.owner_slot_id = owner_slot_id
             item.routing_method = routing_method
@@ -1728,8 +1775,12 @@ class GithubDispatchService:
                 owner_slot_id, method = await self.route_item(
                     db, item, preset_slots, issue_labels, classify=classify,
                     leader_slot_id=preset.leader_slot_id if preset else None,
-                    busy_slots=busy_slots, session_notes=session_notes,
+                    busy_slots=busy_slots, session_notes=session_notes, reviewers=reviewer_roles(scope),
                 )
+                if owner_slot_id is not None and item.pending_reason == "no_eligible_owner":
+                    # The note says what was missing. Every wait below has its own reason.
+                    await self._update_current_item(db, item, pending_identity, pending_reason=None, status_note=None)
+                    await db.commit()
             if owner_slot_id is None:
                 if method == "difficulty_above_tier":
                     await self._update_current_item(
@@ -1739,7 +1790,8 @@ class GithubDispatchService:
                 else:
                     await self._update_current_item(
                         db, item, pending_identity, pending_reason="no_eligible_owner",
-                        status_note=NO_ELIGIBLE_OWNER_NOTE,
+                        status_note=_no_owner_note(
+                            preset_slots, preset.leader_slot_id if preset else None, reviewer_roles(scope)),
                     )
                 await db.commit()
                 continue
@@ -1994,10 +2046,11 @@ class GithubDispatchService:
                           dispatch_status="failed" if failed else "dispatched", pending_reason=None)
             if not failed:
                 values["dispatched_at"] = datetime.utcnow()
-                if state is AttemptState.UNPREPARED and method == "label":
+                if state is AttemptState.UNPREPARED and method in ("label", NO_AREA_LABELS):
                     values["status_note"] = (
-                        f"Routed to {owner_slot.display_name} (slot {owner_slot_id}), "
-                        "the first available slot matching an area label."
+                        f"Routed to {owner_slot.display_name} (slot {owner_slot_id}), " + (
+                            "the first available slot matching an area label." if method == "label" else
+                            "the first available builder. The team has no area labels.")
                     )
             if not await self._update_current_item(db, item, prepared_identity, **values):
                 # A launch can finish after an operator cancels its start.

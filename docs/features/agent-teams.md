@@ -66,7 +66,7 @@ Each team has slots. A slot stores:
 - repository path
 - display name
 - role and charter
-- area labels, the GitHub label names that route an issue to this slot (exact, case-sensitive match)
+- area labels, the GitHub label names that route an issue to this slot (exact, case-sensitive match); if no builder of the team has area labels or expertise, any builder can take an issue
 - expertise, a note that is stored but does not route work yet
 - optional UI color for Agent Bridge cards and terminals
 - optional bootstrap prompt

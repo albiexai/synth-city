@@ -292,7 +292,7 @@ async def check_start(
 
     ``db`` must have no pending writes: this commits, so no request runs in a transaction. A REST limit raises.
     """
-    from app.services.github_dispatch_service import builders_for
+    from app.services.github_dispatch_service import NO_AREA_LABELS, builders_for, reviewer_roles
     from app.services.github_watcher_service import matches_milestone_route, milestone_routes
 
     await db.commit()
@@ -308,13 +308,15 @@ async def check_start(
     difficulty = difficulty_from_labels(labels)
     route = RouteFacts(
         labels=labels, issue_type="design" if scope.design_label in labels else "code", difficulty=difficulty,
-        lane=frozenset(slot.id for slot in builders_for(slots, labels, difficulty, leader_slot_id)[2]),
+        lane=frozenset(slot.id for slot in builders_for(
+            slots, labels, difficulty, leader_slot_id, reviewer_roles(scope))[2]),
         milestone=title, owner_slot_id=owner_slot_id,
         teams=frozenset({scope.preset_id}) if matches_milestone_route(routes, scope.preset_id, title) else
         frozenset(team for team, configured in routes.items() if configured and configured == title))
     owner = next((slot for slot in slots if slot.id == owner_slot_id), None)
-    # A person can choose a builder that no area label names. Only a choice of the dispatcher follows the labels.
-    follows_labels = routing_method == "label" or routing_method == "classified" and bool(route.lane)
+    # A person can choose a builder that no area label names. Only a choice of the dispatcher follows the labels. In a
+    # team without area labels it follows that too: a label added meanwhile routes the issue again.
+    follows_labels = routing_method in ("label", NO_AREA_LABELS) or routing_method == "classified" and bool(route.lane)
     same_choice = (
         route.issue_type == item.issue_type and owner is not None
         and tier_allows_difficulty(owner.capability_tier, difficulty)

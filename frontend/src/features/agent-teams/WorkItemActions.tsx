@@ -47,6 +47,7 @@ function formatDateTime(value?: string | null) {
 function routeMethodLabel(value?: string | null) {
   if (!value) return 'not routed'
   if (value === 'label') return 'label match'
+  if (value === 'no_area_labels') return 'first available builder, the team has no area labels'
   if (value === 'leader_fallback') return 'leader fallback'
   return value.replaceAll('_', ' ')
 }

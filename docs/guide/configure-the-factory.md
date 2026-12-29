@@ -74,7 +74,7 @@ The factory reads labels. It does not read minds. A label is visible on the issu
 | **Ready label** (`dispatch_label`) | `my-project-ready` | Adding it queues the issue. Removing it while the item is pending or running escalates the item. |
 | **Design label** (`design_label`) | `my-project-design` | The issue becomes a design item. A person always reviews a design PR. |
 | **Review hold label** (`review_hold_label`) | `my-project-review-hold` | While the PR or its issue has this label, automatic merge waits. The backend only reads the label. People and agents add and remove it. |
-| **Area labels** | `area-core`, `area-ui` | Routing. Among eligible enabled builders whose capability tier allows the issue's difficulty and whose `area_labels` include one of the issue's labels, Synth City picks the first free builder without session ambiguity in roster order (falling back to the first matching builder in roster order if all matching builders are busy). The match is exact and case-sensitive. If none matches, the issue stays pending with `no_eligible_owner` (or `difficulty_above_tier` when capability tier excludes all matches). |
+| **Area labels** | `area-core`, `area-ui` | Routing. Among eligible enabled builders whose capability tier allows the issue's difficulty and whose `area_labels` include one of the issue's labels, Synth City picks the first free builder without session ambiguity in roster order (falling back to the first matching builder in roster order if all matching builders are busy). The match is exact and case-sensitive. A team without area labels and expertise texts needs no label on the issue: any builder that may take the difficulty takes it, except slots with a reviewer role. As soon as one enabled builder has either, each issue needs an area label. If none matches, the issue stays pending with `no_eligible_owner` (or `difficulty_above_tier` when capability tier excludes all matches). |
 | **Difficulty labels** | `difficulty:low`, `difficulty:medium`, `difficulty:high` | Only builders whose capability tier allows the difficulty can get the issue. See [Slots](#slots-one-per-team-member). |
 | **Priority labels** | `priority:1` to `priority:9999` | Queue order. The lowest number goes first. An issue without a priority label goes after all the others. |
 | **Milestone** | `v1.0` | The team's `backlog_milestone`. The team admits only issues in that milestone. See [The team](#the-team). |
@@ -82,7 +82,7 @@ The factory reads labels. It does not read minds. A label is visible on the issu
 | **CI checks** | five job names | The checks that the delivery policy names in `required_checks`. See [Delivery policy](#delivery-policy). |
 
 ::: tip Lanes
-Give each builder its own area label, and give each issue one area label and one priority. Two builders then rarely work on the same part of the code, and the queue stays clear. An issue without an area label is never picked up. That keeps tracking issues out of the queue.
+Give each builder its own area label, and give each issue one area label and one priority. Two builders then rarely work on the same part of the code, and the queue stays clear. In a team with area labels, an issue without one is never picked up. That keeps tracking issues out of the queue.
 :::
 
 Never hold a queue by removing ready labels, because that escalates items. Give an item a higher priority number instead, or turn autonomy off. See [Autonomous GitHub Dispatch](/autonomy).
@@ -165,14 +165,14 @@ A slot is one seat in the team. The agent in it is the member. Add the slots on 
 | `provider` | Default: `codex-cli`<br>Example: `claude-code` | The harness: `claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli` or `antigravity-cli` (team launch stays blocked for `antigravity-cli`). `omp-cli` (`oh-my-pi`) is registered for isolated loopback-stub trials only; real-provider launches remain blocked pending a separate decision. |
 | `role` | Default: none<br>Example: `coordinator`, `implementer`, `verifier` | Free text. Two values have a meaning in the code. A `coordinator` slot never gets routed work. A `verifier` slot can accept a head for automatic merge. The Leader is chosen with the Leader field, not with the role. |
 | `repo_path` | Required<br>Example: `/home/agentuser/work/build-1` | The member's own folder. It must be an absolute path under the home folder. Keep it in the same repository as the scope. |
-| `area_labels` | Default: none<br>Example: `["area-core"]` | Routing: which issues this builder takes. |
+| `area_labels` | Default: none<br>Example: `["area-core"]` | Routing: which issues this builder takes. If no builder of the team has area labels or an `expertise` text, any builder takes any issue. |
 | `capability_tier` | Default: unset (counts as high)<br>Example: `medium` | `low`, `medium` or `high`. With difficulty labels, only slots whose tier allows the difficulty get the issue. Otherwise the issue stays pending with `difficulty_above_tier`. |
 | `charter` | Default: none<br>Example: member rules in plain sentences | **The most important field.** See [Recommended charter practices](#recommended-charter-practices). |
 | `bootstrap_prompt` | Default: none<br>Example: "Read your charter, then the open issues." | When set, it replaces the default first message. The Leader instructions and the delivery defaults are still added. |
 | `launch_mode` | Default: `plain`<br>Example: `plain`, then `resume` | `plain` starts a new conversation. `resume` continues a saved one. See below. |
 | `launch_options` | Default: `{}`<br>See the next table | Flags for the harness. |
 | `controlled_language_enabled` | Default: `true` | Asks the agent to write short ASD-STE100 sentences. |
-| `expertise` | Default: none | Stored. It does **not** route work. Use area labels. |
+| `expertise` | Default: none | Stored. It does **not** route work. Use area labels. A text here also means that issues need an area label. |
 | `enabled` | Default: `true` | A disabled slot gets no work and cannot accept a review. You cannot disable the Leader slot. |
 | `ui_color`, `position` | Default: none<br>Example: `blue` | Display only. The color is one of blue, purple, green, amber, red, cyan or slate. |
 
