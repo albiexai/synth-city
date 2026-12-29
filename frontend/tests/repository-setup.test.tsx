@@ -2754,6 +2754,16 @@ describe("guided repository setup", () => {
         "Start the agents first (step 1): Worker A. owner_binding_missing, provider_mail_not_ready",
         "Leader is not confirmed. leader_binding_stale",
       ]],
+      ["the Leader is missing, changed during the check, and a worker was not started", [
+        blocker("leader_binding_missing", "Leader is not confirmed."),
+        blocker("owner_binding_missing", "An owner is required."),
+        unbound("Leader", "Worker A"),
+        blocker("binding_changed_during_observation", "The binding changed.", { slot_ids: [101] }),
+      ], [
+        "Start the agents first (step 1): Worker A. owner_binding_missing, provider_mail_not_ready",
+        "Leader is not confirmed. leader_binding_missing",
+        "The binding changed. binding_changed_during_observation",
+      ]],
       ["every unconnected agent has another problem", [
         blocker("owner_binding_stale", "An owner session is not current.", { slot_ids: [102] }),
         blocker("owner_binding_missing", "An owner is required."),
