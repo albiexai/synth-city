@@ -2279,6 +2279,7 @@ class GithubReviewBindingResponse(BaseModel):
     pr_number: int
     dispatch_nonce: str
     active_scope_revision: int
+    review_link_prefix: str
     initial_path_comparison: InitialPathComparison | None = Field(default=None, exclude_if=lambda value: value is None)
     review_causes: list[str] = Field(default_factory=lambda: list(DEFAULT_REVIEW_CAUSES))
     blocking_reviews: list[GithubBlockingReview] = Field(default_factory=list)

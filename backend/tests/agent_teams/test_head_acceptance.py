@@ -398,6 +398,25 @@ async def test_a_replay_is_idempotent_and_leaves_one_active_fact(db, monkeypatch
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_a_refused_review_link_tells_only_the_eligible_reviewer_the_accepted_form(db, monkeypatch):
+    case = await make_case(db, monkeypatch)
+    refused = "https://github.com/o/r/pull/5#issuecomment-4242"
+    with pytest.raises(GithubApprovalError) as error:
+        await case.record(HEAD_A, evidence_url=refused)
+    assert error.value.status_code == 400
+    assert error.value.detail["code"] == "revision_review_evidence_invalid"
+    assert "https://github.com/o/r/pull/5#pullrequestreview-<id>" in error.value.detail["message"]
+    assert "4242" not in str(error.value.detail)
+
+    _, builder = await slot_member(db, case.scope, role="builder", name="B9")
+    await db.commit()
+    with pytest.raises(GithubApprovalError) as error:
+        await case.record(HEAD_A, evidence_url=refused, member=builder)
+    assert error.value.detail == "revision_review_evidence_invalid"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cases", [
     pytest.param(('nonce',), id="changed_attempt"),
     pytest.param(('stale_head', 'malformed_head'), id="head"),
@@ -816,7 +835,8 @@ async def test_the_gate_reports_a_mismatch_between_the_operation_identity_and_th
 from tests.agent_teams.test_scope_amendments import healthy_attempt, submitted_attempt  # noqa: E402,F401
 
 DEFAULT_CAUSE_BINDING = {"review_causes": list(DEFAULT_REVIEW_CAUSES), "blocking_reviews": []}
-BINDING_KEYS = {"work_item_id", "pr_number", "dispatch_nonce", "active_scope_revision", *DEFAULT_CAUSE_BINDING}
+BINDING_KEYS = {"work_item_id", "pr_number", "dispatch_nonce", "active_scope_revision", "review_link_prefix",
+                *DEFAULT_CAUSE_BINDING}
 
 
 async def _binding(item_id, session, db):
@@ -839,7 +859,12 @@ async def test_the_current_verifier_reads_exactly_the_review_binding(db, monkeyp
     binding = await _binding(case.item.id, FakeSession(case.verifier), db)
     assert set(binding) == BINDING_KEYS
     assert binding == {"work_item_id": case.item.id, "pr_number": 5, "dispatch_nonce": "nonce-1",
-                       "active_scope_revision": case.item.active_scope_revision, **DEFAULT_CAUSE_BINDING}
+                       "active_scope_revision": case.item.active_scope_revision,
+                       "review_link_prefix": "https://github.com/o/r/pull/5#pullrequestreview-",
+                       **DEFAULT_CAUSE_BINDING}
+    # A link built from the binding is one a verdict accepts (#3520).
+    fact = await case.record(HEAD_A, evidence_url=binding["review_link_prefix"] + "901")
+    assert fact.evidence_url.endswith("#pullrequestreview-901")
 
 
 @pytest.mark.invariant
@@ -937,7 +962,8 @@ async def test_the_reviewer_named_on_the_current_watch_reads_exactly_the_binding
     a = submitted_attempt
     binding = await _binding(a.item.id, _reviewer_session(a), db)
     assert binding == {"work_item_id": a.item.id, "pr_number": 5, "dispatch_nonce": a.item.dispatch_nonce,
-                       "active_scope_revision": a.revision.revision, **DEFAULT_CAUSE_BINDING}
+                       "active_scope_revision": a.revision.revision,
+                       "review_link_prefix": "https://github.com/o/approval/pull/5#pullrequestreview-", **DEFAULT_CAUSE_BINDING}
     assert "lease" not in str(binding) and a.workspace.lease_token not in str(binding)
 
 
@@ -986,7 +1012,8 @@ async def _check_the_named_reviewer_gets_the_first_plan_comparison_only_for_the_
 
     binding = await _binding(item.id, _reviewer_session(a), db)
     expected = {"work_item_id": item.id, "pr_number": 5, "dispatch_nonce": item.dispatch_nonce,
-                "active_scope_revision": 0, **DEFAULT_CAUSE_BINDING}
+                "active_scope_revision": 0,
+                "review_link_prefix": "https://github.com/o/approval/pull/5#pullrequestreview-", **DEFAULT_CAUSE_BINDING}
     if stale is None:
         expected["initial_path_comparison"] = comparison
     assert binding == expected

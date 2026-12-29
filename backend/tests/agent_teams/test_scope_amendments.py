@@ -1358,6 +1358,27 @@ async def test_tightened_continuation_reasons_are_enforced_at_each_grant(
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_a_refused_revision_review_link_names_the_form_only_for_the_assigned_reviewer(db, submitted_attempt):
+    a = submitted_attempt
+    refused = "https://github.com/o/approval/pull/5#issuecomment-4242"
+    with pytest.raises(GithubApprovalError) as error:
+        await record_changes(db, a, evidence_url=refused)
+    assert error.value.status_code == 400
+    assert error.value.detail["code"] == "revision_review_evidence_invalid"
+    assert "https://github.com/o/approval/pull/5#pullrequestreview-<id>" in error.value.detail["message"]
+    assert "4242" not in str(error.value.detail)
+    # The refusal is the bare one for a stale call and for a member who was not assigned.
+    for wrong in ({"dispatch_nonce": "stale-nonce"}, {"head_sha": "f" * 40}, {"reviewer_member_id": a.owner.id}):
+        await db.refresh(a.item)
+        with pytest.raises(GithubApprovalError) as error:
+            await record_changes(db, a, evidence_url=refused, **wrong)
+        assert error.value.detail == "revision_review_evidence_invalid", wrong
+    await db.refresh(a.item)
+    assert (await record_changes(db, a)).reviewer_member_id == a.reviewer.id
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_explicit_verifier_roles_constrain_named_revision_verdicts(db, submitted_attempt):
     from app.models.database import AgentTeamSlot
 

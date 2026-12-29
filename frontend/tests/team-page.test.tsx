@@ -550,6 +550,8 @@ describe('members', () => { // invariant
       await user.click(await screen.findByRole('button', { name: 'Add member' }))
       expect(await screen.findByRole('dialog')).toBeInTheDocument()
       expect(screen.getByRole('combobox', { name: 'Capability tier' })).toHaveTextContent('Default (high)')
+      expect(screen.getByRole('textbox', { name: 'Role' })).toHaveAccessibleDescription(
+        /By default, the Verifier role makes a member eligible to record a review verdict/)
     }
     cleanup()
 
