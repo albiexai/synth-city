@@ -124,6 +124,49 @@ def test_kill_server_against_live_socket_is_refused(monkeypatch):
 
 
 @pytest.mark.invariant
+def test_kill_server_short_forms_against_live_socket_are_refused(monkeypatch):
+    # tmux reads any unique prefix of a command name as that command: "kill-ser" is kill-server.
+    # "kill-s" and "kill-se" are ambiguous with kill-session, so tmux never runs kill-server for them.
+    argv_cases = [
+        ["kill-ser"],
+        ["kill-serv"],
+        ["kill-serve"],
+        ["list-sessions", ";", "kill-ser"],
+        ["list-sessions", "\\;", "kill-serv"],
+    ]
+    for argv in argv_cases:
+        with monkeypatch.context() as patch:
+            _module, calls, code = _run(patch, argv)
+            assert code == 1, argv
+            assert calls == [], argv
+    _module, calls, code = _run(monkeypatch, ["kill-session"])
+    assert code == 0
+    assert calls == [("/usr/bin/tmux", ["tmux", "-S", LIVE_SOCKET, "kill-session"], {"SANITIZED": "yes"})]
+
+
+@pytest.mark.invariant
+def test_kill_server_short_forms_match_real_tmux(private_tmux, monkeypatch):
+    # Premise check against the system tmux on a private server: the wrapper's rule must agree with
+    # tmux's own parsing of each name. Skipped where tmux is not installed.
+    command, environment = private_tmux
+    module, _calls = _load(monkeypatch)
+    variables = environment()
+    for name in ["kill-s", "kill-se", "kill-ser", "kill-serv", "kill-serve", "kill-server"]:
+        prefix = command(name)
+
+        def run(*args):
+            return subprocess.run([*prefix, *args], env=variables, capture_output=True, text=True, timeout=5)
+
+        started = run("new-session", "-d", "-s", "probe")
+        assert started.returncode == 0, started.stderr
+        run(name)
+        alive = run("has-session").returncode == 0
+        if alive:
+            run("kill-server")
+        assert (not alive) == module.is_kill_server(name), name
+
+
+@pytest.mark.invariant
 def test_kill_server_on_caller_socket_is_allowed(monkeypatch):
     argv_cases = [
         ["-L", "private-name", "kill-server"],
