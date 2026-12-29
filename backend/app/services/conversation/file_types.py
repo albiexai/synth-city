@@ -18,7 +18,6 @@ CONTENT_TYPES: dict[str, tuple[FileKind, str]] = {
     "text/markdown": ("text", "md"), "text/csv": ("text", "csv"), "application/json": ("text", "json"),
 }
 
-_IMAGES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 _PDF = re.compile(rb"%PDF-[12]\.[0-9]")
 # A terminal can obey a control character. The tags and the marks for the direction of writing are invisible, so the
 # owner would pass on something that they cannot see. Allowed: tab, line feed, form feed and carriage return.
@@ -40,11 +39,9 @@ class ImageRefused(Exception):
 def declared_kind(mime_type: object) -> FileKind | None:
     """The kind of a file by the type that somebody says it has, or None for a file that the chat does not take."""
     kind = mime_type.partition(";")[0].strip().lower() if isinstance(mime_type, str) else ""
-    if kind in _IMAGES:
-        return "image"
-    if kind == "application/pdf":
-        return "pdf"
-    return "text" if kind == "application/json" or kind.startswith("text/") and kind != "text/html" else None
+    if kind in CONTENT_TYPES:
+        return CONTENT_TYPES[kind][0]
+    return "text" if kind.startswith("text/") and kind != "text/html" else None
 
 
 def file_type(head: bytes) -> tuple[FileKind, str, str]:
