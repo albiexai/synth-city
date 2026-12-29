@@ -255,12 +255,12 @@ Missing vs. stale results behave differently:
 
 ### Readiness panel and acknowledging a warning
 
-**Separate activation** on the repository setup page (`/repositories/new`) shows the installation readiness panel after **Review current activation and overlap**. It appears after a successful read of activation readiness, which needs a signed-in `admin` session or the emergency key. It is advisory only.
+**Step 2: Switch on the factory** on the repository setup page (`/repositories/new`) shows the installation readiness panel after **Review before switching on**. It appears after a successful read of activation readiness, which needs a signed-in `admin` session or the emergency key. It is advisory only.
 
 When `cache_state` is not `fresh`, a status line appears: `Installation check results are stale.`, `Installation checks are warming up.`, or `Installation checks have no saved results yet.` The panel then shows up to three sections, in this order, and omits empty ones:
 
 1. **Installation checks that would block** (`Shown only. These checks are advisory in 4.5.`): `would_block` entries with state `fail`, badge `Would block`, and an **Open fix on Installation** link (`/installation`).
-2. **Unknown checks**: `unknown` entries from `would_block` and `warnings`, badge `Unknown`. They cannot be acknowledged.
+2. **Unknown checks**: `unknown` entries from `would_block` and `warnings`, badge `Unknown`. They cannot be acknowledged. An entry with no result at all has an **Open Installation and select Check now** link.
 3. **Warnings**: entries with a state other than `unknown`, badge `Warning`, each with an **Acknowledge…** button.
 
 **Who can acknowledge.** `POST /api/v1/agent-teams/github-scopes/{scope_id}/readiness-warnings/{code}/acknowledge` with `{"reason": "..."}` requires a Director of that scope's team, or the emergency operator key. Any other user, including an admin who is not a Director of that team, gets `403 not_team_director`. When the viewer cannot acknowledge, the panel shows `Only a Director of this team can acknowledge warnings.` and disables **Acknowledge…**.

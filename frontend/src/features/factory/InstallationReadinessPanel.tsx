@@ -122,7 +122,12 @@ export function InstallationReadinessPanel({ advisories, canAcknowledge, busy, o
     {unknown.length > 0 && <section className="rounded border" aria-labelledby={`${headingId}-unknown`}>
       <h5 id={`${headingId}-unknown`} className="border-b p-3 font-medium">Unknown checks</h5>
       <ul className="divide-y">
-        {unknown.map((entry) => <li key={entry.code} className={rowClass}><CheckDetails entry={entry} label="Unknown" /></li>)}
+        {unknown.map((entry) => <li key={entry.code} className={rowClass}>
+          <CheckDetails entry={entry} label="Unknown" />
+          {entry.checked_at === null && <Link className="text-sm underline" to="/installation">
+            Open Installation and select Check now
+          </Link>}
+        </li>)}
       </ul>
     </section>}
     {warnings.length > 0 && <section className="rounded border" aria-labelledby={`${headingId}-warnings`}>
