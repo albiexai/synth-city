@@ -99,10 +99,12 @@ async def rewake_rows(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("result", ["delivered", "unsent", "deferred"])
 @pytest.mark.invariant
-async def test_known_idle_before_the_wake_gets_exactly_one_rewake(db, rewakes, native):
+async def test_known_idle_before_the_wake_gets_exactly_one_rewake(db, rewakes, native, result):
+    """#3502: a wake that stayed in the box, or that was not typed, still leaves the member waiting."""
     b2 = await member(db)
-    wake = await delivered_wake(db, b2.id)
+    wake = await delivered_wake(db, b2.id, result=result)
     native[b2.id] = idle(aware(WAKE_AT - timedelta(minutes=10)))
 
     await wake_followup_service.tick(db, NOW)

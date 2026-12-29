@@ -357,6 +357,23 @@ async def test_a_wake_that_the_transport_refused_is_not_repeated(held, outside):
     assert (await held.db.get(MailWakeAttempt, 2)).failure_code == "wake_transport_failed"
 
 
+async def test_a_late_wake_that_finds_other_input_is_tried_again(held, outside, monkeypatch):
+    box, run = ["a note of my own"], subprocess.run
+
+    def claude(args, **options):
+        if args[1] == "capture-pane":
+            rule = "─" * 40
+            return SimpleNamespace(returncode=0, stdout=f"{rule}\n❯ {box[0]}\n{rule}\n")
+        if "-l" in args:
+            box[0] += args[-1]
+        return run(args, **options)
+
+    monkeypatch.setattr(subprocess, "run", claude)
+    assert await sweep(held, "12:04:00") == [] and outside.wakes == 1
+    box[0] = ""
+    assert await sweep(held, "12:05:00") == [held.member.id] and outside.wakes == 2
+
+
 @pytest_asyncio.fixture(params=["sqlite", "postgresql"])
 async def store(request, tmp_path):
     """A session maker on an empty database that several sessions share."""

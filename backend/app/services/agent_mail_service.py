@@ -11,6 +11,7 @@ import re
 import secrets
 import subprocess
 import time
+import weakref
 from uuid import uuid4
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -70,7 +71,8 @@ HELD_BACK_REASON = "cooldown"  # of a wake that the cooldown held back, with the
 # #2777: a Mail server's own proposal for its token, at least 256 bits (43 URL-safe characters).
 _PROPOSED_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _MAX_REGISTRATION_PROOFS = 4096
-TMUX_ENTER_DELAY_SECONDS = 0.25
+# The wait before a wake's Enter when the input box cannot be read (#3502). A shorter one adds a line instead.
+TMUX_ENTER_DELAY_SECONDS = 1.0
 TMUX_WAKE_PROVIDERS = {"claude-code", "codex-cli", "copilot-cli", "opencode-cli", "pi-cli", "muse-cli", "antigravity-cli", "omp-cli"}
 LEGACY_SYSTEM_PAYLOAD_KINDS = {
     "github_backlog_reconcile", "github_owner_followup",
@@ -194,6 +196,7 @@ class AgentMailService:
         # #2725, in memory only: the number of the latest wake per pane, and the follow-ups that wait.
         self._wake_generations: dict[str, int] = {}
         self._wake_follow_ups: set[asyncio.Task] = set()
+        self._pane_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # one dict for each event loop
         # #2777, both in memory only. (session_key, token hash) -> the process that registered it.
         self._registration_proofs: dict[tuple[str, str], tuple[int, str, int, str]] = {}
         # (session_key, token hash) -> pane pid, pane start and wake reason: its own Mail server was refused.
@@ -2774,6 +2777,10 @@ class AgentMailService:
         )
         return session_id is not None
 
+    def _pane_lock(self, pane_id: str) -> asyncio.Lock:
+        locks = self._pane_locks.setdefault(asyncio.get_running_loop(), {})
+        return locks.setdefault(pane_id, asyncio.Lock())
+
     def wake_generation(self, pane_id: str) -> int:
         return self._wake_generations.get(pane_id, 0)
 
@@ -2799,7 +2806,7 @@ class AgentMailService:
 
     async def _schedule_wake_follow_up(
         self, db: AsyncSession, pane: MailAgentSession, *, attempt_id: int, member_id: int, prompt: str,
-        generation: int, entered_at: float,
+        generation: int, entered_at: float, press: bool,
     ) -> None:
         """After a sent wake, look later whether its text stayed in the input line. This never fails the wake."""
         try:
@@ -2818,7 +2825,7 @@ class AgentMailService:
                 team_was_autonomous=bool(preset and preset.autonomy_enabled),
             )
             factory = async_sessionmaker(db.bind, expire_on_commit=False)
-            task = asyncio.create_task(unsent.follow_up_wake(sent, session_factory=factory))
+            task = asyncio.create_task(unsent.follow_up_wake(sent, session_factory=factory, press=press))
         except Exception as exc:
             logger.warning("wake follow-up not scheduled: %s", type(exc).__name__)
             return
@@ -2854,12 +2861,20 @@ class AgentMailService:
                 # Before the text and before the Enter: the member's OpenCode may have changed.
                 self._require_opencode_2_pane(session)
 
+        from app.services import unsent_prompt_service as unsent  # it imports this module
+
+        key = unsent.pane_key(session.pane_id, session.pid)
         try:
-            for command in literal_send_commands(session.pane_id, nudge_prompt):
-                require_current_pane()
-                subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
-            time.sleep(TMUX_ENTER_DELAY_SECONDS)
+            before = unsent.look_before_typing(session.provider, session.pane_id, key)
+            if before != "enter_only":
+                unsent.remember_typed(key, nudge_prompt)
+                for command in literal_send_commands(session.pane_id, nudge_prompt):
+                    require_current_pane()
+                    subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
+            unsent.wait_for_text(session.provider, session.pane_id, nudge_prompt, before, key,
+                                 fixed_wait=TMUX_ENTER_DELAY_SECONDS, sleep=time.sleep, clock=time.monotonic)
             require_current_pane()
+            unsent.require_safe_enter(session.provider, session.pane_id, nudge_prompt, before, key)
             entered_at = time.monotonic()  # before the command: a slow one must not move the follow-up's window later
             subprocess.run(
                 ["tmux", "send-keys", "-t", session.pane_id, "Enter"],
@@ -2921,20 +2936,32 @@ class AgentMailService:
 
         if not session.tmux_target or not session.pane_id or session.pid is None:
             raise MailWakeError("wake_target_unbound")
+        from app.services import unsent_prompt_service as unsent  # it imports this module
+
+        provider = getattr(session, "provider", None)
+        key = unsent.pane_key(session.pane_id, session.pid)
         try:
-            for command in literal_send_commands(session.pane_id, nudge_prompt):
-                await current()
-                # Once text may have been written, a failed guard or syscall is uncertain.
-                staged = True
-                await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=5, check=True)
-            await asyncio.sleep(TMUX_ENTER_DELAY_SECONDS)
+            before = await asyncio.to_thread(unsent.look_before_typing, provider, session.pane_id, key)
+            if before != "enter_only":
+                unsent.remember_typed(key, nudge_prompt)
+                for command in literal_send_commands(session.pane_id, nudge_prompt):
+                    await current()
+                    # Once text may have been written, a failed guard or syscall is uncertain.
+                    staged = True
+                    await asyncio.to_thread(
+                        subprocess.run, command, capture_output=True, text=True, timeout=5, check=True)
+            await asyncio.to_thread(
+                unsent.wait_for_text, provider, session.pane_id, nudge_prompt, before, key,
+                fixed_wait=TMUX_ENTER_DELAY_SECONDS, sleep=time.sleep, clock=time.monotonic)
             await current()
+            await asyncio.to_thread(unsent.require_safe_enter, provider, session.pane_id, nudge_prompt, before, key)
+            staged, entered_at = True, time.monotonic()  # also for a text that waited in the box
             await asyncio.to_thread(subprocess.run,
                 ["tmux", "send-keys", "-t", session.pane_id, "Enter"],
                 capture_output=True, text=True, timeout=5, check=True)
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             raise MailWakeError("wake_transport_uncertain" if staged else "wake_transport_failed") from error
-        return {"method": "tmux", "target": session.tmux_target}
+        return {"method": "tmux", "target": session.tmux_target, "entered_at": entered_at}
 
     @staticmethod
     def _require_opencode_2_pane(session: MailAgentSession) -> None:
@@ -3029,39 +3056,60 @@ class AgentMailService:
         audit.result = "attempted"
         db.add(audit)
         await db.commit()
+
+        async def guard() -> bool:
+            allowed = await delivery_guard()
+            await db.commit()  # the guard only reads: no read transaction stays open while the send waits
+            return allowed
+
         try:
-            if expected_session_id is not None:
-                current = await self._nudge_session_for_member(db, member_id, datetime.utcnow())
-                if current.id != session.id or current.pid != session.pid:
+            # One send for each pane at a time: the send waits, so two wakes could otherwise type into one box.
+            # The guard is asked while no send runs, not under the lock: what it waits for can wake this pane.
+            lock = self._pane_lock(session.pane_id)
+            while True:
+                if lock.locked():
+                    async with lock:
+                        pass
+                if expected_session_id is not None:
+                    current = await self._nudge_session_for_member(db, member_id, datetime.utcnow())
+                    if current.id != session.id or current.pid != session.pid:
+                        raise MailWakeError("wake_session_mismatch")
+                if delivery_guard is not None and not await guard():
                     raise MailWakeError("wake_session_mismatch")
-            if delivery_guard is not None and not await delivery_guard():
-                raise MailWakeError("wake_session_mismatch")
-            if session.provider == "opencode-cli":
-                # Check again after the awaited audit commit and guard, just before transport.
-                self._require_opencode_2_pane(session)
-            # Before any text is typed: an older follow-up for this pane must not press Enter from here on.
-            generation = self._next_wake_generation(session.pane_id)
-            if expected_session_id is not None:
-                if delivery_guard is None:
-                    raise MailWakeError("wake_session_mismatch")
-                result = await self._send_guarded_tmux_inbox_check(
-                    session, nudge_prompt, expected_start, delivery_guard, transport_guard)
-            else:
-                result = self._send_tmux_inbox_check(session, nudge_prompt)
+                if not lock.locked():
+                    break
+            async with lock:  # it is free, so no other task runs between the last answer and this
+                if session.provider == "opencode-cli":
+                    # Check again after the awaited audit commit and guard, just before transport.
+                    self._require_opencode_2_pane(session)
+                # Before any text is typed: an older follow-up for this pane must not press Enter from here on.
+                generation = self._next_wake_generation(session.pane_id)
+                if expected_session_id is not None:
+                    if delivery_guard is None:
+                        raise MailWakeError("wake_session_mismatch")
+                    result = await self._send_guarded_tmux_inbox_check(
+                        session, nudge_prompt, expected_start, guard, transport_guard)
+                else:
+                    await db.commit()
+                    result = await asyncio.to_thread(self._send_tmux_inbox_check, session, nudge_prompt)
             entered_at = result.pop("entered_at", None)  # for the follow-up only, not part of the answer
         except MailWakeError as exc:
-            audit.result = "refused"
+            audit.result = {"wake_input_not_clear": "deferred", "wake_text_unsent": "unsent"}.get(exc.code, "refused")
             audit.failure_code = exc.code
             await db.commit()
+            if exc.code == "wake_text_unsent":
+                # For the callers this is what it always was: text may be in the pane.
+                raise MailWakeError("wake_transport_uncertain") from exc
             raise
         audit.result = "delivered"
         await db.commit()
-        # A wake with its caller's own guard gets no follow-up: that guard cannot be asked again later.
+        # A wake with its caller's own guard gets no second Enter: that guard cannot be asked again later. It gets
+        # the last look only.
         unguarded = expected_session_id is None and delivery_guard is None and transport_guard is None
-        if unguarded and entered_at is not None:  # without the Enter's time there is no window to keep
+        if entered_at is not None:  # without the Enter's time there is no window to keep
             await self._schedule_wake_follow_up(
                 db, session, attempt_id=audit.id, member_id=member_id, prompt=nudge_prompt, generation=generation,
-                entered_at=entered_at)
+                entered_at=entered_at, press=unguarded)
         return {"method": "tmux", **result}
 
     async def auto_nudge_members(
