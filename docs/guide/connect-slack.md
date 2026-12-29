@@ -92,7 +92,7 @@ The factory's app puts the reaction 👀 on your message when your Supervisor ha
 
 - The eyes say that the message was delivered. They do not say that the Supervisor works on it at this moment.
 - They are only a sign. If Slack does not accept them, your message and the answer arrive as always, and you get no notice.
-- A message that waits or was not delivered gets no eyes. You get a [notice](/features/supervisor-chat#message-states) instead.
+- A message that waits or was not delivered gets no eyes. In most cases a notice says why, but some short waits are silent, for example while its files load. See [Message states](/features/supervisor-chat#message-states).
 - The eyes can stay on an answered message, for example when the controller stops right after the answer was sent.
 
 ## Remove a chat
