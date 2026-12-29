@@ -264,7 +264,7 @@ async def test_current_mcp_session_pastes_its_attachment_by_pane_id(client, anon
     assert response.json() == {"pasted": True, "submitted": True, "target": "snazzyemail:0.0"}
     fixture.send.assert_called_once()
     assert fixture.send.call_args.args[0] == "%7"
-    assert fixture.send.call_args.kwargs == {"submit": True}
+    assert fixture.send.call_args.kwargs == {"submit": True, "provider": "claude-code"}
 
     assert (await anonymous_client.post(fixture.url, headers=headers, json={"submit": True})).status_code == 401
     fixture.send.assert_called_once()
@@ -382,10 +382,45 @@ async def test_paste_attachment_sends_literal_text_then_delayed_enter(client, mo
 
     assert response.status_code == 200
     assert response.json()["submitted"] is True
+    calls = [call for call in calls if call[1] != "capture-pane"]  # reads of the input box
     assert calls[0][:5] == ["tmux", "send-keys", "-t", "snazzyemail:0.0", "-l"]
     assert "\n" not in calls[0][5]
     assert calls[1][0] == "sleep"
     assert calls[2] == ["tmux", "send-keys", "-t", "snazzyemail:0.0", "Enter"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before,typed_shows,submitted", [
+    ("", True, True), ("a note of my own ", True, False), ("", False, False),
+], ids=["empty box", "a person's text", "the text does not show"])
+@pytest.mark.invariant
+async def test_paste_attachment_presses_enter_only_on_its_own_text(client, monkeypatch, before, typed_shows, submitted):
+    upload = await client.post(
+        "/api/v1/agent-bridge/sessions/snazzyemail:0.0/attachments",
+        headers={"X-Synth-City-Terminal-Token": await _token(client)},
+        files={"file": ("screen.png", PNG_BYTES, "image/png")},
+    )
+    box, calls = [before], []
+
+    def claude(args, **_kwargs):
+        calls.append(args)
+        if "-l" in args and typed_shows:
+            box[0] += args[-1]
+        rule = "─" * 400
+        return SimpleNamespace(returncode=0, stdout=f"{rule}\n❯ {box[0]}\n{rule}\n", stderr="")
+
+    monkeypatch.setattr("app.services.agent_bridge.attachments.subprocess.run", claude)
+    monkeypatch.setattr("app.services.agent_bridge.attachments.time.sleep", lambda seconds: None)
+
+    response = await client.post(
+        f"/api/v1/agent-bridge/sessions/snazzyemail:0.0/attachments/{upload.json()['id']}/paste",
+        headers={"X-Synth-City-Terminal-Token": await _token(client)},
+        json={"submit": True},
+    )
+
+    assert response.json()["submitted"] is submitted and box[0].startswith(before)
+    assert sum("-l" in call for call in calls) == 1  # the text is typed as asked
+    assert sum(call[-1] == "Enter" for call in calls) == submitted
 
 
 @pytest.mark.invariant

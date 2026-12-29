@@ -155,6 +155,23 @@ This Admin-only endpoint opts one session in or out of Agent Mail wake attempts:
 
 Wake participation changes are recorded in the Admin-only `GET /api/v1/agent-mail/wake-attempts` audit. The audit records the actor type, reason code, target session, and enabled/disabled result without capability tokens or message content.
 
+### What a wake does in the terminal
+
+A wake types its text and then presses Enter. For Claude Code and Codex the server reads the input box first.
+
+| The box before the wake | What happens |
+|---|---|
+| Empty, also while the member works | The server types the text. It presses Enter when the box holds the whole text. |
+| Only wake text of the server, once or several times | Nothing is typed. The server presses Enter once. |
+| A person's text, or an open question | Nothing is typed. `result` is `deferred`, `failure_code` is `wake_input_not_clear`. |
+| Screen not recognised, or the capture fails | The server types and presses Enter after 1 second. It counts this in its log. |
+
+When the box does not hold the whole text after 5 seconds, or holds other text too, no Enter is pressed. `result` is `unsent`, `failure_code` is `wake_text_unsent`, and the request answers `409 wake_transport_uncertain`. The server looks once more 15 seconds after the Enter. A wake whose text is still in the box then is also `unsent`. The re-wake and the notice about a silent member count `deferred` and `unsent` wakes.
+
+"Wake text of the server" is the standard inbox text, or a text that this server process typed into that pane since it last read the box empty. After a restart only the standard inbox text counts.
+
+For every other harness the server cannot read the input box. It presses Enter 1 second after the text, and it does not see a person's draft there.
+
 A member gets at most one automatic wake in 30 seconds. A wake that this cooldown holds back is recorded in the same audit with `result` `refused` and `reason_code` `cooldown`, followed by the receipts of the Mail that asked for it (`cooldown:7`). The next dispatch poll after the cooldown (60 seconds apart by default) sends one wake for all of them if:
 
 - the member has not read all of that Mail (other unread Mail does not count), and its native state is known to be idle, without an open question;
