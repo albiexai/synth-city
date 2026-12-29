@@ -879,7 +879,9 @@ def _charter(provider, mode):
 # The options that make a harness ask the person, whatever its own default or the settings files say (#3548).
 ASKS = {
     "claude-code": ["--permission-mode", "default"],
-    "codex-cli": ["--ask-for-approval", "on-request", "--config", 'approvals_reviewer="user"'],
+    "codex-cli": [
+        "--ask-for-approval", "on-request", "--sandbox", "read-only", "--config", 'approvals_reviewer="user"',
+    ],
 }
 
 

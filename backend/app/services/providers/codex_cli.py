@@ -132,8 +132,11 @@ class CodexCliProvider(AgentProvider):
         elif options.dangerously_bypass_approvals_and_sandbox:
             command.append("--dangerously-bypass-approvals-and-sandbox")
         elif options.ask_permissions:
+            # Codex asks when a command must leave its sandbox, so a settings file must not switch the sandbox off.
             # Without the reviewer, another model can answer instead of the person.
-            command += ["--ask-for-approval", "on-request", "--config", 'approvals_reviewer="user"']
+            command += [
+                "--ask-for-approval", "on-request", "--sandbox", "read-only", "--config", 'approvals_reviewer="user"',
+            ]
 
         if options.mode in {"resume", "fork"}:
             command.append(options.mode)

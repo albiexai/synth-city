@@ -82,7 +82,7 @@ export const PERMISSION_MODES: Record<string, { label: string; limits: Record<Su
       'codex-cli': 'It can use Mail, GitHub and its own checkout, and it can reach the network. It cannot commit, stage changes or create a branch; it hands code changes to a builder.',
     },
   },
-  ask: { label: 'Ask in the terminal', limits: { 'claude-code': askLimits('reads in its checkout'), 'codex-cli': askLimits('work inside its sandbox') } },
+  ask: { label: 'Ask in the terminal', limits: { 'claude-code': askLimits('reads in its checkout'), 'codex-cli': askLimits('commands that only read') } },
   full_access: { label: 'Full access', limits: { 'claude-code': 'Nothing is refused.', 'codex-cli': 'Nothing is refused.' } },
 }
 export const modeOf = (session: SupervisorSession) => session.permission_mode ?? 'ask'
