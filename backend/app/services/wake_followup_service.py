@@ -20,6 +20,9 @@ The same sweep sends the wakes that the cooldown of `auto_nudge_members` held ba
 each delivered wake, after the cooldown, while Mail that asked for it is unread. It needs a known idle
 state too. A member that must not be woken now stays a candidate, without an age limit. A wake that the
 transport refused, or whose outcome is unknown, is not repeated.
+
+A late wake that finds other input in the box is tried again when the box is free. Until then a sweep writes
+nothing, and after the follow-up delay the Leader and the Supervisor get the silent-member notice (#3518).
 """
 from __future__ import annotations
 
@@ -40,6 +43,7 @@ from app.models.database import (
     AgentTeamPreset, GithubWorkItem, MailMessage, MailReceipt, MailTeamMember, MailWakeAttempt, TeamGithubScope,
 )
 from app.models.schemas import MailMessageCreate
+from app.services import unsent_prompt_service as unsent
 from app.services.agent_mail_service import (
     AUTO_NUDGE_COOLDOWN_SECONDS, HELD_BACK_REASON, MailWakeError, agent_mail_service,
 )
@@ -244,8 +248,35 @@ class WakeFollowupService:
         await db.commit()
         return claim
 
+    @staticmethod
+    async def _first_deferral(db: AsyncSession, entry: HeldBack) -> MailWakeAttempt | None:
+        """The first try of the late wake that found other input in the box."""
+        return (await db.scalars(select(MailWakeAttempt).where(
+            MailWakeAttempt.member_id == entry.member_id, MailWakeAttempt.reason_code == entry.reason,
+            MailWakeAttempt.result == "deferred",
+        ).order_by(MailWakeAttempt.id).limit(1))).first()
+
+    @staticmethod
+    async def _box_refuses_a_wake(db: AsyncSession, member_id: int, now: datetime) -> bool:
+        """The member's input box holds other input now, by the rule of the send. This types nothing."""
+        try:
+            session = await agent_mail_service._nudge_session_for_member(db, member_id, now)
+        except MailWakeError:
+            return False
+        await db.commit()  # no read transaction stays open while the pane is read
+        async with agent_mail_service._pane_lock(session.pane_id):  # not during a send: its text is half there
+            try:
+                await asyncio.to_thread(unsent.look_before_typing, session.provider, session.pane_id,
+                                        unsent.pane_key(session.pane_id, session.pid))
+            except MailWakeError:
+                return True
+        return False
+
     async def _send_held_back(self, db: AsyncSession, entry: HeldBack, now: datetime) -> bool:
         if not await self._may_wake_held_back(db, entry, now):
+            return False
+        # The audit already says why the wake waits. While the box stays so, there is nothing to add.
+        if await self._first_deferral(db, entry) and await self._box_refuses_a_wake(db, entry.member_id, now):
             return False
         claim = await self._claim_held_back(db, entry)
         if claim is None:
@@ -324,11 +355,12 @@ class WakeFollowupService:
         return woken
 
     async def _notify_silent_rewakes(self, db: AsyncSession, now: datetime) -> None:
-        """Tell the Leader and the Supervisor, once each, about a re-wake that also got no activity.
+        """Tell the Leader and the Supervisor, once each, about a member that a wake did not move.
 
-        The evidence rule is the one for the re-wake: no Mail activity since the re-wake and a known
-        native idle state from before it. Unknown stays unknown and sends nothing. A notice wakes
-        nobody, so it cannot start another follow-up and chain.
+        That is a re-wake that also got no activity, or a late wake that the input box still blocks. The
+        evidence rule is the one for the re-wake: no Mail activity since that attempt and a known native idle
+        state from before it. Unknown stays unknown and sends nothing. A notice wakes nobody, so it cannot
+        start another follow-up and chain.
         """
         rows = (await db.scalars(select(MailWakeAttempt).where(
             MailWakeAttempt.source == REWAKE_SOURCE,
@@ -337,42 +369,49 @@ class WakeFollowupService:
             MailWakeAttempt.created_at >= now - timedelta(seconds=MAX_AGE_SECONDS),
         ).order_by(MailWakeAttempt.created_at, MailWakeAttempt.id))).all()
         newest = {row.member_id: row for row in rows}
-        members = await self._due_members(db, newest, now)
-        due = {}
-        for member_id, row in newest.items():
-            _, _, original = (row.reason_code or "").partition(":")
-            if member_id in members and original.isdigit():
-                due[member_id] = (row, int(original))
-        if not due:
+        candidates = []  # (member, the attempt since which it is silent, the id in the keys, the box blocks it)
+        for member_id, member in (await self._due_members(db, newest, now)).items():
+            _, _, original = (newest[member_id].reason_code or "").partition(":")
+            if original.isdigit():
+                candidates.append((member, newest[member_id], int(original), False))
+        blocked = {}  # without an age limit, as for the held-back wake itself
+        for entry in (await self._held_back(db)).values():
+            first = await self._first_deferral(db, entry)
+            if first is not None:
+                blocked[entry.member_id] = first
+        for member_id, member in (await self._due_members(db, blocked, now)).items():
+            candidates.append((member, blocked[member_id], blocked[member_id].id, True))
+        if not candidates:
             return
         keys = {NOTICE_KEY.format(attempt_id=original, who=who)
-                for _, original in due.values() for who in ("leader", "supervisor")}
+                for _, _, original, _ in candidates for who in ("leader", "supervisor")}
         sent = set((await db.scalars(select(MailMessage.delivery_key).where(
             MailMessage.delivery_key.in_(keys)))).all())
-        todo = {member_id: (row, original) for member_id, (row, original) in due.items()
-                if not {NOTICE_KEY.format(attempt_id=original, who="leader"),
-                        NOTICE_KEY.format(attempt_id=original, who="supervisor")} <= sent}
-        silent = [member_id for member_id, (row, _) in todo.items()
-                  if not await self._mail_activity_since(db, member_id, row.created_at)]
+        silent = [(member, row, original, box) for member, row, original, box in candidates
+                  if not {NOTICE_KEY.format(attempt_id=original, who="leader"),
+                          NOTICE_KEY.format(attempt_id=original, who="supervisor")} <= sent
+                  and not await self._mail_activity_since(db, member.id, row.created_at)]
         if not silent:
             return
         try:
-            statuses = await agent_status_service.for_members(db, [members[member_id] for member_id in silent])
+            statuses = await agent_status_service.for_members(db, [member for member, _, _, _ in silent])
         except (OSError, ValueError):
             logger.warning("Wake follow-up could not read native activity; no notice was sent")
             return
-        for member_id in silent:
-            row, original = todo[member_id]
-            if not self._known_idle_before(statuses.get(member_id), row.created_at):
+        for member, row, original, box in silent:
+            if not self._known_idle_before(statuses.get(member.id), row.created_at):
                 continue
-            # Refresh policy and Mail after observing native activity.
-            current = await self._due_members(db, {member_id: row}, now)
-            if member_id not in current or await self._mail_activity_since(db, member_id, row.created_at):
+            # A free box gets the late wake instead. A screen that is not recognised proves nothing.
+            if box and not await self._box_refuses_a_wake(db, member.id, now):
                 continue
-            await self._send_notices(db, current[member_id], row, original, sent)
+            # Refresh policy and Mail after observing the member.
+            current = await self._due_members(db, {member.id: row}, now)
+            if member.id not in current or await self._mail_activity_since(db, member.id, row.created_at):
+                continue
+            await self._send_notices(db, current[member.id], row, original, sent, blocked=box)
 
-    async def _send_notices(self, db: AsyncSession, member: MailTeamMember, rewake: MailWakeAttempt,
-                            original: int, sent: set[str]) -> None:
+    async def _send_notices(self, db: AsyncSession, member: MailTeamMember, attempt: MailWakeAttempt,
+                            original: int, sent: set[str], *, blocked: bool = False) -> None:
         preset = await db.get(AgentTeamPreset, member.team_preset_id) if member.team_preset_id else None
         if preset is None:
             return  # not on a team: there is nobody to tell
@@ -384,15 +423,24 @@ class WakeFollowupService:
             ).order_by(GithubWorkItem.id.desc()).limit(1))).first()
         work = (f"issue #{item.issue_number} ({item.issue_title})" if item is not None
                 else "no active work item")
-        subject = f"No activity after a re-wake: {member.display_name}"
-        body = (
-            f"{member.display_name} did not act after a wake and a re-wake.\n\n"
-            f"- Work: {work}\n"
-            f"- Re-woken at {rewake.created_at:%Y-%m-%d %H:%M:%S} UTC\n"
-            "- Seen: no Mail read, ack or sent message since the re-wake, and the native state was idle "
-            "from before it.\n\n"
-            "This is a best-effort observation, not proof. This notice grants no authority and wakes nobody."
-        )
+        at = f"{attempt.created_at:%Y-%m-%d %H:%M:%S} UTC"
+        if blocked:
+            subject = f"A wake cannot be sent: {member.display_name}"
+            what = (f"A wake for {member.display_name} waits. The input box is not free: it holds unsent input "
+                    "or shows an open question.")
+            seen = [f"- Blocked since {at}",
+                    "- Seen: no Mail read, ack or sent message since then, and the native state was idle from "
+                    "before it.",
+                    "- The server types nothing onto that input. It sends the wake when the box is free."]
+        else:
+            subject = f"No activity after a re-wake: {member.display_name}"
+            what = f"{member.display_name} did not act after a wake and a re-wake."
+            seen = [f"- Re-woken at {at}",
+                    "- Seen: no Mail read, ack or sent message since the re-wake, and the native state was idle "
+                    "from before it."]
+        body = "\n".join([
+            what, "", f"- Work: {work}", *seen, "",
+            "This is a best-effort observation, not proof. This notice grants no authority and wakes nobody."])
         payload = {"notice": "wake_followup_silent", "member_id": member.id, "slot_id": member.team_slot_id,
                    "attempt_id": original, "issue_number": item.issue_number if item is not None else None}
         leader_key = NOTICE_KEY.format(attempt_id=original, who="leader")
