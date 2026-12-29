@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from app.services.supervisor_sessions.tmux import SUPERVISOR_SOCKET_OPTION
+from app.services.supervisor_sessions.tmux import SUPERVISOR_SOCKET_OPTION, supervisor_tmux_command
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -162,23 +162,9 @@ async def read_supervisor_tmux(ctx: CheckContext, *argv: str) -> str | None:
     command = await _configured_tmux(ctx)
     if command is None:
         return None
+    if ctx.layout.layout.mode == "quick_start":
+        return await read_command(*supervisor_tmux_command(ctx.layout), *argv)  # as a launch does (#3547)
     return await read_command(command[0], SUPERVISOR_SOCKET_OPTION, *argv)
-
-
-async def is_plain_tmux(ctx: CheckContext) -> bool:
-    """Does the configured tmux refuse the Supervisor option as one it does not know? (#2892)
-
-    Only tmux's own usage text says so. A refused socket, a wrapper's refusal, silence and a timeout prove nothing.
-    """
-    command = await _configured_tmux(ctx)
-    if command is None:
-        return False
-    refused = await asyncio.to_thread(
-        _run_command, (command[0], SUPERVISOR_SOCKET_OPTION, "--probe-socket-state"))
-    return (
-        refused is not None and refused.returncode == 1 and not refused.stdout
-        and any(line.startswith(b"usage: tmux ") for line in refused.stderr.splitlines())
-    )
 
 
 async def resolve_tmux_socket(ctx: CheckContext) -> tuple[str, ...] | None:

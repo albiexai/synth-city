@@ -140,7 +140,7 @@ Read the notice that you got: [Message states](/features/supervisor-chat#message
 
 - **Cause:** A Supervisor shows as failed or lost while its old process still runs. The factory refuses a restart or a new launch until it can verify that the process ended. The web page has no control that stops that process.
 - **Fix (factory admin, on the factory's computer):**
-  1. As the account that runs the Supervisor tmux server, list its panes. The socket is the one that your tmux wrapper selects, normally `tmux-supervisor.sock` beside the agents' `tmux.sock` (see [Installation](/guide/installation#keep-managed-supervisors-running-across-controller-restarts)).
+  1. As the account that runs the Supervisor tmux server, list its panes. The socket is the one that your tmux wrapper selects, normally `tmux-supervisor.sock` beside the agents' `tmux.sock` (see [Installation](/guide/installation#keep-managed-supervisors-running-across-controller-restarts)). On a quick start installation it is `~/.albiex-synth-city/tmux-<key>/supervisor.sock`.
 
      ```bash
      tmux -S <supervisor socket> list-panes -a -F '#{session_name} #{pane_pid}'
@@ -150,6 +150,11 @@ Read the notice that you got: [Message states](/features/supervisor-chat#message
   3. End that one session: `tmux -S <supervisor socket> kill-session -t '=<name>'`. Never end the tmux server, and never stop processes by their name.
   4. Check that the process is gone with `ps -p <pane pid>`. If it still runs, stop that process ID only.
   5. Launch or restart the Supervisor again. If the factory still refuses, check that `permissions.tmux_socket_reachable` passes on **Installation → Checks**.
+
+### A Supervisor is refused because of tmux {#supervisor-tmux}
+
+- **`supervisor_tmux_wrapper_missing`:** The `tmux` on the controller's `PATH` does not know the Supervisor server. A Dedicated installation never uses another server: put its tmux wrapper first on the controller's `PATH`. Synth City also refuses when it cannot read `layout.toml`; `bash scripts/synth-city doctor` then names the problem.
+- **`supervisor_tmux_unavailable`:** tmux did not answer in time, or not clearly. Launch again. If it stays on a quick start installation, check that `tmux` is installed and that `~/.albiex-synth-city/tmux-<key>` is a real folder of your user with mode `0700`. A very long home path also stops it: the path of the socket can have 107 bytes.
 
 ## Autonomous dispatch, workspaces, and rate limits
 

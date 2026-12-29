@@ -105,7 +105,6 @@ touch "$ROOT/$ROOT_MARKER"
 E2E_HOME="$ROOT/home"
 TMUX_DIR="$ROOT/tmux"
 TMUX_SOCKET="$TMUX_DIR/deck-e2e.sock"
-SUPERVISOR_SOCKET="$TMUX_DIR/deck-e2e-supervisor.sock"
 FAKE_BIN="$ROOT/bin"
 RUN_DIR="$ROOT/run"
 DB_PATH="$ROOT/deck-e2e.db"
@@ -123,6 +122,9 @@ install_root = '$REPO_ROOT'
 state_dir = '$ROOT/state'
 work_root = '$ROOT/work'
 EOF
+
+# The controller makes the Supervisors' server itself, under the instance's HOME (#3547).
+supervisor_sockets() { compgen -G "$E2E_HOME/.albiex-synth-city/tmux-*/supervisor.sock" || true; }
 
 backend_pid=""
 tmux_owned=0
@@ -142,9 +144,11 @@ cleanup() {
   if [[ "$tmux_owned" == 1 ]]; then
     "$TMUX_BIN" -S "$TMUX_SOCKET" kill-server 2>/dev/null || true
     # The Supervisor server starts with the first Supervisor, so there may be none.
-    if [[ -S "$SUPERVISOR_SOCKET" && "$(readlink -f "$SUPERVISOR_SOCKET")" == "$(readlink -f "$ROOT")"/* ]]; then
-      "$TMUX_BIN" -S "$SUPERVISOR_SOCKET" kill-server 2>/dev/null || true
-    fi
+    while read -r supervisor_socket; do
+      if [[ -S "$supervisor_socket" && "$(readlink -f "$supervisor_socket")" == "$(readlink -f "$ROOT")"/* ]]; then
+        "$TMUX_BIN" -S "$supervisor_socket" kill-server 2>/dev/null || true
+      fi
+    done < <(supervisor_sockets)
   fi
   if [[ "${E2E_KEEP_ROOT:-0}" == 1 ]]; then
     echo "e2e-instance: kept $ROOT" >&2
@@ -179,14 +183,10 @@ echo "tmux is disabled on this Albiex Synth City E2E instance (E2E_NO_TMUX=1)" >
 exit 1
 EOF
 else
-  # Every tmux call (Albiex Synth City and the seed) goes to a private socket. The controller
-  # asks for the Supervisor's server with --supervisor-server; that is a second socket.
+  # Every tmux call (Albiex Synth City and the seed) goes to a private socket. For its Supervisors the
+  # controller adds a second -S, as on any quick start installation. The last -S wins.
   cat >"$FAKE_BIN/tmux" <<EOF
 #!/bin/sh
-if [ "\${1:-}" = --supervisor-server ]; then
-  shift
-  exec /usr/bin/python3 -I "$REPO_ROOT/scripts/e2e/supervisor-tmux.py" "$TMUX_BIN" "$SUPERVISOR_SOCKET" "\$@"
-fi
 exec "$TMUX_BIN" -S "$TMUX_SOCKET" "\$@"
 EOF
 fi
@@ -222,7 +222,7 @@ if [[ "$NO_TMUX" == 1 ]]; then
   CLEAN_ENV+=("E2E_NO_PANES=1")
 else
   [[ ! -e "$TMUX_SOCKET" ]] || refuse "$TMUX_SOCKET exists already; use a new E2E_ROOT"
-  [[ ! -e "$SUPERVISOR_SOCKET" ]] || refuse "$SUPERVISOR_SOCKET exists already; use a new E2E_ROOT"
+  [[ -z "$(supervisor_sockets)" ]] || refuse "a Supervisor socket exists already; use a new E2E_ROOT"
   case "$TMUX_SOCKET" in
     "$ROOT"/*) ;;
     *) refuse "the tmux socket is outside the instance root" ;;
@@ -270,10 +270,7 @@ CLEAN_ENV+=(
 )
 
 cd "$RUN_DIR"
-SEED_ARGS=(--database "$DB_PATH" --root "$ROOT")
-if [[ "$SIGNIN" == 1 ]]; then
-  SEED_ARGS+=(--supervisor-repo)
-fi
+SEED_ARGS=(--database "$DB_PATH" --root "$ROOT" --supervisor-repo)
 run_clean "$PYTHON" "$REPO_ROOT/scripts/e2e/seed.py" "${SEED_ARGS[@]}" >&2
 
 APP_ARGS=(app.main:app --app-dir "$REPO_ROOT/backend")
