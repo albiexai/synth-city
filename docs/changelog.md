@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **The agent tmux wrapper refuses every short form of `kill-server`.** tmux also reads unique prefixes such as `kill-ser` as `kill-server`; the wrapper now refuses them against the live agent server, including in a `;` command list. `kill-session` is unchanged. A Dedicated installation gets this only when an administrator installs the new `agent-tmux` wrapper. [#3549](https://github.com/albiexai/synth-city/issues/3549)
+
 ## [4.6.1] - 2026-12-22
 
 Albiex Synth City 4.6.1 fixes what the first factory-launched Supervisor trial found in 4.6.0. With sign-in on, Codex team members can use Agent Mail again. A Supervisor's live output reaches the web terminal and the terminal client without manual permission changes, and survives a controller restart on a dedicated factory. The launch dialog shows the team's real models and what the default resolves to, and a stopped Supervisor can be launched again with other settings. The terminal client never ends a Supervisor terminal silently, says how to leave one, and asks before `q` quits.
