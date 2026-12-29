@@ -433,3 +433,62 @@ def test_a_long_wake_text_does_not_hide_the_busy_line(provider, lines):
 def test_an_old_busy_line_far_up_the_scrollback_does_not_block_detection(provider, text):
     old = "✻ Thinking… (esc to interrupt)\n" + "\n".join(f"history {n}" for n in range(30)) + "\n"
     assert unsent_wake_prompt_visible(provider, old + text) is True
+
+
+def _claude(box: str) -> str:
+    return f"{'─' * 120}\n❯ {box}\n{'─' * 120}\n  ? for shortcuts\n"
+
+
+def _codex(box: str) -> str:
+    return f"{_RULE}\n› {box}\n{_RULE}\n{_FOOTER}\n{_WARNING}\n"
+
+
+@pytest.mark.parametrize("provider,build", [("claude-code", _claude), ("codex-cli", _codex)])
+@pytest.mark.invariant
+def test_an_early_enter_leaves_an_empty_last_line_and_the_box_is_still_read(provider, build):
+    """#3502: the early Enter adds a line. One wake text, two of them, and a person's text."""
+    wake, mine = unsent.INBOX_CHECK_PROMPT, "a note of my own"
+    assert unsent_wake_prompt_visible(provider, build(f"{wake}\n  ")) is True
+    assert unsent_wake_prompt_visible(provider, build(f"{wake}\n  {wake}\n  "), typed=()) is True
+    for text in (f"{mine}\n  ", f"{wake}\n  {mine}\n  ", f"{wake}\n\n  {mine}"):
+        assert unsent_wake_prompt_visible(provider, build(text), typed=()) is False
+
+
+@pytest.mark.parametrize("provider,build,sign", [("claude-code", _claude, "❯ "), ("codex-cli", _codex, "› ")])
+@pytest.mark.invariant
+def test_a_shell_line_is_never_typed_into(provider, build, sign):
+    """In shell mode "!" takes the place of the sign and Enter runs the line. Also narrow, and with no footer."""
+    for shell in ("! rm -r build", "!"):
+        screen = build("x").replace(f"{sign}x", shell).replace("─" * 120, "─" * 60)
+        for shown in (screen, f"{shell}\n\n  a footer that is not known\n"):
+            assert unsent.read_box(provider, shown)[0] == "blocked"
+    # A "!" line of the history above the live box is not the input line.
+    assert unsent.read_box(provider, "! ls\n" + build(""))[0] == "empty"
+
+
+@pytest.mark.parametrize("provider,build", [("claude-code", _claude), ("codex-cli", _codex)])
+@pytest.mark.invariant
+def test_a_wrap_inside_a_word_is_still_our_wake(provider, build):
+    """Spaces are not compared, on purpose: the harnesses wrap long words at different places."""
+    wake = unsent.INBOX_CHECK_PROMPT
+    cut = wake.index("inbox") + 2  # the display breaks the row inside a word
+    assert unsent_wake_prompt_visible(provider, build(f"{wake[:cut]}\n  {wake[cut:]}"), typed=()) is True
+    for other in (wake.replace("inbox", "inboy"), wake.replace("inbox", "inbo"), wake.replace("inbox", "inboxs")):
+        assert unsent_wake_prompt_visible(provider, build(other), typed=()) is False
+
+
+MEASURED = Path(__file__).resolve().parents[1] / "fixtures/chat_screens"
+
+
+@pytest.mark.parametrize("name,kind", [
+    ("idle-120x40", "empty"), ("working-120x40", "empty"), ("unsent_text-120x40", "text"),
+    ("question-120x40", "blocked"), ("trust-120x40", "blocked"), ("idle-bang-plain-pasted", "blocked"),
+])
+@pytest.mark.parametrize("provider,version", [("claude-code", "2.1.357"), ("codex-cli", "0.180.0")])
+@pytest.mark.invariant
+def test_the_box_of_a_measured_screen(provider, version, name, kind):
+    """A dimmed hint is an empty box, also while the member works. An open question is never typed into."""
+    path = MEASURED / provider / version / f"{name}.ansi"
+    if not path.exists():
+        pytest.skip("this harness has no such screen")
+    assert unsent.read_box(provider, path.read_text(encoding="utf-8"))[0] == kind

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import subprocess
+import sys
 import time
 from datetime import datetime
 from types import SimpleNamespace
@@ -18,7 +21,7 @@ from app.models.database import (
 )
 from app.services import agent_mail_service as agent_mail_module
 from app.services import unsent_prompt_service as unsent
-from app.services.agent_mail_service import INBOX_CHECK_PROMPT, agent_mail_service
+from app.services.agent_mail_service import INBOX_CHECK_PROMPT, MailWakeError, agent_mail_service
 from app.utils import peer_process
 
 pytestmark = [pytest.mark.invariant, pytest.mark.asyncio]
@@ -30,9 +33,9 @@ class Pane:
     """A Claude Code pane. It swallows the wake's Enter unless `swallow` is off."""
 
     def __init__(self, monkeypatch):
-        self.typed, self.swallow, self.busy = "", True, False
+        self.typed, self.swallow, self.busy, self.sign = "", True, False, "❯"
         self.identity, self.start = "%8|41000", "27"
-        self.enters = self.typings = self.lookups = self.captures = 0
+        self.enters = self.typings = self.lookups = self.captures = self.looks_only = 0
         self.on_lookup = self.on_enter = self.on_capture = self.on_typing = None
         self.elapsed = 0  # seconds on the fake monotonic clock of the wake and its follow-up
         self.generations_at_typing = []
@@ -53,7 +56,7 @@ class Pane:
             if self.on_capture:
                 self.on_capture(self.captures)
             rule = "─" * 40
-            shown = f"{'* Working (esc to interrupt)' if self.busy else ''}\n{rule}\n❯ {self.typed}\n{rule}\n"
+            shown = f"{'* Working (esc to interrupt)' if self.busy else ''}\n{rule}\n{self.sign} {self.typed}\n{rule}\n"
         elif "-l" in args:
             self.generations_at_typing.append(agent_mail_service.wake_generation("%8"))
             self.typed += args[-1]
@@ -96,8 +99,9 @@ async def world(db, monkeypatch):
     await db.commit()
     scheduled = []
 
-    async def record(wake, *, session_factory, sleep=asyncio.sleep):
+    async def record(wake, *, session_factory, sleep=asyncio.sleep, press=True):
         scheduled.append((wake, session_factory))
+        pane.looks_only += not press
 
     monkeypatch.setattr(unsent, "follow_up_wake", record)
     pane = Pane(monkeypatch)
@@ -112,17 +116,21 @@ async def wake(world, **options):
     await asyncio.sleep(0)  # the recording task runs
 
 
-async def follow_up(world):
+async def follow_up(world, press=True):
     """Run the real follow-up for the one scheduled wake, without waiting."""
     [(sent, session_factory)] = world.scheduled
-    slept = []
+    slept, before_last_look, world.pane.captures = [], 0, 0
 
     async def sleep(seconds):
+        nonlocal before_last_look
+        before_last_look = world.pane.captures
         slept.append(seconds)
         world.pane.elapsed += seconds
 
-    pressed = await FOLLOW_UP(sent, session_factory=session_factory, sleep=sleep, clock=lambda: world.pane.elapsed)
-    return pressed, slept
+    pressed = await FOLLOW_UP(sent, session_factory=session_factory, sleep=sleep, clock=lambda: world.pane.elapsed,
+                             press=press)
+    world.pane.captures = before_last_look  # count the reads of the second Enter, not the last look
+    return pressed, slept[:-1]  # the last wait is for the last look, which sends nothing
 
 
 async def test_text_left_in_box_gets_one_enter(world):
@@ -262,6 +270,7 @@ async def test_a_second_real_wake_stops_the_first_follow_up(world, second):
     await wake(world)
     guard = {"expected_session_id": world.mcp.id, "delivery_guard": allow} if second == "guarded" else {}
     before = agent_mail_service.wake_generation("%8")
+    world.pane.typed = ""  # the first text was submitted, so the second wake types again
     await wake(world, **guard)
     del world.scheduled[1:]  # the first wake's follow-up is the one under test
     world.pane.typed = INBOX_CHECK_PROMPT  # the box shows exactly the first wake's text
@@ -329,17 +338,21 @@ async def test_refused_async_check_gets_no_enter(world, tmp_path, monkeypatch, c
     assert pressed is False and (world.pane.captures, world.pane.enters) == (0, 1)
 
 
-async def test_resubmit_is_recorded(world):
+@pytest.mark.parametrize("lands", [True, False], ids=["the second Enter lands", "the text stays"])
+async def test_resubmit_is_recorded(world, lands):
     await wake(world)
+    world.pane.swallow = not lands
 
     await follow_up(world)
 
     [attempt] = (await world.db.scalars(select(MailWakeAttempt).execution_options(populate_existing=True))).all()
-    assert attempt.result == "delivered" and attempt.resubmitted_at is not None
+    assert attempt.resubmitted_at is not None
+    assert (attempt.result, attempt.failure_code) == (
+        ("delivered", None) if lands else ("unsent", "wake_text_unsent"))
 
 
 @pytest.mark.parametrize("guard", ["transport", "delivery", "expected session"])
-async def test_guarded_wake_gets_no_follow_up(world, guard):
+async def test_guarded_wake_gets_the_last_look_and_no_second_enter(world, guard):
     async def allow():
         return True
 
@@ -347,5 +360,265 @@ async def test_guarded_wake_gets_no_follow_up(world, guard):
                "expected session": {"expected_session_id": world.mcp.id, "delivery_guard": allow}}[guard]
 
     await wake(world, **options)
+    assert world.pane.looks_only == 1
+    pressed, _ = await follow_up(world, press=False)
 
-    assert world.scheduled == [] and world.pane.enters == 1
+    [attempt] = (await world.db.scalars(select(MailWakeAttempt).execution_options(populate_existing=True))).all()
+    assert pressed is False and world.pane.enters == 1 and attempt.result == "unsent"
+
+
+async def attempt_of(world):
+    rows = select(MailWakeAttempt).order_by(MailWakeAttempt.id.desc())
+    return (await world.db.scalars(rows.execution_options(populate_existing=True))).first()
+
+
+async def options_for(world, path):
+    async def allow():
+        return True
+
+    return {"expected_session_id": world.mcp.id, "delivery_guard": allow} if path == "guarded" else {}
+
+
+@pytest.mark.parametrize("path", ["ordinary", "guarded"])
+async def test_the_enter_waits_until_the_typed_text_is_in_the_box(world, path):
+    seen = []
+
+    def capture(count):
+        if count == 6:  # the box was empty before, then showed nothing for four reads
+            world.pane.typed, world.pane.swallow = world.pane.hidden, False
+
+    def typing():
+        world.pane.hidden, world.pane.typed = world.pane.typed, ""
+
+    world.pane.on_capture, world.pane.on_typing = capture, typing
+    world.pane.on_enter = lambda: seen.append(world.pane.captures)
+
+    await wake(world, **await options_for(world, path))
+
+    assert seen == [7] and (await attempt_of(world)).result == "delivered"
+
+
+@pytest.mark.parametrize("shown", ["", INBOX_CHECK_PROMPT[:40], "my note " + INBOX_CHECK_PROMPT],
+                         ids=["never visible", "only a part", "a person types too"])
+@pytest.mark.parametrize("path", ["ordinary", "guarded"])
+async def test_the_limit_never_presses_enter_on_other_box_text(world, path, shown):
+    world.pane.on_typing = lambda: setattr(world.pane, "typed", shown)
+
+    with pytest.raises(MailWakeError, match="wake_transport_uncertain"):
+        await wake(world, **await options_for(world, path))
+
+    attempt = await attempt_of(world)
+    assert (world.pane.typings, world.pane.enters) == (1, 0)
+    assert (attempt.result, attempt.failure_code) == ("unsent", "wake_text_unsent")
+
+
+@pytest.mark.parametrize("path", ["ordinary", "guarded"])
+@pytest.mark.parametrize("sign,left", [("❯", "a note of my own"), ("!", "rm -r build"), ("!", "")],
+                         ids=["text", "a shell command", "an empty shell line"])
+async def test_a_persons_text_gets_no_typing_and_no_enter(world, path, sign, left):
+    world.pane.sign, world.pane.typed = sign, left
+
+    with pytest.raises(MailWakeError, match="wake_input_not_clear"):
+        await wake(world, **await options_for(world, path))
+
+    attempt = await attempt_of(world)
+    assert (world.pane.typings, world.pane.enters, world.pane.typed) == (0, 0, left)
+    assert (attempt.result, attempt.failure_code) == ("deferred", "wake_input_not_clear")
+
+
+@pytest.mark.parametrize("left", [INBOX_CHECK_PROMPT, f"{INBOX_CHECK_PROMPT}\n{INBOX_CHECK_PROMPT}\n"],
+                         ids=["one", "two"])
+async def test_a_wake_on_our_waiting_text_types_nothing_and_presses_once(world, left):
+    """Also after a restart: the standard inbox text needs no memory."""
+    unsent._typed.clear()
+    world.pane.typed = left
+
+    await wake(world)
+
+    assert (world.pane.typings, world.pane.enters) == (0, 1)
+    assert (await attempt_of(world)).result == "delivered"
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+async def test_another_wake_text_is_ours_only_while_it_is_remembered(world, monkeypatch, restarted):
+    monkeypatch.setattr(peer_process, "read_proc_stat", lambda pid: (1, "27"))
+    unsent._typed.clear()
+    await wake(world, nudge_prompt="Collect the dispatch brief.")  # the Enter does not land
+    if restarted:
+        unsent._typed.clear()
+        with pytest.raises(MailWakeError, match="wake_input_not_clear"):
+            await wake(world)
+    else:
+        await wake(world)
+
+    assert (world.pane.typings, world.pane.enters) == (1, 1 if restarted else 2)
+
+
+@pytest.mark.parametrize("screen", ["not recognised", "capture fails"])
+async def test_an_unreadable_screen_gets_one_enter_after_the_fixed_wait(world, monkeypatch, caplog, screen):
+    waits = []
+    monkeypatch.setattr(agent_mail_module.time, "sleep", waits.append)
+    run = world.pane.run
+
+    def unreadable(args, **options):
+        if args[1] != "capture-pane":
+            return run(args, **options)
+        if screen == "capture fails":
+            raise subprocess.CalledProcessError(1, args)
+        return SimpleNamespace(returncode=0, stdout="a screen of a later version\n")
+
+    monkeypatch.setattr(subprocess, "run", unreadable)
+
+    await wake(world)
+
+    assert waits == [1.0] and (world.pane.typings, world.pane.enters) == (1, 1)
+    assert "not recognised" in caplog.text and "a screen of a later version" not in caplog.text
+
+
+@pytest.mark.parametrize("path", ["ordinary", "guarded"])
+async def test_a_change_during_the_last_read_stops_the_enter(world, path):
+    allowed = [True]
+
+    async def guard():
+        return allowed[0]
+
+    def capture(count):
+        if count == 3:  # the last read before the Enter
+            if path == "guarded":
+                allowed[0] = False
+            else:
+                world.pane.identity = "%8|99999"
+
+    world.pane.on_capture = capture
+    options = {"expected_session_id": world.mcp.id, "delivery_guard": guard} if path == "guarded" else {}
+    with pytest.raises(MailWakeError):
+        await wake(world, **options)
+
+    assert (world.pane.typings, world.pane.enters) == (1, 0)
+
+
+@pytest.mark.parametrize("failure", ["refused before the typing", "the write fails"])
+async def test_text_that_was_not_written_is_not_ours(world, monkeypatch, failure):
+    monkeypatch.setattr(peer_process, "read_proc_stat", lambda pid: (1, "27"))
+    unsent._typed.clear()
+    note, run, answers, options = "Collect the dispatch brief.", world.pane.run, [True], {}
+
+    async def guard():
+        return bool(answers and answers.pop())
+
+    def fail(args, **kwargs):
+        if "-l" in args:
+            raise subprocess.CalledProcessError(1, args)
+        return run(args, **kwargs)
+
+    if failure == "the write fails":
+        monkeypatch.setattr(subprocess, "run", fail)
+    else:
+        options = {"expected_session_id": world.mcp.id, "delivery_guard": guard}
+    with pytest.raises(MailWakeError):
+        await wake(world, nudge_prompt=note, **options)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    world.pane.typed = note  # the same words, typed by a person
+    with pytest.raises(MailWakeError, match="wake_input_not_clear"):
+        await wake(world, nudge_prompt=note)
+    assert (world.pane.typings, world.pane.enters) == (0, 0)
+
+
+@pytest.mark.parametrize("after,enters", [("unreadable", 1), ("a person's note", 0)])
+@pytest.mark.parametrize("path", ["ordinary", "guarded"])
+async def test_a_lost_last_read_waits_the_full_time_from_the_typing(world, monkeypatch, path, after, enters):
+    waits, run = [], world.pane.run
+    monkeypatch.setattr(agent_mail_module.time, "sleep", waits.append)
+
+    def lost(args, **options):
+        shown = run(args, **options)
+        count = world.pane.captures
+        if args[1] == "capture-pane" and (count == 3 or (count > 3 and after == "unreadable")):
+            return SimpleNamespace(returncode=0, stdout="a screen of a later version\n")
+        return shown
+
+    def note(count):
+        if count == 4 and after != "unreadable":
+            world.pane.typed = after
+
+    world.pane.on_capture = note
+    monkeypatch.setattr(subprocess, "run", lost)
+    with contextlib.suppress(MailWakeError):
+        await wake(world, **await options_for(world, path))
+
+    assert world.pane.enters == enters and sum(waits) >= 1.0
+
+
+async def test_a_working_member_is_woken(world):
+    world.pane.busy = True
+
+    await wake(world)
+
+    assert (world.pane.typings, world.pane.enters) == (1, 1)
+
+
+# A small program that does what Codex does: it shows typed text a little late, and an Enter soon after
+# text is a new line, not a send.
+_HASTY = """
+import os, select, sys, textwrap, time, tty
+text, typed_at, drawn = "", 0.0, True
+def draw():
+    rows = [row for line in text.split("\\n") for row in textwrap.wrap(line, 100) or [""]]
+    box = "\\r\\n  ".join(rows) if text else "\\x1b[2mAsk Codex to do anything\\x1b[0m"
+    rule = chr(0x2500) * 110
+    screen = f"\\x1b[H\\x1b[2J{rule}\\r\\n{chr(0x203a)} {box}\\r\\n{rule}\\r\\n  synthetic {chr(0xb7)} ~/work"
+    os.write(1, screen.encode())
+tty.setraw(0)
+draw()
+open(sys.argv[1], "w").close()
+while True:
+    if select.select([0], [], [], 0.02)[0]:
+        data = os.read(0, 65536)
+        if data != b"\\r":
+            text, typed_at, drawn = text + data.decode(), time.monotonic(), False
+        elif time.monotonic() - typed_at < 0.5:
+            text += "\\n"
+            draw()
+        else:
+            with open(sys.argv[1], "a") as log:
+                log.write(repr(text) + "\\n")
+            text = ""
+            draw()
+    if not drawn and time.monotonic() - typed_at >= 0.4:
+        drawn = True
+        draw()
+"""
+
+
+async def test_a_real_tmux_pane_gets_the_wake_submitted_once(private_tmux, monkeypatch, tmp_path):
+    command, environment = private_tmux
+    prefix, env = command("hasty"), environment({"PATH": os.defpath, "TERM": "xterm", "LANG": "C.UTF-8"})
+    real, log = subprocess.run, tmp_path / "sent"
+
+    def private(args, **options):
+        if args[0] == "tmux":
+            args, options = [*prefix, *args[1:]], {**options, "env": env}
+        return real(args, **options)
+
+    monkeypatch.setattr(subprocess, "run", private)
+
+    def waited(ready):
+        deadline = time.monotonic() + 5
+        while not ready() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return ready()
+
+    try:
+        shown = private(["tmux", "new-session", "-d", "-x", "120", "-y", "40", "-P", "-F", "#{pane_id} #{pane_pid}",
+                         sys.executable, "-c", _HASTY, str(log)], capture_output=True, text=True, check=True)
+        pane, pid = shown.stdout.split()
+        assert waited(log.exists)
+        session = SimpleNamespace(provider="codex-cli", pane_id=pane, pid=int(pid), tmux_target=pane)
+
+        await asyncio.to_thread(agent_mail_service._send_tmux_inbox_check, session, INBOX_CHECK_PROMPT)
+
+        assert waited(lambda: log.read_text() != "")
+        assert log.read_text() == repr(INBOX_CHECK_PROMPT) + "\n"  # one send, with no added line
+    finally:
+        private(["tmux", "kill-server"], capture_output=True, text=True, check=False)

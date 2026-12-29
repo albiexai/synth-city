@@ -54,6 +54,10 @@ logger = logging.getLogger(__name__)
 # The wakes that tell a member to act: after a message, a decision, an approval or a direct request.
 WAKE_SOURCES = ("auto_nudge", "external_delivery", "manual_operator", "manual_session")
 REWAKE_SOURCE = "rewake"
+# "unsent": the text was typed and stayed in the input box. It is never typed a second time.
+TYPED_RESULTS = ("delivered", "unsent")
+# "deferred": nothing was typed, because the box held other input. The member is still waiting.
+WAITING_RESULTS = (*TYPED_RESULTS, "deferred")
 NOTICE_KEY = "rewake-notice:{attempt_id}:{who}"
 SUPERVISOR_NOTICE_SUBJECT = "Re-wake without activity"
 # The work items a member can be working on. Same set the dispatch monitor treats as busy.
@@ -147,7 +151,8 @@ class WakeFollowupService:
         """The open held-back wake of each member that has not read all the Mail that asked for one."""
         attempt, last = MailWakeAttempt, aliased(MailWakeAttempt)
         newest = select(attempt.member_id, func.max(attempt.id).label("last_id")).where(
-            attempt.result == "delivered", attempt.member_id.is_not(None)).group_by(attempt.member_id).subquery()
+            attempt.result.in_(TYPED_RESULTS), attempt.member_id.is_not(None),
+        ).group_by(attempt.member_id).subquery()
         rows = await db.execute(select(
             attempt.id, attempt.member_id, last.id, last.created_at, attempt.reason_code, attempt.failure_code,
         ).where(
@@ -206,7 +211,7 @@ class WakeFollowupService:
         wanted = await db.scalar(select(and_(
             entry.unread,
             ~exists().where(attempt.member_id == member.id, attempt.id > entry.last_id, or_(
-                attempt.result == "delivered",
+                attempt.result.in_(TYPED_RESULTS),
                 and_(attempt.result == "attempted", attempt.reason_code != entry.reason,
                      attempt.created_at >= recent))),
         )))
@@ -227,7 +232,7 @@ class WakeFollowupService:
                                   .values(result=attempt.result).execution_options(synchronize_session=False))
         taken = await db.scalar(select(exists().where(
             attempt.member_id == entry.member_id, attempt.reason_code == entry.reason,
-            or_(attempt.result.in_(("attempted", "delivered")), and_(
+            or_(attempt.result.in_(("attempted", *TYPED_RESULTS)), and_(
                 attempt.result == "claimed",
                 attempt.created_at >= datetime.utcnow() - timedelta(seconds=HELD_CLAIM_SECONDS))))))
         if locked.rowcount != 1 or taken:
@@ -264,7 +269,7 @@ class WakeFollowupService:
 
     async def _rewake(self, db: AsyncSession, now: datetime, *, skip: set[int]) -> list[int]:
         attempts = (await db.scalars(select(MailWakeAttempt).where(
-            MailWakeAttempt.result == "delivered",
+            MailWakeAttempt.result.in_(WAITING_RESULTS),
             MailWakeAttempt.source.in_(WAKE_SOURCES),
             MailWakeAttempt.member_id.is_not(None),
             MailWakeAttempt.unread_count + MailWakeAttempt.pending_count > 0,
@@ -327,7 +332,7 @@ class WakeFollowupService:
         """
         rows = (await db.scalars(select(MailWakeAttempt).where(
             MailWakeAttempt.source == REWAKE_SOURCE,
-            MailWakeAttempt.result == "delivered",
+            MailWakeAttempt.result.in_(WAITING_RESULTS),
             MailWakeAttempt.member_id.is_not(None),
             MailWakeAttempt.created_at >= now - timedelta(seconds=MAX_AGE_SECONDS),
         ).order_by(MailWakeAttempt.created_at, MailWakeAttempt.id))).all()
