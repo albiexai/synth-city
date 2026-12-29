@@ -508,9 +508,8 @@ ON_LAUNCH = "The Supervisor tmux server is configured to start on launch"
 real_run = subprocess.run
 
 
-def fake_tmux(layout, monkeypatch, supervisor, ordinary="reachable"):
+def fake_tmux(install_root, monkeypatch, supervisor, ordinary="reachable"):
     """Resolve tmux to a path without a program, and run a small script in its place: these tests start no tmux."""
-    install_root = layout.layout.install_root
     (install_root / "bin").mkdir(exist_ok=True)
     tmux, script = str(install_root / "bin/tmux"), install_root / "bin/fixture-program"
     script.write_text(
@@ -523,7 +522,7 @@ def fake_tmux(layout, monkeypatch, supervisor, ordinary="reachable"):
 
     def run(argv, **options):
         if argv[0] == sys.executable:  # a quick start: the real program of this installation, with the script as tmux
-            assert argv[:5] == supervisor_tmux_command(layout)
+            assert argv[1] == "-I" and argv[2].endswith("/scripts/supervisor-tmux.py")
             return real_run(argv, **options | {"env": {"PATH": f"{install_root / 'path'}{os.pathsep}{os.defpath}"}})
         assert argv[0] == tmux
         if supervisor == "timeout" and argv[1] == "--supervisor-server":
@@ -545,9 +544,9 @@ def fake_tmux(layout, monkeypatch, supervisor, ordinary="reachable"):
         "usage, but no failure", "usage and output", "timeout")),
 ])
 async def test_a_quick_start_has_a_supervisor_server_with_plain_tmux(
-    machine, monkeypatch, supervisor, quick_start, dedicated,
+    machine, monkeypatch, tmp_path, supervisor, quick_start, dedicated,
 ):
-    fake_tmux(machine.layout, monkeypatch, supervisor)
+    fake_tmux(tmp_path, monkeypatch, supervisor)
     for mode, expected in (("quick_start", quick_start), ("dedicated", dedicated)):
         machine.layout.layout.mode = mode
         row = await check(machine, "permissions.tmux_socket_reachable")
@@ -555,7 +554,7 @@ async def test_a_quick_start_has_a_supervisor_server_with_plain_tmux(
         assert row.evidence == {}
 
     # An ordinary server that cannot be reached is never a pass, whatever the program is.
-    fake_tmux(machine.layout, monkeypatch, supervisor, ordinary="refused")
+    fake_tmux(tmp_path, monkeypatch, supervisor, ordinary="refused")
     for mode in ("quick_start", "dedicated"):
         machine.layout.layout.mode = mode
         row = await check(machine, "permissions.tmux_socket_reachable")
