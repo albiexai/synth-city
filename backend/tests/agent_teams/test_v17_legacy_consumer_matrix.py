@@ -133,8 +133,10 @@ async def test_v17_routing_fails_closed_without_valid_leader():
             successor = await _slots(session, 2)
             invalid = await _slots(session, 3)
             disabled_only = await _slots(session, 4)
-            # The Leader is never an owner, so no case routes anything without a label.
-            for slots, leader in ((tied, 11), (successor, 20), (invalid, 999999), (disabled_only, None)):
+            # The Leader is never an owner. A team without area labels gives the issue to its other slot (#3503).
+            assert await github_dispatch_service.route_item(
+                session, item, tied, [], leader_slot_id=11) == (10, "no_area_labels")
+            for slots, leader in ((successor, 20), (invalid, 999999), (disabled_only, None)):
                 assert await github_dispatch_service.route_item(
                     session, item, slots, [], leader_slot_id=leader) == (None, "no_eligible_owner")
     finally:
