@@ -346,8 +346,12 @@ async def record_revision_review(db, item, *, revision_number, dispatch_nonce, h
                                  reviewer_member_id, verdict, summary, evidence_url, actor=None,
                                  cause=None, corrections=None):
     from urllib.parse import urlsplit
+    import httpx
     from app.models.database import GithubRevisionReview
     from app.services.github_approval_service import GithubApprovalError, github_approval_service as approval
+    from app.services.github_app_auth_service import GithubAppAuthError
+    from app.services.github_client import GithubClientResponseError
+    from app.services.github_head_acceptance_service import evidence_refusal, review_link_prefix
     from app.services.github_review_causes import (
         attach_review_corrections, snapshot_review_causes, validate_review_cause_request,
     )
@@ -359,7 +363,14 @@ async def record_revision_review(db, item, *, revision_number, dispatch_nonce, h
     if (url.scheme != 'https' or url.netloc != 'github.com' or url.username or url.password
             or url.path != f'/{scope.repo_owner}/{scope.repo_name}/pull/{item.pr_number}'
             or not url.fragment.startswith('pullrequestreview-')):
-        raise GithubApprovalError('revision_review_evidence_invalid', status_code=400)
+        # Only a caller who could record this verdict with a good link learns the form of the link.
+        try:
+            context, *_ = await _review_context(db, item, revision_number=revision_number,
+                dispatch_nonce=dispatch_nonce, head_sha=head_sha, reviewer_member_id=reviewer_member_id,
+                actor=actor, recording=True)
+        except (ValueError, httpx.HTTPError, GithubClientResponseError, GithubAppAuthError):
+            raise evidence_refusal() from None
+        raise evidence_refusal(review_link_prefix(scope, context['pr_number']))
     context, revision, watch, _ = await _review_context(db, item, revision_number=revision_number,
         dispatch_nonce=dispatch_nonce, head_sha=head_sha, reviewer_member_id=reviewer_member_id, actor=actor,
         recording=True)

@@ -4666,7 +4666,7 @@ async def get_github_review_binding(item_id: int, session: MailAgentSession | No
     nonce is private: it is returned to the reviewer only and must never be published.
     """
     from app.services.github_ci_watch_service import record_review_start
-    from app.services.github_head_acceptance_service import current_reviewer
+    from app.services.github_head_acceptance_service import current_reviewer, review_link_prefix
     from app.services.github_review_causes import blocking_reviews, effective_review_causes
     if session is None:
         raise HTTPException(status_code=401, detail='session_token_required')
@@ -4690,6 +4690,7 @@ async def get_github_review_binding(item_id: int, session: MailAgentSession | No
         comparison = None
     result = GithubReviewBindingResponse(work_item_id=item.id, pr_number=fresh.pr_number,
         dispatch_nonce=fresh.dispatch_nonce, active_scope_revision=fresh.active_scope_revision,
+        review_link_prefix=review_link_prefix(scope, fresh.pr_number),
         initial_path_comparison=comparison, review_causes=effective_review_causes(scope),
         blocking_reviews=await blocking_reviews(db, fresh))
     head = observed_head_and_base[0] if observed_head_and_base is not None else fresh.verification_head_sha
