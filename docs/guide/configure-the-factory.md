@@ -118,7 +118,7 @@ Use a machine user for a dedicated factory from the first day. Invite it only to
 Log the agent user in as that account (`gh auth login`, as the agent user). Use a token of the same account for `GITHUB_TOKEN`. Never give the agents an Owner or an Admin token. Keep branch protection with required checks on your main branch as a safety net.
 :::
 
-In App mode the backend still uses `GITHUB_TOKEN` for polling and for the merge call. With Auto merge policy it needs write access to contents, pull requests and issues. A read-only token works only with Human merge policy, and then the backend cannot close issues.
+In App mode the backend still uses `GITHUB_TOKEN` for polling and for the merge call. With Auto merge policy it needs write access to contents, to merge, and to issues, for comments and to close them. Read access to pull requests is enough. A read-only token works only with Human merge policy, and then the backend cannot close issues.
 
 ### Which token
 
@@ -140,7 +140,7 @@ The factory and its agents do different things on GitHub. When one account does 
 | Pull requests | Read | Read and write, to open PRs and mark them ready |
 | Issues | Read and write, for labels and comments, also on PRs, and to close an issue | Read and write, for labels and comments |
 | Commit statuses | Read | Read |
-| Actions | Read, for workflow runs and jobs | Read, for workflow runs. In a private repository this is the only way for the agents to see the checks. |
+| Actions | Read, for workflow runs and jobs | Read. A fine-grained token can then list the workflow runs of a private repository, but not its check runs. Checks of other services than GitHub Actions stay invisible to the agents. |
 | Workflows | Not needed | Read and write, only when agents change files in `.github/workflows/`. A classic token needs the `workflow` scope for this. |
 | Metadata | Read, set by GitHub | Read, set by GitHub |
 
@@ -153,9 +153,9 @@ With your own account, that includes all your private repositories. Use a machin
 The factory works with private repositories. Before the first issue, check these points:
 
 - **The token of the backend.** `GITHUB_TOKEN` is a classic token with the `repo` scope, as above. App settings do not replace it: the setup check and the check before an automatic merge use `GITHUB_TOKEN` in App mode too.
-- **The login of the agents.** It is separate from `GITHUB_TOKEN`. It can be a fine-grained token when the account owns the repository or is a member of its organisation. An organisation can require approval of the token first. The normal browser login of `gh auth login` works too.
+- **The login of the agents.** It is separate from `GITHUB_TOKEN`. In ambient mode, this account needs push access to the repository. In App mode, the App pushes the branch. It can be a fine-grained token when the account owns the repository or is a member of its organisation. An organisation can require approval of the token first. The normal browser login of `gh auth login` works too.
 - **Protection of the main branch.** On the free GitHub plan, a private repository has no branch protection and no rulesets. The factory still waits for the checks before it merges by itself. But GitHub does not stop a person, or an agent with write access, from merging with a failed check or pushing to the main branch. Use the merge policy **Human** at the start, or a plan that includes branch protection.
-- **Minutes.** Standard GitHub-hosted runners are free in public repositories. In private ones, they use the limited minutes of your plan. The triggers in your workflow files decide which pushes start a run, and a factory pushes often, so look at the usage after the first day. A [self-hosted runner](https://docs.github.com/en/actions/concepts/runners/self-hosted-runners) uses no minutes, but it runs the agents' code on your machine.
+- **Cost of the checks.** Standard GitHub-hosted runners are free in public repositories. In private ones, they use the included allowance of your plan, and then cost money. The triggers in your workflow files decide which pushes start a run, and a factory pushes often, so look at the usage after the first day. A [self-hosted runner](https://docs.github.com/en/actions/concepts/runners/self-hosted-runners) does not use the allowance, but it runs the agents' code on your machine.
 - **Who can read the code.** GitHub stores the code and the PRs. The agents send parts of the code to the providers of their models. Everybody who can sign in to Synth City can see issue titles, plans and messages. Add only people who may see the private repository.
 
 ## The team
