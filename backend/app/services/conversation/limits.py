@@ -40,6 +40,10 @@ REPLY_IMAGES_MAX_BYTES = 20 * 1024 * 1024  # all images of one reply together
 REPLY_IMAGES_TIME = timedelta(seconds=60)  # to wait for the turn and to read them
 IDEMPOTENCY_KEY_PATTERN = r"[A-Za-z0-9_-]{8,64}"
 
+# The sign on a message that the Supervisor has
+SEEN_SIGN_RETRY_DELAYS = (timedelta(seconds=5), timedelta(seconds=30))
+SEEN_SIGN_LONGEST_WAIT = timedelta(minutes=5)  # When the channel asks for more, the sign is given up.
+
 # Links
 LINK_CODE_PREFIX = "link-"
 LINK_CODE_CHARS = 8

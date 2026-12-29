@@ -178,6 +178,38 @@ async def test_event_that_proves_nothing_waits_for_the_proof(slack, entries):
         assert running.handled == [2, 3]
 
 
+def reaction(user, item=None) -> dict:
+    return {"event": {"type": "reaction_added", "user": user, "item": item}}
+
+
+async def test_our_own_reaction_is_no_act_of_a_person(slack):
+    """It is known by the bot that the token named. The event's own list may leave the bot out."""
+    async with run(slack) as running:
+        server = await running.next()
+        await running.send(server, event(0, OURS, api_app_id="A2"))
+        since = running.socket.connected_since
+        assert await running.send(server, event(1, **reaction("UBOT"))) == "e1"
+        assert running.socket.connected_since == since and running.shown == ("connected", "app_not_confirmed")
+        await running.send(server, event(2, OURS, **reaction("U1")))
+        running.fail = 1  # A failure to store something would be a gap.
+        for number, entries in ((3, []), (4, [OURS])):
+            assert await running.send(server, event(number, *entries, **reaction("UBOT"))) == f"e{number}"
+        assert running.socket.connected_since == since and running.at_failure == []
+        running.fail = 0
+        others = reaction("U1"), {"event": {"type": "message", "user": "UBOT"}}, {"event": 1}
+        for number, payload in enumerate(others, 5):
+            await running.send(server, event(number, **payload))
+        assert running.handled == [2, 5, 6, 7]
+
+
+async def test_our_own_reaction_does_not_hide_two_apps(slack):
+    async with run(slack) as running:
+        server = await running.next()
+        await server.send(event(1, {**OURS, "user_id": "UBOT2"}, **reaction("UBOT")))
+        await asyncio.wait_for(running.task, 5)
+        assert running.shown == ("refused", "tokens_of_two_apps") and running.handled == []
+
+
 @pytest.mark.parametrize("before", [[], [event(1, OURS)]], ids=["first", "after-the-proof"])
 async def test_tokens_of_two_apps_stop(slack, before):
     async with run(slack) as running:

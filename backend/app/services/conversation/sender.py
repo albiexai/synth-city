@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.models.database import (
     ConversationConfirmation, ConversationImage, ConversationLink, ConversationMessage, ConversationPart,
 )
-from app.services.conversation import images
+from app.services.conversation import images, signals
 from app.services.conversation.channels import ChannelAdapter, Prepared, Refused, Retry, Sent, Unclear
 from app.services.conversation.limits import SEND_ATTEMPTS_PER_PART, SEND_RETRY_DELAYS, UNSENT_PART_MAX_AGE
 from app.services.conversation.notices import notify
@@ -328,3 +328,5 @@ class ConversationSender:
                 wait = min((deadline - now).total_seconds(), wait)
                 await db.execute(update(part).where(part.id == to_send.part_id).values(
                     next_attempt_at=now + timedelta(seconds=wait)))
+        if isinstance(answer, Sent):
+            signals.wake_signs(to_send.message_id)
