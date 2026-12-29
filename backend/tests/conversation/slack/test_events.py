@@ -302,6 +302,21 @@ async def test_a_yes_with_files_never_confirms(sessions, monkeypatch, files, sto
 
 
 @pytest.mark.asyncio
+async def test_a_log_with_colours_is_refused_and_the_notice_names_the_cause(sessions):
+    """Slack gives such a file this type, so nobody looks at its bytes."""
+    log = {**SIX[4], "mimetype": "application/octet-stream", "mode": "hosted"}
+    sent = payload(subtype="file_share", text="What failed here?", files=[log])
+    assert await store(sessions, sent) == [("failed", "not_text", "other", None)]
+    row = ConversationMessage
+    async with sessions() as db:
+        assert (await db.scalars(select(row.body).where(row.kind == "notice"))).all() == [
+            "Synth City: Only typed text, images (PNG, JPEG, GIF or WebP), PDF and plain text files work in this "
+            "version. A text file with colours or control characters does not count as plain text. "
+            "Nothing was delivered."]
+        assert (await db.scalars(select(ConversationImage))).all() == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("state, after, reason, notices", [
     ("waiting", "failed", "edited", 1), ("delivered", "delivered", None, 0)])
 async def test_removed_image_takes_a_waiting_message_back_once(sessions, monkeypatch, state, after, reason, notices):
