@@ -454,17 +454,30 @@ def test_an_early_enter_leaves_an_empty_last_line_and_the_box_is_still_read(prov
         assert unsent_wake_prompt_visible(provider, build(text), typed=()) is False
 
 
+@pytest.mark.parametrize("provider,build,sign", [("claude-code", _claude, "❯ "), ("codex-cli", _codex, "› ")])
+@pytest.mark.invariant
+def test_a_shell_line_is_never_typed_into(provider, build, sign):
+    """In shell mode "!" takes the place of the sign and Enter runs the line. Also narrow, and with no footer."""
+    for shell in ("! rm -r build", "!"):
+        screen = build("x").replace(f"{sign}x", shell).replace("─" * 120, "─" * 60)
+        for shown in (screen, f"{shell}\n\n  a footer that is not known\n"):
+            assert unsent.read_box(provider, shown)[0] == "blocked"
+    # A "!" line of the history above the live box is not the input line.
+    assert unsent.read_box(provider, "! ls\n" + build(""))[0] == "empty"
+
+
 MEASURED = Path(__file__).resolve().parents[1] / "fixtures/chat_screens"
 
 
 @pytest.mark.parametrize("name,kind", [
-    ("idle", "empty"), ("working", "empty"), ("unsent_text", "text"), ("question", "blocked"), ("trust", "blocked"),
+    ("idle-120x40", "empty"), ("working-120x40", "empty"), ("unsent_text-120x40", "text"),
+    ("question-120x40", "blocked"), ("trust-120x40", "blocked"), ("idle-bang-plain-pasted", "blocked"),
 ])
 @pytest.mark.parametrize("provider,version", [("claude-code", "2.1.357"), ("codex-cli", "0.180.0")])
 @pytest.mark.invariant
 def test_the_box_of_a_measured_screen(provider, version, name, kind):
     """A dimmed hint is an empty box, also while the member works. An open question is never typed into."""
-    path = MEASURED / provider / version / f"{name}-120x40.ansi"
+    path = MEASURED / provider / version / f"{name}.ansi"
     if not path.exists():
         pytest.skip("this harness has no such screen")
     assert unsent.read_box(provider, path.read_text(encoding="utf-8"))[0] == kind

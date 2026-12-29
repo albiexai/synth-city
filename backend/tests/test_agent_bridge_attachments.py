@@ -391,8 +391,8 @@ async def test_paste_attachment_sends_literal_text_then_delayed_enter(client, mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("before,typed_shows,submitted", [
-    ("", True, True), ("a note of my own ", True, False), ("", False, False),
-], ids=["empty box", "a person's text", "the text does not show"])
+    ("", True, True), ("a note of my own ", True, False), ("", False, False), ("! rm -r build ", True, False),
+], ids=["empty box", "a person's text", "the text does not show", "a shell command"])
 @pytest.mark.invariant
 async def test_paste_attachment_presses_enter_only_on_its_own_text(client, monkeypatch, before, typed_shows, submitted):
     upload = await client.post(
@@ -407,7 +407,8 @@ async def test_paste_attachment_presses_enter_only_on_its_own_text(client, monke
         if "-l" in args and typed_shows:
             box[0] += args[-1]
         rule = "─" * 400
-        return SimpleNamespace(returncode=0, stdout=f"{rule}\n❯ {box[0]}\n{rule}\n", stderr="")
+        line = box[0] if box[0].startswith("!") else f"❯ {box[0]}"
+        return SimpleNamespace(returncode=0, stdout=f"{rule}\n{line}\n{rule}\n", stderr="")
 
     monkeypatch.setattr("app.services.agent_bridge.attachments.subprocess.run", claude)
     monkeypatch.setattr("app.services.agent_bridge.attachments.time.sleep", lambda seconds: None)

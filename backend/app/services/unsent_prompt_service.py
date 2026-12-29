@@ -141,20 +141,23 @@ def _compact(text: str) -> str:
 def read_box(provider: str, screen: str) -> tuple[str, str, int]:
     """What the input box holds, from `capture-pane -p -e`: a kind, its text and its first line.
 
-    The kind is "empty", "text", "blocked" (an open question or menu) or "unknown" (no input box is
-    recognised). The styles matter: a dimmed hint in an empty box is not text.
+    The kind is "empty", "text", "blocked" (an open question or menu, or a shell line) or "unknown" (no input
+    box is recognised). The styles matter: a dimmed hint in an empty box is not text.
     """
     unknown = ("unknown", "", 0)
     if provider not in SUPPORTED_PROVIDERS or not screen or len(screen) > MAX_SCREEN_CHARS:
         return unknown
+    rows = chat_screen._rows(screen)
+    lines = ["".join(cell.char for cell in row).rstrip() for row in rows]
+    signs = [line[0] for line in lines if line.startswith((chat_screen._GLYPH[provider], "!"))]
+    if signs[-1:] == ["!"]:
+        return "blocked", "", 0  # shell mode, at any width: Enter would run the person's line as a command
     shown, box = chat_screen._read(provider, screen)
     if box is not None:
         kind = "empty" if shown.kind == "empty_input" else "blocked" if shown.prompt else "text"
         return kind, shown.box or "", len(box.above) + 1
     if shown.kind == "prompt" and shown.prompt != "menu":
         return "blocked", "", 0  # a named question: its choices can look like an input box
-    rows = chat_screen._rows(screen)
-    lines = ["".join(cell.char for cell in row).rstrip() for row in rows]
     found = _claude_box(lines) if provider == "claude-code" else _codex_box(lines)
     if found is None:
         # "esc to interrupt" alone is a working harness, not a question.
