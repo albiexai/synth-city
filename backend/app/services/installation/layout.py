@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import getpass
+import hashlib
 import os
 import stat
 import tomllib
@@ -43,6 +44,16 @@ class InstallationLayout(BaseModel):
         if self.mode == "dedicated":
             return self.work_root / ".supervisor-streams"
         return self.state_dir / "supervisor-streams"
+
+    @property
+    def supervisor_tmux_socket(self) -> Path:
+        """Quick start only (#3547). The key keeps two installations of one user apart.
+
+        Not in state_dir: that can be deep in a checkout, and the path of a socket must be short.
+        """
+        place = "\n".join(os.path.realpath(path) for path in (self.install_root, self.state_dir))
+        key = hashlib.sha256(os.fsencode(place)).hexdigest()[:12]
+        return Path.home() / ".albiex-synth-city" / f"tmux-{key}" / "supervisor.sock"
 
     def chat_image_dir(self, key: str) -> Path:
         # #3395: the agents read these files too. With one user, state_dir is in the git checkout, so not there.
