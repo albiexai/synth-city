@@ -497,7 +497,7 @@ describe('installation advisories while the sign-in status is not known', () => 
     fireEvent.click(screen.getByLabelText(/Save configuration only/))
     fireEvent.click(screen.getByRole('button', { name: 'Save configuration' }))
     await screen.findByText(/Saved configuration/)
-    fireEvent.click(screen.getByRole('button', { name: 'Review current activation and overlap' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Review before switching on' }))
 
     expect(await screen.findByText('CI should run on the base')).toBeVisible()
     expect(served.requests.filter(request => request.path.endsWith('/activation-readiness'))).toHaveLength(1)
