@@ -85,9 +85,10 @@ skip queued entries. Label changes appear after the next successful poll.
 
 ### CI polling permissions
 
-The polling credential needs Checks:read and Actions:read for private repositories.
+For a private repository, the polling credential is a classic token with the `repo` scope. A fine-grained token
+cannot read check runs there. See [Which token](/guide/configure-the-factory#which-token).
 Synth City uses the configured host `github_token` for these reads. App dispatch credentials
-do not replace the polling credential. Do not grant Actions write permission for polling.
+do not replace the polling credential. A fine-grained token for a public repository needs no write access to Actions.
 
 Synth City reads current workflow runs and jobs before it classifies CI results. It ignores
 an older execution only when the workflow and execution context prove replacement.

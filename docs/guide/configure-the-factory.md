@@ -93,7 +93,7 @@ Every action on GitHub is done as some account. The factory has three kinds of a
 
 | GitHub action | Done by | As which account |
 |---|---|---|
-| Read issues, PRs and checks | The backend | The owner of `GITHUB_TOKEN` |
+| Read issues, PRs and checks, for the setup check, the polls and the automatic merge | The backend | The owner of `GITHUB_TOKEN`, also in App mode |
 | Merge, and close an issue after a merge | The backend | The owner of `GITHUB_TOKEN`, also in App mode |
 | Push the branch | The builder | **Ambient mode:** the agent user's own `git` and `gh` login. **App mode:** a short-lived App token from a credential helper. The helper works only while the builder holds the lease of its workspace. |
 | Open the draft PR | The builder (ambient mode), or the backend (App mode) | Ambient mode: the agent's login. App mode: the App's bot. |
@@ -107,26 +107,56 @@ Three choices work, from simple to strong:
 | | Your own account | A machine user | A GitHub App |
 |---|---|---|---|
 | What it is | Your own login, for the agents and for `GITHUB_TOKEN` | A separate GitHub account for the factory, invited to the factory's repositories only | An App that you create and install on the repositories. Synth City makes short-lived tokens from its private key. |
-| Setup | None | A new account, an invitation with **Write** access (not Admin), and a fine-grained token | Create the App, keep its key, install it, and set the three `GITHUB_APP_*` settings |
+| Setup | None | A new account, an invitation with **Write** access (not Admin), and a token (see [Which token](#which-token)) | Create the App, keep its key, install it, and set the three `GITHUB_APP_*` settings |
 | If it is misused | Everything that you can do | Only the factory's repositories | Only the installed repositories, and pushes only while a lease is held |
 | Who did what on GitHub | You cannot tell your actions from the factory's | The factory's account and yours are separate | The bot and people are separate |
 | Good for | A trial on a test repository | A first real factory | A long-running factory, or several teams |
 
 ::: tip Recommendation
-Use a machine user for a dedicated factory from the first day. Give its fine-grained token only these permissions, and only on the factory's repositories:
-
-| Permission | Access | Why |
-|---|---|---|
-| Contents | Read and write | Push branches, and merge |
-| Pull requests | Read and write | Open PRs, mark them ready, and merge |
-| Issues | Read and write | Labels, comments, and closing issues |
-| Checks, Commit statuses, Actions | Read | Required checks and their jobs |
-| Metadata | Read | Required by GitHub |
+Use a machine user for a dedicated factory from the first day. Invite it only to the factory's repositories: that limits what its token can reach.
 
 Log the agent user in as that account (`gh auth login`, as the agent user). Use a token of the same account for `GITHUB_TOKEN`. Never give the agents an Owner or an Admin token. Keep branch protection with required checks on your main branch as a safety net.
 :::
 
-In App mode the backend still uses `GITHUB_TOKEN` for polling and for the merge call. With Auto merge policy it needs write access to contents, pull requests and issues. A read-only token works only with Human merge policy, and then the backend cannot close issues.
+In App mode the backend still uses `GITHUB_TOKEN` for polling and for the merge call. With Auto merge policy it needs write access to contents, to merge, and to issues, for comments and to close them. Read access to pull requests is enough. A read-only token works only with Human merge policy, and then the backend cannot close issues.
+
+### Which token
+
+GitHub has two kinds of personal token. Which one works for `GITHUB_TOKEN` depends on the repository:
+
+| Repository | Token for `GITHUB_TOKEN` |
+|---|---|
+| Private | A **classic** token with the `repo` scope |
+| Public, and the account is only an invited collaborator (not the owner, not a member of the organisation) | A **classic** token with the `public_repo` scope |
+| Public, and the account owns it or is a member of its organisation | A **fine-grained** token, only for the factory's repositories |
+
+The reason: GitHub [does not support the Checks API](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations) for fine-grained tokens, and offers no "Checks" permission for them. In a public repository everyone can read the checks, so nothing is missing. In a private one, the factory cannot see that a check passed, and it cannot merge. The setup check says so (`checks_not_readable`). The same GitHub page lists the limit for invited collaborators.
+
+The factory and its agents do different things on GitHub. When one account does both, its fine-grained token needs both columns:
+
+| Permission | `GITHUB_TOKEN` (the backend) | The agents' login (ambient mode) |
+|---|---|---|
+| Contents | Read and write, to merge | Read and write, to push branches |
+| Pull requests | Read | Read and write, to open PRs and mark them ready |
+| Issues | Read and write, for labels and comments, also on PRs, and to close an issue | Read and write, for labels and comments |
+| Commit statuses | Read | Read |
+| Actions | Read, for workflow runs and jobs | Read. A fine-grained token can then list the workflow runs of a private repository, but not its check runs. Checks of other services than GitHub Actions stay invisible to the agents. |
+| Workflows | Not needed | Read and write, only when agents change files in `.github/workflows/`. A classic token needs the `workflow` scope for this. |
+| Metadata | Read, set by GitHub | Read, set by GitHub |
+
+::: warning A classic token with `repo` reaches every repository of its account
+With your own account, that includes all your private repositories. Use a machine user that is invited only to the factory's repositories. Give the token an expiry date.
+:::
+
+### Private repositories
+
+The factory works with private repositories. Before the first issue, check these points:
+
+- **The token of the backend.** `GITHUB_TOKEN` is a classic token with the `repo` scope, as above. App settings do not replace it: the setup check and the check before an automatic merge use `GITHUB_TOKEN` in App mode too.
+- **The login of the agents.** It is separate from `GITHUB_TOKEN`. In ambient mode, this account needs push access to the repository. In App mode, the App pushes the branch. It can be a fine-grained token when the account owns the repository or is a member of its organisation. An organisation can require approval of the token first. The normal browser login of `gh auth login` works too.
+- **Protection of the main branch.** On the free GitHub plan, a private repository has no branch protection and no rulesets. The factory still waits for the checks before it merges by itself. But GitHub does not stop a person, or an agent with write access, from merging with a failed check or pushing to the main branch. Use the merge policy **Human** at the start, or a plan that includes branch protection.
+- **Cost of the checks.** Standard GitHub-hosted runners are free in public repositories. In private ones, they use the included allowance of your plan, and then cost money. The triggers in your workflow files decide which pushes start a run, and a factory pushes often, so look at the usage after the first day. A [self-hosted runner](https://docs.github.com/en/actions/concepts/runners/self-hosted-runners) does not use the allowance, but it runs the agents' code on your machine.
+- **Who can read the code.** GitHub stores the code and the PRs. The agents send parts of the code to the providers of their models. Everybody who can sign in to Synth City can see issue titles, plans and messages. Add only people who may see the private repository.
 
 ## The team
 

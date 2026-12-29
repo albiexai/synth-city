@@ -76,7 +76,7 @@ A team needs one more setting on the server: **`GITHUB_TOKEN`** lets the factory
 chmod 600 backend/.env
 ```
 
-Then open `backend/.env` in an editor and add `GITHUB_TOKEN=<a token with access to your repository>`.
+Then open `backend/.env` in an editor and add `GITHUB_TOKEN=<a token with access to your repository>`. A private repository needs a [classic token](docs/guide/configure-the-factory.md#which-token).
 
 Restart with `./scripts/dev.sh restart`. Then:
 
