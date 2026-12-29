@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from app.services.conversation.channels import Refused, Retry, Sent, Unclear
+from app.services.conversation.channels import NotShown, Refused, Retry, Sent, Unclear
 from app.services.conversation.slack import client as slack_client
 from app.services.conversation.slack.client import SlackError, SlackIdentity
 from tests.conversation.slack.conftest import ADDRESS, APP_TOKEN, BOT_TOKEN, FakeSlack
@@ -70,6 +70,24 @@ async def test_timeout_is_unclear(slack, monkeypatch):
         nobody_listens.bind(("127.0.0.1", 0))
         slack.api_url = f"http://127.0.0.1:{nobody_listens.getsockname()[1]}/api"
         assert await slack.client().post_message("D1", "text", part_key="7:1") == Retry(None)
+
+
+@pytest.mark.parametrize("answer, added, removed", [
+    ({"ok": True}, None, None),
+    ({"ok": False, "error": "already_reacted"}, None, NotShown("already_reacted")),
+    ({"ok": False, "error": "no_reaction"}, NotShown("no_reaction"), None),
+    *((answer, problem, problem) for answer, problem in (
+        ({"ok": False, "error": "missing_scope"}, NotShown("missing_scope")),
+        ({"ok": False, "error": "words of <somebody>"}, NotShown("slack_error")),
+        ((429, "Retry-After: 30\r\n", {}), NotShown("ratelimited", True, 30)),
+        ({"ok": False, "error": "fatal_error"}, NotShown("fatal_error", True)))),
+])
+async def test_eyes_and_their_end(slack, answer, added, removed):
+    slack.answers |= {"reactions.add": answer, "reactions.remove": answer}
+    client, ts = slack.client(), SENT.external_message_id
+    assert [await client.react("D1", ts, on=on) for on in (True, False)] == [added, removed]
+    form = {"channel": "D1", "timestamp": ts, "name": "eyes"}
+    assert slack.calls == [(f"reactions.{what}", f"bearer {BOT_TOKEN}", form) for what in ("add", "remove")]
 
 
 async def test_find_part(slack):

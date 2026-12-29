@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from app.models.database import ConversationLink, ConversationPart
 from app.services.conversation import channels, outbound, sender
-from app.services.conversation.channels import Refused, Retry
+from app.services.conversation.channels import NotShown, Refused, Retry
 from app.services.conversation.slack.adapter import SlackChannel
 from tests.conversation.conftest import NOW
 from tests.conversation.slack.conftest import APP_TOKEN, BOT_TOKEN, Chats, served_links, ts
@@ -147,6 +147,19 @@ async def test_posts_only_to_the_chat_of_the_link(factory, caplog):
     logged = "\n".join(caplog.handler.format(record) + repr(record.args) for record in caplog.records)
     secret = (WORDS, "older words", BOT_TOKEN, APP_TOKEN, "D2", "D9", "hello", "invented-ticket")
     assert not any(value in logged for value in secret)
+
+
+async def test_eyes_never_ask_for_the_proof(factory):
+    """A limit or a refusal of that question would hold back the next answer."""
+    async with factory.sessions() as db:
+        own = await db.get_one(ConversationLink, 1)
+        other = ConversationLink(channel="slack", account_key="T1:A2", chat_key="D1")
+    async with factory.controller():
+        assert await factory.channel.show_seen(own, "1.000001", on=True) == NotShown("account_not_proved", True)
+        await factory.hello(event())  # it proves nothing
+        assert await factory.channel.show_seen(own, "1.000001", on=True) == NotShown("account_not_proved", True)
+        assert await factory.channel.show_seen(other, "1.000001", on=True) == NotShown("account_not_proved", False)
+        assert factory.chats.calls == []
 
 
 @pytest.mark.parametrize(("proof", "found", "end"), [

@@ -29,6 +29,7 @@ from app.services.conversation.limits import ABANDONED_SWEEP_INTERVAL, DELIVERY_
 from app.services.conversation.loader import ImageLoader
 from app.services.conversation.notices import notify
 from app.services.conversation.outbound import lock_transaction
+from app.services.conversation.seen_sign import SeenSigns
 from app.services.conversation.sender import ConversationSender
 from app.services.conversation.states import end_delivery, move
 from app.services.conversation.store import next_waiting
@@ -334,7 +335,10 @@ class ConversationWorker:
         try:
             if not progress.reserved and waits in {"not_now", *message.notified_reasons}:
                 return False  # Nothing to store, and nothing new to tell.
-            return await self._with_notice(message.id, end)
+            stored = await self._with_notice(message.id, end)
+            if stored and result.outcome == "delivered":
+                signals.wake_signs(message.id)
+            return stored
         except Exception as error:
             logger.error("Chat message %s: its end was not stored (%s)", message.id, type(error).__name__)
             return False
@@ -445,20 +449,20 @@ async def _cancel(tasks: Collection[asyncio.Task]) -> None:
 async def conversation_lifespan(
     session_factory: async_sessionmaker[AsyncSession], adapters: Mapping[str, ChannelAdapter],
 ) -> AsyncIterator[None]:
-    """Recover, then start the sweep, the worker, the sender and the loader. The caller starts the channels after that."""
+    """Recover, then start the sweep and the work in both directions. The caller starts the channels after that."""
     worker, sender = ConversationWorker(session_factory), ConversationSender(session_factory, adapters)
-    loader = ImageLoader(session_factory, adapters)
+    loader, signs = ImageLoader(session_factory, adapters), SeenSigns(session_factory, adapters)
     for recover in (worker.recover, sender.recover):
         try:
             await recover()
         except Exception as error:  # Chat must not stop the controller. The sweep and the sender look again.
             logger.error("Chat was not recovered after the start (%s)", type(error).__name__)
-    signals.register(worker=worker.wake, sender=sender.wake, loader=loader.wake)
+    signals.register(worker=worker.wake, sender=sender.wake, loader=loader.wake, signs=signs.wake)
     working, sending = asyncio.create_task(worker.run()), asyncio.create_task(sender.run())
-    loading = asyncio.create_task(loader.run())
+    loading, showing = asyncio.create_task(loader.run()), asyncio.create_task(signs.run())
     try:
         yield
     finally:
         signals.unregister()
         await worker.stop(working)
-        await _cancel({sending, loading})
+        await _cancel({sending, loading, showing})

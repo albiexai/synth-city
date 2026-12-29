@@ -241,7 +241,7 @@ async def test_nothing_is_set_up_until_it_registers(monkeypatch):
     monkeypatch.setattr(signals, "_wake", {})
     woken = []
     assert channels.is_set_up("slack") is False and channels.connected_since("slack") is None
-    signals.wake_worker(ACTOR), signals.wake_sender(1)
+    signals.wake_worker(ACTOR), signals.wake_sender(1), signals.wake_signs(1)
     channels.register("slack", lambda: NOW)
     signals.register(worker=lambda number: woken.append(("worker", number)),
                      sender=lambda number: woken.append(("sender", number)))

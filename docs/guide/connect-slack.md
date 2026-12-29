@@ -43,6 +43,17 @@ An app that you installed without `files:read` and `files:write` must be install
 
 Your chat links stay.
 
+### If your app cannot show the eyes
+
+An app that you installed without `reactions:write` shows no [eyes on your messages](#the-eyes-on-your-message). Everything else works without it.
+
+1. Open your app on [api.slack.com/apps](https://api.slack.com/apps). Under **App Manifest**, add the line `reactions:write` below `bot`. Save.
+2. Under **Install App**, install the app to the workspace again.
+3. Open **OAuth & Permissions**. Check that `reactions:write` is in the list of the bot token's scopes. Then compare the bot token on this page with `SLACK_BOT_TOKEN` in `backend/.env`. If they differ, put the one from this page there.
+4. Restart the controller, also when the token is the same. After Slack refuses the eyes once, the factory does not try again until the next start.
+
+Your chat links stay.
+
 ## Check the connection
 
 Open **Installation → Checks** and look at the **Channels** card. The [Slack check](/guide/installation-health#chat-channel-checks-card-channels) says `Slack is connected`.
@@ -75,6 +86,15 @@ Write an ordinary message in the same Slack chat, for example `What is the team 
 - A plain answer in a thread is delivered as text. The Supervisor's reply comes in the main chat. If you also select **Also send to …**, you get a notice instead. A "yes" in a thread confirms a request only in the thread of that request.
 - Slack runs a message that starts with `/` as a command of Slack. The Supervisor does not get it. A `/me` message gets a notice.
 
+### The eyes on your message
+
+The factory's app puts the reaction 👀 on your message when your Supervisor has it. It takes the eyes away when the first answer to that message has been sent to Slack. An answer can also be a report on the progress or a request to confirm something.
+
+- The eyes say that the message was delivered. They do not say that the Supervisor works on it at this moment.
+- They are only a sign. If Slack does not accept them, your message and the answer arrive as always, and you get no notice.
+- A message that waits or was not delivered gets no eyes. You get a [notice](/features/supervisor-chat#message-states) instead.
+- The eyes can stay on an answered message, for example when the controller stops right after the answer was sent.
+
 ## Remove a chat
 
 On the **Supervisor** page, select **Remove** next to the chat. Waiting messages and open requests of that chat end. The Supervisor keeps running.
@@ -92,6 +112,7 @@ After you remove a chat, you can link it again with a new code.
 | Your code gets no answer | Check that you sent it in the direct message of the right app, alone and as a new message. Make a new code |
 | A notice says that chat needs tmux 3.7 or newer | Install it on the factory. Then stop the Supervisors, restart their tmux server, and start them again. A running tmux server keeps the old version |
 | A notice says that the Slack app may not read or send files | [Add the permissions](#if-your-app-has-no-file-permissions) |
+| Your messages get answers, but never the eyes | [Add the permission](#if-your-app-cannot-show-the-eyes) |
 | A notice says to start the Supervisor fresh | Select **Start fresh** on the Supervisor page, then send your message again |
 
 The [chat page](/features/supervisor-chat#message-states) tells you what each state and notice means.
