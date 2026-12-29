@@ -37,8 +37,9 @@ class PaneTmux(Protocol):
 
 class SupervisorTmux:
     async def run(self, *args: str, stdin: bytes | None = None) -> tuple[int, bytes]:
+        command = await asyncio.to_thread(supervisor_tmux_command)  # it can read the layout file
         process = await asyncio.create_subprocess_exec(
-            *supervisor_tmux_command(),
+            *command,
             *args,
             stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
