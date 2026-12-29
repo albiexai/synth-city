@@ -31,7 +31,7 @@ const permissionModeWords = {
     'Ask in the terminal',
     {
       'claude-code': '${_asks}reads in its checkout, run without a prompt.',
-      'codex-cli': '${_asks}work inside its sandbox, run without a prompt.',
+      'codex-cli': '${_asks}commands that only read, run without a prompt.',
     },
   ),
 };

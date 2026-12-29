@@ -62,14 +62,16 @@ You choose the permission mode when you start a Supervisor. An admin lists the a
 | GitHub through `gh` | issues, pull requests, runs, releases; not `gh api` | yes | asks | yes |
 | Commit, tag, push | yes | no commit, no `git add` and no new branch; hands code to a builder | asks | yes |
 | The factory's script | yes | yes | asks | yes |
-| Files | edits its checkout; reads what the agents' user can read | the same | Claude Code: reads its checkout, asks before an edit. Codex CLI: works inside its sandbox, asks to leave it | everything the agents' user can |
+| Files | edits its checkout; reads what the agents' user can read | the same | reads without a question (Claude Code: in its checkout); asks before an edit | everything the agents' user can |
 | Network | only through allowed commands | open | asks | open |
-| Other commands | read-only commands (`whoami`, for example) run; the rest is refused, without a question | run inside Codex's sandbox | Claude Code: read-only commands run, asks before the rest. Codex CLI: run inside its sandbox, asks to leave it | yes |
+| Other commands | read-only commands (`whoami`, for example) run; the rest is refused, without a question | run inside Codex's sandbox | read-only commands run; asks before the rest | yes |
 | Your own settings, plugins, skills, other MCP servers | not loaded; the organisation's managed settings still are | loaded; your command rules (`.rules`) and MCP servers can go beyond the sandbox | loaded | loaded |
 | Is it a security barrier? | **no**: an allowed `git` or `gh` command can start other programs | for shell commands, with the exceptions above | no, you decide each time | no |
 | For more | choose "Ask in the terminal" | choose "Ask in the terminal" | an admin lists `full_access` | — |
 
-In **Ask in the terminal**, the factory starts the harness so that it asks you, also when the harness or a settings file would choose another mode. What your own settings already allow still runs without a question. Codex CLI follows its sandbox: it does ordinary work inside it without a question. When it needs more, it asks you, and not its automatic reviewer.
+In **Ask in the terminal**, the factory starts the harness so that it asks you, also when the harness or a settings file would choose another mode. What your own settings already allow still runs without a question. Codex CLI starts with a sandbox that can only read. It asks you, and not its automatic reviewer, before each edit, each `git` command that writes, and each command that needs the network.
+
+The factory sets the sandbox of Codex CLI in **Ask in the terminal** and in **Work without asking**. In both, your command rules (`.rules`) and the managed requirements of your organisation still apply. A named permission profile of your own does not apply, and neither do the files that it denies: Codex can read them without a question.
 
 In this mode, chat messages wait while the Supervisor is at a prompt, so you must open the terminal to answer.
 

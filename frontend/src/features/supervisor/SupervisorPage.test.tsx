@@ -457,7 +457,7 @@ it('says for Codex that it cannot commit', async () => {
   await waitFor(() => expect(dialog.getByRole('radio', { name: 'Work without asking' })).toHaveAccessibleDescription(
     'It can use Mail, GitHub and its own checkout, and it can reach the network. It cannot commit, stage changes or create a branch; it hands code changes to a builder.'))
   expect(dialog.getByRole('radio', { name: 'Ask in the terminal' })).toHaveAccessibleDescription(
-    'It stops at each prompt until you answer. Chat messages wait too. What your own settings already allow, and work inside its sandbox, run without a prompt.')
+    'It stops at each prompt until you answer. Chat messages wait too. What your own settings already allow, and commands that only read, run without a prompt.')
   expect(dialog.getByRole('radio', { name: 'Full access' })).toHaveAccessibleDescription('Nothing is refused.')
 })
 

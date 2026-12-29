@@ -869,7 +869,7 @@ func TestLaunchSendsPermissionMode(t *testing.T) {
 	press(m, "up")
 	press(m, "up") // from the harness, past the repository, to the mode
 	press(m, "right")
-	says("Mode ‹ Ask in the terminal ›", "Chat messages wait too.", "work inside its sandbox, run without a prompt")
+	says("Mode ‹ Ask in the terminal ›", "Chat messages wait too.", "commands that only read, run without a prompt")
 	press(m, "right")
 	says("Mode ‹ Full access ›", "Nothing is refused.")
 	press(m, "enter")

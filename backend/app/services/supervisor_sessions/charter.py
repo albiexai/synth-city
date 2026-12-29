@@ -25,7 +25,7 @@ _MODE_TEXTS = {
         "and files in your checkout. You cannot commit, run `git add` or create a branch: git's folder is "
         "read-only for you. Hand code changes to a builder."),
     ("claude-code", "ask"): _ASK.format(free="reads in your checkout"),
-    ("codex-cli", "ask"): _ASK.format(free="work inside your sandbox"),
+    ("codex-cli", "ask"): _ASK.format(free="commands that only read"),
     ("claude-code", "full_access"): _FULL_ACCESS,
     ("codex-cli", "full_access"): _FULL_ACCESS,
 }

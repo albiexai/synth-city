@@ -131,8 +131,8 @@ async def test_mode_text_for_each_mode_and_harness():
         assert ("You stop at a permission prompt" in text) == (mode == "ask")
         assert ("Nothing is refused" in text) == (mode == "full_access")
         assert ("You cannot open question screens" in text) == ((harness, mode) == ("claude-code", "unattended"))
-    # What runs without a question in `ask`. Codex asks only to leave its sandbox.
-    for harness, free in (("claude-code", "reads in your checkout"), ("codex-cli", "work inside your sandbox")):
+    # What runs without a question in `ask`. Codex can only read there.
+    for harness, free in (("claude-code", "reads in your checkout"), ("codex-cli", "commands that only read")):
         assert f"What your owner's settings already allow, and {free}, need no prompt." in given[harness, "ask"]
     assert "Read-only commands also run. Every other command is refused" in given["claude-code", "unattended"]
     assert "You cannot commit, run `git add` or create a branch" in given["codex-cli", "unattended"]

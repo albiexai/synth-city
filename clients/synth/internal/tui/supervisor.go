@@ -54,7 +54,7 @@ var permissionModes = map[string]struct {
 		"It can use Mail, GitHub and its own checkout, and it can reach the network. It cannot commit, stage changes or create a branch; it hands code changes to a builder.",
 	}},
 	"ask": {"Ask in the terminal", [...]string{
-		askLimits + "reads in its checkout, run without a prompt.", askLimits + "work inside its sandbox, run without a prompt.",
+		askLimits + "reads in its checkout, run without a prompt.", askLimits + "commands that only read, run without a prompt.",
 	}},
 	"full_access": {"Full access", [...]string{"Nothing is refused.", "Nothing is refused."}},
 }
