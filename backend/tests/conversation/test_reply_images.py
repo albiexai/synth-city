@@ -1,4 +1,7 @@
-"""A reply with images is stored as a whole and once (v4.7, #3404). Every call goes through the real app and gates."""
+"""A reply with images or files is stored as a whole and once (v4.7, #3404, #3482).
+
+Every call goes through the real app and gates.
+"""
 import asyncio
 import errno
 import json
@@ -16,10 +19,11 @@ from app.config import settings
 from app.models.database import (
     AgentTeamPreset, ConversationImage, ConversationLink, ConversationPart, SupervisorSession,
 )
+from app.services.agent_bridge.attachments import image_type
 from app.services.conversation import images, limits, replies
 from mcp_shim import agent_mail_server as shim
 from tests import auth_clients as callers
-from tests.conversation.test_images import PNG, layout as layout
+from tests.conversation.test_images import PNG, TYPES, layout as layout
 from tests.conversation.test_replies import (
     ASK, MARK, NOT_BOUND, OTHER_SESSION, REPLIES, SESSION, app as app, body_of, call, change, choose, heard,
     pane as pane, said, sent,
@@ -30,9 +34,11 @@ pytestmark = [
     pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.parametrize("layout", ["quick_start"], indirect=True)]
 
 ONE, TWO = PNG + b"1", b"\xff\xd8\xff" + b"2" * 900
+PDF, TABLE = b"%PDF-1.7\n\xe2 synthetic", "año;1\n".encode()
 INVALID = (400, "conversation_request_invalid")
 BUSY = (503, "conversation_files_busy")
 UNREADABLE = (404, "conversation_file_unreadable")
+WRONG = (422, "conversation_file_wrong_type")
 
 
 @pytest.fixture(autouse=True)
@@ -48,9 +54,12 @@ def files(folder) -> list[str]:
 
 
 def form(reference, *pictures, number=None, **fields) -> dict:
+    """Each one is the bytes, or the bytes and their type. Without a type it is the one of an image."""
+    typed = [picture if isinstance(picture, tuple) else (picture, (image_type(picture) or ("image/png",))[0])
+             for picture in pictures]
     reply = call(reference, **fields) | {"files": len(pictures) if number is None else number}
     return {"data": {"reply": json.dumps(reply)},
-            "files": [("file", (f"{MARK}.png", picture, f"image/{MARK}")) for picture in pictures]}
+            "files": [("file", (f"{MARK}.png", *picture)) for picture in typed]}
 
 
 async def raw(caller, fields) -> tuple[bytes, dict]:
@@ -100,6 +109,20 @@ async def test_a_reply_with_images_is_stored_as_a_whole(pane, sessions, folder):
     assert await sent(sessions) == [(2, "final"), (1, "unprompted")]
 
 
+@pytest.mark.parametrize("sending", [
+    {extension: TYPES[extension][::-1] for extension in TYPES},
+    {"pdf": (PDF, "application/pdf"), "txt": (TABLE, "text/plain"), "md": (b"# A report", "text/markdown"),
+     "csv": (TABLE, "text/csv"), "json": (b"{}", "application/json")},
+], ids=["images", "files"])
+async def test_each_type_is_stored_with_its_own_ending(pane, sessions, folder, sending):
+    answer = await post(pane, form(await heard(sessions), *sending.values()))
+    assert (answer.status_code, answer.json()["parts_total"]) == (200, 1 + len(sending)), answer.text
+    async with sessions() as db:
+        rows = (await db.scalars(select(ConversationImage).order_by(ConversationImage.position))).all()
+    assert [((folder / row.file_name).read_bytes(), row.mime_type) for row in rows] == [*sending.values()]
+    assert [row.file_name.rpartition(".")[2] for row in rows] == [*sending] and len(files(folder)) == len(rows)
+
+
 async def test_two_equal_calls_at_once_store_one_reply(pane, sessions, folder):
     """The second one waits for its turn, and does not read its body before."""
     fields, first, second = form(await heard(sessions), ONE, TWO), Stop(), Stop()
@@ -125,6 +148,16 @@ async def test_the_same_key_with_other_images_is_refused(pane, sessions, folder)
         assert said(await post(pane, form(reference, *pictures))) == (409, "conversation_key_reused")
     assert said(await pane.post(REPLIES, json=call(reference))) == (409, "conversation_key_reused")
     assert files(folder) == stored and await sent(sessions) == [(2, "final")]
+
+
+async def test_the_same_key_with_another_type_is_refused(pane, sessions, folder):
+    """The bytes are the same, so only the type tells the two calls apart."""
+    reference = await heard(sessions)
+    first, repeat = [await post(pane, form(reference, ONE, (TABLE, "text/csv"))) for _ in range(2)]
+    assert first.status_code == 200 and first.json() == repeat.json()
+    for other in ("text/plain", "text/markdown", "application/json"):
+        assert said(await post(pane, form(reference, ONE, (TABLE, other)))) == (409, "conversation_key_reused")
+    assert await sent(sessions) == [(2, "final")] and len(files(folder)) == 2
 
 
 async def test_the_daily_limit_does_not_count_a_repeat(pane, sessions, folder, monkeypatch):
@@ -207,8 +240,18 @@ async def test_the_state_of_a_key_alone(app, pane, sessions):  # noqa: F811
 
 
 @pytest.mark.parametrize("pictures, fields, expected", [
-    ([ONE, MARK.encode() * 9], {}, (422, "conversation_file_wrong_type")),
-    ([ONE, f"%PDF-1.7 {MARK}".encode()], {}, (422, "conversation_file_wrong_type")),
+    ([ONE, MARK.encode() * 9], {}, WRONG),
+    ([ONE, f"%PDF-1.7 {MARK}".encode()], {}, WRONG),
+    ([ONE, (ONE, "image/jpeg")], {}, WRONG),
+    ([ONE, (ONE, "application/pdf")], {}, WRONG),
+    ([ONE, (ONE, "text/plain")], {}, WRONG),
+    ([ONE, (PDF, "text/plain")], {}, WRONG),
+    ([ONE, (MARK.encode(), "application/pdf")], {}, WRONG),
+    ([ONE, (f"<!doctype html>{MARK}".encode(), "text/markdown")], {}, WRONG),
+    ([ONE, (f"{MARK} \x1b[31m".encode(), "text/plain")], {}, (422, "conversation_file_unsafe_characters")),
+    ([ONE, (MARK.encode() + b"\xf1", "text/csv")], {}, (422, "conversation_file_not_utf8")),
+    ([ONE, (b"", "application/octet-stream")], {}, (422, "conversation_file_empty")),
+    ([(TABLE, "text/csv")], ASK, (422, "conversation_files_not_allowed")),
     ([ONE, b""], {}, (422, "conversation_file_empty")),
     ([ONE, TWO + b"2" * 100], {}, (422, "conversation_file_too_large")),
     ([TWO, TWO, TWO], {}, (413, "conversation_files_too_large")),
@@ -236,6 +279,19 @@ async def test_a_refusal_leaves_no_file_and_repeats_no_input(
     answer = await post(pane, sending)
     assert said(answer) == expected
     assert MARK not in answer.text + caplog.text and files(folder) == [] and await sent(sessions) == []
+
+
+@pytest.mark.parametrize("header", [
+    "", "Content-Type: \r\n", *(f"Content-Type: {name}\r\n" for name in (
+        MARK, "application/octet-stream", "image/svg+xml", "text/html", f"image/png; name={MARK}", "image/png, text/csv"))])
+async def test_a_type_that_is_not_in_the_list_is_refused(pane, sessions, folder, caplog, header):
+    """Also when the bytes are an image. Nothing is written then."""
+    body, headers = await raw(pane, form(await heard(sessions), ONE))
+    line = b"Content-Type: image/png\r\n"
+    assert body.count(line) == 1
+    answer = await pane.post(REPLIES, content=body.replace(line, header.encode()), headers=headers)
+    assert said(answer) == WRONG and MARK not in answer.text + caplog.text
+    assert not folder.exists() and await sent(sessions) == []
 
 
 async def test_a_broken_form_is_refused(pane, sessions, folder, caplog):
@@ -271,10 +327,10 @@ async def test_twenty_parts_with_the_images_are_accepted(pane, sessions):
 async def test_without_a_place_for_images_nothing_is_stored(pane, sessions, folder, monkeypatch):
     fields, write = form(await heard(sessions), ONE, TWO), images.write_image
 
-    async def second_fails(*args, position):
+    async def second_fails(*args, position, **options):
         if position == 2:
             raise images.ImageStorageFailed
-        return await write(*args, position=position)
+        return await write(*args, position=position, **options)
 
     with monkeypatch.context() as patch:
         patch.setattr(images, "write_image", second_fails)

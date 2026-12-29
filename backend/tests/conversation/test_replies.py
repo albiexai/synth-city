@@ -169,6 +169,10 @@ async def test_the_digest_of_a_reply_never_changes():
     assert replies.Reply(kind="final", idempotency_key="synthetic-key", body="Done.", reference="ABC234", images=(
         StoredImage("synthetic.png", "image/png", 9, "0" * 64),)).digest() == (
             "ce5546ca8210c9d5413c5fba7cc9a0f77a5ceaf3d2e04f611b95906068fb222b")
+    assert replies.Reply(kind="final", idempotency_key="synthetic-key", body="Done.", reference="ABC234", images=(
+        StoredImage("synthetic.png", "image/png", 9, "0" * 64), StoredImage("synthetic.csv", "text/csv", 9, "1" * 64),
+    )).digest() == (
+            "e5ad33364931cbe48cd8fff01cd4f9b2e8b927a218b42cb7fc1886e419672117")
 
 
 async def test_repeat_after_an_hour_sends_nothing(pane, sessions, monkeypatch):
