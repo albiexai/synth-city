@@ -33,6 +33,8 @@ So after an upgrade, start a Supervisor fresh when it needs new tools and chat. 
 
 The owner's side is described in [Chat with your Supervisor](/features/supervisor-chat) and [Connect Slack](/guide/connect-slack).
 
+**Files in the chat.** The owner can send PDF and text files. Send only files whose origin you know: the factory does not check a file for harmful content. For a Supervisor on Codex, we recommend the package `poppler-utils` on the factory's computer. Its `pdftotext` reads the text of a PDF. It is not required.
+
 ### Reserved actions
 
 Before one of these actions, the Supervisor sends its owner a `confirmation_request`, waits for the "yes", and claims it with `synth_city_claim_confirmation`. The "yes" counts once, for that action on that target. Until the owner writes, the Supervisor sends nothing else to the chat: any other message from it cancels the request.

@@ -19,7 +19,7 @@ Each factory needs its own Slack app. With two factories in one workspace, give 
 
 1. Copy [`docs/guide/slack-app-manifest.yaml`](https://github.com/albiexai/synth-city/blob/master/docs/guide/slack-app-manifest.yaml). Change the two names in it. The same file is `docs/guide/slack-app-manifest.yaml` in your checkout. Use that one while the release is not yet on `master`.
 2. Open [api.slack.com/apps](https://api.slack.com/apps). Choose **Create New App**, then **From a manifest**. Choose the workspace. Select the **YAML** tab first, then paste the file. The page opens on the JSON tab, and it cannot switch YAML that you pasted there.
-3. The manifest asks for `files:read` and `files:write`, for [images](/features/supervisor-chat#images). Under **Install App**, install the app to the workspace. Copy the **bot token**. It starts with `xoxb-`. You also find it under **OAuth & Permissions**, as **Bot User OAuth Token**.
+3. The manifest asks for `files:read` and `files:write`, for [images and files](/features/supervisor-chat#images-and-files). Under **Install App**, install the app to the workspace. Copy the **bot token**. It starts with `xoxb-`. You also find it under **OAuth & Permissions**, as **Bot User OAuth Token**.
 4. Under **Basic Information**, in **App-Level Tokens**, generate a token with the scope `connections:write`. Copy it. It starts with `xapp-`. A manifest cannot ask for this scope.
 5. On the factory's computer, add both tokens to `backend/.env`:
 
@@ -33,7 +33,7 @@ Each factory needs its own Slack app. With two factories in one workspace, give 
 
 Both tokens must come from the same app.
 
-### If your app is from before images
+### If your app has no file permissions
 
 An app that you installed without `files:read` and `files:write` must be installed again. Text works without them.
 
@@ -71,7 +71,7 @@ If the page says **Chat needs a fresh start**, select **Start fresh**. A Supervi
 
 Write an ordinary message in the same Slack chat, for example `What is the team doing?` The Supervisor answers there.
 
-- Send typed text, [images](/features/supervisor-chat#images), or both. Other files, voice messages and reactions are not delivered. You get a notice.
+- Send typed text, [images, PDF and plain text files](/features/supervisor-chat#images-and-files), alone or together. Other files, voice messages and reactions are not delivered. You get a notice.
 - A plain answer in a thread is delivered as text. The Supervisor's reply comes in the main chat. If you also select **Also send to …**, you get a notice instead. A "yes" in a thread confirms a request only in the thread of that request.
 - Slack runs a message that starts with `/` as a command of Slack. The Supervisor does not get it. A `/me` message gets a notice.
 
@@ -91,7 +91,7 @@ After you remove a chat, you can link it again with a new code.
 | The page says that Slack is not connected right now | Look at the **Channels** card. Then make a new code |
 | Your code gets no answer | Check that you sent it in the direct message of the right app, alone and as a new message. Make a new code |
 | A notice says that chat needs tmux 3.7 or newer | Install it on the factory. Then stop the Supervisors, restart their tmux server, and start them again. A running tmux server keeps the old version |
-| A notice says that the Slack app may not read or send files | [Add the permissions](#if-your-app-is-from-before-images) |
+| A notice says that the Slack app may not read or send files | [Add the permissions](#if-your-app-has-no-file-permissions) |
 | A notice says to start the Supervisor fresh | Select **Start fresh** on the Supervisor page, then send your message again |
 
 The [chat page](/features/supervisor-chat#message-states) tells you what each state and notice means.

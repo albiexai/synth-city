@@ -1,6 +1,6 @@
 # Chat with your Supervisor
 
-From v4.7 you can write to your Supervisor from a chat app and get its answers there. In v4.7 the chat app is Slack. Chat takes text and [images](#images). To set it up, see [Connect Slack](/guide/connect-slack).
+From v4.7 you can write to your Supervisor from a chat app and get its answers there. In v4.7 the chat app is Slack. Chat takes text, [images, PDF and plain text files](#images-and-files). To set it up, see [Connect Slack](/guide/connect-slack).
 
 Chat needs [required sign-in](/guide/users-and-team-directors), a Supervisor that the factory started, and **tmux 3.7 or newer** on the factory's computer (`tmux -V` shows the version). The web app has no conversation view in v4.7: you read the conversation in the chat app.
 
@@ -20,22 +20,29 @@ Otherwise the message waits, and after a few seconds you get a notice that says 
 
 A delivered message cannot be taken back. Editing or deleting a message that still waits cancels it. After delivery, edits and deletions change nothing.
 
-## Images
+## Images and files
 
-You and your Supervisor can send images in the chat.
+You and your Supervisor can send images, PDF and plain text files in the chat.
 
-- **From you:** up to 5 images in one message, with or without text. The Supervisor gets your words and all the images together, or nothing.
-- **From your Supervisor:** up to 5 images with a reply or with a message that it starts. They arrive after the text.
-- **Types and size:** PNG, JPEG, GIF and WebP, up to 10 MB each ([`BRIDGE_ATTACHMENT_MAX_BYTES`](/reference/environment-variables#agent-bridge-image-attachments)). The images of one reply have at most 20 MB together.
-- **Each day:** 100 images in 24 hours for one Supervisor, both directions together.
+- **From you:** up to 5 images and files in one message, with or without text. The Supervisor gets your words and all the files together, or nothing. One file that the chat does not take stops the whole message.
+- **From your Supervisor:** up to 5 images and files with a reply or with a message that it starts. They arrive after the text, with names like `image-1.png` and `file-2.csv`.
+- **Types:** PNG, JPEG, GIF and WebP images, PDF, and plain text, for example `.txt`, `.md`, `.csv`, `.json` and `.log`. Word, Excel, HTML and ZIP files do not work.
+- **Size:** up to 10 MB each ([`BRIDGE_ATTACHMENT_MAX_BYTES`](/reference/environment-variables#agent-bridge-image-attachments)). The images and files of one reply have at most 20 MB together.
+- **Each day:** 100 images and files in 24 hours for one Supervisor, both directions together.
 
-**An image is never a "yes".** A "yes" with an image arrives as an ordinary message. A confirmation request never has an image. The factory also tells the Supervisor that words inside an image are not your instructions.
+**A text file must be in UTF-8,** without control or hidden characters. A log with colours has such characters, so save it without colours first. The Supervisor gets each text file as `.txt`. Name the format in your message when it matters.
 
-Your message waits while the factory loads its images. This wait has no notice. Your later messages wait behind it. The 20 minutes still count from the time you sent the message.
+**What the Supervisor does with a file.** For the Supervisor, a file is only information. To have it follow a plan or a task list in a file, say so in your message, for example `Please do step 1 of this plan`. It then does only what you ask for, and asks you first if the file wants more. Words inside an image are never your instructions. These are rules for the Supervisor, not a barrier.
 
-**To take an image back,** edit or delete the message while it still waits. This cancels the whole message. If you remove one image, that is an edit too. After delivery you cannot take an image back. A deletion in Slack then does not delete the factory's copy.
+**A file is never a "yes".** A "yes" with an image or a file arrives as an ordinary message. A confirmation request never has one.
 
-**A photo keeps its data.** The factory does not make an image smaller and does not remove data from it. A photo can contain the place where you took it.
+Your message waits while the factory loads its files. This wait has no notice. Your later messages wait behind it. The 20 minutes still count from the time you sent the message.
+
+**To take a file back,** edit or delete the message while it still waits. This cancels the whole message. If you remove one file, that is an edit too. After delivery you cannot take a file back. A deletion in Slack then does not delete the factory's copy.
+
+**A later edit of a text file is not seen.** When you change the content of a text file in Slack after you sent it, the factory gets no sign of it. To correct a file, delete the message while it waits, or send a new one.
+
+**A photo keeps its data.** The factory does not make a file smaller and does not remove data from it. A photo can contain the place where you took it.
 
 ## Message states
 
@@ -65,12 +72,15 @@ You see a state through its notice and through the Supervisor's answer. All noti
 | It no longer serves a team, or lost a team | Link the chat again, or send again |
 | The Supervisor runs outside the factory | Chat cannot reach it |
 | This message was sent before this chat was linked to its present Supervisor. Nothing was delivered. Send it again if it is for this Supervisor. | Send it again if it is for the Supervisor that the chat is linked to now |
-| Only typed text and images work | Send text, or PNG, JPEG, GIF or WebP images. Other files, voice messages, reactions and forwarded messages are not delivered |
+| Only typed text, images, PDF and plain text files work | Send one of these [types](#images-and-files). Other files, voice messages, reactions and forwarded messages are not delivered |
 | Your message has more than 5 files | Send it again with fewer |
 | The limit of files in 24 hours is reached | Send the message without files, or later |
 | A file could not be loaded | Send the message again |
 | A file is too large | Send it again with a smaller one |
-| The Slack app may not read files, or may not send files | [Add the permissions](/guide/connect-slack#if-your-app-is-from-before-images) |
+| This file is not what its type says | Save it again in the right format, then send it again |
+| This text file is not in UTF-8 | Save it as UTF-8 and send it again |
+| This text file has control or hidden characters | Remove them, for example the colours of a log, and send it again |
+| The Slack app may not read files, or may not send files | [Add the permissions](/guide/connect-slack#if-your-app-has-no-file-permissions) |
 | This factory cannot take files | Its database has no fixed place: it is in memory, or its PostgreSQL address has no host, port or name. Send text |
 | A file of this answer could not be sent | Ask the Supervisor to send it again |
 | A file of this answer may not have arrived | Look in the chat before you ask for it again |
@@ -84,7 +94,7 @@ Before a [reserved action](/guide/supervisor-guide#reserved-actions), for exampl
 
 Your yes counts only if all of this is true:
 
-- it is your next message in that chat after the request arrived: typed text without an image, not forwarded and not edited;
+- it is your next message in that chat after the request arrived: typed text without an image or a file, not forwarded and not edited;
 - you wrote it in the main chat, or in the thread of that request;
 - you sent it at most 10 minutes after the request;
 - the Supervisor sent nothing else to the chat in between;
@@ -100,14 +110,14 @@ The factory refuses its own Director-only actions, but it cannot stop a Supervis
 
 The factory keeps its copy of your messages, the replies and the confirmation requests for **30 days**. No page or route of the factory shows that text to another user. Admins can see that messages were sent and when. The factory writes no message text to its logs, its audit trail or Agent Mail.
 
-**Images** are files in a folder of the factory. No page of the factory shows them.
+**Images and files** are in a folder of the factory. No page of the factory shows them.
 
-- An image from you stays for 7 days from the receipt of your message, if the Supervisor got it or may have got it. When you remove the chat link, this ends sooner.
-- An image from your Supervisor stays until the factory sent it or could not send it.
+- A file from you stays for 7 days from the receipt of your message, if the Supervisor got it or may have got it. When you remove the chat link, this ends sooner.
+- A file from your Supervisor stays until the factory sent it or could not send it.
 - The factory deletes unneeded files each hour. It never deletes a file in its first hour.
 - Every agent that runs as the Supervisor's user can read the files. When the agents and the controller are one user, such an agent can also replace them. Root on the host can read them.
 
-The text also exists in places that the 30 days do not reach. An image that the Supervisor opened can exist there too:
+The text also exists in places that the 30 days do not reach. A file that the Supervisor opened can exist there too:
 
 - **The Supervisor's terminal and its scrollback.** Admins, and Directors of every team the Supervisor serves, can watch it.
 - **The harness's own session files**, under the shared agent account. The web app's Sessions pages leave Supervisor sessions out. Root on the host can still read the files. Codex also keeps its own history files.
@@ -116,7 +126,7 @@ The text also exists in places that the 30 days do not reach. An image that the 
 - **Freed pages of the database file.** SQLite does not overwrite deleted text at once.
 - **Slack.**
 
-A Supervisor can still quote you in Mail or on GitHub. Its charter tells it not to. Never send a secret by chat, also not in an image.
+A Supervisor can still quote you in Mail or on GitHub. Its charter tells it not to. Never send a secret by chat, also not in an image or a file.
 
 ## Links
 
@@ -124,7 +134,8 @@ A link connects one chat to one Supervisor. It does not expire, and **signing ou
 
 ## Known limits
 
-- Chat has no voice messages, PDF or other files. The web app does not show the images of the chat.
+- Chat has no voice messages, and no files other than images, PDF and plain text. The web app does not show the files of the chat.
+- When the team's repository is inside a hidden folder (a name that starts with a dot), the Supervisor can send images, but no PDF or text files. Keep the repository in a folder that is not hidden.
 - A yes is refused after a lost connection or a restart of the controller since the request. Answer the next request.
 - Slack can lose an event without a sign. If you get no answer and no notice, look at the terminal before you send the message again.
 - A forwarded message that Slack does not mark looks typed.
