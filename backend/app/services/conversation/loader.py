@@ -1,4 +1,4 @@
-"""Load the images of the owner's waiting messages from their channel (v4.7, #3399).
+"""Load the images and files of the owner's waiting messages from their channel (v4.7, #3399).
 
 No transaction is open during a load, so a slow one holds up nobody. Its result counts only when everything is still as
 it was, which one transaction checks and stores. What waits is read from the database, so a restart needs no step.
@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.models.database import ConversationImage, ConversationLink, ConversationMessage
 from app.services.conversation import images
 from app.services.conversation.channels import ChannelAdapter, Refused, Retry
+from app.services.conversation.file_types import FileKind
 from app.services.conversation.limits import (
     IMAGE_LOAD_LIMIT, IMAGE_LOADS_AT_ONCE, IMAGE_LOOK_INTERVAL, SEND_RETRY_DELAYS,
 )
@@ -24,8 +25,9 @@ from app.services.conversation.states import move
 from app.services.conversation.tasks import stop_if_cancelled, to_the_end
 
 logger = logging.getLogger(__name__)
-# What the owner is told. Every other code is an image that could not be loaded.
-_REASONS = {"file_too_large": "file_too_large", "missing_scope": "file_permission_missing"}
+# What the owner is told. Every other code is a file that could not be loaded.
+_REASONS = {code: code for code in ("file_too_large", "file_wrong_type", "file_not_utf8", "file_unsafe_characters")} | {
+    "missing_scope": "file_permission_missing"}
 
 
 class ImageLoader:
@@ -121,8 +123,9 @@ class ImageLoader:
         """The limit is for all of it, also for the disk. Without a success, no file is left."""
         folder, written = None, []
 
-        async def write(pieces: AsyncIterable[bytes]) -> None:
-            written.append(await images.write_image(folder, pieces, position=image.position))
+        async def write(pieces: AsyncIterable[bytes], kind: FileKind) -> None:
+            written.append(await images.write_image(
+                folder, pieces, position=image.position, allowed=frozenset({kind})))
 
         try:
             async with asyncio.timeout(IMAGE_LOAD_LIMIT.total_seconds()):

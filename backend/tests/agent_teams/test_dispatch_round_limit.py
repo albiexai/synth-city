@@ -28,6 +28,11 @@ pytestmark = pytest.mark.asyncio
 LIMITED = GithubRateLimited(datetime(2030, 1, 1), httpx.Request("GET", "https://api.github.com/"))
 
 
+def _no_short_limit(monkeypatch):
+    """For the healthy round that follows: a slow machine must not reach the short limit of the hung one."""
+    monkeypatch.setattr(scheduler_module, "ROUND_LIMIT_SECONDS", 30)
+
+
 async def _ends(work, seconds=8):
     """The result of the work. A hang fails the test and does not stop the test run."""
     task = asyncio.ensure_future(work)
@@ -153,6 +158,7 @@ async def test_a_round_that_hangs_ends_at_the_limit_and_the_next_one_runs(store,
     assert success.await_count == service.sync_jobs.await_count == 0
     [finding] = await _findings(store, POLL_ROLLED_BACK)
     assert "in verification (TimeoutError)" in finding.detail
+    _no_short_limit(monkeypatch)
     await _ends(service.run_repo_job("o", "r"))
     async with store.maker() as db:
         assert (await db.scalars(text("SELECT n FROM written"))).all() == []  # the hung round is rolled back
@@ -176,6 +182,7 @@ async def test_the_limit_ends_a_round_that_waits_for_a_broken_connection(store, 
     await _ends(service.run_repo_job("o", "r"))
     assert store.running.is_set() and not store.release.is_set()  # it did not wait for the statement
     store.release.set()
+    _no_short_limit(monkeypatch)
     await _ends(service.run_repo_job("o", "r"))
     assert healthy.await_count == 1
 
