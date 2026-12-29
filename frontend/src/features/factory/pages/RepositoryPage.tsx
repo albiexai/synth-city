@@ -50,6 +50,13 @@ export function RepositoryPage() {
         <>
           <div className="space-y-1 text-sm">
             <p className="text-muted-foreground">{status.reason}</p>
+            {(!repository.scope_enabled || !repository.team_automation_enabled) && (
+              <p>
+                <Link className={anchor} to={`/repositories/new?scope_id=${repository.scope_id}`}>
+                  Finish setup: start the agents and switch on
+                </Link>
+              </p>
+            )}
             <p>
               Team:{" "}
               <Link className={anchor} to={`/teams/${repository.team.id}`}>

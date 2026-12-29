@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigationType, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { ApiHttpError, apiClient } from "@/lib/api";
 import {
@@ -43,6 +43,8 @@ type Draft = {
   teamName: string; leaderName: string; workerNames: string; provider: string;
   mergePolicy: TeamGithubMergePolicy;
   testSuites?: RepositoryTestSuite[];
+  // Set when the draft is read from a saved repository: stored values that the form cannot express.
+  stored?: { authMode: string; dailyCap: number };
 };
 type Recovery = {
   kind: "team" | "scope";
@@ -110,10 +112,22 @@ function scopeMatchesDraft(scope: TeamGithubScope, draft: Draft) {
     scope.dispatch_label === draft.dispatch.trim() &&
     scope.design_label === draft.design.trim() &&
     scope.base_ref === draft.baseRef.trim() &&
-    scope.github_auth_mode === (draft.authMode === "github_app" ? "app" : "ambient") &&
+    scope.github_auth_mode === (draft.stored?.authMode ?? (draft.authMode === "github_app" ? "app" : "ambient")) &&
     (scope.merge_policy ?? "human") === draft.mergePolicy &&
     (draft.testSuites === undefined || sameTestSuites(scope.test_suites, draft.testSuites)) &&
-    (draft.mergePolicy === "human" || scope.max_auto_merges_per_day === DEFAULT_AUTO_MERGE_CAP);
+    (draft.mergePolicy === "human" || scope.max_auto_merges_per_day === (draft.stored?.dailyCap ?? DEFAULT_AUTO_MERGE_CAP));
+}
+
+function draftFromScope(scope: TeamGithubScope): Draft {
+  return {
+    ...initial,
+    owner: scope.repo_owner, repo: scope.repo_name, path: scope.repo_path,
+    dispatch: scope.dispatch_label, design: scope.design_label, baseRef: scope.base_ref,
+    authMode: scope.github_auth_mode === "app" ? "github_app" : "token",
+    teamMode: "existing", teamId: scope.preset_id,
+    mergePolicy: (scope.merge_policy ?? "human") as TeamGithubMergePolicy, testSuites: scope.test_suites,
+    stored: { authMode: scope.github_auth_mode, dailyCap: scope.max_auto_merges_per_day },
+  };
 }
 
 function buildActivationSnapshot(scopes: TeamGithubScope[], teams: AgentTeamPreset[], team: AgentTeamPreset) {
@@ -239,8 +253,26 @@ function isDefiniteCreateNonWrite(cause: unknown) {
 }
 
 export function RepositorySetupPage() {
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const address = new URLSearchParams(location.search).get("scope_id");
+  const [page, setPage] = useState({ address, number: 0 });
+  // The page writes its own address after a save and stays as it is. Any other change of the saved repository
+  // in the address starts a new page.
+  if (page.address !== address) {
+    const own = navigationType === "REPLACE" && (location.state as { savedSetup?: boolean } | null)?.savedSetup === true;
+    setPage({ address, number: page.number + (own ? 0 : 1) });
+  }
+  return <RepositorySetup key={page.number} address={address} />;
+}
+
+// `?scope_id=N` opens the step "Saved configuration" of that saved repository.
+function RepositorySetup({ address }: { address: string | null }) {
   // "Add a repository" from a team page names the team: ?team_id=N.
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  // Only the address the page opened with: the page writes its own address later.
+  const [openedScope] = useState(address);
+  const [openFailure, setOpenFailure] = useState<"missing" | "unreadable" | null>(null);
   const requestedTeam = Number(searchParams.get("team_id")) || null;
   const [draft, setDraft] = useState<Draft>(initial);
   const [step, setStep] = useState(0);
@@ -493,15 +525,35 @@ export function RepositorySetupPage() {
     const lists = await Promise.all(list.presets.map((preset) => fetchTeamGithubScopes(preset.id)));
     setPresets(list.presets);
     setScopes(lists.flatMap((item) => item.scopes));
+    if (openedScope !== null) {
+      const saved = lists.flatMap((item) => item.scopes).find((item) => String(item.id) === openedScope);
+      const savedTeam = list.presets.find((item) => item.id === saved?.preset_id);
+      if (!saved || !savedTeam) { setOpenFailure("missing"); return; }
+      setDraft(draftFromScope(saved));
+      setTeam(savedTeam);
+      setScope(saved);
+      setStep(5);
+      return;
+    }
     if (requestedTeam && list.presets.some((item) => item.id === requestedTeam)) {
       setDraft((current) => ({ ...current, teamMode: "existing", teamId: requestedTeam }));
     }
   }
 
   useEffect(() => {
-    void loadPublicConfiguration().catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "Could not load teams."));
+    void loadPublicConfiguration().catch((cause: unknown) => {
+      if (openedScope !== null) setOpenFailure("unreadable");
+      setError(cause instanceof Error ? cause.message : "Could not load teams.");
+    });
     // This effect is the mount-only initial load of the public reads.
   }, []);
+
+  // Every way to the saved step gives it its address, so reload and Back work. It replaces the entry: Back
+  // must not return to a Review step that could save again.
+  useEffect(() => {
+    if (step !== 5 || !scope || searchParams.get("scope_id") === String(scope.id)) return;
+    setSearchParams({ scope_id: String(scope.id) }, { replace: true, state: { savedSetup: true } });
+  }, [step, scope, searchParams, setSearchParams]);
 
   useEffect(() => () => {
     tokenResolverRef.current?.(null);
@@ -1127,6 +1179,20 @@ export function RepositorySetupPage() {
     } catch (cause) {
       setError(`Launch outcome remains uncertain. ${cause instanceof Error ? cause.message : "Fresh session planning failed."}`);
     } finally { setBusy(false); }
+  }
+
+  // A saved repository was asked for and is not on the page: never show the empty form in its place.
+  if (openedScope !== null && step !== 5) {
+    return <section className="mx-auto max-w-3xl space-y-5">
+      <ReadOnlyNotice id={adminAccess.id} reason={adminAccess.reason} />
+      <h2 className="text-2xl font-semibold">Set up a repository</h2>
+      {openFailure === null ? <p role="status">Reading the saved repository…</p> : <>
+        <p role="alert" className="rounded border border-destructive p-3 text-sm">
+          {openFailure === "missing" ? "This saved repository does not exist. It may have been removed." : `The saved repository could not be read. Reload the page to try again. ${error}`}
+        </p>
+        <Link className="text-sm underline" to="/repositories">Repositories</Link>
+      </>}
+    </section>;
   }
 
   return <section className="mx-auto max-w-3xl space-y-5">
