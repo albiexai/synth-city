@@ -1289,6 +1289,20 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
+    async def probe_check_runs(self, owner: str, repo: str, branch: str, *, token: str) -> None:
+        """Read one check run of a branch, to learn whether this credential can read them. It returns nothing."""
+        client = self._client()
+        ref = quote(f"heads/{branch}", safe="")
+        try:
+            response = await client.get(
+                f"/repos/{owner}/{repo}/commits/{ref}/check-runs",
+                params={"per_page": 1}, headers=self._headers(token),
+            )
+            github_rate_limit_service.raise_for_status(response)
+        finally:
+            if self._http is None:
+                await client.aclose()
+
     async def list_commit_statuses_for_ref(self, owner: str, repo: str, ref: str) -> list[dict]:
         sha = self._git_sha(ref, "commit status request")
         repository = f"/repos/{owner}/{repo}"

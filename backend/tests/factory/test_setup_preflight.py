@@ -37,6 +37,15 @@ def _init_checkout(path, remote="https://github.com/example/synthetic-repo.git")
     return path
 
 
+@pytest.fixture(autouse=True)
+def readable_checks(monkeypatch):
+    """The other checks fake single methods of the client. The read of the check runs must not reach GitHub."""
+    async def readable(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr("app.api.v1.factory.github_client.probe_check_runs", readable)
+
+
 @pytest_asyncio.fixture
 async def client(monkeypatch, db):
     async def fixture_db():
@@ -82,7 +91,7 @@ async def test_preflight_returns_allowlisted_ready_checks(client, monkeypatch, t
     assert str(checkout) not in response.text
     assert set(body["checks"]) == {
         "checkout_identity", "polling_credential", "operator_credential", "repository_read", "labels",
-        "dispatch_label", "design_label", "base_branch", "dispatch_auth"
+        "dispatch_label", "design_label", "base_branch", "dispatch_auth", "checks_read"
     }
     assert body["observed_at"] == body["checked_at"]
     assert all(item["remedy"] for item in body["checks"].values())
@@ -104,6 +113,8 @@ async def test_setup_opt_in_uses_observed_jobs_and_never_gates_readiness(client,
             return httpx.Response(200, json={"default_branch": "main", "language": "Python"})
         if path == "/labels":
             return httpx.Response(200, json=[{"name": "dispatch"}, {"name": "design"}])
+        if path == "/commits/heads/main/check-runs":
+            return httpx.Response(200, json={"total_count": 0, "check_runs": []})
         if path == "/actions/runs":
             assert request.url.params["branch"] == "main"
             assert request.url.params["status"] == "completed"
@@ -563,3 +574,57 @@ async def test_r3_checkout_subprocess_timeout_is_safe_unknown(client, monkeypatc
     # Independent observations keep their own results.
     assert body["checks"]["repository_read"]["status"] == "ready"
     assert body["checks"]["labels"]["status"] == "ready"
+
+
+NO_CHECKS = {"total_count": 0, "check_runs": []}
+DETAIL = {"message": "synthetic provider detail"}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer, status, code", [
+    ((200, NO_CHECKS, {}), "ready", "checks_readable"),
+    ((403, DETAIL, {}), "blocked", "checks_not_readable"),
+    ((404, DETAIL, {}), "blocked", "checks_not_readable"),
+    ((403, DETAIL, {"x-ratelimit-remaining": "0"}), "unknown", "github_rate_limited"),
+    ((500, DETAIL, {}), "unknown", "checks_read_failed"),
+    (TimeoutError("synthetic provider detail"), "unknown", "checks_read_timeout"),
+    (None, "unknown", "checks_not_observed"),
+], ids=["no check runs", "refused", "not found", "rate limit", "error", "timeout", "unknown base branch"])
+async def test_preflight_says_whether_the_check_runs_can_be_read(
+    client, monkeypatch, tmp_path, caplog, answer, status, code,
+):
+    """#3499: a fine-grained token cannot read them in a private repository, and then nothing can merge."""
+    from app.services.github_client import GithubClient
+
+    checkout = _init_checkout(tmp_path / "synthetic-repo")
+    monkeypatch.setattr(settings, "github_token", PRIVATE)
+    caplog.set_level("DEBUG")
+    reads = []
+
+    def github(request):
+        path = request.url.path.removeprefix("/repos/example/synthetic-repo")
+        if path == "":
+            return httpx.Response(200, json={} if answer is None else {"default_branch": "release/v1.0"})
+        if path == "/labels":
+            return httpx.Response(200, json=[{"name": "dispatch"}, {"name": "design"}])
+        reads.append((request.url.raw_path, request.headers["authorization"]))
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(answer[0], json=answer[1], headers=answer[2])
+
+    async with httpx.AsyncClient(base_url="https://api.github.com", transport=httpx.MockTransport(github)) as upstream:
+        monkeypatch.setattr("app.api.v1.factory.github_client", GithubClient(http=upstream, token="another-credential"))
+        response = await client.post("/api/v1/factory/setup-preflight", json={
+            "repo_owner": "example", "repo_name": "synthetic-repo", "repo_path": str(checkout),
+            "dispatch_label": "dispatch", "design_label": "design", "dispatch_auth_mode": "token",
+        })
+    body = response.json()
+    check = body["checks"]["checks_read"]
+    assert (check["status"], check["code"], body["status"]) == (status, code, status)
+    assert ("classic token" in check["remedy"]) == (status == "blocked")
+    # One request for the whole branch name, with the polling credential. None without a base branch.
+    path = b"/repos/example/synthetic-repo/commits/heads%2Frelease%2Fv1.0/check-runs?per_page=1"
+    assert reads == ([] if answer is None else [(path, f"Bearer {PRIVATE}")])
+    for secret in (PRIVATE, "synthetic provider detail"):
+        assert secret not in response.text and secret not in caplog.text
