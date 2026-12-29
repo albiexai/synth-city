@@ -844,6 +844,13 @@ def _charter(provider, mode):
     return ["--config", f"developer_instructions={json.dumps(text)}"]
 
 
+# The options that make a harness ask the person, whatever its own default or the settings files say (#3548).
+ASKS = {
+    "claude-code": ["--permission-mode", "default"],
+    "codex-cli": ["--ask-for-approval", "on-request", "--config", 'approvals_reviewer="user"'],
+}
+
+
 async def _command(env, monkeypatch, provider, mode):
     """The harness command that a launch with this mode builds."""
     monkeypatch.setattr(settings, "supervisor_permission_modes", "ask,unattended,full_access")
@@ -919,16 +926,16 @@ async def test_unproven_codex_mail_server_starts_nothing(env, monkeypatch, caplo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider, mode, added", [
-    ("claude-code", "ask", []), ("codex-cli", "ask", []),
+    ("claude-code", "ask", ASKS["claude-code"]), ("codex-cli", "ask", ASKS["codex-cli"]),
     ("claude-code", "full_access", ["--dangerously-skip-permissions"]),
     ("codex-cli", "full_access", ["--dangerously-bypass-approvals-and-sandbox"]),
 ])
-async def test_ask_command_is_unchanged(env, monkeypatch, provider, mode, added):
-    # Only a recorded full_access adds the option that turns the questions off.
+async def test_ask_and_full_access_commands(env, monkeypatch, provider, mode, added):
+    # `ask` names the person as the one who decides. Only a recorded full_access turns the questions off.
     command, session_id = await _command(env, monkeypatch, provider, mode)
     env.mail_check.assert_not_called()
-    today = ["claude", "--session-id", session_id] if provider == "claude-code" else ["codex", "--cd", str(env.path)]
-    assert command == today + _charter(provider, mode) + added
+    start = ["claude", "--session-id", session_id] if provider == "claude-code" else ["codex", "--cd", str(env.path)]
+    assert command == start + _charter(provider, mode) + added
 
 
 @pytest.mark.asyncio

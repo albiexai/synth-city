@@ -112,6 +112,9 @@ class ClaudeCodeProvider(AgentProvider):
             ]
         elif options.skip_permissions:
             command.append("--dangerously-skip-permissions")
+        elif options.ask_permissions:
+            # The built-in default can be auto mode. Older versions do not know the alias `manual`.
+            command += ["--permission-mode", "default"]
         if options.prompt:
             command.append(options.prompt)
         return command
