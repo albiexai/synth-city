@@ -27,7 +27,7 @@ A new function `file_type` beside the images' check. `image_type` stays as it is
 - **A web page** is a text that starts with `<!doctype html` or `<html`, in any case, after spaces and HTML comments. An answer of the type `text/html` is refused too, before its bytes are read. So a sign-in page of Slack is not taken for the file.
 - The write in pieces gets a decoder that also checks the end, so half a character at the end is refused.
 - **The caller says what it allows.** `write_image` takes images only, unless the caller allows more. Both directions are live on the release branch, so each one opens only with its own safeguards.
-- **Slack's type and the bytes must agree in kind.** Declared as an image or a PDF: the bytes must be one of those. Declared as text: text only. The declared kind goes from `files.info` with the load to the writer.
+- **Slack's type and the bytes must agree in kind.** An image must be an image, a PDF a PDF, and a text a text. The four image types count as one kind. The declared kind goes from `files.info` with the load to the writer.
 
 ### 2. The way in
 
