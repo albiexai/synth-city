@@ -32,7 +32,7 @@ class Pane:
     """A Claude Code pane. It swallows the wake's Enter unless `swallow` is off."""
 
     def __init__(self, monkeypatch):
-        self.typed, self.swallow, self.busy = "", True, False
+        self.typed, self.swallow, self.busy, self.sign = "", True, False, "❯"
         self.identity, self.start = "%8|41000", "27"
         self.enters = self.typings = self.lookups = self.captures = self.looks_only = 0
         self.on_lookup = self.on_enter = self.on_capture = self.on_typing = None
@@ -55,7 +55,7 @@ class Pane:
             if self.on_capture:
                 self.on_capture(self.captures)
             rule = "─" * 40
-            shown = f"{'* Working (esc to interrupt)' if self.busy else ''}\n{rule}\n❯ {self.typed}\n{rule}\n"
+            shown = f"{'* Working (esc to interrupt)' if self.busy else ''}\n{rule}\n{self.sign} {self.typed}\n{rule}\n"
         elif "-l" in args:
             self.generations_at_typing.append(agent_mail_service.wake_generation("%8"))
             self.typed += args[-1]
@@ -412,14 +412,16 @@ async def test_the_limit_never_presses_enter_on_other_box_text(world, path, show
 
 
 @pytest.mark.parametrize("path", ["ordinary", "guarded"])
-async def test_a_persons_text_gets_no_typing_and_no_enter(world, path):
-    world.pane.typed = "a note of my own"
+@pytest.mark.parametrize("sign,left", [("❯", "a note of my own"), ("!", "rm -r build"), ("!", "")],
+                         ids=["text", "a shell command", "an empty shell line"])
+async def test_a_persons_text_gets_no_typing_and_no_enter(world, path, sign, left):
+    world.pane.sign, world.pane.typed = sign, left
 
     with pytest.raises(MailWakeError, match="wake_input_not_clear"):
         await wake(world, **await options_for(world, path))
 
     attempt = await attempt_of(world)
-    assert (world.pane.typings, world.pane.enters, world.pane.typed) == (0, 0, "a note of my own")
+    assert (world.pane.typings, world.pane.enters, world.pane.typed) == (0, 0, left)
     assert (attempt.result, attempt.failure_code) == ("deferred", "wake_input_not_clear")
 
 
