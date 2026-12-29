@@ -1,5 +1,6 @@
 import os
 import pty
+import pwd
 import sqlite3
 import subprocess
 from contextlib import closing
@@ -9,10 +10,10 @@ from types import SimpleNamespace
 import pytest
 
 from app.config import settings
-from app.services.installation import checks
+from app.services.installation import checks, layout as layout_module
 from app.services.installation.checks import layout_checks, permissions, resources, secrets_env, services
 from app.services.installation.engine import CheckContext, run_checks
-from app.services.installation.layout import InstallationLayout, LayoutResult
+from app.services.installation.layout import InstallationLayout, LayoutResult, load_layout
 
 
 @pytest.fixture
@@ -166,6 +167,56 @@ async def test_dedicated_user_accounts_must_be_distinct_and_non_root(machine, mo
     result = await check(machine, "layout.users")
 
     assert result.state == ("pass" if agent_uid == 1002 else "fail")
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """An empty home for a real `load_layout`, without a layout file and with the user of this test."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(layout_module, "DEDICATED_LAYOUT_PATH", tmp_path / "system/layout.toml")
+    monkeypatch.setattr(layout_module.Path, "home", lambda: home)
+    monkeypatch.setattr(layout_module.getpass, "getuser", lambda: pwd.getpwuid(os.getuid()).pw_name)
+    monkeypatch.setattr(settings, "installation_layout_path", None)
+    return home
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("folder_mode", "state", "summary"), [
+    (None, "pass", "Quick start does not use a workspace root"),
+    (0o700, "pass", "Workspace root is usable"),
+    (0o500, "fail", "Workspace root permissions do not match the layout"),
+])
+async def test_a_derived_quick_start_needs_no_workspace_root(machine, home, folder_mode, state, summary):
+    if folder_mode is not None:
+        (home / "work").mkdir(mode=folder_mode)
+    machine.layout = load_layout()
+    assert (machine.layout.source, machine.layout.layout.mode) == ("derived", "quick_start")
+
+    result = await check(machine, "layout.work_root")
+
+    assert (result.state, result.severity, result.summary) == (state, "required", summary)
+    assert (home / "work").exists() is (folder_mode is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["quick_start", "dedicated"])
+async def test_a_workspace_root_from_a_layout_file_must_exist(machine, home, mode):
+    user = pwd.getpwuid(os.getuid()).pw_name
+    file = home / "layout.toml"
+    file.write_text(
+        f'mode = "{mode}"\ncontroller_user = "{user}"\nagent_user = "{user}"\nshared_group = "operators"\n'
+        f'install_root = "{home}"\nstate_dir = "{home}"\nwork_root = "{home / "work"}"\n'
+        'controller_unit = "controller.service"\ntmux_unit = "agent-tmux.service"\n',
+        encoding="utf-8",
+    )
+    machine.layout = load_layout(file)
+    assert (machine.layout.source, machine.layout.layout.mode, machine.layout.errors) == ("file", mode, [])
+
+    result = await check(machine, "layout.work_root")
+
+    assert (result.state, result.summary) == ("fail", "The workspace root does not exist")
+    assert not (home / "work").exists()
 
 
 @pytest.mark.asyncio

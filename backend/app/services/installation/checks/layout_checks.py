@@ -51,6 +51,9 @@ def _inspect_work_root(ctx: CheckContext) -> Reading:
         owner = pwd.getpwnam(layout.controller_user)
         group = grp.getgrnam(layout.shared_group) if layout.mode == "dedicated" and layout.shared_group else None
     except FileNotFoundError:
+        # Nothing in Quick start mode uses the folder. A folder that a layout file names must exist in both modes.
+        if layout.mode == "quick_start" and ctx.layout.source == "derived":
+            return Reading("pass", "Quick start does not use a workspace root")
         return Reading("fail", "The workspace root does not exist")
     except (KeyError, OSError):
         return Reading("unknown", "Workspace ownership could not be read")
