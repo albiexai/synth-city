@@ -27,6 +27,7 @@ oauth_config:
       - files:write  # send the images and files of your Supervisor
       - im:history  # read the direct messages with the app
       - reactions:read  # see a reaction, which is not an answer
+      - reactions:write  # put the eyes on a message that your Supervisor has, and take them away
 settings:
   event_subscriptions:
     bot_events:

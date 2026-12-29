@@ -2,7 +2,7 @@
 from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import BinaryIO, Literal, Protocol
+from typing import BinaryIO, Literal, Protocol, runtime_checkable
 
 from app.models.database import ConversationLink
 from app.services.conversation.file_types import FileKind
@@ -39,6 +39,15 @@ class Prepared:
     external_file_id: str
 
 
+@dataclass(frozen=True)
+class NotShown:
+    """The sign was not changed. The code is fixed: ``missing_scope`` when the app may not do it at all."""
+
+    code: str
+    again: bool = False  # Another try can help.
+    after_seconds: float | None = None  # the time to wait that the channel named
+
+
 class ChannelAdapter(Protocol):
     channel: str
 
@@ -60,6 +69,14 @@ class ChannelAdapter(Protocol):
 
         None: all of them. ``Retry``: also without a proof. The errors of ``write`` pass through.
         """
+
+
+@runtime_checkable
+class ShowsSeen(Protocol):
+    """What an adapter can also have. Without it, the channel shows no sign, and everything else works."""
+
+    async def show_seen(self, link: ConversationLink, external_message_id: str, *, on: bool) -> NotShown | None:
+        """Put the sign on this message of the owner, or take it away. None: it is as asked, also from before."""
 
 
 @dataclass(frozen=True)
