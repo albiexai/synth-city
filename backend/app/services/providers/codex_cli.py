@@ -131,6 +131,9 @@ class CodexCliProvider(AgentProvider):
             ]
         elif options.dangerously_bypass_approvals_and_sandbox:
             command.append("--dangerously-bypass-approvals-and-sandbox")
+        elif options.ask_permissions:
+            # Without the reviewer, another model can answer instead of the person.
+            command += ["--ask-for-approval", "on-request", "--config", 'approvals_reviewer="user"']
 
         if options.mode in {"resume", "fork"}:
             command.append(options.mode)

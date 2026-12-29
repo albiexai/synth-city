@@ -71,17 +71,18 @@ export type RestartMode = 'resume' | 'plain'
 export const PROVIDER_LABELS: Record<string, string> = { 'claude-code': 'Claude Code', 'codex-cli': 'Codex CLI' }
 export const providerLabel = (provider: string) => PROVIDER_LABELS[provider] ?? 'Unknown harness'
 
-const ASK_LIMITS = 'It stops at each prompt until you answer. Chat messages wait too.'
+const askLimits = (free: string) =>
+  `It stops at each prompt until you answer. Chat messages wait too. What your own settings already allow, and ${free}, run without a prompt.`
 /** The words for the permission modes, and the limits of each one per harness. The terminal client uses the same words. */
 export const PERMISSION_MODES: Record<string, { label: string; limits: Record<SupervisorProvider, string> }> = {
   unattended: {
     label: 'Work without asking',
     limits: {
-      'claude-code': 'It can use Mail, git, GitHub and its own checkout. Everything else is refused, without a question. It does not load your own Claude settings, plugins or skills. This is not a security barrier: an allowed git or gh command can start other programs.',
-      'codex-cli': 'It can use Mail, GitHub and its own checkout, and it can reach the network. It cannot commit; it hands code changes to a builder.',
+      'claude-code': 'It can use Mail, git, GitHub and its own checkout. Read-only commands also run. Everything else is refused, without a question. It does not load your own Claude settings, plugins or skills. This is not a security barrier: an allowed git or gh command can start other programs.',
+      'codex-cli': 'It can use Mail, GitHub and its own checkout, and it can reach the network. It cannot commit, stage changes or create a branch; it hands code changes to a builder.',
     },
   },
-  ask: { label: 'Ask in the terminal', limits: { 'claude-code': ASK_LIMITS, 'codex-cli': ASK_LIMITS } },
+  ask: { label: 'Ask in the terminal', limits: { 'claude-code': askLimits('reads in its checkout'), 'codex-cli': askLimits('work inside its sandbox') } },
   full_access: { label: 'Full access', limits: { 'claude-code': 'Nothing is refused.', 'codex-cli': 'Nothing is refused.' } },
 }
 export const modeOf = (session: SupervisorSession) => session.permission_mode ?? 'ask'

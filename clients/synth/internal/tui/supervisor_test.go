@@ -865,11 +865,11 @@ func TestLaunchSendsPermissionMode(t *testing.T) {
 	press(m, "L")
 	press(m, "down")
 	press(m, "right") // Codex
-	says("It cannot commit")
+	says("It cannot commit, stage changes or create a branch")
 	press(m, "up")
 	press(m, "up") // from the harness, past the repository, to the mode
 	press(m, "right")
-	says("Mode ‹ Ask in the terminal ›", "Chat messages wait too.")
+	says("Mode ‹ Ask in the terminal ›", "Chat messages wait too.", "work inside its sandbox, run without a prompt")
 	press(m, "right")
 	says("Mode ‹ Full access ›", "Nothing is refused.")
 	press(m, "enter")

@@ -60,22 +60,24 @@ You choose the permission mode when you start a Supervisor. An admin lists the a
 |---|---|---|---|---|
 | Mail and chat | yes | yes | yes, may ask | yes |
 | GitHub through `gh` | issues, pull requests, runs, releases; not `gh api` | yes | asks | yes |
-| Commit, tag, push | yes | no commit; hands code to a builder | asks | yes |
+| Commit, tag, push | yes | no commit, no `git add` and no new branch; hands code to a builder | asks | yes |
 | The factory's script | yes | yes | asks | yes |
-| Files | edits its checkout; reads what the agents' user can read | the same | asks | everything the agents' user can |
+| Files | edits its checkout; reads what the agents' user can read | the same | Claude Code: reads its checkout, asks before an edit. Codex CLI: works inside its sandbox, asks to leave it | everything the agents' user can |
 | Network | only through allowed commands | open | asks | open |
-| Other commands | refused, without a question | run inside Codex's sandbox | asks | yes |
+| Other commands | read-only commands (`whoami`, for example) run; the rest is refused, without a question | run inside Codex's sandbox | Claude Code: read-only commands run, asks before the rest. Codex CLI: run inside its sandbox, asks to leave it | yes |
 | Your own settings, plugins, skills, other MCP servers | not loaded; the organisation's managed settings still are | loaded; your command rules (`.rules`) and MCP servers can go beyond the sandbox | loaded | loaded |
 | Is it a security barrier? | **no**: an allowed `git` or `gh` command can start other programs | for shell commands, with the exceptions above | no, you decide each time | no |
 | For more | choose "Ask in the terminal" | choose "Ask in the terminal" | an admin lists `full_access` | — |
 
-In **Ask in the terminal**, chat messages wait while the Supervisor is at a prompt, so you must open the terminal to answer.
+In **Ask in the terminal**, the factory starts the harness so that it asks you, also when the harness or a settings file would choose another mode. What your own settings already allow still runs without a question. Codex CLI follows its sandbox: it does ordinary work inside it without a question. When it needs more, it asks you, and not its automatic reviewer.
+
+In this mode, chat messages wait while the Supervisor is at a prompt, so you must open the terminal to answer.
 
 With **Claude Code** in **Work without asking**, a sign-in or model provider that is set up only in your own `settings.json` does not work. Set it in the factory's platform options, or use **Ask in the terminal**.
 
 With **Codex CLI** in **Work without asking**:
 
-- Codex can also write in the temporary folders (`/tmp`, `$TMPDIR`). It refuses `git commit`.
+- Codex can also write in the temporary folders (`/tmp`, `$TMPDIR`). It refuses `git commit`, `git add` and `git switch -c`, because the repository's `.git` folder is read-only there.
 - The launch is refused when your Codex settings, or the repository's, change the factory's Mail server.
 - Codex must trust the Supervisor's checkout. A factory with the [trust helper](/reference/environment-variables) does this itself. Without it, the first launch is refused with `The factory could not confirm its Mail server in Codex`. Start the Supervisor once in **Ask in the terminal**, accept the trust question in its terminal, stop it, and start it again.
 

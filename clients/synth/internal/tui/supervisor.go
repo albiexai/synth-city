@@ -50,15 +50,17 @@ var permissionModes = map[string]struct {
 	limits [len(harnesses)]string
 }{
 	"unattended": {"Work without asking", [...]string{
-		"It can use Mail, git, GitHub and its own checkout. Everything else is refused, without a question. It does not load your own Claude settings, plugins or skills. This is not a security barrier: an allowed git or gh command can start other programs.",
-		"It can use Mail, GitHub and its own checkout, and it can reach the network. It cannot commit; it hands code changes to a builder.",
+		"It can use Mail, git, GitHub and its own checkout. Read-only commands also run. Everything else is refused, without a question. It does not load your own Claude settings, plugins or skills. This is not a security barrier: an allowed git or gh command can start other programs.",
+		"It can use Mail, GitHub and its own checkout, and it can reach the network. It cannot commit, stage changes or create a branch; it hands code changes to a builder.",
 	}},
-	"ask":         {"Ask in the terminal", [...]string{askLimits, askLimits}},
+	"ask": {"Ask in the terminal", [...]string{
+		askLimits + "reads in its checkout, run without a prompt.", askLimits + "work inside its sandbox, run without a prompt.",
+	}},
 	"full_access": {"Full access", [...]string{"Nothing is refused.", "Nothing is refused."}},
 }
 
 const (
-	askLimits = "It stops at each prompt until you answer. Chat messages wait too."
+	askLimits = "It stops at each prompt until you answer. Chat messages wait too. What your own settings already allow, and "
 	limitsURL = "https://albiex.org/docs/guide/supervisor-guide"
 )
 
