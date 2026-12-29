@@ -1,9 +1,10 @@
 import { expect, test } from '../support/guard'
+import { AS_ADMIN } from '../support/person'
 import type { SupervisorSession } from '../../src/features/supervisor/types'
 
 // S6b (#2380): a Supervisor belongs to a signed-in user. The emergency key is nobody's account, so with it the page says
 // what it needs and offers no launch. The page fits a phone, with no sideways scroll.
-// The signed-in launch journey uses synthetic responses and never starts a real Supervisor.
+// Two launch journeys use synthetic responses. The last one starts a real Supervisor on the instance (#3547).
 
 test.use({ viewport: { width: 390, height: 844 }, person: 'member' })
 
@@ -119,4 +120,49 @@ test('@active a stopped Supervisor can launch with another compatible model', as
   expect((await submitted).postDataJSON()).toEqual({ preset_id: 5, scope_id: 16, provider: 'codex-cli', model: 'fixture-compatible', permission_mode: 'ask' })
   await expect(page.getByRole('region', { name: 'Supervisor status: Your Supervisor' }).getByText('Starting')).toBeVisible()
   await expect(dialog).toHaveCount(0)
+})
+
+test.describe('with the instance itself', () => {
+  test.use({ viewport: { width: 1280, height: 900 }, person: 'admin' })
+  test.skip(process.env.E2E_NO_TMUX === '1', 'E2E_NO_TMUX=1: the instance has no tmux server')
+
+  test.afterEach(async ({ request }) => {
+    // Other journeys need this team without a Supervisor.
+    expect((await request.put('/api/v1/agent-teams/presets/2/supervisor', { ...AS_ADMIN, data: { actor_id: null } })).ok()).toBe(true)
+  })
+
+  test('@active a Supervisor starts on plain tmux, takes input, restarts and stops', async ({ page }) => {
+    // Without WebGL the terminal draws its rows as elements, so the test can read them.
+    await page.addInitScript(() => {
+      const real = HTMLCanvasElement.prototype.getContext
+      HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, kind: string, ...rest: unknown[]) {
+        return kind.startsWith('webgl') ? null : Reflect.apply(real, this, [kind, ...rest])
+      } as typeof real
+    })
+    await page.goto('/supervisor')
+    await page.getByRole('button', { name: 'Launch' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Launch your Supervisor' })
+    await dialog.getByRole('combobox', { name: /^Team/ }).selectOption({ label: 'Quiet team' })
+    await dialog.getByRole('button', { name: 'Launch' }).click()
+    await expect(dialog).toHaveCount(0)
+    const status = page.getByRole('region', { name: /^Supervisor status:/ })
+    await expect(status.getByText('Running', { exact: true })).toBeVisible()
+
+    await page.getByRole('button', { name: 'Open your terminal' }).click()
+    const terminal = page.getByRole('region', { name: 'Supervisor terminal' })
+    await expect(terminal.getByText('Connected', { exact: true })).toBeVisible()
+    await expect(terminal.locator('.xterm-rows')).toContainText('claude e2e fake ready')
+    await terminal.getByRole('button', { name: 'Type', exact: true }).click()
+    await expect(terminal.getByText('You are typing in this tab.')).toBeVisible()
+    await terminal.locator('.xterm-helper-textarea').focus()
+    await page.keyboard.type('hello supervisor')
+    await expect(terminal.locator('.xterm-rows')).toContainText('hello supervisor')
+
+    await status.getByRole('button', { name: 'Stop' }).click()
+    await expect(status.getByText('Stopped', { exact: true })).toBeVisible()
+    await status.getByRole('button', { name: 'Start fresh' }).click()
+    await expect(status.getByText('Running', { exact: true })).toBeVisible()
+    await status.getByRole('button', { name: 'Stop' }).click()
+    await expect(status.getByText('Stopped', { exact: true })).toBeVisible()
+  })
 })
