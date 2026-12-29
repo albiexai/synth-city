@@ -140,7 +140,7 @@ The factory and its agents do different things on GitHub. When one account does 
 | Pull requests | Read | Read and write, to open PRs and mark them ready |
 | Issues | Read and write, for labels and comments, also on PRs, and to close an issue | Read and write, for labels and comments |
 | Commit statuses | Read | Read |
-| Actions | Read, for workflow runs and jobs | Read. A fine-grained token can then list the workflow runs of a private repository, but not its check runs. Checks of other services than GitHub Actions stay invisible to the agents. |
+| Actions | Read, for workflow runs and jobs | Read. A fine-grained token can then list the workflow runs of a private repository, but not its check runs. Another service that reports only check runs stays invisible to the agents. |
 | Workflows | Not needed | Read and write, only when agents change files in `.github/workflows/`. A classic token needs the `workflow` scope for this. |
 | Metadata | Read, set by GitHub | Read, set by GitHub |
 
