@@ -107,26 +107,55 @@ Three choices work, from simple to strong:
 | | Your own account | A machine user | A GitHub App |
 |---|---|---|---|
 | What it is | Your own login, for the agents and for `GITHUB_TOKEN` | A separate GitHub account for the factory, invited to the factory's repositories only | An App that you create and install on the repositories. Synth City makes short-lived tokens from its private key. |
-| Setup | None | A new account, an invitation with **Write** access (not Admin), and a fine-grained token | Create the App, keep its key, install it, and set the three `GITHUB_APP_*` settings |
+| Setup | None | A new account, an invitation with **Write** access (not Admin), and a token (see [Which token](#which-token)) | Create the App, keep its key, install it, and set the three `GITHUB_APP_*` settings |
 | If it is misused | Everything that you can do | Only the factory's repositories | Only the installed repositories, and pushes only while a lease is held |
 | Who did what on GitHub | You cannot tell your actions from the factory's | The factory's account and yours are separate | The bot and people are separate |
 | Good for | A trial on a test repository | A first real factory | A long-running factory, or several teams |
 
 ::: tip Recommendation
-Use a machine user for a dedicated factory from the first day. Give its fine-grained token only these permissions, and only on the factory's repositories:
+Use a machine user for a dedicated factory from the first day. Invite it only to the factory's repositories: that limits what its token can reach.
+
+Log the agent user in as that account (`gh auth login`, as the agent user). Use a token of the same account for `GITHUB_TOKEN`. Never give the agents an Owner or an Admin token. Keep branch protection with required checks on your main branch as a safety net.
+:::
+
+In App mode the backend still uses `GITHUB_TOKEN` for polling and for the merge call. With Auto merge policy it needs write access to contents, pull requests and issues. A read-only token works only with Human merge policy, and then the backend cannot close issues.
+
+### Which token
+
+GitHub has two kinds of personal token. Which one works for `GITHUB_TOKEN` depends on the repository:
+
+| Repository | Token for `GITHUB_TOKEN` |
+|---|---|
+| Private | A **classic** token with the `repo` scope |
+| Public, and the account is only an invited collaborator (not the owner, not a member of the organisation) | A **classic** token with the `public_repo` scope |
+| Public, and the account owns it or is a member of its organisation | A **fine-grained** token, only for the factory's repositories |
+
+The reason: GitHub [does not support the Checks API](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations) for fine-grained tokens, and offers no "Checks" permission for them. In a public repository everyone can read the checks, so nothing is missing. In a private one, the factory cannot see that a check passed, and nothing can merge. The setup check says so (`checks_not_readable`). The same GitHub page lists the limit for invited collaborators.
+
+A fine-grained token needs these permissions:
 
 | Permission | Access | Why |
 |---|---|---|
 | Contents | Read and write | Push branches, and merge |
 | Pull requests | Read and write | Open PRs, mark them ready, and merge |
 | Issues | Read and write | Labels, comments, and closing issues |
-| Checks, Commit statuses, Actions | Read | Required checks and their jobs |
+| Commit statuses, Actions | Read | Required checks and their jobs |
+| Workflows | Read and write | Only when agents change files in `.github/workflows/`. A classic token needs the `workflow` scope for this. |
 | Metadata | Read | Required by GitHub |
 
-Log the agent user in as that account (`gh auth login`, as the agent user). Use a token of the same account for `GITHUB_TOKEN`. Never give the agents an Owner or an Admin token. Keep branch protection with required checks on your main branch as a safety net.
+::: warning A classic token reaches every repository of its account
+With your own account, that is all your private repositories. Use a machine user that is invited only to the factory's repositories. Give the token an expiry date.
 :::
 
-In App mode the backend still uses `GITHUB_TOKEN` for polling and for the merge call. With Auto merge policy it needs write access to contents, pull requests and issues. A read-only token works only with Human merge policy, and then the backend cannot close issues.
+### Private repositories
+
+The factory works with private repositories. Before the first issue, check these points:
+
+- **The token.** `GITHUB_TOKEN` is a classic token with the `repo` scope, as above. App settings do not replace it: the factory always reads the checks with `GITHUB_TOKEN`.
+- **The agents.** The `gh` login of the agent user, or the App, needs write access to the repository. The agents' login can be a fine-grained token when the account owns the repository or is a member of its organisation. The agents then cannot read the check runs, but they can read the workflow runs.
+- **Protection of the main branch.** On the free GitHub plan, a private repository has no branch protection and no rulesets. Nothing on GitHub then stops a merge with a failed check, or a direct push to the main branch. Use the merge policy **Human** at the start, or a plan that includes branch protection.
+- **Minutes.** GitHub Actions is free in public repositories. In private ones, each run uses the minutes of your plan. A factory runs the checks on every push of every pull request, so look at the usage after the first day. A [self-hosted runner](https://docs.github.com/en/actions/concepts/runners/self-hosted-runners) uses no minutes, but it runs the agents' code on your machine.
+- **Who can read the code.** The agents send parts of the code to the providers of their models. Everybody who can sign in to Synth City can see issue titles, plans and messages. Add only people who may see the private repository.
 
 ## The team
 
