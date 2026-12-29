@@ -567,6 +567,8 @@ async def _check_v1_hold_during_actual_mail_wake_prevents_transport(db, monkeypa
         if args[1]=='display-message':
             target=args[4]
             return SimpleNamespace(stdout=f'{target}|{100+int(target[1:])}')
+        if args[1]=='capture-pane':
+            return SimpleNamespace(returncode=0,stdout='')  # a box read
         sent.append((args[-1]=='Enter',bool(held)))
         return SimpleNamespace(stdout='')
     monkeypatch.setattr(agent_mail_service,'sync_observed_sessions',sync)
@@ -722,6 +724,8 @@ async def _check_actual_transport_rechecks_authority_before_text_and_enter(db, m
         if args[1]=='display-message':
             target=args[4]
             return SimpleNamespace(stdout=f'{target}|{100+int(target[1:])}')
+        if args[1]=='capture-pane':
+            return SimpleNamespace(returncode=0,stdout='')  # a box read
         sends.append((args[3],args[-1]=='Enter'))
         return SimpleNamespace(stdout='')
     monkeypatch.setattr('app.services.agent_mail_service.subprocess.run',run)
