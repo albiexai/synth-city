@@ -58,7 +58,7 @@ _TEXTS = {
         "Send it again if it is for this Supervisor."),
     "not_text": (
         "Only typed text, images (PNG, JPEG, GIF or WebP), PDF and plain text files work in this version. "
-        "Nothing was delivered."),
+        "A text file with colours or control characters does not count as plain text. Nothing was delivered."),
     "files_unavailable": (
         "This factory cannot take files, because its database has no fixed place. Nothing was delivered. "
         "Text works as before."),
