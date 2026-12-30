@@ -1348,6 +1348,74 @@
   "state": "slash_menu",
   "want": "unsent_text"
  },
+ "status-80x24-path230-start-idle": {
+  "backend": "stand-in",
+  "header": false,
+  "moment": "before",
+  "size": "80x24",
+  "state": "idle",
+  "want": "empty_input"
+ },
+ "status-80x24-path230-start-pasted": {
+  "backend": "stand-in",
+  "header": false,
+  "moment": "pasted",
+  "size": "80x24",
+  "state": "idle",
+  "text": "long_folder_first",
+  "want": "unsent_text"
+ },
+ "status-80x24-path230-title-idle": {
+  "backend": "stand-in",
+  "header": false,
+  "moment": "before",
+  "size": "80x24",
+  "state": "idle",
+  "want": "empty_input"
+ },
+ "status-80x24-path230-title-pasted": {
+  "backend": "stand-in",
+  "header": false,
+  "moment": "pasted",
+  "size": "80x24",
+  "state": "idle",
+  "text": "long_folder_second",
+  "want": "unsent_text"
+ },
+ "status-80x24-path75-start-idle": {
+  "backend": "stand-in",
+  "header": false,
+  "moment": "before",
+  "size": "80x24",
+  "state": "idle",
+  "want": "empty_input"
+ },
+ "status-80x24-path75-start-pasted": {
+  "backend": "stand-in",
+  "header": false,
+  "moment": "pasted",
+  "size": "80x24",
+  "state": "idle",
+  "text": "long_folder_first",
+  "want": "unsent_text"
+ },
+ "status-80x24-path75-title-idle": {
+  "backend": "stand-in",
+  "header": false,
+  "moment": "before",
+  "size": "80x24",
+  "state": "idle",
+  "want": "empty_input"
+ },
+ "status-80x24-path75-title-pasted": {
+  "backend": "stand-in",
+  "header": false,
+  "moment": "pasted",
+  "size": "80x24",
+  "state": "idle",
+  "text": "long_folder_second",
+  "want": "unsent_text"
+ },
  "tool_permission-120x40": {
   "backend": "stand-in",
   "reader": {
