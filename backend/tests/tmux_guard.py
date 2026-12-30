@@ -116,8 +116,10 @@ class TmuxGuard:
             return
         for prefix, socket_dir in self.private_commands.items():
             first_argument = len(prefix)
+            # Of tmux's own options only -D, alone: a private server in the foreground (#3570).
+            foreground = words[first_argument:] == ["-D"]
             if (tuple(words[:first_argument]) == prefix and command == prefix[0]
-                    and len(words) > first_argument and not words[first_argument].startswith("-")
+                    and len(words) > first_argument and (foreground or not words[first_argument].startswith("-"))
                     and _env_value(environment, "TMUX_TMPDIR") == socket_dir
                     and _env_value(environment, "TMUX") is None
                     and _env_value(environment, "TMUX_PANE") is None):
