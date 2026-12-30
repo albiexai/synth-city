@@ -27,7 +27,6 @@ from app.models.schemas import MailMessageCreate
 from app.services.agent_mail_service import (
     MCP_HEARTBEAT_TTL_SECONDS, agent_mail_service,
 )
-from app.services.dependency_projection import Reader
 from app.services.github_client import GithubClient, github_client
 from app.services.github_dispatch_service import (
     github_dispatch_service, reserved_work_condition,
@@ -35,7 +34,6 @@ from app.services.github_dispatch_service import (
 from app.services.github_recovery_gate import configured_recovery_only_attempt
 from app.utils import peer_process
 from app.services.session_recovery import recover_session
-from app.services.work_dependencies import load_dependencies
 
 logger = logging.getLogger(__name__)
 _BOOT_ID = uuid4().hex
@@ -75,11 +73,10 @@ def _read_claims(token: str) -> dict:
 
 
 class CoordinationError(ValueError):
-    def __init__(self, code: str, status: int = 409, message: str | None = None):
+    def __init__(self, code: str, status: int = 409):
         super().__init__(code)
         self.code = code
         self.status = status
-        self.message = message  # what the caller can do, when the code alone does not say it
 
 
 def hold_code() -> str | None:
@@ -186,6 +183,8 @@ class GithubCoordinationService:
         await db.commit()
 
     async def current_leader(self, db: AsyncSession, scope: TeamGithubScope):
+        if not settings.mail_capability_tokens_required:
+            raise CoordinationError("leader_identity_unavailable")
         slots = list((await db.scalars(select(AgentTeamSlot).where(
             AgentTeamSlot.preset_id == scope.preset_id,
         ).order_by(AgentTeamSlot.position, AgentTeamSlot.id).limit(_MAX_CONTEXT_ROWS + 1))).all())
@@ -579,8 +578,7 @@ class GithubCoordinationService:
                     f"Backlog notice {requests + 1} of {_MAX_SNAPSHOT_REQUESTS} for this snapshot.\n\n"
                     f"Assess the assigned backlog for scope {scope_id}. Call "
                     f"synth_city_get_backlog_coordination(scope_id={scope_id}) for the current request, "
-                    "then inspect the assigned GitHub issues and reviewed milestone packet. "
-                    "The factory reads GitHub's 'blocked by' links and holds or starts each item itself. "
+                    "then inspect the assigned GitHub issues and reviewed dependency/milestone packet. "
                     "Reconcile already-landed fixes before assigning new implementation. Submit exactly "
                     "one evidenced disposition per assigned issue using synth_city_report_backlog_assessment. "
                     'Use required_actor:"operator" for human decisions, milestone acceptance, and pilot decisions. '
@@ -625,7 +623,7 @@ class GithubCoordinationService:
                 return
             current, _ = await self.current_leader(db, await self.scope(db, scope_id))
             if current.id == leader.id and not hold_code():
-                await agent_mail_service.auto_nudge_members(db, {leader.member_id}, message_ids=[message.id])
+                await agent_mail_service.auto_nudge_members(db, {leader.member_id})
 
     async def _record_error(self, db, scope_id, version, code):
         await db.rollback()
@@ -914,21 +912,6 @@ class GithubCoordinationService:
         from app.services.github_owner_followup_service import github_owner_followup_service
         result["owner_followups"] = await github_owner_followup_service.requests(db, scope_id, principal)
         return result
-
-    async def with_dependencies(self, db, scope_id, observations: list[dict], reader: Reader) -> list[dict]:
-        """What each open issue waits for, for one reader. Copies: the stored snapshot is the same for all readers."""
-        items = {item.issue_number: item for item in await db.scalars(select(GithubWorkItem).where(
-            GithubWorkItem.scope_id == scope_id, GithubWorkItem.milestone_replaced_at.is_(None),
-            GithubWorkItem.issue_number.in_([seen["issue_number"] for seen in observations])))}
-        waits, answer = await load_dependencies(db, reader), []
-        for seen in observations:
-            number, info = seen["issue_number"], None
-            if number in items:
-                info = waits.of_item(items[number])
-            elif seen["github_state"] == "open":
-                info = waits.of_issue(scope_id, number)
-            answer.append({**seen, "dependencies": info.model_dump(mode="json")} if info else seen)
-        return answer
 
 
 github_coordination_service = GithubCoordinationService()

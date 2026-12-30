@@ -7,9 +7,8 @@ import re
 from sqlalchemy import Column, DateTime, Integer, Table, event, select, text
 from sqlalchemy.exc import OperationalError
 from fastapi import Request
-from starlette.requests import HTTPConnection
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-from app.models.base import Base, configure_sqlite_connection, stop_broken_connections_at_once
+from app.models.base import Base, configure_sqlite_connection
 
 from app.config import settings
 from app.upgrade_bootstrap import prepare_resource_locations
@@ -33,9 +32,6 @@ settings.database_url, settings.bridge_attachment_dir = prepare_resource_locatio
     test_instance=settings.test_instance,
 )
 
-# hide_parameters covers SQLAlchemy only. At DEBUG the driver logs each call with its values, so also chat text.
-logging.getLogger("aiosqlite").setLevel(logging.WARNING)
-
 # Create async engine
 engine = create_async_engine(
     settings.database_url,
@@ -46,7 +42,6 @@ engine = create_async_engine(
 
 
 if settings.database_url.startswith("sqlite"):
-    stop_broken_connections_at_once(engine.sync_engine)
     @event.listens_for(engine.sync_engine, "connect")
     def _set_sqlite_pragma(dbapi_conn, _):
         configure_sqlite_connection(dbapi_conn)
@@ -61,36 +56,12 @@ AsyncSessionLocal = async_sessionmaker(
 )
 
 
-# The sessions that get_db opened for a request, on the request's scope.
-REQUEST_SESSIONS = "synth_city_request_sessions"
-_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-
-
-async def commit_before_answer(connection: HTTPConnection):
-    """Save a write before its answer is sent (#2971). Declare it with ``scope="function"``.
-
-    get_db commits only after FastAPI has sent the answer. This dependency ends earlier: after the handler returns and
-    before the answer. A handler that raises commits nothing here. It takes the session that get_db already opened for
-    the request and never opens one, so a route without a session still has none.
-    """
-    yield
-    if connection.scope["type"] != "http" or connection.scope["method"] in _READ_METHODS:
-        return
-    for session in connection.scope.get(REQUEST_SESSIONS, ()):
-        # After a commit of the route itself nothing is pending, and a second one would run the commit listeners.
-        if session.in_transaction():
-            await session.commit()
-
-
 async def get_db(request: Request = None) -> AsyncSession:
     """Dependency for getting async database sessions.
 
-    FastAPI injects the request; a direct caller may pass none. It names the route in the log, and it carries the
-    session to commit_before_answer.
+    FastAPI injects the request; a direct caller may pass none. It is used only to name the route in the log.
     """
     async with AsyncSessionLocal() as session:
-        if request is not None:
-            request.scope.setdefault(REQUEST_SESSIONS, []).append(session)
         try:
             yield session
             await session.commit()
@@ -968,30 +939,19 @@ async def _repair_open_findings_index(conn) -> None:
     startup transaction and leaves a partial index alone. The old index already kept one row per kind and subject,
     so recreating it never meets a duplicate. SQLite always had the partial index and is never touched.
     """
-    await _make_unique_index_partial(
-        conn, "uix_operations_findings_open", "operations_findings (kind, subject) WHERE status = 'open'")
-
-
-async def _repair_pending_approval_index(conn) -> None:
-    """#3211: the same for the index that allows one pending approval request for each work item.
-
-    The old index counted decided requests too, so an item could get only one plan approval in its life.
-    """
-    await _make_unique_index_partial(
-        conn, "uix_github_approval_requests_pending_work_item",
-        "github_approval_requests (work_item_id) WHERE status = 'pending'")
-
-
-async def _make_unique_index_partial(conn, name: str, definition: str) -> None:
     if conn.dialect.name != "postgresql":
         return
-    present = await conn.scalar(text(
-        "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = :name"
-    ), {"name": name})
-    if present is not None and " WHERE " in present:
+    definition = await conn.scalar(text(
+        "SELECT indexdef FROM pg_indexes "
+        "WHERE schemaname = current_schema() AND indexname = 'uix_operations_findings_open'"
+    ))
+    if definition is not None and " WHERE " in definition:
         return
-    await conn.execute(text(f"DROP INDEX IF EXISTS {name}"))
-    await conn.execute(text(f"CREATE UNIQUE INDEX {name} ON {definition}"))
+    await conn.execute(text("DROP INDEX IF EXISTS uix_operations_findings_open"))
+    await conn.execute(text(
+        "CREATE UNIQUE INDEX uix_operations_findings_open ON operations_findings (kind, subject) "
+        "WHERE status = 'open'"
+    ))
 
 
 async def _backfill_supervisor_binding_source(conn) -> None:
@@ -1019,14 +979,6 @@ async def _run_sqlite_compat_migrations(conn) -> None:
                 "INTEGER REFERENCES supervisor_sessions (id)"
             ))
         await conn.execute(text(_SUPERVISOR_ATTACHMENT_INDEX))
-    supervisor_columns = await _sqlite_columns(conn, "supervisor_sessions")
-    if supervisor_columns and "chat_revision" not in supervisor_columns:
-        await conn.execute(text("ALTER TABLE supervisor_sessions ADD COLUMN chat_revision INTEGER"))
-    if supervisor_columns and "permission_mode" not in supervisor_columns:
-        await conn.execute(text("ALTER TABLE supervisor_sessions ADD COLUMN permission_mode VARCHAR"))
-    chat_columns = await _sqlite_columns(conn, "conversation_messages")
-    if chat_columns and "thread_id" not in chat_columns:
-        await conn.execute(text("ALTER TABLE conversation_messages ADD COLUMN thread_id VARCHAR"))
     reconcile_historical_approvals = (
         await _sqlite_approval_reconciliation_pending(conn)
     )
@@ -1097,15 +1049,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("was_bound_as_supervisor", "BOOLEAN DEFAULT 0 NOT NULL"),
         ("browser_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
         ("browser_admission", "INTEGER"),
-        ("browser_session_id", "INTEGER"),
         ("owner_user_id", "INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"),
     ):
         if external_actor_columns and column not in external_actor_columns:
             await conn.execute(text(f"ALTER TABLE mail_external_actors ADD COLUMN {column} {sql_type}"))
-
-    wake_columns = await _sqlite_columns(conn, "mail_wake_attempts")
-    if wake_columns and "resubmitted_at" not in wake_columns:
-        await conn.execute(text("ALTER TABLE mail_wake_attempts ADD COLUMN resubmitted_at DATETIME"))
 
     result = await conn.execute(text("PRAGMA table_info(mail_agent_sessions)"))
     session_columns = {row[1] for row in result.fetchall()}
@@ -1511,10 +1458,6 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("summary_published_at", "DATETIME"),
         ("summary_publish_claim_at", "DATETIME"),
         ("handoff_expires_at", "DATETIME"),
-        ("first_brief_at", "DATETIME"),
-        ("unstarted_attempt", "INTEGER"),
-        ("dependency_hold", "JSON"),
-        ("dependency_checked_at", "DATETIME"),
     ):
         if work_item_columns and column not in work_item_columns:
             await conn.execute(text(f"ALTER TABLE github_work_items ADD COLUMN {column} {definition}"))
@@ -1739,16 +1682,6 @@ async def _run_sqlite_compat_migrations(conn) -> None:
             "CREATE UNIQUE INDEX IF NOT EXISTS uix_factory_users_github_user_id ON factory_users (github_user_id)"
         ))
     await _sqlite_migrate_user_session_clients(conn)
-    # After the rebuild above, which copies the rows by column position.
-    session_columns = await _sqlite_columns(conn, "user_sessions")
-    if session_columns and "sign_in_method" not in session_columns:
-        await conn.execute(text("ALTER TABLE user_sessions ADD COLUMN sign_in_method VARCHAR NOT NULL DEFAULT 'github'"))
-    if session_columns and "remembered" not in session_columns:
-        await conn.execute(text("ALTER TABLE user_sessions ADD COLUMN remembered BOOLEAN NOT NULL DEFAULT 0"))
-    for table in ("user_sessions", "signin_attempts"):
-        columns = await _sqlite_columns(conn, table)
-        if columns and "supervisor_control" not in columns:
-            await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN supervisor_control BOOLEAN NOT NULL DEFAULT 0"))
     await _sqlite_migrate_wait_repositories(conn)
     await _sqlite_migrate_snapshot_versions(conn)
     finding_columns = await _sqlite_columns(conn, "campaign_design_findings")
@@ -1798,31 +1731,12 @@ async def init_db() -> None:
                 ))
                 await conn.execute(text(_SUPERVISOR_ATTACHMENT_INDEX))
                 await conn.execute(text(
-                    "ALTER TABLE mail_wake_attempts ADD COLUMN IF NOT EXISTS resubmitted_at TIMESTAMP"
-                ))
-                await conn.execute(text(
-                    "ALTER TABLE supervisor_sessions ADD COLUMN IF NOT EXISTS chat_revision INTEGER"
-                ))
-                await conn.execute(text(
-                    "ALTER TABLE supervisor_sessions ADD COLUMN IF NOT EXISTS permission_mode VARCHAR"
-                ))
-                await conn.execute(text(
-                    "ALTER TABLE conversation_messages ADD COLUMN IF NOT EXISTS thread_id VARCHAR"
-                ))
-                await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS recovery_escalated_at TIMESTAMP"
-                ))
-                await conn.execute(text(
-                    "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS first_brief_at TIMESTAMP, "
-                    "ADD COLUMN IF NOT EXISTS unstarted_attempt INTEGER, "
-                    "ADD COLUMN IF NOT EXISTS dependency_hold JSON, "
-                    "ADD COLUMN IF NOT EXISTS dependency_checked_at TIMESTAMP"
                 ))
                 await conn.execute(text(
                     "ALTER TABLE github_head_reviews ADD COLUMN IF NOT EXISTS review_kind VARCHAR DEFAULT 'general' NOT NULL"
                 ))
                 await _repair_open_findings_index(conn)
-                await _repair_pending_approval_index(conn)
                 client_constraint = await conn.scalar(text(
                     "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
                     "WHERE conrelid = 'user_sessions'::regclass AND conname = 'ck_user_sessions_client'"
@@ -1833,16 +1747,6 @@ async def init_db() -> None:
                         f"ADD CONSTRAINT ck_user_sessions_client CHECK ({database.USER_SESSION_CLIENT_CHECK})"
                     ))
                 await conn.execute(text(
-                    "ALTER TABLE user_sessions "
-                    "ADD COLUMN IF NOT EXISTS sign_in_method VARCHAR NOT NULL DEFAULT 'github', "
-                    "ADD COLUMN IF NOT EXISTS remembered BOOLEAN NOT NULL DEFAULT FALSE, "
-                    "ADD COLUMN IF NOT EXISTS supervisor_control BOOLEAN NOT NULL DEFAULT FALSE"
-                ))
-                await conn.execute(text(
-                    "ALTER TABLE signin_attempts "
-                    "ADD COLUMN IF NOT EXISTS supervisor_control BOOLEAN NOT NULL DEFAULT FALSE"
-                ))
-                await conn.execute(text(
                     "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS "
                     "was_bound_as_supervisor BOOLEAN DEFAULT FALSE NOT NULL"
                 ))
@@ -1851,8 +1755,7 @@ async def init_db() -> None:
                     "browser_user_id INTEGER REFERENCES factory_users(id) ON DELETE SET NULL"
                 ))
                 await conn.execute(text(
-                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS browser_admission INTEGER, "
-                    "ADD COLUMN IF NOT EXISTS browser_session_id INTEGER"
+                    "ALTER TABLE mail_external_actors ADD COLUMN IF NOT EXISTS browser_admission INTEGER"
                 ))
                 await conn.execute(text(
                     "ALTER TABLE factory_users ADD COLUMN IF NOT EXISTS browser_actor_admission INTEGER NOT NULL DEFAULT 0"
@@ -1925,11 +1828,6 @@ async def init_db() -> None:
         async with engine.begin() as conn:
             await install_slot_change_coverage(conn)
         complete_reference_upgrade(phase.database, phase.records, home=phase.home, ops=phase.ops)
-        # Every start, not once: v4.6.1 may have worked on this database after a downgrade (#2695).
-        from app.services.start_evidence import record_existing_starts
-
-        async with AsyncSession(engine) as db, db.begin():
-            await record_existing_starts(db)
         if settings.database_url.startswith("sqlite"):
             from app.services.github_terminal_revision_service import supersede_stale_revisions_at_upgrade
 

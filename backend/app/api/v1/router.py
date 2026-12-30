@@ -23,8 +23,6 @@ from .agent_mail import router as agent_mail_router
 from .agent_teams import router as agent_teams_router
 from .campaign_asks import router as campaign_asks_router
 from .campaigns import router as campaigns_router
-from .conversation import router as conversation_router
-from .conversation_agent import router as conversation_agent_router
 from .operations import router as operations_router
 from .installation import router as installation_router
 from .factory import router as factory_router
@@ -41,14 +39,13 @@ from .status import router as status_router
 from .factory_maintenance import router as factory_maintenance_router
 from .auth_github import router as auth_github_router
 from .auth_github_device import router as auth_github_device_router
-from .auth_local import router as auth_local_router
 from .auth_sessions import router as auth_sessions_router
 from .users import router as users_router
 from .deps import apply_harness_scope, require_route_authority
 from .harness_scope import router as harness_scope_router
 from app.config import settings
-from app.database import commit_before_answer
 from app.services.heavy_read_admission import heavy_read_admission
+from app.services.user_sessions import signin_enabled
 
 # Apply the table once at each protected router's mount. Harness scope remains
 # separate from the authority decision.
@@ -56,8 +53,7 @@ ROUTE_GUARD = [Depends(require_route_authority)]
 SCOPED_ROUTE_GUARD = [Depends(require_route_authority), Depends(apply_harness_scope)]
 SCOPED = [Depends(apply_harness_scope)]
 
-# scope="function": it finishes after the route's handler and before the answer is sent.
-router = APIRouter(dependencies=[Depends(commit_before_answer, scope="function")])
+router = APIRouter()
 
 
 @router.get("/health")
@@ -72,13 +68,14 @@ async def health_check():
     # 'health' (ok or degraded), the reason codes and the count of open findings.
     from app.services.operations_health_service import operations_health_service
     findings = await operations_health_service.health()
-    return {
-        "status": "ok",
-        **findings,
-        "name": settings.app_name,
-        "version": settings.app_version,
-        "read_admission": asdict(heavy_read_admission.health_limits(findings["reasons"])),
-    }
+    body = {"status": "ok", **findings}
+    if signin_enabled():
+        body.update(
+            name=settings.app_name,
+            version=settings.app_version,
+            read_admission=asdict(heavy_read_admission.health_limits(findings["reasons"])),
+        )
+    return body
 
 
 # Include sub-routers
@@ -106,7 +103,6 @@ router.include_router(users_router, tags=["Users"], dependencies=ROUTE_GUARD)
 router.include_router(auth_sessions_router, tags=["Authentication"])
 router.include_router(auth_github_router, tags=["Authentication"])
 router.include_router(auth_github_device_router, tags=["Authentication"])
-router.include_router(auth_local_router, tags=["Authentication"])
 router.include_router(campaigns_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
 router.include_router(campaign_asks_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
 router.include_router(operations_router)
@@ -115,10 +111,8 @@ router.include_router(factory_router, prefix="/factory", tags=["Factory"], depen
 router.include_router(factory_supervisor_router, prefix="/factory", tags=["Factory"], dependencies=ROUTE_GUARD)
 router.include_router(
     supervisor_sessions.router, prefix="/supervisor-sessions", tags=["Supervisor Sessions"],
-    dependencies=ROUTE_GUARD,
+    dependencies=[Depends(supervisor_sessions.require_signin), *ROUTE_GUARD],
 )
-router.include_router(conversation_router, prefix="/conversation", tags=["Conversation"], dependencies=ROUTE_GUARD)
-router.include_router(conversation_agent_router, prefix="/conversation", tags=["Conversation"], dependencies=ROUTE_GUARD)
 router.include_router(github_coordination_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
 router.include_router(github_work_progress_router, prefix="/agent-teams", tags=["Agent Teams"])
 router.include_router(external_agent_mail_router, prefix="/external/agent-mail", tags=["External Agent Mail"], dependencies=ROUTE_GUARD)

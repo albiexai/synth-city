@@ -8,11 +8,11 @@ import os
 import re
 import uuid
 from contextlib import suppress
-from dataclasses import dataclass, fields
+from dataclasses import fields
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, delete, exists, func, or_, select, text, update
+from sqlalchemy import and_, delete, or_, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -49,8 +49,7 @@ from app.models.schemas import (
 )
 from app.services import agent_mail_install_service, opencode_version
 from app.services.agent_bridge.discovery import discover_agent_sessions
-from app.services.agent_bridge.spawn import SpawnSessionError, spawn_session
-from app.services.session_recovery import recover_session
+from app.services.agent_bridge.spawn import spawn_session
 from app.services.supervisor_sessions.tmux import is_supervisor_session
 from app.services.agent_config_client import (
     AgentConfigBusy, AgentConfigError, prepare_workspace_trust_via_helper, resolve_claude_checkout, uses_agent_config,
@@ -72,8 +71,7 @@ from app.services.providers.launch_contract import (
     supports_bedrock,
 )
 from app.services.providers.platform_env import PLATFORM_BEDROCK
-from app.utils.json_columns import same_value
-from app.utils.peer_process import process_is_confirmed_dead, read_proc_stat
+from app.utils.peer_process import read_proc_stat
 from app.utils.repo_utils import derive_repo_identity
 from app.services.team_communication_policy import team_communication_guidance
 from app.services.team_directors_service import assign_preset_creator
@@ -114,9 +112,7 @@ class TeamDeletionConflictError(ValueError):
 
 _UNSET = object()
 TEAM_WORK_SETTINGS_AUDIT_SOURCE = "agent_team_service.update_work_settings"
-_OPTION_FIELDS = {field.name for field in fields(SpawnCommandOptions)} - {
-    "omp_slot_id", "omp_plain_session_id", "unattended", "ask_permissions", "instructions",
-}
+_OPTION_FIELDS = {field.name for field in fields(SpawnCommandOptions)} - {"omp_slot_id", "omp_plain_session_id"}
 _PROVIDER_IDS = {provider.id for provider in get_providers()}
 _MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,255}$")
 _CONCRETE_MODEL_MARKERS = (".", "/", ":")
@@ -132,41 +128,6 @@ def _validate_ack_windows(initial, maximum):
     maximum = maximum if maximum is not None else settings.github_leader_ack_max_wait_seconds
     if maximum < initial:
         raise ValueError("leader_ack_max_wait_seconds must be at least the effective initial window")
-
-
-LAUNCH_OUTCOME_UNKNOWN = "launch_outcome_unknown"  # the block code of a launch that can have started a session
-
-# #3187: a harness that cannot resume, or cannot start, ends within a second. One look after the batch finds it.
-START_CHECK_SECONDS = 4.0
-SESSION_ENDED_AT_START = "session_ended_at_start"
-ENDED_RESUME = ("The session ended right after it started, so it did not resume. "
-                "To start fresh, set Launch mode to plain.")
-ENDED_NEW = "The session ended right after it started. Check the harness on this host, then launch again."
-
-
-@dataclass
-class _Start:
-    """What one spawn did, kept until the look after the batch."""
-
-    result: AgentTeamLaunchResultItem
-    row: AgentTeamLaunchItem
-    proc_start: str | None  # None when the first look could not read the process
-    gone: bool  # proved ended at the first look
-    mode: str
-    before: tuple[str, dict | None]  # the slot's launch mode and options before this launch
-    after: tuple[str, dict | None]  # and as this launch left them
-
-
-async def wait_for_start() -> None:
-    await asyncio.sleep(START_CHECK_SECONDS)
-
-
-def _process_ended(pid: int, proc_start: str | None) -> bool:
-    """True only on proof: the process is dead, or its number now has another one. Unreadable is not proof."""
-    if process_is_confirmed_dead(pid):
-        return True
-    current = read_proc_stat(pid)
-    return proc_start is not None and current is not None and current[1] != proc_start
 
 
 class AgentTeamService:
@@ -335,10 +296,13 @@ class AgentTeamService:
         leader_ack_max_wait_seconds: int | None | object = _UNSET,
         work_settings: TeamWorkSettings | None = None,
         actor: dict | None = None,
+        session_invalid: bool = False,
     ) -> AgentTeamPresetResponse:
         from app.services import factory_audit_service as _audit
         # #945: the route says how the operator-key write arrived; a direct caller records the plain operator.
         audit_actor = actor or _audit.derive_actor(actor_kind="operator")
+        # The session token was unusable: the event is unattributed and says so (a flag, never the token).
+        audit_snapshot = {"session_invalid": True} if session_invalid else None
         campaign_changes = {}
         if backlog_milestone is not _UNSET:
             campaign_changes["backlog_milestone"] = backlog_milestone
@@ -376,7 +340,7 @@ class AgentTeamService:
             await _audit.record_event(
                 db, event_kind="policy_change", source=TEAM_WORK_SETTINGS_AUDIT_SOURCE,
                 occurred_at=datetime.utcnow(), actor=audit_actor, team_preset_id=preset.id,
-                before_values=before, after_values=after,
+                before_values=before, after_values=after, context_snapshot=audit_snapshot,
                 action_outcome="applied", sanitized_reason="team work settings changed",
             )
         if parent_issue_url is not _UNSET:
@@ -409,6 +373,7 @@ class AgentTeamService:
                 team_preset_id=preset.id,
                 before_values=campaign_before,
                 after_values=campaign_after,
+                context_snapshot=audit_snapshot,
                 sanitized_reason="team campaign change",
                 action_outcome="applied",
                 correlation_id=f"policy:campaign:{preset.id}",
@@ -438,6 +403,7 @@ class AgentTeamService:
                 occurred_at=datetime.utcnow(),
                 actor=audit_actor,
                 team_preset_id=preset.id,
+                context_snapshot=audit_snapshot,
                 before_values={"autonomy_enabled": preset.autonomy_enabled},
                 after_values={"autonomy_enabled": autonomy_enabled},
                 sanitized_reason="team autonomy policy change",
@@ -610,7 +576,6 @@ class AgentTeamService:
             raise TeamDeletionConflictError(blockers)
 
     async def _delete_quiescent_preset(self, db: AsyncSession, preset: AgentTeamPreset) -> None:
-        from app.services.conversation.authority import cancel_for
         from app.services.operations_health_service import resolve_uncovered_notices
 
         preset_id = preset.id
@@ -634,8 +599,6 @@ class AgentTeamService:
         await db.execute(delete(AgentTeamSlot).where(AgentTeamSlot.preset_id == preset_id))
         await db.execute(delete(TeamDirector).where(TeamDirector.preset_id == preset_id))
         await resolve_uncovered_notices(db, preset_id)
-        if preset.supervisor_actor_id is not None:
-            await cancel_for(db, actor_id=preset.supervisor_actor_id, reason="team_lost", now=datetime.utcnow())
         await db.delete(preset)
         await db.commit()
 
@@ -1178,7 +1141,6 @@ class AgentTeamService:
         await db.flush()
 
         results: list[AgentTeamLaunchResultItem] = []
-        starts: list[_Start] = []
         for item in plan.items:
             slot = slot_by_id[item.slot_id]
             prompt_override = (request.slot_prompt_overrides or {}).get(slot.id)
@@ -1190,11 +1152,9 @@ class AgentTeamService:
                 item,
                 request.repo_path_override,
                 prompt_override,
-                starts=starts,
             )
             results.append(result_item)
 
-        await self._report_ended_starts(db, starts)
         failed = sum(1 for item in results if item.status == "failed")
         launch.status = "completed_with_errors" if failed else "completed"
         launch.completed_at = datetime.utcnow()
@@ -1221,7 +1181,6 @@ class AgentTeamService:
         plan_item: AgentTeamLaunchPlanItem,
         repo_path_override: str | None = None,
         prompt_override: str | None = None,
-        starts: list[_Start] | None = None,
     ) -> AgentTeamLaunchResultItem:
         if plan_item.action in {"reuse", "adopt"}:
             matching = plan_item.matching_session or {}
@@ -1311,8 +1270,6 @@ class AgentTeamService:
             return result
 
         prepared_trust: bool | None = None
-        spawned: dict[str, Any] = {}
-        proc_start, gone = None, False
         try:
             if prompt_override:
                 bootstrap_prompt = await self._bootstrap_prompt(
@@ -1334,8 +1291,6 @@ class AgentTeamService:
                 options = SpawnCommandOptions(**{**options.__dict__, "omp_plain_session_id": new_omp_session_id()})
             if uses_agent_config(slot.provider):
                 prepared_trust = await self._prepare_launch_workspace_trust(db, slot, options.directory)
-            # The launch row must outlive a rollback after the spawn, so that the running session stays on record.
-            await db.commit()
             spawned = spawn_session(
                 slot.provider,
                 options,
@@ -1349,12 +1304,6 @@ class AgentTeamService:
                 },
                 **({"workspace_trust_prepared": prepared_trust} if prepared_trust is not None else {}),
             )
-            # Which process this is, so that a later look can tell it from another with the same number.
-            if spawned.get("pane_pid") is not None:
-                proc_stat = read_proc_stat(spawned["pane_pid"])
-                proc_start = proc_stat[1] if proc_stat else None
-                gone = process_is_confirmed_dead(spawned["pane_pid"])
-            before = (slot.launch_mode, slot.launch_options)
             if slot.provider in {"claude-code", PROVIDER_OPENCODE_CLI} and options.session_id:
                 slot.launch_options = {**(slot.launch_options or {}), "session_id": options.session_id}
                 slot.launch_mode = "resume"
@@ -1402,17 +1351,6 @@ class AgentTeamService:
                 tmux_target=result.tmux_target,
             )
         except Exception as exc:
-            await recover_session(db, exc)
-            # tmux did not answer: the session can be running, and the caller must not give its folder away.
-            unknown = isinstance(exc, SpawnSessionError) and exc.outcome_uncertain
-            trust_changed = bool(prepared_trust or getattr(exc, "workspace_trust_changed", False))
-            error, messages = str(exc), ["Workspace trust prepared."] if trust_changed else []
-            if unknown:
-                error = f"{exc}. The session {exc.session_name or '(name unknown)'} can be running."
-                # The launch dialog shows the session name in place of the error. So the message says it too.
-                messages.append(f"{error} Check it before you launch again.")
-            elif trust_changed:
-                messages.append("Session spawn failed.")
             result = AgentTeamLaunchResultItem(
                 slot_id=slot.id,
                 slot_name=slot.display_name,
@@ -1420,51 +1358,16 @@ class AgentTeamService:
                 status="failed",
                 provider=slot.provider,
                 repo_path=repo_path_override or slot.repo_path,
-                # A session that was spawned before the error is running. Its target makes the caller keep the lease.
-                session_name=exc.session_name if unknown else spawned.get("session_name"),
-                tmux_target=spawned.get("tmux_target"),
-                pane_pid=spawned.get("pane_pid"),
-                block_code=(LAUNCH_OUTCOME_UNKNOWN if unknown else
-                            exc.code if isinstance(exc, AgentConfigError) else
+                block_code=(exc.code if isinstance(exc, AgentConfigError) else
                             exc.block_code if slot.provider == OMP_PROVIDER and isinstance(exc, ProviderLaunchError) else None),
-                error=error,
-                workspace_trust_changed=trust_changed,
-                message=" ".join(messages) or None,
+                error=str(exc),
+                workspace_trust_changed=bool(prepared_trust or getattr(exc, "workspace_trust_changed", False)),
+                message=("Workspace trust prepared. Session spawn failed."
+                         if prepared_trust or getattr(exc, "workspace_trust_changed", False) else None),
                 warnings=plan_item.warnings,
             )
-        row = self._record_launch_item(db, launch_id, result)
-        spawn_with_process = result.action == "spawn" and result.pane_pid is not None
-        if starts is not None and spawn_with_process and result.status != "failed":
-            starts.append(_Start(result, row, proc_start, gone, options.mode, before,
-                                 (slot.launch_mode, slot.launch_options)))
+        self._record_launch_item(db, launch_id, result)
         return result
-
-    async def _report_ended_starts(self, db: AsyncSession, starts: list[_Start]) -> None:
-        """Say which of the sessions of this batch have already ended (#3187)."""
-        if not starts:
-            return
-        await db.commit()  # no transaction stays open during the wait
-        await wait_for_start()
-        for start in starts:
-            if not (start.gone or _process_ended(start.result.pane_pid, start.proc_start)):
-                continue
-            resumed = start.mode == "resume"
-            reason = ENDED_RESUME if resumed else ENDED_NEW
-            for record in (start.result, start.row):
-                record.status, record.block_code, record.error = "failed", SESSION_ENDED_AT_START, reason
-                record.session_name = record.tmux_target = None
-                record.message = "Workspace trust prepared." if start.result.workspace_trust_changed else None
-            start.result.pane_pid = None
-            if not resumed and start.after[0] == "resume":
-                # There is no conversation to resume. A newer launch, or a user's edit of the slot, stands.
-                newer = exists(select(AgentTeamLaunchItem.id).where(
-                    AgentTeamLaunchItem.slot_id == start.row.slot_id, AgentTeamLaunchItem.id > start.row.id))
-                await db.execute(update(AgentTeamSlot).where(
-                    AgentTeamSlot.id == start.row.slot_id, AgentTeamSlot.launch_mode == start.after[0],
-                    same_value(AgentTeamSlot.launch_options, start.after[1]), ~newer,
-                ).values(launch_mode=start.before[0], launch_options=start.before[1])
-                    .execution_options(synchronize_session="fetch"))
-        await db.commit()
 
     async def _write_pane_binding(
         self,
@@ -1520,22 +1423,22 @@ class AgentTeamService:
         db: AsyncSession,
         launch_id: int,
         result: AgentTeamLaunchResultItem,
-    ) -> AgentTeamLaunchItem:
-        row = AgentTeamLaunchItem(
-            launch_id=launch_id,
-            slot_id=result.slot_id,
-            action=result.action,
-            status=result.status,
-            provider=result.provider,
-            repo_path=result.repo_path,
-            session_name=result.session_name,
-            tmux_target=result.tmux_target,
-            message=result.message,
-            block_code=result.block_code,
-            error=result.error,
+    ) -> None:
+        db.add(
+            AgentTeamLaunchItem(
+                launch_id=launch_id,
+                slot_id=result.slot_id,
+                action=result.action,
+                status=result.status,
+                provider=result.provider,
+                repo_path=result.repo_path,
+                session_name=result.session_name,
+                tmux_target=result.tmux_target,
+                message=result.message,
+                block_code=result.block_code,
+                error=result.error,
+            )
         )
-        db.add(row)
-        return row
 
     def _configured_model(self, options: dict[str, Any]) -> str | None:
         bedrock_model = (
@@ -2290,21 +2193,8 @@ class AgentTeamService:
             dispatch_pause_reason=preset.dispatch_pause_reason,
             dispatch_paused_by=preset.dispatch_paused_by,
             leader_slot_id=preset.leader_slot_id,
-            slots=await self._slot_responses(db, slots),
+            slots=[self._slot_response(slot) for slot in slots],
         )
-
-    async def _slot_responses(self, db: AsyncSession, slots: list[AgentTeamSlot]) -> list[AgentTeamSlotResponse]:
-        """Each slot, with the reason when its last start ended at once (#3187)."""
-        last_starts = select(func.max(AgentTeamLaunchItem.id)).where(
-            AgentTeamLaunchItem.slot_id.in_([slot.id for slot in slots]),
-            AgentTeamLaunchItem.action.in_(("spawn", "reuse", "adopt")),
-        ).group_by(AgentTeamLaunchItem.slot_id)
-        notices = dict((await db.execute(select(AgentTeamLaunchItem.slot_id, AgentTeamLaunchItem.error).where(
-            AgentTeamLaunchItem.id.in_(last_starts),
-            AgentTeamLaunchItem.block_code == SESSION_ENDED_AT_START,
-        ))).all())
-        return [self._slot_response(slot).model_copy(update={"last_start_notice": notices.get(slot.id)})
-                for slot in slots]
 
     def _slot_response(self, slot: AgentTeamSlot) -> AgentTeamSlotResponse:
         return AgentTeamSlotResponse(

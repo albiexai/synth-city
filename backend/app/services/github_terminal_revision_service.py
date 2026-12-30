@@ -11,7 +11,6 @@ from app.models.database import (
     AgentTeamSlot, FactoryAuditEvent, GithubAttemptScopeRevision, GithubMaintenanceEvent, GithubWorkItem, TeamGithubScope,
 )
 from app.services import factory_audit_service as audit
-from app.utils.json_columns import same_value
 
 TERMINAL_ITEMS = ("merged", "completed", "closed", "cancelled", "withdrawn")
 TERMINAL_REVISIONS = ("completed", "cancelled", "rejected", "exhausted", "expired", "superseded")
@@ -23,7 +22,7 @@ class TerminalRevisionContextChanged(ValueError):
 
 
 def _same(column, value):
-    return same_value(column, value)
+    return column.is_(None) if value is None else column == value
 
 
 def _digest(value):
@@ -42,15 +41,12 @@ def _outcome(item, revision):
     return "completed" if _current(item, revision) and revision.status in {"active", "submitted"} else "superseded"
 
 
-async def lock_terminal_transition(db, item, *also):
-    """Hold the item writer with the original attempt identity before terminal facts.
-
-    ``also`` names more fields that must still have the value that the caller read.
-    """
+async def lock_terminal_transition(db, item):
+    """Hold the item writer with the original attempt identity before terminal facts."""
     conditions = [GithubWorkItem.id == item.id]
     state = inspect(item)
     for name in ("scope_id", "created_at", "dispatch_status", "dispatch_nonce", "launch_id",
-                 "owner_slot_id", "active_scope_revision", "pr_number", "dispatch_head_ref", *also):
+                 "owner_slot_id", "active_scope_revision", "pr_number", "dispatch_head_ref"):
         history = state.attrs[name].history
         # An unloaded nullable field has no previous value in ORM history.
         # Its first local assignment may claim only a persisted NULL value.
@@ -60,11 +56,12 @@ async def lock_terminal_transition(db, item, *also):
             original = None
         else:
             original = getattr(item, name)
-        same = _same(getattr(GithubWorkItem, name), original)
-        if name == "created_at" and original is not None and original.microsecond == 0:
-            # An old SQLite row can store a whole second without a fraction. There, only the text matches.
-            same |= cast(GithubWorkItem.created_at, String) == original.isoformat(" ")
-        conditions.append(same)
+        if name == "created_at" and original is not None:
+            # SQLite accepts timestamps with or without explicit zero microseconds.
+            conditions.append(cast(GithubWorkItem.created_at, String).in_(
+                (original.isoformat(" "), original.isoformat(" ", timespec="microseconds"))))
+        else:
+            conditions.append(_same(getattr(GithubWorkItem, name), original))
     with db.no_autoflush:
         claim = await db.execute(update(GithubWorkItem).where(*conditions)
             .values(updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
@@ -346,12 +343,8 @@ async def record_revision_review(db, item, *, revision_number, dispatch_nonce, h
                                  reviewer_member_id, verdict, summary, evidence_url, actor=None,
                                  cause=None, corrections=None):
     from urllib.parse import urlsplit
-    import httpx
     from app.models.database import GithubRevisionReview
     from app.services.github_approval_service import GithubApprovalError, github_approval_service as approval
-    from app.services.github_app_auth_service import GithubAppAuthError
-    from app.services.github_client import GithubClientResponseError
-    from app.services.github_head_acceptance_service import evidence_refusal, review_link_prefix
     from app.services.github_review_causes import (
         attach_review_corrections, snapshot_review_causes, validate_review_cause_request,
     )
@@ -363,14 +356,7 @@ async def record_revision_review(db, item, *, revision_number, dispatch_nonce, h
     if (url.scheme != 'https' or url.netloc != 'github.com' or url.username or url.password
             or url.path != f'/{scope.repo_owner}/{scope.repo_name}/pull/{item.pr_number}'
             or not url.fragment.startswith('pullrequestreview-')):
-        # Only a caller who could record this verdict with a good link learns the form of the link.
-        try:
-            context, *_ = await _review_context(db, item, revision_number=revision_number,
-                dispatch_nonce=dispatch_nonce, head_sha=head_sha, reviewer_member_id=reviewer_member_id,
-                actor=actor, recording=True)
-        except (ValueError, httpx.HTTPError, GithubClientResponseError, GithubAppAuthError):
-            raise evidence_refusal() from None
-        raise evidence_refusal(review_link_prefix(scope, context['pr_number']))
+        raise GithubApprovalError('revision_review_evidence_invalid', status_code=400)
     context, revision, watch, _ = await _review_context(db, item, revision_number=revision_number,
         dispatch_nonce=dispatch_nonce, head_sha=head_sha, reviewer_member_id=reviewer_member_id, actor=actor,
         recording=True)
