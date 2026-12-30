@@ -12,11 +12,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, ValidationError, model_serializer
+from pydantic import BaseModel, ValidationError
 from pydantic_settings import DotEnvSettingsSource, EnvSettingsSource, SettingsError
 from pydantic_settings.sources.utils import parse_env_vars
 
-from app.config import BUILT_IN_SESSION_LIMITS, RETIRED_SETTINGS, SLACK_SETTINGS, Settings
+from app.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -32,11 +32,8 @@ SECRET_SETTINGS: frozenset[str] = frozenset({
     "github_app_token_refresh_margin_seconds",
     "github_recovery_only_attempt",
     "github_coordination_hold_paths",
-    "mail_capability_tokens_required",  # retired: it can hold anything
+    "mail_capability_tokens_required",
     "operator_token",
-    "signin_required",  # retired: it can hold anything
-    "slack_app_token",
-    "slack_bot_token",
     "test_instance_root",
     "test_instance_token",
 })
@@ -91,7 +88,6 @@ DISPLAYABLE_SETTINGS: frozenset[str] = frozenset({
     "mobile_session_idle_minutes",
     "mobile_session_max_hours",
     "github_recovery_nudge_cooldown_seconds",
-    "supervisor_permission_modes",
     "host",
     "port",
     "memory_diagnostics_enabled",
@@ -118,14 +114,6 @@ class SettingRow(BaseModel):
     restart_needed: bool
     pending_value: str | None = None  # a non-secret whose .env value differs from the value in force
     pending_change: bool = False  # a secret whose .env value differs; the value is never shown
-    no_longer_used: bool = False  # a retired setting that is still set; left out for every other setting
-
-    @model_serializer(mode="wrap")
-    def _leave_out_an_unused_note(self, handler):
-        row = handler(self)
-        if not self.no_longer_used:
-            del row["no_longer_used"]
-        return row
 
 
 class SettingsReport(BaseModel):
@@ -209,11 +197,6 @@ def _after_restart(
         return None, []
 
 
-def _in_force(name: str, value: Any) -> Any:
-    """An unset session limit is shown as the number that applies."""
-    return BUILT_IN_SESSION_LIMITS.get(name) if value is None else value
-
-
 def _render(value: Any) -> str | None:
     if value is None:
         return None
@@ -240,10 +223,7 @@ def _env_line(name: str, value: str | None) -> str:
 
 
 def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Path) -> SettingsReport:
-    """One row per setting: secrets first, then the rest, each in definition order. .env is read once.
-
-    A retired setting has a row only while it is set.
-    """
+    """One row per setting: secrets first, then the rest, each in definition order. .env is read once."""
     settings_cls = type(settings)
     classify(settings_cls)
     dotenv, state = read_dotenv(dotenv_path)
@@ -256,17 +236,13 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
             state = "invalid"
     elif state == "missing":  # no file: the next start uses the defaults and the environment
         after, invalid = _after_restart(settings_cls, {}, env)
-    exported_slack = {name.lower() for name in settings.exported_slack_names}
     rows: list[SettingRow] = []
     for name in settings_cls.model_fields:
-        retired = name in RETIRED_SETTINGS
-        if retired and getattr(settings, name) is None:
-            continue
         secret = name in SECRET_SETTINGS
-        current = _in_force(name, getattr(settings, name))
+        current = getattr(settings, name)
         candidates = env_source.names_for(name)
         env_name = candidates[0] if env_source.case_sensitive else candidates[0].upper()
-        if name in exported_slack or any(candidate in env_source.env_vars for candidate in candidates):
+        if any(candidate in env_source.env_vars for candidate in candidates):
             source = "environment"
         elif state == "unreadable":
             source = "unknown"
@@ -275,17 +251,12 @@ def settings_report(settings: Settings, env: Mapping[str, str], dotenv_path: Pat
         value = None if secret else _render(current)
         row = SettingRow(
             name=name, env_name=env_name, env_line=_env_line(env_name, value), secret=secret, value=value,
-            is_set=retired or current not in (None, "", [], {}), source=source, restart_needed=False,
-            no_longer_used=retired,
+            is_set=current not in (None, "", [], {}), source=source, restart_needed=False,
         )
-        # One exported Slack token keeps both off, at the next start too.
-        kept_off = bool(exported_slack) and name in SLACK_SETTINGS
         # An environment value wins over .env. With no usable prediction there is no restart claim.
-        if source != "environment" and after is not None and not retired and not kept_off:
-            predicted = _in_force(name, getattr(after, name))
-            # Setting the built-in number is a change: it then limits remembered sessions too.
-            newly_set = (getattr(after, name) is None) != (getattr(settings, name) is None)
-            if predicted != current or newly_set:
+        if source != "environment" and after is not None:
+            predicted = getattr(after, name)
+            if predicted != current:
                 row.restart_needed = True
                 if secret:
                     row.pending_change = True

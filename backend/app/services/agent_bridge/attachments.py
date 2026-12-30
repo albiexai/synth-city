@@ -1,7 +1,6 @@
 """Image attachment storage for Agent Bridge and Supervisor sessions."""
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import os
 import re
@@ -25,7 +24,7 @@ from app.models.schemas import (
     BridgeAttachmentResponse,
 )
 from app.services.agent_bridge.discovery import discover_agent_sessions
-from app.services.agent_mail_service import TMUX_ENTER_DELAY_SECONDS, MailWakeError
+from app.services.agent_mail_service import TMUX_ENTER_DELAY_SECONDS
 from app.utils.tmux_text import literal_send_commands
 
 _SAFE_SEGMENT_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -37,20 +36,6 @@ _PROMPT_TEMPLATES = {
     "unknown": "Please inspect this image: {path}",
 }
 _MAX_PROMPT_LENGTH = 4000
-IMAGE_HEAD_BYTES = 12  # what ``image_type`` needs
-
-
-def image_type(head: bytes) -> tuple[str, str] | None:
-    """The type and the file extension of an image by its first bytes, or None."""
-    if head.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png", "png"
-    if head.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg", "jpg"
-    if head.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif", "gif"
-    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
-        return "image/webp", "webp"
-    return None
 
 
 def _utcnow() -> datetime:
@@ -164,16 +149,14 @@ class AgentBridgeAttachmentService:
         request: BridgeAttachmentPasteRequest,
         send_target: str | None = None,
     ) -> BridgeAttachmentPasteResponse:
-        session = self._require_live_session(target)
+        self._require_live_session(target)
         prompt_text = await self.attachment_prompt(
             db, target=target, attachment_id=attachment_id, prefix=request.prefix, suffix=request.suffix,
         )
-        outcome = await asyncio.to_thread(
-            self._send_tmux_prompt, send_target or target, prompt_text, submit=request.submit,
-            provider=session.get("provider"))
+        self._send_tmux_prompt(send_target or target, prompt_text, submit=request.submit)
         return BridgeAttachmentPasteResponse(
             pasted=True,
-            submitted=request.submit and outcome is not False,
+            submitted=request.submit,
             target=target,
         )
 
@@ -266,9 +249,15 @@ class AgentBridgeAttachmentService:
             raise ValueError("Attachment file is empty")
         if len(content) > max_bytes:
             raise ValueError(f"Attachment exceeds maximum size of {max_bytes} bytes")
-        if (found := image_type(content[:IMAGE_HEAD_BYTES])) is None:
-            raise ValueError("Unsupported image type")
-        return found
+        if content.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png", "png"
+        if content.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg", "jpg"
+        if content.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif", "gif"
+        if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+            return "image/webp", "webp"
+        raise ValueError("Unsupported image type")
 
     def _storage_path(
         self,
@@ -322,24 +311,12 @@ class AgentBridgeAttachmentService:
             raise ValueError("Attachment prompt is too long")
         return text
 
-    def _send_tmux_prompt(
-        self, target: str, prompt_text: str, *, submit: bool, provider: str | None = None,
-    ) -> bool:
-        """Type the text. With ``submit``, press Enter only when the box was empty before and holds exactly it."""
-        from app.services import unsent_prompt_service as unsent
-
+    def _send_tmux_prompt(self, target: str, prompt_text: str, *, submit: bool) -> None:
         try:
-            before = unsent.read_pane(provider, target)[0] if submit else None
             for command in literal_send_commands(target, prompt_text):
                 subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
-            if before in ("empty", "unknown"):
-                waited = unsent.wait_for_text(provider, target, prompt_text, before, None,
-                                              fixed_wait=TMUX_ENTER_DELAY_SECONDS, sleep=time.sleep)
-                try:
-                    unsent.require_safe_enter(provider, target, prompt_text, before, None,
-                                              short_by=TMUX_ENTER_DELAY_SECONDS - waited, sleep=time.sleep)
-                except MailWakeError:
-                    return False
+            if submit:
+                time.sleep(TMUX_ENTER_DELAY_SECONDS)
                 subprocess.run(
                     ["tmux", "send-keys", "-t", target, "Enter"],
                     capture_output=True,
@@ -347,8 +324,6 @@ class AgentBridgeAttachmentService:
                     timeout=5,
                     check=True,
                 )
-                return True
-            return False
         except FileNotFoundError as exc:
             raise ValueError("tmux is not installed or not available") from exc
         except subprocess.CalledProcessError as exc:

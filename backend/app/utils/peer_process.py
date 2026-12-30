@@ -2,8 +2,8 @@
 
 Everything here reads Linux kernel interfaces (/proc/net/tcp, /proc/net/tcp6,
 /proc/<pid>/stat) and shells out to tmux. On a host without /proc, every
-function returns None or an empty mapping rather than raising. The controller
-still serves people there, but no agent can register.
+function returns None or an empty mapping rather than raising, so a deployment
+with mail_capability_tokens_required = False still serves requests.
 
 The caller MUST invoke resolve_peer_pane synchronously, inside the request
 handler. Once the response is sent the peer socket enters TIME_WAIT, its

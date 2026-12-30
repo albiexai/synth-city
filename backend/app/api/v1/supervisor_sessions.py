@@ -12,7 +12,7 @@ from uuid import uuid4
 from anyio import CancelScope, move_on_after
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,18 +29,23 @@ from app.models.schemas import (
 )
 from app.services import access_revocation, factory_audit_service as audit
 from app.services.agent_bridge.attachments import AttachmentNotFound, agent_bridge_attachment_service as attachments
-from app.services.agent_bridge.terminal_access import refusal_protocol, user_ticket_principal
+from app.services.agent_bridge.terminal_access import user_ticket_principal
 from app.services.bridge_terminal_tokens import (
-    LOCAL_REQUEST_REQUIRED, TERMINAL_PROTOCOL_PREFIX, SupervisorTerminalPurpose, TerminalTokenStore, TicketPrincipal,
-    refused_as_not_local, token_from_protocol_header,
+    TERMINAL_PROTOCOL_PREFIX, SupervisorTerminalPurpose, TerminalTokenStore, TicketPrincipal, token_from_protocol_header,
 )
 from app.services.cc_bridge.pty_relay import parse_control_message
 from app.services.principal import Principal
 from app.services.supervisor_sessions import pane_hub, service, writer
-from app.services.supervisor_sessions.charter import CHAT_REVISION
 from app.services.supervisor_sessions.pane_input import InputBatch, InputItem
 from app.services.supervisor_sessions.terminal_authority import supervisor_terminal_role, visible_roles
 from app.services.team_directors_service import serialize_policy_write
+
+
+def require_signin() -> None:
+    try:
+        service.require_signin()
+    except service.SupervisorSessionError as exc:
+        raise HTTPException(exc.status, detail=exc.code) from exc
 
 
 def _launch_refusal(exc: service.SupervisorSessionError) -> JSONResponse:
@@ -69,32 +74,16 @@ class SupervisorSessionView(BaseModel):
     provider: str
     model: str | None
     effort: str | None
-    permission_mode: service.PermissionMode
     state: str
     created_at: datetime
     started_at: datetime | None
     ended_at: datetime | None
     end_reason: str | None
-    # It was started with the current chat rules. Without them, chat needs a fresh start.
-    chat_ready: bool = Field(validation_alias=AliasChoices("chat_ready", "chat_revision"))
-
-    @field_validator("chat_ready", mode="before")
-    @classmethod
-    def _has_the_current_chat_rules(cls, value: bool | int | None) -> bool:
-        return value is True or value == CHAT_REVISION
-
-    @field_validator("permission_mode", mode="before")
-    @classmethod
-    def _an_old_session_asks(cls, value: str | None) -> str:
-        return value or service.OLD_SESSION_MODE
 
 
 class SupervisorSessionRead(SupervisorSessionView):
     # What the caller may do in the Supervisor's terminal: its owner types, watchers only watch.
     my_role: Literal["type", "watch"]
-    # Hints for the owner: a restart, or a resume, looks possible. The restart checks everything again.
-    can_restart: bool = False
-    can_resume: bool = False
 
 
 class SupervisorInputWait(BaseModel):
@@ -106,9 +95,8 @@ class SupervisorSessionDetail(SupervisorSessionRead):
     waiting_input: SupervisorInputWait | None = None
 
     @classmethod
-    def from_session(cls, session: SupervisorSession, access: dict | None = None) -> "SupervisorSessionDetail":
-        detail = cls.model_validate(
-            {**SupervisorSessionView.model_validate(session).model_dump(), **(access or {"my_role": "watch"})})
+    def from_session(cls, session: SupervisorSession, my_role: str = "watch") -> "SupervisorSessionDetail":
+        detail = cls.model_validate({**SupervisorSessionView.model_validate(session).model_dump(), "my_role": my_role})
         if session.state == "running" and session.waiting_input_reason and session.waiting_input_since:
             detail.waiting_input = SupervisorInputWait(reason=session.waiting_input_reason, since=session.waiting_input_since)
         return detail
@@ -134,26 +122,23 @@ async def launch(payload: service.SupervisorLaunch, request: Request, db: AsyncS
         return _launch_refusal(exc)
 
 
-async def _visible_sessions(request: Request, db: AsyncSession, query) -> list[tuple[SupervisorSession, dict]]:
-    """Own sessions, sessions the caller may watch, and every session for admins, each with what the caller may do."""
+async def _visible_sessions(request: Request, db: AsyncSession, query) -> list[tuple[SupervisorSession, str]]:
+    """Own sessions, sessions the caller may watch, and every session for admins, each with the caller's role."""
     try:
         principal = service.require_user(read_identity(request))
     except service.SupervisorSessionError as exc:
         raise HTTPException(exc.status, detail=exc.code) from exc
     sessions = list((await db.scalars(query)).all())
     roles = await visible_roles(db, principal.user_id, principal.role, sessions)
-    hints = await service.restart_hints(db, principal.user_id, sessions)
-    return [(session, {"my_role": roles[session.id], "can_restart": can_restart, "can_resume": can_resume})
-            for session in sessions if session.id in roles
-            for can_restart, can_resume in [hints.get(session.id, (False, False))]]
+    return [(session, roles[session.id]) for session in sessions if session.id in roles]
 
 
 @router.get("", response_model=list[SupervisorSessionRead])
 async def list_sessions(request: Request, db: AsyncSession = Depends(get_db)):
     visible = await _visible_sessions(request, db, select(SupervisorSession).order_by(SupervisorSession.id.desc()))
     return [
-        SupervisorSessionRead.model_validate({**SupervisorSessionView.model_validate(session).model_dump(), **access})
-        for session, access in visible
+        SupervisorSessionRead.model_validate({**SupervisorSessionView.model_validate(session).model_dump(), "my_role": role})
+        for session, role in visible
     ]
 
 
@@ -174,8 +159,8 @@ async def get_session(session_id: int, request: Request, db: AsyncSession = Depe
     visible = await _visible_sessions(request, db, select(SupervisorSession).where(SupervisorSession.id == session_id))
     if not visible:
         raise HTTPException(404, detail="supervisor_session_missing")
-    [(session, access)] = visible
-    return SupervisorSessionDetail.from_session(session, access)
+    [(session, role)] = visible
+    return SupervisorSessionDetail.from_session(session, role)
 
 
 @router.post("/{session_id}/stop", response_model=SupervisorSessionView)
@@ -203,6 +188,7 @@ async def restart(
 async def _attachment_session(
     db: AsyncSession, session_id: int, identity: ReadIdentity | None,
 ) -> tuple[SupervisorSession, TicketPrincipal]:
+    require_signin()
     if identity != "emergency_key" and (
         not isinstance(identity, Principal) or identity.credential not in {"session", "emergency_key"}
     ):
@@ -229,6 +215,7 @@ async def upload_attachment(
     template: str | None = Form(default=None), prompt: str | None = Form(default=None),
     db: AsyncSession = Depends(get_db),
 ):
+    require_signin()
     identity = route_principal(request)
     content = await file.read(settings.bridge_attachment_max_bytes + 1)
     # Serialize the quota decision and creation with other policy writes.
@@ -255,6 +242,7 @@ async def list_attachments(session_id: int, request: Request, db: AsyncSession =
 
 @router.delete("/{session_id}/attachments/{attachment_id}", response_model=BridgeAttachmentDeleteResponse)
 async def delete_attachment(session_id: int, attachment_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    require_signin()
     identity = route_principal(request)
     await db.commit()
     await serialize_policy_write(db)
@@ -277,6 +265,7 @@ async def terminal_ticket(
     session_id: int, request: Request, response: Response, purpose: Literal["watch", "type"] = "watch",
     db: AsyncSession = Depends(get_db),
 ):
+    require_signin()
     session = await db.get(SupervisorSession, session_id)
     identity = await _authenticate_read(request, allow_mail=False)
     if session is None or session.state != "running" or not session.pane_id or (
@@ -364,9 +353,15 @@ class _TerminalConnection:
     async def release(self, reason: writer.ReleaseReason) -> None:
         self.clear_writer()
         async with database.AsyncSessionLocal() as db:
-            # By connection identity: a disconnect can interrupt the acquisition after its commit.
-            await writer.release_ref(db, self.session.id, holder_ref=self.id, reason=reason, now=datetime.utcnow(),
-                                     actor=self.actor)
+            # Find by connection identity too if a disconnect interrupted acquisition after its commit.
+            reservation_id = await db.scalar(select(SupervisorWriterReservation.id).where(
+                SupervisorWriterReservation.supervisor_session_id == self.session.id,
+                SupervisorWriterReservation.holder_ref == self.id,
+                SupervisorWriterReservation.released_at.is_(None),
+            ))
+            if reservation_id is not None:
+                await writer.release(db, reservation_id, holder_ref=self.id, reason=reason,
+                                     now=datetime.utcnow(), actor=self.actor)
 
     async def check_access(self) -> bool:
         if self.ended.done():
@@ -391,23 +386,15 @@ class _TerminalConnection:
         if read_only:
             if self.reservation is not None:
                 await self.release("detach")
-        elif self.purpose == "type" and self.reservation is None:
-            async def attempt() -> writer.Acquired | None:
-                if not await self.check_access():
-                    return None
+        elif self.purpose == "type" and self.reservation is None and await self.check_access():
+            try:
                 async with database.AsyncSessionLocal() as db:
-                    return await writer.acquire(
+                    acquired = await writer.acquire(
                         db, session_id=self.session.id, holder_kind="emergency" if self.principal.emergency_key else "terminal",
                         holder_ref=self.id, user_id=self.principal.user_id, now=datetime.utcnow(), actor=self.actor,
                     )
-
-            try:
-                # Input that arrives during the wait stays in the socket and is applied afterwards.
-                acquired = await writer.wait_for_chat(attempt)
             except writer.WriterBusy as error:
                 self.offer({"type": "writer_busy", "holder": error.holder})
-                return
-            if acquired is None:
                 return
             self.reservation = acquired.reservation
             self.heartbeat_at = asyncio.get_running_loop().time() + writer.WRITER_HEARTBEAT_SECONDS
@@ -557,14 +544,11 @@ async def _paste_reservation(
     actor = audit.derive_actor(actor_kind="operator")
     holder_ref = uuid4().hex
     async with database.AsyncSessionLocal() as db:
-        async def attempt() -> writer.Acquired:
-            with CancelScope(shield=True):
-                return await writer.acquire(
-                    db, session_id=session_id, holder_kind="paste", holder_ref=holder_ref, user_id=principal.user_id,
-                    now=datetime.utcnow(), actor=actor,
-                )
-
-        acquired = await writer.wait_for_chat(attempt)
+        with CancelScope(shield=True):
+            acquired = await writer.acquire(
+                db, session_id=session_id, holder_kind="paste", holder_ref=holder_ref, user_id=principal.user_id,
+                now=datetime.utcnow(), actor=actor,
+            )
         try:
             _notify_displaced(acquired.displaced)
             yield acquired.reservation, None
@@ -618,20 +602,19 @@ async def paste_attachment(
 
 @router.websocket("/{session_id}/terminal")
 async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch"):
-    token = token_from_protocol_header(websocket.headers.get("sec-websocket-protocol", ""))
     origin = websocket.headers.get("origin", "")
     if origin and not _is_same_origin(origin, websocket):
-        await websocket.accept(subprotocol=refusal_protocol(token))
+        await websocket.accept()
         await _close_terminal(websocket, 4403, "invalid_origin")
         return
+    token = token_from_protocol_header(websocket.headers.get("sec-websocket-protocol", ""))
     async with database.AsyncSessionLocal() as db:
         session = await db.get(SupervisorSession, session_id)
         grant = _terminal_tickets.consume_grant(
             token, session.pane_id, _terminal_purposes[purpose], supervisor_session_id=session_id,
         ) if token and session is not None and session.pane_id and purpose in _terminal_purposes else None
         principal = grant.principal if grant is not None else None
-        not_local = refused_as_not_local(principal, websocket)
-        if not not_local and isinstance(principal, TicketPrincipal) and await access_revocation.still_allowed(
+        if isinstance(principal, TicketPrincipal) and await access_revocation.still_allowed(
             db, principal, supervisor_session_id=session_id, target=session.pane_id, pane_pid=session.pane_pid,
             pane_proc_start=session.pane_proc_start, interactive=purpose == "type", require_recorded_start=True,
         ):
@@ -641,12 +624,7 @@ async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch"
         else:
             connection = None
     if connection is None:
-        if not_local:
-            # A browser reads the reason only when the handshake returns its protocol.
-            await websocket.accept(subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
-            await _close_terminal(websocket, 4403, LOCAL_REQUEST_REQUIRED)
-            return
-        await websocket.accept(subprotocol=refusal_protocol(token))
+        await websocket.accept()
         await _close_terminal(websocket, access_revocation.AUTHORITY_ENDED, "access_ended")
         return
     await websocket.accept(subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")

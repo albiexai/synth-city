@@ -101,20 +101,8 @@ class ClaudeCodeProvider(AgentProvider):
                 )
             command += ["--effort", options.reasoning_effort]
 
-        if options.instructions:
-            command += ["--append-system-prompt", options.instructions]
-        if options.unattended is not None:
-            # Without the setting sources, no allow rule of the user or the repository can add to the list.
-            command += [
-                "--permission-mode", "dontAsk", "--allowedTools", *options.unattended.allowed_tools,
-                "--setting-sources", "", "--strict-mcp-config", "--mcp-config", options.unattended.mcp_config,
-                "--settings", options.unattended.settings,
-            ]
-        elif options.skip_permissions:
+        if options.skip_permissions:
             command.append("--dangerously-skip-permissions")
-        elif options.ask_permissions:
-            # The built-in default can be auto mode. Older versions do not know the alias `manual`.
-            command += ["--permission-mode", "default"]
         if options.prompt:
             command.append(options.prompt)
         return command

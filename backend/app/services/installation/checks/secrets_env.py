@@ -12,18 +12,13 @@ from pathlib import Path
 
 from dotenv.parser import parse_stream
 
-from app.config import SLACK_SETTINGS
-from app.services.installation.engine import CheckContext, Fix, Severity
+from app.services.installation.engine import CheckContext, Fix, Severity, State
 
 from . import DEDICATED, MachineCheck, Reading, read_command, resolve_tmux_socket
 from .multi_user import oauth_settings_present
 
-SECRET_VALUE_SETTINGS = (
-    "operator_token", "github_token", "github_oauth_client_secret", "slack_app_token", "slack_bot_token",
-)
-KNOWN_SECRET_NAMES = (
-    "OPERATOR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_OAUTH_CLIENT_SECRET", "SLACK_APP_TOKEN", "SLACK_BOT_TOKEN",
-)
+SECRET_VALUE_SETTINGS = ("operator_token", "github_token", "github_oauth_client_secret")
+KNOWN_SECRET_NAMES = ("OPERATOR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_OAUTH_CLIENT_SECRET")
 DOTENV = Path(".env")
 TMUX_SESSION_TIMEOUT_SECONDS = 20
 _VARIABLE = r"[A-Za-z_][A-Za-z0-9_]*"
@@ -115,13 +110,9 @@ def _credential_reading(
     if len(safe) < len(variables):
         evidence["additional_variables"] = "withheld"
     if environment == "controller":
-        text = "Remove the listed variables from the controller environment, then rotate the affected credentials."
-        if any(variable.lower() in SLACK_SETTINGS for variable in variables):
-            evidence["slack"] = "off"
-            text += (" Slack is off while one of its tokens is exported. Keep both tokens only in backend/.env,"
-                     " and restart the controller.")
         return Reading(
-            "fail", "Credential detected in the controller environment", evidence, Fix(kind="info", text=text),
+            "fail", "Credential detected in the controller environment", evidence,
+            Fix(kind="info", text="Remove the listed variables from the controller environment, then rotate the affected credentials."),
             subject=None if _contains_secret("controller", sensitive) else "controller",
         )
 
@@ -144,26 +135,9 @@ def _credential_reading(
     return Reading("fail", "Credential detected in a tmux environment", evidence, fix, subject)
 
 
-def _half_set_slack(ctx: CheckContext) -> list[Reading]:
-    present = [name.upper() for name in SLACK_SETTINGS if getattr(ctx.settings, name).strip()]
-    if len(present) != 1:
-        return []
-    [missing] = {name.upper() for name in SLACK_SETTINGS} - set(present)
-    return [Reading(
-        "warn", "Slack is off: only one of its two tokens is set", {"missing": missing},
-        Fix(kind="info", text=f"Set {missing} in backend/.env, or remove {present[0]} from it. Then restart the controller."),
-        "slack",
-    )]
-
-
-async def _credentials(ctx: CheckContext) -> list[Reading]:
+async def _credentials(ctx: CheckContext) -> Reading | list[Reading]:
     if ctx.settings.test_instance:
         return []
-    exposures = await _exposures(ctx)
-    return [*([exposures] if isinstance(exposures, Reading) else exposures), *_half_set_slack(ctx)]
-
-
-async def _exposures(ctx: CheckContext) -> Reading | list[Reading]:
     if any(error.partition(":")[0] in _ENV_LAYOUT_FIELDS for error in ctx.layout.errors):
         return Reading("unknown", "Credential matching needs valid layout information")
     configured = tuple(getattr(ctx.settings, name) for name in SECRET_VALUE_SETTINGS)
@@ -178,9 +152,6 @@ async def _exposures(ctx: CheckContext) -> Reading | list[Reading]:
         for _, name in matches:
             hits.setdefault(environment, set()).add(name)
             sensitive_values.add(variables[name])
-    # config.py took these out of the environment at the start.
-    if ctx.settings.exported_slack_names:
-        hits.setdefault("controller", set()).update(ctx.settings.exported_slack_names)
     if hits:
         sensitive = tuple(sensitive_values)
         if command and any(_contains_secret(part, sensitive) for part in (*ctx.layout.layout.tmux_command, *command)):
@@ -192,17 +163,7 @@ async def _exposures(ctx: CheckContext) -> Reading | list[Reading]:
     return Reading("pass", "No configured credentials were found in the controller or tmux environments")
 
 
-def _settings_file_absent() -> bool:
-    try:
-        os.lstat(DOTENV)
-    except FileNotFoundError:
-        return True
-    return False
-
-
 def _inspect_operator_file(ctx: CheckContext) -> Reading:
-    if _settings_file_absent():
-        return Reading("pass", "There is no backend settings file, and so no emergency key in it")
     if not ctx.dotenv_readable:
         return Reading("unknown", "The backend settings file could not be read")
     fd = os.open(DOTENV, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -216,8 +177,7 @@ def _inspect_operator_file(ctx: CheckContext) -> Reading:
                 if binding.error:
                     return Reading("unknown", "The backend settings file could not be parsed")
                 if (binding.key or "").upper() == "OPERATOR_TOKEN":
-                    # The file still holds a key that a later empty line follows.
-                    present = present or bool(binding.value)
+                    present = bool(binding.value)
     finally:
         os.close(fd)
 
@@ -225,7 +185,8 @@ def _inspect_operator_file(ctx: CheckContext) -> Reading:
     mode = stat.S_IMODE(info.st_mode)
     evidence = {"owner_uid": str(info.st_uid), "mode": oct(mode), "key_present": str(present).lower()}
     if not present:
-        return Reading("pass", "The backend settings file has no emergency key", evidence)
+        state = "fail" if ctx.layout.layout.mode == "dedicated" else "warn"
+        return Reading(state, "The backend settings file has no operator key", evidence)
     if info.st_uid != owner or mode != 0o600:
         return Reading(
             "fail", "Backend settings file ownership or mode is unsafe", evidence,
@@ -251,13 +212,18 @@ class _OperatorKeyCheck(MachineCheck):
 async def _operator_key_present(ctx: CheckContext) -> Reading:
     if ctx.settings.operator_token.strip():
         return Reading("pass", "An operator key is configured")
-    return Reading("pass", "No emergency key. Local sign-in is the way back in.")
+    state: State = "fail" if _OPERATOR_KEY_CHECK.severity(ctx) == "required" else "warn"
+    return Reading(state, "No operator key is configured")
+
+
+_OPERATOR_KEY_CHECK = _OperatorKeyCheck(
+    "users.operator_key_present", _operator_key_present, frozenset({"mode"}), required_modes=DEDICATED,
+)
 
 
 CHECKS = (
     MachineCheck("secrets.operator_key_file", _operator_key_file, frozenset({"mode", "controller_user"}),
                  required_modes=DEDICATED),
     MachineCheck("secrets.env_credentials", _credentials),
-    _OperatorKeyCheck("users.operator_key_present", _operator_key_present, frozenset({"mode"}),
-                      required_modes=DEDICATED),
+    _OPERATOR_KEY_CHECK,
 )

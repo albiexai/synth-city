@@ -3,8 +3,7 @@
 In Dedicated mode the harnesses run as the agent user, so the checks read that user's home through the scope-home
 context (``set_scope_home``). Providers whose paths do not follow it are unknown rather than reading the controller's
 own home. A sub-result that would run a harness binary as the controller is unknown too, and so is one whose evidence
-file exists but cannot be read: denied access proves neither a login nor a missing installation. The one exception is
-a login verdict that needs no content, only that the file exists (``PRESENCE_ONLY_LOGINS``).
+file exists but cannot be read: denied access proves neither a login nor a missing installation.
 """
 from __future__ import annotations
 
@@ -29,10 +28,6 @@ from . import DATABASE_UNAVAILABLE, RECOMMENDED, MachineCheck, Reading, effectiv
 AGENT_HOME_PROVIDERS = frozenset({"claude-code", "codex-cli", "copilot-cli", "opencode-cli", "muse-cli",
                                   "antigravity-cli"})
 FILE_AGENT_MAIL_PROVIDERS = frozenset({"claude-code", "muse-cli", "antigravity-cli"})  # readiness from files only
-# #2880: the login verdict of these harnesses is only that the file exists, which search permission on its folders
-# answers. The harness keeps the file for its owner alone (0600), so to ask for read access too would leave the check
-# unknown on a Dedicated installation. It stays the rule for every check that reads content.
-PRESENCE_ONLY_LOGINS = frozenset({"claude-code", "codex-cli"})
 NOT_IN_SCOPE_CONTEXT = "agent home not readable through the scope context"
 SCOPE_CONTEXT_FIX = Fix(kind="info", text="Reading this harness in the agent user's home is tracked in "
                                           "https://github.com/albiexai/synth-city/issues/2101")
@@ -56,8 +51,7 @@ def _agent_home(ctx: CheckContext) -> Path:
         home = Path(pwd.getpwnam(agent).pw_dir)
     except KeyError:
         raise AgentHomeUnavailable("agent user not found") from None
-    # Traverse only (#2613): the checks open known files and never list the home.
-    if not os.access(home, os.X_OK):
+    if not os.access(home, os.R_OK | os.X_OK):
         raise AgentHomeUnavailable("agent home not readable")
     return home
 
@@ -75,9 +69,9 @@ def _in_home(home: Path | None, read):
         _scope_home.reset(token)
 
 
-def _unreadable(paths: list[Path], *, content: bool) -> str | None:
-    """The name of the first evidence file whose folder cannot be searched or, when the verdict reads its ``content``,
-    that exists but cannot be read. A missing file is not unreadable: it is evidence."""
+def _unreadable(paths: list[Path]) -> str | None:
+    """The name of the first evidence file that exists but cannot be read, or whose folder cannot be searched. A
+    missing file is not unreadable: it is evidence."""
     for path in paths:
         try:
             os.stat(path)
@@ -85,7 +79,7 @@ def _unreadable(paths: list[Path], *, content: bool) -> str | None:
             continue
         except OSError:
             return path.name
-        if content and not os.access(path, os.R_OK):
+        if not os.access(path, os.R_OK):
             return path.name
     return None
 
@@ -111,9 +105,7 @@ def _evidence_files(provider: str, check: str) -> list[Path]:
 
 
 async def _unreadable_evidence(home: Path | None, provider: str, check: str) -> Reading | None:
-    content = not (check == "login" and provider in PRESENCE_ONLY_LOGINS)
-    name = await asyncio.to_thread(
-        _in_home, home, lambda: _unreadable(_evidence_files(provider, check), content=content))
+    name = await asyncio.to_thread(_in_home, home, lambda: _unreadable(_evidence_files(provider, check)))
     if name is None:
         return None
     return Reading("unknown", "The harness's evidence in this home cannot be read",

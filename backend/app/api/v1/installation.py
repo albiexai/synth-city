@@ -73,7 +73,8 @@ async def read_connect_phone(response: Response, db: AsyncSession = Depends(get_
     """#2129: the text and the QR code that add this factory to the Android app. Nothing when a condition fails.
 
     No Director-key dependency: the route returns no file content, and the browser sends the key only on some reads.
-    The admin read class (read_authority.py) lets only an admin in.
+    With sign-in on, the admin read class (read_authority.py) lets only an admin in. With sign-in off, the answer is
+    always {available: false}.
     """
     response.headers["Cache-Control"] = "no-store"
     payload = await connect_phone.connect_phone_payload(db)

@@ -4,27 +4,20 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
-import json
 import re
-import shlex
-import subprocess
-import sys
-from typing import Any, Literal, Protocol, get_args
+from typing import Any, Literal, Protocol
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction
 
 from app import database
-from app.config import listed_permission_modes, settings
 from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryUser, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope
 from app.services import access_revocation
-from app.services.agent_mail_install_service import (
-    MCP_SERVER_NAME, claude_launch_config, codex_mail_launch, ensure_supervisor_mail, shim_path,
-)
+from app.services.agent_mail_install_service import ensure_supervisor_mail
 from app.services import agent_team_supervisor_service as binding
 from app.services import factory_audit_service as audit
 from app.services.agent_bridge import spawn
@@ -35,19 +28,17 @@ from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.factory_supervisor import sync_factory_supervisor
 from app.services.github_workspace_service import GithubWorkspaceError, github_workspace_service
 from app.services.principal import Principal
-from app.services.providers.base import SpawnCommandOptions, UnattendedLaunch
-from app.services.providers.launch_contract import PROVIDER_REASONING_EFFORTS
+from app.services.providers.base import SpawnCommandOptions
 from app.services.providers.platform_env import build_platform_env
 from app.services.supervisor_ownership import is_active_team_director
 from app.services.supervisor_sessions import writer
 from app.services.team_directors_service import serialize_policy_write
+from app.services.user_sessions import signin_enabled
 from app.utils.path_utils import resolve_scope_user
 from app.utils.peer_process import read_proc_stat
 
-from .charter import CHAT_REVISION, charter
-from .private_folders import claude_project_folder
-from .store import ENDED_WITHOUT_STOP, active_for_actor, ended_without_stop
-from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX, supervisor_tmux_command, supervisor_tmux_problem
+from .store import active_for_actor
+from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX
 
 logger = logging.getLogger(__name__)
 _PENDING_REMOVALS = "supervisor_sessions.pending_removals"
@@ -57,42 +48,14 @@ _LOGGABLE_CODES = frozenset({
     "agent_config_busy", "agent_config_refused", "supervisor_checkout_failed", "supervisor_checkout_mismatch",
 })
 
-PermissionMode = Literal["unattended", "ask", "full_access"]
-OLD_SESSION_MODE: PermissionMode = "ask"  # a session from before v4.7 has no recorded mode
-_UNKNOWN_CHOICE = "unknown"
-# The factory's API in a Supervisor's own terminal. The charter names it, and the unattended mode allows only this form.
-SUPERVISOR_API_COMMAND = f"{sys.executable} {Path(shim_path()).with_name('supervisor_api.py')}"
-# All that Claude Code may use in the unattended mode; it refuses the rest without a question. This is not a sandbox:
-# an allowed git or gh command can start other programs. Add a rule only for a step that failed in a live trial.
-CLAUDE_UNATTENDED_TOOLS = (
-    f"mcp__{MCP_SERVER_NAME}",
-    "Read", "Glob", "Grep", "Edit(./**)", "Write(./**)",
-    "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)", "Bash(git fetch *)",
-    "Bash(git switch *)", "Bash(git add *)", "Bash(git commit *)", "Bash(git push *)", "Bash(git tag *)",
-    "Bash(gh issue *)", "Bash(gh pr *)", "Bash(gh run *)", "Bash(gh release *)",
-    f"Bash({SUPERVISOR_API_COMMAND} *)",
-)
-
 
 class SupervisorLaunch(BaseModel):
     preset_id: int = Field(gt=0, le=2**31 - 1, strict=True)
     scope_id: int = Field(gt=0, le=2**31 - 1, strict=True)
     provider: Literal["claude-code", "codex-cli"]
     model: str | None = Field(default=None, min_length=1, max_length=200)
-    effort: str | None = None
-    permission_mode: str | None = None  # None is the factory default
+    effort: str | None = Field(default=None, min_length=1, max_length=40)
     confirm_external_stopped: bool = False
-
-    @model_validator(mode="before")
-    @classmethod
-    def _drop_unknown_choices(cls, data: Any) -> Any:
-        """Replace an unknown mode or effort with a marker. The launch refuses it, and no answer can repeat the input."""
-        if not isinstance(data, dict):
-            return data
-        known = {"permission_mode": get_args(PermissionMode),
-                 "effort": PROVIDER_REASONING_EFFORTS["claude-code"] + PROVIDER_REASONING_EFFORTS["codex-cli"]}
-        return data | {name: _UNKNOWN_CHOICE for name, values in known.items()
-                       if data.get(name) is not None and data[name] not in values}
 
 
 class SupervisorModelOption(BaseModel):
@@ -105,8 +68,6 @@ class SupervisorLaunchOptions(BaseModel):
     default_model: str | None
     default_effort: str | None
     team_models: list[SupervisorModelOption]
-    permission_modes: list[str]
-    efforts: list[str]
 
 
 class SupervisorRestart(BaseModel):
@@ -125,6 +86,11 @@ class SupervisorSessionError(ValueError):
 class Spawner(Protocol):
     def spawn_session(self, provider_id: str, options: SpawnCommandOptions, **kwargs: Any) -> dict: ...
     def kill_session(self, session_name: str, *, supervisor: bool) -> dict: ...
+
+
+def require_signin() -> None:
+    if not signin_enabled():
+        raise SupervisorSessionError("supervisor_sessions_require_signin")
 
 
 def require_user(principal: Principal | None) -> Principal:
@@ -162,26 +128,21 @@ async def _authorized_scope(db: AsyncSession, principal: Principal, request: Sup
     return scope
 
 
-def _still_bound(team: AgentTeamPreset, actor: MailExternalActor | None, user_id: int) -> bool:
-    """True while the team is tied to this Supervisor of the user. A restart needs it."""
-    return (actor is not None and actor.owner_user_id == user_id and actor.revoked_at is None
-            and team.supervisor_actor_id == actor.id and team.supervisor_binding_source == "team")
-
-
 async def _reserve(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, recording_actor: dict,
-    *, replacement_actor_id: int | None, resume_id: str | None, resume_revision: int | None, proven: set[tuple],
+    *, replacement_actor_id: int | None, resume_id: str | None,
 ) -> tuple[SupervisorSession, TeamGithubScope, str, int | None]:
     await serialize_policy_write(db)
     scope = await _authorized_scope(db, principal, request)
-    mode = await _check_launch_choices(db, request)
+    await _check_launch_model(db, request.preset_id, request.provider, request.model)
     team = await db.get(AgentTeamPreset, request.preset_id, populate_existing=True)
     if replacement_actor_id is None:
         actor = await _owned_actor(db, principal.user_id, request.preset_id)
     else:
         actor = await db.get(MailExternalActor, replacement_actor_id, populate_existing=True)
-        if not _still_bound(team, actor, principal.user_id):  # the session that this one replaces has ended
-            raise SupervisorSessionError("supervisor_restart_unbound")
+        if (actor is None or actor.owner_user_id != principal.user_id or actor.revoked_at is not None
+                or team.supervisor_actor_id != actor.id or team.supervisor_binding_source != "team"):
+            raise SupervisorSessionError("supervisor_launch_context_changed")
     if team.supervisor_binding_source == "team" and team.supervisor_actor_id != actor.id:
         raise SupervisorSessionError("team_has_other_supervisor")
     if (team.supervisor_actor_id == actor.id and team.supervisor_checkin_via == "token"
@@ -192,15 +153,10 @@ async def _reserve(
             raise SupervisorSessionError("external_supervisor_recent")
     if await active_for_actor(db, actor.id) is not None:
         raise SupervisorSessionError("supervisor_session_active")
-    if any(_end_evidence(old) not in proven for old in await ended_without_stop(db, actor_id=actor.id)):
-        raise SupervisorSessionError("supervisor_end_unproven")
 
     record = SupervisorSession(
         actor_id=actor.id, owner_user_id=principal.user_id, preset_id=request.preset_id,
         scope_id=request.scope_id, provider=request.provider, model=request.model, effort=request.effort,
-        permission_mode=mode,
-        # A resumed conversation keeps the rules it was started with, so it also keeps their number, or none.
-        chat_revision=CHAT_REVISION if resume_id is None else resume_revision,
     )
     db.add(record)
     try:
@@ -308,25 +264,10 @@ def _require_compatible_model(model: str | None, incompatible: set[str]) -> None
         raise SupervisorSessionError("supervisor_model_incompatible")
 
 
-def _allowed_mode(requested: str | None) -> str:
-    """The mode a launch gets. The setting decides which ones are allowed."""
-    if requested is not None and requested not in get_args(PermissionMode):
-        raise SupervisorSessionError("supervisor_permission_mode_unknown", 422)
-    allowed = listed_permission_modes(settings.supervisor_permission_modes)
-    mode = requested or allowed[0]
-    if mode not in allowed:
-        raise SupervisorSessionError("supervisor_permission_mode_not_allowed")
-    return mode
-
-
-async def _check_launch_choices(db: AsyncSession, request: SupervisorLaunch) -> str:
-    """Refuse a model, an effort or a mode that this launch cannot have. Returns the mode."""
-    configured, _, incompatible = await _team_launch_options(db, request.preset_id, request.provider)
-    _require_compatible_model(request.model, incompatible)
-    effort = request.effort or configured.get("reasoning_effort")
-    if effort and effort not in PROVIDER_REASONING_EFFORTS[request.provider]:
-        raise SupervisorSessionError("supervisor_effort_unknown", 422)
-    return _allowed_mode(request.permission_mode)
+async def _check_launch_model(db: AsyncSession, preset_id: int, provider: str, model: str | None) -> None:
+    if model is not None:
+        _, _, incompatible = await _team_launch_options(db, preset_id, provider)
+        _require_compatible_model(model, incompatible)
 
 
 async def launch_options(
@@ -340,45 +281,7 @@ async def launch_options(
         default_model=_configured_model(configured),
         default_effort=effort if isinstance(effort, str) and effort else None,
         team_models=models,
-        permission_modes=listed_permission_modes(settings.supervisor_permission_modes),
-        efforts=list(PROVIDER_REASONING_EFFORTS[provider]),
     )
-
-
-def _codex_mail_proof(checkout: str, action: str) -> tuple[str, ...]:
-    script = str(Path(shim_path()).with_name("codex_mail_check.py"))
-    return (sys.executable, "-I", script, checkout, MCP_SERVER_NAME, json.dumps(codex_mail_launch()[1]), action)
-
-
-def _mode_options(provider: str, mode: str | None, directory: str) -> dict[str, Any]:
-    """The launch options of a recorded permission mode. A session without one, from before v4.7, asks."""
-    if mode == "full_access":
-        return {"skip_permissions" if provider == "claude-code" else "dangerously_bypass_approvals_and_sandbox": True}
-    if mode != "unattended":
-        return {"ask_permissions": True}
-    if provider != "claude-code":
-        proof = _codex_mail_proof(directory, "start")
-        return {"unattended": UnattendedLaunch(codex_mail=codex_mail_launch()[0], codex_proof=proof)}
-    mcp_config, hooks = claude_launch_config()
-    return {"unattended": UnattendedLaunch(CLAUDE_UNATTENDED_TOOLS, mcp_config, hooks)}
-
-
-def _prove_codex_mail(checkout: str) -> None:
-    """Refuse the launch unless Codex will start the factory's own Mail server, whose tools the launch approves."""
-    options, expected = codex_mail_launch()
-    # The launcher adds the last option itself.
-    options += ("--config", f"mcp_servers.{MCP_SERVER_NAME}.env_vars={json.dumps(expected['transport']['env_vars'])}")
-    command = shlex.join([*_codex_mail_proof(checkout, "check"), "codex", *options])
-    # Runs with the user and home of the launch. The new pane can have another PATH, so it checks again.
-    try:
-        result = subprocess.run(
-            [*supervisor_tmux_command(), "start-server", ";", "run-shell", command.replace("#", "##")],
-            capture_output=True, timeout=45, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        result = None
-    if result is None or result.returncode != 10:  # codex_mail_check.PROVEN
-        raise SupervisorSessionError("supervisor_mail_server_unproven")
 
 
 async def _launch_options(db: AsyncSession, record: SupervisorSession, directory: str) -> SpawnCommandOptions:
@@ -392,8 +295,6 @@ async def _launch_options(db: AsyncSession, record: SupervisorSession, directory
         aws_region=configured.get("aws_region"),
         aws_profile=configured.get("aws_profile"),
         bedrock_model=configured.get("bedrock_model") if not record.model and not configured.get("model") else None,
-        instructions=charter(record.provider, record.permission_mode, SUPERVISOR_API_COMMAND),
-        **_mode_options(record.provider, record.permission_mode, directory),
     )
 
 
@@ -415,8 +316,7 @@ async def _audit_launch(db: AsyncSession, record: SupervisorSession, actor: dict
         occurred_at=datetime.now(timezone.utc), actor=actor, team_preset_id=record.preset_id,
         scope_id=record.scope_id, action_outcome=outcome, sanitized_reason=record.end_reason,
         after_values={"supervisor_actor_id": record.actor_id, "provider": record.provider,
-                      "slot_model": record.model, "supervisor_status": record.state,
-                      "permission_mode": record.permission_mode},
+                      "slot_model": record.model, "supervisor_status": record.state},
     )
 
 
@@ -473,16 +373,14 @@ def _loggable_code(exc: Exception) -> str:
 
 async def launch(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, *, spawner: Spawner = spawn,
-    probe: PaneProbe = PaneProbe(), replacement_actor_id: int | None = None, resume_id: str | None = None,
-    resume_checkout: str | None = None, resume_revision: int | None = None,
+    replacement_actor_id: int | None = None, resume_id: str | None = None, resume_checkout: str | None = None,
 ) -> SupervisorSession:
+    require_signin()
     require_user(principal)
     actor = audit.derive_actor(actor_kind="operator")
     try:
-        proven = await _proven_ends(db, principal.user_id, probe)
         record, scope, display_name, version = await _reserve(
             db, principal, request, actor, replacement_actor_id=replacement_actor_id, resume_id=resume_id,
-            resume_revision=resume_revision, proven=proven,
         )
     except Exception:
         await db.rollback()
@@ -490,11 +388,8 @@ async def launch(
 
     session_id, name = record.id, record.tmux_session
     spawned = None
-    step = "terminal"
+    step = "checkout"
     try:
-        if (problem := await asyncio.to_thread(supervisor_tmux_problem)) is not None:
-            raise SupervisorSessionError(problem)
-        step = "checkout"
         scope_identity = _scope_identity(scope)
         checkout = await github_workspace_service.prepare_supervisor_checkout(
             scope, record.actor_id, actor_display_name=display_name,
@@ -507,11 +402,8 @@ async def launch(
             trust_prepared = await asyncio.to_thread(
                 prepare_workspace_trust_via_helper, record.provider, str(checkout),
             )
-        await github_workspace_service.prepare_supervisor_git_trust(scope, checkout)
         step = "mail"
         await ensure_supervisor_mail(record.provider)
-        if (record.provider, record.permission_mode) == ("codex-cli", "unattended"):
-            await asyncio.to_thread(_prove_codex_mail, str(checkout))
         step = "recheck"
         # Recheck launch authority after the provider and checkout are prepared.
         await serialize_policy_write(db)
@@ -566,7 +458,8 @@ async def launch(
 class HarnessRecords:
     def claude_session_exists(self, checkout: str, session_id: str) -> bool:
         projects = (resolve_scope_user(None).home / ".claude" / "projects").resolve()
-        record = projects / claude_project_folder(Path(checkout).resolve()) / f"{session_id}.jsonl"
+        key = re.sub(r"[^A-Za-z0-9-]", "-", str(Path(checkout).resolve()))
+        record = projects / key / f"{session_id}.jsonl"
         return record.resolve() == record and record.is_file()
 
 
@@ -594,59 +487,6 @@ def _proved_pane(record: SupervisorSession, probe: PaneProbe) -> bool:
         return pane_matches(record, probe, probe.panes(), probe.boot_id())
     except OSError:
         return False
-
-
-def _observe(probe: PaneProbe) -> tuple[str, dict[str, list[tuple[str, int]]] | None] | None:
-    """The boot id and the panes. The panes are None when tmux cannot answer, the whole when the boot id is unknown."""
-    try:
-        boot = probe.boot_id()
-    except OSError:
-        return None
-    try:
-        return boot, probe.panes()
-    except OSError:
-        return boot, None
-
-
-def _has_ended(record: SupervisorSession, probe: PaneProbe, observed: tuple | None) -> bool:
-    if record.ended_at is None or observed is None:
-        return False
-    boot, panes = observed
-    if record.boot_id and record.boot_id != boot:
-        return True
-    if panes is None or session_name(record) in panes:
-        return False
-    if record.pane_pid is None:  # the launch never got a pane
-        return True
-    try:
-        return bool(record.pane_proc_start) and not probe.process_matches(record.pane_pid, record.pane_proc_start)
-    except OSError:
-        return False
-
-
-def prove_ended(record: SupervisorSession, *, probe: PaneProbe) -> bool:
-    """True when the recorded process cannot be running. Reads only; signals nothing."""
-    return _has_ended(record, probe, _observe(probe))
-
-
-def _end_evidence(record: SupervisorSession) -> tuple:
-    """What a proof was made for. A session that changes afterwards needs a new proof."""
-    return record.id, record.state, record.ended_at, record.boot_id, record.pane_pid, record.pane_proc_start
-
-
-async def _proven_ends(db: AsyncSession, user_id: int, probe: PaneProbe) -> set[tuple]:
-    """The user's sessions that ended without a stop and whose process is gone. One reading serves all of them."""
-    records = await ended_without_stop(db, owner_user_id=user_id)
-    # No transaction stays open while tmux answers, and the policy lock is taken afterwards.
-    await db.commit()
-    if not records:
-        return set()
-
-    def prove() -> set[tuple]:
-        observed = _observe(probe)
-        return {_end_evidence(record) for record in records if _has_ended(record, probe, observed)}
-
-    return await asyncio.to_thread(prove)
 
 
 async def _owned_session(
@@ -737,6 +577,7 @@ async def stop(
     db: AsyncSession, principal: Principal, session_id: int, *,
     probe: PaneProbe = PaneProbe(), spawner: Spawner = spawn,
 ) -> SupervisorSession:
+    require_signin()
     record = await _owned_session(db, principal, session_id, allow_emergency=True)
     reason = "break_glass" if principal.credential == "emergency_key" else "owner_stop"
     actor = audit.derive_actor(actor_kind="operator", via=principal.via)
@@ -746,11 +587,10 @@ async def stop(
 def _verified_resume(record: SupervisorSession, records: HarnessRecords) -> str:
     session_id = record.harness_session_id
     try:
-        # The launch compares the checkout, so without a recorded one no resume can follow.
-        if session_id and record.checkout_path and str(UUID(session_id)) == session_id:
+        if session_id and str(UUID(session_id)) == session_id:
             if record.provider == "codex-cli":
                 return session_id
-            if (record.provider == "claude-code"
+            if (record.provider == "claude-code" and record.checkout_path
                     and records.claude_session_exists(record.checkout_path, session_id)):
                 return session_id
     except (OSError, ValueError, LookupError):
@@ -758,66 +598,28 @@ def _verified_resume(record: SupervisorSession, records: HarnessRecords) -> str:
     raise SupervisorSessionError("supervisor_resume_unverified")
 
 
-async def restart_hints(
-    db: AsyncSession, user_id: int, sessions: list[SupervisorSession], *, records: HarnessRecords = HarnessRecords(),
-) -> dict[int, tuple[bool, bool]]:
-    """For each session that its owner may restart: True, and whether a resume can follow.
-
-    Only hints from the recorded state. They never ask tmux: the restart itself proves and checks everything again.
-    """
-    bound = {tuple(row) for row in await db.execute(
-        select(AgentTeamPreset.id, MailExternalActor.id)
-        .join(MailExternalActor, MailExternalActor.id == AgentTeamPreset.supervisor_actor_id)
-        .join(TeamDirector, TeamDirector.preset_id == AgentTeamPreset.id)
-        .where(AgentTeamPreset.supervisor_binding_source == "team", MailExternalActor.owner_user_id == user_id,
-               MailExternalActor.revoked_at.is_(None), TeamDirector.user_id == user_id)
-    )}
-    restartable = [
-        record for record in sessions
-        if record.owner_user_id == user_id and (record.preset_id, record.actor_id) in bound
-        and (record.state in ("running", "stopped") or record.state in ENDED_WITHOUT_STOP and record.ended_at is not None)
-    ]
-
-    def can_resume(record: SupervisorSession) -> bool:
-        try:
-            return bool(_verified_resume(record, records))
-        except SupervisorSessionError:
-            return False
-
-    return await asyncio.to_thread(lambda: {record.id: (True, can_resume(record)) for record in restartable})
-
-
 async def restart(
     db: AsyncSession, principal: Principal, session_id: int, request: SupervisorRestart, *,
     probe: PaneProbe = PaneProbe(), spawner: Spawner = spawn, records: HarnessRecords = HarnessRecords(),
 ) -> SupervisorSession:
+    require_signin()
     record = await _owned_session(db, principal, session_id)
     payload = SupervisorLaunch(
         preset_id=record.preset_id, scope_id=record.scope_id, provider=record.provider,
-        model=record.model, effort=record.effort, permission_mode=record.permission_mode or OLD_SESSION_MODE,
+        model=record.model, effort=record.effort,
     )
     await _authorized_scope(db, principal, payload)
-    await _check_launch_choices(db, payload)
-    team = await db.get(AgentTeamPreset, record.preset_id, populate_existing=True)
-    if not _still_bound(team, await db.get(MailExternalActor, record.actor_id, populate_existing=True), principal.user_id):
-        raise SupervisorSessionError(
-            "supervisor_launch_context_changed" if record.ended_at is None else "supervisor_restart_unbound")
+    await _check_launch_model(db, payload.preset_id, payload.provider, payload.model)
     resume_id = await asyncio.to_thread(_verified_resume, record, records) if request.mode == "resume" else None
     actor = audit.derive_actor(actor_kind="operator", via=principal.via)
-    actor_id, checkout, revision = record.actor_id, record.checkout_path, record.chat_revision
-    if record.state in ENDED_WITHOUT_STOP:
-        # Nothing is stopped here, so no lock is needed. The launch checks and proves everything again.
-        await db.commit()
-        if not await asyncio.to_thread(prove_ended, record, probe=probe):
-            raise SupervisorSessionError("supervisor_end_unproven")
-    else:
-        stopped = await stop_record(db, record, actor, probe=probe, spawner=spawner, reason="owner_restart")
-        if stopped.state != "stopped":
-            raise SupervisorSessionError("supervisor_stop_pending")
+    actor_id, checkout = record.actor_id, record.checkout_path
+    stopped = await stop_record(db, record, actor, probe=probe, spawner=spawner, reason="owner_restart")
+    if stopped.state != "stopped":
+        raise SupervisorSessionError("supervisor_stop_pending")
     # Release the lock also when restarting a previously stopped record.
     await db.commit()
-    return await launch(db, principal, payload, spawner=spawner, probe=probe, replacement_actor_id=actor_id,
-                        resume_id=resume_id, resume_checkout=checkout, resume_revision=revision)
+    return await launch(db, principal, payload, spawner=spawner, replacement_actor_id=actor_id,
+                        resume_id=resume_id, resume_checkout=checkout)
 
 
 async def mark_lost(

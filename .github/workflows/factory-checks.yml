@@ -2,7 +2,7 @@ name: Factory source checks
 
 on:
   pull_request:
-    branches: [master, feature/software-delivery-product-reposition, release/v3.1, release/v4.0, release/v4.1, release/v4.2, release/v4.3, release/v4.4, release/v4.4.2, release/v4.4.3, release/v4.4.4, release/v4.5, release/v4.6, release/v4.6.1, release/v4.7]
+    branches: [master, feature/software-delivery-product-reposition, release/v3.1, release/v4.0, release/v4.1, release/v4.2, release/v4.3, release/v4.4, release/v4.4.2, release/v4.4.3, release/v4.4.4, release/v4.5, release/v4.6, release/v4.6.1]
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -29,10 +29,6 @@ jobs:
         run: python scripts/ci/old_names.py
       - name: Docs changelog matches CHANGELOG.md
         run: python scripts/sync-docs-changelog.py --check
-      - name: Only the WhatsApp connector lists its GPL modules
-        run: |
-          python -B scripts/ci/test_go_licences.py
-          python -B scripts/ci/go_licences.py
   python:
     name: Changed Python undefined names
     runs-on: ubuntu-latest

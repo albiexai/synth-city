@@ -10,10 +10,9 @@ import subprocess
 from pathlib import Path
 
 from app.services.installation.engine import CheckContext, Fix
+from app.services.user_sessions import missing_signin_settings
 
-from . import (
-    DEDICATED, MachineCheck, Reading, effective_agent_user, read_command, read_supervisor_tmux, read_tmux,
-)
+from . import DEDICATED, MachineCheck, Reading, effective_agent_user, read_command, read_supervisor_tmux, read_tmux
 
 PROC_ROOT = Path("/proc")
 PTRACE_SCOPE = Path("/proc/sys/kernel/yama/ptrace_scope")
@@ -111,6 +110,8 @@ async def _socket(ctx: CheckContext) -> Reading:
     output = await read_tmux(ctx, "list-sessions", "-F", "#{session_id}")
     if output is None:
         return Reading("unknown", "The tmux server could not be reached")
+    if missing_signin_settings(ctx.settings):
+        return Reading("pass", "The existing tmux server is reachable")
     status = (await read_supervisor_tmux(ctx, "--probe-socket-state") or "").strip()
     if status == "absent":
         if ctx.layout.layout.mode == "dedicated":

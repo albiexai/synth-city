@@ -12,7 +12,7 @@ from starlette.requests import HTTPConnection
 
 from app.config import settings
 from app.models.database import FactoryUser, MailExternalActor, SupervisorSession
-from app.services.user_sessions import USER_SESSION_HEADER
+from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
 
 SESSION_HEADER = "X-Synth-City-Supervisor-Session"
 SUPERVISOR_WRITES: frozenset[tuple[str, str]] = frozenset(
@@ -20,7 +20,6 @@ SUPERVISOR_WRITES: frozenset[tuple[str, str]] = frozenset(
     for method, path in (
         ("POST", "/presets/{preset_id}/work-items/{item_id}/end-stopped"),
         ("PUT", "/github-scopes/{scope_id}/work-items/{work_item_id}/disposition"),
-        ("DELETE", "/github-scopes/{scope_id}/work-items/{work_item_id}/disposition"),
         ("POST", "/github-work-items/{work_item_id}/retry"),
         ("PUT", "/presets/{preset_id}/dispatch-pause"),
         ("POST", "/campaigns/{campaign_id}/snapshot/recompute"),
@@ -42,12 +41,8 @@ _MAIL_ROUTES = frozenset(
         ("POST", "/requests/{message_id}/actor-ack"),
     )
 )
-_CONVERSATION_ROUTES = frozenset(
-    ("POST", settings.api_v1_prefix + "/conversation" + path)
-    for path in ("/replies", "/confirmations/{reference}/claim")
-)
-OTHER_CREDENTIALS = ("authorization", "x-synth-city-operator-token", USER_SESSION_HEADER,
-                      "x-synth-city-session-token", "x-synth-city-proposed-session-token")
+_OTHER_CREDENTIALS = ("authorization", "x-synth-city-operator-token", USER_SESSION_HEADER,
+                      "x-synth-city-session-token")
 
 
 @dataclass(frozen=True)
@@ -74,7 +69,7 @@ async def supervisor_header_gate(connection: HTTPConnection) -> None:
     if not isinstance(connection, Request):
         raise WebSocketException(1008, reason="supervisor_route_not_allowed")
     method, path = key = supervisor_route_key(connection)
-    if key in SUPERVISOR_WRITES or key in SUPERVISOR_READS or key in _MAIL_ROUTES or key in _CONVERSATION_ROUTES:
+    if key in SUPERVISOR_WRITES or key in SUPERVISOR_READS or key in _MAIL_ROUTES:
         return
     if method in {"GET", "HEAD"} and (
         path in _EXTERNAL_ACTOR_READS or path in _MOUNTED_SHIM_TARGETS and path != _AGENT_BRIDGE_TICKET_PATH
@@ -121,11 +116,13 @@ async def resolve_supervisor_caller(
     cached = getattr(request.state, "supervisor_caller", None)
     if cached is not None and not fresh:
         return cached
+    if not signin_enabled():
+        raise HTTPException(409, detail="supervisor_identity_signin_required")
     if not _is_loopback_request(request):
         raise HTTPException(403, detail="loopback_required")
     if not _is_direct(request):
         raise HTTPException(403, detail="supervisor_request_not_direct")
-    if any(header in request.headers for header in OTHER_CREDENTIALS):
+    if any(header in request.headers for header in _OTHER_CREDENTIALS):
         raise HTTPException(400, detail="supervisor_mixed_credentials")
 
     pane = resolve_request_pane_detailed(request, max_parent_walk=16, supervisor_server=True).pane

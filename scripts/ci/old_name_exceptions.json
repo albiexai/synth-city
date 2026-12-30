@@ -49,13 +49,6 @@
   ],
   "literal_exceptions": [
     {
-      "path": "scripts/spikes/chat-input/prepare_rehearsal.py",
-      "line": "LEDGER = \"deck_compat_migrations\"",
-      "count": 1,
-      "category": "frozen_constant",
-      "reason": "Section4.8 applied compatibility bookkeeping table is immutable; the rehearsal script identifies it by name."
-    },
-    {
       "path": "backend/app/database.py",
       "line": "\"CREATE TABLE IF NOT EXISTS deck_compat_migrations (\"",
       "count": 2,

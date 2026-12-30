@@ -7,17 +7,14 @@ safe thread metadata needed for filtering and sorting.
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
-from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
 from app.services.providers.codex_cli import get_codex_home
-from app.services.supervisor_sessions.private_folders import in_supervisor_checkout
 from app.utils.path_utils import get_user_home
 
 
@@ -53,7 +50,6 @@ class CodexThreadRef:
     updated_at: str | None = None
     git_branch: str | None = None
     git_sha: str | None = None
-    directory: str | None = None  # the cwd as recorded; ``cwd`` is tidied for display
 
 
 @dataclass(frozen=True)
@@ -66,9 +62,8 @@ class CodexPlanUpdate:
 class CodexPlanService:
     """Surface Codex update_plan snapshots as plan-like records."""
 
-    def __init__(self, codex_home: Path | None = None, supervisor_checkouts: Collection[Path] = ()):
+    def __init__(self, codex_home: Path | None = None):
         self.codex_home = (codex_home or _default_codex_home()).expanduser()
-        self.supervisor_checkouts = supervisor_checkouts
 
     def list_plans(self, project_path: str | None = None) -> list[dict[str, Any]]:
         plans: list[dict[str, Any]] = []
@@ -147,8 +142,6 @@ class CodexPlanService:
             refs = self._thread_refs_from_filesystem(project_path)
 
         for ref in refs:
-            if in_supervisor_checkout(ref.directory, self.supervisor_checkouts):
-                continue
             try:
                 rollout_path = ref.rollout_path.expanduser().resolve(strict=False)
             except OSError:
@@ -194,12 +187,11 @@ class CodexPlanService:
                     thread_id=self._clean_optional_text(row["id"], max_len=128)
                     or rollout_path.stem,
                     rollout_path=rollout_path,
-                    cwd=self._shown_cwd(cwd),
+                    cwd=cwd,
                     created_at=self._sqlite_time_to_iso(row["created_at"]),
                     updated_at=self._sqlite_time_to_iso(row["updated_at"]),
                     git_branch=self._clean_optional_text(row["git_branch"], max_len=120),
                     git_sha=self._clean_optional_text(row["git_sha"], max_len=80),
-                    directory=row["cwd"] if isinstance(row["cwd"], str) else None,
                 )
             )
         return refs
@@ -225,12 +217,11 @@ class CodexPlanService:
                 CodexThreadRef(
                     thread_id=meta.get("id") or path.stem,
                     rollout_path=path,
-                    cwd=self._shown_cwd(cwd),
+                    cwd=cwd,
                     created_at=meta.get("timestamp"),
                     updated_at=datetime.fromtimestamp(path.stat().st_mtime).isoformat(),
                     git_branch=meta.get("git_branch"),
                     git_sha=meta.get("git_sha"),
-                    directory=meta.get("directory"),
                 )
             )
         return refs
@@ -253,7 +244,6 @@ class CodexPlanService:
                         "id": self._clean_optional_text(payload.get("id"), max_len=128),
                         "timestamp": self._clean_optional_text(payload.get("timestamp"), max_len=80),
                         "cwd": self._clean_optional_text(payload.get("cwd"), max_len=1_000),
-                        "directory": payload.get("cwd") if isinstance(payload.get("cwd"), str) else None,
                         "git_branch": self._clean_optional_text(git.get("branch"), max_len=120),
                         "git_sha": self._clean_optional_text(git.get("commit_hash"), max_len=80),
                     }
@@ -434,18 +424,13 @@ class CodexPlanService:
             return True
         if not cwd:
             return False
-        project = self._normalized_path(project_path)
-        try:
-            return self._normalized_path(cwd) == project
-        except ValueError:  # a damaged record names no folder of the project
-            return False
-
-    def _shown_cwd(self, cwd: str | None) -> str | None:
-        """``cwd`` as an answer can carry it: half a character cannot be encoded."""
-        return cwd and cwd.encode("utf-8", "replace").decode("utf-8")
+        return self._normalized_path(cwd) == self._normalized_path(project_path)
 
     def _normalized_path(self, path: str) -> str:
-        return os.path.realpath(os.path.expanduser(path))  # Path.resolve() raises on a link that loops
+        try:
+            return str(Path(path).expanduser().resolve(strict=False))
+        except OSError:
+            return str(Path(path).expanduser())
 
     def _is_update_plan_call(self, record: dict[str, Any]) -> bool:
         payload = record.get("payload")

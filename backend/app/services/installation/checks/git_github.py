@@ -17,7 +17,7 @@ import yaml
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkspace, SupervisorSession, TeamGithubScope
+from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkspace, TeamGithubScope
 from app.services.github_client import GithubClient, GithubClientResponseError
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.installation.engine import CheckContext, Fix
@@ -213,18 +213,11 @@ def _trusts(values: list[str], path: str) -> bool:
     return any(entry in ("*", path) or (entry.endswith("/*") and path.startswith(entry[:-1])) for entry in trusted)
 
 
-async def _supervisor_folders(session: AsyncSession) -> list[str]:
-    """The folders of the managed Supervisors that have not ended. A launch records the folder when it succeeds."""
-    return list((await session.scalars(select(SupervisorSession.checkout_path).where(
-        SupervisorSession.ended_at.is_(None), SupervisorSession.checkout_path.is_not(None)))).all())
-
-
 async def _safe_directory(ctx: CheckContext) -> list[Reading]:
     scopes = await read_database(ctx, _load_scopes)
-    supervisors = await read_database(ctx, _supervisor_folders)
-    if scopes is None or supervisors is None:
+    if scopes is None:
         return [Reading("unknown", DATABASE_UNAVAILABLE)]
-    paths = sorted({path for item in scopes for path in (item.scope.repo_path, *item.workspaces)} | set(supervisors))
+    paths = sorted({path for item in scopes for path in (item.scope.repo_path, *item.workspaces)})
     users = [(os.getuid(), Path.home(), "")]
     if ctx.layout.layout.mode == "dedicated":
         agent = effective_agent_user(ctx)
