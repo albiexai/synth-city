@@ -21,6 +21,7 @@ pytestmark = [
     pytest.mark.tmux_live,
     pytest.mark.skipif(os.environ.get("SYNTH_CITY_RUN_TMUX_LIVE") != "1", reason="opt-in private tmux check"),
     pytest.mark.asyncio,
+    pytest.mark.usefixtures("signin_config"),
 ]
 
 _IDLE = "import time\nwhile True:\n    time.sleep(60)\n"

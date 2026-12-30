@@ -37,6 +37,7 @@ function closeText(code: number, reason: string): string {
 const UNAVAILABLE_TEXT: Readonly<Record<string, string>> = {
   pipe_closed: 'The pane’s output pipe stopped. An admin can check the layout.work_root check on the Installation page.',
   stream_folder_refused: 'The factory refused the Supervisor’s stream folder. An admin can find the folder and the reason in the controller log.',
+  stream_setup_failed: 'The factory could not set up the Supervisor’s live output. An admin can find the cause in the controller log.',
 }
 
 export function SupervisorTerminal({ session, waiting }: { session: SupervisorSession; waiting: boolean }) {
@@ -114,6 +115,7 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
               setUnavailable(typeof message.reason === 'string' && Object.hasOwn(UNAVAILABLE_TEXT, message.reason)
                 ? UNAVAILABLE_TEXT[message.reason] : 'The pane’s output stopped.')
               break
+            case 'output_available': setUnavailable(null); break
             case 'closed':
               if (typeof message.code === 'number') {
                 recordClose(message.code, typeof message.reason === 'string' ? message.reason : '', false)
@@ -197,8 +199,11 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
           )}
         </div>
       )}
-      <div ref={wrapperRef} className={cn('h-80 min-w-0 overflow-hidden bg-[#0c1521] p-3 sm:h-96', typing && 'outline-2 -outline-offset-2 outline-primary')}>
-        <div ref={containerRef} className="h-full w-full min-w-0" />
+      {/* The box is as high as the rows of the pane. A narrow box scrolls sideways, so the page does not (#3385). */}
+      <div ref={wrapperRef} className={cn('min-w-0 bg-[#0c1521] p-3', typing && 'outline-2 -outline-offset-2 outline-primary')}>
+        <div className="overflow-x-auto overflow-y-hidden">
+          <div ref={containerRef} className="w-max min-w-full" />
+        </div>
       </div>
       {!mayType && <p className="border-t px-4 py-2 text-sm text-muted-foreground">You can watch this Supervisor but not type.</p>}
     </section>

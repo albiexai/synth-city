@@ -201,8 +201,12 @@ _GIT = ["/usr/bin/git"]
 
 def _verified_dispatch_workspace(
     folder: str, repo: str, identity: tuple[int, int], *, user: NativeUser, work_root: Path,
+    supervisors: bool = False,
 ) -> tuple[Path, Callable[[], None]]:
-    """Return one exact dispatch worktree of the repository, and a check that it is still the same folder."""
+    """Return one exact dispatch worktree of the repository, and a check that it is still the same folder.
+
+    With ``supervisors``, the own worktree of a managed Supervisor (``supervisors/<number>``) is accepted too.
+    """
     def verify_workspace() -> None:
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != identity:
@@ -218,8 +222,10 @@ def _verified_dispatch_workspace(
 
     directory = _workspace_under_root(Path(folder), work_root)
     checkout = _workspace_under_root(Path(repo), work_root)
-    if (user.uid != os.geteuid() or directory.parent != checkout.parent or directory == checkout
-            or not re.fullmatch(r"dispatch-[1-9][0-9]*", directory.name)
+    name = str(directory.relative_to(checkout.parent)) if directory.is_relative_to(checkout.parent) else ""
+    if (user.uid != os.geteuid() or directory == checkout
+            or not (re.fullmatch(r"dispatch-[1-9][0-9]*", name)
+                    or supervisors and re.fullmatch(r"supervisors/[1-9][0-9]*", name))
             or any(character in str(directory) for character in "*\r\n")):
         raise ValueError(_ERROR)
     verify_workspace()
@@ -236,10 +242,10 @@ def _verified_dispatch_workspace(
 def prepare_dispatch_git_trust(
     folder: str, repo: str, identity: tuple[int, int], *, user: NativeUser, work_root: Path,
 ) -> bool:
-    """Allowlist one verified dispatch worktree in the current user's Git config."""
+    """Allowlist one verified dispatch or Supervisor worktree in the current user's Git config."""
     try:
         directory, verify_workspace = _verified_dispatch_workspace(
-            folder, repo, identity, user=user, work_root=work_root)
+            folder, repo, identity, user=user, work_root=work_root, supervisors=True)
         with _WRITE_LOCK, _pinned_config(user.home / ".gitconfig", user.home, user.uid) as config:
             before = _snapshot(config)
             if before and before[3] != user.uid:

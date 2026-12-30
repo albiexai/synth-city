@@ -1,4 +1,3 @@
-import { chooseUnlockEvents, enterDirectorKey, expectDirectorKeyDialog } from '../support/director-key'
 import { expect, test } from '../support/guard'
 
 // Gate G0: every Director route loads with no console error, no unexpected
@@ -11,9 +10,10 @@ const heading = (name: string | RegExp) => ({ name, exact: typeof name === 'stri
 test('@active Overview loads', async ({ page }) => {
   await page.goto('/')
   await expect(page.getByRole('heading', heading('Overview'))).toBeVisible()
-  // #508: the status tiles replace the sentence "5 matching work items". The seed has one item in each state.
-  for (const name of ['Needs attention', 'In progress', 'Needs review', 'Queued', 'Finished']) {
-    await expect(page.getByRole('link', { name: new RegExp(`^${name}\\s*1$`) })).toBeVisible()
+  // #508: the status tiles replace the sentence "5 matching work items". The seed has one item in each state, and
+  // #3154 adds a second finished one: the merged pull request of the chain view's team.
+  for (const [name, count] of [['Needs attention', 1], ['In progress', 1], ['Needs review', 1], ['Queued', 1], ['Finished', 2]]) {
+    await expect(page.getByRole('link', { name: new RegExp(`^${name}\\s*${count}$`) })).toBeVisible()
   }
 })
 
@@ -96,20 +96,15 @@ test('@active Team lanes shows the release crew', async ({ page }) => {
 
 test('@active Agent Mail shows unacknowledged messages', async ({ page }) => {
   await page.goto('/agent-mail')
-  await enterDirectorKey(page)
   await expect(page.getByRole('heading', heading('Agent Mail'))).toBeVisible()
   await expect(page.getByText(/\d+ unread/).first()).toBeVisible()
 })
 
-test('@active Audit log is locked, then opens with the Director key', async ({ page }) => {
+test('@active Audit log opens with its events and asks for no key', async ({ page }) => {
   await page.goto('/insights/audit')
   await expect(page.getByRole('heading', heading('Audit coverage and delivery metrics'))).toBeVisible()
-  // #515: the page opens locked with no dialog. The key is asked for only through Unlock events.
-  await expect(page.getByRole('dialog')).toHaveCount(0)
-  await chooseUnlockEvents(page)
-  await expectDirectorKeyDialog(page)
-  await enterDirectorKey(page)
   await expect(page.getByText(/Delivery in this window/).first()).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
 })
 
 test('@active Harnesses lists the providers', async ({ page }) => {

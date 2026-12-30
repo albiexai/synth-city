@@ -1,5 +1,6 @@
 import { contrastFailures, useTheme, type Theme } from "../support/contrast";
 import { expect, test } from "../support/guard";
+import { SESSIONS } from "../support/person";
 
 const checkout = "/synthetic/readiness-checkout";
 const observedAt = "2026-12-10T18:02:00Z";
@@ -29,7 +30,6 @@ for (const { width, theme, directsTeam } of cases) {
   test(`@active scoped readiness at ${width} px in ${theme} for ${directsTeam ? "a team Director" : "another admin"}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await useTheme(page, theme);
-    await page.addInitScript(() => sessionStorage.setItem("synthCityUserSession", "synthetic-h5-admin-session"));
     const mutations: string[] = [];
     page.on("request", (request) => {
       const { pathname } = new URL(request.url());
@@ -37,7 +37,6 @@ for (const { width, theme, directsTeam } of cases) {
         mutations.push(pathname);
       }
     });
-    await page.route("**/api/v1/auth/status", (route) => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }));
     await page.route("**/api/v1/auth/me", (route) => route.fulfill({ json: {
       user_id: 25, github_login: "fixture-admin", display_name: "Fixture Admin", role: "admin",
       is_bootstrap: false, credential: "session", directed_preset_ids: directsTeam ? [team.id] : [],
@@ -48,7 +47,7 @@ for (const { width, theme, directsTeam } of cases) {
       const request = route.request();
       expect(request.method()).toBe("GET");
       const headers = request.headers();
-      expect(headers["x-synth-city-user-session"]).toBe("synthetic-h5-admin-session");
+      expect(headers["x-synth-city-user-session"]).toBe(SESSIONS.admin);
       expect(headers["x-synth-city-operator-token"]).toBeUndefined();
       return route.fulfill({ json: {
         status: "healthy",
@@ -78,7 +77,7 @@ for (const { width, theme, directsTeam } of cases) {
     const writes: unknown[] = [];
     await page.route("**/api/v1/agent-teams/github-scopes/55/readiness-warnings/services.backup_age/acknowledge", (route) => {
       expect(route.request().method()).toBe("POST");
-      expect(route.request().headers()["x-synth-city-user-session"]).toBe("synthetic-h5-admin-session");
+      expect(route.request().headers()["x-synth-city-user-session"]).toBe(SESSIONS.admin);
       expect(route.request().headers()["x-synth-city-operator-token"]).toBeUndefined();
       writes.push(route.request().postDataJSON());
       return route.fulfill({ json: {
@@ -105,7 +104,7 @@ for (const { width, theme, directsTeam } of cases) {
     } else {
       await page.getByRole("button", { name: "Open saved configuration" }).click();
     }
-    await page.getByRole("button", { name: "Review current activation and overlap" }).click();
+    await page.getByRole("button", { name: "Review before switching on" }).click();
 
     const advisory = page.getByRole("region", { name: "Installation checks that would block" });
     await expect(advisory.getByText("CI misses the base branch")).toBeVisible();
@@ -126,7 +125,7 @@ for (const { width, theme, directsTeam } of cases) {
       expect(linkBox.x).toBeGreaterThan(detailsBox.x + detailsBox.width - 1);
     }
     await expect(page.getByRole("region", { name: "Unknown checks" }).getByText("Ready label is unknown")).toBeVisible();
-    const enableScope = page.getByRole("button", { name: "Enable this scope" });
+    const enableScope = page.getByRole("button", { name: "Switch on this repository" });
     const warnings = page.getByRole("region", { name: "Warnings" });
     const acknowledge = warnings.getByRole("button", { name: "Acknowledge Backup is overdue" });
     if (directsTeam) {

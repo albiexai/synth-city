@@ -13,6 +13,8 @@ export interface AuditEventRead {
   fact_time?: string | null;
   actor_kind: string;
   actor_reference?: string | null;
+  /** How an operator was signed in, for example "local_signin". Absent when unknown and on older controllers. */
+  actor_credential?: string | null;
   team_preset_id?: number | null;
   scope_id?: number | null;
   item_id?: number | null;

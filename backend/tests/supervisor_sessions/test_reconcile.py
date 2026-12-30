@@ -17,7 +17,7 @@ from tests.supervisor_sessions.test_stop_restart import FakePaneProbe, _fake_run
 from tests.users.test_user_sessions import signin_config as signin_config
 
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("signin_config")]
 
 
 async def test_verified_running_codex_session_captures_exact_rollout_once(env, monkeypatch):
@@ -85,9 +85,13 @@ async def test_stale_start_detects_orphan_and_never_touches_team_panes(env, has_
             assert finding is not None
             outcome = await reconcile.reconcile_all(db, probe=probe, now=now + timedelta(seconds=2), spawner=env.spawner)
             assert outcome["released"] == 0 and starting.ended_at is None, "A visible orphan must keep its reservation"
+            assert not service.prove_ended(starting, probe=probe)
             probe.rows.pop(row.tmux_session)
+            assert not service.prove_ended(starting, probe=probe), "Only the reconciler releases an orphan"
             outcome = await reconcile.reconcile_all(db, probe=probe, now=now + timedelta(seconds=3), spawner=env.spawner)
             assert outcome["released"] == 1 and starting.ended_at == now + timedelta(seconds=3)
+            starting.pane_pid = starting.pane_proc_start = starting.boot_id = None  # an orphan has no recorded pane
+            assert service.prove_ended(starting, probe=probe)
             await db.refresh(finding)
             assert finding.status == "resolved"
         else:
@@ -193,6 +197,32 @@ async def test_unavailable_discovery_preserves_current_binding(env):
         assert results["unavailable"] == 1
         existing = await db.get(SupervisorSession, row.id)
         assert existing.state == "running" and existing.verified_at == row.verified_at
+    assert not env.spawner.kills
+
+
+@pytest.mark.parametrize(("state", "sessions", "expected"), [
+    ("stopping", "", "stopped"),
+    ("stopping", "$1\n", "stopping"),
+    ("running", "", "lost"),
+    ("running", "$1\n", "unavailable"),
+])
+async def test_a_running_server_without_sessions(env, monkeypatch, state, sessions, expected):
+    """#3570: a stop that waits finishes and a lost Supervisor is found, but not on an unclear answer."""
+    answers = {"list-panes": (1, "", "no current target\n"), "list-sessions": (0, sessions, ""),
+               "--probe-socket-state": (0, "present\n", "")}
+    monkeypatch.setattr(tmux.PaneProbe, "_run", lambda _, *args: subprocess.CompletedProcess(args, *answers[args[0]]))
+    row = await _launch(env)
+    probe = FakePaneProbe(row)  # the same start of the computer, and the process number is in use
+    probe.panes = tmux.PaneProbe().panes
+    async with env.sessions() as db:
+        record = await db.get(SupervisorSession, row.id)
+        record.state = state
+        record.end_reason = "stop_waiting_for_pane" if state == "stopping" else None
+        await db.commit()
+        results = await reconcile.reconcile_all(db, probe=probe, now=datetime.utcnow(), spawner=env.spawner)
+        assert results[expected] == 1
+        assert record.state == (state if sessions else expected)
+        assert (record.ended_at is None) == bool(sessions)
     assert not env.spawner.kills
 
 

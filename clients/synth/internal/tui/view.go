@@ -224,7 +224,7 @@ func render(s screen) string {
 	if s.overview != nil {
 		return renderOverview(s, p)
 	}
-	if s.campaigns != nil {
+	if s.campaigns != nil && !s.Help {
 		return renderCampaigns(s, p)
 	}
 	if s.inbox != nil {
@@ -779,7 +779,9 @@ func helpRows(s screen, p ink) []string {
 	bind("i", "Read GitHub issue · c for comments")
 	bind("m", "Choose a live agent terminal to attach")
 	bind("H", "Open the Overview: counts and active campaigns (read-only)")
-	bind("p", "View active campaign progress")
+	bind("p", "View campaign progress · ↑/↓ Tab select · ←/→ campaign")
+	bind("p, Tab", "Needs you · Under way · Next · Longest chain")
+	bind("p, then", "Enter details · i issue · D PR · L agent · o browser")
 	bind("v", "Hide / show observed changes")
 	bind("o", "Open GitHub issue in browser")
 	bind("y", "Copy GitHub issue URL to clipboard")

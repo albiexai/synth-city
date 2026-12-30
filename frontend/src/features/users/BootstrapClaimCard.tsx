@@ -5,10 +5,12 @@ import { AccountPreview } from './AccountPreview'
 import { claimBootstrap, failureMessage, undoBootstrapClaim, userHistoryDate, type FactoryUser } from './api'
 import { useAccountPreview } from './useAccountPreview'
 
-export function BootstrapClaimCard({ user, claimedAt, canManage, onSaved }: {
+export function BootstrapClaimCard({ user, claimedAt, canManage, local = false, onSaved }: {
   user: FactoryUser
   claimedAt: string | null
   canManage: boolean
+  /** Signed in from the factory's own computer, and not with the emergency key. */
+  local?: boolean
   onSaved: () => void
 }) {
   const { login, account, pending, error, changeLogin, check, save } = useAccountPreview()
@@ -44,7 +46,10 @@ export function BootstrapClaimCard({ user, claimedAt, canManage, onSaved }: {
             {undoing ? 'Undoing…' : 'Undo claim'}
           </Button>}
         </div>
-        {canManage && <p className="text-sm text-muted-foreground">Undoing the claim unlinks the account and signs it out everywhere.</p>}
+        {canManage && <p className="text-sm text-muted-foreground">
+          {local ? 'Undoing the claim unlinks the account and ends its other sessions. You stay signed in here.'
+            : 'Undoing the claim unlinks the account and signs it out everywhere.'}
+        </p>}
         {undoError && <p role="alert" className="text-sm text-destructive">{undoError}</p>}
       </section>
     )
@@ -56,7 +61,7 @@ export function BootstrapClaimCard({ user, claimedAt, canManage, onSaved }: {
       <div>
         <h2 id="bootstrap-claim-title" className="font-semibold">Claim your GitHub login</h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          You are the first admin, signed in with the emergency key. Link your GitHub account so you can sign in normally.
+          You are the first admin, {local ? "signed in from the factory's own computer" : 'signed in with the emergency key'}. Link your GitHub account so you can sign in normally.
           You keep admin and your current Director roles.
         </p>
       </div>

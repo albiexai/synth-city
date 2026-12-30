@@ -16,7 +16,9 @@ This starts:
 
 Open `http://localhost:5173` in your browser.
 
-Looking around and managing agent settings needs no key. To create or launch a team, first set the Director key and a GitHub token in `backend/.env` and restart: see [Server settings](/guide/configure-the-factory#server-settings).
+Every person signs in. The script prints a one-time sign-in link when the web app is ready, in a terminal. If it prints none, it says why. See [From the factory's own computer](/guide/users-and-team-directors#from-the-factory-s-own-computer).
+
+Reading and changing agent settings needs an admin. Any signed-in user can create a team and becomes its first Director: see [Who can do what](/guide/users-and-team-directors#who-can-do-what). To connect a repository, first set a GitHub token in `backend/.env` and restart: see [Server settings](/guide/configure-the-factory#server-settings).
 
 To stop or restart the dev servers for this checkout:
 
@@ -39,7 +41,7 @@ Use [Harnesses](/features/harnesses) for guarded native pages. Local projects sc
 
 Before connecting a repository:
 
-1. Set `OPERATOR_TOKEN` (shown in the UI as the **Director key**) and `GITHUB_TOKEN` in `backend/.env` (`chmod 600 backend/.env`), then restart the backend. See [Configure the factory](/guide/configure-the-factory#server-settings).
+1. Set `GITHUB_TOKEN` in `backend/.env` (`chmod 600 backend/.env`), then restart the backend. See [Configure the factory](/guide/configure-the-factory#server-settings). For a private repository, read [Private repositories](/guide/configure-the-factory#private-repositories) first: a fine-grained token cannot be its `GITHUB_TOKEN`.
 2. Clone your target repository under `$HOME` and run `gh auth login` as the agent user (ambient mode; see [Which GitHub account the factory uses](/guide/configure-the-factory#which-github-account-the-factory-uses)).
 3. Connect Agent Mail for each harness you plan to launch under **Harnesses → `<harness>` → Set up** (Pi and oh-my-pi have no **Set up** button: Synth City adds Agent Mail at launch, and their harness page checks readiness).
 
@@ -47,7 +49,7 @@ Open **Repositories** and select **Add a repository** for [guided configuration]
 
 The Leader is the team's explicit `leader_slot_id`. Guided setup names it for a new team; for an existing team, use **Set Leader** from the slot menu on the **Members** tab while automation is off. Slot order and Role text do not select it. Configure GitHub polling access on the host and dispatch/design/area labels on GitHub, as described in [Autonomous GitHub dispatch](/autonomy). Choose merge policy and finite budgets; review the enable confirmation only when ready.
 
-The **Director key** (`operator_token` in `backend/.env`, sent in API requests as `X-Synth-City-Operator-Token`) uses a per-tab browser flow, separate from GitHub polling access and authenticated agent sessions. No cookie login is included. A team pause or a repository scope pause controls intake; inspect existing attempts separately rather than assuming processes stopped.
+The [emergency key](/guide/users-and-team-directors#the-emergency-operator-key) (`operator_token` in `backend/.env`, which some pages call the **Director key**) is optional. Your sign-in and the key are separate from GitHub polling access and authenticated agent sessions. Sign-in uses no cookie. A team pause or a repository scope pause controls intake; inspect existing attempts separately rather than assuming processes stopped.
 
 ## Identify the Backend Instance
 

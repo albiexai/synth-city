@@ -115,7 +115,7 @@ async function socketAt(index = 0) {
 
 const session: SupervisorSession = {
   id: 21, actor_id: 3, owner_user_id: 1, preset_id: 5, scope_id: 7, provider: 'claude-code', model: null, effort: null,
-  state: 'running', created_at: '', started_at: null, ended_at: null, end_reason: null, my_role: 'type',
+  state: 'running', created_at: '', started_at: null, ended_at: null, end_reason: null, my_role: 'type', can_restart: false, can_resume: false,
 }
 
 it('uses only the writer reference of the connected Type terminal for screenshot paste', async () => {
@@ -237,6 +237,19 @@ it('says when live output is unavailable and reconnects on request', async () =>
   act(() => next.receive({ type: 'output_unavailable', reason: 'stream_folder_refused' }))
   expect(screen.getByText(/Live output is unavailable/).closest('[role="status"]'))
     .toHaveTextContent('The factory refused the Supervisor’s stream folder. An admin can find the folder and the reason in the controller log.')
+  act(() => next.receive({ type: 'output_unavailable', reason: 'stream_setup_failed' }))
+  expect(screen.getByText(/Live output is unavailable/).closest('[role="status"]'))
+    .toHaveTextContent('The factory could not set up the Supervisor’s live output. An admin can find the cause in the controller log.')
+})
+
+it('clears the banner when output returns', async () => {
+  render(<SupervisorTerminal session={session} waiting={false} />)
+  const socket = await socketAt()
+  act(() => socket.receive({ type: 'output_unavailable', reason: 'stream_folder_refused' }))
+  expect(screen.getByText(/Live output is unavailable/)).toBeInTheDocument()
+  act(() => socket.receive({ type: 'output_available' }))
+  expect(screen.queryByText(/Live output is unavailable/)).toBeNull()
+  expect(screen.getByText('Connected')).toBeInTheDocument()
 })
 
 it('keeps watcher input disabled and answers terminal pings', async () => {

@@ -31,6 +31,7 @@ from app.models.database import (
 )
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_ci_watch_service import github_ci_watch_service
+from app.services.github_client import confirmed_merge
 from app.services.github_verification_service import github_verification_service
 from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_work_item_projection import _work_item_response
@@ -40,6 +41,7 @@ from app.services.github_app_auth_service import (
     GithubAppNotInstalled,
     github_app_auth_service,
 )
+from tests.agent_teams.ready_round import dispatch_ready
 
 
 @asynccontextmanager
@@ -156,11 +158,6 @@ async def _item(db, scope, **kwargs):
     db.add(item)
     await db.commit()
     return item
-
-
-@pytest.fixture(autouse=True)
-def capability_enforcement(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
 
 
 @pytest.fixture(autouse=True)
@@ -727,7 +724,7 @@ class _Client:
         self.merge_head_shas.append(expected_head_sha)
         if self.merge_error is not None:
             raise self.merge_error
-        return self.merge_result
+        return confirmed_merge(self.merge_result)
 
 
 def _reported_client(scope, item, pr_number):
@@ -1789,7 +1786,7 @@ async def _assert_verification_poll_closes_only_a_committed_auto_code_delivery(d
         merged_at="2026-11-26T07:00:00Z" if pull_merged else None, author="fixture-factory[bot]")
     pull.update(merged=pull_merged, merge_commit_sha=merge_sha, draft=False)
     client = _Client(pull=pull)
-    client.get_issue = AsyncMock(return_value={"number": 1, "state": issue_state, "labels": []})
+    client.get_issue = AsyncMock(return_value={"number": 1, "state": issue_state, "state_reason": None, "labels": []})
     client.list_issue_comments = AsyncMock(return_value=[])
 
     async def assert_committed(*args):
@@ -3375,13 +3372,13 @@ async def _assert_auto_merge_success_sets_merged_and_budget_timestamp(db, dispat
             dispatch_head_ref=None, dispatch_base_ref=None, ack_approver_member_id=None)
         slots = (await db.scalars(select(AgentTeamSlot).where(AgentTeamSlot.preset_id == preset.id))).all()
         for _ in range(2):
-            await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=AsyncMock())
+            await dispatch_ready(db, scope, slots, launcher=AsyncMock())
             await db.refresh(pending)
             assert (pending.dispatch_status, pending.pending_reason) == ("pending", "dispatch_paused")
     client = _Client(
         check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}]
     )
-    client.get_issue = AsyncMock(return_value={"number": 1, "state": "open", "labels": []})
+    client.get_issue = AsyncMock(return_value={"number": 1, "state": "open", "state_reason": None, "labels": []})
     client.list_issue_comments = AsyncMock(return_value=[])
     client.create_issue_comment = AsyncMock()
     client.close_issue = AsyncMock()
@@ -3404,7 +3401,7 @@ async def _assert_auto_merge_success_sets_merged_and_budget_timestamp(db, dispat
     client.create_issue_comment.assert_not_awaited()
     client.close_issue.assert_not_awaited()
     if dispatch_paused:
-        await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=AsyncMock())
+        await dispatch_ready(db, scope, slots, launcher=AsyncMock())
         await db.refresh(pending)
         assert (pending.dispatch_status, pending.pending_reason) == ("pending", "dispatch_paused")
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ from app.services import provider_operations_service
 
 from app.models.schemas import CLIResult
 from app.services.cli_executor import ProviderCLIExecutor
-from app.services.claude_install_version import UNKNOWN, read_installed_version
+from app.services.claude_install_version import read_launched_claude
 from app.services.codex_history_service import CodexHistoryService
 from app.services.codex_usage_context_service import CodexUsageContextService
 from app.services.providers import get_provider, get_providers
@@ -148,11 +149,11 @@ class CodexPluginMutationRequest(BaseModel):
 
 
 def _with_scoped_version(status: dict[str, Any]) -> dict[str, Any]:
-    """Show the chosen user's Claude Code version instead of the controller's (#1069).
+    """Show the version of the Claude Code that the chosen user's launch starts (#1069, #2876).
 
     Only for provider claude-code under a non-controller scope; every other status, and the controller's own, is
-    returned as it was. The version is read from disk (see claude_install_version), never by running anything. The
-    controller's `installed` and `binary_path` stay as they are: they describe the controller's binary.
+    returned as it was. Nothing runs as that user (see claude_install_version). The controller's `installed` and
+    `binary_path` stay as they are: they describe the controller's binary. `version_path` names the launched one.
     """
     from app.utils.path_utils import controller_user_name, get_user_home, scope_users
 
@@ -160,13 +161,16 @@ def _with_scoped_version(status: dict[str, Any]) -> dict[str, Any]:
     if status.get("id") != "claude-code" or home == Path.home():
         return status
     user = next((u.name for u in scope_users() if u.home == home), controller_user_name())
-    found = read_installed_version(home)
+    found = read_launched_claude(home, user, shutil.which("tmux", path=cli_search_path()),
+                                 status.get("binary_path"), status.get("version"))
     return {
         **status,
         "version": found.version,
         "version_user": user,
         "version_source": found.source,
-        "version_unknown_reason": None if found.version else UNKNOWN,
+        "version_unknown_reason": found.reason,
+        "version_path": found.path,
+        "version_note": found.note,
     }
 
 

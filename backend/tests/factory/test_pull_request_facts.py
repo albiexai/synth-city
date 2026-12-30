@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import event, select, text
 
 from app.models.database import AgentTeamPreset, GithubWorkItem, TeamGithubScope
 from app.services import factory_audit_service as audit
@@ -16,8 +16,9 @@ from app.services import factory_metrics_service as metrics
 from app.services.github_client import GithubClientResponseError, GithubCommitSnapshot, GithubPullFile, GithubTreeEntry
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_watcher_service import GithubWatcherService
+from tests.agent_teams.ready_round import ReadyClient
 from tests.factory.test_factory_audit_metrics import (  # noqa: F401  (fixtures and helpers of the audit tests)
-    _install_marker, _seed_team, _seed_work, store,
+    _a34_non_delivery, _install_marker, _seed_team, _seed_work, store,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -697,8 +698,8 @@ async def test_a_deleted_work_item_still_gets_its_facts(store):
 
 
 # 13
-class _PollClient(_Client):
-    async def list_issues_with_label(self, owner, repo, label):
+class _PollClient(ReadyClient, _Client):
+    async def labeled(self, label):
         return []
 
     async def list_repo_labels(self, owner, repo):
@@ -732,9 +733,8 @@ async def test_a_failing_step_never_blocks_the_poll(store, monkeypatch):
     async def refresh(db, scope, client):
         reached.append(scope.id)  # the scope is still readable after the recovery
 
-    from app.services.agent_team_campaign_service import agent_team_campaign_service
     monkeypatch.setattr(GithubWatcherService, "_record_due_pull_facts", broken)
-    monkeypatch.setattr(agent_team_campaign_service, "refresh_scope", refresh)
+    monkeypatch.setattr("app.services.github_watcher_service.resolve_upgrade_campaign", refresh)
     async with store() as db:
         scope = await db.get(TeamGithubScope, 5)
         await GithubWatcherService().poll_scope(db, scope, _PollClient())
@@ -758,3 +758,17 @@ async def test_the_delivery_metrics_do_not_change(store):
     await _poll(store, _Client())
     assert len(await _facts(store)) == 1
     assert await values() == before
+
+
+@pytest.mark.invariant
+async def test_the_watcher_records_the_commit_of_an_older_attempts_pull(store):
+    """#2686: the item names a newer pull request by then; the watcher's own verified number binds the commit."""
+    await _start(store)
+    await _seed_work(store, item_id=205, status="completed", pr_number=80)
+    await _a34_non_delivery(store, 205, "item:205:launch:None:revision:None", 73)
+    async with store() as db:
+        await GithubWatcherService()._reconcile_provisional_results(
+            db, await db.get(TeamGithubScope, 5), _Client({73: _pull(73, merge_commit_sha="c" * 40)}))
+        snapshots = (await db.scalars(select(audit.FactoryAuditEvent.context_snapshot).where(
+            audit.FactoryAuditEvent.delivery_outcome == "delivered"))).all()
+    assert [(row["artifact"], row["merge_commit_sha"]) for row in snapshots] == [(f"{REPO}/pull/73", "c" * 40)]

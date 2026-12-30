@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 )
 
 // ErrSessionFile marks a session file the client refuses to read or replace.
@@ -152,8 +151,8 @@ func withConfigLock(path string, update func() error) error {
 		return errors.New("cannot open the synth configuration directory")
 	}
 	defer f.Close()
-	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX) != nil {
-		return errors.New("cannot lock the synth configuration directory")
+	if err := lockDirectory(f); err != nil {
+		return err
 	}
 	return update()
 }

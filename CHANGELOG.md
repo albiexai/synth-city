@@ -7,6 +7,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.7.0] - 2026-12-31
+
+You can now talk to your Supervisor from Slack, and control it from your phone. GitHub's "blocked by" links decide when an issue may start. Every person signs in, and the first sign-in needs no GitHub account and no key: the factory's own computer shows a link.
+
+**Read [Upgrading to v4.7](https://github.com/albiexai/synth-city/blob/v4.7.0/docs/guide/upgrades-and-backups.md#upgrading-to-v47) before you upgrade.** This release changes what a factory needs. In short:
+
+1. Finish the work, then stop and back up the factory, as the [upgrade procedure](https://github.com/albiexai/synth-city/blob/v4.7.0/docs/guide/upgrades-and-backups.md#the-upgrade-procedure) says.
+2. Install v4.7, but do not start it. Run `bash scripts/synth-city upgrade-check` and `bash scripts/synth-city dependencies before-upgrade` on the stopped database. Go on only when `upgrade-check` ends with code 0.
+3. Start v4.7 and sign in. Start each Supervisor fresh, so that it knows the chat rules.
+
+### Security: update if you use `--host`
+
+- **Vite.** Earlier versions of the development server let anyone who could reach it over the network run code on your computer. This concerns `./scripts/dev.sh --host`. The upgrade procedure installs the corrected version. ([#3388](https://github.com/albiexai/synth-city/issues/3388))
+- **certifi.** The backend no longer trusts a compromised root certificate. ([#3388](https://github.com/albiexai/synth-city/issues/3388))
+
+### Breaking changes
+
+- **Sign-in is always required.** A protected request without a credential gets `401 signin_required`. The short health answer and the sign-in pages stay public. `SIGNIN_REQUIRED` and `MAIL_CAPABILITY_TOKENS_REQUIRED` do nothing any more; you can remove both lines. ([#2666](https://github.com/albiexai/synth-city/issues/2666), [#2670](https://github.com/albiexai/synth-city/issues/2670), [#2671](https://github.com/albiexai/synth-city/issues/2671))
+- **The emergency key (`OPERATOR_TOKEN`) is optional.** ([#2670](https://github.com/albiexai/synth-city/issues/2670))
+- **Agent Mail is for agents that a team launched,** and an agent always needs its Mail token. An outside tool gets its own token on **Agent Mail → External actors**. ([#2668](https://github.com/albiexai/synth-city/issues/2668), [#2671](https://github.com/albiexai/synth-city/issues/2671))
+- **"Blocked by" links hold work.** An issue starts only when its blockers are done. The check before the upgrade shows what will be held. ([#3174](https://github.com/albiexai/synth-city/issues/3174))
+- **A team without area labels now gets work.** When no builder has an area label or an expertise text, any builder can take an issue with the ready label. Verifiers, coordinators and the Leader do not. ([#3503](https://github.com/albiexai/synth-city/issues/3503))
+- **A new Supervisor works without asking by default.** To keep the questions in the terminal, set `SUPERVISOR_PERMISSION_MODES=ask`. ([#2728](https://github.com/albiexai/synth-city/issues/2728))
+- **`GET /health` answers only `{"status": "running"}`.** The details are in `GET /api/v1/health`, for signed-in people. ([#2670](https://github.com/albiexai/synth-city/issues/2670))
+- **A write with an unusable Mail token is refused.** ([#1292](https://github.com/albiexai/synth-city/issues/1292))
+- **Upgrade `synth` together with the factory.**
+
+### Talk to your Supervisor
+
+- **Slack.** Link a private chat with your factory's own Slack app by a one-time code. Write to your Supervisor there, get its answers, and let it write to you first. Chat is off until an admin sets it up. It needs tmux 3.7 or newer. See [Connect Slack](https://github.com/albiexai/synth-city/blob/v4.7.0/docs/guide/connect-slack.md). ([#3373](https://github.com/albiexai/synth-city/issues/3373), [#2765](https://github.com/albiexai/synth-city/issues/2765))
+- **Images, PDF and text files in the chat.** You and your Supervisor can send up to 5 with a message or a reply, 10 MB each and 20 MB together for a reply: a screenshot, a report or a log. The Supervisor treats a file as information, unless your message asks it to follow the file. A file is never a "yes". The Slack app needs `files:read` and `files:write`. See [Images and files](https://github.com/albiexai/synth-city/blob/v4.7.0/docs/features/supervisor-chat.md#images-and-files).
+- **Eyes on your message** show that the Supervisor has it. They go away with its first answer. The Slack app needs the permission `reactions:write` for this. ([#3513](https://github.com/albiexai/synth-city/issues/3513))
+- **A typed "yes" for reserved actions.** The Supervisor asks with the exact action. Answer within 10 minutes. Your yes counts once, and not after another message or a restart. ([#2755](https://github.com/albiexai/synth-city/issues/2755), [#2758](https://github.com/albiexai/synth-city/issues/2758))
+- **Permission modes.** Choose "Work without asking", "Ask in the terminal" or, if an admin allows it, "Full access". ([#2726](https://github.com/albiexai/synth-city/issues/2726), [#2727](https://github.com/albiexai/synth-city/issues/2727), [#2728](https://github.com/albiexai/synth-city/issues/2728))
+- **A lost or failed Supervisor can be restarted** with its settings, once the factory has proved that the old process is gone. ([#2729](https://github.com/albiexai/synth-city/issues/2729))
+- **The factory normally keeps chat records for 30 days.** The admin's activity view shows when messages were sent, not their text. Text can stay visible in the terminal's history, the harness's files, Slack and backups. See [Who can read a conversation](https://github.com/albiexai/synth-city/blob/v4.7.0/docs/features/supervisor-chat.md#who-can-read-a-conversation). ([#2756](https://github.com/albiexai/synth-city/issues/2756))
+
+### Phone and terminal client
+
+- **Android:** watch, type to, launch, stop and restart your own Supervisor. The app asks for this permission when you sign in; phones that are signed in already stay read-only until then. ([#2731](https://github.com/albiexai/synth-city/issues/2731), [#3320](https://github.com/albiexai/synth-city/issues/3320), [#2737](https://github.com/albiexai/synth-city/issues/2737), [#2738](https://github.com/albiexai/synth-city/issues/2738))
+- **`synth`:** a new campaign page with tabs, panes and rows that open the item, the issue, the pull request or the agent; a finish day; the longest chain. A one-time code signs you in on the factory's own computer. ([#2645](https://github.com/albiexai/synth-city/issues/2645), [#2867](https://github.com/albiexai/synth-city/issues/2867), [#2868](https://github.com/albiexai/synth-city/issues/2868), [#2883](https://github.com/albiexai/synth-city/issues/2883), [#2884](https://github.com/albiexai/synth-city/issues/2884), [#2947](https://github.com/albiexai/synth-city/issues/2947), [#2948](https://github.com/albiexai/synth-city/issues/2948))
+
+### Dependencies and campaigns
+
+- **The Work page and the Overview say why work waits,** with links to the blockers and what someone must do. ([#2710](https://github.com/albiexai/synth-city/issues/2710))
+- **Chain view:** who waits for whom in a campaign, and the longest chain that is left. ([#2714](https://github.com/albiexai/synth-city/issues/2714))
+- **Campaign counts are exact.** They come from the last complete GitHub reading, so a restart or a GitHub outage does not change them, and an old reading shows its time. ([#2916](https://github.com/albiexai/synth-city/issues/2916))
+- **Before you go back to 4.6,** `synth-city dependencies before-downgrade` lists the dependency work that is left. It is one step only: follow [Going back from v4.7 to v4.6.1](https://github.com/albiexai/synth-city/blob/v4.7.0/docs/guide/upgrades-and-backups.md#going-back-from-v47-to-v461), also when you never used the chat. ([#2717](https://github.com/albiexai/synth-city/issues/2717))
+
+### Setup and sign-in
+
+- **First start without an account:** `./scripts/dev.sh` and `synth-city sign-in` print a one-time link for the factory's own computer. ([#2638](https://github.com/albiexai/synth-city/issues/2638), [#2646](https://github.com/albiexai/synth-city/issues/2646))
+- **Setup of a repository:** it checks whether your token can read the checks of a private repository, and you can come back to the step that starts the agents and switches on the factory. The guide says which token a private repository needs. ([#3499](https://github.com/albiexai/synth-city/issues/3499), [#3504](https://github.com/albiexai/synth-city/issues/3504), [#3505](https://github.com/albiexai/synth-city/issues/3505))
+- **Keep me signed in**, **Sign out everywhere**, and linking a GitHub account later. ([#2644](https://github.com/albiexai/synth-city/issues/2644), [#2921](https://github.com/albiexai/synth-city/issues/2921))
+
+### Fixed
+
+- A quick start installation can start a Supervisor. Before, only a Dedicated installation could. ([#3547](https://github.com/albiexai/synth-city/issues/3547))
+- A Supervisor that you start with "Ask in the terminal" sends its permission questions to you, and no longer lets the harness answer them by itself. Actions that your settings already allow still run without a question. ([#3548](https://github.com/albiexai/synth-city/issues/3548))
+- Dispatch no longer stops when the computer's clock jumps, and a dispatch round can no longer hang. ([#3046](https://github.com/albiexai/synth-city/issues/3046), [#3185](https://github.com/albiexai/synth-city/issues/3185))
+- A slow poll no longer replaces a newer decision about a work item, and no longer blocks the database while a check fails. ([#3136](https://github.com/albiexai/synth-city/issues/3136), [#3147](https://github.com/albiexai/synth-city/issues/3147), [#3166](https://github.com/albiexai/synth-city/issues/3166), [#3266](https://github.com/albiexai/synth-city/issues/3266))
+- An agent wake that stayed in the input line, or was held back by the cooldown, is no longer lost. ([#2725](https://github.com/albiexai/synth-city/issues/2725), [#3192](https://github.com/albiexai/synth-city/issues/3192))
+- The factory presses Enter for a wake only when the input line of the agent holds its own text. A draft, a shell line or an open question of a person is left alone. With Codex, a wake no longer stays unsent in the input line. When a wake cannot be sent for a long time, the Leader and the Supervisor are told. ([#3502](https://github.com/albiexai/synth-city/issues/3502), [#3518](https://github.com/albiexai/synth-city/issues/3518))
+- An agent that uses the wrong link for a review verdict is told which link it needs. ([#3520](https://github.com/albiexai/synth-city/issues/3520))
+- The installation checks no longer slow the controller down for about a minute every ten minutes in a factory with several large work folders. ([#3522](https://github.com/albiexai/synth-city/issues/3522))
+- The effort limit no longer counts time in which an owner waits for a decision. ([#2623](https://github.com/albiexai/synth-city/issues/2623))
+- Typed text in the Supervisor's web terminal appears on the input line. ([#3385](https://github.com/albiexai/synth-city/issues/3385))
+- On a factory with separate users for the controller and the agents, the stop of the last Supervisor finishes, and a Supervisor can use git in its own folder. Install the `agent-config` helper files of this release for the second one. ([#3570](https://github.com/albiexai/synth-city/issues/3570), [#3571](https://github.com/albiexai/synth-city/issues/3571), [#3575](https://github.com/albiexai/synth-city/issues/3575))
+- PostgreSQL: several errors in check-ins, approvals, recovery and merges are corrected. It stays an option that we test less than SQLite.
+- A repository that was renamed on GitHub keeps its counts and can take its new name in the settings.
+
+### Smaller changes
+
+- **The Android factory list says "Needs attention".** The chip shows the factory's attention count, not your own Inbox, so it now uses the words of the Overview tile. [#2988](https://github.com/albiexai/synth-city/issues/2988)
+- **The administrator's scripts work now that sign-in is required.** `productctl`, the factory supervisors and the check scripts say when the operator key is missing, and `productctl sign-in` shows a sign-in link. The check scripts take the key from `--operator-token-file` (mode 600); `attempt-recovery-preflight.sh` no longer reads `SYNTH_CITY_OPERATOR_TOKEN`. [#2975](https://github.com/albiexai/synth-city/issues/2975)
+- **Providers shows the Claude Code version that an agent launch starts.** On a dedicated factory, the version and path for the agent user come from the first copy on the launch `PATH` that this user can run. A note names a different copy in that user's home. When the factory cannot determine the copy, the page says that the version is unknown. [#2876](https://github.com/albiexai/synth-city/issues/2876)
+- **The workboard's sign-in panel takes a local code too.** `I` shows the ways that work from this address, and GitHub waits for your choice. The code shows as dots and takes paste. Ctrl+C at the `synth sign in` code prompt now always leaves the terminal as it was. [#2899](https://github.com/albiexai/synth-city/issues/2899)
+- **The terminal client says when the factory refuses a bridge terminal.** A refused terminal closed without a message. It now shows "The factory refused this terminal. Open it again." This also applies when access ends during a session. [#2957](https://github.com/albiexai/synth-city/issues/2957)
+- **A campaign's selected label now works in any capitals.** With `label:launch`, a reading no longer fails when GitHub's label is `Launch`. [#2946](https://github.com/albiexai/synth-city/issues/2946)
+- **A refused terminal says why.** An unusable ticket on a bridge terminal, and ended access or a page of another origin on the Supervisor terminal, now close with their code and reason. A browser saw only a dropped connection. [#2872](https://github.com/albiexai/synth-city/issues/2872)
+- **A campaign's excluded label now matches in any capitals.** With `-label:hold`, an issue labelled `Hold` is no longer counted, as GitHub ignores the case of a label name. [#2919](https://github.com/albiexai/synth-city/issues/2919)
+- **Finalizing a merged item that has no pull request is refused cleanly.** The operator and Leader requests answer `finalize_merged_pr_required` instead of an internal error, read nothing from GitHub and keep no operation id. [#2889](https://github.com/albiexai/synth-city/issues/2889)
+- **Installation checks work with a `0710` agent home.** On a dedicated factory, the harness checks no longer report `unknown` when the controller can traverse the agent user's home but cannot list it. Operations health is no longer `degraded` for that reason alone. [#2613](https://github.com/albiexai/synth-city/issues/2613)
+- **A new team no longer looks unsaved while the Teams page is still loading.** The dialog closes, the new team stays in the list, and a second click can no longer create it twice. [#2904](https://github.com/albiexai/synth-city/issues/2904)
+- **Ending a person's access no longer fails on PostgreSQL when that person sends another request.** Sign out everywhere, removing a user and undoing a claim could deadlock with other changes. A user or Director change or a new team that waited is refused if the caller's access or right ended meanwhile. [#2885](https://github.com/albiexai/synth-city/issues/2885)
+
+### Known limits
+
+- Chat works with Slack, in a private chat, with typed text, images, PDF and plain text files, and with Claude Code and Codex. WhatsApp is not part of this release.
+- A confirmation is a rule for the Supervisor, not a barrier: it cannot stop a Supervisor from using GitHub directly.
+- When their window has another size than the Supervisor's pane, the terminal client and the Android app can show typed text in the wrong row. ([#3390](https://github.com/albiexai/synth-city/issues/3390))
+- On a factory with separate users, Claude Code cannot start as a Supervisor while other Claude Code agents run there. Codex can.
+- In the web terminal of a Supervisor, fast typing appears late, and the terminal does not use the full width of a wide window. ([#3562](https://github.com/albiexai/synth-city/issues/3562), [#3563](https://github.com/albiexai/synth-city/issues/3563))
+- In the Android app, the last lines of the terminal are hidden when you turn the phone to landscape. ([#3560](https://github.com/albiexai/synth-city/issues/3560))
+- The documentation's own development server still uses an old Vite. Do not start `vitepress dev` with `--host`. ([#3388](https://github.com/albiexai/synth-city/issues/3388))
+- Native Windows and macOS are not supported for teams. Use Linux or WSL.
+
 ## [4.6.1] - 2026-12-22
 
 Albiex Synth City 4.6.1 fixes what the first factory-launched Supervisor trial found in 4.6.0. With sign-in on, Codex team members can use Agent Mail again. A Supervisor's live output reaches the web terminal and the terminal client without manual permission changes, and survives a controller restart on a dedicated factory. The launch dialog shows the team's real models and what the default resolves to, and a stopped Supervisor can be launched again with other settings. The terminal client never ends a Supervisor terminal silently, says how to leave one, and asks before `q` quits.
@@ -25,7 +122,7 @@ Albiex Synth City 4.6.1 fixes what the first factory-launched Supervisor trial f
 
 ### Supervisor stream folder, in detail
 
-- **The web Supervisor terminal shows live output in Dedicated mode.** The Supervisor stream folder moved from the controller's private state folder, which the agent user could not reach, to `work_root/.supervisor-streams`. The controller creates it at startup, so an upgraded factory needs no manual step; the old `supervisor-streams` folder under the state folder is no longer used and can be removed. The controller changes permissions only on a folder it has just created, uses an existing folder only when it already has the expected owner, group and mode, and at startup removes only its own session folders, including those left by 4.6.0. If another account swaps in or pre-creates the stream folder, the controller changes and deletes nothing: the Supervisor terminal still attaches and accepts input, live output is off and the terminal shows the reason (`stream_folder_refused`) until an admin removes the folder. The controller log names the cause and the folder's path, and is where an admin finds it. `layout.work_root` reports a generic permissions failure when that folder has the wrong owner, group or mode, but does not report unexpected entries in it. `layout.work_root` now checks that the agent user can traverse every folder on the path, and the terminal says "Live output is unavailable" when the pane's output pipe stops ([#2568](https://github.com/albiexai/synth-city/issues/2568)).
+- **The web Supervisor terminal shows live output in Dedicated mode.** The Supervisor stream folder moved from the controller's private state folder, which the agent user could not reach, to `work_root/.supervisor-streams`. The controller creates it at startup, so an upgraded factory needs no manual step; the old `supervisor-streams` folder under the state folder is no longer used and can be removed. The controller changes permissions only on a folder it has just created, uses an existing folder only when it already has the expected owner, group and mode, and at startup removes only its own session folders, including those left by 4.6.0. If another account swaps in or pre-creates the stream folder, the controller changes and deletes nothing: the Supervisor terminal still attaches and accepts input, live output is off and the terminal shows the reason (`stream_folder_refused`) until an admin removes the folder. There is one accepted exception: an empty controller-owned `0700` folder that replaces the new folder during creation becomes the stream folder, and gets mode `2750` and the shared group. The controller log names the cause and the folder's path, and is where an admin finds it. `layout.work_root` reports a generic permissions failure when that folder has the wrong owner, group or mode, but does not report unexpected entries in it. `layout.work_root` now checks that the agent user can traverse every folder on the path, and the terminal says "Live output is unavailable" when the pane's output pipe stops ([#2568](https://github.com/albiexai/synth-city/issues/2568)).
 
 ### Known limits
 

@@ -9,6 +9,9 @@ from app.database import Base
 from app.models.database import AgentTeamPreset, GithubWorkItem, TeamGithubScope
 from app.services.github_team_idle_service import GithubTeamIdleService
 
+from tests.agent_teams.conftest import app_on
+from tests.auth_clients import member
+
 
 @pytest_asyncio.fixture
 async def db(tmp_path):
@@ -125,11 +128,8 @@ async def test_check_result_progress_clears_idle_but_observation_time_does_not(d
 
 @pytest.mark.asyncio
 async def test_idle_is_visible_through_the_summary_http_response_and_clears(db,monkeypatch):
-    from types import SimpleNamespace
     from datetime import timezone
-    import httpx
     from app.main import app
-    from app.database import get_db
     from app.api.v1 import agent_teams
     from app.models.github_work_progress_schemas import GithubPublicationObservation,GithubWorkProgressResponse
     from app.services.agent_team_summary_service import AgentTeamSummaryService
@@ -151,10 +151,8 @@ async def test_idle_is_visible_through_the_summary_http_response_and_clears(db,m
     cache_clock = 0.0
     monkeypatch.setattr(summary, '_clock', lambda: cache_clock)
     monkeypatch.setattr(agent_teams, 'agent_team_summary_service', summary)
-    async def override():yield db
-    app.dependency_overrides[get_db]=override
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://fixture') as client:
+    with app_on(db) as app:
+        async with member(app, db) as client:
             url=f'/api/v1/agent-teams/presets/{team_id}/summary'
             first=await client.get(url);assert first.status_code==200
             assert await db.get(GithubTeamProgress,team_id) is None
@@ -177,7 +175,6 @@ async def test_idle_is_visible_through_the_summary_http_response_and_clears(db,m
             cache_clock += 10
             third = await client.get(url)
             assert not [a for a in third.json()['attention'] if a['code'] == 'team_idle']
-    finally:app.dependency_overrides.clear()
 
 
 @pytest.mark.asyncio

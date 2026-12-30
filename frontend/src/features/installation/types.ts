@@ -49,6 +49,8 @@ export interface SettingRow {
   restart_needed: boolean
   pending_value: string | null
   pending_change: boolean
+  /** A setting of an older version that is still set. Nothing reads it. */
+  no_longer_used?: boolean
 }
 
 export interface InstallationSettings {

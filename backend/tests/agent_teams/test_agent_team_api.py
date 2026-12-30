@@ -3,12 +3,10 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, text
 
-from app.database import get_db
 from app.api.v1.agent_teams import _scope_auth_configured
 from app.config import settings
 from app.main import app
@@ -24,7 +22,9 @@ from app.models.database import (
 from app.models.schemas import AgentTeamPresetCreate, AgentTeamSlotCreate
 from app.services.agent_team_service import agent_team_service
 from app.services.github_app_auth_service import github_app_auth_service
+from tests.agent_teams.conftest import app_on, direct, make_admin
 from tests.agent_teams.test_github_verification_service import _database as _team_database
+from tests.auth_clients import admin, emergency_key, member
 
 
 @pytest.mark.asyncio
@@ -54,9 +54,8 @@ async def test_leader_timestamp_round_trip_preserves_instant_and_stale_refusal(s
     )
     for confirmation_zone in cases:
         tmp_path = tmp_path_factory.mktemp("case")
-        with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
-                await _check_leader_timestamp_round_trip_preserves_instant_and_stale_refusal(client, db, tmp_path, confirmation_zone, stale)
+        async with _team_database() as db, _team_client(db) as client:
+            await _check_leader_timestamp_round_trip_preserves_instant_and_stale_refusal(client, db, tmp_path, confirmation_zone, stale)
 
 
 async def _check_leader_timestamp_round_trip_preserves_instant_and_stale_refusal(client, db, tmp_path, confirmation_zone, stale):
@@ -66,6 +65,7 @@ async def _check_leader_timestamp_round_trip_preserves_instant_and_stale_refusal
     preset = await db.get(AgentTeamPreset, created.id)
     preset.updated_at = stamp
     await db.commit()
+    await direct(db, created.id)
     confirmed = stamp - timedelta(seconds=1) if stale else stamp
     if confirmation_zone is not None:
         confirmed = confirmed.replace(tzinfo=timezone.utc).astimezone(confirmation_zone)
@@ -129,6 +129,7 @@ async def test_delivery_policy_operator_api_records_defaults_and_explicit_attemp
                           github_updated_at=datetime.utcnow(), dispatch_nonce="fixture-nonce", dispatch_status="dispatched")
     db.add(item)
     await db.commit()
+    await direct(db, preset.id)
     response = await client.patch(f"/api/v1/agent-teams/github-scopes/{scope.id}/delivery-policy", json={
         "expected_revision": 1, "reason": "Fixture change",
         "policy": FactoryDeliveryPolicy(required_checks=[{"name": "Project tests"}]).model_dump(),
@@ -141,6 +142,7 @@ async def test_delivery_policy_operator_api_records_defaults_and_explicit_attemp
         "expected_policy_revision": None, "target_policy_revision": 2, "reason": "Explicit adoption",
     })
     assert response.status_code == 200 and response.json()["policy"]["required_checks"][0]["name"] == "Project tests"
+    await make_admin(db)
     history = await client.get(f"/api/v1/agent-teams/github-scopes/{scope.id}/delivery-policy/history")
     assert history.status_code == 200 and len(history.json()["events"]) == 2
     assert history.json()["events"][0]["work_item_id"] == item.id
@@ -148,15 +150,15 @@ async def test_delivery_policy_operator_api_records_defaults_and_explicit_attemp
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_delivery_policy_endpoints_require_operator_authority(client):
+async def test_delivery_policy_endpoints_require_operator_authority(key_client):
     for method, path, body in [
         ("PATCH", "/github-scopes/1/delivery-policy", {"expected_revision": 1, "policy": {}, "reason": "Fixture"}),
         ("PATCH", "/github-work-items/1/delivery-policy", {"expected_dispatch_nonce": "fixture", "expected_scope_revision": 0,
                                                          "target_policy_revision": 1, "reason": "Fixture"}),
         ("GET", "/github-scopes/1/delivery-policy/history", None),
     ]:
-        response = await client.request(method, "/api/v1/agent-teams" + path,
-                                        json=body, headers={"X-Synth-City-Operator-Token": "invalid"})
+        response = await key_client.request(method, "/api/v1/agent-teams" + path,
+                                            json=body, headers={"X-Synth-City-Operator-Token": "invalid"})
         assert response.status_code == 401
 
 
@@ -189,32 +191,25 @@ def test_scope_auth_configuration_is_truthful_for_selected_mode(cases):
 
 
 @pytest_asyncio.fixture
-async def client(db, monkeypatch):
-    async with _team_client(db, monkeypatch) as c:
+async def client(db):
+    async with _team_client(db) as c:
         yield c
 
 
 @asynccontextmanager
-async def _team_client(db, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "agent-team-api-test-operator-token")
-    async def _override():
-        yield db
-
-    previous = app.dependency_overrides.get(get_db)
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    try:
-        async with httpx.AsyncClient(
-            transport=transport,
-            base_url="http://test",
-            headers={"X-Synth-City-Operator-Token": "agent-team-api-test-operator-token"},
-        ) as c:
+async def _team_client(db):
+    """A signed-in member. Who creates a team over HTTP becomes its Director."""
+    with app_on(db) as app:
+        async with member(app, db) as c:
             yield c
-    finally:
-        if previous is None:
-            app.dependency_overrides.pop(get_db, None)
-        else:
-            app.dependency_overrides[get_db] = previous
+
+
+@pytest_asyncio.fixture
+async def key_client(db):
+    """A factory with an emergency key, for the requests that send a wrong one."""
+    with app_on(db) as app:
+        async with emergency_key(app) as c:
+            yield c
 
 
 @pytest.fixture(autouse=True)
@@ -265,6 +260,7 @@ async def test_launch_conflict_returns_updated_plan(client, db, tmp_path):
             ],
         ),
     )
+    await direct(db, preset.id)
     plan_response = await client.post(f"/api/v1/agent-teams/presets/{preset.id}/plan-launch", json={})
     assert plan_response.status_code == 200
     old_hash = plan_response.json()["plan_hash"]
@@ -796,7 +792,7 @@ async def test_github_scope_rejects_invalid_build_templates(tmp_path_factory):
     for field, value in cases:
         tmp_path = tmp_path_factory.mktemp("case")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await _check_github_scope_rejects_invalid_build_templates(client, monkeypatch, tmp_path, field, value)
 
 
@@ -850,9 +846,10 @@ async def test_github_scope_rejects_invalid_repo_path(client, tmp_path):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_github_scope_create_missing_preset_returns_404(client, tmp_path):
+async def test_github_scope_create_missing_preset_returns_404(client, db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
+    await make_admin(db)  # nobody directs a missing team
 
     response = await client.post(
         "/api/v1/agent-teams/presets/999999/github-scopes",
@@ -991,6 +988,7 @@ async def test_github_work_item_feed_and_retry_guard(client, db, tmp_path):
     db.add_all([escalated, active])
     await db.commit()
 
+    await direct(db, preset.id)
     feed_response = await client.get(
         f"/api/v1/agent-teams/presets/{preset.id}/github-work-items"
     )
@@ -1009,13 +1007,13 @@ async def test_github_work_item_feed_and_retry_guard(client, db, tmp_path):
 
     retry_response = await client.post(
         f"/api/v1/agent-teams/github-work-items/{escalated.id}/retry",
-        json={"reason": "prerequisite #816 merged"},
+        json={"reason": "disk space is free again"},
     )
     assert retry_response.status_code == 200
     body = retry_response.json()
     assert body["dispatch_status"] == "pending"
     assert body["escalation_reason"] is None
-    assert body["pending_reason"] == "retry requested: prerequisite #816 merged"
+    assert body["pending_reason"] == "retry requested: disk space is free again"
     assert body["handoff_state"] is None
     assert body["handoff_target_slot_id"] is None
     assert body["pr_number"] is None
@@ -1047,7 +1045,7 @@ async def _create_retry_work_item(db, *, pr_number: int | None) -> GithubWorkIte
         pr_number=pr_number,
     )
     db.add(item)
-    await db.commit()
+    await direct(db, preset.id)
     return item
 
 
@@ -1132,6 +1130,7 @@ async def test_leader_assignment_is_explicit_and_survives_reorder(client, db, tm
         ),
     )
     assert preset.leader_slot_id is None
+    await direct(db, preset.id)
     leader_slot = preset.slots[1]
     response = await client.put(
         f"/api/v1/agent-teams/presets/{preset.id}/leader",
@@ -1155,15 +1154,16 @@ async def test_leader_assignment_is_explicit_and_survives_reorder(client, db, tm
     )
     assert reordered.leader_slot_id == leader_slot.id
 
-    missing = await client.put(
-        "/api/v1/agent-teams/presets/999999/leader",
-        json={
-            "leader_slot_id": leader_slot.id,
-            "expected_leader_slot_id": None,
-            "expected_updated_at": preset.updated_at.isoformat(),
-            "reason": "Check a missing team safely.",
-        },
-    )
+    async with admin(app, db) as factory_admin:  # nobody directs a missing team
+        missing = await factory_admin.put(
+            "/api/v1/agent-teams/presets/999999/leader",
+            json={
+                "leader_slot_id": leader_slot.id,
+                "expected_leader_slot_id": None,
+                "expected_updated_at": preset.updated_at.isoformat(),
+                "reason": "Check a missing team safely.",
+            },
+        )
     assert missing.status_code == 404
     assert missing.json()["detail"]["code"] == "team_not_found"
 
@@ -1184,14 +1184,13 @@ async def test_leader_assignment_is_explicit_and_survives_reorder(client, db, tm
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_team_creation_requires_operator(client):
-    response = await client.post(
+async def test_team_creation_requires_operator(nobody):
+    response = await nobody.post(
         "/api/v1/agent-teams/presets",
-        headers={"X-Synth-City-Operator-Token": ""},
         json={"name": "Denied creation", "slots": []},
     )
     assert response.status_code == 401
-    assert response.json()["detail"] == "operator_token_required"
+    assert response.json()["detail"] == "signin_required"
 
 
 @pytest.mark.invariant
@@ -1202,17 +1201,17 @@ async def test_campaign_fields_need_director_key():
         'wrong-key',
     )
     for key in cases:
-        with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
-                await _check_campaign_fields_need_director_key(client, key)
+        async with _team_database() as db, _team_client(db) as client:
+            await _check_campaign_fields_need_director_key(client, key)
 
 
 async def _check_campaign_fields_need_director_key(client, key):
     created = await client.post("/api/v1/agent-teams/presets", json={"name": "Campaign", "slots": []})
     path = f'/api/v1/agent-teams/presets/{created.json()["id"]}'
     changes = {"backlog_milestone": "Campaign", "planned_decisions": [{"text": "Decide promotion.", "state": "later"}]}
-    denied = await client.patch(path, json=changes, headers={"X-Synth-City-Operator-Token": key,
-                                                           "X-Synth-City-Session-Token": "synthetic-session-key"})
+    async with emergency_key(app) as configured:
+        denied = await configured.patch(path, json=changes, headers={
+            "X-Synth-City-Operator-Token": key, "X-Synth-City-Session-Token": "synthetic-session-key"})
     assert denied.status_code == 401
     unchanged = (await client.get(path)).json()
     assert unchanged["backlog_milestone"] is None and unchanged["planned_decisions"] is None
@@ -1233,16 +1232,15 @@ async def test_campaign_fields_reject_invalid_public_metadata():
         {'backlog_milestone': 'Two\nlines'},
     )
     for changes in cases:
-        with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
-                created = await client.post("/api/v1/agent-teams/presets", json={"name": "Campaign", "slots": []})
-                response = await client.patch(f'/api/v1/agent-teams/presets/{created.json()["id"]}', json=changes)
-                assert response.status_code == 422
+        async with _team_database() as db, _team_client(db) as client:
+            created = await client.post("/api/v1/agent-teams/presets", json={"name": "Campaign", "slots": []})
+            response = await client.patch(f'/api/v1/agent-teams/presets/{created.json()["id"]}', json=changes)
+            assert response.status_code == 422
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_v18_leader_update_invalid_change_matrix(client, db, tmp_path):
+async def test_v18_leader_update_invalid_change_matrix(client, nobody, key_client, db, tmp_path):
     """V18: invalid-change matrix for the protected Leader update route."""
     repo = tmp_path / "v18-repo"
     repo.mkdir()
@@ -1258,6 +1256,7 @@ async def test_v18_leader_update_invalid_change_matrix(client, db, tmp_path):
     ]))
     a1, _a2, a3_disabled = team_a.slots[0], team_a.slots[1], team_a.slots[2]
     b1_cross = team_b.slots[0]
+    await direct(db, team_a.id)
     endpoint = f"/api/v1/agent-teams/presets/{team_a.id}/leader"
     stamp = team_a.updated_at.isoformat()
 
@@ -1266,11 +1265,10 @@ async def test_v18_leader_update_invalid_change_matrix(client, db, tmp_path):
                 "expected_updated_at": updated_at or stamp, "reason": reason}
 
     # Unauthorized: missing and wrong operator credentials are refused.
-    missing_auth = await client.put(endpoint, headers={"X-Synth-City-Operator-Token": ""},
-                                    json=payload(a1.id))
+    missing_auth = await nobody.put(endpoint, json=payload(a1.id))
     assert missing_auth.status_code == 401
-    wrong_auth = await client.put(endpoint, headers={"X-Synth-City-Operator-Token": "v18-wrong"},
-                                  json=payload(a1.id))
+    wrong_auth = await key_client.put(endpoint, headers={"X-Synth-City-Operator-Token": "v18-wrong"},
+                                      json=payload(a1.id))
     assert wrong_auth.status_code == 401
 
     # Missing slot: refused without any assignment change.
@@ -1371,6 +1369,7 @@ async def test_v18_leader_update_quiescence_blockers_and_competing_updates(clien
     team_id, q1_id, q2_id, scope_id, item_id = team.id, q1.id, q2.id, scope.id, item.id
     endpoint = f"/api/v1/agent-teams/presets/{team_id}/leader"
 
+    await direct(db, team_id)
     async def attempt(slot_id, reason="V18 quiescence blockers"):
         preset = await agent_team_service.get_preset(db, team_id)
         return await client.put(endpoint, json={
@@ -1625,6 +1624,7 @@ async def test_activation_readiness_names_binding_and_provider_gaps(client, db, 
     db.add(scope)
     await db.commit()
 
+    await make_admin(db)
     readiness = await client.get(f"/api/v1/agent-teams/github-scopes/{scope.id}/activation-readiness")
     assert readiness.status_code == 200
     body = readiness.json()
@@ -1643,8 +1643,6 @@ async def _readiness_team(db, monkeypatch, tmp_path, name, workers):
     # binding. Individual cases can override the returned verdicts.
     monkeypatch.setattr("app.utils.peer_process.pane_is_alive_strict",
                         lambda pane_pid, proc_start: True)
-    from app.config import settings as app_settings
-    monkeypatch.setattr(app_settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr("app.utils.peer_process.pane_agent_argv",
                         lambda pane_pid, proc_start: ["codex", "exec", "--yolo"])
     from unittest.mock import AsyncMock
@@ -1667,7 +1665,7 @@ async def _readiness_team(db, monkeypatch, tmp_path, name, workers):
     scope = TeamGithubScope(preset_id=preset.id, repo_owner="example", repo_name=name,
                             repo_path=str(repo))
     db.add(scope)
-    await db.flush()
+    await make_admin(db)
     return preset, scope, repo
 
 
@@ -1698,7 +1696,7 @@ async def test_readiness_requires_recent_owner_heartbeat(tmp_path_factory):
     ):
         tmp_path = tmp_path_factory.mktemp("scenario")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await check(client, db, monkeypatch, tmp_path)
 
 
@@ -1723,7 +1721,7 @@ async def test_readiness_rejects_two_live_owner_bindings(tmp_path_factory):
     ):
         tmp_path = tmp_path_factory.mktemp("scenario")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await check(client, db, monkeypatch, tmp_path)
 
 
@@ -1761,7 +1759,7 @@ async def test_readiness_accepts_distinct_live_owners(tmp_path_factory):
     ):
         tmp_path = tmp_path_factory.mktemp("scenario")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await check(client, db, monkeypatch, tmp_path)
 
 
@@ -1788,7 +1786,7 @@ async def test_configuration_observation_bounds_oversized_rosters(tmp_path_facto
     ):
         tmp_path = tmp_path_factory.mktemp("scenario")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await check(client, db, monkeypatch, tmp_path)
 
 
@@ -1815,6 +1813,7 @@ async def _check_configuration_observation_is_bounded_and_flags_incomplete(clien
 
     monkeypatch.setattr(agent_team_service, "bounded_slots_for_preset", spy_projection)
     monkeypatch.setattr(agent_teams_module, "_CONFIGURATION_OBSERVATION_PRESET_LIMIT", 2)
+    await make_admin(db)
     observation = await client.get("/api/v1/agent-teams/configuration-observation")
     body = observation.json()
     assert observation.status_code == 200
@@ -1837,7 +1836,7 @@ async def test_readiness_returns_a_bounded_projection(tmp_path_factory):
     ):
         tmp_path = tmp_path_factory.mktemp("scenario")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await check(client, db, monkeypatch, tmp_path)
 
 
@@ -1852,13 +1851,12 @@ async def _check_activation_readiness_reports_bounded_context(client, db, monkey
         "app.services.agent_team_service.agent_mail_service.sync_observed_sessions", AsyncMock())
     monkeypatch.setattr("app.services.agent_team_service.discover_agent_sessions", lambda: [])
     slots = [AgentTeamSlotCreate(display_name=f"BR {i}", provider="codex-cli", repo_path=str(repo)) for i in range(65)]
-    from app.config import settings as app_settings
-    monkeypatch.setattr(app_settings, "mail_capability_tokens_required", True)
     preset = await agent_team_service.create_preset(db, AgentTeamPresetCreate(name="Bounded readiness", slots=slots))
     scope = TeamGithubScope(preset_id=preset.id, repo_owner="example", repo_name="bounded-ready",
                             repo_path=str(repo))
     db.add(scope)
     await db.commit()
+    await make_admin(db)
     readiness = await client.get(f"/api/v1/agent-teams/github-scopes/{scope.id}/activation-readiness")
     codes = {blocker["code"] for blocker in readiness.json()["blockers"]}
     assert codes == {"readiness_context_limit"}
@@ -1888,6 +1886,7 @@ async def _check_configuration_observation_skips_hydration_for_oversized_rosters
         return original_slot_response(slot)
 
     monkeypatch.setattr(agent_team_service, "_slot_response", spy_slot_response)
+    await make_admin(db)
     observation = await client.get("/api/v1/agent-teams/configuration-observation")
     body = observation.json()
     assert body["complete"] is False
@@ -1993,6 +1992,7 @@ async def test_v21_valid_issued_plan_is_invalidated_through_covered_state_change
         slots=[AgentTeamSlotCreate(display_name="EP Worker", provider="codex-cli", repo_path=str(repo))],
     ))
 
+    await direct(db, preset.id)
     issued = await client.post(f"/api/v1/agent-teams/presets/{preset.id}/plan-launch", json={})
     assert issued.status_code == 200
     issued_hash = issued.json()["plan_hash"]
@@ -2060,6 +2060,7 @@ async def test_scope_update_guards_effective_changes_under_residual_workspace_au
     scope_id = scope.id
 
     # Effective installation change under residual authority: refused.
+    await direct(db, preset.id)
     refused_installation = await client.patch(
         f"/api/v1/agent-teams/github-scopes/{scope_id}",
         json={"github_auth_mode": "app"},
@@ -2131,6 +2132,7 @@ async def test_scope_effective_installation_change_refused_under_active_use(
     # Re-enable the disabled scope with unchanged identity and auth; the
     # installation resolves to a different id. The effective change is refused
     # under active use without a workspace lease.
+    await direct(db, preset.id)
     refused = await client.patch(
         f"/api/v1/agent-teams/github-scopes/{scope_id}",
         json={"enabled": True},
@@ -2256,6 +2258,7 @@ async def test_v28_active_team_third_scope_save_preserves_authority_and_intake(
 
     # Discarded-response reconciliation simulation: the create succeeds and
     # the response is discarded, as if the client never received it.
+    await direct(db, preset.id)
     created = await client.post(
         f"/api/v1/agent-teams/presets/{preset.id}/github-scopes",
         json={"repo_owner": "example", "repo_name": "third-repo", "repo_path": str(repo),
@@ -2734,7 +2737,7 @@ async def test_readiness_is_ready_at_once_after_a_restart_left_a_dead_old_sessio
     for which in cases:
         tmp_path = tmp_path_factory.mktemp("case")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 """#747: the old pane is gone, its session is still connected, and the binding row went with it."""
                 _preset, scope, _probes = await _restarted_team(
                     db, monkeypatch, tmp_path, f"Restart{which}",
@@ -2780,7 +2783,7 @@ async def test_readiness_never_skips_a_session_whose_liveness_is_unknown(tmp_pat
     for old_binding in cases:
         tmp_path = tmp_path_factory.mktemp("case")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 """Only a CONFIRMED dead pane (False) is skipped. Unknown (None) stays a refusal, never ready."""
                 _preset, scope, _probes = await _restarted_team(
                     db, monkeypatch, tmp_path, f"Unknown{old_binding}",
@@ -2816,7 +2819,7 @@ async def test_readiness_ignores_ineligible_dead_predecessors(tmp_path_factory):
     ):
         tmp_path = tmp_path_factory.mktemp("scenario")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await check(client, db, monkeypatch, tmp_path)
 
 
@@ -2895,7 +2898,7 @@ async def test_readiness_is_stable_and_read_only(tmp_path_factory):
     ):
         tmp_path = tmp_path_factory.mktemp("scenario")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await check(client, db, monkeypatch, tmp_path)
 
 
@@ -2980,7 +2983,7 @@ async def test_readiness_requires_the_bound_executable(tmp_path_factory):
     ):
         tmp_path = tmp_path_factory.mktemp("scenario")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await check(client, db, monkeypatch, tmp_path)
 
 
@@ -3011,27 +3014,6 @@ async def _check_readiness_shell_with_provider_argument_does_not_confirm_identit
     readiness = await client.get(f"/api/v1/agent-teams/github-scopes/{scope.id}/activation-readiness")
     codes = {blocker["code"] for blocker in readiness.json()["blockers"]}
     assert "owner_binding_native_identity" in codes
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_readiness_requires_capability_token_enforcement(client, db, monkeypatch, tmp_path):
-    """I05: stored capability hashes never prove enforcement; the current
-    capability-token enforcement requirement must hold."""
-    from app.config import settings as app_settings
-
-    preset, scope, _repo = await _readiness_team(db, monkeypatch, tmp_path, "CapReq", 1)
-    _bind_owner(db, preset, preset.slots[1].id, 1006, 8106, last_seen=datetime.utcnow())
-    await db.commit()
-    enabled = await client.get(f"/api/v1/agent-teams/github-scopes/{scope.id}/activation-readiness")
-    enabled_codes = {blocker["code"] for blocker in enabled.json()["blockers"]}
-    assert "capability_tokens_not_required" not in enabled_codes
-
-    monkeypatch.setattr(app_settings, "mail_capability_tokens_required", False)
-    disabled = await client.get(f"/api/v1/agent-teams/github-scopes/{scope.id}/activation-readiness")
-    codes = {blocker["code"] for blocker in disabled.json()["blockers"]}
-    assert "capability_tokens_not_required" in codes
-    assert disabled.json()["status"] == "blocked"
 
 
 @pytest.mark.invariant
@@ -3138,7 +3120,7 @@ async def test_readiness_collection_growth_keeps_bounds_and_refuses_partial_stat
         "owner_binding_ambiguous", "owner_binding_missing",
         "leader_binding_stale", "leader_binding_missing",
         "leader_binding_ambiguous", "provider_mail_not_ready",
-        "capability_tokens_not_required", "readiness_context_limit",
+        "readiness_context_limit",
     } for blocker in body["blockers"])
 
 
@@ -3204,7 +3186,7 @@ async def test_readiness_needs_the_exact_opencode_2_member(tmp_path_factory, cas
     for argv, ready in cases:
         tmp_path = tmp_path_factory.mktemp("case")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await _check_readiness_needs_the_exact_opencode_2_member(client, db, monkeypatch, tmp_path, argv, ready)
 
 
@@ -3236,7 +3218,7 @@ async def test_readiness_opencode_registration_comes_from_the_private_server(tmp
     for server_argv, accepted in cases:
         tmp_path = tmp_path_factory.mktemp("case")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await _check_readiness_opencode_registration_comes_from_the_private_server(client, db, monkeypatch, tmp_path, server_argv, accepted)
 
 
@@ -3871,7 +3853,7 @@ async def test_readiness_confirms_muse_identity_by_its_registered_executable(tmp
     for argv, confirmed in cases:
         tmp_path = tmp_path_factory.mktemp("case")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await _check_readiness_confirms_muse_identity_by_its_registered_executable(client, db, monkeypatch, tmp_path, argv, confirmed)
 
 
@@ -3909,7 +3891,7 @@ async def test_readiness_confirms_antigravity_identity_by_its_registered_executa
     for argv, confirmed in cases:
         tmp_path = tmp_path_factory.mktemp("case")
         with pytest.MonkeyPatch.context() as monkeypatch:
-            async with _team_database() as db, _team_client(db, monkeypatch) as client:
+            async with _team_database() as db, _team_client(db) as client:
                 await _check_readiness_confirms_antigravity_identity_by_its_registered_executable(client, db, monkeypatch, tmp_path, argv, confirmed)
 
 

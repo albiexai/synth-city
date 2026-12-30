@@ -21,8 +21,8 @@ All 68 `Settings` fields in v4.6 are grouped below.
 
 | Variable | Type | Default | Notes |
 |---|---|---|---|
-| `APP_NAME` | `str` | `"Albiex Synth City"` | FastAPI title and `name` field on `/health` and fallback `/` |
-| `APP_VERSION` | `str` | `"4.6.0"` | FastAPI version and `version` field on `/health` and fallback `/` |
+| `APP_NAME` | `str` | `"Albiex Synth City"` | FastAPI title, and the `name` field on `/api/v1/health` and the fallback `/` |
+| `APP_VERSION` | `str` | `"4.6.0"` | FastAPI version, and the `version` field on `/api/v1/health` |
 | `DEBUG` | `bool` | `false` | Enables SQLAlchemy SQL statement logging (`echo=DEBUG`); bound parameter values stay redacted (`hide_parameters=True`) |
 | `API_V1_PREFIX` | `str` | `"/api/v1"` | URL prefix for all v1 API routes |
 | `CORS_ORIGINS` | `list[str]` | `["http://localhost:5173", "http://127.0.0.1:5173"]` | Allowed CORS origins; also used for `ui` vs `api` audit attribution when checking the browser `Origin` header |
@@ -73,7 +73,7 @@ These four process-local controls govern the shared cached Factory read projecti
 |---|---|---|---|
 | `BRIDGE_ATTACHMENT_DIR` | `str` | `"~/.albiex-synth-city/bridge-attachments"` | Controller storage directory for uploaded terminal image attachments |
 | `BRIDGE_ATTACHMENT_AGENT_ROOT` | `str \| null` | `null` | Optional path prefix mapping controller storage paths to the path visible inside the agent session (for cross-user or remapped mounts) |
-| `BRIDGE_ATTACHMENT_MAX_BYTES` | `int` | `10485760` | Maximum attachment upload size in bytes (10 MiB) |
+| `BRIDGE_ATTACHMENT_MAX_BYTES` | `int` | `10485760` | Maximum size in bytes (10 MiB) of an uploaded terminal image, and of each [image or file in the chat](/features/supervisor-chat#images-and-files) in both directions |
 | `BRIDGE_ATTACHMENT_RETENTION_DAYS` | `int` | `7` | Retention window before expired attachments are pruned on startup and cleanup |
 | `BRIDGE_ATTACHMENT_MAX_PER_SESSION_PER_DAY` | `int` | `100` | Daily attachment upload cap per live session target |
 
@@ -81,25 +81,31 @@ These four process-local controls govern the shared cached Factory read projecti
 
 | Variable | Type | Default | Notes |
 |---|---|---|---|
-| `OPERATOR_TOKEN` | `str` | `""` | Shared host Director key sent in `X-Synth-City-Operator-Token`; hidden from `repr`. Empty disables optional settings-write/file-read gates and causes strict `require_operator` routes to fail closed with `503 operator_token_unconfigured`. With sign-in on, this key is the emergency key and acts as the bootstrap admin. Sign-in requires it |
-| `MAIL_CAPABILITY_TOKENS_REQUIRED` | `bool` | `true` | Requires per-session Agent Mail capability tokens (`X-Synth-City-Session-Token`) and Linux `/proc` pane liveness checks on slot-bound sessions. Sign-in requires it to be `true` |
+| `OPERATOR_TOKEN` | `str` | `""` | The emergency key, sent in `X-Synth-City-Operator-Token`; hidden from `repr`. Optional: people sign in, and agents use their Mail token. It acts as the bootstrap admin, but it cannot own a Supervisor. Without it, a request that sends a key gets `503 operator_token_unconfigured` |
+| `MAIL_CAPABILITY_TOKENS_REQUIRED` | any | none | No longer used: an agent always needs its Agent Mail token (`X-Synth-City-Session-Token`). Any value is accepted and ignored, and the backend logs a warning at startup. Remove the line |
 
 ### GitHub sign-in and user sessions
 
-Sign-in is off by default. It turns on only when `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `OPERATOR_TOKEN` and `SYNTH_CITY_PUBLIC_URL` are all set and `MAIL_CAPABILITY_TOKENS_REQUIRED` is `true`. See [Users and team Directors](/guide/users-and-team-directors).
+Everyone must sign in. This does not depend on the GitHub settings below, on `OPERATOR_TOKEN` or on a retired setting. `synth-city sign-in` signs in the first admin [from the factory's own computer](/guide/users-and-team-directors#from-the-factory-s-own-computer). See [Users and team Directors](/guide/users-and-team-directors).
+
+GitHub sign-in is available when the client ID and the client secret are not blank and `SYNTH_CITY_PUBLIC_URL` is a plain HTTPS address, with no user name, query or fragment.
 
 | Variable | Type | Default | Bounds / Notes |
 |---|---|---|---|
+| `SIGNIN_REQUIRED` | any | none | No longer used: sign-in is always required. Any value is accepted and ignored, and the backend logs a warning at startup. Remove the line |
 | `GITHUB_OAUTH_CLIENT_ID` | `str` | `""` | Client ID of the GitHub OAuth App used for browser and device sign-in |
 | `GITHUB_OAUTH_CLIENT_SECRET` | `str` | `""` | Client secret of the GitHub OAuth App, used for the browser code exchange; hidden from `repr` |
 | `GITHUB_OAUTH_BASE_URL` | `str` | `"https://github.com"` | Base URL for the GitHub authorize, token and device-code endpoints |
 | `GITHUB_API_BASE_URL` | `str` | `"https://api.github.com"` | Hidden from `repr`. Used only when `TEST_INSTANCE=true`, to read the signed-in user's profile from a test server. Otherwise ignored, and the backend logs a warning at startup if it is changed |
-| `GITHUB_DEVICE_FLOW_ENABLED` | `bool` | `false` | Enables device-code sign-in for clients. Has no effect while sign-in is off |
+| `GITHUB_DEVICE_FLOW_ENABLED` | `bool` | `false` | Enables device-code sign-in for clients. Has no effect while GitHub sign-in is not available |
 | `SYNTH_CITY_PUBLIC_URL` | `str` | `""` | Public base URL of the factory; the OAuth callback is `<SYNTH_CITY_PUBLIC_URL>/auth/callback` |
-| `USER_SESSION_IDLE_MINUTES` | `int` | `720` | `>= 15`; a user session expires after this much inactivity. Activity is recorded at most once every five minutes, so expiry can occur up to five minutes early |
-| `USER_SESSION_MAX_HOURS` | `int` | `168` | `>= 1`; absolute session lifetime from sign-in. Device sessions are capped at 24 hours; mobile sessions use `MOBILE_SESSION_MAX_HOURS` |
-| `MOBILE_SESSION_MAX_HOURS` | `int` | `720` | `>= 1`; absolute lifetime of a read-only mobile session (30 days) |
+| `USER_SESSION_IDLE_MINUTES` | `int` | `720` | `>= 15`; a user session expires after this much inactivity. Activity is recorded at most once every five minutes, so expiry can occur up to five minutes early. A remembered session has no idle limit unless you set this |
+| `USER_SESSION_MAX_HOURS` | `int` | `168` | `>= 1`; absolute session lifetime from sign-in. Device sessions are capped at 24 hours; mobile sessions use `MOBILE_SESSION_MAX_HOURS`. A remembered session lasts 7 days (GitHub) or 30 days (local), and a value you set here can only shorten it, `168` included |
+| `MOBILE_SESSION_MAX_HOURS` | `int` | `720` | `>= 1`; absolute lifetime of a mobile session (30 days). A mobile session reads. It can also control its owner's own Supervisor if the owner allowed that at sign-in |
 | `MOBILE_SESSION_IDLE_MINUTES` | `int` | `10080` | `>= 15`; a mobile session expires after this much inactivity (seven days) |
+| `SLACK_APP_TOKEN` | `str` | `""` | App-level token of the Slack app (`xapp-…`); hidden from `repr`. With both Slack tokens set, the controller connects to Slack when it starts; see [Connect Slack](/guide/connect-slack). Read from `backend/.env` only: when this variable or `SLACK_BOT_TOKEN` is exported, the backend removes it from its environment at the start and keeps Slack off. Remove the exported variable and restart the backend. Until then, the operating system still shows it for the backend process |
+| `SLACK_BOT_TOKEN` | `str` | `""` | Bot token of the Slack app (`xoxb-…`); hidden from `repr`. The same rules as for `SLACK_APP_TOKEN`. Slack is off unless both are set |
+| `SUPERVISOR_PERMISSION_MODES` | `str` | `"unattended,ask"` | Comma-separated list of the permission modes a Supervisor launch may use: `unattended`, `ask`, `full_access`. The first entry is the default. The backend does not start with any other entry. The mode is recorded with the session. `unattended` refuses what is not allowed, without a question; `ask` stops at each prompt; `full_access` refuses nothing. See [Permission limits](/guide/supervisor-guide#permission-limits) |
 
 ### GitHub integration and autonomous dispatch
 
@@ -128,7 +134,7 @@ Nine of these timing/publication fields can be overridden per team preset (seven
 | `GITHUB_OWNER_IDLE_TIMEOUT_SECONDS` | `int` | `900` | Default idle threshold before nudging an active work-item owner (overridable per team via `TeamWorkSettings`, `60..86400`) |
 | `GITHUB_TEAM_IDLE_TIMEOUT_SECONDS` | `int` | `1800` | `30..86400`; default idle threshold for team-level idle detection (overridable per team via `TeamWorkSettings`) |
 | `MAIL_REQUEST_UNANSWERED_SECONDS` | `int` | `1200` | `60..86400`; age after which a pending context request or handoff to an idle member is flagged as unanswered (overridable per team via `TeamWorkSettings`) |
-| `WAKE_FOLLOWUP_ENABLED` | `bool` | `true` | Repeats a delivered wake once when no activity follows within `WAKE_FOLLOWUP_DELAY_SECONDS` (overridable per team via `TeamWorkSettings`) |
+| `WAKE_FOLLOWUP_ENABLED` | `bool` | `true` | Repeats a delivered wake once when no activity follows within `WAKE_FOLLOWUP_DELAY_SECONDS`, and sends a wake that the 30-second cooldown held back (overridable per team via `TeamWorkSettings`). With `false`, a held-back wake is recorded but not sent later |
 | `WAKE_FOLLOWUP_DELAY_SECONDS` | `int` | `120` | `30..3600`; delay before sending a single follow-up wake (overridable per team via `TeamWorkSettings`) |
 | `GITHUB_NUDGE_GRACE_SECONDS` | `int` | `180` | Minimum grace period between dispatch nudges (overridable per team via `TeamWorkSettings`, `30..3600`) |
 | `GITHUB_MIN_AVAILABLE_MEMORY_MB` | `int` | `3000` | Minimum host available memory (MiB) required before dispatch launches new agent work |
@@ -177,11 +183,11 @@ Set these in the backend process environment to distinguish multiple or remote S
 
 | Variable | Read by | Purpose |
 |---|---|---|
-| `SYNTH_CITY_URL` | MCP shim, hooks, OpenCode plugin, Pi/`oh-my-pi` launchers, Supervisor runner | Base URL of the Synth City backend (defaults to `http://127.0.0.1:8000` or `http://127.0.0.1:{PORT}` during Mail setup; the Go TUI uses `--server URL` instead) |
+| `SYNTH_CITY_URL` | MCP shim, hooks, OpenCode plugin, Pi/`oh-my-pi` launchers, Supervisor report runner (not enabled) | Base URL of the Synth City backend (defaults to `http://127.0.0.1:8000` or `http://127.0.0.1:{PORT}` during Mail setup; the Go TUI uses `--server URL` instead) |
 | `SYNTH_CITY_PROVIDER` | MCP shim, hooks, Mail setup | Identifies the calling agent provider (for example `claude-code`, `codex-cli`, `pi-cli`) |
 | `SYNTH_CITY_OPERATOR_TOKEN` | Go TUI (`clients/synth`) | Client-side Director key sent as `X-Synth-City-Operator-Token` by the Go TUI. Not read by the backend (the backend reads `OPERATOR_TOKEN`) |
 | `SYNTH_CITY_EXTERNAL_ACTOR_TOKEN` | MCP shim | External local actor bearer token for `/api/v1/external/agent-mail/*` |
-| `SYNTH_CITY_SUPERVISOR_RUN_ID` | MCP shim, Supervisor runner | When set on an MCP shim process, refuses all `tools/call` invocations except `synth_city_supervisor_checkin` (`supervisor_reporting_only`), disables the Mail heartbeat thread, attaches `run_id`, and reads the bearer credential from `$CREDENTIALS_DIRECTORY/report` instead of `SYNTH_CITY_EXTERNAL_ACTOR_TOKEN` |
+| `SYNTH_CITY_SUPERVISOR_RUN_ID` | MCP shim, Supervisor report runner (not enabled) | When set on an MCP shim process, refuses all `tools/call` invocations except `synth_city_supervisor_checkin` (`supervisor_reporting_only`), disables the Mail heartbeat thread, attaches `run_id`, and reads the bearer credential from `$CREDENTIALS_DIRECTORY/report` instead of `SYNTH_CITY_EXTERNAL_ACTOR_TOKEN` |
 | `SYNTH_CITY_MAIL_OPT_IN` | Pi and `oh-my-pi` launchers (`"1"`) | Opts a launched Pi / `oh-my-pi` session into the repository-local Agent Mail extension |
 | `SYNTH_CITY_MAIL_PYTHON` | Pi and `oh-my-pi` launchers | Absolute path to the backend Python interpreter used by the Pi Agent Mail extension |
 | `SYNTH_CITY_MAIL_SHIM` | Pi and `oh-my-pi` launchers | Absolute path to `backend/mcp_shim/agent_mail_server.py` |

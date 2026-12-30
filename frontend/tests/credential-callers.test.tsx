@@ -6,23 +6,23 @@ import { MarketplaceBrowser } from '../src/features/plugins/MarketplaceBrowser'
 import { MarketplaceManager } from '../src/features/plugins/MarketplaceManager'
 import { PluginInstallWizard } from '../src/features/plugins/PluginInstallWizard'
 import { actorFetch, resetActorToken } from '../src/features/agent-mail/actorAuth'
-import { uploadBridgeAttachment } from '../src/features/cc-bridge/api'
+import { pasteBridgeAttachment, uploadBridgeAttachment } from '../src/features/cc-bridge/api'
 import { ExportCard } from '../src/features/usage/ExportCard'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
-import { apiDownload, apiFetch, clearUserSession, resetRequestTracking, setSigninEnabled, setUserSession } from '../src/lib/api'
+import { apiDownload, apiFetch, clearUserSession, resetRequestTracking, setUserSession } from '../src/lib/api'
 
 // #2202 (S2-d2): every API caller that made its own request now goes through the shared credential path, so with
 // sign-in on each carries the session (or the chosen key). Three callers keep a credential of their own and never get
 // the session: the external-actor Bearer, the terminal attachment ticket and the terminal WebSocket ticket.
 
-type Call = { path: string; method: string; headers: Record<string, string> }
+type Call = { path: string; method: string; mode?: RequestMode; headers: Record<string, string> }
 type Answer = { status?: number; body?: unknown; headers?: Record<string, string> } | Promise<never>
 let calls: Call[] = []
 
 function fakeBackend(answer: (call: Call) => Answer = () => ({ body: {} })) {
   calls = []
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
-    const call = { path: String(url).replace(/^\/api\/v1\//, '').split('?')[0], method: (init.method ?? 'GET').toUpperCase(),
+    const call = { path: String(url).replace(/^\/api\/v1\//, '').split('?')[0], method: (init.method ?? 'GET').toUpperCase(), mode: init.mode,
       headers: Object.fromEntries(new Headers(init.headers).entries()) }
     calls.push(call)
     const result = answer(call)
@@ -99,7 +99,6 @@ const answers = (call: Call): Answer => {
 
 beforeEach(() => {
   resetRequestTracking()
-  setSigninEnabled(null)
   vi.stubGlobal('URL', Object.assign(Object.create(URL), URL, { createObjectURL: vi.fn(() => 'blob:fake'), revokeObjectURL: vi.fn() }))
   resetActorToken()
 })
@@ -122,7 +121,6 @@ describe('every migrated caller carries the one credential the tab has (#2202)',
   })
 
   it.each(CALLERS)('$name: the emergency key alone, with sign-in on', async (caller) => {
-    setSigninEnabled(true)
     setOperatorToken('chosen-key')
     fakeBackend(answers)
     await caller.run()
@@ -131,8 +129,7 @@ describe('every migrated caller carries the one credential the tab has (#2202)',
     expect(credentialsOf(call)).toEqual([KEY])
   })
 
-  it.each(CALLERS)('$name: with sign-in off and nothing stored, no credential at all (as before)', async (caller) => {
-    setSigninEnabled(false)
+  it.each(CALLERS)('$name: with nothing stored, no credential at all', async (caller) => {
     fakeBackend(answers)
     await caller.run()
     expect(credentialsOf(await callTo(caller))).toEqual([])
@@ -159,9 +156,18 @@ describe('the credential exceptions keep their own credential and never get the 
     // The ticket itself is asked for with the person's own credential.
     expect(calls.find((call) => call.path === 'agent-bridge/token')!.headers[SESSION]).toBe('sess-1')
   })
+
+  it('an attachment paste adds the stored key, and may be redirected within this controller only (#2672)', async () => {
+    setOperatorToken('stored-key')
+    fakeBackend((call) => call.path === 'agent-bridge/token' ? { body: { token: 'ticket-1', expires_in: 60 } } : { body: {} })
+    await pasteBridgeAttachment('team:1.0', 1, { submit: false })
+    const paste = calls.find((call) => call.path.endsWith('/paste'))!
+    expect(credentialsOf(paste)).toEqual([KEY, 'x-synth-city-terminal-token'])
+    expect(paste.mode).toBe('same-origin')
+  })
 })
 
-describe('apiFetch shares the stored-key retry of apiClient (#2202 parity)', () => {
+describe('apiFetch carries the stored key like apiClient (#2202 parity)', () => {
   const signinRequired = { status: 401, body: { detail: 'signin_required' } }
   const keyOr401 = (ok: Answer) => (call: Call): Answer => call.headers[KEY] === 'stored-key' ? ok : signinRequired
 
@@ -169,7 +175,7 @@ describe('apiFetch shares the stored-key retry of apiClient (#2202 parity)', () 
     ['the backup download', () => apiDownload('backup/7/download', 'nightly.zip'), 'backup/7/download',
       { body: new Blob(['zip']), headers: { 'Content-Disposition': 'attachment; filename="nightly.zip"' } }],
     ['a migrated read (all available plugins)', () => apiFetch('plugins/available'), 'plugins/available', { body: { plugins: [] } }],
-  ] as const)('%s: before sign-in is known, a stored key is retried once with the original headers', async (_name, run, path, ok) => {
+  ] as const)('%s: before sign-in is known, the first request carries a stored key', async (_name, run, path, ok) => {
     setOperatorToken('stored-key')
     fakeBackend(keyOr401(ok))
     window.history.pushState({}, '', '/harnesses?scope_user=alice')
@@ -179,11 +185,8 @@ describe('apiFetch shares the stored-key retry of apiClient (#2202 parity)', () 
       window.history.pushState({}, '', '/')
     }
     const reads = calls.filter((call) => call.path === path)
-    expect(reads).toHaveLength(2)
-    expect(credentialsOf(reads[0])).toEqual([])
-    expect(credentialsOf(reads[1])).toEqual([KEY])
-    expect(reads[1].headers['x-harness-scope-user']).toBe(reads[0].headers['x-harness-scope-user'])
-    expect(reads[1].headers['x-harness-scope-user']).toBe('alice')
+    expect(reads.map(credentialsOf)).toEqual([[KEY]])
+    expect(reads[0].headers['x-harness-scope-user']).toBe('alice')
   })
 
   it('a migrated write refused with signin_required is not retried', async () => {
@@ -195,15 +198,6 @@ describe('apiFetch shares the stored-key retry of apiClient (#2202 parity)', () 
     await waitFor(() => expect(calls.length).toBe(1))
     expect(calls[0].method).toBe('DELETE')
     expect(calls[0].headers[KEY]).toBe('stored-key')
-  })
-
-  it('apiFetch never retries once sign-in is known off', async () => {
-    setOperatorToken('stored-key')
-    setSigninEnabled(false)
-    fakeBackend(() => signinRequired)
-    const response = await apiFetch('plugins/available')
-    expect(response.status).toBe(401)
-    expect(calls).toHaveLength(1)
   })
 })
 

@@ -19,7 +19,6 @@ from sqlalchemy import select as _select
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.config import settings
 from app.database import Base
 from app.models.database import (
     GithubAttemptScopeRevision, GithubHeadReview, GithubRequiredCheckWatch, GithubRevisionReview, MailTeamMember,
@@ -44,7 +43,6 @@ LOGGER = "app.services.github_verification_service"
 
 @pytest.fixture(autouse=True)
 def enforcement(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(github_approval_service, "github_read_token", AsyncMock(return_value=None))
 
 
@@ -690,31 +688,45 @@ async def _check_a_note_never_overwrites_a_new_attempt_that_replaced_the_item_du
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_the_policy_claim_holds_the_writer_across_the_fresh_pr_read(twin):
-    """After the policy claim the first connection holds the SQLite writer, so a second connection cannot commit
-    a replacement attempt during the fresh PR read: the draft and head-changed notes need no further fence."""
+@pytest.mark.parametrize("answer", ["draft", "changed_head", "ready", "other_base", "ready_other_policy"])
+async def test_a_new_attempt_made_during_the_fresh_pr_read_is_saved_at_once_and_kept(twin, answer):
+    """No write is open while GitHub answers (#3266), so a second connection can replace the attempt. The comparison
+    under the terminal writer then refuses the promotion, a failure, and also the draft and head-changed notes."""
     db, maker = twin
-    case = await settled_case(db, draft=True)
-    item_id = case.item.id
-    original, outcome = case.client.get_pull, {"calls": 0, "blocked": False}
+    case = await settled_case(db)
+    item_id, original, reads = case.item.id, case.client.get_pull, 0
+    new_attempt = {"dispatch_nonce": "a-newer-attempt", "dispatch_status": "dispatched",
+                   "status_note": "The new attempt is healthy.", "last_verified_sha": None, "retry_count": 0}
+    if answer == "ready_other_policy":
+        new_attempt = {"dispatch_status": case.item.dispatch_status, "delivery_policy_revision": 7}
+    if answer == "other_base":  # Only the revision changes. A failure would be charged to the item.
+        new_attempt = {name: getattr(case.item, name) for name in new_attempt}
 
-    async def probing(owner, repo, number):
-        outcome["calls"] += 1
-        if outcome["calls"] == 2:
-            from sqlalchemy.exc import OperationalError
+    async def replacing(owner, repo, number):
+        nonlocal reads
+        reads += 1
+        pull = await original(owner, repo, number)
+        if reads == 2:  # The fresh read of the promotion. A write that is still open would refuse this one.
             async with maker() as other:
-                try:
-                    await other.execute(_update(GithubWorkItem).where(GithubWorkItem.id == item_id)
-                                        .values(status_note="a second connection wrote"))
-                    await other.commit()
-                except OperationalError:
-                    outcome["blocked"] = True
-                    await other.rollback()
-        return await original(owner, repo, number)
+                await other.execute(_update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(**new_attempt))
+                if answer == "other_base":
+                    await other.execute(_update(GithubAttemptScopeRevision).where(
+                        GithubAttemptScopeRevision.id == case.revision.id).values(status="superseded"))
+                await other.commit()
+            if answer == "draft":
+                pull["draft"] = True
+            elif answer == "changed_head":
+                pull["head"] = dict(pull["head"], sha=OTHER)
+            elif answer == "other_base":
+                pull["base"] = dict(pull["base"], ref="another")
+        return pull
 
-    case.client.get_pull = probing
+    case.client.get_pull = replacing
     await case.tick()
-    assert outcome["calls"] >= 2 and outcome["blocked"] is True
+    assert reads == 2 and case.client.merge_calls == 0
+    async with maker() as fresh:
+        saved = await fresh.get(GithubWorkItem, item_id)
+        assert {name: getattr(saved, name) for name in new_attempt} == new_attempt
 
 
 # --- V1 review 5914463958: an operation that began on a settled revision keeps the identity it began with ------

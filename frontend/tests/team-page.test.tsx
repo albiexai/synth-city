@@ -6,18 +6,19 @@ import { AgentTeamsPage } from '../src/features/agent-teams/AgentTeamsPage'
 import { OperatorTokenDialog } from '../src/features/agent-teams/OperatorTokenDialog'
 import { PermissionsProvider } from '../src/features/auth/usePermissions'
 import { resetAuthState, useSessionGate } from '../src/features/auth/useSession'
+import { KillSessionDialog } from '../src/features/cc-bridge/KillSessionDialog'
 import { clearUserSession, setUserSession } from '../src/lib/authHeaders'
-import { setSigninEnabled } from '../src/lib/api'
 import { fetchProviderLaunchOptions } from '../src/hooks/useProviders'
-import { ProviderProvider } from '../src/contexts/ProviderContext'
+import { ProviderProvider, useProviderContext } from '../src/contexts/ProviderContext'
 import {
   deleteAgentTeamPreset, deleteAgentTeamSlot, duplicateAgentTeamPreset, fetchAgentTeamPresets, fetchGithubRecoveryGateActive,
   planAgentTeamLaunch, reorderAgentTeamSlots, updateAgentTeamLeader, updateAgentTeamPreset, updateAgentTeamSlot,
 } from '../src/features/agent-teams/api'
-import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
+import { clearOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { resetFactoryReads } from '../src/features/factory/reads'
 import type { AgentTeamPreset, AgentTeamSummary } from '../src/types/agentTeams'
 import { fixtureFetch, jsonResponse } from './helpers/factory'
+import { asAdmin, asDirector, fixtureFetch as signedInFetch } from './helpers/authStatus'
 
 // #542: a team opens as a readable page. Header and members first, editing behind Edit team.
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => {
@@ -75,7 +76,8 @@ const summary = {
 beforeEach(() => {
   resetFactoryReads()
   clearOperatorToken()
-  setOperatorToken('test-key')
+  // The person for the team actions is a Director of team 1. A case that needs more says so.
+  asDirector([1])
   vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [team] })
   vi.mocked(updateAgentTeamPreset).mockResolvedValue({ ...team, name: 'renamed' } as AgentTeamPreset)
   vi.mocked(duplicateAgentTeamPreset).mockResolvedValue({ ...team, id: 2, name: 'major-release-v3 copy' } as AgentTeamPreset)
@@ -83,8 +85,7 @@ beforeEach(() => {
   vi.mocked(deleteAgentTeamSlot).mockResolvedValue(team)
   vi.mocked(reorderAgentTeamSlots).mockResolvedValue(team)
   vi.mocked(updateAgentTeamLeader).mockResolvedValue(team)
-  fixtureFetch((path) => {
-    if (path === 'auth/status') return jsonResponse({ signin_enabled: false, device_flow_enabled: false })
+  signedInFetch((path) => {
     if (path === 'agent-teams/presets/1/summary') return jsonResponse(summary)
     if (path === 'agent-teams/presets/1/directors') return jsonResponse({
       created_by_user_id: null,
@@ -99,7 +100,6 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   clearUserSession()
-  setSigninEnabled(null)
   clearOperatorToken()
   resetAuthState()
   vi.unstubAllGlobals()
@@ -111,12 +111,17 @@ function SignedInTeam() {
   return <PermissionsProvider><AgentTeamsPage /></PermissionsProvider>
 }
 
-function open(path = '/teams/1?tab=roster', signedIn = false) {
+function open(path = '/teams/1?tab=roster') {
   return render(
     <MemoryRouter initialEntries={[path]}>
-      <Routes><Route path="/teams/:teamId" element={signedIn ? <SignedInTeam /> : <AgentTeamsPage />} /></Routes>
+      <Routes><Route path="/teams/:teamId" element={<SignedInTeam />} /></Routes>
     </MemoryRouter>,
   )
+}
+
+/** Says when the install is known: before that no dialog shows a warning. */
+function InstallRead() {
+  return useProviderContext().installationSearch ? <p>install read</p> : null
 }
 
 describe('shared OS user warning', () => { // invariant
@@ -153,6 +158,29 @@ describe('shared OS user warning', () => { // invariant
     expect(requests.filter(({ path }) => path === 'providers')).toHaveLength(1)
     expect(requests.some(({ path }) => path === 'harness-scope')).toBe(false)
   })
+
+  it.each(['shared', 'separate'] as const)('follows the install in the Kill dialog, which asks for the key when none is held (%s)', async (mode) => {
+    clearUserSession()
+    const installationSearch = { controller_user: 'controller', agent_user: mode === 'shared' ? null : 'agent', path: '' }
+    fixtureFetch((path) => path === 'providers'
+      ? jsonResponse({ providers: [], count: 0, installation_search: installationSearch })
+      : jsonResponse({ detail: 'not needed by this test' }, 404))
+    render(
+      <MemoryRouter>
+        <ProviderProvider>
+          <InstallRead />
+          <KillSessionDialog open onOpenChange={vi.fn()} session={{ session_name: 'deck:1' } as never} isWorktreeSession={false} onKilled={vi.fn()} />
+        </ProviderProvider>
+      </MemoryRouter>,
+    )
+    expect(await screen.findByText('install read')).toBeInTheDocument()
+    const dialog = screen.getByRole('dialog', { name: /^Kill deck:1/ })
+    expect(within(dialog).getByLabelText('Director key')).toBeVisible()
+    const warning = within(dialog).queryByText(/agents running as the controller can read the Director key/i)
+    if (mode === 'shared') expect(warning).toBeVisible()
+    else expect(warning).not.toBeInTheDocument()
+    expect(within(dialog).queryByText(/could not verify whether/i)).not.toBeInTheDocument()
+  })
 })
 
 describe('Teams action permissions', () => {
@@ -182,7 +210,7 @@ describe('Teams action permissions', () => {
       }
       return jsonResponse({ detail: 'fixture' }, 404)
     })
-    open('/teams/1?tab=roster', true)
+    open()
   }
 
   it('test_disabled_action_has_reason_notice', async () => {
@@ -220,7 +248,7 @@ describe('Teams action permissions', () => {
       if (path === 'auth/me') return pendingIdentity
       return jsonResponse({ detail: 'fixture' }, 404)
     })
-    open('/teams/1?tab=roster', true)
+    open()
     await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/auth/me'))).toBe(true))
     expect(fetchProviderLaunchOptions).not.toHaveBeenCalled()
     finishIdentity(identityReply())
@@ -410,7 +438,7 @@ describe('Edit team', () => { // invariant
     await user.clear(dialog.getByLabelText('Name'))
     await user.type(dialog.getByLabelText('Name'), 'renamed')
     await user.click(dialog.getByRole('button', { name: 'Save' }))
-    await waitFor(() => expect(updateAgentTeamPreset).toHaveBeenCalledWith(1, { name: 'renamed', description: 'Release Deck v3.0.0 and its website.' }, { kind: 'key', token: 'test-key' }))
+    await waitFor(() => expect(updateAgentTeamPreset).toHaveBeenCalledWith(1, { name: 'renamed', description: 'Release Deck v3.0.0 and its website.' }, { kind: 'session', token: 'test-session' }))
     await waitFor(() => expect(screen.queryByRole('region', { name: 'Edit team' })).not.toBeInTheDocument())
   })
 
@@ -432,15 +460,16 @@ describe('Edit team', () => { // invariant
     open()
     await user.click(await screen.findByRole('button', { name: 'Edit team' }))
     await user.click(within(await screen.findByRole('region', { name: 'Edit team' })).getByRole('button', { name: 'Duplicate' }))
-    await waitFor(() => expect(duplicateAgentTeamPreset).toHaveBeenCalledWith(1, { name: 'major-release-v3 copy' }, { kind: 'key', token: 'test-key' }))
+    await waitFor(() => expect(duplicateAgentTeamPreset).toHaveBeenCalledWith(1, { name: 'major-release-v3 copy' }, { kind: 'session', token: 'test-session' }))
   })
 
   it('deletes through the existing handler', async () => {
+    asAdmin() // only an admin deletes a team
     const user = userEvent.setup()
     open()
     await user.click(await screen.findByRole('button', { name: 'Edit team' }))
     await user.click(within(await screen.findByRole('region', { name: 'Edit team' })).getByRole('button', { name: 'Delete' }))
-    await waitFor(() => expect(deleteAgentTeamPreset).toHaveBeenCalledWith(1, { kind: 'key', token: 'test-key' }))
+    await waitFor(() => expect(deleteAgentTeamPreset).toHaveBeenCalledWith(1, { kind: 'session', token: 'test-session' }))
   })
 })
 
@@ -490,13 +519,13 @@ describe('members', () => { // invariant
     open()
     await user.click(await screen.findByRole('button', { name: 'Actions for R2 implementer' }))
     await user.click(screen.getByRole('menuitem', { name: 'Set Leader' }))
-    await waitFor(() => expect(updateAgentTeamLeader).toHaveBeenCalledWith(1, expect.objectContaining({ leader_slot_id: 12 }), { kind: 'key', token: 'test-key' }))
+    await waitFor(() => expect(updateAgentTeamLeader).toHaveBeenCalledWith(1, expect.objectContaining({ leader_slot_id: 12 }), { kind: 'session', token: 'test-session' }))
     await user.click(screen.getByRole('button', { name: 'Actions for R2 implementer' }))
     await user.click(screen.getByRole('menuitem', { name: 'Move down' }))
-    await waitFor(() => expect(reorderAgentTeamSlots).toHaveBeenCalledWith(1, [11, 13, 12, 14], { kind: 'key', token: 'test-key' }))
+    await waitFor(() => expect(reorderAgentTeamSlots).toHaveBeenCalledWith(1, [11, 13, 12, 14], { kind: 'session', token: 'test-session' }))
     await user.click(screen.getByRole('button', { name: 'Actions for R2 implementer' }))
     await user.click(screen.getByRole('menuitem', { name: 'Launch' }))
-    await waitFor(() => expect(planAgentTeamLaunch).toHaveBeenCalledWith(1, expect.objectContaining({ slot_ids: [12] }), { kind: 'key', token: 'test-key' }))
+    await waitFor(() => expect(planAgentTeamLaunch).toHaveBeenCalledWith(1, expect.objectContaining({ slot_ids: [12] }), { kind: 'session', token: 'test-session' }))
   })
 
   it('runs Delete through the existing handler', async () => {
@@ -504,7 +533,7 @@ describe('members', () => { // invariant
     open()
     await user.click(await screen.findByRole('button', { name: 'Actions for R4 verifier' }))
     await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
-    await waitFor(() => expect(deleteAgentTeamSlot).toHaveBeenCalledWith(14, { kind: 'key', token: 'test-key' }))
+    await waitFor(() => expect(deleteAgentTeamSlot).toHaveBeenCalledWith(14, { kind: 'session', token: 'test-session' }))
   })
 
   it('cannot launch a disabled member', async () => {
@@ -521,6 +550,8 @@ describe('members', () => { // invariant
       await user.click(await screen.findByRole('button', { name: 'Add member' }))
       expect(await screen.findByRole('dialog')).toBeInTheDocument()
       expect(screen.getByRole('combobox', { name: 'Capability tier' })).toHaveTextContent('Default (high)')
+      expect(screen.getByRole('textbox', { name: 'Role' })).toHaveAccessibleDescription(
+        /By default, the Verifier role makes a member eligible to record a review verdict/)
     }
     cleanup()
 

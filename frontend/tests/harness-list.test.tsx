@@ -9,7 +9,7 @@ import { fetchAgentTeamPresets } from '../src/features/agent-teams/api'
 import type { AgentProviderId, ProviderOperations } from '../src/types/providers'
 import fixture from './fixtures/provider-operations/v1/catalog.json'
 import { jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
-import { fixtureFetch } from './helpers/authStatus'
+import { fixtureFetch, asMember } from './helpers/authStatus'
 
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/features/agent-teams/api')>()),
@@ -43,6 +43,7 @@ function open(overrides: Partial<Record<AgentProviderId, { installed: boolean; u
 const card = (name: string) => screen.getByRole('heading', { name: new RegExp(name) }).closest('article') as HTMLElement
 
 beforeEach(() => {
+  asMember()
   resetProviderOperations(); updateNativeMetadata([]); localStorage.clear(); window.history.replaceState({}, '', '/harnesses')
   vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [
     { id: 1, slots: [{ provider: 'claude-code' }, { provider: 'claude-code' }, { provider: 'codex-cli' }] },

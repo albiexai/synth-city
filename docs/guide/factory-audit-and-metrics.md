@@ -2,7 +2,7 @@
 
 The audit ledger records what the factory actually did. The metrics page counts those records in a time window. Both are observations. They never approve a plan, raise a limit, retry work, release a workspace or replay an action.
 
-Open **Insights** in the main navigation, then the **Audit log** tab (`/insights/audit`). The old address `/audit` still works: it opens the same tab and keeps its query and hash. The safe metrics load without an operator token. The event list needs the operator token for this browser tab.
+Open **Insights** in the main navigation, then the **Audit log** tab (`/insights/audit`). The old address `/audit` still works: it opens the same tab and keeps its query and hash. The safe metrics and the event list need sign-in. An admin reads the events of the whole factory. A member selects a team.
 
 ## What the ledger records
 
@@ -107,7 +107,7 @@ A wait that nothing released is closed by the monitor, unattributed, at its firs
 
 ## Review acceptance declarations
 
-An operator can record a review acceptance from a trusted source with `POST /api/v1/factory/review-acceptances`. With sign-in on, this requires a signed-in admin or the emergency key. The declaration names:
+An operator can record a review acceptance from a trusted source with `POST /api/v1/factory/review-acceptances`. This requires a signed-in admin or the emergency key. The declaration names:
 
 - the work item, its attempt, the pull request and the exact commit version
 - the reviewer, the reviewer kind (`human`), independence and the decision
@@ -123,13 +123,13 @@ Both reads use the same applied team and scope context keys. A context key belon
 
 Each section names the filters, page and observation time of the data it shows. When a newer read is pending, fails or is cancelled, the section labels its data as retained. Paging waits while the rows on screen belong to another selection.
 
-## Operator token
+## Access to the event list
 
-The event list uses the operator token for this browser tab. If no token is stored, the page asks for one once. A 401 response removes the refused token, and the next read asks for a replacement. A 503 response means the backend has no configured operator token. In both cases the safe metrics stay available. With sign-in on, `GET /api/v1/factory/audit-events` requires a signed-in user, and a member must filter by a team.
+`GET /api/v1/factory/audit-events` requires a signed-in user or the emergency key, and a member must filter by a team. The page uses your session. Without a session, it uses the emergency key for this browser tab. A 401 response removes a refused key, and the next read asks for a replacement. A 503 response means that a key was sent, but the backend has no configured key. In both cases the safe metrics stay on the page.
 
 ## How a settings change was made
 
-The operator key authorizes the write. With sign-in on, the route's authority in [v4.5 API authority](/api/v4.5-authority) applies. Audit events from operator writes record the request's access path in `via`. The factory API does not expose this field.
+The route's authority in [v4.5 API authority](/api/v4.5-authority) applies to the write. Audit events from these writes record the request's access path in `via`. The factory API does not expose this field.
 
 | `via` | Meaning |
 | --- | --- |
@@ -139,7 +139,9 @@ The operator key authorizes the write. With sign-in on, the route's authority in
 
 The server validates the session for `mail_tool`. The `ui` and `api` labels describe the request's `Origin` header, which callers can set. The labels supply attribution context. They grant no access and identify no person.
 
-An unknown, closed or stale Mail session token leaves attribution at `ui` or `api` with no session ID. An offline mailbox or a missing live pane for a slot-bound session counts as stale. This attribution check applies regardless of the Mail token enforcement setting. The campaign settings audit also flags an invalid session in its context. Audit events omit the token itself.
+A person's write with an unknown, closed or stale Mail session token is refused. The audit records one `rejected` event with the reason `session_token_invalid`, `session_token_closed` or `session_token_stale`. The event has the verified person, `ui` or `api`, and no session ID. An offline mailbox or a missing live pane for a slot-bound session counts as stale. This check applies regardless of the Mail token enforcement setting. Audit events omit the token itself.
+
+Up to v4.6 such a write was accepted. Its event can carry `session_invalid` in its context, and those events still show it.
 
 On a Quick start installation, the controller and agents share an OS user. Agents running as that user can read the operator token. The Teams page and Director key prompt show this warning. Dedicated installations run the controller and agents under separate OS users.
 
@@ -173,7 +175,7 @@ The first start of v4.4 on a factory records each team that has a backlog milest
 
 The Director can adjust a campaign's start with `PATCH /api/v1/agent-teams/{preset_id}/campaign/start`, giving the new `started_at` and the `expected_started_at` they saw.
 - In the UI, use **Adjust start** on the campaign page header or on the campaign's row in the Retrospectives list. It shows the current start, takes a new start that is not in the future, and sends the start it showed as `expected_started_at`. If the start changed meanwhile, it asks for a reload. The measures count again from the new start.
-- It needs the operator token, and a Mail session is refused.
+- It needs a Director of the campaign's team or the emergency key, and a Mail session is refused.
 - Only an `active` campaign of the team's current lifetime changes, and only when the start is still the one the Director saw. Otherwise the answer is 409, or 404 when the team was deleted or its id reused.
 - A start in the future is refused (422).
 - Each change records its own `campaign_start_adjusted` event, even when a start is moved back to an earlier value.
@@ -189,7 +191,7 @@ A campaign snapshot holds the campaign's measures from its start to an as-of tim
 - **The cutoff:** only facts recorded by the as-of time count. A deferral or a delivery after it isn't counted. GitHub reports today's membership, so a membership read after the cutoff, or a member's departure or delivery after it, leaves the membership measures unknown with that reason. Merged counts recorded delivery facts, not the current status. A fact is read by the team, repository and issue it recorded, so deleting the work item doesn't hide it. A row recorded before that identity was kept is read through its work item while the item exists. A legacy item's auto-merge time counts as a merge.
 - **Unknown, never zero:** an incomplete membership makes the membership measures unknown, with the repository and its reason. A closed issue counts as closed without delivery only with a recorded non-delivery by the cutoff. Otherwise it is unknown (`delivery_history_missing`), and so is every closed issue while a recorded merge can't be placed on an issue (`delivery_identity_unknown`). Merged and closed without delivery then keep their known count, with the unknown count and partial coverage, or read unknown when no closed issue is known. A campaign that started before the rate-limit recording, or without its marker, reads unknown for that measure.
 - **Cache:** a snapshot is cached per campaign for 30 seconds, for the Overview panel's polls. Any new or changed record a measure reads ends the cache at once, including a newly watched repository or a status change. A change to the campaign itself ends it too. The rate-limit coverage is read again on every cached answer, so a window still waiting to be written shows as unknown. Retiring the team ends the cache too.
-- **Frozen snapshots:** stored as versions in `campaign_snapshots`. Finishing stores version 1. A repeated or simultaneous finish returns that same version unchanged. Only the Director recomputes a frozen snapshot: the operator key with sign-in off; with sign-in on, a Director of the campaign's team or the emergency key. Each recompute stores the next version, even when two run at once. Earlier versions are never changed. A recompute reads GitHub now, so for an earlier cutoff its membership measures read unknown (`membership_read_after_cutoff`).
+- **Frozen snapshots:** stored as versions in `campaign_snapshots`. Finishing stores version 1. A repeated or simultaneous finish returns that same version unchanged. Only the Director recomputes a frozen snapshot: a Director of the campaign's team or the emergency key. Each recompute stores the next version, even when two run at once. Earlier versions are never changed. A recompute reads GitHub now, so for an earlier cutoff its membership measures read unknown (`membership_read_after_cutoff`).
 
 The metrics window's samples have no calculation version.
 
@@ -216,7 +218,7 @@ The Director can ask the Leader, the Supervisor (when the team has a binding) or
 | Supervisor | The factory and the process: hand merges, quotas and rate limits, merge gates, effects across teams. |
 | Verifier | Quality and rework: what was wrong in submissions, why items needed more rounds, and what would have prevented it. |
 
-The Director can add one question of their own. The routes need the operator token. A Mail session is refused.
+The Director can add one question of their own. Sending needs a Director of the campaign's team or the emergency key. A Mail session is refused. Any signed-in user can list the asks.
 - `POST /api/v1/agent-teams/campaigns/{campaign_id}/asks` sends the ask. The body has `role` (`leader`, `supervisor` or `verifier`), `member_id` (the verifier's Mail member), an optional `director_question` and `acknowledge_verifier_warning`.
 - `GET /api/v1/agent-teams/campaigns/{campaign_id}/asks` lists every ask of the campaign, oldest first, with its replies. Each ask has a `role_question` (the standard question that its request stored, or null for an older format) and a `kind` (`director` for the Director's ask, `finish` for a finish request of the campaign's finish run) and a `status` (`open`, `answered`, or `superseded` for a request that the finish or the freeze closed without a reply; a late reply stays in `reply`, and the request stays closed). It stores nothing. For a live campaign it reads the campaign's issues from GitHub, to tell which version is current.
 - `POST /api/v1/agent-teams/campaigns/{campaign_id}/asks/{request_id}/lesson` records an answered ask's diagnosis as a lesson, once.

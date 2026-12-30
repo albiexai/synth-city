@@ -4,7 +4,7 @@ import { cn } from '@/lib/utils'
 import type { AgentTeamPreset } from '@/types/agentTeams'
 import type { AgentProviderId } from '@/types/providers'
 
-/** Who is looking at the nav. ``null`` is an unknown role, or a factory without sign-in. */
+/** Who is looking at the nav. ``null`` is an unknown role. */
 export type NavViewer = { role: 'admin' | 'member' | null }
 /** Absent means shown. A predicate decides what ``null`` means for its own entry. */
 export type NavVisible = (viewer: NavViewer) => boolean
@@ -32,7 +32,7 @@ export const navTable: NavEntry[] = [
   { label: 'Repositories', href: '/repositories', icon: FolderGit2 },
   { label: 'Teams', href: '/teams', icon: UsersRound, children: 'teams' },
   { label: 'Live sessions', href: '/agent-bridge', icon: MonitorPlay },
-  // S6b: a Supervisor belongs to a signed-in user, so with sign-in off (no role) the page is not in the navigation.
+  // S6b: a Supervisor belongs to a signed-in user, so with no role the page is not in the navigation.
   { label: 'Supervisor', href: '/supervisor', icon: Bot, visible: (viewer) => viewer.role !== null },
   { label: 'Harnesses', href: '/harnesses', icon: Settings, children: 'harnesses' },
   { label: 'Agent Mail', href: '/agent-mail', icon: Mail, children: [
@@ -41,7 +41,7 @@ export const navTable: NavEntry[] = [
     { label: 'External actors', href: '/agent-mail/external-actors' },
   ] },
   { label: 'Insights', href: '/insights', icon: ScrollText, children: 'insights' },
-  // H8: with sign-in on, admins only. With sign-in off, or while the role is unknown, it shows like other pages.
+  // H8: admins only. While the role is unknown, it shows like other pages.
   { label: 'Installation', href: '/installation', icon: ShieldCheck, visible: (viewer) => viewer.role !== 'member' },
   { label: 'Users', href: '/users', icon: Users, visible: (viewer) => viewer.role === 'admin' },
   { label: 'Add repository', href: '/repositories/new', icon: FolderGit2, switcherOnly: true },
@@ -108,8 +108,43 @@ const NAV_OPEN_KEY = PRODUCT_STORAGE_KEYS.navOpen
 // The open sections and the recent pages: sign-out clears both.
 const NAV_STORAGE_KEYS: string[] = [NAV_OPEN_KEY, PRODUCT_STORAGE_KEYS.navRecent]
 
+// #3004: the two lists belong to one user id. A person who signs in before the page knows whether sign-in is required
+// waits. While another id waits, the lists read as empty and are not written, also after a reload.
+const OWNER_KEY = PRODUCT_STORAGE_KEYS.navOwner
+const PENDING_KEY = PRODUCT_STORAGE_KEYS.navPending
+
+function readId(key: string): number | null {
+  try {
+    const stored = Number(window.localStorage.getItem(key) ?? NaN)
+    return Number.isInteger(stored) ? stored : null
+  } catch { return null }
+}
+
+/** The user id that the lists belong to. Null: it is not known. */
+export const pageOwner = () => readId(OWNER_KEY)
+export const waitingPerson = () => readId(PENDING_KEY)
+
+export function pagesHeld(): boolean {
+  const [owner, waiting] = [pageOwner(), waitingPerson()]
+  return owner !== null && waiting !== null && owner !== waiting
+}
+
+export function holdPages(userId: number): void {
+  try { window.localStorage.setItem(PENDING_KEY, String(userId)) } catch { /* Storage can be unavailable. */ }
+}
+
+export function releasePages(): void {
+  try { window.localStorage.removeItem(PENDING_KEY) } catch { /* Storage can be unavailable. */ }
+}
+
+export function setPageOwner(userId: number): void {
+  try { window.localStorage.setItem(OWNER_KEY, String(userId)) } catch { return /* Storage can be unavailable. */ }
+  releasePages()
+}
+
 /** The sections the user opened by hand. A value that is not a list of names is discarded. */
 export function readNavOpen(): string[] {
+  if (pagesHeld()) return []
   try {
     const raw = window.localStorage.getItem(NAV_OPEN_KEY)
     if (raw === null) return []
@@ -121,6 +156,7 @@ export function readNavOpen(): string[] {
 }
 
 export function writeNavOpen(keys: string[]): void {
+  if (pagesHeld()) return
   try {
     window.localStorage.setItem(NAV_OPEN_KEY, JSON.stringify(keys))
   } catch { /* Storage can be unavailable: the state lasts for this page only. */ }

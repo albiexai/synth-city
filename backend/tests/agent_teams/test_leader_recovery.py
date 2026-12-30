@@ -1,6 +1,7 @@
 """Leader recoveries keep the operator guards, audit facts and Supervisor notices."""
 import asyncio
 import sqlite3
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
@@ -9,6 +10,7 @@ import pytest_asyncio
 from fastapi import APIRouter, Depends
 from sqlalchemy import event, select, update
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.api.v1.deps import require_operator
 from app.config import settings
@@ -20,6 +22,7 @@ from app.services.github_end_stopped_item_service import EndStoppedItemRequest
 from mcp_shim.work_remaining_protocol import public_generation
 from tests.agent_teams.test_scope_amendments import db, healthy_attempt, submitted  # noqa: F401
 from tests.agent_teams.test_scope_amendments import _amendment_database, _make_healthy_attempt
+from tests.auth_clients import anonymous, gated_app
 
 try:
     from fastapi.routing import iter_route_contexts
@@ -231,6 +234,7 @@ async def test_cancel_completes_when_a_replay_writes_the_owner_notice_first(db, 
     a = ready
     first_has_read = asyncio.Event()
     replay_has_written = asyncio.Event()
+    original_wants_the_lock = asyncio.Event()
     delivery_key = lr.github_approval_service.active_cancellation_delivery_key(a.revision)
     create_message = agent_mail_service._create_message_row
     locks = []
@@ -241,6 +245,13 @@ async def test_cancel_completes_when_a_replay_writes_the_owner_notice_first(db, 
         if (code is not None and (code & 0xff) == sqlite3.SQLITE_BUSY
                 and (context.statement or "").startswith("INSERT INTO mail_messages")):
             locks.append(code)
+
+    @event.listens_for(db.bind.sync_engine, "before_cursor_execute")
+    def record_retry_lock(_conn, _cursor, statement, *_):
+        # The replay keeps its write lock until the original asks for it: in a retry, or to record that it gave up.
+        if replay_has_written.is_set() and statement.startswith(
+                ("UPDATE github_work_items", "INSERT INTO factory_audit_events")):
+            original_wants_the_lock.set()
 
     async with async_sessionmaker(db.bind, expire_on_commit=False)() as replay_db:
         async def create_with_interleave(session, request, **kwargs):
@@ -254,6 +265,7 @@ async def test_cancel_completes_when_a_replay_writes_the_owner_notice_first(db, 
             result = await create_message(session, request, **kwargs)
             if owner_notice and session is replay_db:
                 replay_has_written.set()
+                await original_wants_the_lock.wait()  # commit only now, however long the original takes
             return result
 
         monkeypatch.setattr(agent_mail_service, "_create_message_row", create_with_interleave)
@@ -326,6 +338,22 @@ async def test_cancel_notice_retry_preserves_the_committed_action(db, ready, mon
         result = await _cancel(db, a, a.leader_session)
         assert result["status"] == "already_cancelled" and result["notice"] == "already_sent"
         assert await db.scalar(select(MailMessage).where(MailMessage.delivery_key == delivery_key)) is not None
+        # A retry takes the write lock. It ends with the retry, also when it writes nothing (another writer sent the
+        # notice) or fails, and no audit record follows.
+        for second_answer in (None, RuntimeError("after the lock")):
+            cause = sqlite3.OperationalError("database is locked")
+            cause.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            monkeypatch.setattr(lr.github_approval_service, "ensure_active_cancellation_notice",
+                                AsyncMock(side_effect=[OperationalError(None, None, cause), second_answer]))
+            await db.refresh(a.item)
+            await db.refresh(a.revision)
+            delivery = lr.github_approval_service._notify_active_cancellation(db, a.item, a.revision, actor=None)
+            if second_answer:
+                with pytest.raises(RuntimeError):
+                    await delivery
+            else:
+                await delivery
+            assert not db.in_transaction()
 
 
 # --- release a clean workspace -------------------------------------------------------------------------------
@@ -366,13 +394,17 @@ async def test_release_clears_exactly_the_inspected_lease_and_notifies_once(db, 
     assert len(await _notices(db)) == 1
 
 
+@asynccontextmanager
+async def _mail_callers(db):
+    """No person: a request is nobody's, or it carries the Mail token of the Leader or of the owner."""
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
+        async with anonymous(app) as http:
+            yield http
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_leader_reads_and_releases_the_lease_of_a_completed_closed_pr(db, ready):
-    from fastapi import FastAPI
-    from httpx import ASGITransport, AsyncClient
-    from app.api.v1 import agent_teams
-    from app.database import get_db
     from app.services.agent_mail_service import agent_mail_service
 
     a = ready
@@ -394,17 +426,10 @@ async def test_leader_reads_and_releases_the_lease_of_a_completed_closed_pr(db, 
     a.owner_session.capability_token_hash = agent_mail_service.hash_capability_token("fixture-owner-token")
     await db.commit()
 
-    api = FastAPI()
-    api.include_router(agent_teams.router)
-
-    async def test_db():
-        yield db
-
-    api.dependency_overrides[get_db] = test_db
-    route = f"/github-work-items/{item_id}/leader-recovery/release-workspace"
+    route = f"/api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace"
     leader = {"X-Synth-City-Session-Token": "fixture-leader-token"}
     owner = {"X-Synth-City-Session-Token": "fixture-owner-token"}
-    async with AsyncClient(transport=ASGITransport(app=api), base_url="http://fixture") as client:
+    async with _mail_callers(db) as client:
         assert (await client.get(f"{route}/context")).status_code == 401
         assert (await client.get(f"{route}/context", headers=owner)).status_code == 403
         read = await client.get(f"{route}/context", headers=leader)
@@ -547,7 +572,7 @@ async def test_finalize_is_digest_bound_replay_safe_and_notifies_once(db, ready)
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_finalize_refuses_each_guard_without_a_notice(tmp_path_factory):
-    cases = ('owner', 'not_merged', 'stale_digest', 'no_supervisor', 'reason')
+    cases = ('owner', 'not_merged', 'stale_digest', 'no_supervisor', 'reason', 'no_pr')
     for refusal in cases:
         tmp_path = tmp_path_factory.mktemp("scenario")
         with pytest.MonkeyPatch.context() as monkeypatch:
@@ -571,12 +596,21 @@ async def _check_finalize_refuses_each_guard_without_a_notice(db, ready, refusal
     elif refusal == "no_supervisor":
         a.preset.supervisor_actor_id = None
         await db.commit()
+    elif refusal == "no_pr":  # the reader the routes use, on an item that never opened a pull request
+        from app.api.v1.factory_maintenance import read_merged_pull
+        a.item.pr_number = None
+        await db.commit()
+
+        async def read():  # noqa: F811
+            return await read_merged_pull(db, a.scope, a.item)
     else:
         over["reason"] = " "
     with pytest.raises((lr.LeaderRecoveryError, ValueError)):
         await lr.finalize_merged(db, a.item, session, read_pull=read, operation_id="fin-2", **over)
     await db.refresh(a.item)
     assert a.item.dispatch_status != "merged" and await _notices(db) == []
+    assert await db.scalar(select(GithubMaintenanceEvent.id).where(
+        GithubMaintenanceEvent.operation_id.like("%fin-2%"))) is None  # a refused operation id keeps no claim
 
 
 # --- exposure --------------------------------------------------------------------------------------------------

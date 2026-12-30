@@ -11,6 +11,8 @@ export interface SupervisorSession {
   provider: SupervisorProvider | string
   model: string | null
   effort: string | null
+  /** How it asks for permission. A session from before this field asks in the terminal. */
+  permission_mode?: string | null
   state: SupervisorState | string
   created_at: string
   started_at: string | null
@@ -18,7 +20,28 @@ export interface SupervisorSession {
   end_reason: string | null
   /** What the caller may do in the terminal: the owner types, a watcher only watches. */
   my_role: 'type' | 'watch'
+  /** Hints for the owner. The restart itself checks again and can still refuse. */
+  can_restart: boolean
+  can_resume: boolean
+  /** It was started with the current chat rules. Without them, chat needs a fresh start. */
+  chat_ready?: boolean
 }
+
+export interface ChatChannel { channel: string; set_up: boolean; connected: boolean }
+/** One linked chat. Its owner's answer also has the chat's id. It is left out here, because no page shows it. */
+export interface ChatLink {
+  id: number
+  channel: string
+  actor_id: number
+  owner_user_id: number
+  linked_at: string
+  receives_unprompted: boolean
+  serves_team: boolean
+}
+export interface ChatCode { code: string; expires_at: string }
+export interface SupervisorChoice { actor_id: number; teams: { id: number; name: string }[] }
+const CHANNEL_LABELS: Record<string, string> = { slack: 'Slack', whatsapp: 'WhatsApp' }
+export const channelLabel = (channel: string) => CHANNEL_LABELS[channel] ?? 'Unknown chat app'
 
 export interface SupervisorSessionDetail extends SupervisorSession {
   waiting_input: { reason: string; since: string } | null
@@ -30,12 +53,16 @@ export interface SupervisorLaunchRequest {
   provider: SupervisorProvider
   model?: string | null
   effort?: string | null
+  /** Left out: the factory's default. */
+  permission_mode?: string
   confirm_external_stopped?: boolean
 }
 
 export interface SupervisorLaunchOptions {
   default_model: string | null
   default_effort: string | null
+  /** The modes that the factory allows. The first one is its default. */
+  permission_modes?: string[]
   team_models: { model: string; slot_names: string[]; selectable: boolean }[]
 }
 
@@ -43,6 +70,26 @@ export type RestartMode = 'resume' | 'plain'
 
 export const PROVIDER_LABELS: Record<string, string> = { 'claude-code': 'Claude Code', 'codex-cli': 'Codex CLI' }
 export const providerLabel = (provider: string) => PROVIDER_LABELS[provider] ?? 'Unknown harness'
+
+const askLimits = (free: string) =>
+  `It stops at each prompt until you answer. Chat messages wait too. What your own settings already allow, and ${free}, run without a prompt.`
+/** The words for the permission modes, and the limits of each one per harness. The terminal client uses the same words. */
+export const PERMISSION_MODES: Record<string, { label: string; limits: Record<SupervisorProvider, string> }> = {
+  unattended: {
+    label: 'Work without asking',
+    limits: {
+      'claude-code': 'It can use Mail, git, GitHub and its own checkout. Read-only commands also run. Everything else is refused, without a question. It does not load your own Claude settings, plugins or skills. This is not a security barrier: an allowed git or gh command can start other programs.',
+      'codex-cli': 'It can use Mail, GitHub and its own checkout, and it can reach the network. It cannot commit, stage changes or create a branch; it hands code changes to a builder.',
+    },
+  },
+  ask: { label: 'Ask in the terminal', limits: { 'claude-code': askLimits('reads in its checkout'), 'codex-cli': askLimits('commands that only read') } },
+  full_access: { label: 'Full access', limits: { 'claude-code': 'Nothing is refused.', 'codex-cli': 'Nothing is refused.' } },
+}
+export const modeOf = (session: SupervisorSession) => session.permission_mode ?? 'ask'
+export const modeLabel = (mode: string) => Object.hasOwn(PERMISSION_MODES, mode) ? PERMISSION_MODES[mode].label : 'Unknown mode'
+
+/** The session is over: it was stopped, it was lost, or it never started. */
+export const hasEnded = ({ state }: SupervisorSession) => state === 'stopped' || state === 'lost' || state === 'failed'
 
 export type Look = { label: string; tone: 'ok' | 'info' | 'warn' | 'mute' | 'bad' }
 /** The badge of a session. A running session that waits for input shows that instead. */

@@ -35,7 +35,6 @@ async def _approval_database(tmp_path, monkeypatch):
             await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
             await conn.run_sync(Base.metadata.create_all)
         maker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
-        monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
         monkeypatch.setattr(settings, "operator_token", "review-operator")
         monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
         async def no_wake(*_args, **_kwargs):

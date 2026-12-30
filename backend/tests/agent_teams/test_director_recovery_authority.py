@@ -16,7 +16,7 @@ from tests.users.test_user_sessions import issue_session, signin_config as signi
 from tests.users.test_users_api import user_store as user_store
 
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 
 
 @pytest.mark.parametrize("role,directorship", [

@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from threading import Event
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_verification_service import github_verification_service
 from app.services import native_owner_contact as native
 from tests.agent_teams.test_github_verification_service import _database
+from tests.auth_clients import admin, anonymous, gated_app
 
 
 def observed_work(state, reason, observed_at, identity, settlement_id, *, binding_identity=None):
@@ -563,12 +565,13 @@ async def test_private_evidence_must_match_selected_native_lifetime(db, monkeypa
 async def test_native_read_has_a_response_deadline(db, monkeypatch, tmp_path):
     scope, item, workspace, revision, *_rest = await native_fixture(db, monkeypatch, tmp_path)
     async def observe(*_args, **_kwargs):
-        await asyncio.sleep(5)
+        await asyncio.Event().wait()  # Never ends.
     monkeypatch.setattr(native, "_NATIVE_RESPONSE_SECONDS", .02, raising=False)
     monkeypatch.setattr(native.activity, "observe_private_team", observe)
     before = workspace.lease_last_owner_contact_at
     try:
-        result = await asyncio.wait_for(native.renew_native_owner_contact(db, scope, item, workspace, revision), .3)
+        # The long limit ends a hang only.
+        result = await asyncio.wait_for(native.renew_native_owner_contact(db, scope, item, workspace, revision), 10)
     except TimeoutError:
         result = "native_read_has_no_response_deadline"
     assert result is False
@@ -579,11 +582,20 @@ async def test_native_read_has_a_response_deadline(db, monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_continuation_poll_survives_cancelled_native_sqlite_read(monkeypatch, tmp_path, caplog):
     entered, release = Event(), Event()
+    guard_seconds = 10.125  # it ends a hang only; the value marks the observation's own deadline
+    deadlines, real_timeout = [], asyncio.timeout
+
+    def recorded_timeout(delay):
+        deadline = real_timeout(delay)
+        if delay == guard_seconds:
+            deadlines.append(deadline)
+        return deadline
+
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'contact.db'}")
 
     def delayed_read():
         entered.set()
-        release.wait(2)
+        release.wait(guard_seconds)
         return 1
 
     @event.listens_for(engine.sync_engine, "connect")
@@ -591,8 +603,10 @@ async def test_continuation_poll_survives_cancelled_native_sqlite_read(monkeypat
         configure_sqlite_connection(connection)
         connection.create_function("delayed_native_read", 0, delayed_read)
 
-    async def let_query_finish():
-        assert await asyncio.to_thread(entered.wait, 2)
+    async def cancel_the_running_query():
+        assert await asyncio.to_thread(entered.wait, guard_seconds)
+        # The deadline passes only now: a slow connection setup cannot use it up before the query runs.
+        deadlines[0].reschedule(asyncio.get_running_loop().time())
         await asyncio.sleep(0.35)
         release.set()
 
@@ -611,9 +625,10 @@ async def test_continuation_poll_survives_cancelled_native_sqlite_read(monkeypat
                 await reader.execute(text("SELECT delayed_native_read()"))
                 return {}
 
-            monkeypatch.setattr(native, "_NATIVE_RESPONSE_SECONDS", 0.15)
+            monkeypatch.setattr(native, "_NATIVE_RESPONSE_SECONDS", guard_seconds)
+            monkeypatch.setattr(asyncio, "timeout", recorded_timeout)
             monkeypatch.setattr(native.activity, "observe_private_team", observe)
-            complete_query = asyncio.create_task(let_query_finish())
+            complete_query = asyncio.create_task(cancel_the_running_query())
             try:
                 # The real continuation monitor refreshes the item and lease on
                 # its poll session immediately after the timed-out observation.
@@ -689,14 +704,15 @@ async def test_poll_observation_saves_identity_without_waiting_on_its_writer(mon
             await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id)
                              .values(status_note="pending poll write"))
 
-            clock = asyncio.get_running_loop()
-            started = clock.time()
-            observed = await native.activity.observe_poll_team(db, scope.preset_id, timeout=0.5,
+            # The long limit ends a hang only. A write on a second session fails after the busy timeout.
+            observed = await native.activity.observe_poll_team(db, scope.preset_id, timeout=10,
                                                                source="owner_contact")
-            assert clock.time() - started < 0.5
             assert observed[slot_id].reason == "no_native_event"
             await db.refresh(slot)
             assert slot.launch_options == {"session_id": discovered_id, "use_last": False}
+            async with sessions() as reader:  # The writer is still held: nothing is committed yet.
+                assert (await reader.get(GithubWorkItem, item_id)).status_note != "pending poll write"
+                assert (await reader.get(AgentTeamSlot, slot_id)).launch_mode == "plain"
             await db.commit()
         async with sessions() as reader:
             saved_item = await reader.get(GithubWorkItem, item_id)
@@ -1391,14 +1407,17 @@ async def test_observation_pause_does_not_overwrite_context_changed_during_read(
     assert item.dispatch_status == "completed" and revision.status == "active"
 
 
+@asynccontextmanager
+async def _nobody_and_admin(db):
+    """Nobody and an admin, on the real app. Both routes of an observation pause and the integration outcome are admin's."""
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
+        async with anonymous(app) as nobody, admin(app, db) as caller:
+            yield nobody, caller
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_operator_pause_routes_require_operator_and_exclude_private_context(db,monkeypatch,tmp_path):
-    from fastapi import FastAPI
-    import httpx
-    from app.api.v1.router import router
-    from app.database import get_db
-    from app.config import settings
     from app.models.database import GithubOwnerObservationPause
     from app.services import owner_observation_pause as pause
     scope,item,*_ = await observation_fixture(db,monkeypatch,tmp_path)
@@ -1406,55 +1425,38 @@ async def test_operator_pause_routes_require_operator_and_exclude_private_contex
     record=(await db.scalars(select(GithubOwnerObservationPause))).one()
     record.deadline=datetime.utcnow()-timedelta(seconds=1);await db.commit()
     await pause.handle_observation_gap(db,scope,item)
-    app = FastAPI()
-    app.include_router(router, prefix=settings.api_v1_prefix)
-    async def fixture_db(): yield db
-    app.dependency_overrides[get_db]=fixture_db
-    monkeypatch.setattr(settings,'operator_token','fixture-operator')
     preset_id,item_id=scope.preset_id,item.id
     root = '/api/v1/agent-teams/presets'
     url = f'{root}/{preset_id}/work-items/{item_id}'
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://fixture') as client:
-        assert (await client.get(url+'/observation-pauses')).status_code==401
-        headers={'X-Synth-City-Operator-Token':'fixture-operator'}
-        observed=await client.get(url+'/observation-pauses',headers=headers)
+    async with _nobody_and_admin(db) as (nobody,client):
+        assert (await nobody.get(url+'/observation-pauses')).status_code==401
+        observed=await client.get(url+'/observation-pauses')
         assert observed.status_code==200 and observed.json()['pauses'][0]['status']=='paused'
         assert all(value not in observed.text for value in ('fixture-lease','fixture-hash','authority_sha256','wait_key'))
         body={'pause_id':record.id,'reason':'Inspect complete'}
-        assert (await client.post(url+'/resume-observation',json=body)).status_code==401
-        result=await client.post(url+'/resume-observation',json=body,headers=headers)
+        assert (await nobody.post(url+'/resume-observation',json=body)).status_code==401
+        result=await client.post(url+'/resume-observation',json=body)
         assert result.status_code==200 and result.json()['status']=='resumed'
-        assert (await client.post(url+'/resume-observation',json=body,headers=headers)).json()['status']=='already_resumed'
-        assert (await client.post(url+'/resume-observation',json=body|{'reason':'changed'},headers=headers)).status_code==409
-        assert (await client.get(f'{root}/{preset_id+1}/work-items/{item_id}/observation-pauses',headers=headers)).status_code==404
+        assert (await client.post(url+'/resume-observation',json=body)).json()['status']=='already_resumed'
+        assert (await client.post(url+'/resume-observation',json=body|{'reason':'changed'})).status_code==409
+        assert (await client.get(f'{root}/{preset_id+1}/work-items/{item_id}/observation-pauses')).status_code==404
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_integration_failure_route_retains_approval_budget_and_rejects_conflicting_replay(db,monkeypatch,tmp_path):
-    from fastapi import FastAPI
-    import httpx
-    from app.api.v1.router import router
-    from app.database import get_db
-    from app.config import settings
     scope,item,_workspace,revision,*_ = await observation_fixture(db,monkeypatch,tmp_path)
     protected=(revision.status,revision.approval_request_id,revision.acknowledged_at,revision.max_failed_heads,revision.failed_head_count,item.retry_count)
-    app = FastAPI()
-    app.include_router(router, prefix=settings.api_v1_prefix)
-    async def fixture_db(): yield db
-    app.dependency_overrides[get_db]=fixture_db
-    monkeypatch.setattr(settings,'operator_token','fixture-operator')
     url = f'/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/integration-outcome'
     body={'operation_id':'fixture-update','expected_dispatch_nonce':item.dispatch_nonce,
           'expected_scope_revision':item.active_scope_revision,'expected_owner_slot':item.owner_slot_id,'outcome':'needs_coordination'}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://fixture') as client:
-        assert (await client.post(url,json=body)).status_code==401
-        headers={'X-Synth-City-Operator-Token':'fixture-operator'}
-        assert (await client.post(url,json=body|{'expected_dispatch_nonce':'stale'},headers=headers)).status_code==409
-        result=await client.post(url,json=body,headers=headers)
+    async with _nobody_and_admin(db) as (nobody,client):
+        assert (await nobody.post(url,json=body)).status_code==401
+        assert (await client.post(url,json=body|{'expected_dispatch_nonce':'stale'})).status_code==409
+        result=await client.post(url,json=body)
         assert result.status_code==200 and result.json()['status']=='recorded'
-        assert (await client.post(url,json=body,headers=headers)).json()['status']=='already_recorded'
-        assert (await client.post(url,json=body|{'outcome':'completed'},headers=headers)).status_code==409
+        assert (await client.post(url,json=body)).json()['status']=='already_recorded'
+        assert (await client.post(url,json=body|{'outcome':'completed'})).status_code==409
     await db.refresh(item);await db.refresh(revision)
     assert item.escalation_reason=='integration_update_conflict'
     assert (revision.status,revision.approval_request_id,revision.acknowledged_at,revision.max_failed_heads,revision.failed_head_count,item.retry_count)==protected

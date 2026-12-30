@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import {
-  ApiHttpError, apiClient, apiFetch, endSession, PERMISSIONS_REFRESH_EVENT, resetRequestTracking, setSigninEnabled, signedIn,
+  ApiHttpError, apiClient, apiFetch, endSession, PERMISSIONS_REFRESH_EVENT, resetRequestTracking, signedIn,
   SIGNIN_REQUIRED_EVENT,
 } from '../src/lib/api'
 import { clearUserSession, getUserSession, setUserSession } from '../src/lib/authHeaders'
@@ -38,7 +38,6 @@ const onRefresh = () => { refreshEvents++ }
 
 beforeEach(() => {
   resetRequestTracking()
-  setSigninEnabled(true)
   clearUserSession()
   clearOperatorToken()
   signinEvents = 0
@@ -50,7 +49,6 @@ afterEach(() => {
   window.removeEventListener(SIGNIN_REQUIRED_EVENT, onSignin)
   window.removeEventListener(PERMISSIONS_REFRESH_EVENT, onRefresh)
   vi.unstubAllGlobals()
-  setSigninEnabled(null)
   clearUserSession()
   clearOperatorToken()
 })

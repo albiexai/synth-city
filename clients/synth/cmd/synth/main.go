@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -31,9 +33,11 @@ const help = `synth — observe a Synth City controller
   synth sign in
   synth sign out
 
-Sign in uses GitHub's device flow: open the address it prints and enter the code. The session is kept in
+Sign in uses GitHub's device flow: open the address it prints and enter the code. On the factory's own
+computer, with a localhost address, synth sign in also takes a one-time code. The session is kept in
 $XDG_CONFIG_HOME/synth/sessions.json (default ~/.config/synth/sessions.json), for this controller only.
-With sign-in on, the operator token is never sent. On the workboard, press I to sign in and O to sign out.
+The operator token goes only to a v4.6 controller with sign-in off.
+On the workboard, press I to sign in and O to sign out.
 
 With saved factories, synth opens Factories unless you give --server.
 Press F on the workboard to add, switch or remove factories. Watch requires a terminal.
@@ -42,7 +46,8 @@ Work show and watch work take a Factory work item ID, not a GitHub issue number.
 On the workboard, press / and enter a GitHub issue number to search across pages within your filters.
 Press s on the workboard to cycle updated, status (attention first), and priority (1 first, unreported last).
 Press S (Shift+s) to observe a team's Supervisor check-ins and last report. This read-only screen
-requires SYNTH_CITY_OPERATOR_TOKEN and an HTTPS or loopback controller. Esc returns to your selection.
+requires your session, or SYNTH_CITY_OPERATOR_TOKEN with a v4.6 controller that has sign-in off,
+and an HTTPS or loopback controller. Esc returns to your selection.
 Press n on the workboard for Needs you. Enter opens the selected work item or agent list.
 Press p for active campaign progress by team, or r in that view to refresh.
 Press v to hide or show Observed Changes. Hidden changes are still recorded.
@@ -52,7 +57,8 @@ Press m to choose an agent's tmux pane. Enter watches read-only; Ctrl-] returns 
 The agent list shows observed activity; v previews the selected pane without attaching.
 Agent settings labeled "At launch" describe that pane's launch; "Slot config" shows the current team
 configuration. Neither confirms in-session changes. Unreported subscription plans are not inferred.
-To type into the pane, set SYNTH_CITY_OPERATOR_TOKEN and press w instead of Enter.
+To type into the pane, press w instead of Enter. This needs your session, or SYNTH_CITY_OPERATOR_TOKEN
+with a v4.6 controller that has sign-in off.
 Interactive attachment requires HTTPS or a loopback connection such as an SSH tunnel.
 Private issues use your local GitHub credentials, not the controller's Director key.
 
@@ -280,10 +286,119 @@ var (
 	}
 )
 
-// signIn runs the device flow in plain text. It prints the code and the fixed
-// GitHub address, never the session.
+// Tests replace these: a local code is read from the terminal without echo.
+var (
+	isTerminal  = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
+	readHidden  = func() (string, error) { return readWithoutEcho(os.Stdin) }
+	startReader = func(read func()) { go read() } // a test delays the start
+)
+
+// interrupts are what a person, or their terminal, sends to end the program.
+var interrupts = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
+
+// readWithoutEcho reads one line. An interrupt must not leave echo off, so only
+// this function changes the terminal. Echo is off before the reader starts, and
+// every way out restores it. A reader that starts late cannot undo that.
+func readWithoutEcho(tty *os.File) (line string, err error) {
+	ctx, stop := signal.NotifyContext(context.Background(), interrupts...)
+	defer stop()
+	fd := int(tty.Fd())
+	state, err := term.MakeRaw(fd)
+	if err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, term.Restore(fd, state)) }()
+	type result struct {
+		line string
+		err  error
+	}
+	done := make(chan result, 1)
+	startReader(func() {
+		line, err := readTypedLine(tty)
+		done <- result{line, err}
+	})
+	select {
+	case r := <-done:
+		return r.line, r.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// readTypedLine reads one line from a terminal in raw mode. It never changes the
+// terminal, and the terminal does no line editing there.
+func readTypedLine(r io.Reader) (string, error) {
+	var line []byte
+	var key [1]byte
+	for {
+		n, err := r.Read(key[:])
+		if n == 0 {
+			if err != nil {
+				return "", err
+			}
+			continue
+		}
+		switch key[0] {
+		case '\r', '\n':
+			return string(line), nil
+		case 0x03, 0x1c: // Ctrl+C and Ctrl+\ arrive as bytes, not signals
+			return "", context.Canceled
+		case 0x04: // Ctrl+D
+			if len(line) == 0 {
+				return "", io.EOF
+			}
+		case 0x15: // Ctrl+U
+			line = line[:0]
+		case '\b', 0x7f:
+			line = line[:max(0, len(line)-1)]
+		default:
+			if key[0] >= ' ' {
+				line = append(line, key[0])
+			}
+		}
+	}
+}
+
+// signIn signs in with a local code, or runs the device flow in plain text. It
+// prints the device code and the fixed GitHub address, never the session and
+// never the local code.
 func signIn(ctx context.Context, c *factory.Client, out io.Writer) error {
-	ch, err := c.BeginSignIn(ctx)
+	o, err := c.SignInOptions(ctx)
+	if err != nil {
+		return err
+	}
+	if o.Local && isTerminal() {
+		prompt := "Run synth-city sign-in on the factory's computer, then type the code."
+		if o.Device {
+			prompt += "\nOr press Enter alone to sign in with GitHub."
+		}
+		if _, err := fmt.Fprintf(out, "%s\nCode: ", prompt); err != nil {
+			return err
+		}
+		code, err := readHidden()
+		// Enter is not echoed, so end the prompt's line here.
+		if _, printErr := fmt.Fprintln(out); printErr != nil {
+			return printErr
+		}
+		if err != nil {
+			return errors.New("could not read the code")
+		}
+		if strings.TrimSpace(code) != "" {
+			// An interrupt from here on must not strand the new session: it
+			// cancels ctx, and the client then signs the session out.
+			ctx, stop := signal.NotifyContext(ctx, interrupts...)
+			defer stop()
+			session, err := c.RedeemLocalCode(ctx, o, code)
+			if err != nil {
+				return err
+			}
+			return finishSignIn(ctx, c, out, o.Instance, session)
+		}
+	}
+	if !o.Device {
+		return errors.New("sign in needs a local code, typed at a terminal")
+	}
+	ch, err := c.StartDevice(ctx, o)
 	if err != nil {
 		return err
 	}
@@ -306,15 +421,20 @@ func signIn(ctx context.Context, c *factory.Client, out io.Writer) error {
 		case factory.PollStopped:
 			return errors.New(strings.ToLower(poll.Reason[:1]) + poll.Reason[1:])
 		case factory.PollApproved:
-			id, err := c.FinishSignIn(ctx, ch, poll.Session)
-			if err != nil {
-				return err
-			}
-			_, err = fmt.Fprintf(out, "Signed in as %s (%s)\n", id.Name, id.Role)
-			return err
+			return finishSignIn(ctx, c, out, o.Instance, poll.Session)
 		}
 		interval, delay = poll.Interval, poll.Wait
 	}
+}
+
+// finishSignIn is the one end of both ways: it checks the factory and saves.
+func finishSignIn(ctx context.Context, c *factory.Client, out io.Writer, instance string, s factory.NewSession) error {
+	id, err := c.FinishSignIn(ctx, instance, s)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "Signed in as %s (%s)\n", id.Name, id.Role)
+	return err
 }
 
 func main() {

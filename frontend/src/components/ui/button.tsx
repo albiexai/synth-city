@@ -1,4 +1,5 @@
 import * as React from "react"
+import { toast } from "sonner"
 import { cn } from "@/lib/utils"
 
 export interface ButtonProps
@@ -30,20 +31,40 @@ export function buttonVariants({ variant = 'default', size = 'default', classNam
   className?: string
 } = {}) {
   return cn(
-    "inline-flex items-center justify-center whitespace-nowrap rounded-md text-sm font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+    "inline-flex items-center justify-center whitespace-nowrap rounded-md text-sm font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50",
     variantClasses[variant],
     sizeClasses[size],
     className
   )
 }
 
+/** Show the text that describes a held-back control, where the person looks. */
+function showReason(describedBy: string) {
+  const reason = describedBy.split(/\s+/)
+    .map((id) => document.getElementById(id)?.textContent?.trim())
+    .filter(Boolean)
+    .join(' ')
+  // The id keeps one notice for one reason: a second press does not add a copy.
+  if (reason) toast(reason, { id: describedBy })
+}
+
 const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
-  ({ className, variant = 'default', size = 'default', ...props }, ref) => {
+  ({ className, variant = 'default', size = 'default', onClick, ...props }, ref) => {
+    // `aria-disabled` holds a button back but keeps it focusable, so its reason stays reachable.
+    const held = props['aria-disabled'] === true || props['aria-disabled'] === 'true'
+    const classes = buttonVariants({ variant, size, className })
+    const refuse = (event: React.MouseEvent) => {
+      event.preventDefault() // a submit button must not send its form
+      event.stopPropagation() // nor act through a clickable parent
+      if (props['aria-describedby']) showReason(props['aria-describedby'])
+    }
     return (
       <button
-        className={buttonVariants({ variant, size, className })}
+        // A held-back button does not change on hover, whoever added the hover style.
+        className={held ? classes.split(' ').filter((name) => !name.includes('hover:')).join(' ') : classes}
         ref={ref}
         {...props}
+        onClick={held ? refuse : onClick}
       />
     )
   }

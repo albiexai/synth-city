@@ -1,18 +1,16 @@
 """Regression coverage for deliberate dispositions and genuine attention."""
 
 from datetime import datetime
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
 
-import httpx
 import pytest
-from fastapi import FastAPI
-from sqlalchemy import select
+from sqlalchemy import null, select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.api.v1.agent_teams import list_github_work_items
-from app.api.v1.router import router
-from app.config import settings
-from app.database import get_db
-from app.models.database import FactoryAuditEvent, GithubWorkItem, MailAgentSession, MailTeamMember, TeamGithubScope
+from app.models.database import (
+    AgentPaneBinding, FactoryAuditEvent, GithubWorkItem, MailAgentSession, MailTeamMember, TeamGithubScope,
+)
 from app.models.factory_schemas import WorkFilters
 from app.models.schemas import SplitWorkItemRequest, WaitWorkItemRequest
 from app.services import factory_projection_service as factory
@@ -21,10 +19,14 @@ from app.services.agent_team_campaign_service import AgentTeamCampaignService
 from app.services.factory_audit_service import derive_actor
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_operator_attention_service import github_operator_attention_service
-from app.services.github_work_item_disposition_service import pending_dispatch_allowed, record_disposition
+from app.services.github_coordination_service import CoordinationError
+from app.services.github_work_item_disposition_service import (
+    clear_disposition, pending_dispatch_allowed, record_disposition,
+)
 from app.services.github_work_item_projection import _reload_work_item_response
 from tests.agent_teams.test_agent_team_summary import InspectionAttention, _summary_database, seed, service
 from tests.agent_teams.test_github_coordination import _make_team
+from tests.auth_clients import anonymous, director, gated_app
 
 pytestmark = pytest.mark.asyncio
 
@@ -34,6 +36,12 @@ async def mark(db, item, request):
         db, scope_id=item.scope_id, work_item_id=item.id, request=request,
         actor=derive_actor(actor_kind="operator"),
     )
+
+
+async def old_mark(db, item, request):
+    """A mark of a pending item from before the upgrade. From #3174 a new one is refused."""
+    item.attention_disposition = {**request.model_dump(), "audit_event_id": 7}
+    await db.commit()
 
 
 async def attention_work(db, scope):
@@ -58,7 +66,8 @@ async def test_partial_split_stays_visible_without_counting_as_attention(tmp_pat
         legacy = await _reload_work_item_response(db, parent.id)
         assert legacy.dispatch_status == "escalated"
         assert legacy.display_state.model_dump() == expected
-        listing = await list_github_work_items(team.id, limit=20, db=db)
+        request = SimpleNamespace(state=SimpleNamespace())
+        listing = await list_github_work_items(team.id, request, limit=20, db=db, visibility=("public",))
         assert next(row for row in listing.items if row.id == parent.id).display_state.model_dump() == expected
         assert legacy.retry_block_code == "work_item_split"
         assert not await github_dispatch_service.can_auto_retry_from_issue_update(db, parent)
@@ -84,31 +93,37 @@ async def test_partial_split_stays_visible_without_counting_as_attention(tmp_pat
         assert any(signal.work_item_id == unrelated.id for signal in view.attention)
 
 
-async def test_waiting_work_is_held_until_readmission(db, monkeypatch):
+@pytest.mark.parametrize("started", [None, datetime(2026, 7, 4)], ids=["unstarted", "started"])
+async def test_waiting_work_is_held_until_readmission(db, started):
     team, scope, (pending, dependency, escalated) = await seed(db, ("pending", "pending", "escalated"))
     request = WaitWorkItemRequest(kind="waiting", dependency_issue_number=2, reason="Wait for data migration")
-    await mark(db, pending, request)
+    pending.first_brief_at = started
+    await old_mark(db, pending, request)
     await mark(db, escalated, request)
     view = await AgentTeamCampaignService().summary(db, team.id)
     assert view.attention_count == 0
     assert {row.issue_number for row in view.dispositions} == {1, 3}
     assert [row.issue_number for row in view.dispatch_order] == [2]
+    assert await factory._owner_queue_positions(db, [pending.owner_slot_id]) == {dependency.id: (scope.id, 1)}
     assert (await factory.work_detail(db, pending.id)).work_item.display_state.dependency_issue_number == 2
 
-    monkeypatch.setattr(github_dispatch_service, "_dispatch_authorized", AsyncMock(return_value=True))
-    start = dict(owner_slot_id=pending.owner_slot_id, routing_method="test", require_autonomy=False)
-    assert not await github_dispatch_service._claim_dispatch_start(db, scope, pending, **start)
-    assert pending.attention_disposition is not None
+    async def allowed():
+        await db.commit()
+        return pending.id in await db.scalars(select(GithubWorkItem.id).where(pending_dispatch_allowed()))
+
+    assert not await allowed()  # no poll has judged the mark
     assert not await github_dispatch_service.can_auto_retry_from_issue_update(db, escalated)
     await github_dispatch_service.reset_for_retry(db, escalated)
     assert escalated.dispatch_status == "pending" and escalated.attention_disposition is None
 
-    dependency.dispatch_status = "merged"
-    await db.commit()
-    assert await db.scalar(select(GithubWorkItem.id).where(GithubWorkItem.id == pending.id, pending_dispatch_allowed())) == pending.id
-    assert pending.attention_disposition is not None
-    assert await github_dispatch_service._claim_dispatch_start(db, scope, pending, **start)
-    assert pending.dispatch_status == "dispatched" and pending.attention_disposition is None
+    dependency.dispatch_status = "merged"  # that alone frees nothing: the poll decides
+    assert not await allowed()
+    pending.dependency_checked_at, pending.dependency_hold = datetime.utcnow(), {"mark_event_id": 7}
+    assert not await allowed()
+    pending.dependency_hold = null()
+    assert await allowed() and pending.attention_disposition is not None
+    assert [r.issue_number for r in (await AgentTeamCampaignService().summary(db, team.id)).dispatch_order] == [1, 3]
+    assert (await factory._owner_queue_positions(db, [pending.owner_slot_id]))[pending.id] == (scope.id, 1)
 
 
 async def test_unmarked_escalation_and_failed_work_still_need_attention(db, monkeypatch):
@@ -158,14 +173,6 @@ async def test_split_is_ready_to_end_only_after_all_current_repo_parts_merge(db)
 
 async def test_disposition_endpoint_authenticates_and_audits_without_taking_a_lease(db, monkeypatch):
     team = await _make_team(db, monkeypatch)
-    monkeypatch.setattr(settings, "operator_token", "test-operator-authorization")
-    app = FastAPI()
-    app.include_router(router, prefix=settings.api_v1_prefix)
-
-    async def override_db():
-        yield db
-
-    app.dependency_overrides[get_db] = override_db
     leader_member_id = team.leader.member_id
     owner = await db.scalar(select(MailTeamMember).where(MailTeamMember.team_slot_id == team.item.owner_slot_id))
     db.add(MailAgentSession(
@@ -174,36 +181,102 @@ async def test_disposition_endpoint_authenticates_and_audits_without_taking_a_le
         capability_token_hash=agent_mail_service.hash_capability_token("test-non-leader-token"),
         bound_pane_pid=1235, bound_pane_proc_start="2",
     ))
+    for pid, start, slot_id in ((1234, "1", team.leader.team_slot_id), (1235, "2", team.item.owner_slot_id)):
+        db.add(AgentPaneBinding(pane_pid=pid, pane_proc_start=start, slot_id=slot_id, preset_id=team.preset.id))
     await db.commit()
     path = f"/api/v1/agent-teams/github-scopes/{team.scope_id}/work-items/{team.item.id}/disposition"
     request = split(8, 9).model_dump()
-    operator = {"X-Synth-City-Operator-Token": "test-operator-authorization"}
     leader = {"X-Synth-City-Session-Token": "fixture-session-token"}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        assert (await client.put(path, json=request)).status_code == 401
-        team.item.dispatch_status = "escalated"
-        await db.commit()
-        refused = await client.put(path, json=request, headers=operator)
-        assert refused.status_code == 409 and refused.json()["detail"] == "disposition_work_item_reserved"
-        await db.refresh(team.lease)
-        await db.refresh(team.item)
-        team.lease.leased_item_id = None
-        team.lease.leased_at = None
-        team.lease.lease_token = None
-        await db.commit()
+    with gated_app(async_sessionmaker(db.bind, expire_on_commit=False)) as app:
+        # `mail` is nobody until a request carries the Mail token of an agent.
+        async with anonymous(app) as mail, director(app, db, team.preset.id) as directs:
+            assert (await mail.put(path, json=request)).status_code == 401
+            team.item.dispatch_status = "escalated"
+            await db.commit()
+            refused = await directs.put(path, json=request)
+            assert refused.status_code == 409 and refused.json()["detail"] == "disposition_work_item_reserved"
+            await db.refresh(team.lease)
+            await db.refresh(team.item)
+            team.lease.leased_item_id = None
+            team.lease.leased_at = None
+            team.lease.lease_token = None
+            await db.commit()
 
-        forbidden = await client.put(path, json=request,
-                                     headers={"X-Synth-City-Session-Token": "test-non-leader-token"})
-        assert forbidden.status_code == 403, forbidden.text
-        assert forbidden.json()["detail"] == "current_leader_required"
+            forbidden = await mail.put(path, json=request,
+                                       headers={"X-Synth-City-Session-Token": "test-non-leader-token"})
+            assert forbidden.status_code == 403, forbidden.text
+            assert forbidden.json()["detail"] == "current_leader_required"
 
-        first = await client.put(path, json=request, headers=leader)
-        assert first.status_code == 200, first.text
-        replay = await client.put(path, json={**request, "part_issue_numbers": [9, 8]}, headers=operator)
-        assert replay.status_code == 200 and replay.json() == first.json()
+            first = await mail.put(path, json=request, headers=leader)
+            assert first.status_code == 200, first.text
+            replay = await directs.put(path, json={**request, "part_issue_numbers": [9, 8]})
+            assert replay.status_code == 200 and replay.json() == first.json()
     events = (await db.scalars(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "work_item_disposition"))).all()
     assert len(events) == 1 and events[0].id == first.json()["audit_event_id"]
     assert events[0].actor_member_id == leader_member_id
     assert events[0].scope_id == team.scope_id and events[0].sanitized_reason == request["reason"]
     await db.refresh(team.lease, attribute_names=["leased_item_id"])
     assert team.lease.leased_item_id is None
+
+
+WAIT = WaitWorkItemRequest(kind="waiting", dependency_issue_number=2, reason="Wait for data migration")
+
+
+async def clear(db, item, reason="No longer needed"):
+    return await clear_disposition(db, scope_id=item.scope_id, work_item_id=item.id, reason=reason,
+                                   actor=derive_actor(actor_kind="operator"))
+
+
+async def refused(call):
+    with pytest.raises(CoordinationError) as error:
+        await call
+    return error.value.code, error.value.status
+
+
+async def test_stopped_item_can_still_wait(db):
+    """Also when links hold work. An old mark of a pending item can be repeated, but not changed."""
+    _team, scope, (stopped, started, old) = await seed(db, ("escalated", "pending", "pending"))
+    started.first_brief_at = datetime.utcnow()
+    await db.commit()
+    waiting = WaitWorkItemRequest(kind="waiting", dependency_issue_number=9, reason="Wait for data migration")
+    await old_mark(db, old, waiting)
+
+    assert (await mark(db, stopped, waiting)).display_state.dependency_issue_number == 9
+    assert await refused(mark(db, started, waiting)) == ("disposition_invalid_work_item_state", 409)
+    assert (await mark(db, old, waiting)).audit_event_id == 7
+    assert await refused(mark(db, old, WAIT)) == ("use_blocked_by_link", 409)
+
+
+@pytest.mark.parametrize("status, request_of", [("pending", WAIT), ("escalated", WAIT), ("escalated", split(2, 4))])
+async def test_clear_is_audited(db, status, request_of):
+    _team, _scope, (item, _other) = await seed(db, (status, "pending"))
+    item.dependency_hold = {"mark_event_id": 7}
+    assert (await clear(db, item)).model_dump() == {"cleared": False}
+    marked = [] if status == "pending" else [(await mark(db, item, request_of)).audit_event_id]
+    if not marked:
+        await old_mark(db, item, request_of)
+
+    cleared = await clear(db, item, "  No longer needed ")
+
+    await db.refresh(item)
+    assert (item.dispatch_status, item.attention_disposition) == (status, None)
+    # The next poll decides again for a pending item. Nobody evaluates a stopped one without a mark.
+    assert item.dependency_hold == ({"mark_event_id": 7} if status == "pending" else None)
+    events = (await db.scalars(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.event_kind == "work_item_disposition").order_by(FactoryAuditEvent.id))).all()
+    assert [event.id for event in events] == [*marked, cleared.audit_event_id]
+    assert (events[-1].before_values["kind"], events[-1].after_values["kind"], events[-1].sanitized_reason) == (
+        request_of.kind, None, "No longer needed")
+    assert (await clear(db, item)).model_dump() == {"cleared": False}
+
+
+async def test_clear_refuses_work_under_way_and_an_empty_reason(db):
+    """Between the claim and its brief the start still compares the mark."""
+    _team, _scope, (item, _other) = await seed(db, ("pending", "pending"))
+    await old_mark(db, item, WAIT)
+    assert await refused(clear(db, item, "  ")) == ("disposition_reason_required", 422)
+    item.dispatch_status = "dispatched"
+    await db.commit()
+    assert await refused(clear(db, item)) == ("disposition_invalid_work_item_state", 409)
+    await db.refresh(item)
+    assert item.attention_disposition["kind"] == "waiting"

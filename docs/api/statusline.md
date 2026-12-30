@@ -4,9 +4,9 @@ Configure the Claude Code terminal status bar.
 
 ## Authentication and Scope
 
-With sign-in off, the Director key (`X-Synth-City-Operator-Token`) satisfies Admin, Team Director and Settings authority, and reads need no credential unless this page says otherwise. With sign-in on, see the [v4.5 API authority inventory](/api/v4.5-authority).
+Admin and Settings authority mean a signed-in admin or the emergency key (`X-Synth-City-Operator-Token`). See the [v4.5 API authority inventory](/api/v4.5-authority).
 
-- **Router guard (`ROUTE_GUARD`):** All write methods (`PUT`, `POST` — including `POST /api/v1/statusline/preview`) need Settings authority: `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env` (with sign-in on, a signed-in admin or the emergency key). Read methods (`GET`) stay open with sign-in off; with sign-in on they need an admin.
+- **Router guard (`ROUTE_GUARD`):** All write methods (`PUT`, `POST` — including `POST /api/v1/statusline/preview`) need Settings authority. Read methods (`GET`) need an admin.
 - **Controller home only:** Reads and writes the controller user's `~/.claude/settings.json` and `~/.claude/statusline.sh`; this router does not use `X-Harness-Scope-User`.
 
 ## Endpoints

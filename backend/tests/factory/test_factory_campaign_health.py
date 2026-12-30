@@ -4,7 +4,6 @@ from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -17,7 +16,7 @@ from app.services.campaign_cost_service import CampaignCost, UnattributedCost
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from tests.agent_teams.test_campaign_record import db, isolated_snapshot_state, world  # noqa: F401  (fixtures)
-from tests.factory.test_factory_campaign_bottlenecks import _rankings
+from tests.factory.test_factory_campaign_bottlenecks import _rankings, client  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.asyncio
 PATH = "/api/v1/factory/campaigns"
@@ -31,19 +30,6 @@ async def fresh_cache(db, monkeypatch):
     monkeypatch.setattr(snapshots, "LIVE_RESPONSE_SECONDS", ROUTE_TEST_BUDGET)
     async with isolated_snapshot_state():
         yield
-
-
-@pytest_asyncio.fixture
-async def client(db):
-    async def use_fixture_db():
-        yield db
-
-    app.dependency_overrides[get_db] = use_fixture_db
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            yield client
-    finally:
-        app.dependency_overrides.pop(get_db, None)
 
 
 def _item_time():
@@ -232,7 +218,7 @@ async def test_cold_health_and_page_reads_share_one_build_and_return_while_it_ru
         await release.wait()
         return result.model_copy(update={"as_of": as_of})
 
-    monkeypatch.setitem(app.dependency_overrides, get_db, request_db)
+    app.dependency_overrides[get_db] = request_db  # The client fixture removes it. monkeypatch would put an old one back.
     monkeypatch.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 0.02)
     monkeypatch.setattr(snapshots, "_clock", lambda: clock)
     builder = AsyncMock(side_effect=cold_build)

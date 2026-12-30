@@ -3,7 +3,7 @@
 import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import HTTPException, Request
@@ -25,12 +25,11 @@ from app.utils import peer_process
 from tests.users.test_user_sessions import AUTH, USER_SESSION, client, signin_config, user_store  # noqa: F401
 from tests.users.test_users_api import seed_directed_team, seed_user
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("signin_config")]
 
 
 @pytest.fixture
-def register_connection(monkeypatch, user_store):
-    monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
+def register_connection(user_store):
     connections = []
 
     def register(principal, *, interactive=False):
@@ -40,7 +39,8 @@ def register_connection(monkeypatch, user_store):
         access_revocation.register(conn)
         return conn.close
 
-    yield register
+    with patch.object(database, "AsyncSessionLocal", user_store):
+        yield register
     for conn in connections:
         access_revocation.unregister(conn.connection_id)
 
@@ -155,7 +155,7 @@ async def test_live_director_watch_requires_startup_process_evidence(user_store,
 
     task = asyncio.create_task(relay.run(websocket))
     try:
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=10)
         await access_revocation.drain()
         assert not relay._authority_ended.is_set()
         async with user_store.begin() as db:

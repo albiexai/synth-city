@@ -1,16 +1,17 @@
 """Campaign data counts stored work and a fixed GitHub backlog."""
-import asyncio
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.models.database import AgentTeamSlot, GithubWorkItem
+from app.models.database import AgentTeamSlot, GithubRepositoryName, GithubWorkItem, TeamGithubScope
+from app.services import campaign_reading_service as readings
 from app.services import campaign_record_service as campaigns
 from app.services import factory_audit_service as audit
 from app.services.agent_team_campaign_service import AgentTeamCampaignService
-from app.services.github_client import GithubClient
+from app.services.campaign_reading_job import CampaignReadingJob
 from tests.agent_teams.test_agent_team_summary import Attention, seed, service
 
 
@@ -39,6 +40,9 @@ class Backlog:
         self.calls.append(("milestones", owner, repo))
         return [{"number": 7, "title": "Campaign"}]
 
+    async def label_exists(self, owner, repo, label):
+        return True
+
     async def list_label_issues(self, owner, repo, label):
         return [entry for entry in self.issues if {"name": label} in entry["labels"]]
 
@@ -64,11 +68,14 @@ async def fixed_campaign(db, monkeypatch, statuses=("merged", "dispatched", "pen
     return team, scope, items, summary
 
 
+async def store_readings(db, client, *, at=None, every_scope=True):
+    """One round of the reading job. Tests of the consumers of its stored readings share it."""
+    reader = CampaignReadingJob(every_scope=every_scope, **({"clock": lambda: at} if at else {}))
+    await reader.poll_once(client=client, sessions=async_sessionmaker(db.bind, expire_on_commit=False))
+
+
 async def observe_backlog(db, scope, summary, client):
-    # The old summary has no campaign reader. Its response assertions fail first.
-    campaign = getattr(summary, "campaign", None)
-    if campaign is not None:
-        await campaign.refresh_scope(db, scope, client)
+    await store_readings(db, client)
 
 
 @pytest.mark.asyncio
@@ -183,144 +190,36 @@ async def test_explicit_milestone_uses_exact_title(db, monkeypatch, title, avail
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_backlog_configuration_change_invalidates_retained_counts(db, monkeypatch):
-    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
-    clock = [0.0]
-    summary.campaign = AgentTeamCampaignService(interval_seconds=60, clock=lambda: clock[0])
+async def test_backlog_configuration_change_hides_the_stored_reading(db, monkeypatch):
+    team, _, _, summary = await fixed_campaign(db, monkeypatch)
+    team_id = team.id
     client = Backlog([issue(4, "Not started")])
-    await summary.campaign.refresh_scope(db, scope, client)
-    await summary.campaign.refresh_scope(db, scope, client)
-    assert len(client.calls) == 2
-    clock[0] = 61
-    team_id, scope_id = team.id, scope.id
-    result = await summary.summary(db, team_id)
-    assert result.campaign.not_started_count == 1
+    await store_readings(db, client)
+    assert (await summary.summary(db, team_id)).campaign.not_started_count == 1
     team = await db.get(type(team), team_id)
     team.backlog_milestone = "No match"
     await db.commit()
-    scope = await db.get(type(scope), scope_id)
-    await summary.campaign.refresh_scope(db, scope, client)
-    result = await summary.summary(db, team_id)
-    assert result.campaign.backlog_state == "backlog unavailable"
-
-
-def controlled_campaign(summary):
-    clock = [0.0]
-    start = START.replace(tzinfo=timezone.utc)
-    summary.campaign = AgentTeamCampaignService(interval_seconds=120, clock=lambda: clock[0],
-        wall_clock=lambda: start + timedelta(seconds=clock[0]))
-    return clock, start
+    assert (await summary.summary(db, team_id)).campaign.backlog_state == "backlog unavailable"
+    await store_readings(db, client)
+    assert (await summary.summary(db, team_id)).campaign.backlog_state == "backlog unavailable"
 
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_campaign_backlog_stays_available_between_late_polls(db, monkeypatch):
-    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
-    clock, start = controlled_campaign(summary)
-    client = Backlog([issue(3, "Queued"), issue(4, "Not started"), issue(5, "More work")])
-    await summary.campaign.refresh_scope(db, scope, client)
+async def test_old_reading_is_used_and_marked(db, monkeypatch):
+    team, _, _, summary = await fixed_campaign(db, monkeypatch)
+    team_id, read_at = team.id, START.replace(tzinfo=timezone.utc)
+    now = [read_at]
+    summary.campaign = AgentTeamCampaignService(interval_seconds=60, wall_clock=lambda: now[0])
+    await store_readings(db, Backlog([issue(4, "Not started")]), at=read_at)
+    # A later attempt fails: the last complete reading and its time stay.
+    await store_readings(db, Backlog([], unavailable=True), at=read_at + timedelta(hours=1))
 
-    for delay in (25, 45, 60):
-        read_at = clock[0]
-        for age in (119, 120, 120 + delay):
-            clock[0] = read_at + age
-            campaign = (await summary.summary(db, team.id)).campaign
-            assert campaign.backlog_state == "available"
-            assert (campaign.queued_count, campaign.not_started_count) == (1, 2)
-            assert campaign.backlog_observed_at == start + timedelta(seconds=read_at)
-            assert campaign.backlog_stale is (age > 120)
-        await summary.campaign.refresh_scope(db, scope, client)
-        refreshed = (await summary.summary(db, team.id)).campaign
-        assert refreshed.backlog_observed_at == start + timedelta(seconds=clock[0])
-        assert not refreshed.backlog_stale
-    assert len(client.calls) == 8
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["network", "incomplete"])
-@pytest.mark.invariant
-async def test_failed_refresh_keeps_success_until_the_hard_limit(db, monkeypatch, failure):
-    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
-    clock, start = controlled_campaign(summary)
-    await summary.campaign.refresh_scope(db, scope, Backlog([issue(4, "Not started")]))
-    client = Backlog([{"number": 4}]) if failure == "incomplete" else Backlog([], unavailable=True)
-    for elapsed in (150, 270, 359):
-        clock[0] = elapsed
-        await summary.campaign.refresh_scope(db, scope, client)
-        retained = (await summary.summary(db, team.id)).campaign
-        assert retained.backlog_state == "available" and retained.not_started_count == 1
-        assert retained.backlog_observed_at == start and retained.backlog_stale
-    assert len(client.calls) == (6 if failure == "incomplete" else 3)
-
-    clock[0] = 360
-    expired = (await summary.summary(db, team.id)).campaign
-    assert expired.backlog_state == "backlog unavailable"
-    assert expired.not_started_count is None and expired.backlog_observed_at is None
-    assert not expired.backlog_stale
-
-    clock[0] = 390
-    await summary.campaign.refresh_scope(db, scope, Backlog([]))
-    recovered = (await summary.summary(db, team.id)).campaign
-    assert recovered.backlog_state == "available" and recovered.not_started_count == 0
-    assert recovered.backlog_observed_at == start + timedelta(seconds=390)
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
-async def test_pagination_refusal_logs_one_sanitized_reason_per_scope(db, monkeypatch, caplog):
-    _, scope, _, summary = await fixed_campaign(db, monkeypatch)
-    clock, _ = controlled_campaign(summary)
-    pagination_reads = []
-
-    def handler(request):
-        if request.url.path == "/repos/example/repo/issues/506":
-            return httpx.Response(200, json={
-                "number": 506, "html_url": "https://github.com/example/repo/issues/506",
-                "milestone": {"number": 7},
-            })
-        assert request.url.path == "/repos/example/repo/issues"
-        pagination_reads.append(request.url.path)
-        link = ("https://api.github.com/repos/example/repo/issues?milestone=7&state=all"
-                "&per_page=100&page=2&unexpected=private-cursor")
-        return httpx.Response(200, json=[], headers={"Link": f'<{link}>; rel="next"'})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
-                                 base_url="https://api.github.com") as http:
-        client = GithubClient(http=http, token="private-test-token")
-        for elapsed in (0, 120, 240):
-            clock[0] = elapsed
-            await summary.campaign.refresh_scope(db, scope, client)
-
-    messages = [r.getMessage() for r in caplog.records if r.name == "app.services.agent_team_campaign_service"]
-    assert len(pagination_reads) == 3
-    assert messages == [f"GitHub campaign pagination refused for scope {scope.id}: query changed"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
-async def test_late_backlog_response_does_not_replace_newer_success(db, monkeypatch):
-    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
-    clock, start = controlled_campaign(summary)
-    entered, resume = asyncio.Event(), asyncio.Event()
-
-    class SlowBacklog(Backlog):
-        async def list_milestone_issues(self, owner, repo, milestone):
-            entered.set()
-            await resume.wait()
-            return self.issues
-
-    older = asyncio.create_task(summary.campaign.refresh_scope(db, scope, SlowBacklog([])))
-    try:
-        await asyncio.wait_for(entered.wait(), timeout=2)
-        clock[0] = 1
-        await summary.campaign.refresh_scope(db, scope, Backlog([issue(4, "Newer result")]))
-    finally:
-        resume.set()
-        await older
-
-    current = (await summary.summary(db, team.id)).campaign
-    assert current.not_started_count == 1
-    assert current.backlog_observed_at == start + timedelta(seconds=1)
+    for age, stale in ((180, False), (181, True), (86400, True)):
+        now[0] = read_at + timedelta(seconds=age)
+        campaign = (await summary.summary(db, team_id)).campaign
+        assert (campaign.backlog_state, campaign.not_started_count) == ("available", 1)
+        assert (campaign.backlog_observed_at, campaign.backlog_stale) == (read_at, stale)
 
 
 @pytest.mark.asyncio
@@ -559,3 +458,307 @@ async def test_finishes_of_another_lifetime_or_outside_the_filter_are_not_counte
     await _record_campaigns(db, team.id, ("finished",))
     assert (await summary.summary(db, team.id)).campaign.finished_campaign_count == 1
     assert (await summary.summary(db, team.id, provider="no-such-harness")).campaign.finished_campaign_count == 0
+
+
+READ_AT = START.replace(tzinfo=timezone.utc)
+
+
+async def stored(db, scope_id, numbers=(), *, at=READ_AT, closed=(), outcome="complete", missing=None):
+    """One ended attempt of one repository, as the reading job stores it."""
+    [target] = await readings.current_targets(db, [scope_id])
+    issues = None if outcome != "complete" else tuple(readings.StoredIssue(
+        n, f"Issue {n}", "closed" if n in closed else "open", None, (), None, None) for n in numbers)
+    await readings.store_result(db, target, readings.ReadingResult(outcome, issues, missing), started_at=at)
+
+
+def five(counts):
+    return (counts.done, counts.under_way, counts.attention, counts.held_or_queued, counts.not_started, counts.total)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_one_unread_repository_is_named_and_the_known_groups_stay(db, monkeypatch):
+    team, scope, items, summary = await fixed_campaign(db, monkeypatch, ("merged", "dispatched", "pending", "escalated", "escalated"))
+    team.backlog_milestone = "Campaign"
+    items[3].attention_disposition = {"kind": "waiting", "dependency_issue_number": 2}
+    items[4].milestone_replaced_at = START  # a replaced row says nothing about its issue now
+    other = TeamGithubScope(preset_id=team.id, repo_owner="example", repo_name="other", repo_path="/private/other")
+    db.add(other)
+    await db.flush()
+    db.add(GithubWorkItem(scope_id=other.id, issue_number=11, issue_title="Elsewhere", issue_url="https://x/11",
+                          github_updated_at=START, dispatch_status="dispatched", dispatch_nonce="n11"))
+    await db.commit()
+    await stored(db, scope.id, range(1, 7))
+    c = (await summary.summary(db, team.id)).campaign
+    assert (c.backlog_state, c.backlog_note) == ("backlog unavailable", "partial")
+    assert (c.in_scope_count, c.not_started_count, c.not_started_groups) == (None, None, [])
+    assert five(c.counts) == (1, 1, 0, 2, 2, 6)  # the read repository only
+    # The old counts also hold the other repository's work, and the marked item is in the queued group.
+    assert (c.done_count, c.under_way_count, c.attention_count, c.queued_count) == (1, 2, 0, 2)
+    assert [item.title for item in c.queued] == ["Work 3"]
+    assert [item.issue_number for item in c.dispositions] == [4]
+    assert [(r.repository, r.state, r.observed_at) for r in c.backlog_repositories] == [
+        ("example/repo", "read", READ_AT), ("example/other", "unread", None)]
+    assert c.backlog_observed_at == READ_AT
+
+
+@pytest.mark.asyncio
+async def test_unmatched_delivery_gives_a_number_beside_the_total(db, monkeypatch):
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
+    team.backlog_milestone = "Campaign"
+    await audit.record_event(  # a delivery that names no issue
+        db, event_kind="delivery_evidence", source="test", occurred_at=START, team_preset_id=team.id,
+        actor=audit.derive_actor(actor_kind="operator"), delivery_outcome="delivered", action_outcome="applied")
+    await db.commit()
+    await stored(db, scope.id, (1, 2, 3, 9), closed=(9,))
+    c = (await summary.summary(db, team.id)).campaign
+    assert (c.backlog_state, c.backlog_note, c.uncertain_closed_count) == ("available", None, 1)
+    assert (c.in_scope_count, c.counts.total, c.not_started_count, c.closed_without_delivery_count) == (3, 3, 0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("number, done", [(7, 1), (8, 0)])
+async def test_a_delivery_before_a_rename_is_done_on_the_overview(db, monkeypatch, number, done):
+    """#3285: only the event is left, and it has the earlier name."""
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch, ())
+    team.backlog_milestone = "Campaign"
+    db.add_all(GithubRepositoryName(name=name, repository_id=known, checked_at=START)
+               for name, known in (("example/repo", 7), ("example/old", number)))
+    await audit.record_event(
+        db, event_kind="delivery_evidence", source="test", occurred_at=READ_AT, fact_time=START, team_preset_id=team.id,
+        fact_source="github_pull_request_merged", actor=audit.derive_actor(actor_kind="operator"),
+        delivery_outcome="delivered", action_outcome="applied", context_snapshot={
+            "repo_owner": "example", "repo_name": "old", "issue_number": 9, "artifact": "example/old/pull/12"})
+    await db.commit()
+    await stored(db, scope.id, (3, 9), closed=(9,))
+    c = (await summary.summary(db, team.id)).campaign
+    assert (c.done_count, c.closed_without_delivery_count, c.counts.done) == (done, 1 - done, done)
+    assert [(entry.title, entry.merged_at.replace(tzinfo=None)) for entry in c.latest_done] == [("Issue 9", START)] * done
+
+
+@pytest.mark.asyncio
+async def test_old_reading_keeps_the_count_and_live_merges_move_it(db, monkeypatch):
+    team, scope, items, summary = await fixed_campaign(db, monkeypatch)
+    team.backlog_milestone = "Campaign"
+    await db.commit()
+    summary.campaign = AgentTeamCampaignService(wall_clock=lambda: READ_AT + timedelta(days=1))
+    await stored(db, scope.id, range(1, 5))
+    before = (await summary.summary(db, team.id)).campaign
+    assert five(before.counts) == (1, 1, 0, 1, 1, 4)
+    items[1].dispatch_status, items[1].auto_merged_at = "merged", START + timedelta(hours=20)
+    await db.commit()
+    after = (await summary.summary(db, team.id)).campaign
+    assert five(after.counts) == (2, 0, 0, 1, 1, 4)
+    assert (after.backlog_state, after.backlog_stale, after.backlog_observed_at) == ("available", True, READ_AT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("outcome, back", [("deferred", True), ("superseded", False)])
+async def test_returned_issue_is_counted_once(db, monkeypatch, outcome, back):
+    team, scope, items, summary = await fixed_campaign(db, monkeypatch, ("merged", "cancelled"))
+    actor = audit.derive_actor(actor_kind="operator")
+    campaign = await campaigns.start(db, team.id, "milestone:Campaign", started_at=START, actor=actor)
+    await audit.record_event(
+        db, event_kind="stopped_work_item_ended", source="test", occurred_at=START + timedelta(hours=1),
+        actor=actor, item_id=items[1].id, action_outcome="applied",
+        after_values={"dispatch_status": "cancelled", "outcome": outcome})
+    await db.commit()
+
+    async def totals():
+        c = (await summary.summary(db, team.id)).campaign
+        backlog = await summary.campaign.campaign_backlog(db, campaign, None)  # the Work page's source
+        return c.counts.total, c.counts.not_started, ("example/repo", 2) in backlog
+
+    items[1].dispatch_status = "dispatched"
+    await db.commit()
+    assert (await summary.summary(db, team.id)).campaign.under_way_count == 0  # it left; no reading says otherwise
+    items[1].dispatch_status = "cancelled"
+    await db.commit()
+    await stored(db, scope.id, (1, 2), at=READ_AT)  # read before the issue left
+    assert await totals() == (1, 0, False)
+    await stored(db, scope.id, (1, 2), at=READ_AT + timedelta(hours=2))
+    assert await totals() == ((2, 1, True) if back else (1, 0, False))
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_note_reading_then_no_scope(db, monkeypatch):
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
+
+    async def read():
+        c = (await summary.summary(db, team.id)).campaign
+        return c.backlog_note, c.counts, [r.state for r in c.backlog_repositories], c.under_way_count
+
+    assert await read() == ("reading", None, ["unread"], 1)  # the parent issue is something to select
+    await stored(db, scope.id, outcome="failed")
+    assert await read() == ("failed", None, ["unread"], 1)
+    team.parent_issue_url = "https://github.com/example/elsewhere/issues/506"
+    await db.commit()
+    assert await read() == ("no_scope", None, ["unread"], 1)
+    team.parent_issue_url = None
+    await db.commit()
+    assert await read() == ("no_scope", None, ["unread"], 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, missing", [("not_found", "milestone 'Campaign'"), ("too_large", None)])
+async def test_missing_milestone_with_an_old_reading_keeps_the_count(db, monkeypatch, outcome, missing):
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
+    team.backlog_milestone = "Campaign"
+    await db.commit()
+    await stored(db, scope.id, range(1, 5))
+    await stored(db, scope.id, at=READ_AT + timedelta(minutes=1), outcome=outcome, missing=missing)
+    c = (await summary.summary(db, team.id)).campaign
+    assert (c.backlog_state, c.backlog_note, c.in_scope_count) == ("available", outcome, 4)
+    [repository] = c.backlog_repositories
+    assert (repository.state, repository.missing, repository.observed_at) == (outcome, missing, READ_AT)
+
+
+DELIVERY_FIELDS = {"delivered_recent", "delivered_per_hour", "delivered_since_start"}
+
+
+async def delivered_campaign(db, monkeypatch, times, *, now, started_at=None):
+    """A campaign part whose items merged at the given times; issue n has pull 100 + n."""
+    team, scope, items, summary = await fixed_campaign(db, monkeypatch, ("merged",) * len(times))
+    for item, at in zip(items, times):
+        item.auto_merged_at, item.pr_number = at, 100 + item.issue_number
+    await db.commit()
+    if started_at:
+        await campaigns.start(db, team.id, "milestone:Campaign", started_at=started_at,
+                              actor=audit.derive_actor(actor_kind="operator"))
+        await db.commit()
+    summary.campaign = AgentTeamCampaignService(wall_clock=lambda: now.replace(tzinfo=timezone.utc))
+    return team, scope, items, summary
+
+
+def recent(campaign):
+    return [(row["issue_number"], row["pull_number"], row["merged_at"]) for row in campaign["delivered_recent"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("started", [True, False])
+async def test_deliveries_since_the_campaign_start(db, monkeypatch, started):
+    # #2869: before, exactly at and after the start, and one with an unknown time. Without a start there is no count.
+    second = timedelta(seconds=1)
+    team, scope, _, summary = await delivered_campaign(
+        db, monkeypatch, (START - second, START, START + second, None),
+        now=START + timedelta(hours=2, minutes=5), started_at=START if started else None)
+    campaign = (await summary.summary(db, team.id)).campaign.model_dump(mode="json")
+    assert campaign["done_count"] == 4
+    assert recent(campaign) == [(3, 103, "2026-10-12T12:00:01Z"), (2, 102, "2026-10-12T12:00:00Z"),
+                                (1, 101, "2026-10-12T11:59:59Z"), (4, None, None)]
+    assert campaign["delivered_recent"][0]["title"] == "Work 3"
+    # Only hours that end after the start are listed.
+    assert campaign["delivered_per_hour"] == {
+        "until": "2026-10-12T14:00:00Z", "counts": [2, 0] if started else [0] * 9 + [1, 2, 0], "incomplete": True}
+    assert campaign.get("delivered_since_start") == ({"count": 2, "incomplete": True} if started else None)
+    outside = (await summary.summary(db, team.id, scope_id=scope.id + 1)).campaign.model_dump(mode="json")
+    assert not DELIVERY_FIELDS & outside.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("started, counts", [(False, [1] + [0] * 10 + [2]), (True, [1])])
+async def test_hourly_deliveries_cover_the_last_twelve_full_hours(db, monkeypatch, started, counts):
+    until, second = START + timedelta(hours=12), timedelta(seconds=1)
+    first = until - timedelta(hours=12)
+    # A start inside an hour keeps that hour, without what was delivered before the start.
+    start = until - timedelta(minutes=30) if started else None
+    team, _, _, summary = await delivered_campaign(
+        db, monkeypatch, (first - second, first, until - timedelta(minutes=31), until - second, until),
+        now=until + timedelta(minutes=59), started_at=start)
+    campaign = (await summary.summary(db, team.id)).campaign.model_dump(mode="json")
+    assert campaign["delivered_per_hour"] == {"until": "2026-10-13T00:00:00Z", "counts": counts}
+    assert campaign.get("delivered_since_start") == ({"count": 2, "incomplete": False} if started else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("merged, latest", [(1, (1, 9, "2026-10-12T15:00:00Z")), (4, (1, 101, "2026-10-12T16:00:00Z"))])
+async def test_an_issue_counts_once_with_its_latest_delivery(db, monkeypatch, merged, latest):
+    # Two pull requests for one issue. A delivery without a merge time never takes the time it was recorded.
+    hour = timedelta(hours=1)
+    team, scope, items, summary = await delivered_campaign(
+        db, monkeypatch, (START + merged * hour, None), now=START + 6 * hour, started_at=START)
+    items[1].dispatch_status = "completed"
+    for item, pull, at in ((items[0], 9, START + 3 * hour), (items[0], 7, START + 2 * hour),
+                           (items[0], 6, None), (items[1], 8, None)):
+        await audit.record_delivery_fact(
+            db, item_id=item.id, scope_id=scope.id, delivery_outcome="delivered", completion_kind="merged_code",
+            fact_source="github_pull_request_merged", fact_time=at, artifact=f"example/repo/pull/{pull}")
+    # An accepted design artifact is a delivery but no merge: with or without a merge, its time is no merge time.
+    for item in items:
+        await audit.record_delivery_fact(
+            db, item_id=item.id, scope_id=scope.id, delivery_outcome="delivered",
+            completion_kind="design_artifact_accepted", fact_source="operator_declaration",
+            fact_time=START + 5 * hour, artifact="example/repo/pull/5")
+    await db.commit()
+    campaign = (await summary.summary(db, team.id)).campaign.model_dump(mode="json")
+    assert campaign["done_count"] == 2
+    assert recent(campaign) == [latest, (2, None, None)]
+    assert sum(campaign["delivered_per_hour"]["counts"]) == 1
+    assert campaign["delivered_since_start"] == {"count": 1, "incomplete": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_recent_deliveries_stop_at_twenty(db, monkeypatch):
+    times = tuple(START + timedelta(minutes=n) for n in range(22))
+    team, _, _, summary = await delivered_campaign(db, monkeypatch, times, now=START + timedelta(hours=1))
+    campaign = (await summary.summary(db, team.id)).campaign
+    assert campaign.done_count == 22
+    assert [row.issue_number for row in campaign.delivered_recent] == list(range(22, 2, -1))
+    assert len(campaign.latest_done) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_no_github_request(db, monkeypatch):
+    team, _, _, summary = await delivered_campaign(
+        db, monkeypatch, (START,), now=START + timedelta(hours=1), started_at=START)
+    sent = []
+
+    async def refuse(*args, **kwargs):
+        sent.append(args)
+        raise OSError("no request is allowed")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", refuse)
+    campaign = (await summary.summary(db, team.id)).campaign
+    assert campaign.delivered_since_start.count == 1 and sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_the_delivery_fields_change_no_earlier_campaign_field(db, monkeypatch):
+    # #2869: a released client reads the earlier names, types and values as before.
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
+    team.backlog_milestone = "Campaign"
+    team.planned_decisions = [{"text": "Decide promotion.", "state": "later"}]
+    await db.commit()
+    read_at = START.replace(tzinfo=timezone.utc)
+    await campaigns.start(db, team.id, "milestone:Campaign", started_at=START,
+                          actor=audit.derive_actor(actor_kind="operator"))
+    await db.commit()
+    summary.campaign = AgentTeamCampaignService(interval_seconds=60, wall_clock=lambda: read_at)
+    await store_readings(db, Backlog([issue(n, f"Work {n}") for n in (1, 2, 3)]
+                                     + [issue(4, "Not started", "area:backend")]), at=read_at)
+    payload = (await summary.summary(db, team.id)).campaign.model_dump(mode="json")
+    assert DELIVERY_FIELDS <= payload.keys()
+    at = "2026-10-12T12:00:00Z"
+    assert {key: value for key, value in payload.items() if key not in DELIVERY_FIELDS} == {
+        "campaign_id": 1, "selector": "milestone:Campaign", "campaign_status": "active", "finished_campaign_count": 0,
+        "backlog_state": "available", "backlog_observed_at": at, "backlog_stale": False,
+        "done_count": 1, "in_scope_count": 4, "closed_without_delivery_count": 0, "done_on_other_branch_count": 0,
+        "latest_done": [{"title": "Work 1", "merged_at": "2026-10-12T12:01:00Z"}],
+        "under_way_count": 1,
+        "under_way": [{"title": "Work 2", "owner_short_name": "B1", "state_phrase": "building it"}],
+        "attention_count": 0, "queued_count": 1, "queued": [{"title": "Work 3"}],
+        "dispatch_order": [{"title": "Work 3", "scope_id": scope.id, "repository": "example/repo", "issue_number": 3,
+                            "priority": None, "dispatch_position": 1}],
+        "not_started_count": 1, "not_started_groups": [{"area": "area:backend", "count": 1}],
+        "decisions_ahead": [{"text": "Decide promotion.", "state": "later"}],
+        "counts": {"done": 1, "under_way": 1, "attention": 0, "held_or_queued": 1, "not_started": 1, "total": 4},
+        "backlog_repositories": [{"scope_id": scope.id, "repository": "example/repo", "state": "read",
+                                  "missing": None, "observed_at": at, "stale": False}]}

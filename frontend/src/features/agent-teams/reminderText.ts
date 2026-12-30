@@ -12,6 +12,8 @@ export interface ReminderRow {
   count: number
   cap: number
   elapsedSeconds: number | null
+  /** A failed release that the factory repeats by itself: nobody has to act. */
+  retries: boolean
 }
 
 const positive = (value: unknown): value is number =>
@@ -40,6 +42,7 @@ export function parseReminders(value: unknown): ReminderRow[] {
       count: row.reminder_count,
       cap: row.reminder_cap,
       elapsedSeconds: nonNegative(row.elapsed_seconds) ? row.elapsed_seconds : null,
+      retries: row.retries_by_itself === true,
     })
   }
   return rows
@@ -61,6 +64,9 @@ const plural = (count: number, one: string, many: string) => `${count} ${count =
 export function reminderSentence(row: ReminderRow): string {
   const age = reminderAge(row.elapsedSeconds)
   const owner = row.owner ?? (row.kind === 'workspace_release' ? 'The owner' : 'The Leader')
+  if (row.kind === 'workspace_release' && row.retries) {
+    return `Release retrying: Albiex Synth City could not release the workspace of #${row.issueNumber} and tries again by itself${age ? ` (${age})` : ''}`
+  }
   if (row.kind === 'workspace_release') {
     return `Release needed: ${owner} still holds the workspace of #${row.issueNumber} after ${plural(row.count, 'reminder', 'reminders')}${age ? ` (${age})` : ''}`
   }

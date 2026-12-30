@@ -12,10 +12,12 @@ from pathlib import Path
 import pytest
 
 from app.config import settings
+from app.main import app
 from app.utils import path_utils
 
+from tests.auth_clients import anonymous
 from tests.test_codex_plan_service import _write_rollout, _write_state_db
-from tests.test_harness_scope import AGENT, HEADER, client, homes  # noqa: F401  (fixtures)
+from tests.test_harness_scope import AGENT, HEADER, admin_client as client, homes, session_maker  # noqa: F401  (fixtures)
 
 API = "/api/v1"
 
@@ -310,18 +312,16 @@ async def test_the_controllers_own_unreadable_plans_folder_behaves_as_before(dat
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_a_usage_write_still_needs_the_director_key_and_the_reads_stay_open(data, client, monkeypatch):
-    """The scope adds no authorization to Sessions, Context and Plans, and Usage keeps the key it had for writes."""
-    monkeypatch.setattr(settings, "operator_token", "director-key")
-    for route in ("/sessions/projects", "/usage/summary", "/context/active", "/plans"):
-        assert (await client.get(API + route, headers={HEADER: AGENT})).status_code == 200, route
+async def test_naming_a_user_is_not_a_sign_in(data, client):
+    """The scope adds no authorization: the header names a home, and the caller must still be an admin."""
+    async with anonymous(app) as nobody:
+        for method, route in (("GET", "/sessions/projects"), ("GET", "/usage/summary"), ("GET", "/context/active"),
+                              ("GET", "/plans"), ("POST", "/usage/cache/invalidate")):
+            refused = await nobody.request(method, API + route, headers={HEADER: AGENT})
+            allowed = await client.request(method, API + route, headers={HEADER: AGENT})
 
-    refused = await client.post(API + "/usage/cache/invalidate", headers={HEADER: AGENT})
-    allowed = await client.post(API + "/usage/cache/invalidate",
-                                headers={HEADER: AGENT, "X-Synth-City-Operator-Token": "director-key"})
-
-    assert refused.status_code in (401, 403), refused.text
-    assert allowed.status_code == 200, allowed.text
+            assert (refused.status_code, refused.json()["detail"]) == (401, "signin_required"), route
+            assert allowed.status_code == 200, (route, allowed.text)
 
 
 # ---- the cached data is kept apart per home ---------------------------------------------------------------------------

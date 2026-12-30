@@ -308,8 +308,8 @@ async def _send_ask(db, preset_id, version, role, agent_key, member, supervisor,
     return (await agent_mail_service.send_message(db, request, delivery_key=key, auto_nudge=False, commit=False)).id
 
 
-async def send_finish_batch(db, preset_id: int, version: CampaignSnapshot) -> tuple[list[int], set[int]]:
-    """Send the final questions inside the caller's reserved campaign transaction."""
+async def send_finish_batch(db, preset_id: int, version: CampaignSnapshot) -> tuple[list[int], dict[int, int]]:
+    """Send the final questions inside the caller's reserved campaign transaction. Also gives each member's message."""
     preset = await db.get(AgentTeamPreset, preset_id)
     roles = await _verifier_roles(db, preset_id)
     members = (await db.execute(select(MailTeamMember.id, AgentTeamSlot.id, AgentTeamSlot.role)
@@ -333,7 +333,7 @@ async def send_finish_batch(db, preset_id: int, version: CampaignSnapshot) -> tu
         await record_uncovered_notice(db, preset.id, "campaign_finish_ask")
 
     earlier = list((await db.scalars(_requests(version.campaign_id))).all())
-    request_ids, recipients = [], set()
+    request_ids, recipients = [], {}
     for key, (role, member, supervisor) in agents.items():
         prior = [root for root in earlier if root.payload.get("agent_key") == key]
         for root in prior:
@@ -342,7 +342,7 @@ async def send_finish_batch(db, preset_id: int, version: CampaignSnapshot) -> tu
         number = max((_key_number(root) for root in prior), default=0) + 1
         request_ids.append(await _send_ask(db, preset_id, version, role, key, member, supervisor, number, finish=True))
         if member is not None:
-            recipients.add(member)
+            recipients[member] = request_ids[-1]
     return request_ids, recipients
 
 
@@ -450,7 +450,7 @@ async def create_ask(db, campaign: Campaign, *, role: str, member_id: int | None
         raise
     if asked_member is not None:
         try:
-            await agent_mail_service.auto_nudge_members(db, {asked_member})
+            await agent_mail_service.auto_nudge_members(db, {asked_member}, message_ids=[sent_id])
         except Exception:  # a missed wakeup never undoes the ask
             logger.warning("campaign ask %s: the wakeup failed", sent_id, exc_info=True)
     return (await _views(db, campaign, [await db.get(MailMessage, sent_id)], client))[0]

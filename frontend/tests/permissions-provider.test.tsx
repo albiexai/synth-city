@@ -6,9 +6,10 @@ import type { UserIdentity } from '../src/features/auth/types'
 import {
   type Holder, type Permissions, PermissionsProvider, useDirectorCredential, usePermissions,
 } from '../src/features/auth/usePermissions'
+import { SupervisorPage } from '../src/features/supervisor/SupervisorPage'
 import { refreshCredentials, resetAuthState, useSessionGate } from '../src/features/auth/useSession'
 import {
-  apiClient, notifyApiWrite, PERMISSIONS_REFRESH_EVENT, resetRequestTracking, setSigninEnabled, signedIn,
+  apiClient, notifyApiWrite, PERMISSIONS_REFRESH_EVENT, resetRequestTracking, signedIn,
 } from '../src/lib/api'
 import { clearUserSession, getUserSession as getUserSessionNow, setUserSession } from '../src/lib/authHeaders'
 
@@ -38,7 +39,6 @@ function fakeFetch(
 }
 
 const on = () => ({ body: { signin_enabled: true, device_flow_enabled: false } })
-const off = () => ({ body: { signin_enabled: false, device_flow_enabled: false } })
 const identity = (role: 'admin' | 'member', directed: number[] | 'all', credential: UserIdentity['credential'] = 'session') =>
   () => ({ body: { user_id: 1, github_login: 'octo', display_name: 'Octo', role, credential, directed_preset_ids: directed, github_avatar_url: null } })
 const meReads = () => sent.filter((request) => request.path === 'auth/me')
@@ -68,40 +68,37 @@ const allAllowed = () => allHolders.every(([holder, presetId]) => current.canAct
 
 beforeEach(() => {
   resetRequestTracking()
-  setSigninEnabled(null)
   clearUserSession()
   clearOperatorToken()
   resetAuthState()
 })
 afterEach(() => {
   vi.unstubAllGlobals()
-  setSigninEnabled(null)
   clearUserSession()
   clearOperatorToken()
   resetAuthState()
 })
 
 describe('modes and the R3 defaults', () => {
-  it('with sign-in off every holder is allowed and /auth/me is never read', async () => {
-    fakeFetch(off)
-    renderProvider()
-    await waitFor(() => expect(sent.some((request) => request.path === 'auth/status')).toBe(true))
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)) })
-    expect(current.mode).toBe('signin_off')
-    expect(allAllowed()).toBe(true)
-    expect(current.whyNot('settings')).toBeNull()
-    expect(meReads()).toHaveLength(0)
+  it('without a provider everything is refused (#3301)', () => {
+    const { result } = renderHook(() => usePermissions())
+    expect(result.current.mode).toBe('signed_out')
+    expect(allHolders.map(([holder, presetId]) => result.current.canAct(holder, presetId))).toEqual(allHolders.map(() => false))
+    expect(result.current.whyNot('any_user')).toBe('Sign in to do this.')
   })
 
-  it('while the status is still loading everything is enabled', async () => {
-    setUserSession('sess-1')
+  // #3301: unknown is not denied. The server decides, with a session or with nothing held.
+  const HELD = [['with a session', 'sess-1'], ['with nothing held', null]] as const
+
+  it.each(HELD)('while the status is still loading everything is enabled, %s', async (_name, session) => {
+    if (session) setUserSession(session)
     fakeFetch(() => new Promise(() => undefined))
     renderProvider()
     expect(allAllowed()).toBe(true)
   })
 
-  it('when the status read fails everything is enabled', async () => {
-    setUserSession('sess-1')
+  it.each(HELD)('when the status read fails everything is enabled, %s', async (_name, session) => {
+    if (session) setUserSession(session)
     fakeFetch(() => ({ status: 503 }))
     renderProvider()
     await waitFor(() => expect(sent.some((request) => request.path === 'auth/status')).toBe(true))
@@ -218,19 +215,6 @@ describe('a member identity kept after the session ends (V2 review 1036)', () =>
     expect(allAllowed()).toBe(true)
   })
 
-  it('when sign-in turns off, every holder is allowed', async () => {
-    setUserSession('sess-1')
-    setOperatorToken('emergency-key')
-    let signinOn = true
-    fakeFetch(() => (signinOn ? on() : off()), identity('member', [7]))
-    renderProvider()
-    await waitFor(() => expect(current.role).toBe('member'))
-    signinOn = false
-    await act(async () => { window.dispatchEvent(new Event('focus')) })
-    await waitFor(() => expect(current.mode).toBe('signin_off'))
-    expect(allAllowed()).toBe(true)
-  })
-
   it('with only the key held, the identity is kept when the stored credentials are read again', async () => {
     setOperatorToken('emergency-key')
     fakeFetch(on, identity('admin', 'all', 'emergency_key'))
@@ -283,6 +267,28 @@ describe('the permissions are read again', () => {
     await act(async () => { notifyApiWrite('POST', 'agent-teams/presets/7') })
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
     expect(meReads()).toHaveLength(1)
+  })
+})
+
+// #3301: a stored session counts from the first render. The Supervisor page reads only once the role is read, or an
+// admin would get the typing terminal of a member for a moment.
+describe('the Supervisor page and a role still being read', () => {
+  const sessionReads = () => sent.filter((request) => request.path === 'supervisor-sessions')
+  const renderPage = () => render(<MemoryRouter><PermissionsProvider><Probe seen={() => undefined} /><SupervisorPage /></PermissionsProvider></MemoryRouter>)
+
+  it.each([
+    ['answers', identity('member', [7])()],
+    ['fails', { status: 500 }],
+  ])('reads no Supervisor until the role read %s', async (_name, answer) => {
+    const me = held<{ status?: number; body?: unknown }>()
+    setUserSession('sess-1')
+    fakeFetch(on, () => me.promise, () => ({ body: [] }))
+    renderPage()
+    await waitFor(() => expect(meReads()).toHaveLength(1))
+    await settle()
+    expect(sessionReads()).toHaveLength(0)
+    me.release(answer)
+    await waitFor(() => expect(sessionReads()).not.toHaveLength(0))
   })
 })
 
@@ -363,36 +369,6 @@ describe('only the current permission result is published (V1 review 1038)', () 
     expect(allAllowed()).toBe(true)
     newAnswer.release(identity('admin', [7])())
     await waitFor(() => expect(current.role).toBe('admin'))
-  })
-
-  it('a status reply read for a replaced session is discarded before it can clear the newer one (V1 review 1041)', async () => {
-    let next: Promise<{ body: unknown }> | null = null
-    setUserSession('sess-a')
-    fakeFetch(() => next ?? on(), identity('member', [7]))
-    renderProvider()
-    await waitFor(() => expect(current.role).toBe('member'))
-    const pending = held<{ body: unknown }>()
-    next = pending.promise
-    await act(async () => { window.dispatchEvent(new Event('focus')) })
-    // A newer sign-in completes while the status read is still out; that read then answers "sign-in off".
-    signedIn('sess-b')
-    act(() => { refreshCredentials() })
-    next = null
-    pending.release(off())
-    await waitFor(() => expect(statusReads()).toHaveLength(3))
-    expect(getUserSessionNow()).toBe('sess-b')
-  })
-
-  it('with no credential change in flight, a sign-in-off status still drops the old session', async () => {
-    let signinOn = true
-    setUserSession('sess-a')
-    fakeFetch(() => (signinOn ? on() : off()), identity('member', [7]))
-    renderProvider()
-    await waitFor(() => expect(current.role).toBe('member'))
-    signinOn = false
-    await act(async () => { window.dispatchEvent(new Event('focus')) })
-    await waitFor(() => expect(current.mode).toBe('signin_off'))
-    expect(getUserSessionNow()).toBeNull()
   })
 
   it('replacing the key with another key reads the identity again for the new key', async () => {

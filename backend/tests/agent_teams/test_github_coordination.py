@@ -1,4 +1,7 @@
 """Isolated backlog coordination regressions; no GitHub or live panes."""
+import json
+import re
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,16 +14,25 @@ from sqlalchemy import func, select, update
 from app.config import settings
 from app.models.coordination import CoordinationAssessment, CoordinationPolicy
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubAttemptScopeRevision, GithubBacklogCoordination,
-    GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, MailTeamMember,
+    AgentTeamPreset, AgentTeamSlot, DependencyDisplayDecision, GithubApprovalRequest, GithubAttemptScopeRevision,
+    GithubBacklogCoordination,
+    GithubRepositoryName, GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, MailTeamMember,
     TeamGithubScope,
 )
 from app.services.agent_mail_service import agent_mail_service
+from app.services.dependency_projection import HIDDEN_TEXT
+from app.services.dependency_rules import to_json
 from app.services.github_coordination_service import (
     CoordinationError, external_hold_code, github_coordination_service as service, hold_code,
 )
 from app.services.github_dispatch_service import github_dispatch_service
+from app.services.issue_links_service import Blocker
+from tests.agent_teams.conftest import app_on, bind_pane
+from tests.agent_teams.ready_round import dispatch_ready
+from tests.agent_teams.test_dependency_rules import OPEN, issue, judge
 from tests.agent_teams.test_github_verification_service import _database
+from tests.auth_clients import anonymous
+from tests.factory.test_factory_projection_reasons import HIDDEN_NUMBER
 
 
 class Client:
@@ -60,7 +72,6 @@ async def _make_team(db, monkeypatch):
     from app.services.github_operator_context_service import github_operator_context_service
     monkeypatch.setattr(github_operator_attention_service, "_pr_cache", {})
     monkeypatch.setattr(github_operator_context_service, "_cache", {})
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(settings, "github_coordination_hold_paths", [])
     monkeypatch.setattr(settings, "github_recovery_only_attempt", "")
     monkeypatch.setattr("app.utils.peer_process.pane_is_alive", lambda *_: True)
@@ -149,9 +160,9 @@ async def test_leader_admission_dispatches_independent_work_preserving_review_it
     monkeypatch.setattr(github_workspace_service, "_runner", AsyncMock(return_value=(0, "")))
     team.client.list_repo_labels = AsyncMock(return_value=[team.scope.dispatch_label, "area:backend"])
     slots = list((await db.scalars(select(AgentTeamSlot).where(AgentTeamSlot.preset_id == team.preset.id))).all())
-    await github_dispatch_service.dispatch_pending(db, team.scope, slots, client=team.client,
+    await dispatch_ready(db, team.scope, slots, client=team.client,
         launcher=AsyncMock(return_value=SimpleNamespace(launch_id=99)),
-        issue_labels_by_number={8: [team.scope.dispatch_label, "area:backend"]})
+        labels={8: [team.scope.dispatch_label, "area:backend"]})
     await db.refresh(independent); await db.refresh(team.lease); await db.refresh(team.item); await db.refresh(team.approval)
     assert independent.dispatch_status == "dispatched", (independent.pending_reason, independent.status_note)
     assert independent.owner_slot_id == owner.id
@@ -189,7 +200,7 @@ async def test_unchanged_polls_heartbeat_and_receipt_do_not_repeat_mail(db, team
     assert row.generation == generation and row.daily_requests == 1
     assert row.last_assessed_at == first_time
     assert await db.scalar(select(func.count()).select_from(MailMessage)) == 1
-    assert team.wake.await_count == 1
+    team.wake.assert_awaited_once_with(db, {team.leader.member_id}, message_ids=[row.message_id])
 
 
 @pytest.mark.invariant
@@ -454,18 +465,16 @@ async def test_disable_after_mail_commit_prevents_wake(db, team, monkeypatch):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_api_requires_operator_for_policy_and_exact_leader_for_receipt(db, team, monkeypatch):
-    from app.database import get_db
-    from app.main import app
+async def test_api_requires_operator_for_policy_and_exact_leader_for_receipt(db, team, reader, agent_token, monkeypatch):
+    teammate = await agent_token(team.preset.id)
+    bind_pane(db, team.leader)
+    await db.commit()
     monkeypatch.setattr(settings, "operator_token", "fixture-operator-token")
     monkeypatch.setattr("app.services.github_coordination_service.github_client", team.client)
-    async def fixture_db():
-        yield db
-    app.dependency_overrides[get_db] = fixture_db
     path = f"/api/v1/agent-teams/github-scopes/{team.scope_id}/coordination"
     leader_headers = {"X-Synth-City-Session-Token": "fixture-session-token"}
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
+    with app_on(db) as app:
+        async with anonymous(app) as client:
             policy = {"expected_version": 1, "enabled": True, "issue_numbers": [7, 8]}
             assert (await client.put(path + "-policy", json=policy)).status_code == 401
             refused = await client.put(path + "-policy", json=policy, headers=leader_headers)
@@ -478,6 +487,12 @@ async def test_api_requires_operator_for_policy_and_exact_leader_for_receipt(db,
             assert (await client.post(path + "-assessments", json=payload)).status_code == 401
             assert (await client.post(path + "-assessments", json=payload,
                 headers={"X-Synth-City-Operator-Token": "fixture-operator-token"})).status_code == 401
+            unchanged = (row.version, row.assessment_revision)
+            for refused in (await client.post(path + "-assessments", json=payload, headers=teammate),
+                            await client.get(path + "-request", headers=teammate)):
+                assert (refused.status_code, refused.json()["detail"]) == (403, "current_leader_required")
+            row = await service.state(db, team.scope_id)
+            assert (row.version, row.assessment_revision) == unchanged
             result = await client.post(path + "-assessments", json=payload, headers=leader_headers)
             assert result.status_code == 200, result.text
             assert result.json()["eligible_count"] == 1
@@ -488,12 +503,10 @@ async def test_api_requires_operator_for_policy_and_exact_leader_for_receipt(db,
             assert (await client.post(path + "-assessments", json=signed, headers=leader_headers)).status_code == 200
             signed["snapshot_token"] = "x" * 2049
             assert (await client.post(path + "-assessments", json=signed, headers=leader_headers)).status_code == 422
-            public = await client.get(path)
+            public = await reader.get(path)
             assert public.headers["cache-control"] == "no-store"
             for private in ("fixture-nonce", "fixture-lease", "fixture-session-token", "snapshot_hash", "leader_session_id", "snapshot_token", "last_assessment_token_hash"):
                 assert private not in public.text
-    finally:
-        app.dependency_overrides.pop(get_db, None)
 
 
 @pytest.mark.invariant
@@ -655,6 +668,38 @@ async def test_daily_cap_does_not_block_signed_publication_or_hide_current_asses
     await service.reconcile(db, team.scope_id, team.client)
     assert (await service.summary(db, team.scope_id))["assessment_current"]
     assert await db.scalar(select(func.count()).select_from(MailMessage)) == 1
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_leader_read_says_what_an_issue_waits_for(db, team, nobody, monkeypatch):
+    """#7 is a held item and #8 has none. The Leader's team does not have the repository of one blocker."""
+    bind_pane(db, team.leader)
+    await db.commit()
+    held = judge(Blocker("o/other", 8, 4321, "secret title", *OPEN), issue(OPEN))
+    team.item.dispatch_status, team.item.dependency_hold = "pending", to_json(replace(held, issue=("o/r", 7)))
+    db.add_all([GithubRepositoryName(name="o/r", repository_id=7, checked_at=held.observed_at), DependencyDisplayDecision(
+        scope_id=team.scope_id, issue_number=8, observed_at=held.observed_at,
+        evaluation={**to_json(replace(held, issue=("o/r", 8))), "base_ref": team.scope.base_ref})])
+    await db.commit()
+    await service.reconcile(db, team.scope_id, team.client)
+    monkeypatch.setattr("app.services.github_coordination_service.github_client", team.client)
+
+    async def read():
+        answer = await nobody.get(f"/api/v1/agent-teams/github-scopes/{team.scope_id}/coordination-request",
+                                  headers={"X-Synth-City-Session-Token": "fixture-session-token"})
+        assert answer.status_code == 200 and answer.json()["snapshot_token"], answer.text
+        assert not [word for word in ("o/other", "secret title", "dependency_hold") if word in answer.text]
+        # The snapshot token is opaque and encoded: chance letters and digits, not a field that names an issue.
+        assert not re.search(HIDDEN_NUMBER, json.dumps(answer.json() | {"snapshot_token": None}))
+        return [seen.get("dependencies") for seen in answer.json()["observations"]]
+
+    for info in await read():
+        assert [(each["text"], each["hidden"]) for each in info["blockers"]] == [
+            (HIDDEN_TEXT, True), ("Waiting for #5", False)]
+    team.client.issues[8]["state"] = "closed"
+    assert [info is None for info in await read()] == [False, True]
+    assert "dependencies" not in str((await service.state(db, team.scope_id)).snapshot)  # it is for all readers
 
 
 @pytest.mark.invariant

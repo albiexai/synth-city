@@ -1,6 +1,7 @@
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
+import { AS_ADMIN } from '../support/person'
 
 // #508: the Overview answers the Director's three questions. In the idle
 // state the page fits one viewport and states "idle and paused" once; with
@@ -39,7 +40,9 @@ test('@active the idle Overview does not scroll inside the page', async ({ page 
 })
 
 test('@active campaign progress shows campaign scope without an empty-filter prompt', async ({ page }) => {
-  const summary = await (await page.request.get('/api/v1/agent-teams/presets/1/summary')).json()
+  const summaryRead = await page.request.get('/api/v1/agent-teams/presets/1/summary', AS_ADMIN)
+  expect(summaryRead.ok()).toBe(true)
+  const summary = await summaryRead.json()
   await page.route('**/api/v1/agent-teams/presets/1/summary*', route => route.fulfill({
     json: {
       ...summary,
@@ -47,6 +50,9 @@ test('@active campaign progress shows campaign scope without an empty-filter pro
         ...summary.campaign, campaign_status: 'active', backlog_state: 'available',
         done_count: 2, in_scope_count: 3, closed_without_delivery_count: 3,
         under_way_count: 0, attention_count: 0, queued_count: 0, not_started_count: 1,
+        // The exact count agrees with the older fields, as a controller's answer does (#2683).
+        counts: { done: 2, under_way: 0, attention: 0, held_or_queued: 0, not_started: 1, total: 3 },
+        backlog_note: null, backlog_repositories: [], backlog_stale: false, uncertain_closed_count: 0,
       },
     },
   }))
@@ -111,7 +117,9 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
 // one row at 1440 px; the Overview answer is served with those two counts, because the seed has no such items.
 test('@active the status tiles fill every row at 390 px and share one row at 1440 px', async ({ page }) => {
   const tiles = page.getByRole('link', { name: /^(Needs attention|In progress|Needs review|Queued|Finished|Split|Waiting|Deferred)\s*\d/ })
-  const overview = await (await page.request.get('/api/v1/factory/overview')).json()
+  const response = await page.request.get('/api/v1/factory/overview', AS_ADMIN)
+  expect(response.ok()).toBe(true)
+  const overview = await response.json()
   const overviewRead = /\/api\/v1\/factory\/overview(\?|$)/
   for (const { extra, count, narrow } of [
     { extra: {}, count: 5, narrow: [2, 2, 1] },

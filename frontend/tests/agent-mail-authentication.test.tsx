@@ -19,8 +19,9 @@ vi.mock('@/features/agent-mail/api', async (importOriginal) => ({
 import { applyCodexAgentMailInstall, fetchAgentMailAuthenticationStatus, fetchAgentMailInstallStatus, fetchAgentMailMessages, fetchAgentMailTeam,
   fetchAgentMailThread, sendAgentMailMessage } from '@/features/agent-mail/api'
 
-const status = (required = true) => ({
-  mail_capability_tokens_required: required,
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
+const status = () => ({
   claude_code_hooks: [], claude_code_hooks_missing: [], claude_code_mcp_installed: false,
   codex_mcp_installed: false, codex_hooks: [], codex_hooks_missing: [],
   copilot_hooks: [], copilot_hooks_missing: [], opencode_plugin_events: [], opencode_plugin_events_missing: [],
@@ -90,13 +91,6 @@ describe('Agent Mail authentication', () => { // invariant
       if (typeof callback === 'function') await act(async () => { callback() })
     }
     expect(fetchAgentMailTeam).toHaveBeenCalledTimes(2)
-  })
-
-  it('shows the explicit authentication opt-out', async () => {
-    setOperatorToken('test-director-key')
-    vi.mocked(fetchAgentMailInstallStatus).mockResolvedValue(status(false))
-    render(<MemoryRouter><AgentMailPage /></MemoryRouter>)
-    expect(await screen.findByText('Agent Mail uses legacy authentication.')).toBeInTheDocument()
   })
 
   it('keeps protected install reads idle until the shared key exists', async () => {

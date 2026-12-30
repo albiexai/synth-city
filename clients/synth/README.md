@@ -66,13 +66,23 @@ Flags may appear before or after the subcommand (for example `synth --server htt
 
 ### Sign in
 
-With sign-in on, `synth` uses a GitHub session for each factory.
+`synth` uses its own session for each factory.
 
 1. Run `synth sign in`, or press `I` on the workboard.
 2. Open the address it prints and enter the code it shows.
 3. Approve with an admitted GitHub account.
 
-The session is kept in `$XDG_CONFIG_HOME/synth/sessions.json` (default `~/.config/synth/sessions.json`) with permissions `0600`, for that controller only. With a session, the client never sends `SYNTH_CITY_OPERATOR_TOKEN`, and says once that it ignores it. `synth sign out`, or `O`, signs out.
+On the factory's own computer you can use a local code instead. The server address must be `localhost` or a loopback address.
+
+1. Run `synth-city sign-in` there. The code works once.
+2. Run `synth sign in`, or press `I` on the workboard.
+3. Type or paste the code, then press Enter. `synth sign in` shows nothing. The workboard shows one dot for each character.
+
+With both ways, press Enter with no code for GitHub. A local code is never a flag, an argument or an environment variable. Ctrl+Z and Ctrl+W do nothing at the `synth sign in` prompt.
+
+If you quit the workboard while it checks a code, it first waits for the answer and signs the new session out.
+
+The session is kept in `$XDG_CONFIG_HOME/synth/sessions.json` (default `~/.config/synth/sessions.json`) with permissions `0600`, for that controller only. With a session, the client never sends `SYNTH_CITY_OPERATOR_TOKEN`, and says once that it ignores it. Without a session, it sends the token only to a v4.6 controller with sign-in off. `synth sign out`, or `O`, signs out.
 
 ### Remember and switch factories
 
@@ -151,9 +161,9 @@ With no active campaign, the board shows all time and explains why. If the board
 | `/` | Search across pages by GitHub issue number within the current team, campaign and category filters |
 | `[` / `]` | Previous / next workboard page |
 | `n` | Open **Needs you** for the current team filter (`Enter` opens the referenced work item, agent list, or Supervisor panel) |
-| `S` (`Shift+s`) | Open the team's **Supervisor**: check-ins and last report, and for its owner Watch, Type, Launch, Stop, Restart and Reconnect (with sign-in on, uses your session; with sign-in off, requires `SYNTH_CITY_OPERATOR_TOKEN` and HTTPS or loopback) |
+| `S` (`Shift+s`) | Open the team's **Supervisor**: check-ins and last report, and for its owner Watch, Type, Launch, Stop, Restart and Reconnect (uses your session; a v4.6 controller with sign-in off requires `SYNTH_CITY_OPERATOR_TOKEN` instead; HTTPS or loopback). With a v4.7 controller, Launch also asks for a permission mode, and `R` also restarts your last failed or lost Supervisor when the controller offers it |
 | `H` | Open the **Overview**: the controller's counts and each active campaign's progress (see below) |
-| `p` | View active campaign progress by team (`r` refreshes) |
+| `p` | View active campaign progress: a page with Needs you, Progress, Under way, Next, Longest chain left, Just delivered and Not started for one campaign. Several campaigns add a line of tabs, and `←/→` changes the campaign. `Tab` moves between Needs you, Under way, Next and Longest chain left, and `↑/↓` or `j/k` selects a row. `Enter`, `i`, `D`, `L` and `o` open the row’s details, issue, pull request, agent or browser page, and `Esc` returns (`r` refreshes) |
 | `v` | Hide / show **Observed Changes** (hidden changes are still recorded) |
 | `i` | Show or hide the Issue pane: the selected item's GitHub issue (`c` toggles comments, `[`/`]` pages comments, `r` reloads, `o` opens in browser, `y` copies URL). In `synth watch`, `i` opens the issue full screen (`Esc`/`i` closes) |
 | `D` | Show or hide the PR pane: the pull request's files and diff (`.`/`,` select a file, `o` opens the files page) |
@@ -219,15 +229,15 @@ A controller older than 4.5 has no Overview route. The screen then says `Overvie
 - `↑`/`↓` or `j`/`k` selects a discovered pane; `r` refreshes; `Esc` or `m` returns to the previous view.
 - `v` opens a read-only pane preview without attaching (`↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` scroll; `r` refreshes; `Esc` closes the preview).
 - `Enter` attaches to the selected pane **read-only**.
-- `w` attaches **interactively** so you can type into the pane (requires `SYNTH_CITY_OPERATOR_TOKEN` and an HTTPS or loopback controller).
+- `w` attaches **interactively** so you can type into the pane (requires your session, or `SYNTH_CITY_OPERATOR_TOKEN` with a v4.6 controller that has sign-in off, and an HTTPS or loopback controller).
 - `Ctrl-]` detaches from a live terminal and returns to the agent list.
 - Settings labeled **At launch** describe that pane's launch options; **Slot config** shows the current team slot configuration. Neither confirms in-session changes, and unreported subscription plans are not inferred.
 
 ## Security and credentials
 
-- **Sign-in session:** With sign-in on, authenticated controller HTTP requests carry your session in `X-Synth-City-User-Session`, and the Director key is ignored. Public reads before sign-in, such as `GET /api/v1/auth/status`, carry no credential. See [Sign in](#sign-in).
-- **Director key (`SYNTH_CITY_OPERATOR_TOKEN`):** With sign-in off, required only for **Supervisor observation (`S`)** and **interactive terminal attachment (`w`)**. Sent in `X-Synth-City-Operator-Token`. (Note: the backend itself reads `OPERATOR_TOKEN` from `backend/.env`.)
+- **Sign-in session:** A v4.7 controller requires sign-in. Authenticated controller HTTP requests carry your session in `X-Synth-City-User-Session`, and the Director key is ignored. Public reads before sign-in, such as `GET /api/v1/auth/status`, carry no credential. See [Sign in](#sign-in).
+- **Director key (`SYNTH_CITY_OPERATOR_TOKEN`):** For a v4.6 controller with sign-in off only. There, it is required only for **Supervisor observation (`S`)** and **interactive terminal attachment (`w`)**. Sent in `X-Synth-City-Operator-Token`. Before each such request, `synth` reads `/health` and needs a 4.6 version there; otherwise it asks for sign-in. A development web server that does not forward `/health` does not pass this check. (Note: the backend itself reads `OPERATOR_TOKEN` from `backend/.env`.)
 - **HTTPS or loopback guard:** `synth` refuses to send `SYNTH_CITY_OPERATOR_TOKEN` over plain HTTP to any non-loopback host (`operator credentials require HTTPS or a loopback controller`). Use HTTPS or an SSH loopback tunnel (`ssh -L 8000:127.0.0.1:8000 ...` with `--server-name`).
-- **Legacy agent terminals:** For interactive attachment to an agent terminal (`m`, then `w`), the credential (your session, or `SYNTH_CITY_OPERATOR_TOKEN` with sign-in off) is sent only to `GET /api/v1/agent-bridge/token`; the WebSocket uses the single-use `Sec-WebSocket-Protocol: deck-terminal.{token}` grant. Watching and typing into an owned Supervisor (`S`) use the dedicated Supervisor terminal instead.
+- **Legacy agent terminals:** For interactive attachment to an agent terminal (`m`, then `w`), the credential (your session, or `SYNTH_CITY_OPERATOR_TOKEN` with a v4.6 controller that has sign-in off) is sent only to `GET /api/v1/agent-bridge/token`; the WebSocket uses the single-use `Sec-WebSocket-Protocol: deck-terminal.{token}` grant. Watching and typing into an owned Supervisor (`S`) use the dedicated Supervisor terminal instead.
 - **GitHub issue credentials:** Reading private GitHub issues and pull request files (`i`, `D`) calls `api.github.com` directly using your local `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token --hostname github.com`. Those credentials are never sent to the Synth City controller, and the controller's Director key is never sent to GitHub.
 - **Transport hardening:** `synth` does not follow HTTP redirects, caps Factory controller responses at 8 MiB (GitHub API responses at 1 MiB), and neutralizes untrusted terminal control and bidi sequences before rendering TUI views, GitHub issues, and pane previews (live attached terminals stream raw PTY output and reset terminal modes on detach).

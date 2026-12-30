@@ -11,6 +11,7 @@ import secrets
 import shlex
 import sys
 from contextlib import suppress
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
@@ -22,7 +23,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.services.agent_bridge.discovery import discover_agent_sessions
-from app.services.agent_config_client import AgentConfigError, restore_dispatch_group_access_via_helper
+from app.services.agent_config_client import (
+    AgentConfigError, prepare_dispatch_git_trust_via_helper, restore_dispatch_group_access_via_helper,
+)
 from app.services.agent_mail_install_service import synth_city_base_url
 from app.services.github_app_auth_service import (
     GithubAppAuthError,
@@ -527,7 +530,7 @@ class GithubWorkspaceService:
     async def prepare_supervisor_checkout(
         self, scope: TeamGithubScope, actor_id: int, *, actor_display_name: str,
     ) -> pathlib.Path:
-        """Create or safely reuse a checkout with the actor's managed commit identity."""
+        """Create or safely reuse a checkout with the actor's managed commit identity. Never switch its branch."""
         if type(actor_id) is not int or actor_id < 1:
             raise ValueError("A positive Supervisor actor ID is required")
         repo = pathlib.Path(scope.repo_path).resolve()
@@ -573,14 +576,28 @@ class GithubWorkspaceService:
         if (identity is None or identity[0] == identity[1] or identity[1] != source[1]
                 or identity[2] != str(checkout) or not await matches_origin(checkout)):
             raise mismatch
-        branch_code, actual = await self._runner(["-C", str(checkout), "symbolic-ref", "--short", "HEAD"])
+        # Any branch or a detached HEAD is fine. The Supervisor may switch, and it can have unfinished work there.
         helper_code, helpers = await self._runner(
             ["-C", str(checkout), "config", "--get-regexp", r"^credential(\..*)?\.helper$"]
         )
-        if branch_code or actual.strip() != branch or helper_code not in (0, 1) or "git_credential_helper.py" in helpers:
+        if helper_code not in (0, 1) or "git_credential_helper.py" in helpers:
             raise mismatch
         await self._configure_supervisor_identity(checkout, actor_id, actor_display_name)
         return checkout
+
+    async def prepare_supervisor_git_trust(self, scope: TeamGithubScope, checkout: pathlib.Path) -> None:
+        """#3571: a separate agent user may use git in this one folder, which belongs to the controller's user.
+
+        Nothing here is fatal: without the trust, the check `git.safe_directory` names the command to run.
+        """
+        try:
+            if _dedicated_agent_helper_applies(str(checkout)):
+                info = os.lstat(checkout)
+                await asyncio.to_thread(
+                    prepare_dispatch_git_trust_via_helper, str(checkout), str(pathlib.Path(scope.repo_path).resolve()),
+                    (info.st_dev, info.st_ino))
+        except (OSError, ValueError) as exc:
+            logger.warning("Git trust for a Supervisor's folder was not prepared: %s", type(exc).__qualname__)
 
     async def resolve_attempt_base_ref(
         self,
@@ -610,6 +627,17 @@ class GithubWorkspaceService:
                 "Unable to resolve origin/HEAD to an immutable dispatch base"
             )
         return lines[0]
+
+    async def missing_merges(self, workspace: GithubWorkspace, shas: Collection[str]) -> list[str]:
+        """Which of these commits the checked out code does not contain. What git cannot answer is missing too."""
+        from app.services.factory_audit_service import commit_sha
+
+        missing = []
+        for sha in shas:
+            if commit_sha(sha) is None or (await self._runner(
+                    ["-C", workspace.path, "merge-base", "--is-ancestor", sha, "HEAD"]))[0] != 0:
+                missing.append(sha)
+        return missing
 
     async def configure_dispatch_worktree(
         self,

@@ -21,6 +21,17 @@ export function PlanEstimate({ estimate, limit }: { estimate?: number | null; li
   );
 }
 
+/** The advisory ledger's minutes. They are approximate, and reaching the limit stops nothing. */
+export function EffortUsed({ used, left }: { used?: number | null; left?: number | null }) {
+  if (used == null || left == null) return null;
+
+  return (
+    <p className="text-xs text-muted-foreground">
+      Effort: about {used} min used · about {left} min left
+    </p>
+  );
+}
+
 export function PlanRefusalNotice({ refusal }: { refusal?: PlanRefusal | null }) {
   if (!refusal) return null;
 

@@ -6,9 +6,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Locator, Page, Request } from '@playwright/test'
 import { useTheme } from '../support/contrast'
-import { enterDirectorKey, expectDirectorKeyDialog } from '../support/director-key'
+import { submitKeyOnSignIn } from '../support/director-key'
 import { CREDENTIAL_HEADERS, expect, test, type Guard } from '../support/guard'
 import { verifyInstance } from '../support/instance-identity'
+import { signOut } from '../support/person'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
 const signInOrigin = 'http://127.0.0.1:' + process.env.E2E_ISOLATION_PORT
@@ -71,22 +72,30 @@ async function stopSignInInstance(child: ChildProcess | undefined) {
   }
 }
 
+// A team page makes 3 heavy reads, and the server runs only 3 such reads at one time. Call this before the page load,
+// and await it before the journey leaves the page or creates a team. Otherwise a read of the next team can get 429.
+function teamReads(page: Page) {
+  return Promise.all([
+    /\/api\/v1\/factory\/work-items\?team_id=\d+&limit=1$/,
+    /\/api\/v1\/factory\/work-items\?team_id=\d+&category=open&/,
+    /\/api\/v1\/agent-teams\/presets\/\d+\/human-actions$/,
+  ].map((url) => page.waitForResponse(url)))
+}
+
+async function openTeamPage(page: Page, url: string) {
+  const read = teamReads(page)
+  await page.goto(url)
+  await read
+}
+
 async function signIn(page: Page, account: typeof admin) {
   await page.goto('/sign-in?returnTo=%2Fteams')
   await page.getByRole('button', { name: 'Sign in with GitHub' }).click()
+  const read = teamReads(page)
   await page.getByRole('link', { name: account.choice, exact: true }).click()
   await expect(page).toHaveURL(/\/teams$/)
   await expect(page.getByRole('group', { name: 'Signed in as ' + account.login + ', ' + account.role })).toBeVisible()
-}
-
-async function signOut(page: Page) {
-  const button = page.getByRole('button', { name: 'Sign out', exact: true })
-  await expect(button).toBeVisible()
-  // Hovering over Sonner notifications pauses their dismissal timer.
-  await page.mouse.move(0, 0)
-  await expect(page.locator('[data-sonner-toast][data-type="success"]:visible')).toHaveCount(0)
-  await button.click()
-  await expect(page).toHaveURL(/\/sign-in$/)
+  await read
 }
 
 async function fitsViewport(page: Page) {
@@ -126,7 +135,7 @@ async function admitMember(page: Page, capture: boolean) {
 }
 
 async function createTeam(page: Page, name: string) {
-  await page.goto('/teams')
+  await openTeamPage(page, '/teams')
   await page.getByRole('button', { name: 'New team', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'New Agent Team' })
   await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill(name)
@@ -137,6 +146,8 @@ async function createTeam(page: Page, name: string) {
   expect(credentialNames(response.request())).toEqual([sessionHeader])
   const team: { id: number; name: string } = await response.json()
   expect(team.name).toBe(name)
+  // An open dialog hides the rest of the page from the next step.
+  await expect(dialog).toBeHidden()
   return team.id
 }
 
@@ -204,7 +215,7 @@ for (const width of [1440, 390]) {
     test.describe('isolated sign-in at ' + width + 'px in ' + theme, () => {
       let instance: ChildProcess | undefined
       let directory = ''
-      test.use({ baseURL: signInOrigin, viewport })
+      test.use({ baseURL: signInOrigin, viewport, person: 'nobody' })
 
       test.beforeAll(async () => {
         test.setTimeout(120_000)
@@ -238,7 +249,7 @@ for (const width of [1440, 390]) {
         await signOut(page)
 
         await signIn(page, newMember)
-        await page.goto('/teams/' + b + '#directors')
+        await openTeamPage(page, '/teams/' + b + '#directors')
         const foreign = page.getByLabel('Team: ' + teamB, { exact: true })
         const edit = foreign.getByRole('button', { name: 'Edit team', exact: true })
         const remove = directorsPanel(page).getByRole('button', { name: 'Remove ' + existingMember.login + ' as a Director' })
@@ -302,27 +313,33 @@ for (const width of [1440, 390]) {
       })
     })
 
-    test('@active sign-in off uses the Director key at ' + width + 'px in ' + theme, async ({ page, guard }) => {
-      await page.setViewportSize(viewport)
-      await useTheme(page, theme)
-      const seen = recordCredentials(page, guard)
-      // Docs crew is seeded and has no active campaign.
-      await page.goto(campaigns)
-      await selectCampaignTeam(page, 5)
-      await expect(page.getByRole('link', { name: 'Users', exact: true, includeHidden: true })).toHaveCount(0)
-      await page.getByRole('button', { name: 'Start a campaign', exact: true }).click()
-      await expectDirectorKeyDialog(page)
-      const preview = waitForResponse(page, 'GET', '/api/v1/agent-teams/5/campaign/start')
-      await enterDirectorKey(page)
-      const response = await preview
-      expect(response.status()).toBe(200)
-      expect(credentialNames(response.request())).toEqual([keyHeader])
-      const dialog = page.getByRole('dialog', { name: 'Start a campaign' })
-      await expect(dialog).toBeVisible()
-      await fitsViewport(page)
-      await dialog.getByRole('button', { name: 'Cancel' }).click()
-      await expect(dialog).toBeHidden()
-      seen.expectSingle()
+    test.describe('with the emergency key at ' + width + 'px in ' + theme, () => {
+      test.use({ viewport, person: 'nobody' })
+
+      test('@active the campaign preview uses only the key entered on the sign-in page', async ({ page, guard }) => {
+        await useTheme(page, theme)
+        const seen = recordCredentials(page, guard)
+        await page.goto('/sign-in?returnTo=' + encodeURIComponent(campaigns))
+        await submitKeyOnSignIn(page)
+        await expect(page).toHaveURL((url) => url.pathname === campaigns)
+        // Docs crew is seeded and has no active campaign.
+        await selectCampaignTeam(page, 5)
+        const preview = waitForResponse(page, 'GET', '/api/v1/agent-teams/5/campaign/start')
+        await page.getByRole('button', { name: 'Start a campaign', exact: true }).click()
+        const response = await preview
+        expect(response.status()).toBe(200)
+        expect(credentialNames(response.request())).toEqual([keyHeader])
+        // The key is known: the page does not ask for it a second time.
+        await expect(page.getByRole('dialog', { name: 'Director key' })).toHaveCount(0)
+        const dialog = page.getByRole('dialog', { name: 'Start a campaign' })
+        await expect(dialog).toBeVisible()
+        await fitsViewport(page)
+        await expect(page.locator('html')).toHaveClass(theme)
+        await dialog.getByRole('button', { name: 'Cancel' }).click()
+        await expect(dialog).toBeHidden()
+        seen.expectSingle()
+        await page.waitForLoadState('networkidle')
+      })
     })
   }
 }

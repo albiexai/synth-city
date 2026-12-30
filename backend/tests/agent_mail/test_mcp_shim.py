@@ -564,6 +564,18 @@ def test_http_error_result_preserves_backend_block_code():
 
 
 @pytest.mark.invariant
+def test_an_agent_outside_a_team_is_told_that_mail_is_for_teams():
+    import mcp_shim.agent_mail_server as shim
+
+    request = shim.httpx.Request("POST", "http://deck/api/v1/agent-mail/agent/register")
+    for detail in ("bind_unverifiable", "bind_pending"):
+        response = shim.httpx.Response(409, request=request, json={"detail": detail})
+        error = shim._http_error_result(shim.httpx.HTTPStatusError("conflict", request=request, response=response))["error"]
+        assert (error["code"], error["status_code"]) == (detail, 409)
+        assert ("Agent Mail is for agents in a team" in error["message"]) == (detail == "bind_unverifiable")
+
+
+@pytest.mark.invariant
 def test_http_conflict_preserves_detail_code_without_credentials():
     import mcp_shim.agent_mail_server as shim
 
@@ -1354,7 +1366,7 @@ def test_upgrade_probe_refuses_actual_dispatch_including_direct_http_tools(monke
             types.CallToolRequest(method="tools/call", params=types.CallToolRequestParams(
                 name=name, arguments=arguments)))
         assert wire.root.structuredContent == denied
-        assert len(tools) == 56
+        assert len(tools) == 58
         # Every published tool is refused before validation or execution.
         for tool in tools:
             assert await shim.mcp.call_tool(tool.name, {}) == denied
@@ -1385,7 +1397,7 @@ def test_upgrade_probe_lists_tools_without_registration_and_cannot_call_member_t
     spec.loader.exec_module(shim)
     calls = []
     monkeypatch.setattr(shim, "_request", lambda *args, **kwargs: calls.append((args, kwargs)))
-    assert len(asyncio.run(shim.mcp.list_tools())) == 56
+    assert len(asyncio.run(shim.mcp.list_tools())) == 58
     assert shim._ensure_registered() == {"ok": False, "error": {"code": "upgrade_probe_read_only"}}
     assert shim._state["member_id"] is None and shim._state["capability_token"] is None
     assert calls == []
@@ -1697,3 +1709,32 @@ def test_leader_issue_difficulty_tool_uses_the_mail_write_route(monkeypatch):
         calls.append((method, path, kwargs)) or {"ok": True})
     assert shim.synth_city_set_issue_difficulty(19, "medium") == {"ok": True}
     assert calls == [("PUT", "/work-items/19/difficulty", {"json": {"difficulty": "medium"}})]
+
+
+@pytest.mark.invariant
+def test_ensure_registered_proposes_a_value_until_it_holds_a_token(monkeypatch):
+    import mcp_shim.agent_mail_server as shim
+
+    member = {"member": {"id": 8}}
+    replies = [
+        {"ok": False, "error": {"code": "synth_city_unreachable"}},  # The reply is lost.
+        {"ok": True, "data": member},  # An older controller's repeat: nothing confirms the proposal.
+        {"ok": True, "data": {**member, "capability_token": "returned-token"}},
+        {"ok": True, "data": member},  # An ordinary repeat keeps the confirmed token.
+    ]
+    sent = []
+    monkeypatch.setitem(shim._state, "capability_token", None)
+    monkeypatch.setitem(shim._state, "member_id", None)
+    monkeypatch.setattr(shim, "_request",
+                        lambda method, path, **kwargs: sent.append(kwargs["headers"]) or replies.pop(0))
+
+    held = []
+    for _ in range(4):
+        shim._ensure_registered()
+        held.append(shim._state["capability_token"])
+
+    proposal = {"X-Synth-City-Proposed-Session-Token": shim._state["proposed_token"]}
+    assert sent == [proposal, proposal, proposal, {}]
+    assert held == [None, None, "returned-token", "returned-token"]
+    assert len(shim._state["proposed_token"]) >= 43  # At least 256 bits, URL-safe.
+    assert "x-synth-city-proposed-session-token" in shim._CREDENTIAL_HEADERS

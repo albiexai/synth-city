@@ -1,12 +1,15 @@
 import { assertBrowserNativeRequest } from '@/features/native-settings/surfaceRegistry'
 import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
 import {
-  carriesBothCredentials, clearUserSession, CREDENTIAL_HEADERS, credentialHeaders, type DirectorCredential, getUserSession,
-  sentCredential, setUserSession,
+  carriesBothCredentials, credentialHeaders, type DirectorCredential, sentCredential, storedCredential,
 } from './authHeaders'
 import { API_BASE_URL } from './constants'
+import {
+  cancelRemember, clearUserSession, getUserSession, isStopped, type Kept, maySend, rememberUserSession, sessionAnswered,
+  sessionToRevoke, setUserSession, stopPage,
+} from './pageCredential'
 
-export { clearUserSession, getUserSession, setUserSession } from './authHeaders'
+export { clearUserSession, getUserSession, setUserSession } from './pageCredential'
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
@@ -24,29 +27,9 @@ export function notifyApiWrite(method?: string, endpoint?: string) {
   writeListeners.forEach((listener) => listener(endpoint))
 }
 
-// Codebase audit 2026-11-30 (WS-3 CRIT-1): these reads return the content of a file the caller names, so the backend
-// asks for the Director key on them too when one is configured.
-const FILE_CONTENT_READS = ['config/raw', 'codex-config/file', 'codex-config/raw', 'memory/file', 'memory/imports', 'installation/checks', 'installation/settings']
-
-function isFileContentRead(endpoint?: string): boolean {
-  if (!endpoint) return false
-  const path = endpoint.replace(/^\/+/, '').replace(/^api\/v1\//, '').split('?')[0]
-  return FILE_CONTENT_READS.includes(path)
-}
-
-/**
- * The stored Director key for a write request, so settings writes pass the backend's guard when a key is
- * configured. Reads carry it only for the file-content reads above.
- */
-export function operatorWriteHeaders(method = 'GET', endpoint?: string): Record<string, string> {
-  if (READ_METHODS.has(method.toUpperCase()) && !isFileContentRead(endpoint)) return {}
-  const token = getOperatorToken()
-  return token ? credentialHeaders({ kind: 'key', token }) : {}
-}
-
 /** Sent on this window when a request needs sign-in: the session (if any) has already been cleared. */
 export const SIGNIN_REQUIRED_EVENT = 'synth-city:signin-required'
-const SIGNIN_REQUIRED_CODES = new Set(['signin_required', 'user_session_invalid'])
+const SIGNIN_REQUIRED_CODES = new Set(['signin_required', 'user_session_invalid', 'local_session_requires_local_request'])
 /** Sent on this window on a 403: the person's permissions may have changed, so whoever holds them reads them again (R4). */
 export const PERMISSIONS_REFRESH_EVENT = 'synth-city:permissions-refresh'
 
@@ -56,8 +39,15 @@ let signinRedirectSent = false
 
 /** Store the session a sign-in returned, and allow the next sign-in redirect (R4). */
 export function signedIn(session: string): void {
-  setUserSession(session)
+  if (!setUserSession(session)) discardSession(session)
   signinRedirectSent = false
+}
+
+/** The same for all tabs of this browser (#2958). A session that this page does not take is ended at once. */
+export async function signedInForAllTabs(session: string): Promise<Kept> {
+  const kept = signingOut ? 'unused' : await rememberUserSession(session)
+  if (kept === 'unused' || kept === 'blocked') discardSession(session, kept === 'unused')
+  return kept
 }
 
 /**
@@ -71,23 +61,13 @@ function stillStored(sent: DirectorCredential | null): boolean {
   return session === null && getOperatorToken() === (sent?.token ?? null)
 }
 
-// Whether this factory has sign-in on, from /auth/status: null until it is known. Until then requests go as with
-// sign-in off.
-let signinEnabled: boolean | null = null
-export function setSigninEnabled(enabled: boolean | null): void {
-  signinEnabled = enabled
-}
-
 /**
- * The one credential a request carries. A stored session goes on every request; the Director key then never does,
- * so a request never carries both. With sign-in on, a person who chose the emergency key sends it on every request,
- * because reads need a credential too. With sign-in off the key goes exactly as before sign-in existed.
+ * The one credential a request carries: the stored session, else the stored emergency key, never both. Reads need a
+ * credential too, so a held key goes on every request.
  */
-function storedCredentialHeaders(method = 'GET', endpoint?: string): Record<string, string> {
-  const session = getUserSession()
-  if (session) return credentialHeaders({ kind: 'session', token: session })
-  const key = signinEnabled ? getOperatorToken() : null
-  return key ? credentialHeaders({ kind: 'key', token: key }) : operatorWriteHeaders(method, endpoint)
+function storedCredentialHeaders(): Record<string, string> {
+  const credential = storedCredential()
+  return credential ? credentialHeaders(credential) : {}
 }
 
 /**
@@ -178,6 +158,10 @@ const operatorErrorMessages: Record<string, string> = {
   access_denied: 'GitHub device sign-in was denied.',
   slow_down: 'Wait before checking GitHub sign-in again.',
   too_many_signin_attempts: 'Too many device sign-in attempts. Try again later.',
+  remember_browser_only: 'Only a browser can stay signed in.',
+  local_code_invalid: 'This code does not work. It may be used, expired or replaced by a newer one. Run synth-city sign-in again.',
+  local_signin_requires_local_request: "Local sign-in works only on the factory's own computer, at localhost, or through an SSH tunnel.",
+  local_session_requires_local_request: "This session works only on the factory's own computer. Sign in again.",
   user_session_invalid: 'Your session has ended. Sign in again.',
   user_session_not_found: 'That session could not be found.',
   user_session_revoke_forbidden: 'You can only end your own sessions.',
@@ -193,7 +177,7 @@ const operatorErrorMessages: Record<string, string> = {
   installation_checks_unknown: 'The checks could not finish. Check again in a moment.',
   recovery_merge_scope_disabled: 'Enable this repository scope before using recovery merge.',
   recovery_merge_human_policy_supervisor: 'A team Director must perform this recovery merge.',
-  scope_identity_in_use: 'This repo has active work. Change its identity or base ref only after that work is finished.',
+  scope_identity_in_use: 'This repo has active work. Finish it before you change its identity or base ref, or remove it. After a rename on GitHub, its new name is accepted while issues only wait, if nothing else changes and GitHub confirms that it is the same repository.',
 }
 
 const userPolicyMessages: Record<string, string> = {
@@ -311,9 +295,6 @@ export class ApiClient {
 
 export const api = new ApiClient()
 
-// #2088: a request that sent a credential of its own (CREDENTIAL_HEADERS) is never retried with the key.
-const KEY_RETRY_METHODS = new Set(['GET', 'HEAD'])
-
 /** The error body of a response, read from a copy so the caller can still read it; null when it cannot be read. */
 async function peekError(response: Response): Promise<ApiError | null> {
   try {
@@ -324,27 +305,23 @@ async function peekError(response: Response): Promise<ApiError | null> {
 }
 
 /**
- * A read sent before /auth/status said sign-in is on carries no key, so a factory with sign-in on refuses it with
- * 401 signin_required although the person chose the emergency key. Such a read is a candidate for one retry with the
- * key: a GET or HEAD (the backend's read gate refuses it before any handler runs) that sent no credential and was
- * refused with signin_required. Whether it is retried is decided by the state at the retry site (see apiClient).
+ * How a request with a credential is sent (#2672), in a header or in a sign-in's body: to the configured controller only,
+ * also after a redirect, which would take the credential with it. A controller on the page's own origin may redirect
+ * within that origin. One on another origin (VITE_API_URL) may not redirect at all: the browser cannot check where it
+ * would go.
  */
-async function signinRequiredRead(response: Response, method: string, sent: Record<string, string>): Promise<boolean> {
-  if (response.status !== 401 || !KEY_RETRY_METHODS.has(method)) return false
-  const names = new Set(Object.keys(sent).map((name) => name.toLowerCase()))
-  if (CREDENTIAL_HEADERS.some((name) => names.has(name))) return false
-  const body = await peekError(response)
-  return body?.detail === 'signin_required'
-}
+export const CONTROLLER_ONLY: Pick<RequestInit, 'mode' | 'redirect'> =
+  new URL(API_BASE_URL, window.location.href).origin === window.location.origin ? { mode: 'same-origin' } : { redirect: 'error' }
 
 /**
  * One request with this tab's credential, shared by apiClient and apiFetch so both behave the same (#2202): the
- * session, or the key only when no session is stored; the one stored-key retry of a read sent before sign-in was known
- * (#2205); and, on a final 401 that needs sign-in, the session cleared and SIGNIN_REQUIRED_EVENT sent.
+ * session, or the key only when no session is stored; and, on a 401 that needs sign-in, the session cleared and
+ * SIGNIN_REQUIRED_EVENT sent.
  */
 async function sendWithCredentials(endpoint: string, options?: RequestInit): Promise<Response> {
   // No request starts while this tab signs out (#2202): not with the old session, and not without one.
   if (signingOut) throw new SignedOutError()
+  assertMaySend()
   const work = sendOnce(endpoint, options, sessionGeneration)
   inFlight.add(work)
   try {
@@ -356,32 +333,19 @@ async function sendWithCredentials(endpoint: string, options?: RequestInit): Pro
 
 async function sendOnce(endpoint: string, options: RequestInit | undefined, generation: number): Promise<Response> {
   // A request sent before a sign-out began belongs to an ended session: its answer no longer acts on this tab's
-  // credentials (no stored-key retry, no clearing, no sign-in redirect), whenever it arrives.
+  // credentials (no clearing, no sign-in redirect), whenever it arrives.
   const ended = () => generation !== sessionGeneration
   assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
   const url = `${API_BASE_URL}${endpoint}`
-  const method = (options?.method ?? 'GET').toUpperCase()
   const sent = mergeHeaders({
     ...(options?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-    ...storedCredentialHeaders(options?.method, endpoint),
+    ...storedCredentialHeaders(),
     ...scopeUserHeaders(),
   }, options?.headers)
   // The one-credential rule, checked on what would be sent (R1): never both the session and the key.
   if (carriesBothCredentials(sent)) throw new CredentialConflictError()
-  let response = await fetch(url, { ...options, headers: sent })
-  const candidate = await signinRequiredRead(response, method, sent)
-  // The state now, after the first read and its body (V1, #2205): a status that turned out off, a session stored
-  // meanwhile, or a key forgotten meanwhile each cancel the retry. Nothing is awaited between this check and the send.
-  const key = candidate && signinEnabled !== false && getUserSession() === null ? getOperatorToken() : null
-  // At most one retry: a single second call, never a loop. It repeats the first request's own headers (its scope
-  // user too, even if the page has moved since), which carried no credential, and adds the key alone.
-  let used = sent
-  if (key !== null && !ended()) {
-    if (signinEnabled === null) setSigninEnabled(true)
-    used = { ...sent, ...credentialHeaders({ kind: 'key', token: key }) }
-    response = await fetch(url, { ...options, headers: used })
-  }
-  const carried = sentCredential(used)
+  const response = await fetch(url, { ...options, headers: sent, ...CONTROLLER_ONLY })
+  const carried = sentCredential(sent)
   if (response.status === 401) {
     const body = await peekError(response)
     // R4: only for the credential this request carried, while this tab still holds it (none for none), and only once
@@ -389,7 +353,7 @@ async function sendOnce(endpoint: string, options: RequestInit | undefined, gene
     if (typeof body?.detail === 'string' && SIGNIN_REQUIRED_CODES.has(body.detail) && !ended() && stillStored(carried)
       && !signinRedirectSent) {
       signinRedirectSent = true
-      clearUserSession()
+      await clearUserSession()
       window.dispatchEvent(new Event(SIGNIN_REQUIRED_EVENT))
     }
   } else if (response.status === 403) {
@@ -409,6 +373,10 @@ export class SignedOutError extends Error {
     this.name = 'SignedOutError'
   }
 }
+/** #2643: a page that is blocked or about to load again sends nothing. For the requests outside this file too, right before they go. */
+export function assertMaySend(): void {
+  if (!maySend()) throw new SignedOutError()
+}
 /** Sent on this window when a sign-out starts and when it ends. */
 export const SIGNING_OUT_EVENT = 'synth-city:signing-out'
 const SIGNOUT_WAIT_MS = 5_000
@@ -422,19 +390,43 @@ export function isSigningOut(): boolean {
   return signingOut
 }
 
+/** Whether a sign-out is what stops the requests, and not a page that is about to load again. */
+export function signOutRunning(): boolean {
+  return signingOut && !isStopped()
+}
+
+/** No request starts any more, and no late answer counts: this page is about to be loaded again (#2643). */
+export function stopSending(): void {
+  signingOut = true
+  stopPage()
+  sessionGeneration++
+  window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
+}
+
 /** Only for tests: forget requests an earlier test left pending, and any sign-out it left running. */
 export function resetRequestTracking(): void {
   inFlight.clear()
+  signins.clear()
   signingOut = false
   signinRedirectSent = false
 }
 
 /** POST /auth/sign-out with the session being ended. It is the one request a sign-out sends past its own barrier. */
-export function revokeSession(session: string, signal?: AbortSignal): Promise<Response> {
+export function revokeSession(session: string, signal?: AbortSignal, init?: RequestInit): Promise<Response> {
   return fetch(`${API_BASE_URL}auth/sign-out`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...credentialHeaders({ kind: 'session', token: session }) },
     signal,
+    ...init,
+    ...CONTROLLER_ONLY,
+  })
+}
+
+/** The same for every session of this person, and their browser Mail and terminals. `endSession` takes it as its `revoke`. */
+export function revokeEverywhere(session: string, signal: AbortSignal): Promise<Response> {
+  return fetch(`${API_BASE_URL}auth/sign-out-everywhere`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...credentialHeaders({ kind: 'session', token: session }) }, signal,
+    ...CONTROLLER_ONLY,
   })
 }
 
@@ -457,22 +449,28 @@ async function revokeAttempt(revoke: (session: string, signal: AbortSignal) => P
   }
 }
 
+/** What became of a sign-out. 'refused': any final answer but a 2xx. 'unreachable': no answer in time, no network, or a 5xx. */
+export type SignOutOutcome = 'ended' | 'refused' | 'unreachable'
+
 /**
  * End this tab's session. (1) No request starts from now until the end. (2) The stored session is cleared at once and
  * never restored. (3) Requests already sent are waited for, at most five seconds, so none is answered after the
- * revocation; one still pending then is answered as an ended session's request (see sendOnce). (4) The session is
+ * revocation; one still pending then is answered as an ended session's request (see sendOnce). So is the removal of a
+ * remembered session, which all tabs lose: within the same five seconds, or this page is blocked. (4) The session is
  * revoked: an answer of 2xx, or 401 (it had already ended), or another 4xx is final; a network error, a 5xx or a try
  * that does not answer within five seconds is tried once more after a second. When both tries fail, the tab is still
- * signed out and the server ends the session at its idle limit. (5) Whatever happens, requests may start again at the
- * end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds.
+ * signed out and the server ends the session at its own limit. (5) Whatever happens, requests may start again at the
+ * end: a sign-out takes at most 5 + 5 + 1 + 5 = 16 seconds. Answers what the last try of (4) came to, or null when there was
+ * no session to end.
  */
-export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession): Promise<void> {
-  const session = getUserSession()
-  if (session === null) return
+export async function endSession(revoke: (session: string, signal: AbortSignal) => Promise<Response> = revokeSession, everywhere = false): Promise<SignOutOutcome | null> {
+  cancelRemember()
+  const session = getUserSession() ?? sessionToRevoke()
+  if (!session) return null
   signingOut = true
   sessionGeneration++
   window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
-  clearUserSession()
+  const cleared = clearUserSession()
   try {
     let waited: ReturnType<typeof setTimeout> | undefined
     await Promise.race([
@@ -480,13 +478,19 @@ export async function endSession(revoke: (session: string, signal: AbortSignal) 
       new Promise<void>((resolve) => { waited = setTimeout(resolve, SIGNOUT_WAIT_MS) }),
     ])
     clearTimeout(waited)
+    await cleared
+    let outcome: SignOutOutcome = 'unreachable'
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const response = await revokeAttempt(revoke, session)
-        if (response.status < 500) return
+        // Not a 401: it can also mean that only this request was refused.
+        outcome = response.ok ? 'ended' : response.status < 500 ? 'refused' : 'unreachable'
+        if (response.status < 500) break
       } catch { /* The network failed, or the try did not answer in time: try once more. */ }
       if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, REVOKE_RETRY_MS))
     }
+    sessionAnswered(session, outcome === 'ended', everywhere)
+    return outcome
   } finally {
     signingOut = false
     window.dispatchEvent(new Event(SIGNING_OUT_EVENT))
@@ -532,6 +536,55 @@ export async function apiDownload(endpoint: string, fallbackName: string): Promi
 /** The raw Response of an API request made with this tab's credential, for a caller that reads a status or a blob. */
 export function apiFetch(endpoint: string, options?: RequestInit): Promise<Response> {
   return sendWithCredentials(endpoint, options)
+}
+
+/**
+ * A sign-in request (#2642). It carries no stored credential and is never repeated with one: the controller refuses a key
+ * it does not know on open routes too, so an old key would lock the person out of signing in. As in sendOnce, an answer to
+ * a sign-in from before a sign-out no longer acts on this tab.
+ */
+export function anonymousApiClient<T>(endpoint: string, options?: Pick<RequestInit, 'method' | 'body'>): Promise<T> {
+  const sent = sendAnonymously<T>(endpoint, options)
+  if (!endpoint.endsWith('/complete')) return sent
+  const signin = sent.finally(() => signins.delete(signin))
+  signins.add(signin)
+  return signin
+}
+
+/** The sign-ins that the factory has not answered yet. The answer brings a session that nobody else can end. */
+const signins = new Set<Promise<unknown>>()
+const SIGNIN_WAIT_MS = 5_000
+
+/** Go to another page, but first let a running sign-in answer, so that its unused session is ended. At most five seconds. */
+export function afterSignins(go: () => void): void {
+  if (signins.size === 0) { go(); return }
+  const late = new Promise((resolve) => { setTimeout(resolve, SIGNIN_WAIT_MS) })
+  void Promise.race([Promise.allSettled(signins), late]).then(go)
+}
+
+async function sendAnonymously<T>(endpoint: string, options?: Pick<RequestInit, 'method' | 'body'>): Promise<T> {
+  if (signingOut) throw new SignedOutError()
+  assertMaySend()
+  const generation = sessionGeneration
+  const response = await fetch(`${API_BASE_URL}${endpoint}`, { ...options, headers: { 'Content-Type': 'application/json' }, ...CONTROLLER_ONLY })
+  if (!response.ok) throw await errorFromResponse(response)
+  const answer = await response.json()
+  if (!maySend() || (options?.method === 'POST' && generation !== sessionGeneration)) {
+    discardSession(answer?.session_token)
+    throw new SignedOutError()
+  }
+  return answer
+}
+
+/**
+ * End a new session that this tab will not use, also while the page loads again. `again`: it was for all tabs and has no idle
+ * limit, so a page that stays tries once more when the factory did not answer or failed.
+ */
+export function discardSession(session: unknown, again = false): void {
+  if (typeof session !== 'string') return
+  void revokeSession(session, undefined, { keepalive: true }).then(({ status }) => status >= 500, () => true).then((failed) => {
+    if (failed && again) setTimeout(() => { if (!isStopped()) discardSession(session) }, REVOKE_RETRY_MS)
+  })
 }
 
 export async function apiClient<T>(endpoint: string, options?: RequestInit): Promise<T> {

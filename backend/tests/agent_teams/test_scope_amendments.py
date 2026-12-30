@@ -21,7 +21,7 @@ from app.models.database import (
 from app.models.schemas import MailApprovalRequestCreate, MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
-from app.services.github_app_auth_service import github_app_auth_service
+from app.services.github_app_auth_service import GithubAppMintError, github_app_auth_service
 from app.services.github_client import GithubClientResponseError, GithubCommitSnapshot, GithubTreeEntry, github_client
 from app.services.github_verification_service import _InitialPlanUnverifiable, github_verification_service
 from app.services.initial_path_wait import InitialPathReason
@@ -73,7 +73,6 @@ async def _amendment_case(tmp_path_factory):
 
 
 async def _make_healthy_attempt(db, monkeypatch, tmp_path, variant=None):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
     monkeypatch.setattr(agent_mail_service, "auto_nudge_members", AsyncMock())
     item, members, _tokens = await _dispatch_approval_fixture(db)
@@ -1355,6 +1354,37 @@ async def test_tightened_continuation_reasons_are_enforced_at_each_grant(
             db, a.item, a.scope, revision, authenticated_owner_member_id=a.owner.id,
             authenticated_owner_slot_id=a.owner.team_slot_id, dispatch_nonce=a.item.dispatch_nonce,
             lease_token=a.workspace.lease_token)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_refused_revision_review_link_names_the_form_only_for_the_assigned_reviewer(
+    db, submitted_attempt, monkeypatch,
+):
+    a = submitted_attempt
+    refused = "https://github.com/o/approval/pull/5#issuecomment-4242"
+    with pytest.raises(GithubApprovalError) as error:
+        await record_changes(db, a, evidence_url=refused)
+    assert error.value.status_code == 400
+    assert error.value.detail["code"] == "revision_review_evidence_invalid"
+    assert "https://github.com/o/approval/pull/5#pullrequestreview-<id>" in error.value.detail["message"]
+    assert "4242" not in str(error.value.detail)
+    # The refusal is the bare one for a stale call and for a member who was not assigned.
+    for wrong in ({"dispatch_nonce": "stale-nonce"}, {"head_sha": "f" * 40}, {"reviewer_member_id": a.owner.id}):
+        await db.refresh(a.item)
+        with pytest.raises(GithubApprovalError) as error:
+            await record_changes(db, a, evidence_url=refused, **wrong)
+        assert error.value.detail == "revision_review_evidence_invalid", wrong
+    # A GitHub App that cannot give a token for the hint does not change the refusal.
+    await db.refresh(a.item)
+    with monkeypatch.context() as patch:
+        patch.setattr(github_approval_service, "github_read_token",
+                      AsyncMock(side_effect=GithubAppMintError("o", "approval")))
+        with pytest.raises(GithubApprovalError) as error:
+            await record_changes(db, a, evidence_url=refused)
+    assert (error.value.status_code, error.value.detail) == (400, "revision_review_evidence_invalid")
+    await db.refresh(a.item)
+    assert (await record_changes(db, a)).reviewer_member_id == a.reviewer.id
 
 
 @pytest.mark.invariant

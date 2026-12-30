@@ -18,7 +18,7 @@ import { clearNativeCatalogs, updateNativeMetadata } from '../src/features/nativ
 import type { AgentProviderStatus } from '../src/types/providers'
 import type { MailMemberResponse } from '../src/types/agentMail'
 import { jsonResponse, operationsFixtureResponse, settle } from './helpers/factory'
-import { fixtureFetch } from './helpers/authStatus'
+import { fixtureFetch, asMember } from './helpers/authStatus'
 import catalogs from './fixtures/provider-operations/v1/catalog.json'
 
 vi.mock('@/features/agent-mail/api', async (importOriginal) => ({
@@ -76,6 +76,7 @@ const requested = (requests: { path: string }[], path: string | RegExp) =>
   requests.filter((request) => typeof path === 'string' ? request.path === path : path.test(request.path)).length
 
 beforeEach(() => {
+  asMember()
   resetFactoryReads(); resetProviderOperations(); updateNativeMetadata([]); localStorage.clear()
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
 })

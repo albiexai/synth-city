@@ -11,7 +11,7 @@ import { TeamHeader } from './TeamHeader'
 import { useTeamDirectors } from './useTeamDirectors'
 
 const auth = vi.hoisted(() => ({
-  mode: 'session' as 'session' | 'emergency_key' | 'signin_off',
+  mode: 'session' as 'session' | 'emergency_key',
   role: 'member' as 'member' | 'admin' | null,
   userId: 2 as number | null,
   directs: true,
@@ -198,7 +198,6 @@ it.each([
   ['session', 2, /^Remove yourself$/, 'Remove yourself'],
   ['session', null, /^Remove mpatel as a Director$/, 'Remove'],
   ['emergency_key', 2, /^Remove mpatel as a Director$/, 'Remove'],
-  ['signin_off', 2, /^Remove mpatel as a Director$/, 'Remove'],
 ] as const)('labels the matching row only for a signed-in identity (%s, %s)', async (mode, userId, name, label) => {
   Object.assign(auth, { mode, userId })
   serve()
@@ -241,14 +240,13 @@ it.each([
   }
 })
 
-it.each([false, true])('test_panel_without_signin_shows_bootstrap_director and actual assignments (extra: %s)', async (extra) => {
-  Object.assign(auth, { mode: 'signin_off', role: null, userId: null, directs: true })
+it.each([false, true])('a Director of the team sees the bootstrap director and actual assignments (extra: %s)', async (extra) => {
   serve({ created_by_user_id: null, directors: extra ? initialDirectors : [initialDirectors[0]] })
   const { actor } = show('/teams/7')
   if (!extra) {
     const manage = await panel().findByRole('button', { name: 'Manage Directors' })
     expect(manage).toHaveAttribute('aria-expanded', 'false')
-    expect(panel().getByText('Director', { exact: true, selector: 'span' })).toBeVisible()
+    expect(panel().getByText('jdirector', { exact: true, selector: 'span' })).toBeVisible()
     await actor.click(manage)
     expect(manage).toHaveAttribute('aria-expanded', 'true')
   } else {

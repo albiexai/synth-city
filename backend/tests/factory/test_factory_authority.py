@@ -23,6 +23,12 @@ NOW = datetime(2026, 9, 30, 12, tzinfo=timezone.utc)
 PRIVATE = "synthetic-private-forbidden"
 
 
+@pytest.fixture
+def factory_client(member_client):
+    """Every request of this file is a signed-in member's, unless it says otherwise (#2655)."""
+    return member_client
+
+
 async def test_runtime_intake_polling_partitions(factory_client, factory_store, monkeypatch):
     now = 0.0
     monkeypatch.setattr(cache_module, "monotonic", lambda: now)

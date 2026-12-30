@@ -15,6 +15,8 @@ import { WorkDetailPage } from '../src/features/factory/pages/WorkDetailPage'
 import detail from './fixtures/factory/v1-p04/work-item.json'
 import { fixtureFetch, jsonResponse, renderRoute, settle } from './helpers/factory'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 // The publication reader has its own request, expiry and error tests.
 vi.mock('../src/features/agent-teams/WorkPublicationPanel', () => ({ WorkPublicationPanel: () => null }))
 vi.mock('../src/features/agent-teams/useAgentActivity', () => ({ useAgentActivity: () => new Map() }))

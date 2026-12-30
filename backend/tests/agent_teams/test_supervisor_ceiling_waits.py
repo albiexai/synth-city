@@ -232,10 +232,10 @@ async def test_a_notice_that_cannot_be_read_is_no_evidence(tmp_path_factory):
 @pytest.mark.invariant
 async def test_ending_stopped_work_ends_the_wait_with_its_actor_and_outcome(db, tmp_path, monkeypatch):
     from tests.agent_teams.test_end_stopped_work_item import (
-        OPERATOR,
-        _api,
+        TEAMS,
         _body,
         _stopped,
+        _team_director,
     )
 
     preset, _scope, item, workspace = await _stopped(db, tmp_path)
@@ -247,10 +247,10 @@ async def test_ending_stopped_work_ends_the_wait_with_its_actor_and_outcome(db, 
     db.add(notice)
     await waits.record_ceiling_wait_started(db, notice, item_id=item.id, leader_member_id=None, source="test")
     await db.commit()
-    async with _api(db, monkeypatch) as client:
+    async with _team_director(db, preset.id) as client:
         for _ in range(2):  # a replay adds nothing
-            response = await client.post(f"/presets/{preset.id}/work-items/{item.id}/end-stopped",
-                                         json=_body(item.id, "deferred"), headers=OPERATOR)
+            response = await client.post(f"{TEAMS}/presets/{preset.id}/work-items/{item.id}/end-stopped",
+                                         json=_body(item.id, "deferred"))
             assert response.status_code == 200
     ends = (await db.scalars(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == waits.CEILING_ENDED))).all()
     stopped = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "stopped_work_item_ended"))

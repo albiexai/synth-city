@@ -40,6 +40,11 @@ function show(slots: number[] = [5], options: { enabled?: boolean } = {}) {
   )
 }
 const card = (slot = 5) => within(screen.getByRole('group', { name: `Queue of M${slot}` }))
+/** A queued item without a position: the server gives none to an item that a dependency holds. */
+const held = (id: number, issue: number, slot = 5, scope = 1) =>
+  ({ ...row(id, issue, `held ${issue}`, 'queued', slot, { scope }), owner_queue_position: undefined })
+const group = (slot: number, label: string) =>
+  within(card(slot).getByText(label).parentElement!).queryAllByRole('link').map((link) => link.textContent)
 
 afterEach(() => {
   cleanup()
@@ -74,18 +79,30 @@ describe('the queue on a member card (#1413)', () => {
       row(22, 1403, 'A', 'queued', 5, { scope: 1, position: 2 }),
       row(23, 1408, 'C', 'queued', 5, { scope: 1, position: 1 }),
       row(24, 1409, 'D', 'queued', 5, { scope: 2, position: 2 }),
+      held(26, 1410), // after the items with a position, although the server lists it first here
       row(25, 1999, 'Not mine', 'queued', 6, { position: 1 }),
+      held(27, 1411, 6),
+      // Only held items, in two repositories: they keep the order in which they arrive.
+      held(28, 1412, 7, 2),
+      held(29, 1413, 7, 1),
+      held(30, 1414, 7), held(31, 1415, 7),
     ]))
-    show([5, 6])
-    await waitFor(() => expect(card().getByText('and 1 more ›')).toBeVisible())
+    show([5, 6, 7])
+    await waitFor(() => expect(card().getByText('and 2 more ›')).toBeVisible())
     expect(card().getByText('Show the plan-size limit in Work')).toBeVisible()
     expect(card().getByText('(verifying)')).toBeVisible()
     expect(card().queryByText('Someone else')).not.toBeInTheDocument()
     expect(card().getAllByRole('link').map((link) => link.textContent).slice(1, 4)).toEqual(['#1408', '#1403', '#1407'])
-    expect(card().getByRole('link', { name: 'and 1 more ›' }))
+    expect(card().getByRole('link', { name: 'and 2 more ›' }))
       .toHaveAttribute('href', '/work?team_id=3&owner_slot_id=5&category=queued&campaign_id=all')
+    expect(card().queryByText('Held:')).not.toBeInTheDocument()
     expect(card(6).getByText('Someone else')).toBeVisible()
-    expect(card(6).getAllByRole('link').map((link) => link.textContent)).toEqual(['#1500', '#1999'])
+    // A held item is never "Next": it stands in its own group.
+    expect(group(6, 'Next:')).toEqual(['#1999'])
+    expect(group(6, 'Held:')).toEqual(['#1411'])
+    expect(group(7, 'Next:')).toEqual([])
+    expect(card(7).getByText('Nothing ready')).toBeVisible()
+    expect(group(7, 'Held:')).toEqual(['#1412', '#1413', '#1414', 'and 1 more ›'])
   })
 
   it('says a member is idle, or says nothing running or nothing queued, only for an answer that holds the whole list', async () => {

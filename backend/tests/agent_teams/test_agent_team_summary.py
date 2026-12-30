@@ -5,7 +5,6 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import event, select, text, update
@@ -939,10 +938,8 @@ async def test_supervisor_summary_is_additive_sanitized_and_clock_derived(db, mo
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_leased_team_summary_get_is_read_only_and_scheduler_records_observations(db, monkeypatch):
+async def test_leased_team_summary_get_is_read_only_and_scheduler_records_observations(db, reader, monkeypatch):
     from app.api.v1 import agent_teams
-    from app.database import get_db
-    from app.main import app
     from app.models.database import GithubTeamProgress, MailExternalActor
     from app.models.github_work_progress import GithubWorkProgressSnapshot
     from app.services.github_dispatch_scheduler import GithubDispatchScheduler
@@ -979,17 +976,8 @@ async def test_leased_team_summary_get_is_read_only_and_scheduler_records_observ
     for module_name in ("agent_team_summary_service", "github_team_idle_service", "github_work_progress_service"):
         monkeypatch.setattr(f"app.services.{module_name}.hold_code", lambda: None)
 
-    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
-
-    async def override():
-        async with sessions() as request_db:
-            yield request_db
-
     async def read_summary():
-        with pytest.MonkeyPatch.context() as overrides:
-            overrides.setitem(app.dependency_overrides, get_db, override)
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
-                response = await client.get(f"/api/v1/agent-teams/presets/{team_id}/summary")
+        response = await reader.get(f"/api/v1/agent-teams/presets/{team_id}/summary")
         assert response.status_code == 200
         return response.json()
 
@@ -1444,6 +1432,33 @@ async def _check_real_existing_attention_rules_are_collected(db, monkeypatch, st
     summary, _ = service(monkeypatch, attention=Existing())
     result = await summary.summary(db, team.id)
     assert {signal.code for signal in result.attention} == expected
+
+
+@pytest.mark.asyncio
+async def test_an_approved_plan_without_an_acknowledgement_names_its_builder_as_stalled(db, monkeypatch):
+    team, scope, items = await seed(db)
+    member = MailTeamMember(identity_key="builder", repo_id="private", repo_path="/private/repo", repo_name="repo",
+                            display_name="Builder B4", participant_kind="team_slot", team_preset_id=team.id,
+                            team_slot_id=items[0].owner_slot_id)
+    db.add(member)
+    await db.flush()
+    items[0].approval_round_count = 1
+    db.add(GithubApprovalRequest(
+        work_item_id=items[0].id, request_kind="initial_plan", dispatch_nonce=items[0].dispatch_nonce,
+        approval_round=1, owner_member_id=member.id, leader_member_id=member.id, request_fingerprint="f",
+        status="approved", decided_at=datetime.utcnow() - timedelta(hours=1)))
+    await db.commit()
+    summary, _ = service(monkeypatch)
+
+    result = await summary.summary(db, team.id)
+    assert [(s.code, s.reason, s.recipient, s.work_item_id, s.issue_number) for s in result.attention] == [
+        ("owner_stalled", "plan_unacknowledged", "Builder B4", items[0].id, 1)]
+
+    await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == items[0].id)
+                     .values(ack_received_at=datetime.utcnow()))
+    await db.commit()
+    later, _ = service(monkeypatch)
+    assert (await later.summary(db, team.id)).attention == []
 
 
 @pytest.mark.asyncio

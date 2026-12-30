@@ -1,5 +1,6 @@
 """Exercise Supervisor ownership against isolated data and synthetic identities."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -8,6 +9,7 @@ from sqlalchemy import false, select
 
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, FactoryUser, MailExternalActor, TeamDirector
 from app.services import agent_team_supervisor_service as binding
+from app.services.user_bootstrap import bootstrap_user_id
 from tests.agent_teams.test_agent_team_supervisor import make_actor, supervisor_member
 from tests.users.test_read_authority import read_client as read_client
 from tests.users.test_user_sessions import issue_session
@@ -15,7 +17,7 @@ from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import OPERATOR, refusal, seed_directed_team
 from tests.users.test_users_api import user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 
 
 def binding_path(team_id):
@@ -88,14 +90,6 @@ async def test_emergency_key_binds_any_actor(read_client, user_store):
     assert response.json()["actor_id"] == actor_id
 
 
-async def test_signin_off_unchanged(read_client, user_store, signin_config):
-    team_id, actor_id, _ = await bind_fixture(user_store, None)
-    signin_config.github_oauth_client_id = ""
-    response = await read_client.put(binding_path(team_id), json={"actor_id": actor_id}, headers=OPERATOR)
-    assert response.status_code == 200
-    assert response.json()["actor_id"] == actor_id
-
-
 async def test_grace_edit_on_legacy_binding_allowed(read_client, user_store):
     team_id, actor_id, headers = await bind_fixture(user_store, None)
     path = binding_path(team_id)
@@ -134,6 +128,41 @@ ACTORS = "/api/v1/external/agent-mail/actors"
 UNOWNED = f"{ACTORS}/unowned-supervisors"
 
 
+async def transfer_events(user_store):
+    async with user_store() as db:
+        return (await db.scalars(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.source == "supervisor_ownership.assignment"))).all()
+
+
+@pytest.mark.parametrize("caller", ["admin", "emergency-key"])
+async def test_transfer_event_names_the_new_owner(read_client, user_store, caller):
+    owner, _, director = await issue_session(user_store, "receiving-owner")
+    admin_id, _, admin = await issue_session(user_store, "transferring-admin", role="admin")
+    async with user_store() as db:
+        actor_id = await make_actor(db, "transferred-supervisor")
+        token_hash = (await db.get(MailExternalActor, actor_id)).token_hash
+    path, payload = f"{ACTORS}/{actor_id}/owner", {"user_id": owner}
+    assert refusal(await read_client.put(path, json=payload, headers=director)) == (403, "admin_required")
+    assert await transfer_events(user_store) == []
+
+    headers = admin if caller == "admin" else OPERATOR
+    for _ in range(2):  # the second request changes nothing
+        assert (await read_client.put(path, json=payload, headers=headers)).status_code == 204
+
+    [event] = await transfer_events(user_store)
+    async with user_store() as db:
+        key_user = await bootstrap_user_id(db)  # the emergency key acts as this user
+    assert event.before_values == {"supervisor_actor_id": actor_id, "owner_user_id": None}
+    assert event.after_values == {"supervisor_actor_id": actor_id, "owner_user_id": owner}
+    assert (event.actor_kind, event.actor_user_id, event.actor_reference) == (
+        ("operator", admin_id, f"user:{admin_id}") if caller == "admin" else
+        ("operator", key_user, "shared-operator-credential"))
+    stored = json.dumps({column.key: getattr(event, column.key) for column in event.__table__.columns}, default=str)
+    credentials = [value.removeprefix("Bearer ") for sent in (admin, director, OPERATOR) for value in sent.values()]
+    # A failure must not print them either.
+    assert not any(value in stored for value in (*credentials, "transferred-supervisor", token_hash))
+
+
 async def test_only_admin_can_assign_and_list_unowned_supervisors(read_client, user_store, signin_config):
     owner, _, director = await issue_session(user_store, "prospective-owner")
     _, _, admin = await issue_session(user_store, "assigning-admin", role="admin")
@@ -153,8 +182,6 @@ async def test_only_admin_can_assign_and_list_unowned_supervisors(read_client, u
     for _ in range(2):
         assert (await read_client.put(path, json=payload, headers=admin)).status_code == 204
     assert (await read_client.get(UNOWNED, headers=admin)).json() == []
-    signin_config.github_oauth_client_id = ""
-    assert refusal(await read_client.get(UNOWNED)) == (401, "operator_token_required")
     assert (await read_client.get(UNOWNED, headers=OPERATOR)).status_code == 200
 
 
@@ -183,6 +210,7 @@ async def test_admin_cannot_assign_an_ineligible_actor(read_client, user_store, 
     assert refusal(await read_client.put(f"{ACTORS}/{actor_id}/owner", json={"user_id": target}, headers=admin)) == (409, code)
     async with user_store() as db:
         assert (await db.get(MailExternalActor, actor_id)).owner_user_id == (other if case == "owned" else None)
+    assert await transfer_events(user_store) == []
 
 
 async def test_unowned_supervisor_can_still_send_mail(read_client, user_store):
@@ -425,7 +453,6 @@ async def trace_ownership_policy_reads(monkeypatch, operation, *, remove_lock=Fa
         request = SimpleNamespace(state=SimpleNamespace(route_authority_identity=principal))
         current = SimpleNamespace(one_or_none=lambda: SimpleNamespace(supervisor_actor_id=None))
         db = SimpleNamespace(commit=AsyncMock(), execute=AsyncMock(return_value=current))
-        monkeypatch.setattr(agent_teams, "signin_enabled", lambda: True)
         monkeypatch.setattr(supervisor_ownership, "is_active_team_director", read_caller_authority)
         monkeypatch.setattr(supervisor_ownership, "check_bind_owner", read_eligibility)
         monkeypatch.setattr(binding, "bind_supervisor", AsyncMock())

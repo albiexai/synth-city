@@ -55,6 +55,10 @@ Read the campaign brief, current parent issue and protected installation record.
 
 The playbook is the process reference. Load the relevant linked API or maintenance contract for the operation in progress. Keep installation credentials, private launch settings and account details out of messages, GitHub artifacts and documentation.
 
+## Follow your charter
+
+A Supervisor that the factory started has a charter in its instructions. It covers the owner's chat, the reserved actions and the limits of the permission mode. This skill does not replace it. When the two differ, follow the charter. The [Supervisor guide](../../docs/guide/supervisor-guide.md#reserved-actions) has the same list of reserved actions. Each needs a claimed confirmation of the owner first.
+
 ## Select the work
 
 - **Prepare:** Reconcile existing issues. Record completion conditions, branches, dependencies, permissions and limits. Provision the smallest useful roster and isolated writing workspaces. Check actual native startup, authenticated Mail, database and durable supervision before authorized activation. Confirm Synth City's Claude team prompt block and launch trust results. Check first-turn Claude identity and the Codex restart condition. Give each member a supervisor channel and an escalation order before activation.
@@ -72,7 +76,7 @@ Unknown or expired status grants no approval, contact renewal, delivery, or reco
 
 Run a check-in, a merge audit and an issue split from the [Supervisor guide](../../docs/guide/supervisor-guide.md). It gives each script's options, exit codes and safety limits. The scripts are in `scripts/supervisor/`: `checkin.py` (reads only), `audit_merges.py` (reads the evidence file read-only; restoring a hold is opt-in) and `split.py` (a dry run unless `--execute`).
 
-Read the operator token only from `SYNTH_CITY_OPERATOR_TOKEN` or a hidden prompt. Never print a token or a dispatch nonce, never write one to a file, and never put one in a GitHub text. Never choose a process by pattern: stop only a PID that you started and recorded. Exit code 0 means no finding, 1 means attention (or an incomplete scan for `split.py`), and 2 means that a step or the setup failed.
+Use your own authority: the token file of an external Supervisor, or the pane of a managed one. Never use the operator token; only a person gives it, at the hidden prompt. Never print a token or a dispatch nonce, never write one to a file, and never put one in a GitHub text. Never choose a process by pattern: stop only a PID that you started and recorded. Exit code 0 means no finding, 1 means attention (or an incomplete scan for `split.py`), and 2 means that a step or the setup failed.
 
 ## Apply the campaign's authority
 

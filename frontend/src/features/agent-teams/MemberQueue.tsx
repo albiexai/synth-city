@@ -41,8 +41,11 @@ function readAnswer(data: WorkListResponse) {
   return { complete, runningComplete: complete || (last !== undefined && !RUNNING_OR_EARLIER.has(last.category)) }
 }
 
-// The server's order for one owner's queue: per repository, by position (_owner_queue_positions).
+// The server's order for one owner's queue: per repository, by position (_owner_queue_positions). A queued item
+// without a position is held: it comes after all the others, in the order in which it arrives.
+const isHeld = (work: WorkProjection) => work.owner_queue_position == null
 const queueOrder = (a: WorkProjection, b: WorkProjection) =>
+  isHeld(a) || isHeld(b) ? Number(isHeld(a)) - Number(isHeld(b)) :
   a.repository.scope_id - b.repository.scope_id || (a.owner_queue_position ?? 0) - (b.owner_queue_position ?? 0)
 
 const Incomplete = ({ to }: { to: string }) => <Link className={anchor} to={to}>Queue incomplete: open in Work ›</Link>
@@ -82,20 +85,26 @@ function Next({ read, teamId, slotId }: { read: TeamRead; teamId: number; slotId
     .filter((work) => work.category === 'queued' && work.owner?.slot_id === slotId)
     .sort(queueOrder)
   const shown = queued.slice(0, NEXT_SHOWN)
-  return (
+  const held = shown.filter(isHeld)
+  // The last group of the line carries the count of the rest.
+  const group = (heading: ReactNode, items: WorkProjection[], empty: string, last: boolean) => (
     <span className="flex min-w-0 max-w-full flex-wrap items-baseline gap-x-1">
-      {label}
-      {shown.length === 0 && <span className="text-muted-foreground">Nothing queued</span>}
-      {shown.map((work, index) => (
+      {heading}
+      {items.length === 0 && <span className="text-muted-foreground">{empty}</span>}
+      {items.map((work, index) => (
         <span key={work.item.id} className="inline-flex items-baseline gap-1">
           {index > 0 && <span aria-hidden="true" className="text-muted-foreground">·</span>}
           <Link className={anchor} to={`/work/${work.item.id}`} title={work.item.issue_title}>#{work.item.issue_number}</Link>
         </span>
       ))}
-      {queued.length > shown.length && <Link className={anchor} to={workLink(teamId, slotId, 'queued')}>and {queued.length - shown.length} more ›</Link>}
-      {read.failed && <span className="text-muted-foreground"> (may be out of date)</span>}
+      {last && queued.length > shown.length && <Link className={anchor} to={workLink(teamId, slotId, 'queued')}>and {queued.length - shown.length} more ›</Link>}
+      {last && read.failed && <span className="text-muted-foreground"> (may be out of date)</span>}
     </span>
   )
+  if (!held.length) return group(label, shown, 'Nothing queued', true)
+  // A held item is never "Next": it has its own group.
+  const ready = group(label, shown.filter((work) => !isHeld(work)), 'Nothing ready', false)
+  return <>{ready}{group(<span className="text-muted-foreground">Held:</span>, held, '', true)}</>
 }
 
 /**

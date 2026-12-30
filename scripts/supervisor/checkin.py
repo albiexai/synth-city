@@ -6,6 +6,8 @@ observations and notices on the server, as they do for the web page.
 
 Each step prints `ok`, `attention` or `error` and one line of findings. One failed step does not stop the others.
 An answer without the fields a step reports on is an error, never a success.
+A Supervisor reads with its own authority: the token file of an external one, the pane of a managed one. It never uses
+the operator token. A step that this authority cannot read prints `not available`, which is no error.
 Exit code: 0 all ok, 1 attention, 2 a step or the setup failed. A token is never printed or written.
 """
 from __future__ import annotations
@@ -21,6 +23,9 @@ import _common as common  # noqa: E402
 
 INBOX_LIMIT = 50
 FINISHED_ACTIONS = ("historical", "resolved")
+SIGNIN_OFF = (409, "supervisor_identity_signin_required")  # The controller's answer to a pane.
+NO_INBOX = ("detail", "skip inbox: skipped, give --supervisor-token-file to read the supervisor inbox")
+NO_AUTHORITY = "give --supervisor-token-file, or run it in the pane of a managed Supervisor"
 
 
 def parse_time(value):
@@ -148,11 +153,43 @@ def parser():
     ap = argparse.ArgumentParser(description="One Supervisor check-in on existing product routes. Reads only.")
     ap.add_argument("--base-url", default="http://127.0.0.1:8000", help="product address; plain http only for loopback")
     ap.add_argument("--preset", type=int, required=True, help="team preset id")
-    ap.add_argument("--supervisor-token-file", help="file (mode 600) with the external actor token; without it the inbox step is skipped")
-    ap.add_argument("--prompt-operator-token", action="store_true", help=f"ask for the operator token; else read {common.OPERATOR_ENV}")
+    ap.add_argument("--supervisor-token-file", help="file (mode 600) with the external actor token, for the summary and the inbox")
+    ap.add_argument("--prompt-operator-token", action="store_true", help="for a person: ask for the operator token and run every step")
     ap.add_argument("--since-id", type=int, default=0, help="show inbox messages above this id")
     ap.add_argument("--idle-minutes", type=int, default=20, help="report a member idle longer than this")
     return ap
+
+
+def credentials(operator, supervisor, session):
+    """The headers of each step: one credential at most, and none where the controller does not accept it."""
+    person = {common.OPERATOR_HEADER: operator} if operator else {}
+    pane = {common.SESSION_HEADER: session} if session else {}
+    own = {"Authorization": f"Bearer {supervisor}"} if supervisor else pane
+    return {"health": person, "summary": person or own, "activity": person or pane, "overview": person, "inbox": own}
+
+
+def running(data, args):
+    need(isinstance(data, dict) and data.get("status") == "running", "status")
+    return [("ok", "the controller is running; the details need the operator token")]
+
+
+def step(client, name, path, headers, params, read, args):
+    """The lines of one step. A failed read, or an answer that the step cannot use, is an error."""
+    try:
+        return read(client.get(path, headers, params), args)
+    except common.StepError as error:
+        if name == "inbox" and common.SESSION_HEADER in headers and (error.status, error.reason) == SIGNIN_OFF:
+            return [NO_INBOX]  # The pane is from before sign-in was switched off.
+        if error.status != 401 or headers:
+            return [("error", str(error))]
+    except (AttributeError, TypeError, ValueError, KeyError):
+        return [("error", "the answer has an unexpected shape")]
+    # The step needs sign-in and was asked without a credential.
+    if path == "/api/v1/health":
+        return step(client, name, "/health", {}, None, running, args)  # Open to everyone.
+    if name in ("activity", "overview"):
+        return [("detail", f"not available: {name}")]
+    return [("error", f"HTTP 401: {NO_AUTHORITY}")]  # Every authority reads the summary: without it nothing was seen.
 
 
 def run(argv, env=None, stdout=None, stderr=None, prompt=common.hidden_prompt):
@@ -164,33 +201,29 @@ def run(argv, env=None, stdout=None, stderr=None, prompt=common.hidden_prompt):
     redact = common.Redactor()
     try:
         base = common.check_base_url(args.base_url)
-        operator = common.operator_token(env, args.prompt_operator_token, prompt)
         supervisor = common.read_token_file(args.supervisor_token_file) if args.supervisor_token_file else None
+        session = None if supervisor else common.supervisor_session(env)
+        operator = common.operator_token(args.prompt_operator_token, prompt)
     except common.ConfigError as error:
         print(f"error: {error}", file=stderr)
         return 2
     redact = common.Redactor(operator, supervisor)
     client = common.Client(base, redact)
-    product = {common.OPERATOR_HEADER: operator} if operator else {}
+    headers = credentials(operator, supervisor, session)
     prefix = f"/api/v1/agent-teams/presets/{args.preset}"
-    steps = [("health", "/api/v1/health", product, None, health),
-             ("summary", f"{prefix}/summary", product, None, summary),
-             ("activity", f"{prefix}/activity", product, None, activity),
-             ("overview", "/api/v1/factory/overview", product, {"team_id": args.preset}, overview)]
-    if supervisor:
-        steps.append(("inbox", "/api/v1/external/agent-mail/supervisor-inbox", {"Authorization": f"Bearer {supervisor}"},
-                      {"limit": INBOX_LIMIT}, inbox))
+    steps = [("health", "/api/v1/health", None, health),
+             ("summary", f"{prefix}/summary", None, summary),
+             ("activity", f"{prefix}/activity", None, activity),
+             ("overview", "/api/v1/factory/overview", {"team_id": args.preset}, overview)]
+    if headers["inbox"]:
+        steps.append(("inbox", "/api/v1/external/agent-mail/supervisor-inbox", {"limit": INBOX_LIMIT}, inbox))
     worst = 0
-    for name, path, headers, params, read in steps:
-        try:
-            lines = read(client.get(path, headers, params), args)
-        except (common.StepError, AttributeError, TypeError, ValueError, KeyError) as error:
-            lines = [("error", str(error) if isinstance(error, common.StepError) else "the answer has an unexpected shape")]
-        for level, text in lines:
+    for name, path, params, read in steps:
+        for level, text in step(client, name, path, headers[name], params, read, args):
             print(common.printable(redact(text if level == "detail" else f"{level} {name}: {text}")), file=stdout)
             worst = max(worst, {"attention": 1, "error": 2}.get(level, 0))
-    if not supervisor:
-        print("skip inbox: skipped, give --supervisor-token-file to read the supervisor inbox", file=stdout)
+    if not headers["inbox"]:
+        print(NO_INBOX[1], file=stdout)
     return worst
 
 

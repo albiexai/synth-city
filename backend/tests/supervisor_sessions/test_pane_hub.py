@@ -4,10 +4,12 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
+import errno
 import grp
 import os
 from pathlib import Path
 import pwd
+import re
 import shlex
 import stat
 from types import SimpleNamespace
@@ -27,7 +29,7 @@ from tests.supervisor_sessions.test_stop_restart import FakePaneProbe as Reconci
 from tests.users.test_user_sessions import signin_config as signin_config
 
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("signin_config")]
 
 
 class FakeProbe:
@@ -49,6 +51,7 @@ class FakeTmux:
         self.calls = []
         self.output_pipe = None
         self.screen = b"fixture screen\n"
+        self.size = (80, 24)
         self.attachments = 0
         self.refuse = False
         self.exit_code = 0
@@ -82,12 +85,12 @@ class FakeTmux:
             assert cmd == ["capture-pane", "-p", "-e", "-N", "-t", self.target]
             return 0, self.screen
         elif cmd[:4] == ["display-message", "-p", "-t", self.target]:
-            result = {
-                "#{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag}": "0 1 2 1",
-                "#{pane_in_mode}": str(self.pane.pane_in_mode),
-                "#{pane_pid}": str(self.pane.pane_pid),
-                "#{pane_pid} #{pane_pipe}": f"{self.pane.pane_pid} {int(self.piped)}",
-            }[cmd[4]]
+            fields = {
+                "alternate_on": 0, "cursor_x": 1, "cursor_y": 2, "cursor_flag": 1,
+                "pane_in_mode": self.pane.pane_in_mode, "pane_pid": self.pane.pane_pid, "pane_pipe": int(self.piped),
+                "pane_width": self.size[0], "pane_height": self.size[1],
+            }
+            result = re.sub(r"#\{(\w+)\}", lambda field: str(fields[field[1]]), cmd[4])
             return 0, result.encode() + b"\n"
         else:
             assert cmd[0] in {"paste-buffer", "send-keys"}
@@ -141,6 +144,14 @@ async def receive(subscriber):
     return await asyncio.wait_for(subscriber.receive(), timeout=2)
 
 
+async def shown(subscriber, cols=80, rows=24):
+    """The next two frames are the size of the pane and then its screen (#3385)."""
+    assert await receive(subscriber) == {"type": "size", "cols": cols, "rows": rows}
+    screen = await receive(subscriber)
+    assert isinstance(screen, bytes)
+    return screen
+
+
 async def test_one_output_pipe_and_snapshot_first_for_three_subscribers(harness, layout):
     hub, tmux = harness.hub, harness.tmux
     watchers = await asyncio.gather(*(hub.subscribe(str(n)) for n in range(3)))
@@ -150,8 +161,10 @@ async def test_one_output_pipe_and_snapshot_first_for_three_subscribers(harness,
     assert stat.S_IMODE(fifo.lstat().st_mode) == 0o620
     assert fifo.parent.parent == layout.supervisor_stream_dir
     tmux.emit(b"new output")
+    # The size and the cursor come from one tmux command, so that both belong to the same moment.
+    assert sum("#{cursor_y}" in str(args) and "#{pane_width} #{pane_height}" in str(args) for args, _ in tmux.calls) == 3
     for watcher in watchers:
-        assert b"fixture screen" in await receive(watcher)
+        assert b"fixture screen" in await shown(watcher)
         assert await receive(watcher) == b"new output"
     await hub.unsubscribe("1")
     await hub.unsubscribe("2")
@@ -193,7 +206,7 @@ async def test_attach_takes_over_an_existing_pipe_in_one_command(harness):
     pipe_calls = [args[5] for args, _ in tmux.calls if args[0] == "if-shell" and args[5].startswith("pipe-pane")]
     assert len(pipe_calls) == 1
     assert pipe_calls[0].startswith("pipe-pane -t %4 ; pipe-pane -O -t %4 ")
-    assert b"fixture screen" in await receive(watcher)
+    assert b"fixture screen" in await shown(watcher)
 
 
 @pytest.mark.removal_probe
@@ -282,7 +295,8 @@ async def test_open_refuses_bad_fifo_before_any_read(tmp_path, kind):
         name.write_bytes(b"fixture")
     directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with pytest.raises(OSError):
+        # The link does not open at all; the other two open and are refused.
+        with pytest.raises(OSError if kind == "symlink" else pane_hub.StreamFolderRefused):
             pane_hub._open_fifo("output", directory, owner)
     finally:
         os.close(directory)
@@ -292,8 +306,8 @@ async def test_open_refuses_bad_fifo_before_any_read(tmp_path, kind):
 async def test_lost_identity_closes_every_subscriber_before_delivering_output(harness, mismatch):
     first = await harness.hub.subscribe("first")
     second = await harness.hub.subscribe("second")
-    await receive(first)
-    await receive(second)
+    await shown(first)
+    await shown(second)
     if mismatch in {"boot", "start"}:
         setattr(harness.probe, mismatch, "changed")
     elif mismatch == "refusal":
@@ -326,22 +340,60 @@ async def test_overflow_resnapshots_only_the_slow_subscriber(harness, monkeypatc
     monkeypatch.setattr(pane_hub, "SUBSCRIBER_BYTES", 100)
     fast = await harness.hub.subscribe("fast")
     slow = await harness.hub.subscribe("slow")
-    await receive(fast)
-    await receive(slow)
+    await shown(fast)
+    await shown(slow)
     packet = b"x" * 60
     harness.tmux.emit(packet)
     assert await receive(fast) == packet
     harness.tmux.screen = b"refreshed screen\n"
     harness.tmux.emit(packet)
     assert await receive(fast) == packet
-    assert b"refreshed screen" in await receive(slow)
+    assert b"refreshed screen" in await shown(slow)
+
+
+@pytest.mark.parametrize("found_by", ["output", "heartbeat", "new viewer", "slow viewer"])
+async def test_changed_pane_size_sends_the_size_and_the_screen_again(harness, monkeypatch, found_by):
+    """#3385: a viewer that keeps the old size shows later output in the wrong row."""
+    tmux = harness.tmux
+    monkeypatch.setattr(pane_hub, "SUBSCRIBER_BYTES", 120)
+    viewer, other = await harness.hub.subscribe("viewer"), await harness.hub.subscribe("other")
+    await shown(viewer)
+    await shown(other)
+    packet = b"x" * 80
+    if found_by == "slow viewer":
+        tmux.emit(packet)
+        assert await receive(viewer) == packet
+    tmux.size, tmux.screen = (100, 30), b"redrawn screen\n"
+    if found_by == "heartbeat":
+        await harness.hub._heartbeat()
+    elif found_by == "new viewer":
+        assert b"redrawn screen" in await shown(await harness.hub.subscribe("new"), 100, 30)
+    else:
+        tmux.emit(packet if found_by == "slow viewer" else b"output")
+        assert await receive(viewer) == (packet if found_by == "slow viewer" else b"output")
+        if found_by == "output":
+            assert await receive(other) == b"output"
+    for each in (viewer, other):
+        assert b"redrawn screen" in await shown(each, 100, 30)
+        if found_by == "heartbeat":
+            assert await receive(each) == {"type": "ping"}
+    # Everyone has the new size now, so it is not sent again.
+    tmux.emit(b"later output")
+    assert await receive(viewer) == await receive(other) == b"later output"
+
+
+@pytest.mark.parametrize("size", [(0, 24), (80, 0), ("", 24), ("wide", 24)])
+async def test_a_pane_without_a_real_size_is_refused(harness, size):
+    harness.tmux.size = size
+    with pytest.raises(pane_hub.PaneGone):
+        await harness.hub.subscribe("viewer")
 
 
 async def test_heartbeat_timeout_closes_only_the_idle_subscriber(harness):
     alive = await harness.hub.subscribe("alive")
     idle = await harness.hub.subscribe("idle")
-    await receive(alive)
-    await receive(idle)
+    await shown(alive)
+    await shown(idle)
     harness.clock.now = 20
     await harness.hub._heartbeat()
     assert await receive(alive) == {"type": "ping"}
@@ -357,7 +409,27 @@ async def test_heartbeat_timeout_closes_only_the_idle_subscriber(harness):
 
 @pytest.fixture
 def reservation(harness):
-    return SimpleNamespace(id=12, supervisor_session_id=harness.record.id, holder_ref="fixture")
+    return SimpleNamespace(id=12, supervisor_session_id=harness.record.id, holder_ref="fixture", holder_kind="terminal")
+
+
+async def test_last_input_is_a_keystroke_not_a_heartbeat(harness, reservation):
+    hub, clock = harness.hub, harness.clock
+    assert hub.last_input_at == 0.0  # The hub's creation.
+    await hub.subscribe("viewer")
+    clock.now = 10.0
+    await hub._heartbeat()
+    reservation.holder_kind = "paste"
+    await hub.write(reservation, [("text", "pasted")])
+    reservation.holder_kind = "terminal"
+    harness.hold.return_value = False
+    with pytest.raises(writer.WriterLost):
+        await hub.write(reservation, [("text", "too late")])
+    harness.hold.return_value = True
+    assert hub.last_input_at == 0.0
+    for now, kind in ((20.0, "terminal"), (30.0, "emergency")):
+        clock.now, reservation.holder_kind = now, kind
+        await hub.write(reservation, [("key", "Up")])
+        assert hub.last_input_at == now
 
 
 async def test_write_refuses_a_lost_or_different_session_reservation(harness, reservation):
@@ -373,7 +445,7 @@ async def test_write_refuses_a_lost_or_different_session_reservation(harness, re
 
 async def test_copy_mode_refuses_without_closing_watchers(harness, reservation):
     watcher = await harness.hub.subscribe("watcher")
-    await receive(watcher)
+    await shown(watcher)
     harness.tmux.pane = replace(harness.tmux.pane, pane_in_mode=1)
     with pytest.raises(pane_hub.PaneBusy, match="pane_busy"):
         await harness.hub.write(reservation, [("key", "Up")])
@@ -402,7 +474,7 @@ async def test_paste_discards_its_buffer_if_writer_is_lost_during_the_send(harne
 
 async def test_process_change_during_paste_refuses_input_and_closes_the_hub(harness, reservation, monkeypatch):
     watcher = await harness.hub.subscribe("watcher")
-    await receive(watcher)
+    await shown(watcher)
     run = harness.tmux.run
 
     async def observe_process_change(*args, stdin=None):
@@ -481,7 +553,7 @@ async def test_existing_stream_root_requires_each_layout_property(layout, monkey
     with caplog.at_level("WARNING", logger=pane_hub.logger.name), pytest.raises(OSError, match=cause):
         pane_hub._Stream.open(layout, 17)
     # Supervisor decision on V2 1311: the controller log names the folder and the cause.
-    assert f"live output is unavailable for {root}: Supervisor stream directory {cause}" in caplog.text
+    assert f"live output is unavailable for {root}: Folder {cause}" in caplog.text
     monkeypatch.undo()
     # #2568 (d): a folder that does not match is refused and left exactly as it was.
     info = root.stat()
@@ -672,23 +744,151 @@ async def test_cleanup_upgrades_from_4_6_0_session_folders(layout):
     pane_hub._Stream.open(layout, 17).close()
 
 
-async def test_refused_stream_folder_keeps_the_attach_and_says_why(harness, layout, caplog):
-    """Supervisor decision on V2 1311: a refused folder denies live output only, never the attach."""
-    layout.supervisor_stream_dir.mkdir(mode=0o700)
-    layout.supervisor_stream_dir.chmod(0o755)
+def _cannot_set_up_the_stream(cause, harness, layout, monkeypatch):
+    """Make the next stream setup fail for one cause."""
+    folder = layout.supervisor_stream_dir
+    if cause == "wrong mode":
+        folder.mkdir(mode=0o700)
+        folder.chmod(0o755)
+    elif cause == "a file at the folder name":
+        folder.write_bytes(b"fixture")
+    elif cause == "another file in the folder":
+        folder.mkdir(mode=0o700)
+        (folder / "note").write_bytes(b"fixture")
+    elif cause == "full disk":
+        def full(*_args, **_values):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        monkeypatch.setattr(pane_hub.os, "mkfifo", full)
+    elif cause == "no free file handle":
+        folder.mkdir(mode=0o700)  # A correct folder that only cannot be opened now.
+        real_open = os.open
+
+        def no_handle(path, *args, **values):
+            if path == folder.name:
+                raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+            return real_open(path, *args, **values)
+
+        monkeypatch.setattr(pane_hub.os, "open", no_handle)
+    else:
+        assert cause == "no shared group"
+        harness.hub._layout = layout.model_copy(update={"mode": "dedicated", "shared_group": None})
+
+
+@pytest.mark.parametrize("cause, reason, logged", [
+    ("wrong mode", "stream_folder_refused", "has the wrong mode"),
+    ("a file at the folder name", "stream_folder_refused", "Not a directory"),
+    ("another file in the folder", "stream_folder_refused", "holds unexpected entries"),
+    ("full disk", "stream_setup_failed", "No space left on device"),
+    ("no free file handle", "stream_setup_failed", "Too many open files"),
+    ("no shared group", "stream_setup_failed", "require the installation shared group"),
+])
+async def test_stream_setup_failure_keeps_the_attach_and_says_why(
+    harness, layout, reservation, caplog, monkeypatch, cause, reason, logged,
+):
+    """Supervisor decision on V2 1311: it denies live output only, never the attach or input. #2864: say which."""
+    _cannot_set_up_the_stream(cause, harness, layout, monkeypatch)
     with caplog.at_level("WARNING", logger=pane_hub.logger.name):
         watcher = await harness.hub.subscribe("watcher")
-    assert b"fixture screen" in await receive(watcher)
-    assert await receive(watcher) == {"type": "output_unavailable", "reason": "stream_folder_refused"}
-    assert "has the wrong mode" in caplog.text and harness.tmux.attachments == 0
+    assert b"fixture screen" in await shown(watcher)
+    assert await receive(watcher) == {"type": "output_unavailable", "reason": reason}
+    assert logged in caplog.text and harness.tmux.attachments == 0
+    await harness.hub.write(reservation, [("key", "Up")])
+    assert any("send-keys" in " ".join(args) for args, _ in harness.tmux.calls)
     # With no stream there is no pipe, so the heartbeat must not add a pipe_closed frame.
     await harness.hub._heartbeat()
     assert await receive(watcher) == {"type": "ping"}
 
 
+async def _refused_viewer(harness, layout):
+    """Attach one viewer while the stream folder is refused, then remove the folder as an admin does."""
+    layout.supervisor_stream_dir.mkdir(mode=0o700)
+    layout.supervisor_stream_dir.chmod(0o755)
+    viewer = await harness.hub.subscribe("refused")
+    layout.supervisor_stream_dir.rmdir()
+    return viewer
+
+
+@pytest.mark.parametrize("failure", ["replace_pipe", "snapshot", "snapshot_too_large"])
+async def test_failed_pipe_with_a_viewer_leaves_no_half_open_stream(harness, layout, monkeypatch, failure):
+    first = await _refused_viewer(harness, layout)
+    with monkeypatch.context() as patch:
+        if failure == "snapshot_too_large":
+            patch.setattr(harness.tmux, "screen", b"x" * pane_hub.SUBSCRIBER_BYTES)
+            await harness.hub.subscribe("second")
+        else:
+            real = getattr(pane_hub._Pane, failure)
+
+            async def cancelled(pane, *args):
+                # tmux can finish the command before the cancellation arrives.
+                await real(pane, *args)
+                raise asyncio.CancelledError
+
+            patch.setattr(pane_hub._Pane, failure, cancelled)
+            with pytest.raises(asyncio.CancelledError):
+                await harness.hub.subscribe("second")
+    assert not harness.tmux.piped and not list(layout.supervisor_stream_dir.iterdir())
+    third = await harness.hub.subscribe("third")
+    assert b"fixture screen" in await shown(third)
+    harness.tmux.emit(b"new output")
+    assert await receive(third) == b"new output"
+    assert first in harness.hub._subscribers.values()
+
+
+async def test_pane_lost_during_attach_removes_the_new_stream(harness, layout):
+    harness.tmux.exit_code = 1
+    with pytest.raises(pane_hub.PaneGone):
+        await harness.hub.subscribe("watcher")
+    assert not list(layout.supervisor_stream_dir.iterdir())
+
+
+@pytest.mark.parametrize(("target", "method", "failure"), [
+    ("_Stream", "close", OSError),
+    ("_Pane", "stop_pipe", asyncio.CancelledError),
+])
+async def test_pane_lost_during_attach_closes_the_hub_when_stream_cleanup_fails(
+    harness, layout, monkeypatch, target, method, failure,
+):
+    first = await _refused_viewer(harness, layout)
+
+    async def lost(*args):
+        raise pane_hub.PaneGone(pane_hub.PANE_GONE_REASON)
+
+    def fail(*args):
+        raise failure("fixture cleanup failure")
+
+    monkeypatch.setattr(pane_hub._Pane, "replace_pipe", lost)
+    monkeypatch.setattr(getattr(pane_hub, target), method, fail)
+    with pytest.raises(failure, match="fixture cleanup failure"):
+        await harness.hub.subscribe("second")
+    assert await receive(first) == {"type": "closed", "code": 4404, "reason": pane_hub.PANE_GONE_REASON}
+    harness.release.assert_awaited_once()
+    with pytest.raises(pane_hub.PaneGone):
+        await harness.hub.subscribe("third")
+
+
+@pytest.mark.parametrize("unread", [False, True])
+async def test_existing_viewers_are_told_when_output_returns(harness, layout, monkeypatch, unread):
+    first = await _refused_viewer(harness, layout)
+    if unread:
+        # The first viewer has read nothing, so its queue has no room for one more screen.
+        monkeypatch.setattr(pane_hub, "SUBSCRIBER_BYTES", first._pending_bytes + 20)
+    else:
+        assert b"fixture screen" in await shown(first)
+        assert await receive(first) == {"type": "output_unavailable", "reason": "stream_folder_refused"}
+    harness.tmux.screen = b"screen after the fix\n"
+    second = await harness.hub.subscribe("second")
+    assert await receive(first) == {"type": "output_available"}
+    assert b"screen after the fix" in await shown(first)
+    assert b"screen after the fix" in await shown(second)
+    harness.tmux.emit(b"new output")
+    for viewer in (first, second):
+        assert await receive(viewer) == b"new output"
+
+
 async def test_closed_output_pipe_tells_subscribers_once(harness):
     first = await harness.hub.subscribe("first")
-    assert b"fixture screen" in await receive(first)
+    assert b"fixture screen" in await shown(first)
     await harness.hub._heartbeat()
     assert await receive(first) == {"type": "ping"}
     # tmux closes the pipe when its process exits, for example when the agent user cannot reach the FIFO.
@@ -699,7 +899,7 @@ async def test_closed_output_pipe_tells_subscribers_once(harness):
     await harness.hub._heartbeat()
     assert await receive(first) == {"type": "ping"}
     second = await harness.hub.subscribe("second")
-    assert b"fixture screen" in await receive(second)
+    assert b"fixture screen" in await shown(second)
     assert await receive(second) == {"type": "output_unavailable", "reason": "pipe_closed"}
 
 

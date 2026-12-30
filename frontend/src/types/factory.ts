@@ -1,6 +1,7 @@
 // Generated from accepted P01 schema1; provenance: tests/fixtures/factory/PROVENANCE.md.
 import type { AgentStatus } from './agentStatus';
 import type { RequiredCIUnreadableSignal } from './agentTeams';
+import type { CampaignBacklogRepository, CampaignCounts, CampaignNote } from "./agentTeams";
 export type FactoryErrorDetail = {
   code:
     | "invalid_filter"
@@ -199,6 +200,8 @@ export type SafeWorkItem = {
   scope_default_effort_limit_minutes?: number | null;
   plan_estimate_minutes?: number | null;
   plan_limit_minutes?: number | null;
+  approximate_effort_used_minutes?: number | null;
+  approximate_effort_left_minutes?: number | null;
   plan_refusal?: PlanRefusal | null;
   updated_at: string;
 };
@@ -246,12 +249,47 @@ export type WorkItemDisplayState =
   // The repository is the one that the stored issue URL records. It is null when that URL does not prove the issue.
   | { kind: "deferred"; target_milestone: string | null; repository: GithubIdentity | null };
 
+/** An undone blocker. One that the reader may not see is `hidden` and names nothing. */
+export type DependencyBlocker = {
+  repository?: string;
+  number?: number;
+  title?: string;
+  url?: string;
+  reason: string;
+  text: string;
+  hidden: boolean;
+};
+
+/** #2710: what work waits for, for this reader. `action`: it waits for nothing, but someone must act. */
+export type DependencyInfo = {
+  state: "held" | "warning" | "action";
+  reason: string;
+  text: string;
+  blockers: DependencyBlocker[];
+  cycle?: { text: string; issues: { repository: string; number: number; url: string }[]; hidden: boolean };
+  read_at: string | null;
+};
+
+/** What someone must do about a dependency. A cycle is one entry. */
+export type DependencyProblem = {
+  scope_id: number;
+  repository: string;
+  reason: string;
+  issue_numbers: number[];
+  work_item_id?: number;
+  blocker?: DependencyBlocker;
+  text: string;
+  action?: "retry" | "add_label" | "change_link";
+};
+
 export type WorkProjection = {
   actions: FactoryAction[];
   approver: ApproverReference | null;
   approver_session: SessionAssociation;
   category:
     "queued" | "active" | "review" | "attention" | "split" | "waiting" | "deferred" | "finished" | "unknown";
+  // Missing on an older server, and when there is nothing to say.
+  dependencies?: DependencyInfo;
   display_state?: WorkItemDisplayState;
   item: SafeWorkItem;
   links: LinkHints;
@@ -346,6 +384,7 @@ export type WorkNotStartedIssue = {
   labels: string[];
   reason: "scope_filtered" | "design_label" | "dispatch_label_missing" | "waiting_for_builder" | "ready";
   lanes: string[];
+  dependencies?: DependencyInfo;
 };
 
 export type WorkCampaign = {
@@ -354,6 +393,12 @@ export type WorkCampaign = {
   in_scope: number | null;
   done: number;
   not_started?: WorkNotStartedIssue[];
+  /** As on TeamCampaignSummary; "not_recorded" is a finished campaign with nothing stored to count. */
+  counts?: CampaignCounts | null;
+  note?: CampaignNote | "not_recorded" | null;
+  repositories?: CampaignBacklogRepository[];
+  uncertain_closed_count?: number;
+  observed_at?: string | null;
 };
 
 export type WorkListResponse = {
@@ -913,4 +958,61 @@ export type CampaignListResponse = {
   recording_began_at: string | null;
   has_more: boolean;
   next_cursor: string | null;
+};
+
+// #2714: the chain of a campaign (GET /factory/campaigns/{id}/chain). Only the fields that the web app reads.
+export type ChainState = "delivered" | "under_way" | "ready" | "blocked" | "label_missing" | "needs_attention";
+
+export type ChainIssue = { issue_number: number; title: string; url: string; state: ChainState };
+
+/** An issue with a place in the graph. */
+export type ChainStation = ChainIssue & {
+  states: ChainState[];
+  column: number;
+  lane: string;
+  row: number;
+  owner: string | null;
+  delivery_note?: "closed_without_delivery";
+  pull?: { number: number; url: string; state: "open" | "merged" };
+  /** Ids of the outside blockers that hold this issue. */
+  outside: string[];
+  /** What it waits for, as this reader may see it. */
+  dependencies?: { blockers: { hidden: boolean; reason: string; text: string; url?: string }[] };
+};
+
+/** An undone blocker from outside the campaign. A hidden one names nothing. */
+export type ChainOutside = {
+  id: string;
+  hidden: boolean;
+  repository?: string;
+  issue_number?: number;
+  title?: string;
+  url?: string;
+  reason: string;
+  holds: number[];
+};
+
+export type ChainProblem = {
+  reason: "cycle" | "links_unread" | "blocker_unknown" | "blocker_cancelled";
+  text: string;
+  issue_numbers: number[];
+  /** A cancelled blocker. One that the reader may not see has no address. */
+  blocker?: { url?: string };
+};
+
+export type CampaignChainResponse = {
+  repositories: { scope_id: number; repository: string }[];
+  /** Null: the team has several repositories and none is chosen. */
+  scope_id: number | null;
+  note: CampaignNote | "not_recorded" | null;
+  /** Null: nothing has been read, so the lists say nothing. */
+  observed_at: string | null;
+  lanes: string[];
+  stations: ChainStation[];
+  /** From the blocker to the issue that waits. */
+  links: { from: number; to: number; longest: boolean }[];
+  outside: ChainOutside[];
+  longest: { issue_numbers: number[]; length: number; incomplete: boolean };
+  problems: ChainProblem[];
+  unplaced: ChainIssue[];
 };

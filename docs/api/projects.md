@@ -4,7 +4,7 @@ Register, discover, browse, and select local project directories tracked by Albi
 
 ## Authentication and Path Containment
 
-- **Router guard (`ROUTE_GUARD`):** All write methods (`POST`, `PUT`, `DELETE`) need Settings authority. With sign-in off, they require `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured in `backend/.env`, and read methods (`GET`) stay open. With sign-in on, writes need a signed-in admin or the emergency key, and reads need an admin.
+- **Router guard (`ROUTE_GUARD`):** All write methods (`POST`, `PUT`, `DELETE`) need Settings authority. Reads need an admin. Admin and Settings authority mean a signed-in admin or the emergency key (`X-Synth-City-Operator-Token`).
 - **No harness user scoping:** Unlike `SCOPED_ROUTE_GUARD` routers, `/api/v1/projects*` always resolves paths against the controller user's home directory (`~`).
 - **Home-directory containment:** `POST /api/v1/projects`, `POST /api/v1/projects/discover`, and `GET /api/v1/projects/browse` resolve symlinks first (`os.path.realpath`) and reject any path outside the controller user's home directory with `403 Path must be within your home directory` (or `400 Invalid path`).
 - **Registered-project enforcement:** Registering a folder here satisfies the `registered_project` dependency enforced by project-scoped routes in [Memory](/api/memory), [Commands](/api/commands), and [Backup](/api/backup) plan/restore (unregistered paths return `403 project_not_registered`).
