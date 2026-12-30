@@ -10,6 +10,7 @@ import 'factory_fixture.dart';
 import 'overflow_actions.dart';
 import 'recent_history_fixture.dart';
 import 'overview_campaign_fixture.dart';
+import 'version_line.dart';
 
 const _origin = 'http://127.0.0.1:18765';
 
@@ -120,9 +121,9 @@ void main() {
     await chooseOverflow(t, 'About');
     await t.pumpAndSettle();
     expect(find.text('Controller version Unknown'), findsOneWidget);
-    pending.complete(ok({'version': '4.7.1'}));
+    pending.complete(ok({'version': tooNewVersion}));
     await t.pumpAndSettle();
-    expect(find.text('Controller version 4.7.1'), findsOneWidget);
+    expect(find.text('Controller version $tooNewVersion'), findsOneWidget);
     await t.binding.handlePopRoute();
     await t.pumpAndSettle();
     expect(find.textContaining('Update the app.'), findsOneWidget);
