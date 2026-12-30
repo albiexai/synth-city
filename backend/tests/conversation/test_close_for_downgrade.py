@@ -34,6 +34,7 @@ pytestmark = pytest.mark.asyncio
 BACKEND = Path(__file__).resolve().parents[2]
 START = "import asyncio, app.database as d; asyncio.run(d.init_db())"
 CONNECTORS = "CREATE TABLE conversation_connectors (id INTEGER PRIMARY KEY, token_sha256 TEXT, revoked_at DATETIME)"
+PANES = PaneProbe.panes  # `stopped` replaces it
 CHATS = (1, 2, OTHER_LINK)  # each has a message, a reply and a confirmation in every state
 
 
@@ -202,6 +203,19 @@ async def test_refuses_while_a_supervisor_runs(stopped, monkeypatch, panes):
     code, text = await stopped.run()
     assert (code, "Supervisor" in text) == (2, True)
     assert stopped.state() == before
+
+
+@pytest.mark.parametrize(("listed", "expected"), [((0, "", ""), 0), ((0, "$1\n", ""), 2), ((1, "", ""), 2)])
+async def test_a_tmux_server_that_runs_without_sessions(stopped, monkeypatch, listed, expected):
+    """#3570: the Supervisors' server of a dedicated factory stays up. Only a clear answer proves that it is empty."""
+    answers = {"list-panes": (1, "", "no current target\n"), "list-sessions": listed,
+               "--probe-socket-state": (0, "present\n", "")}
+    before = stopped.state()
+    monkeypatch.setattr(PaneProbe, "_run", lambda _, *args: subprocess.CompletedProcess(args, *answers[args[0]]))
+    monkeypatch.setattr(PaneProbe, "panes", PANES)
+    code, text = await stopped.run()
+    assert (code, "tmux did not answer" in text) == (expected, expected == 2)
+    assert (stopped.state() == before) == (expected == 2)
 
 
 async def test_a_controller_cannot_start_during_the_clean_up(stopped, monkeypatch):
