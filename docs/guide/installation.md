@@ -193,6 +193,14 @@ Use the actual unit name throughout the command for your installation. The `is-a
 
 On an isolated dedicated review installation, launch a test Supervisor and identify its running session. At a controlled maintenance point, restart only the controller. Confirm that the independent service stays active, the same Supervisor session and pane remain running, and the Supervisor page reconnects to that session after the controller returns. Run this trial after deploying the unit and before relying on it in production.
 
+### Git in a managed Supervisor's folder
+
+A Supervisor that the factory starts works in its own folder: `supervisors/<number>`, beside the primary checkout. The controller's user owns that folder, and the Supervisor runs as the agents' user. Git refuses such a folder with `detected dubious ownership` until the agents' user trusts it.
+
+With the `agent-config` helper turned on (`TEAM_WORKSPACE_TRUST_HELPER_ENABLED=true`), each start of a Supervisor adds this one folder to the `safe.directory` list of the agents' user. The helper files must be from the same release as the controller. At each upgrade, install `scripts/product-factory/agent-config`, `backend/app/services/team_workspace_trust.py` and `backend/app/services/agent_config_settings.py` again into the `libexec` folder of the installation, before you start a Supervisor.
+
+Without the helper, or with one from before v4.7, the Supervisor starts, but git refuses its folder. **Installation → Checks** then shows `git.safe_directory` as failed, with the command to run. A helper that is turned on but cannot run still stops the launch.
+
 ### Which user the Harnesses pages show as "global"
 
 A Harnesses page for Claude Code shows two scopes: the global scope (the `~/.claude` folder of one user) and, when you choose one, a project. On a one-user install the global scope is the controller's own home, and nothing needs setting.
