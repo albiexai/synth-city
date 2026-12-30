@@ -20,6 +20,8 @@ Otherwise the message waits, and after a few seconds you get a notice that says 
 
 A delivered message cannot be taken back. Editing or deleting a message that still waits cancels it. After delivery, edits and deletions change nothing.
 
+**After an interruption, an old message is not carried out.** When the connection to Slack is lost for a moment, or the controller stops, you could have changed your message without a sign to the factory. So a message that still waits, or that Slack sends again later, is not delivered. You get a notice when Slack is connected again.
+
 ## Images and files
 
 You and your Supervisor can send images, PDF and plain text files in the chat.
@@ -68,6 +70,7 @@ You see a state through its notice and through the Supervisor's answer. In Slack
 | Chat needs tmux 3.7 or newer | [Upgrade tmux](/guide/connect-slack#when-it-does-not-work) on the factory |
 | It cannot read messages right now | Look at the terminal, for example for an open menu or copy mode |
 | The text is still in the terminal's input line | Open the terminal. Send or clear it there. There is one notice and the factory does not press Enter again |
+| The factory was not connected | Send the message again if you still need it |
 | Start it fresh | Select **Start fresh** on the Supervisor page, then send again |
 | It no longer serves a team, or lost a team | Link the chat again, or send again |
 | The Supervisor runs outside the factory | Chat cannot reach it |
@@ -137,6 +140,7 @@ A link connects one chat to one Supervisor. It does not expire, and **signing ou
 - Chat has no voice messages, and no files other than images, PDF and plain text. The web app does not show the files of the chat.
 - When the team's repository is inside a hidden folder (a name that starts with a dot), the Supervisor can send images, but no PDF or text files. Keep the repository in a folder that is not hidden.
 - A yes is refused after a lost connection or a restart of the controller since the request. Answer the next request.
+- A message that you send in the first 10 seconds after a connection to Slack begins is not delivered, because the clocks of Slack and the factory can differ. You get the notice that the factory was not connected.
 - Slack can lose an event without a sign. If you get no answer and no notice, look at the terminal before you send the message again.
 - A forwarded message that Slack does not mark looks typed.
 - If you remove a chat in the last moment of a delivery, that message still arrives.

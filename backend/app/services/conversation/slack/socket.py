@@ -26,6 +26,7 @@ logging.getLogger("websockets").setLevel(logging.WARNING)
 RECONNECT_WAITS = (1, 2, 5, 10, 30, 60)  # seconds
 HELLO_LIMIT = timedelta(seconds=10)
 STEADY = timedelta(seconds=30)  # after a connection of this length, the waits begin again at the shortest
+Handle = Callable[[dict, bool], Awaitable[None]]  # the event, and whether Slack marked it as a repeat
 _STOP = TOKEN_REFUSED | {"tokens_of_two_apps"}
 
 
@@ -94,7 +95,7 @@ class SlackSocket:
         """The workspace and the app. Another app has other chats, so a link does not pass to it."""
         return f"{self._account[0].team_id}:{self._account[1]}" if self._account else None
 
-    async def run(self, handle: Callable[[dict], Awaitable[None]]) -> None:
+    async def run(self, handle: Handle) -> None:
         """Pass each event to `handle`, which stores it. Returns only when Slack refuses the tokens."""
         failures = 0
         try:
@@ -123,7 +124,7 @@ class SlackSocket:
     def _is_steady(self) -> bool:
         return self._opened_at is not None and self._clock() - self._opened_at >= STEADY.total_seconds()
 
-    async def _serve(self, handle: Callable[[dict], Awaitable[None]]) -> None:
+    async def _serve(self, handle: Handle) -> None:
         identity = await self._client.auth_test()
         current = await self._open(identity, None)
         early = 0  # planned changes in a row that came soon after the connection began
@@ -170,7 +171,7 @@ class SlackSocket:
         self._report("connected", None if self._proved else "app_not_confirmed", again=not no_gap)
         return connection
 
-    async def _take(self, connection: ClientConnection, handle: Callable[[dict], Awaitable[None]]) -> bool:
+    async def _take(self, connection: ClientConnection, handle: Handle) -> bool:
         """Handle one frame. False when Slack asks for a new connection."""
         envelope = _json(await connection.recv())
         kind, envelope_id = envelope.get("type"), envelope.get("envelope_id")
@@ -179,10 +180,11 @@ class SlackSocket:
             return False
         if not isinstance(envelope_id, str):
             return True
-        payload = envelope.get("payload")
+        payload, repeat = envelope.get("payload"), envelope.get("retry_attempt")
         if kind == "events_api" and isinstance(payload, dict) and self._is_ours(payload):
             try:
-                await handle(payload)
+                # Slack does not document the mark. An odd one means nothing, or it could stop the whole chat.
+                await handle(payload, type(repeat) is int and repeat > 0)
             except Exception as error:
                 logger.warning("A Slack event was not stored (%s). Slack sends it again.", type(error).__name__)
                 # Slack stops after some repeats. The event can be a "no", so a later "yes" must not count.

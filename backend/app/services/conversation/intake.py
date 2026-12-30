@@ -45,6 +45,7 @@ class InboundEvent:
     thread_id: str | None = None  # the first message of the thread that it was written in; None outside a thread
     # The channel's ids of the images and files. Empty when one of the files is something else: then nothing is taken.
     images: tuple[str, ...] = field(default=(), repr=False)
+    sent_again: bool = False  # The channel says that this is a repeat. The owner can have changed it since.
 
 
 @asynccontextmanager
@@ -79,7 +80,7 @@ async def _known(db: AsyncSession, event: InboundEvent) -> ConversationMessage |
 async def _redeem(db: AsyncSession, event: InboundEvent, now: datetime) -> ConversationLink | None:
     """The place of a code does not matter: a thread is no reason against it."""
     values = asdict(event)
-    del values["thread_id"], values["images"]
+    del values["thread_id"], values["images"], values["sent_again"]
     return await redeem_code(db, **values, now=now)
 
 
@@ -211,6 +212,9 @@ async def _receive(db: AsyncSession, given: InboundEvent, now: datetime) -> tupl
         await notify(db, message, "not_text" if reason == "forwarded" else reason, now=now)
     elif _too_old(event, now):
         await notify(db, await _store(db, link, event, state="expired", now=now), "expired", now=now)
+    elif event.sent_again:
+        message = await _store(db, link, event, state="failed", reason="not_connected", now=now)
+        await notify(db, message, "not_connected", now=now)
     else:
         await _store(db, link, event, state="waiting", now=now)
     return "stored", link.actor_id
