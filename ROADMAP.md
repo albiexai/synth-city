@@ -7,7 +7,7 @@ Where Albiex Synth City is heading, release by release. Plans change as we learn
 Talk to your Supervisor from anywhere.
 
 - **Everyone signs in.** A one-time link on the factory's own computer signs you in as the first admin, so a first start needs no GitHub set-up. Other people, other computers and the Android app use GitHub sign-in. Agent teams and Agent Mail need Linux or WSL ([limits](docs/guide/installation.md)).
-- **Chat with your Supervisor in Slack.** Text, images, PDF and text files both ways. Only the owner's messages count, and an action reserved for the Director needs a typed "yes".
+- **Chat with your Supervisor in Slack.** Text, images, PDF and text files both ways. Only the owner's messages count. For reserved actions, your Supervisor asks you to type "yes". Steps that only the Director may do still need the Director.
 - **Your Supervisor on your phone.** Watch it, type into it, start, stop and restart it from the Android app.
 - **The factory respects dependencies.** An issue that GitHub marks as "blocked by" another one waits until that work is delivered. A chain view shows what waits for what.
 - **Supervisors that do not stop to ask.** A limited mode without prompts is the default for Claude Code and Codex.
