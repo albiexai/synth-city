@@ -11,10 +11,15 @@ import re
 import signal
 import sqlite3
 import stat
+import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+
+class OperatorKeyUnavailable(Exception):
+    """The settings file gives no operator key that the controller accepts. The message never holds it."""
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -252,10 +257,29 @@ class Supervisor:
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {'offsets': {}, 'autonomy_enabled': False}
 
     def api(self, method, path, body=None):
-        cfg = dict(line.split('=', 1) for line in pathlib.Path(self.config['operator_env']).read_text().splitlines() if '=' in line)
-        request = urllib.request.Request(self.config['api'] + path, data=None if body is None else json.dumps(body).encode(), method=method, headers={'Content-Type': 'application/json', 'X-Synth-City-Operator-Token': cfg['OPERATOR_TOKEN']})
-        with urllib.request.urlopen(request, timeout=8) as response:
-            return json.load(response)
+        source = self.config['operator_env']
+        try:
+            cfg = dict(line.split('=', 1) for line in pathlib.Path(source).read_text().splitlines() if '=' in line)
+        except OSError:
+            cfg = {}
+        key = cfg.get('OPERATOR_TOKEN')
+        missing = f'There is no operator key in {source}. Set OPERATOR_TOKEN there.'
+        if key is None:
+            raise OperatorKeyUnavailable(missing)
+        request = urllib.request.Request(self.config['api'] + path, data=None if body is None else json.dumps(body).encode(), method=method, headers={'Content-Type': 'application/json', 'X-Synth-City-Operator-Token': key})
+        try:
+            with urllib.request.urlopen(request, timeout=8) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 401:
+                raise
+            refused = f'The controller refused the operator key from {source}.'
+            raise OperatorKeyUnavailable(refused if key.strip() else missing) from None
+
+    def health(self):
+        """Is the controller running? This needs no key."""
+        with urllib.request.urlopen(urllib.parse.urljoin(self.config['api'], '/health'), timeout=8) as response:
+            response.read()
 
     def bindings(self):
         with sqlite3.connect('file:' + self.config['database'] + '?mode=ro', uri=True, timeout=2) as db:
@@ -301,7 +325,8 @@ class Supervisor:
         return frozen
 
     def stop(self, reason, *, security=False, rule=None):
-        event = {'time_utc': now(), 'preset_id': self.config['preset_id'], 'reason': reason, 'rule': rule, 'security_hold': security}
+        event = {'time_utc': now(), 'preset_id': self.config['preset_id'], 'reason': reason, 'rule': rule, 'security_hold': security,
+                 'autonomy_off_verified': False}
         if security:
             save(self.hold_path, event)
         try:
@@ -311,6 +336,8 @@ class Supervisor:
             event['autonomy_off_verified'] = not self.api('GET', '/agent-teams/presets/' + str(self.config['preset_id']))['autonomy_enabled']
         except Exception as exc:
             event['controller_error'] = type(exc).__name__
+            if isinstance(exc, OperatorKeyUnavailable):
+                event['message'] = str(exc)
         try:
             event['frozen_processes'] = self.freeze()
         except Exception as exc:
@@ -755,6 +782,7 @@ class Supervisor:
             self.state.update(last_tick=now(), mode='WAITING_FOR_USER', autonomy_enabled=False)
             save(self.state_path, self.state)
             return
+        self.health()
         preset = self.api('GET', '/agent-teams/presets/' + str(self.config['preset_id']))
         if {slot['id'] for slot in preset['slots'] if slot['enabled']} != set(self.config['slot_ids']):
             raise ValueError('configured_roster_changed')
@@ -778,8 +806,11 @@ def run(supervisor):
     try:
         supervisor.tick()
     except Exception as exc:
+        no_key = isinstance(exc, OperatorKeyUnavailable)
+        if no_key:
+            print(exc, file=sys.stderr, flush=True)
         if supervisor.state.get('autonomy_enabled') or pathlib.Path(supervisor.config['armed_path']).exists():
-            supervisor.stop('supervision_' + type(exc).__name__)
+            supervisor.stop('operator_key_unavailable' if no_key else 'supervision_' + type(exc).__name__)
         else:
             supervisor.state.update(last_tick=now(), mode='STARTUP_GAP', error_type=type(exc).__name__)
             save(supervisor.state_path, supervisor.state)

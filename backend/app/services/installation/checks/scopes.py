@@ -6,6 +6,7 @@ import grp
 import os
 import shlex
 import stat
+import threading
 from typing import Protocol
 
 from sqlalchemy import select
@@ -183,14 +184,25 @@ def _open_checked_folder(name: str, parent: int, checked: os.stat_result) -> tup
         return None
 
 
-def _count_group_unwritable(root: str, gid: int, limit: int) -> tuple[int, int, int, bool]:
+class _WalkStopped(Exception):
+    """The check ended before the walk did. A stopped walk has no result."""
+
+
+def _end_if_stopped(stop: threading.Event) -> None:
+    if stop.is_set():
+        raise _WalkStopped
+
+
+def _count_group_unwritable(root: str, gid: int, limit: int, stop: threading.Event) -> tuple[int, int, int, bool]:
     """(entries the group cannot write, entries checked, folders or entries not read, whether the limit stopped it).
 
     Each folder is listed lazily through a descriptor bound to the entry that was checked, so the walk never follows
     a symbolic link or leaves the worktree, and the limit also bounds how much of any listing is read. Every entry
     named ``.git`` is skipped. A folder that cannot be opened or listed, or that changed after its check, is counted
-    as not read, so the caller never reports a complete pass.
+    as not read, so the caller never reports a complete pass. ``stop`` is read before the folder and before each
+    entry; a set ``stop`` raises and closes every folder.
     """
+    _end_if_stopped(stop)
     stack: list[tuple[int, _Listing | None]] = [(os.open(root, _FOLDER_FLAGS), None)]
     try:
         top = stack[0][0]
@@ -201,6 +213,7 @@ def _count_group_unwritable(root: str, gid: int, limit: int) -> tuple[int, int, 
         except OSError:
             unread += 1
         while stack:
+            _end_if_stopped(stop)
             folder, listing = stack[-1]
             try:
                 entry = next(listing, None) if listing is not None else None
@@ -242,11 +255,13 @@ def _close_listing(folder: int, listing: _Listing | None) -> None:
     os.close(folder)
 
 
-def _judge_group_write(workspace_id: int, scope_id: int, path: str, gid: int) -> Reading:
+def _judge_group_write(
+    workspace_id: int, scope_id: int, path: str, gid: int, stop: threading.Event,
+) -> Reading:
     subject = f"workspace:{workspace_id}"
     evidence = {"path": path, "scope_id": str(scope_id)}
     try:
-        entries, checked, unread, limited = _count_group_unwritable(path, gid, GROUP_WRITE_ENTRY_LIMIT)
+        entries, checked, unread, limited = _count_group_unwritable(path, gid, GROUP_WRITE_ENTRY_LIMIT, stop)
     except OSError:
         return Reading("unknown", "The dispatch workspace could not be read", evidence, subject=subject)
     evidence["checked"] = str(checked)
@@ -271,6 +286,12 @@ def _judge_group_write(workspace_id: int, scope_id: int, path: str, gid: int) ->
     return Reading("pass", "The shared group can write every workspace entry", evidence, subject=subject)
 
 
+def _judge_group_writes(workspaces: list[tuple[int, int, str]], gid: int, stop: threading.Event) -> list[Reading]:
+    """One folder after the other. Walks side by side hinder each other and slow the controller down (#3522)."""
+    return [_judge_group_write(workspace_id, scope_id, path, gid, stop)
+            for workspace_id, scope_id, path in workspaces]
+
+
 async def _workspace_group_write(ctx: CheckContext) -> list[Reading]:
     """#2434: report dispatch-pool worktrees with entries the Dedicated shared group cannot write. Read-only."""
     async def rows(session: AsyncSession) -> list[tuple[int, int, str]]:
@@ -291,10 +312,11 @@ async def _workspace_group_write(ctx: CheckContext) -> list[Reading]:
         gid = grp.getgrnam(ctx.layout.layout.shared_group or "").gr_gid
     except KeyError:
         return [Reading("unknown", "The shared group could not be read")]
-    return list(await asyncio.gather(*(
-        asyncio.to_thread(_judge_group_write, workspace_id, scope_id, path, gid)
-        for workspace_id, scope_id, path in workspaces
-    )))
+    stop = threading.Event()
+    try:
+        return await asyncio.to_thread(_judge_group_writes, workspaces, gid, stop)
+    finally:
+        stop.set()  # a thread cannot be cancelled: after the time limit or a controller stop, the walk ends itself
 
 
 CHECKS = (

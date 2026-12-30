@@ -9,7 +9,6 @@ from app.models.database import AgentTeamPreset, FactoryUser, MailExternalActor,
 from app.services import agent_team_supervisor_service as binding
 from app.services import factory_audit_service as audit
 from app.services.principal import Principal
-from app.services.user_sessions import signin_enabled
 
 
 class SupervisorOwnershipError(ValueError):
@@ -20,7 +19,7 @@ class SupervisorOwnershipError(ValueError):
 
 
 async def check_bind_owner(db, actor_id: int, preset_id: int, principal: Principal) -> None:
-    if principal.credential == "emergency_key" or not signin_enabled():
+    if principal.credential == "emergency_key":
         return
     actor = await db.get(MailExternalActor, actor_id, populate_existing=True)
     if actor is None:
@@ -45,15 +44,19 @@ async def is_active_admin(db, user_id: int) -> bool:
     return admin is not None
 
 
-async def teams_acting(db, actor_id: int) -> set[int] | None:
-    """Return the acting scope for an owned actor, or the legacy policy sentinel."""
+def acting_team():
+    """The join of an actor to each team that it serves and that its active owner directs."""
     directed = select(TeamDirector.preset_id).join(FactoryUser, FactoryUser.id == TeamDirector.user_id).where(
         TeamDirector.user_id == MailExternalActor.owner_user_id, FactoryUser.removed_at.is_(None),
     ).correlate(MailExternalActor)
+    return and_(AgentTeamPreset.supervisor_actor_id == MailExternalActor.id, AgentTeamPreset.id.in_(directed))
+
+
+async def teams_acting(db, actor_id: int) -> set[int] | None:
+    """Return the acting scope for an owned actor, or the legacy policy sentinel."""
     rows = (await db.execute(select(MailExternalActor.owner_user_id, AgentTeamPreset.id.label("team_id"))
-        .select_from(MailExternalActor).outerjoin(AgentTeamPreset, and_(
-            AgentTeamPreset.supervisor_actor_id == MailExternalActor.id, AgentTeamPreset.id.in_(directed),
-        )).where(MailExternalActor.id == actor_id))).all()
+        .select_from(MailExternalActor).outerjoin(AgentTeamPreset, acting_team())
+        .where(MailExternalActor.id == actor_id))).all()
     if not rows or rows[0].owner_user_id is None:
         return None
     return {row.team_id for row in rows if row.team_id is not None}

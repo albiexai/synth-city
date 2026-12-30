@@ -28,7 +28,7 @@ from app.services.maintenance_operations import digest
 from app.services.principal import Principal
 from app.services.supervisor_caller import resolve_supervisor_caller
 from app.services.team_directors_service import serialize_policy_write
-from app.services.user_sessions import USER_SESSION_HEADER, resolve_session_identity, signin_enabled
+from app.services.user_sessions import USER_SESSION_HEADER, resolve_session_identity
 from typing import Literal
 
 router = APIRouter()
@@ -84,11 +84,11 @@ async def check_recovery_caller(
     await db.scalar(select(UserSession.id).where(UserSession.id == principal.session_id).with_for_update())
     token = request.headers.get(USER_SESSION_HEADER, "")
     identity = await resolve_session_identity(db, token, datetime.now(timezone.utc), touch=False)
-    if not signin_enabled() or identity is None:
+    if identity is None:
         raise HTTPException(401, detail="user_session_invalid")
-    user, session_id = identity
+    user = identity.user
     await db.refresh(user, attribute_names=["role"])
-    if (user.id, session_id, user.role) != (principal.user_id, principal.session_id, principal.role):
+    if (user.id, identity.session_id, user.role) != (principal.user_id, principal.session_id, principal.role):
         raise HTTPException(401, detail="user_session_invalid")
     if allow_admin_without_directorship and user.role == "admin":
         return
@@ -277,6 +277,8 @@ async def integration_outcome(preset_id: int, item_id: int, request: Integration
 
 async def read_merged_pull(db, scope, item):
     """Read the tracked PR fresh with the scope's own read access and verify it is this attempt's pull."""
+    if item.pr_number is None:  # every caller turns this into a clean refusal, before a token or pull read
+        raise ValueError("finalize_merged_pr_required")
     from app.services.github_approval_service import GithubApprovalError, github_approval_service
     from app.services.github_client import github_client
     from app.services.github_verification_service import github_verification_service as verification
