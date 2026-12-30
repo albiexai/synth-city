@@ -17,6 +17,8 @@ SUPERVISOR_SOCKET_OPTION = "--supervisor-server"
 _NO_SERVER = "no server running on "
 # What `list-panes -a` prints on a server that runs without sessions, as `tmux -D` does (#3570).
 _NO_TARGET = "no current target"
+# sudo writes this before the answer of the wrapped tmux when the controller's unit has no CAP_AUDIT_WRITE (#3575).
+_AUDIT_WARNING = "sudo: unable to send audit message: Operation not permitted"
 _OWN_SERVER = Path(__file__).resolve().parents[4] / "scripts" / "supervisor-tmux.py"
 _WRAPPED = ("tmux", SUPERVISOR_SOCKET_OPTION)
 
@@ -65,6 +67,11 @@ def is_supervisor_session(session: Mapping[str, object]) -> bool:
     )
 
 
+def _tmux_errors(answer: subprocess.CompletedProcess) -> list[str]:
+    """The lines on stderr without that one warning. Any other line stays, also one of sudo."""
+    return [line for line in answer.stderr.splitlines() if line != _AUDIT_WARNING]
+
+
 class PaneProbe:
     """Observe the managed server without accepting a caller-supplied target."""
 
@@ -79,12 +86,13 @@ class PaneProbe:
     def panes(self) -> dict[str, list[tuple[str, int]]]:
         result = self._run("list-panes", "-a", "-F", "#{session_name}\t#{pane_id}\t#{pane_pid}")
         if result.returncode:
-            if result.stderr.startswith(_NO_SERVER):
+            errors = _tmux_errors(result)
+            if len(errors) == 1 and errors[0].startswith(_NO_SERVER):
                 return {}
-            if (result.returncode, result.stdout, result.stderr.strip()) == (1, "", _NO_TARGET):
+            if (result.returncode, result.stdout, errors) == (1, "", [_NO_TARGET]):
                 # The text is no proof. Only a clear answer without one session is.
                 sessions = self._run("list-sessions", "-F", "#{session_id}")
-                if sessions.returncode == 0 and not sessions.stdout and not sessions.stderr:
+                if sessions.returncode == 0 and not sessions.stdout and not _tmux_errors(sessions):
                     return {}
                 raise OSError("Supervisor tmux observation failed")
             socket = self._run("--probe-socket-state")
