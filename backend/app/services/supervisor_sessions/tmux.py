@@ -15,6 +15,8 @@ SUPERVISOR_SOCKET_OPTION = "--supervisor-server"
 # tmux prints this only when the socket file refuses connections: the server exited with its last
 # session and left the file behind (#2509). A missing file or any other error takes the probe path.
 _NO_SERVER = "no server running on "
+# What `list-panes -a` prints on a server that runs without sessions, as `tmux -D` does (#3570).
+_NO_TARGET = "no current target"
 _OWN_SERVER = Path(__file__).resolve().parents[4] / "scripts" / "supervisor-tmux.py"
 _WRAPPED = ("tmux", SUPERVISOR_SOCKET_OPTION)
 
@@ -79,6 +81,12 @@ class PaneProbe:
         if result.returncode:
             if result.stderr.startswith(_NO_SERVER):
                 return {}
+            if (result.returncode, result.stdout, result.stderr.strip()) == (1, "", _NO_TARGET):
+                # The text is no proof. Only a clear answer without one session is.
+                sessions = self._run("list-sessions", "-F", "#{session_id}")
+                if sessions.returncode == 0 and not sessions.stdout and not sessions.stderr:
+                    return {}
+                raise OSError("Supervisor tmux observation failed")
             socket = self._run("--probe-socket-state")
             if socket.returncode == 0 and socket.stdout.strip() == "absent":
                 return {}

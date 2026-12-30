@@ -200,6 +200,32 @@ async def test_unavailable_discovery_preserves_current_binding(env):
     assert not env.spawner.kills
 
 
+@pytest.mark.parametrize(("state", "sessions", "expected"), [
+    ("stopping", "", "stopped"),
+    ("stopping", "$1\n", "stopping"),
+    ("running", "", "lost"),
+    ("running", "$1\n", "unavailable"),
+])
+async def test_a_running_server_without_sessions(env, monkeypatch, state, sessions, expected):
+    """#3570: a stop that waits finishes and a lost Supervisor is found, but not on an unclear answer."""
+    answers = {"list-panes": (1, "", "no current target\n"), "list-sessions": (0, sessions, ""),
+               "--probe-socket-state": (0, "present\n", "")}
+    monkeypatch.setattr(tmux.PaneProbe, "_run", lambda _, *args: subprocess.CompletedProcess(args, *answers[args[0]]))
+    row = await _launch(env)
+    probe = FakePaneProbe(row)  # the same start of the computer, and the process number is in use
+    probe.panes = tmux.PaneProbe().panes
+    async with env.sessions() as db:
+        record = await db.get(SupervisorSession, row.id)
+        record.state = state
+        record.end_reason = "stop_waiting_for_pane" if state == "stopping" else None
+        await db.commit()
+        results = await reconcile.reconcile_all(db, probe=probe, now=datetime.utcnow(), spawner=env.spawner)
+        assert results[expected] == 1
+        assert record.state == (state if sessions else expected)
+        assert (record.ended_at is None) == bool(sessions)
+    assert not env.spawner.kills
+
+
 @pytest.mark.parametrize("socket_state", ["absent", "present", "unknown"])
 async def test_raw_probe_distinguishes_absence_from_unavailable_server(monkeypatch, socket_state):
     failed = subprocess.CompletedProcess([], 1, "", "")
