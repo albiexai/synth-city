@@ -8,47 +8,28 @@ Broadcasts require an explicit audience: an Agent Team preset, repository, or Gi
 
 ## Authentication and upgrades
 
-Agent Mail uses strict authentication by default on new and upgraded installs.
-With a configured Director key, Mail reads require a current Mail session or the key.
-The browser uses the shared Director key from Teams.
-External actor creation requires a loopback connection and the Director key when configured.
-External actor tokens permit only their own or explicitly addressed Mail threads.
-A Director key does not grant a member identity or plan approval authority.
+Every Agent Mail read and member write needs a credential. No setting turns this off. `MAIL_CAPABILITY_TOKENS_REQUIRED` is no longer used.
+
+- A [signed-in person](/guide/users-and-team-directors#signing-in-and-out), or the emergency key, reads all Mail.
+- An agent reads its own threads with its Mail session credential, and it needs that credential to write.
+- External actor tokens permit only their own or explicitly addressed Mail threads.
+- A signed-in admin, or the emergency key, changes member metadata, reads install information and writes Mail installs.
+- Neither a person nor the key has a member identity or an agent's plan approval authority.
+
+An [external actor](/features/external-agent-orchestration) is registered on the **External actors** page, on the factory's computer, by an admin.
 
 Existing authenticated agents keep their current session credentials.
 A session with a Team slot must have its current live pane binding.
 Restart an older agent integration if it has no authenticated session credential.
 Registration verifies the local process binding before it grants a Team slot identity.
-Generic registration can create an unbound session. It grants no Team slot authority.
-
-An installation can explicitly set `MAIL_CAPABILITY_TOKENS_REQUIRED=false` before starting the backend.
-The opt-out allows unauthenticated reads and legacy registration.
-Member writes require a Mail session. Director writes require the Director key when configured.
-It permits generic Mail reads, install information reads and content hooks.
-It preserves legacy registration and session liveness behavior.
-It also disables pane and offline session checks for existing capability credentials.
-Closed sessions remain refused.
-Invalid supplied credentials still fail.
-Member metadata changes and external actor creation require the configured Director key in every mode.
-Agent Mail shows a warning when the opt-out is active.
-Remove the explicit opt-out or set `MAIL_CAPABILITY_TOKENS_REQUIRED=true` to restore strict authentication.
+Only an agent that belongs to a team can register for Agent Mail. The registration names its team, and the controller checks the agent's `tmux` pane (`409 bind_unverifiable` or `bind_pending`). See [Security model](/guide/security#authentication-regimes).
 No database deletion or schema reset is required.
 
-Strict mode protects install information when a Director key is configured.
-Member metadata changes and Mail install writes require the configured Director key in every mode.
-With no configured key, local Director actions and UI Mail reads work as before.
-The UI recommends setting a Director key.
-`GET /api/v1/agent-mail/authentication-status` is public by design.
-It returns exactly `{ "director_key_configured": <bool> }`.
-This response contains no credential, Mail, path or launch data.
-The UI reads it before protected reads and after a 401 response.
-Agent tools still require Mail session credentials. Actor reads still require actor credentials.
 Content hooks require a member capability credential before they return Mail context.
 A hook without a valid credential returns only `Check your Albiex Synth City inbox.`
 This fixed reminder contains no message, member or launch data.
 Native hooks can use this reminder with the authenticated MCP inbox tools.
 Session-end, input-wait and post-tool-use hooks remain available because they return no Mail data.
-The explicit opt-out also leaves install information readable without a Director key.
 
 ## What It Is For
 
@@ -69,7 +50,7 @@ See [Work](/features/work) and [Teams](/features/agent-teams). Existing install,
 
 Claude Code gets both MCP tools and command hooks:
 
-- The MCP server exposes 56 `synth_city_*` tools covering core messaging (`synth_city_whoami`, `synth_city_list_team`, `synth_city_check_inbox`, `synth_city_send_message`, `synth_city_reply`, `synth_city_ack_message`, `synth_city_request_context`, `synth_city_create_handoff`) as well as plan approvals, continuations, scope amendments, exact-head reviews, effort limits, issue difficulty, team launch planning, bridge image attachments, backlog coordination, and campaign design reviews. See the [Agent Mail API](/api/agent-mail).
+- The MCP server exposes 58 `synth_city_*` tools covering core messaging (`synth_city_whoami`, `synth_city_list_team`, `synth_city_check_inbox`, `synth_city_send_message`, `synth_city_reply`, `synth_city_ack_message`, `synth_city_request_context`, `synth_city_create_handoff`) as well as plan approvals, continuations, scope amendments, exact-head reviews, effort limits, issue difficulty, team launch planning, bridge image attachments, backlog coordination, campaign design reviews, and a managed Supervisor's messages to its owner's chat and its claim of the owner's "yes" (`synth_city_reply_to_owner`, `synth_city_claim_confirmation`). See the [Agent Mail API](/api/agent-mail).
 - Session and prompt hooks inject state-based mailbox context into the agent conversation.
 - Hook failures are soft, so a Synth City outage should not break an agent session.
 - In team sessions a `PreToolUse` hook also guards edits while unread stop or hold Mail waits (see below).
@@ -121,11 +102,11 @@ Synth City uses one visible wake path:
 
 Wake participation is controlled per session. Manually registered sessions start opted out, so they are not woken unless an operator explicitly enables participation. The operator-only Agent Mail API requires a reason for each change and accepts only the wake-enabled flag and reason; it cannot change member, team, or slot assignment. Enabling is accepted only when a fresh authenticated MCP session is bound to exactly one matching observed pane. Participation changes appear in the operator-only wake audit, which records the reason and result without storing credentials or message content.
 
-Non-tmux sessions can still receive and send Agent Mail through MCP, but Synth City cannot wake their visible terminal session. Messages for those sessions remain delivered and unread until the agent calls `synth_city_check_inbox` or reaches a provider hook boundary. Agents should call `synth_city_check_inbox` before major work and after finishing a task.
+When Synth City cannot wake a session, its messages remain delivered and unread until the agent calls `synth_city_check_inbox` or reaches a provider hook boundary. Agents should call `synth_city_check_inbox` before major work and after finishing a task.
 
 ## External Local Callers
 
-Local tools such as OpenClaw can use the external Agent Mail API to authenticate as a named local actor, discover participants, send direct messages, request context, create handoffs, and poll request status. Manage existing external actor tokens in the UI at **Agent Mail → External actors** (`/agent-mail/external-actors`, Director key required) to list, rotate, revoke, or restore actors.
+Local tools such as OpenClaw can use the external Agent Mail API to authenticate as a named local actor, discover participants, send direct messages, request context, create handoffs, and poll request status. Manage existing external actor tokens in the UI at **Agent Mail → External actors** (`/agent-mail/external-actors`, admin only) to list, rotate, revoke, or restore actors.
 
 See [External Agent Orchestration](./external-agent-orchestration.md) for token setup, endpoint examples, delivery result semantics, and Agent Teams launch integration.
 
@@ -134,7 +115,7 @@ See [External Agent Orchestration](./external-agent-orchestration.md) for token 
 1. Open **Harnesses** (`/harnesses`) in Synth City and select each harness you plan to use.
 2. Select **Set up** to install Agent Mail for Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI 2+, Muse Code, or Antigravity CLI (note: Antigravity team launch remains blocked after setup). For Pi and isolated `oh-my-pi`, check that the harness page reports extension readiness — Synth City loads their extension automatically at launch.
 3. Restart or resume the affected agent sessions so their MCP configuration is loaded.
-4. Have each agent call `synth_city_whoami` once from its repository.
+4. Launch the agents from their team, and have each one call `synth_city_whoami` once.
 5. Ask agents to call `synth_city_check_inbox` before starting major work and after finishing a task.
 
 Without this setup, the **Harnesses** page still shows install status, but agents cannot exchange Agent Mail messages.
@@ -142,9 +123,10 @@ Without this setup, the **Harnesses** page still shows install status, but agent
 ## Current Limits
 
 - Visibility is machine-global. Every local participant is visible to every other participant.
-- Sessions without Agent Team slot context use one repo-level participant. Agent Team slots can create multiple distinct participants in the same repo, such as planner/reviewer and implementer.
+- Only an agent in a team slot can register. A `tmux` agent that you start by hand can appear as one repo-level participant, but it cannot use Agent Mail. Agent Team slots can create multiple distinct participants in the same repo, such as planner/reviewer and implementer.
 - External Agent Mail calls use local actor bearer tokens. Token creation is loopback-only and follows Synth City's local trust model.
 - External callers should only use the API from the same trusted machine until a broader Synth City auth model exists.
+- The [chat between an owner and a Supervisor](/features/supervisor-chat) is not Agent Mail. Its messages are not in Agent Mail, and a Supervisor's charter tells it not to copy them there.
 - Agent Mail is coordination state, not source control. Handoffs should still reference files, branches, issues, or commits when durable provenance matters.
 
 ## When a running agent's Mail tool list is out of date
@@ -177,7 +159,7 @@ A member keeps its old list until it is restarted. Dynamic `tools/list_changed` 
 
 ## Install Details
 
-Open **Harnesses → `<harness>`** in Synth City (Director key required when configured) and expand **Technical details** for manual fallback snippets:
+Open **Harnesses → `<harness>`** in Synth City (as an admin) and expand **Technical details** for manual fallback snippets:
 
 - **Claude Code:** adds user-scope command hooks (including the unread stop/hold edit guard) and a user-scope MCP server.
 - **Codex CLI:** runs the Codex CLI MCP installer and writes Agent Mail lifecycle hooks.
@@ -197,9 +179,9 @@ It also compares an optional estimate (`estimate_active_minutes`, in minutes) wi
 
 An approved plan's `estimate_active_minutes` becomes the item's effort limit, rounded up from its upper bound. When the Leader approves an initial plan without an estimate, the item's base effort limit inherits the repository scope's `max_item_effort_minutes` ceiling in effect at that decision (only older pre-existing items without a recorded limit have no limit). An upper bound above `max_item_effort_minutes` is refused at approval with `effort_estimate_exceeds_ceiling`, before anything is written.
 
-The limit is an advisory ledger, not a stop. It counts the item's working time while it is dispatched and acknowledged, and stops counting while an owner observation is waiting or paused. When the counted time reaches the limit, the Leader and the owner each receive one message, and each receives another after every extension. Nothing is stopped or expired. The owner's own report of active effort is separate from the ledger.
+The limit is an advisory ledger, not a stop. It counts the item's working time while it is dispatched and acknowledged, and stops counting while an owner observation is waiting or paused. It also leaves out the time in a recorded decision wait of the item (an approval or amendment request, an extension or ceiling wait, the owner's own Mail request or input prompt) while the owner is observed not working; unknown activity still counts, so the minutes used and left that views show are approximate. When the counted time reaches the limit, the Leader and the owner each receive one message, and each receives another after every extension. Nothing is stopped or expired. The owner's own report of active effort is separate from the ledger.
 
-The Leader may extend the limit with `synth_city_extend_effort_limit` while the item is `dispatched` or `verifying`. Each step states the extension total the Leader saw, a reason and evidence; a total that has changed is refused with `effort_extension_total_changed`. An extension is also refused while the owner has not acknowledged the approval, while observation is paused, or when the owner shows no recent activity. The scope's `effort_extension_cap_minutes` and `effort_extension_cap_percent` bound one step. The defaults are 30 minutes and 25 percent, and the smaller bound applies. The limit plus all extensions stays within `max_item_effort_minutes`. A step beyond that room is refused with `extension_exceeds_ceiling`, and the Supervisor is told once for the attempt. The per-step cap always comes from the original limit, so repeated steps do not grow it.
+The Leader may extend the limit with `synth_city_extend_effort_limit` while the item is `dispatched` or `verifying`. Each step states the extension total the Leader saw, a reason and evidence; a total that has changed is refused with `effort_extension_total_changed`. An extension is also refused while the owner has not acknowledged the approval, while observation is paused, or when the owner shows no recent activity. The scope's `effort_extension_cap_minutes` and `effort_extension_cap_percent` bound one step. The defaults are 30 minutes and 25 percent, and the smaller bound applies. The limit plus all extensions stays within `max_item_effort_minutes`. An extension means that many more working minutes from now: time already booked past the limit is added to the step (a started minute counts), and the whole must fit under the ceiling. A step beyond that room is refused with `extension_exceeds_ceiling`, and the Supervisor is told once for the attempt. The per-step cap always comes from the original limit, so repeated steps do not grow it.
 
 ## Amend an approved work item scope and end a submitted revision
 

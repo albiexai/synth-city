@@ -1,10 +1,10 @@
 # Supervisor guide
 
-This guide tells a Supervisor how to run a Synth City campaign. The Supervisor can be a person or an agent. Use it with the [Supervised Factory Playbook](/guide/supervised-factory-playbook), which describes the whole process. This guide covers the daily work: the check-in, the merge audit, splitting an issue, upgrades and recovery. You can run a check-in and a merge audit from this guide alone.
+This guide tells a [Supervisor](/guide/glossary) how to run a Synth City campaign. The Supervisor can be a person or an agent. In this guide, "Supervisor" means an external or a managed Supervisor. Use it with the [Supervised Factory Playbook](/guide/supervised-factory-playbook), which describes the whole process. This guide covers the daily work: the check-in, the merge audit, splitting an issue, upgrades and recovery. You can run a check-in and a merge audit from this guide alone.
 
 The supported scripts are in `scripts/supervisor/` in the Synth City source checkout. They use existing product routes and the GitHub CLI. They add no product route.
 
-The [managed Supervisor runner](https://github.com/albiexai/synth-city/blob/master/docs/deploy/managed-supervisor-runner.md) is separate infrastructure. It is not enabled for live launches and provides no recovery authority.
+The [Supervisor report runner (not enabled)](https://github.com/albiexai/synth-city/blob/master/docs/deploy/managed-supervisor-runner.md) is separate infrastructure. It is not a managed Supervisor, and it provides no recovery authority.
 
 ## What a Supervisor decides
 
@@ -16,6 +16,72 @@ The [managed Supervisor runner](https://github.com/albiexai/synth-city/blob/mast
 | Acceptance of an exact head | An independent verifier |
 
 A Supervisor works within its recorded delegation. If an action is not delegated, ask the Director first.
+
+## The charter of a Supervisor that the factory starts
+
+The factory gives each Supervisor that it starts a charter: how it talks to its owner by chat, which actions need the owner's confirmation, and what its permission mode cannot do. The charter is an option of the launch command, so other processes on the factory's computer can read it. It holds no secret. An external Supervisor does not get it.
+
+Chat needs both the tools and the charter. The session answer of the API has `chat_ready`, which is true when the session was started with the current chat rules.
+
+| Start | Tools | Charter and chat |
+|---|---|---|
+| Fresh start | The current tools | The current charter. The Supervisor can have chat. |
+| Resume of a conversation | The current tools | The conversation keeps the charter that it was started with, in Claude Code and in Codex. So a conversation from before v4.7 has no charter and gets no chat. |
+| A Supervisor that keeps running through an upgrade | The tools from its start | The charter from its start. |
+
+So after an upgrade, start a Supervisor fresh when it needs new tools and chat. Until then the Supervisor page and the chat say so. A conversation from before v4.7 that you open again inside the harness may not know the chat rules.
+
+The owner's side is described in [Chat with your Supervisor](/features/supervisor-chat) and [Connect Slack](/guide/connect-slack).
+
+**Files in the chat.** The owner can send PDF and text files. Send only files whose origin you know: the factory does not check a file for harmful content. For a Supervisor on Codex, we recommend the package `poppler-utils` on the factory's computer. Its `pdftotext` reads the text of a PDF. It is not required.
+
+### Reserved actions
+
+Before one of these actions, the Supervisor sends its owner a `confirmation_request`, waits for the "yes", and claims it with `synth_city_claim_confirmation`. The "yes" counts once, for that action on that target. Until the owner writes, the Supervisor sends nothing else to the chat: any other message from it cancels the request.
+
+1. Publish, tag or delete a release, or announce one.
+2. Merge into the default branch, or change its protection. Merges that the team's policy makes in a release branch are not reserved.
+3. Merge by the recovery path on a team that merges by hand. The factory refuses this to a Supervisor; the owner does it.
+4. Change the roster, a model, a budget or an effort limit, a merge policy or a campaign's scope.
+5. Start, finish or cancel a campaign.
+6. Upgrade, restart, back up or restore the factory, or change its settings.
+7. Create, change or show a credential, a user, a Director or a link.
+8. Close an issue or a pull request as not wanted, delete a branch with unmerged work, or rewrite shared history.
+9. Send anything to people outside the factory, in the owner's or the project's name.
+10. Spend money.
+
+Items 4 to 7 are for a Director or an admin. A "yes" does not let a Supervisor use their routes: it does the part that it may do, or hands the step to its owner. A confirmation never replaces a check of the factory. The list is a rule for the Supervisor, not a barrier: the factory cannot stop it from using GitHub directly.
+
+## Permission limits
+
+You choose the permission mode when you start a Supervisor. An admin lists the allowed modes in [`SUPERVISOR_PERMISSION_MODES`](/reference/environment-variables); the first one is the default. The default list is `unattended,ask`.
+
+| | Work without asking, Claude Code | Work without asking, Codex CLI | Ask in the terminal | Full access |
+|---|---|---|---|---|
+| Mail and chat | yes | yes | yes, may ask | yes |
+| GitHub through `gh` | issues, pull requests, runs, releases; not `gh api` | yes | asks | yes |
+| Commit, tag, push | yes | no commit, no `git add` and no new branch; hands code to a builder | asks | yes |
+| The factory's script | yes | yes | asks | yes |
+| Files | edits its checkout; reads what the agents' user can read | the same | reads without a question (Claude Code: in its checkout); asks before an edit | everything the agents' user can |
+| Network | only through allowed commands | open | asks | open |
+| Other commands | read-only commands (`whoami`, for example) run; the rest is refused, without a question | run inside Codex's sandbox | read-only commands run; asks before the rest | yes |
+| Your own settings, plugins, skills, other MCP servers | not loaded; the organisation's managed settings still are | loaded; your command rules (`.rules`) and MCP servers can go beyond the sandbox | loaded | loaded |
+| Is it a security barrier? | **no**: an allowed `git` or `gh` command can start other programs | for shell commands, with the exceptions above | no, you decide each time | no |
+| For more | choose "Ask in the terminal" | choose "Ask in the terminal" | an admin lists `full_access` | — |
+
+In **Ask in the terminal**, the factory starts the harness so that it asks you, also when the harness or a settings file would choose another mode. What your own settings already allow still runs without a question. Codex CLI starts with a sandbox that can only read. It asks you, and not its automatic reviewer, before each edit, each `git` command that writes, and each command that needs the network.
+
+The factory sets the sandbox of Codex CLI in **Ask in the terminal** and in **Work without asking**. In both, your command rules (`.rules`) and the managed requirements of your organisation still apply. A named permission profile of your own does not apply, and neither do the files that it denies: Codex can read them without a question.
+
+In this mode, chat messages wait while the Supervisor is at a prompt, so you must open the terminal to answer.
+
+With **Claude Code** in **Work without asking**, a sign-in or model provider that is set up only in your own `settings.json` does not work. Set it in the factory's platform options, or use **Ask in the terminal**.
+
+With **Codex CLI** in **Work without asking**:
+
+- Codex can also write in the temporary folders (`/tmp`, `$TMPDIR`). It refuses `git commit`, `git add` and `git switch -c`, because the repository's `.git` folder is read-only there.
+- The launch is refused when your Codex settings, or the repository's, change the factory's Mail server.
+- Codex must trust the Supervisor's checkout. A factory with the [trust helper](/reference/environment-variables) does this itself. Without it, the first launch is refused with `The factory could not confirm its Mail server in Codex`. Start the Supervisor once in **Ask in the terminal**, accept the trust question in its terminal, stop it, and start it again.
 
 ## Safety rules
 
@@ -32,7 +98,7 @@ Follow these rules in every step of this guide.
 
 | Secret | How a script reads it |
 |---|---|
-| Operator token | From the environment variable `SYNTH_CITY_OPERATOR_TOKEN`, or from a hidden prompt when you give `--prompt-operator-token`. A terminal that cannot hide the input is an error. |
+| Operator token (the emergency key) | Only from a hidden prompt, when a person gives `--prompt-operator-token`. A terminal that cannot hide the input is an error. A Supervisor never uses this token, and no script sends `SYNTH_CITY_OPERATOR_TOKEN` from the environment. |
 | Supervisor token | From a file that you name with `--supervisor-token-file`. The file must be a regular file, owned by you, with mode 600. A link is refused. |
 | GitHub access | From the `gh` CLI login of the user who runs the script. The scripts never read or print it. |
 
@@ -43,17 +109,21 @@ A script sends the operator token only in the header `x-synth-city-operator-toke
 Run a check-in every 15 to 30 minutes during a campaign.
 
 ```sh
-export SYNTH_CITY_OPERATOR_TOKEN=...   # from your own secret store; do not type it in a shared shell
+# An external Supervisor
 python3 -B scripts/supervisor/checkin.py --preset PRESET_ID \
   --supervisor-token-file /path/to/supervisor-token
+# A managed Supervisor, in its own pane
+python3 -B scripts/supervisor/checkin.py --preset PRESET_ID --base-url http://127.0.0.1:PORT
 ```
+
+The script uses the authority that the Supervisor already has, on its own team. A managed Supervisor needs no token: its pane holds the session id `SYNTH_CITY_SUPERVISOR_SESSION_ID`, and the controller checks the pane itself. Give the base URL with the address `127.0.0.1`: the controller refuses `localhost` from a pane. When you also give a token file, the script uses only the file.
 
 | Option | Meaning |
 |---|---|
 | `--preset` | The team preset id. Required. |
 | `--base-url` | The product address. The default is `http://127.0.0.1:8000`. |
-| `--supervisor-token-file` | The token file for the supervisor inbox. Without it the inbox step is skipped. |
-| `--prompt-operator-token` | Ask for the operator token with hidden input. |
+| `--supervisor-token-file` | The token file of an external Supervisor, for the summary and the inbox. Without it, and outside a managed Supervisor's pane, the inbox step is skipped. |
+| `--prompt-operator-token` | For a person: ask for the operator token with hidden input. Every step but the inbox then uses it. |
 | `--since-id` | Show inbox messages above this id. Start at 0. Use the id from the last run only when that run printed `highest inbox id:` (see [Keep the inbox cursor](#keep-the-inbox-cursor)). |
 | `--idle-minutes` | Report a member that is idle longer than this. The default is 20. |
 
@@ -61,7 +131,18 @@ The script sends only GET requests and writes no file. The product's activity an
 
 ### The steps
 
-Each step prints one line that starts with `ok`, `attention` or `error`. One failed step does not stop the others. An answer that lacks a field that the step needs is an `error`, never an `ok`.
+Each step prints one line that starts with `ok`, `attention`, `error` or `not available`. One failed step does not stop the others. An answer that lacks a field that the step needs is an `error`, never an `ok`.
+
+A Supervisor cannot read every step:
+
+| Step | External Supervisor | Managed Supervisor |
+|---|---|---|
+| `health` | Only whether the controller is running (`GET /health`) | The same |
+| `summary`, `inbox` | Yes | Yes |
+| `activity` | `not available` | Yes |
+| `overview` | `not available`; the summary lists what needs attention in the team | The same |
+
+`not available: STEP` is not an error and does not change the exit code. Without any authority the `summary` step is an error, so a check-in that saw nothing never passes. Another team's summary is an error too.
 
 | Step | Route | Attention means |
 |---|---|---|
@@ -185,9 +266,9 @@ The plan file is JSON of up to 65536 bytes.
 | `original` | The issue number to split. It must be open. |
 | `milestone` | The milestone for the parts. Optional when the original has one. |
 | `parts` | One to ten objects with `title`, `body`, `lane` (a label) and `priority` (1 to 999). |
-| `end_stopped` | Optional: `preset`, `item`, `generation` (64 hex characters or null) and `revision`. They fill in the printed command. |
+| `end_stopped` | Optional: `preset`, `item`, `generation` (64 hex characters or null) and `revision`. They fill in the printed request. |
 
-With `--execute` the helper files each part that is not yet filed, with a hidden marker so that a second run never files it twice. It removes the ready label from the original and comments the list of parts. It never closes the original and never ends its work item. It prints the `end-stopped` command to run later. The exit code is `0` for success, `1` when the scan of existing issues was incomplete, and `2` for an error.
+With `--execute` the helper files each part that is not yet filed, with a hidden marker so that a second run never files it twice. It removes the ready label from the original and comments the list of parts. It never closes the original and never ends its work item. It prints the `end-stopped` request to send later, without a credential. A managed Supervisor sends it from its pane with `python -m mcp_shim.supervisor_api` (in `backend/`). Otherwise an admin sends it. The exit code is `0` for success, `1` when the scan of existing issues was incomplete, and `2` for an error.
 
 Follow these rules for splits:
 
@@ -208,12 +289,14 @@ To roll back, use the operation record and the matching code, UI and database ba
 
 ## Recovery operations
 
-These routes need the operator token in the header `x-synth-city-operator-token`. Read the answer of each call before you go on.
+These routes need a signed-in person, or the emergency key in the header `x-synth-city-operator-token`. A Supervisor never uses the key. An external Supervisor asks a person to make the call. A managed Supervisor can send `end-stopped` from its pane, when its owner is an admin and it acts for the team. Read the answer of each call before you go on.
 
-- **Merge an accepted delivery on an escalated item** (for example when a code PR was accepted on its exact head and passes every merge gate, but its attempt escalated after budget exhaustion): `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/merge-accepted-delivery` with `{"expected_head_sha": "<40-char-lowercase-hex-sha>"}`. Synth City re-checks autonomy, `auto` merge policy, HOLD markers, daily merge cap, active Leader approval, exact-head verifier acceptance, review hold absence, and green required checks before merging through GitHub rather than hand-merging.
-- **Finalize a merged item** that did not settle: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/finalize-merged`. Send `{"dry_run": true}` first. A real call sends the returned `expected_context_sha256`, an `operation_id` and a `reason` of up to 240 characters.
-- **End a stopped item**: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/end-stopped`. Send `operation_id`, `expected_dispatch_generation` (64 hex characters, or null), `expected_scope_revision` (the item's `active_scope_revision`), `reason`, and an outcome. Use `deferred` with `target_milestone`, or `superseded` with `superseding_pr_number`. The PR must differ from the item's own PR.
-- **Free a stale workspace**: `POST /api/v1/agent-teams/github-scopes/SCOPE/workspaces/WORKSPACE/force-release`. The call measures the dirty paths and the unpushed commits and releases the lease in one step, so the answer comes too late to save work. Before the call, inspect the exact lease and its workspace for dirty paths and unpushed commits, with the authorized identity. Preserve unpublished work, or record an explicit decision to discard it. Use the call only when the owner has stopped. Then send `force: true`, the lease's `expected_leased_at` and a `reason`, and read `unpushed_commits` and `discarded_paths` in the answer to confirm what was lost.
+- **Merge an accepted delivery on an escalated item** (for example when a code PR was accepted on its exact head and passes every merge gate, but its attempt escalated after budget exhaustion). It needs an admin: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/merge-accepted-delivery` with `{"expected_head_sha": "<40-char-lowercase-hex-sha>"}`. Synth City re-checks autonomy, `auto` merge policy, HOLD markers, daily merge cap, active Leader approval, exact-head verifier acceptance, review hold absence, and green required checks before merging through GitHub rather than hand-merging.
+- **Finalize a merged item** that did not settle. It needs an admin: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/finalize-merged`. Send `{"dry_run": true}` first. A real call sends the returned `expected_context_sha256`, an `operation_id` and a `reason` of up to 240 characters.
+- **End a stopped item**. It needs a Director of the team, or an admin: `POST /api/v1/agent-teams/presets/PRESET/work-items/ITEM/end-stopped`. Send `operation_id`, `expected_dispatch_generation` (64 hex characters, or null), `expected_scope_revision` (the item's `active_scope_revision`), `reason`, and an outcome. Use `deferred` with `target_milestone`, or `superseded` with `superseding_pr_number`. The PR must differ from the item's own PR.
+- **Free a stale workspace**. It needs a Director of the team: `POST /api/v1/agent-teams/github-scopes/SCOPE/workspaces/WORKSPACE/force-release`. The call measures the dirty paths and the unpushed commits and releases the lease in one step, so the answer comes too late to save work. Before the call, inspect the exact lease and its workspace for dirty paths and unpushed commits, with the authorized identity. Preserve unpublished work, or record an explicit decision to discard it. Use the call only when the owner has stopped. Then send `force: true`, the lease's `expected_leased_at` and a `reason`, and read `unpushed_commits` and `discarded_paths` in the answer to confirm what was lost.
+
+If the factory answers `The old Supervisor may still run`, see [Recover a stale Supervisor process](/guide/troubleshooting#stale-supervisor-process).
 
 ## Gaps found in the product
 

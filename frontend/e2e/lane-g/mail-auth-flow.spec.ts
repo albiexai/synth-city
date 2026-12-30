@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { expect, test } from '../support/guard'
-import { enterDirectorKey, DIRECTOR_KEY } from '../support/director-key'
+import { submitKeyOnSignIn, DIRECTOR_KEY } from '../support/director-key'
 
 const OWNER = { 'X-Synth-City-Session-Token': 'e2e-seed-idle-agent' }
 const LEADER = { 'X-Synth-City-Session-Token': 'e2e-mail-leader' }
@@ -66,34 +66,60 @@ test('@active Mail reads and actor creation require the correct credential', asy
   expect((await me.json()).actor_key).toBe('e2e-mail-auth-flow')
 })
 
-test('@active Agent Mail waits for the shared Director key, and asks only when the person chooses', async ({ page }) => {
-  const reads: string[] = []
-  page.on('request', request => {
-    if (/\/api\/v1\/agent-mail\/(team|messages)/.test(request.url())) reads.push(request.url())
-  })
-  await page.goto('/agent-mail')
-  await expect(page.getByText('Enter the Director key to see Agent Mail')).toBeVisible()
-  await expect(page.getByRole('dialog', { name: /Director key/i })).toBeHidden()
-  expect(reads).toEqual([])
-  await enterDirectorKey(page)
-  await expect(page.getByRole('tab', { name: 'Team', exact: true })).toBeVisible()
-  await expect.poll(() => reads.length).toBeGreaterThan(0)
-})
+test.describe('a person with the emergency key', () => {
+  test.use({ person: 'nobody' })
 
-test('@active Agent Mail key dialog stays closed while the status is delayed, and opens only through the helper', async ({ page }) => {
-  const dialog = page.getByRole('dialog', { name: /Director key/i })
-  await page.route('**/api/v1/agent-mail/authentication-status', async route => {
-    await new Promise<void>(resolve => { setTimeout(resolve, 2000) })
-    await route.continue()
-  })
-  await page.goto('/agent-mail')
-  await expect(dialog).toBeHidden()
-  await expect(page.getByText('Enter the Director key to see Agent Mail')).toBeVisible()
-  await expect(dialog).toBeHidden()
-  await enterDirectorKey(page)
-  await expect(page.getByRole('tab', { name: 'Team', exact: true })).toBeVisible()
-})
+  test('@active signs in on the sign-in page, reads Agent Mail and writes with the key', async ({ page, request }) => {
+    const displayName = 'Emergency key journey actor'
+    const seeded = await request.post('/api/v1/external/agent-mail/actors', {
+      headers: { 'X-Synth-City-Operator-Token': DIRECTOR_KEY },
+      data: { actor_key: `e2e-key-write-${Date.now()}`, display_name: displayName },
+    })
+    expect(seeded.ok()).toBe(true)
+    const reads: string[] = []
+    page.on('request', request => {
+      if (/\/api\/v1\/agent-mail\/(team|messages)/.test(request.url())) reads.push(request.url())
+    })
+    await page.goto('/sign-in?returnTo=%2Fagent-mail')
+    await expect(page.getByRole('heading', { name: 'Sign in to Albiex Synth City' })).toBeVisible()
+    expect(reads).toEqual([])
+    await submitKeyOnSignIn(page)
+    await expect(page.getByRole('tab', { name: 'Team', exact: true })).toBeVisible()
+    await expect.poll(() => reads.length).toBeGreaterThan(0)
 
+    // Let the first reads finish before the page is left.
+    await page.waitForLoadState('networkidle')
+    await page.goto('/agent-mail/external-actors')
+    const row = page.getByRole('listitem').filter({ has: page.getByRole('heading', { name: displayName }) }).last()
+    await row.getByRole('button', { name: `Revoke ${displayName}` }).click()
+    const revoked = page.waitForResponse(response =>
+      response.request().method() !== 'GET' && /\/external\/agent-mail\/actors\/\d+/.test(response.url()))
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Revoke', exact: true }).click()
+    const answer = await revoked
+    expect(answer.ok()).toBe(true)
+    expect(answer.request().headers()['x-synth-city-operator-token']).toBe(DIRECTOR_KEY)
+    expect(answer.request().headers()['x-synth-city-user-session']).toBeUndefined()
+    await expect(row.getByText('Revoked', { exact: true })).toBeVisible()
+    await page.waitForLoadState('networkidle')
+  })
+
+  test('@active the sign-in page asks for the key only when the person chooses, also while the status is delayed', async ({ page }) => {
+    const dialog = page.getByRole('dialog', { name: /Director key/i })
+    await page.route('**/api/v1/auth/status', async route => {
+      await new Promise<void>(resolve => { setTimeout(resolve, 2000) })
+      await route.continue()
+    })
+    await page.goto('/sign-in?returnTo=%2Fagent-mail')
+    const choose = page.getByRole('button', { name: 'Use the emergency key' })
+    await expect(choose).toBeDisabled()
+    await expect(dialog).toBeHidden()
+    await expect(choose).toBeEnabled()
+    await expect(dialog).toBeHidden()
+    await submitKeyOnSignIn(page)
+    await expect(page.getByRole('tab', { name: 'Team', exact: true })).toBeVisible()
+    await page.waitForLoadState('networkidle')
+  })
+})
 
 test('@active native content hooks keep a fixed reminder without Mail credentials', async ({ request, baseURL }) => {
   for (const [path, event] of [['session-start', 'SessionStart'], ['user-prompt-submit', 'UserPromptSubmit']]) {
@@ -110,7 +136,10 @@ test('@active native content hooks keep a fixed reminder without Mail credential
     headers: OWNER, data: { session_id: 'e2e-native-hook', cwd: '/synthetic', team_slot_id: 1 },
   })
   expect(context.status()).toBe(200)
-  expect((await context.json()).hookSpecificOutput.additionalContext).toContain('F2 Frontend')
+  // With sign-in required, a hook trusts only the calling process in a pane: a token alone gets the fixed reminder.
+  expect(await context.json()).toEqual({ hookSpecificOutput: {
+    hookEventName: 'SessionStart', additionalContext: 'Check your Albiex Synth City inbox.',
+  } })
   for (const path of ['session-end', 'post-tool-use']) {
     const response = await request.post(`/api/v1/agent-mail/hooks/${path}`, { data: {} })
     expect(response.status()).toBe(200)

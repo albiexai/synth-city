@@ -540,13 +540,20 @@ async def test_a_measure_without_its_coverage_marker_is_unknown(maker, teams):
 
 
 @pytest.mark.invariant
-async def test_the_poll_resolves_the_backfill_through_the_campaign_refresh(maker, teams):
-    from app.services.agent_team_campaign_service import AgentTeamCampaignService
+async def test_poll_still_resolves_the_campaign_of_an_upgraded_team(maker, teams):
+    from app.services.github_watcher_service import GithubWatcherService
 
     await _upgrade(maker)
+    client = _client()
+
+    async def none(*_args):
+        return []
+
+    client.list_ready_issues = client.list_repo_labels = none
+    client.get_open_issues_by_number = client.get_issues_by_number = none
     async with maker() as db:
         scope = await db.scalar(select(TeamGithubScope).where(TeamGithubScope.preset_id == teams["M"]))
-        await AgentTeamCampaignService().refresh_scope(db, scope, _client())
+        await GithubWatcherService().poll_scope(db, scope, client)
     assert (await _open(maker, teams["M"])).selector == "milestone:v4.4"
 
 
@@ -600,16 +607,13 @@ async def test_resolution_never_expires_the_callers_scopes(tmp_path, monkeypatch
 
 
 async def _case_resolution_never_expires_the_callers_scopes(maker, teams, client):
-    """The test-instance poller refreshes every scope it loaded, in one session."""
-    from app.services.agent_team_campaign_service import AgentTeamCampaignService
-
+    """A poller resolves for every scope it loaded, in one session."""
     await _upgrade(maker)
-    service = AgentTeamCampaignService()
     async with maker() as db:
         scopes = (await db.scalars(select(TeamGithubScope).order_by(TeamGithubScope.id))).all()
         seen = []
         for scope in scopes:
-            await service.refresh_scope(db, scope, client)
+            await upgrade.resolve_upgrade_campaign(db, scope, client)
             seen.append(scope.id)  # a rollback in the caller's session would expire it (MissingGreenlet)
     assert len(seen) == len(scopes) == 4
 

@@ -1,5 +1,6 @@
 """Self-test for the session-end stray-child check."""
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,11 +27,10 @@ if os.fork() == 0:
 """
 
 
-def write_proc(root, pid, *, ppid, start, token=None):
+def write_proc(root, pid, *, ppid, start, token=None, environ=b"PATH=/bin\0"):
     entry = root / str(pid)
-    entry.mkdir(parents=True)
+    entry.mkdir(parents=True, exist_ok=True)
     (entry / "stat").write_text(f"{pid} (proc) S {ppid} " + " ".join(["0"] * 17) + f" {start}\n")
-    environ = b"PATH=/bin\0"
     if token is not None:
         environ += f"{stray_children.TOKEN_ENV}={token}".encode() + b"\0"
     (entry / "environ").write_bytes(environ)
@@ -114,6 +114,86 @@ def test_adopt_refuses_a_child_started_without_the_token(tmp_path):
     owned = stray_children.Owned(FAKE_TOKEN, proc=tmp_path, kill=Recorder())
     with pytest.raises(RuntimeError):
         owned.adopt(430)
+
+
+class FakeTime:
+    """A clock that moves only in sleep(). `then` runs at the second sleep, so after two reads."""
+
+    def __init__(self, then=lambda: None):
+        self.now = 0.0
+        self.sleeps = 0
+        self.then = then
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        self.sleeps += 1
+        assert self.sleeps < 10_000, "adopt() never gives up"
+        if self.sleeps == 2:
+            self.then()
+
+
+def adopt_with_clock(monkeypatch, root, pid, clock):
+    """Returns whether the child was adopted, and the signals that a reap then sends."""
+    kill = Recorder()
+    owned = stray_children.Owned(FAKE_TOKEN, proc=root, kill=kill)
+    with monkeypatch.context() as patch:
+        patch.setattr(stray_children, "time", clock)
+        try:
+            adopted = owned.adopt(pid) == pid
+        except RuntimeError:
+            adopted = False
+    owned.reap(timeout=0.01)
+    return adopted, kill.calls
+
+
+def test_adopt_waits_for_an_environment_that_is_still_empty(monkeypatch, tmp_path):
+    write_proc(tmp_path, 440, ppid=1, start=9600, environ=b"")
+    clock = FakeTime(lambda: write_proc(tmp_path, 440, ppid=1, start=9600, token=FAKE_TOKEN))
+    adopted, signals = adopt_with_clock(monkeypatch, tmp_path, 440, clock)
+    assert adopted and clock.sleeps == 2
+    assert signals[0] == (440, signal.SIGTERM)
+
+
+def test_adopt_refuses_an_environment_that_stays_empty(monkeypatch, tmp_path):
+    write_proc(tmp_path, 441, ppid=1, start=9601, environ=b"")
+    clock = FakeTime()
+    assert adopt_with_clock(monkeypatch, tmp_path, 441, clock) == (False, [])
+    assert 1 <= clock.now < 1.1
+
+
+@pytest.mark.parametrize("change", [
+    dict(start=9602, token="0" * 32), dict(start=9602), dict(start=9999, token=FAKE_TOKEN),
+    dict(start=9999, environ=b""), "unreadable", "gone",
+], ids=["wrong token", "no token", "another process with the token", "another process, still empty", "unreadable",
+        "gone"])
+@pytest.mark.parametrize("late", [False, True], ids=["at the first read", "after two reads"])
+def test_adopt_refuses_at_once_what_is_not_an_empty_environment_of_the_child(monkeypatch, tmp_path, change, late):
+    def happens():
+        if change == "gone":
+            shutil.rmtree(tmp_path / "442")
+        elif change == "unreadable":
+            (tmp_path / "442" / "environ").unlink()
+        else:
+            write_proc(tmp_path, 442, ppid=1, **change)
+
+    write_proc(tmp_path, 442, ppid=1, start=9602, environ=b"")
+    clock = FakeTime(happens)
+    if not late:  # between the first look at the identity and the read of the environment
+        real = stray_children.start_identity
+        looks = []
+
+        def start_identity(pid, proc):
+            identity = real(pid, proc)
+            looks.append(identity)
+            if len(looks) == 1:
+                happens()
+            return identity
+        monkeypatch.setattr(stray_children, "start_identity", start_identity)
+    assert adopt_with_clock(monkeypatch, tmp_path, 442, clock) == (False, [])
+    assert clock.sleeps == (2 if late else 0)
 
 
 def test_close_run_reports_a_fake_leak_without_signalling_it(tmp_path):

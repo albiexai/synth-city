@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -116,7 +117,7 @@ func TestSupervisorKeepsTheUsersRefusals(t *testing.T) {
 }
 
 func TestSupervisorSessionsCarryTheCallersRole(t *testing.T) {
-	const list = `[{"id":7,"preset_id":3,"state":"running","provider":"claude-code","model":"m\u001b[1","my_role":"type"},{"id":8,"preset_id":3,"state":"running","provider":"codex-cli","model":null,"my_role":"watch"}]`
+	const list = `[{"id":7,"preset_id":3,"state":"running","provider":"claude-code","model":"m\u001b[1","my_role":"type","permission_mode":"ask","can_restart":true},{"id":8,"preset_id":3,"state":"running","provider":"codex-cli","model":null,"my_role":"watch"}]`
 	const detail = `{"id":7,"preset_id":3,"state":"running","provider":"claude-code","model":"m","my_role":"type","waiting_input":{"reason":"approval","since":"2026-12-16T09:30:00"}}`
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.Header.Get("X-Synth-City-User-Session") != "fake-session" {
@@ -133,7 +134,8 @@ func TestSupervisorSessionsCarryTheCallersRole(t *testing.T) {
 	})
 	signedIn(t, c)
 	rows, err := c.SupervisorSessions(t.Context())
-	if err != nil || len(rows) != 2 || rows[0].Role != "type" || rows[1].Role != "watch" || rows[0].PresetID != 3 || strings.ContainsRune(rows[0].Model, 0x1b) || rows[1].WaitingReason != "" {
+	if err != nil || len(rows) != 2 || rows[0].Role != "type" || rows[1].Role != "watch" || rows[0].PresetID != 3 || strings.ContainsRune(rows[0].Model, 0x1b) || rows[1].WaitingReason != "" ||
+		rows[0].PermissionMode != "ask" || !rows[0].CanRestart || rows[1].PermissionMode != "" || rows[1].CanRestart {
 		t.Fatalf("list: %+v %v", rows, err)
 	}
 	one, err := c.SupervisorSession(t.Context(), 7)
@@ -197,23 +199,33 @@ func TestSupervisorLifecycleCallsEachRouteOnceWithItsBody(t *testing.T) {
 			t.Errorf("credentials on %s: %v", r.URL.Path, r.Header)
 		}
 		calls = append(calls, r.Method+" "+r.URL.Path+" "+string(body))
+		if strings.HasSuffix(r.URL.Path, "/stop") {
+			io.WriteString(w, `{"id":12,"state":"stopping"}`)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		io.WriteString(w, `{"id":12,"state":"running"}`)
 	})
 	signedIn(t, c)
-	id, err := c.LaunchSupervisor(t.Context(), SupervisorLaunch{PresetID: 3, ScopeID: 5, Provider: "codex-cli", Model: "m1", ConfirmExternalStopped: true})
+	id, err := c.LaunchSupervisor(t.Context(), SupervisorLaunch{PresetID: 3, ScopeID: 5, Provider: "codex-cli", Model: "m1", PermissionMode: "ask", ConfirmExternalStopped: true})
 	if err != nil || id != 12 {
 		t.Fatalf("launch: %d %v", id, err)
 	}
-	if err := c.StopSupervisor(t.Context(), 12); err != nil {
+	// The answer's state says whether the Supervisor has stopped.
+	if state, err := c.StopSupervisor(t.Context(), 12); err != nil || state != "stopping" {
+		t.Fatalf("stop: %q %v", state, err)
+	}
+	// Without a mode the body has no permission_mode key, so the factory default applies.
+	if _, err := c.LaunchSupervisor(t.Context(), SupervisorLaunch{PresetID: 3, ScopeID: 5, Provider: "claude-code"}); err != nil {
 		t.Fatal(err)
 	}
 	if id, err = c.RestartSupervisor(t.Context(), 12, "resume"); err != nil || id != 12 {
 		t.Fatalf("restart: %d %v", id, err)
 	}
 	want := []string{
-		`POST /api/v1/supervisor-sessions {"preset_id":3,"scope_id":5,"provider":"codex-cli","model":"m1","confirm_external_stopped":true}`,
+		`POST /api/v1/supervisor-sessions {"preset_id":3,"scope_id":5,"provider":"codex-cli","model":"m1","permission_mode":"ask","confirm_external_stopped":true}`,
 		`POST /api/v1/supervisor-sessions/12/stop {}`,
+		`POST /api/v1/supervisor-sessions {"preset_id":3,"scope_id":5,"provider":"claude-code","confirm_external_stopped":false}`,
 		`POST /api/v1/supervisor-sessions/12/restart {"mode":"resume"}`,
 	}
 	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
@@ -221,15 +233,26 @@ func TestSupervisorLifecycleCallsEachRouteOnceWithItsBody(t *testing.T) {
 	}
 	for _, bad := range []func() error{
 		func() error { _, err := c.LaunchSupervisor(t.Context(), SupervisorLaunch{PresetID: 3}); return err },
-		func() error { return c.StopSupervisor(t.Context(), 0) },
+		func() error { _, err := c.StopSupervisor(t.Context(), 0); return err },
 		func() error { _, err := c.RestartSupervisor(t.Context(), 12, "now"); return err },
 	} {
 		if bad() == nil {
 			t.Error("an invalid request was sent")
 		}
 	}
-	if len(calls) != 3 {
+	if len(calls) != 4 {
 		t.Errorf("an invalid request reached the controller: %d calls", len(calls))
+	}
+}
+
+// An accepted stop with an answer that cannot be read is no error and claims no state.
+func TestSupervisorStopWithoutAReadableState(t *testing.T) {
+	for _, body := range []string{"", "[]", `{"id":4}`, `{"id":4,"state":5}`} {
+		c := serve(t, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, body) })
+		signedIn(t, c)
+		if state, err := c.StopSupervisor(t.Context(), 4); err != nil || state != "" {
+			t.Errorf("%q: %q %v", body, state, err)
+		}
 	}
 }
 
@@ -239,13 +262,13 @@ func TestSupervisorRefusalsKeepOnlyTheirCode(t *testing.T) {
 			t.Errorf("%s has no text", code)
 		}
 	}
-	for _, code := range []string{"external_supervisor_recent", "supervisor_resume_unverified", "supervisor_stop_pending", "supervisor_session_active"} {
+	for _, code := range []string{"external_supervisor_recent", "supervisor_resume_unverified", "supervisor_stop_pending", "supervisor_session_active", "supervisor_permission_mode_not_allowed", "supervisor_end_unproven", "supervisor_restart_unbound"} {
 		c2 := serve(t, func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusConflict)
 			io.WriteString(w, `{"detail":"`+code+`"}`)
 		})
 		signedIn(t, c2)
-		err := c2.StopSupervisor(t.Context(), 4)
+		_, err := c2.StopSupervisor(t.Context(), 4)
 		text, ok := SupervisorRefusalText(err)
 		if !ok || text != supervisorRefusals[code] {
 			t.Errorf("%s: %q %v", code, text, err)
@@ -257,7 +280,7 @@ func TestSupervisorRefusalsKeepOnlyTheirCode(t *testing.T) {
 		io.WriteString(w, `{"detail":"secret internal text"}`)
 	})
 	signedIn(t, c3)
-	err := c3.StopSupervisor(t.Context(), 4)
+	_, err := c3.StopSupervisor(t.Context(), 4)
 	var he *HTTPError
 	if _, ok := SupervisorRefusalText(err); ok || !errors.As(err, &he) || he.Code != "" || strings.Contains(err.Error(), "secret") {
 		t.Errorf("unknown code: %v", err)
@@ -293,12 +316,12 @@ func TestSupervisorChoicesComeFromTheTeamAndTheHarness(t *testing.T) {
 		t.Fatalf("options of a controller without team models: %+v %v", o, err)
 	}
 	// A controller that gives the team's models: they replace the examples, and the default is resolved.
-	team = `{"default_model":"gpt-6.1-terra","default_effort":"high","team_models":[` +
+	team = `{"default_model":"gpt-6.1-terra","default_effort":"high","permission_modes":["ask","","full_access"],"team_models":[` +
 		`{"model":"gpt-6.1-terra","slot_names":["CL1","CB2"],"selectable":true},` +
 		`{"model":"other-platform","slot_names":["CV1"],"selectable":false}]}`
 	o, err = c.SupervisorLaunchOptions(t.Context(), 3, "claude-code")
 	if err != nil || len(o.Models) != 1 || o.Models[0] != (SupervisorChoice{Value: "gpt-6.1-terra", Label: "gpt-6.1-terra (CL1, CB2)"}) ||
-		o.DefaultModel != "gpt-6.1-terra" || o.DefaultEffort != "high" || len(o.Efforts) != 1 {
+		o.DefaultModel != "gpt-6.1-terra" || o.DefaultEffort != "high" || len(o.Efforts) != 1 || !slices.Equal(o.Modes, []string{"ask", "full_access"}) {
 		t.Fatalf("options with team models: %+v %v", o, err)
 	}
 	// A reply with defaults but without team_models is not the team's models: the examples stay.

@@ -44,6 +44,7 @@ def _assert_guard_refuses(tmp_path, source):
     "subprocess.run(['tmux', '-V'], check=False)",
     "subprocess.run([str(sentinel / 'tmux'), '-V'], check=False)",
     "subprocess.run([str(sentinel / 'agent-tmux'), '-V'], check=False)",
+    "subprocess.run([str(sentinel / 'tmux'), '-f', '/dev/null', '-L', 'fixture-other', '-D'], check=False)",
     "subprocess.run(['sh', '-c', 'tmux -V || true'], check=True)",
     "subprocess.run(['/bin/sh', '-c', 'tmux -V'], env={'PATH': str(sentinel)}, check=False)",
     "subprocess.run(['/bin/sh', '-ec', shlex.quote(str(sentinel / 'tmux'))], check=False)",

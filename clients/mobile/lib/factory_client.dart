@@ -4,12 +4,17 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/widgets.dart'
+    show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 
 import 'controller_version.dart';
 
 part 'attention_models.dart';
 part 'campaign_models.dart';
 part 'retrospective_models.dart';
+part 'supervisor_control.dart';
+part 'supervisor_session.dart';
+part 'supervisor_terminal.dart';
 part 'team_models.dart';
 part 'terminal_watch.dart';
 part 'work_items.dart';
@@ -21,7 +26,7 @@ const _controlBodyTimeout = Duration(seconds: 2);
 
 /// An opaque phone session always travels with the origin that issued it.
 final class PhoneSession {
-  PhoneSession(Uri issuer, String token)
+  PhoneSession(Uri issuer, String token, {this.control})
     : origin = FactoryClient.parseOrigin(issuer.toString()),
       _token = token {
     if (!FactoryClient.allowsRead(origin) ||
@@ -35,6 +40,14 @@ final class PhoneSession {
   static final _invalid = RegExp(r'[^\x21-\x7e]');
   final Uri origin;
   final String _token;
+
+  /// The factory's answer for this session: may this phone control the user's
+  /// Supervisor. Null when the factory gives no answer (older than 4.7). It is
+  /// not stored: the app reads it again each time it takes a session.
+  final bool? control;
+
+  PhoneSession withControl(bool? control) =>
+      PhoneSession(origin, _token, control: control);
 
   String tokenFor(Uri target) {
     if (target.userInfo.isNotEmpty || target.origin != origin.origin) {
@@ -268,6 +281,8 @@ final class FactoryClient {
   // Each selection has its own source. A late refusal from a previous
   // selection must never revoke a replacement session at the same origin.
   void selectAccess(CredentialSource source, {void Function()? onUnauthorized}) {
+    // A Supervisor socket never outlives the access that opened it.
+    _endSupervisorWatches();
     _credentialSource = source;
     _onUnauthorized = onUnauthorized;
   }
@@ -276,6 +291,7 @@ final class FactoryClient {
   final DateTime Function() now;
   final _retryAt = <Uri, DateTime>{};
   final _watches = <_TerminalWatch>{};
+  final _supervisorWatches = <_SupervisorConnection>{};
   bool _closed = false;
 
   static PhoneSession? _noCredential(Uri _) => null;
@@ -369,6 +385,32 @@ final class FactoryClient {
 
   Future<List<TeamPreset>> teams(Uri origin) async =>
       TeamPreset._roster(await _getJson(origin, _teamsPath));
+
+  /// The teams that the signed-in user directs.
+  Future<Set<int>> directedTeams(Uri origin) async {
+    final me = await _getJson(origin, '/api/v1/auth/me');
+    return _expect<List<Object?>>(
+      me['directed_preset_ids'],
+    ).map(_positiveId).toSet();
+  }
+
+  Future<List<TeamRepository>> teamRepositories(Uri origin, int presetId) async =>
+      TeamRepository._list(
+        await _getJson(origin, '$_teamsPath/$presetId/github-scopes'),
+        presetId,
+      );
+
+  Future<SupervisorLaunchOptions> launchOptions(
+    Uri origin,
+    int presetId,
+    String provider,
+  ) async => SupervisorLaunchOptions._decode(
+    await _getJson(
+      origin,
+      '$_supervisorPath/launch-options',
+      query: {'preset_id': '$presetId', 'provider': provider},
+    ),
+  );
 
   Future<List<TeamMember>> teamMembers(Uri origin, int presetId) async {
     if (presetId <= 0) throw const FactoryReadException();
@@ -514,6 +556,105 @@ final class FactoryClient {
     required int slotId,
   }) => _TerminalWatch(this, origin, teamId, slotId).events.stream;
 
+  Future<List<SupervisorSession>> supervisorSessions(Uri origin) async {
+    final response = await _request(origin, _supervisorPath);
+    _refuseWithoutSignIn(response);
+    try {
+      return List.unmodifiable(
+        _expect<List<Object?>>(
+          _decodeBody(response),
+        ).map(SupervisorSession._decode),
+      );
+    } on FormatException {
+      throw const FactoryReadException();
+    }
+  }
+
+  Future<SupervisorSession> supervisorSession(Uri origin, int id) async {
+    if (id <= 0) throw const FactoryReadException();
+    final session = SupervisorSession._decode(
+      await _getJson(
+        origin,
+        '$_supervisorPath/$id',
+        notFound: const SupervisorSessionGone(),
+        check: _refuseWithoutSignIn,
+      ),
+    );
+    if (session.id != id) throw const FactoryReadException();
+    return session;
+  }
+
+  Future<TerminalTicket> supervisorTicket(
+    Uri origin,
+    int id, {
+    required SupervisorPurpose purpose,
+  }) async {
+    if (id <= 0) throw const FactoryReadException();
+    final grant = await _getJson(
+      origin,
+      '$_supervisorPath/$id/terminal-ticket',
+      query: {'purpose': purpose.name},
+      check: _refuseWithoutSignIn,
+    );
+    final token = grant['token'];
+    if (token is! String || !_grantToken.hasMatch(token)) {
+      throw const FactoryReadException();
+    }
+    return TerminalTicket._(token);
+  }
+
+  static void _refuseWithoutSignIn(FactoryResponse response) {
+    if (response.statusCode == HttpStatus.conflict &&
+        response.detailCode == 'supervisor_sessions_require_signin') {
+      throw const SupervisorNeedsSignIn();
+    }
+  }
+
+  /// The team's Supervisor session: the user's own running one, then a running
+  /// one that the user watches, then the user's own latest ended one.
+  Future<SupervisorSession?> teamSupervisor(Uri origin, int teamId) async {
+    // The controller lists the newest session first.
+    final team = (await supervisorSessions(
+      origin,
+    )).where((s) => s.presetId == teamId);
+    final running = team.where((s) => s.state == SupervisorState.running);
+    bool own(SupervisorSession s) => s.role == SupervisorRole.type;
+    final chosen =
+        running.where(own).firstOrNull ??
+        running.firstOrNull ??
+        team.where(own).firstOrNull;
+    return chosen == null ? null : supervisorSession(origin, chosen.id);
+  }
+
+  /// Watch a Supervisor. Cancel the subscription when the screen is left.
+  Stream<SupervisorTerminalEvent> watchSupervisor(
+    Uri origin,
+    int id, {
+    Duration silence = const Duration(seconds: 60),
+  }) => _SupervisorConnection(
+    this,
+    origin,
+    id,
+    SupervisorPurpose.watch,
+    silence,
+  ).events.stream;
+
+  /// Type to a Supervisor, on a new socket with its own one-use ticket. It
+  /// starts when its events have a listener. Cancel that to stop typing.
+  SupervisorTyping typeSupervisor(
+    Uri origin,
+    int id, {
+    Duration silence = const Duration(seconds: 60),
+  }) => SupervisorTyping._(
+    _SupervisorConnection(this, origin, id, SupervisorPurpose.type, silence),
+  );
+
+  void _endSupervisorWatches() {
+    for (final watch in _supervisorWatches.toList()) {
+      watch.stop();
+    }
+  }
+
   Future<_Envelope> _read(
     Uri origin,
     String path, {
@@ -559,8 +700,10 @@ final class FactoryClient {
     String path, {
     Map<String, String>? query,
     FactoryReadException? notFound,
+    void Function(FactoryResponse)? check,
   }) async {
     final response = await _request(origin, path, query: query);
+    check?.call(response);
     if (notFound != null && response.statusCode == HttpStatus.notFound) {
       throw notFound;
     }
@@ -597,7 +740,7 @@ final class FactoryClient {
 
   // Verify a candidate in isolation. It is not yet a credential for normal
   // reads and cannot survive process death before identity confirmation.
-  Future<({String? instanceId, String? name, ControllerVersion version})> authMe(
+  Future<({String? instanceId, String? name, ControllerVersion version, bool? supervisorControl})> authMe(
     PhoneSession candidate,
   ) async {
     final response = await _request(
@@ -606,8 +749,10 @@ final class FactoryClient {
     final identity = _decodeJson(response);
     final id = identity['instance_id'];
     final name = identity['factory_name'];
+    final control = identity['supervisor_control'];
     return (
       instanceId: parseInstanceId(id),
+      supervisorControl: control is bool ? control : null,
       version: ControllerVersion.read(identity['controller_version']),
       name: name is String && name.trim().isNotEmpty && name.length <= 128 &&
           !_nonDisplayText.hasMatch(name) ? name.trim() : null,
@@ -691,12 +836,15 @@ final class FactoryClient {
     }
   }
 
-  static _Json _decodeJson(FactoryResponse response) {
+  static _Json _decodeJson(FactoryResponse response) =>
+      _expect<_Json>(_decodeBody(response));
+
+  static Object? _decodeBody(FactoryResponse response) {
     if (response.statusCode != HttpStatus.ok ||
         response.body.length > _maxResponseBytes) {
       throw const FactoryReadException();
     }
-    return _expect<_Json>(jsonDecode(utf8.decode(response.body)));
+    return jsonDecode(utf8.decode(response.body));
   }
 
   void close() {
@@ -706,6 +854,7 @@ final class FactoryClient {
     for (final watch in _watches) {
       watch.stop();
     }
+    _endSupervisorWatches();
   }
 }
 
@@ -788,7 +937,11 @@ final class _IoTransport implements FactoryTransport {
       final response = await _send(client, uri, session, post).timeout(_readTimeout);
       final remaining = _readTimeout - elapsed.elapsed;
       final status = response.statusCode;
-      if (status == HttpStatus.ok) {
+      // A Supervisor change can answer 201. A refused Supervisor read or
+      // change names a reason.
+      final supervisor = uri.path.startsWith(_supervisorPath);
+      final change = post != null && supervisor;
+      if (status == HttpStatus.ok || (change && status == HttpStatus.created)) {
         final body = await _body(response, _maxResponseBytes).timeout(remaining);
         return FactoryResponse(status, body);
       }
@@ -800,6 +953,8 @@ final class _IoTransport implements FactoryTransport {
       final needsBody = status == HttpStatus.accepted ||
           status == HttpStatus.badRequest ||
           status == HttpStatus.forbidden ||
+          (supervisor && status == HttpStatus.conflict) ||
+          (change && status == HttpStatus.unprocessableEntity) ||
           (limited && post != null);
       if (needsBody && remaining > Duration.zero) {
         final budget = remaining < _controlBodyTimeout ? remaining : _controlBodyTimeout;
@@ -867,7 +1022,8 @@ final class _IoTransport implements FactoryTransport {
 
   @override
   void close() {
-    for (final client in _active) {
+    // A closed request removes itself from the set, so go through a copy.
+    for (final client in _active.toList()) {
       client.close(force: true);
     }
   }

@@ -1,7 +1,7 @@
 import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 import { harnesses } from '@/features/factory/filterHelpers'
 import { surfaceInfo, surfaceName } from '@/features/harnesses/surfaceCatalog'
-import { fixedChildren, navTable, type NavChild, type NavViewer } from './navTable'
+import { fixedChildren, navTable, pagesHeld, type NavChild, type NavViewer } from './navTable'
 
 const KEY = PRODUCT_STORAGE_KEYS.navRecent
 export const RECENT_LIMIT = 3
@@ -21,6 +21,7 @@ export function isLocalPath(value: unknown): value is string {
 
 /** The stored paths, newest first. A value that is not a list of local paths is discarded. */
 function read(): string[] {
+  if (pagesHeld()) return []
   try {
     const raw = window.localStorage.getItem(KEY)
     if (raw === null) return []
@@ -32,6 +33,7 @@ function read(): string[] {
 }
 
 function write(paths: string[]): void {
+  if (pagesHeld()) return
   try {
     window.localStorage.setItem(KEY, JSON.stringify(paths))
   } catch { /* Storage can be unavailable: the list then lasts for this page only. */ }
@@ -40,8 +42,18 @@ function write(paths: string[]): void {
 const listeners = new Set<() => void>()
 const notify = () => listeners.forEach((listener) => listener())
 
-/** Tells the subscribers that the stored list changed outside this module (sign-out clears it). */
-export function recentsCleared(): void { notify() }
+const replaced = new Set<() => void>()
+
+/** Tells the subscribers that the stored lists were dropped, held or released outside the sidebar. */
+export function recentsCleared(): void {
+  replaced.forEach((listener) => listener())
+  notify()
+}
+
+export function subscribeReplaced(listener: () => void): () => void {
+  replaced.add(listener)
+  return () => { replaced.delete(listener) }
+}
 
 export function subscribeRecent(listener: () => void): () => void {
   listeners.add(listener)

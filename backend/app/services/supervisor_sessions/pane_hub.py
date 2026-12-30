@@ -25,6 +25,7 @@ from app.services import factory_audit_service as audit
 from app.services.installation.layout import InstallationLayout, load_layout, supervisor_stream_directory_matches
 
 from . import writer
+from .chat_delivery import ChatDelivery, DeliveryProgress, DeliveryResult, stopped
 from .pane_input import InputItem
 from .pane_tmux import BoundPane, PaneInputRefused, PaneTmux, SupervisorTmux, send_input
 from .tmux import PaneProbe
@@ -36,6 +37,7 @@ PANE_GONE_CODE = 4404
 PANE_GONE_REASON = "supervisor_pane_gone"
 _REFUSAL = "S5_BOUND_PANE_REFUSED"
 _READ_BYTES = 64 * 1024
+_SIZE = "#{pane_width} #{pane_height}"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # session-<id>-<16 hex> from 4.6.1, and the 4.6.0 mkdtemp form (8 of [a-z0-9_]) that an upgrade can find (#2568).
 _SESSION_NAME = re.compile(r"session-[0-9]+-(?:[0-9a-f]{16}|[a-z0-9_]{8})")
@@ -43,6 +45,8 @@ _RENAME_NOREPLACE = 1
 logger = logging.getLogger(__name__)
 OUTPUT_UNAVAILABLE: dict[str, str | int] = {"type": "output_unavailable", "reason": "pipe_closed"}
 STREAM_REFUSED: dict[str, str | int] = {"type": "output_unavailable", "reason": "stream_folder_refused"}
+STREAM_FAILED: dict[str, str | int] = {"type": "output_unavailable", "reason": "stream_setup_failed"}
+OUTPUT_AVAILABLE: dict[str, str | int] = {"type": "output_available"}
 
 Frame = bytes | dict[str, str | int]
 
@@ -51,8 +55,16 @@ class PaneGone(OSError):
     """The recorded pane is unavailable or its identity changed."""
 
 
+class PaneUnanswered(PaneGone):
+    """tmux gave no answer. Callers that cannot wait treat it as a lost pane."""
+
+
 class PaneBusy(Exception):
     """The pane is in copy mode and can still be watched."""
+
+
+class StreamFolderRefused(OSError):
+    """The factory refused the stream folder. Any other OSError during stream setup has another cause (#2864)."""
 
 
 class Subscriber:
@@ -101,14 +113,14 @@ def _stream_owner(layout: InstallationLayout) -> tuple[int, int | None]:
     if layout.mode != "dedicated":
         return owner, None
     if not layout.shared_group:
-        raise OSError("Supervisor streams require the installation shared group")
+        raise OSError("Folders of the controller require the installation shared group")
     try:
         controller = pwd.getpwnam(layout.controller_user)
         group = grp.getgrnam(layout.shared_group).gr_gid
     except KeyError as exc:
-        raise OSError("Supervisor stream accounts are unavailable") from exc
+        raise OSError("The accounts of the installation are unavailable") from exc
     if controller.pw_uid != owner:
-        raise OSError("Supervisor stream owner must be the configured controller")
+        raise OSError("The owner of this folder must be the configured controller")
     return owner, group
 
 
@@ -126,7 +138,7 @@ def _rename_noreplace(source: str, target: str, directory: int) -> None:
     except FileNotFoundError:
         os.rename(source, target, src_dir_fd=directory, dst_dir_fd=directory)
         return
-    raise FileExistsError(errno.EEXIST, "Supervisor stream directory appeared during creation")
+    raise FileExistsError(errno.EEXIST, "Folder appeared during creation")
 
 
 def _create_stream_root(parent: int, name: str, owner: int, group: int | None) -> None:
@@ -144,7 +156,7 @@ def _create_stream_root(parent: int, name: str, owner: int, group: int | None) -
         except FileExistsError:
             continue
     else:
-        raise OSError("Supervisor stream directory could not be created")
+        raise OSError("Folder could not be created")
     created = None
     try:
         directory = os.open(temporary, _DIRECTORY_FLAGS, dir_fd=parent)
@@ -152,7 +164,7 @@ def _create_stream_root(parent: int, name: str, owner: int, group: int | None) -
             info = os.fstat(directory)
             # A setgid parent passes its setgid bit to the new folder; nothing else may differ from mkdir's 0700.
             if info.st_uid != owner or stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o700 or os.listdir(directory):
-                raise OSError("Supervisor stream directory changed during creation")
+                raise StreamFolderRefused("Folder changed during creation")
             created = (info.st_dev, info.st_ino)
             if group is not None:
                 os.fchown(directory, -1, group)
@@ -183,30 +195,49 @@ def _root_problem(info: os.stat_result, owner: int, group: int | None) -> str | 
     return None
 
 
+def _open_folder(parent: int, name: str, owner: int, group: int | None) -> int:
+    try:
+        return os.open(name, _DIRECTORY_FLAGS, dir_fd=parent)
+    except OSError as exc:
+        # An entry that fails the folder check is refused also when it cannot be opened: a file, a link, a closed
+        # folder of another account. A correct folder that cannot be opened now is a setup failure.
+        try:
+            problem = _root_problem(os.stat(name, dir_fd=parent, follow_symlinks=False), owner, group)
+        except OSError:
+            problem = None
+        if problem is None:
+            raise
+        raise StreamFolderRefused(exc.errno, exc.strerror) from exc
+
+
 def _open_stream_root(layout: InstallationLayout, *, create: bool) -> tuple[int, int | None]:
-    """Open the stream root once and check it on the fd (#2568).
+    return open_controller_folder(layout, layout.supervisor_stream_dir, create=create)
+
+
+def open_controller_folder(layout: InstallationLayout, path: Path, *, create: bool) -> tuple[int, int | None]:
+    """Open a folder that only the controller writes, once, and check it on the fd (#2568). Its group comes with it.
 
     In Dedicated mode the root sits in the group-writable work root, so the agent user can rename or replace it. An
     existing folder is used only when it already has the expected owner, group and mode, and is never changed, so a
-    swap can only deny live output. Every later controller operation goes through this fd.
+    swap can only deny live output or images. Every later controller operation goes through this fd.
     """
     owner, group = _stream_owner(layout)
-    path = layout.supervisor_stream_dir.absolute()
+    path = path.absolute()
     parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         try:
-            root = os.open(path.name, _DIRECTORY_FLAGS, dir_fd=parent)
+            root = _open_folder(parent, path.name, owner, group)
         except FileNotFoundError:
             if not create:
                 raise
             with suppress(FileExistsError):
                 # Someone else's folder appeared at the name: it gets the same checks as any existing folder.
                 _create_stream_root(parent, path.name, owner, group)
-            root = os.open(path.name, _DIRECTORY_FLAGS, dir_fd=parent)
+            root = _open_folder(parent, path.name, owner, group)
         try:
             problem = _root_problem(os.fstat(root), owner, group)
             if problem is not None:
-                raise OSError(f"Supervisor stream directory {problem}")
+                raise StreamFolderRefused(f"Folder {problem}")
         except BaseException:
             os.close(root)
             raise
@@ -245,7 +276,7 @@ def _open_fifo(name: str, directory: int, owner: int, flags: int = os.O_RDONLY) 
     try:
         info = os.fstat(fd)
         if not stat.S_ISFIFO(info.st_mode) or info.st_uid != owner:
-            raise OSError("Supervisor stream is not a controller-owned FIFO")
+            raise StreamFolderRefused("Supervisor stream is not a controller-owned FIFO")
     except BaseException:
         os.close(fd)
         raise
@@ -257,7 +288,7 @@ def _make_fifo(root: int, name: str, owner: int, group: int | None) -> tuple[int
     directory = os.open(name, _DIRECTORY_FLAGS, dir_fd=root)
     try:
         if os.fstat(directory).st_uid != owner:
-            raise OSError("Supervisor stream folder is not controller-owned")
+            raise StreamFolderRefused("Supervisor stream folder is not controller-owned")
         if group is not None:
             os.fchown(directory, -1, group)
             os.fchmod(directory, 0o2750)
@@ -269,7 +300,7 @@ def _make_fifo(root: int, name: str, owner: int, group: int | None) -> tuple[int
             keeper = _open_fifo("output", directory, owner, os.O_WRONLY)
             if not os.path.samestat(os.fstat(reader), os.fstat(keeper)):
                 os.close(keeper)
-                raise OSError("Supervisor stream FIFO changed while it was opened")
+                raise StreamFolderRefused("Supervisor stream FIFO changed while it was opened")
         except BaseException:
             os.close(reader)
             raise
@@ -303,7 +334,7 @@ class _Stream:
         try:
             # Only the controller writes here, so anything but session folders means this is not the stream folder.
             if any(not _SESSION_NAME.fullmatch(entry) for entry in os.listdir(root)):
-                raise OSError("Supervisor stream directory holds unexpected entries")
+                raise StreamFolderRefused("Supervisor stream directory holds unexpected entries")
             name = f"session-{session_id}-{secrets.token_hex(8)}"
             os.mkdir(name, 0o700, dir_fd=root)
             try:
@@ -327,6 +358,18 @@ class _Stream:
             _remove_session(self.root, self.name, os.geteuid())
         finally:
             os.close(self.root)
+
+
+@dataclass(frozen=True)
+class _Screen:
+    """What the pane shows and the size it was drawn for (#3385)."""
+    size: tuple[int, int]
+    content: bytes
+
+    def frames(self) -> tuple[Frame, Frame]:
+        """The size comes right before the screen: a viewer that keeps another size puts later output in the wrong row."""
+        cols, rows = self.size
+        return {"type": "size", "cols": cols, "rows": rows}, self.content
 
 
 @dataclass(frozen=True)
@@ -368,13 +411,24 @@ class _Pane:
                 "if-shell", "-F", "-t", pane.pane_id, condition, command, f"display-message -p {_REFUSAL}",
             )
         except (OSError, TimeoutError):
-            raise PaneGone(PANE_GONE_REASON) from None
+            raise PaneUnanswered(PANE_GONE_REASON) from None
         if code or output.strip() == _REFUSAL.encode():
             raise PaneGone(PANE_GONE_REASON)
         return output
 
     async def display(self, fmt: str) -> bytes:
         return await self.command(shlex.join(("display-message", "-p", "-t", self.bound.pane_id, fmt)))
+
+    async def numbers(self, fmt: str) -> list[int]:
+        """Read whole numbers from tmux. The last two are the size of the pane, which is never empty."""
+        answer = await self.display(f"{fmt} {_SIZE}".strip())
+        try:
+            values = [int(value) for value in answer.split()]
+        except ValueError:
+            raise PaneGone(PANE_GONE_REASON) from None
+        if len(values) != fmt.count("#{") + 2 or min(values[-2:]) < 1:
+            raise PaneGone(PANE_GONE_REASON)
+        return values
 
     async def copy_mode(self) -> bool:
         mode = (await self.display("#{pane_in_mode}")).strip()
@@ -391,16 +445,13 @@ class _Pane:
     async def stop_pipe(self) -> None:
         await self.command(shlex.join(("pipe-pane", "-t", self.bound.pane_id)))
 
-    async def snapshot(self) -> bytes:
-        position = await self.display("#{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag}")
-        try:
-            alternate, x, y, visible = map(int, position.split())
-        except ValueError:
-            raise PaneGone(PANE_GONE_REASON) from None
+    async def snapshot(self) -> _Screen:
+        alternate, x, y, visible, cols, rows = await self.numbers("#{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag}")
         screen = await self.command(shlex.join(("capture-pane", "-p", "-e", "-N", "-t", self.bound.pane_id)))
         start = b"\x1b[?1049h" if alternate else b""
         cursor = f"\x1b[{y + 1};{x + 1}H".encode() + (b"" if visible else b"\x1b[?25l")
-        return start + b"\x1b[0m\x1b[H\x1b[2J" + screen.rstrip(b"\n").replace(b"\n", b"\r\n") + b"\x1b[0m" + cursor
+        content = screen.rstrip(b"\n").replace(b"\n", b"\r\n")
+        return _Screen((cols, rows), start + b"\x1b[0m\x1b[H\x1b[2J" + content + b"\x1b[0m" + cursor)
 
 
 @dataclass(frozen=True)
@@ -432,8 +483,12 @@ class PaneHub:
         self._tasks: tuple[asyncio.Task, ...] = ()
         self._lock = asyncio.Lock()
         self._closed = False
+        # The last input from a terminal, on this hub's clock. Not the writer's heartbeat, which also runs without a keystroke.
+        self.last_input_at = clock()
         # The output_unavailable frame in force for this stream, if any (#2568).
         self._unavailable: Frame | None = None
+        # The pane size that every viewer has (#3385).
+        self._size: tuple[int, int] | None = None
 
     async def subscribe(self, conn_id: str) -> Subscriber:
         async with self._lock:
@@ -441,40 +496,69 @@ class PaneHub:
                 raise PaneGone(PANE_GONE_REASON)
             if conn_id in self._subscribers:
                 return self._subscribers[conn_id]
-            opened = False
+            # A new stream stays local until this viewer is attached to it. A failure leaves no half-open stream.
+            opened: _Stream | None = None
             try:
                 if self._stream is None:
                     try:
-                        stream = _Stream.open(self._layout, self._pane.bound.session_id)
-                    except OSError:
-                        # #2568: a refused stream folder denies live output only, never the attach or input.
-                        self._unavailable = STREAM_REFUSED
+                        opened = _Stream.open(self._layout, self._pane.bound.session_id)
+                    except OSError as exc:
+                        # #2568: a stream setup failure denies live output only, never the attach or input.
+                        self._unavailable = STREAM_REFUSED if isinstance(exc, StreamFolderRefused) else STREAM_FAILED
                     else:
-                        self._stream, self._unavailable, opened = stream, None, True
-                        await self._pane.replace_pipe(stream.path)
+                        await self._pane.replace_pipe(opened.path)
                 snapshot = await self._pane.snapshot()
             except PaneGone:
-                await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
+                try:
+                    await self._discard_stream(opened)
+                finally:
+                    # A failed stream cleanup must not leave the viewers or the writer attached to a lost pane.
+                    await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
                 raise
             except BaseException:
+                await self._discard_stream(opened)
                 if not self._subscribers:
                     await self._stop_stream()
                 raise
             subscriber = Subscriber(self._clock)
-            if not subscriber.offer(snapshot):
+            if not all(map(subscriber.offer, snapshot.frames())):
                 subscriber.close(1001, "snapshot_too_large")
+                await self._discard_stream(opened)
                 if not self._subscribers:
                     await self._stop_stream()
                 return subscriber
+            if opened is not None:
+                self._stream, self._unavailable = opened, None
+                # Earlier viewers missed output, so the current screen follows before any live bytes (#2588).
+                self._show(snapshot, self._subscribers, OUTPUT_AVAILABLE)
+            elif snapshot.size != self._size:
+                self._show(snapshot, self._subscribers)
+            self._size = snapshot.size
             self._subscribers[conn_id] = subscriber
             if self._unavailable is not None:
                 subscriber.offer(self._unavailable)
             if not self._tasks:
                 self._tasks = (asyncio.create_task(self._monitor()),)
-                opened = self._stream is not None
-            if opened:
-                self._tasks += (asyncio.create_task(self._pump(self._stream)),)
+            if opened is not None:
+                self._tasks += (asyncio.create_task(self._pump(opened)),)
             return subscriber
+
+    def _show(self, screen: _Screen, viewers: dict[str, Subscriber], *notices: Frame) -> None:
+        """Send the notices, the size and the screen to these viewers. They stay together in this order."""
+        frames = (*notices, *screen.frames())
+        for conn_id, viewer in tuple(viewers.items()):
+            if not all(map(viewer.offer, frames)):
+                viewer.discard()
+                if not all(map(viewer.offer, frames)):
+                    self._subscribers.pop(conn_id).close(1001, "snapshot_too_large")
+
+    async def _refresh(self, viewers: dict[str, Subscriber]) -> None:
+        """Send the current screen to these viewers, and to all of them when the pane has a new size."""
+        screen = await self._pane.snapshot()
+        self._show(screen, viewers if screen.size == self._size else self._subscribers)
+        self._size = screen.size
+        if not self._subscribers:
+            await self._stop_stream()
 
     async def unsubscribe(self, conn_id: str) -> None:
         async with self._lock:
@@ -491,23 +575,23 @@ class PaneHub:
         self._tasks = ()
         if stream is not None:
             asyncio.get_running_loop().remove_reader(stream.reader)
-            try:
-                with suppress(PaneGone):
-                    await self._pane.stop_pipe()
-            finally:
-                stream.close()
+            await self._discard_stream(stream)
+
+    async def _discard_stream(self, stream: _Stream | None) -> None:
+        if stream is None:
+            return
+        try:
+            with suppress(PaneGone):
+                await self._pane.stop_pipe()
+        finally:
+            stream.close()
 
     async def _distribute(self, frame: Frame) -> None:
-        slow = [(conn, sub) for conn, sub in self._subscribers.items() if not sub.offer(frame)]
+        slow = {conn: sub for conn, sub in self._subscribers.items() if not sub.offer(frame)}
         if slow:
-            for _, subscriber in slow:
+            for subscriber in slow.values():
                 subscriber.discard()
-            snapshot = await self._pane.snapshot()
-            for conn, subscriber in slow:
-                if not subscriber.offer(snapshot):
-                    self._subscribers.pop(conn).close(1001, "snapshot_too_large")
-            if not self._subscribers:
-                await self._stop_stream()
+            await self._refresh(slow)
 
     async def _pump(self, stream: _Stream) -> None:
         loop = asyncio.get_running_loop()
@@ -528,8 +612,10 @@ class PaneHub:
                     data = os.read(stream.reader, _READ_BYTES)
                     if not data:
                         raise PaneGone(PANE_GONE_REASON)
-                    await self._pane.display("#{pane_pid}")
+                    size = tuple(await self._pane.numbers(""))
                     await self._distribute(data)
+                    if size != self._size:
+                        await self._refresh(self._subscribers)
                 except BlockingIOError:
                     continue
                 except OSError:
@@ -548,11 +634,13 @@ class PaneHub:
                 await self._stop_stream()
                 return
             try:
-                pipe = (await self._pane.display("#{pane_pid} #{pane_pipe}")).split()[-1:]
+                pipe, *size = await self._pane.numbers("#{pane_pipe}")
                 # #2568: tmux closes the pipe when its process exits, for example when the agent cannot reach the FIFO.
-                if pipe == [b"0"] and self._stream is not None and self._unavailable is None:
+                if pipe == 0 and self._stream is not None and self._unavailable is None:
                     self._unavailable = OUTPUT_UNAVAILABLE
                     await self._distribute(OUTPUT_UNAVAILABLE)
+                if tuple(size) != self._size:
+                    await self._refresh(self._subscribers)
                 await self._distribute({"type": "ping"})
             except PaneGone:
                 await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
@@ -582,6 +670,8 @@ class PaneHub:
                         raise writer.WriterLost()
 
             await hold()
+            if reservation.holder_kind in ("terminal", "emergency"):
+                self.last_input_at = self._clock()
             try:
                 if await self._pane.copy_mode():
                     raise PaneBusy("pane_busy")
@@ -605,6 +695,32 @@ class PaneHub:
         if submit:
             items.append(("key", "Enter"))
         await self.write(reservation, items, authorize=authorize)
+
+    async def deliver_chat(
+        self, *, provider: str, holder_ref: str, reserve: Callable[[], Awaitable[str | None]],
+        recheck: Callable[[], Awaitable[str | None]], progress: DeliveryProgress,
+    ) -> DeliveryResult:
+        """Type one chat message and press Enter once, or say why not. See ``chat_delivery``.
+
+        ``reserve`` commits the message as in delivery and returns its text, or None. ``recheck`` gives a reason to stop.
+        """
+        async def hold() -> None:
+            """The owner's reservation is borrowed. A renewal would keep a dead terminal's reservation alive."""
+
+        async with self._lock:
+            if self._closed:
+                return stopped(progress, "pane_gone")
+            try:
+                return await ChatDelivery(
+                    pane=self._pane, tmux=_InputTransport(self._pane, hold), sessions=self._session_factory,
+                    clock=self._clock, last_input_at=self.last_input_at, provider=provider, holder_ref=holder_ref,
+                    reserve=reserve, recheck=recheck, progress=progress,
+                ).run()
+            except PaneUnanswered:
+                return stopped(progress, "tmux_unanswered")
+            except PaneGone:
+                await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
+                return stopped(progress, "pane_gone")
 
     async def _close_locked(self, code: int, reason: str, *, release_writer: bool) -> None:
         if self._closed:

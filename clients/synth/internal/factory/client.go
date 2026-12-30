@@ -106,6 +106,7 @@ type Work struct {
 	IssueNumber, PR                                                           int64 // PR is zero when the item has no valid pull request.
 	Title, Category, Team, Repository, Owner, Waiting, Actor, Status, Session string
 	RawCategory                                                               string // set only when the controller sent a category this client does not know; Category is then "unknown"
+	Reason                                                                    string // the controller's code for the wait
 }
 
 // Plain neutralizes control characters (including bidi controls) in a single
@@ -146,6 +147,11 @@ var messages = map[string]string{
 	"github_state_invalid":     "The sign-in code is not valid.",
 	"access_denied":            "Sign-in was denied on GitHub.",
 	"not_team_director":        "Read only: you do not direct this team.",
+
+	// Local sign-in's refusals.
+	"local_code_invalid":                  "The code is not valid. Run synth-city sign-in for a new code.",
+	"signin_not_configured":               "Local sign-in is off on this controller.",
+	"local_signin_requires_local_request": "Use localhost on the factory's computer.",
 }
 
 func (e *HTTPError) Error() string {

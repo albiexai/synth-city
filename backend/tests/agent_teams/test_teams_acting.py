@@ -19,7 +19,7 @@ from app.services import campaign_snapshot_service as snapshots
 from app.services import github_issue_difficulty_service as difficulty
 from app.services import github_leader_recovery_service as recovery
 from app.services import agent_team_supervisor_service, external_agent_mail_service, supervisor_ownership
-from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_mail_service import ActorCredential, agent_mail_service
 from tests.agent_teams.test_agent_team_supervisor import make_actor
 from tests.agent_teams.test_campaign_pace_summary import NOW, _payload, _submission
 from tests.agent_teams.test_campaign_pace_summary import db as db
@@ -33,7 +33,7 @@ from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import OPERATOR, seed_directed_team
 from tests.users.test_users_api import user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 
 EXTERNAL = "/api/v1/external/agent-mail"
 PRESETS = "/api/v1/agent-teams/presets"
@@ -163,14 +163,14 @@ async def test_unbound_owned_actor_send_fence(read_client, user_store, scoped_ac
         actor_id = await make_actor(db, actor_key)
     async with user_store.begin() as db:
         (await db.get(MailExternalActor, actor_id)).owner_user_id = scoped_actor.owner
-    signin_config.github_oauth_client_id = ""
     if remove_fence:
         monkeypatch.setattr(supervisor_ownership, "teams_acting", AsyncMock(return_value=None))
     response = await read_client.post(f"{EXTERNAL}/messages", headers={"Authorization": f"Bearer {actor_key}"}, json={
         "recipient_member_id": scoped_actor.directed.member, "body_markdown": "Unbound fixture message",
     })
-    if remove_fence and response.status_code != 200:
-        pytest.fail("The substituted policy did not admit the fixture send.")
+    # Without the fence, the browser fence still refuses the send. The probe sees the removal in the refusal code only.
+    if remove_fence and (response.status_code, response.json()["detail"]) != (403, "external_actor_send_forbidden"):
+        pytest.fail("The substituted policy did not reach the browser fence.")
     assert response.status_code == 403
     assert response.json()["detail"] == "supervisor_actor_not_bound"
 
@@ -201,10 +201,10 @@ async def test_owned_actor_writes_lock_before_checking_scope(user_store, scoped_
 @pytest.mark.parametrize("remove_recheck", [False, _removed_guard("checkin-scope-recheck", True)])
 async def test_checkin_rechecks_directorship_after_lock(user_store, scoped_actor, monkeypatch, remove_recheck):
     target = scoped_actor.directed
-    lock, allows = supervisor_ownership.lock_owned_actor, supervisor_ownership.owned_actor_allows_team
+    lock, allows = agent_mail_service.lock_actor_credential, supervisor_ownership.owned_actor_allows_team
     lost_directorship = False
 
-    async def lose_directorship_at_lock(db, actor_id):
+    async def lose_directorship_at_lock(db, actor_id, credential):
         nonlocal lost_directorship
         await db.commit()
         async with user_store.begin() as policy_db:
@@ -212,14 +212,14 @@ async def test_checkin_rechecks_directorship_after_lock(user_store, scoped_actor
                 TeamDirector.preset_id == target.preset, TeamDirector.user_id == scoped_actor.owner,
             ))
         lost_directorship = True
-        await lock(db, actor_id)
+        await lock(db, actor_id, credential)
 
     async def scope(db, actor_id, preset_id):
         if remove_recheck and lost_directorship:
             return True
         return await allows(db, actor_id, preset_id)
 
-    monkeypatch.setattr(supervisor_ownership, "lock_owned_actor", lose_directorship_at_lock)
+    monkeypatch.setattr(agent_mail_service, "lock_actor_credential", lose_directorship_at_lock)
     monkeypatch.setattr(supervisor_ownership, "owned_actor_allows_team", scope)
     async with user_store() as db:
         actor = await db.get(MailExternalActor, scoped_actor.id)
@@ -332,15 +332,15 @@ async def test_campaign_submission_checks_current_team_scope(db, team, directed,
     db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, payload=_payload(campaign),
                             calculation_version=snapshots.CALCULATION_VERSION, created_by="operator"))
     await db.commit()
-    campaign_id, actor_id = campaign.id, actor.id
+    campaign_id, caller = campaign.id, {"actor_id": actor.id, "credential": ActorCredential.of(actor)}
     await pace.ask_again(db, campaign_id, now=NOW)
     request_id = await db.scalar(select(CampaignPaceRequest.mail_root_id))
     steps = _observe_owned_actor_lock(db, remove_lock)
     if directed:
-        assert (await pace.submit(db, request_id, _submission(), actor_id=actor_id, now=NOW))["author_role"] == "supervisor"
+        assert (await pace.submit(db, request_id, _submission(), **caller, now=NOW))["author_role"] == "supervisor"
     else:
         with pytest.raises(pace.PaceError, match="campaign_summary_wrong_author"):
-            await pace.submit(db, request_id, _submission(), actor_id=actor_id, now=NOW)
+            await pace.submit(db, request_id, _submission(), **caller, now=NOW)
         assert (await db.get(MailMessage, request_id)).request_status == "pending"
     if remove_lock and "omitted" not in steps:
         pytest.fail("The fixture did not reach the campaign actor lock under test.")

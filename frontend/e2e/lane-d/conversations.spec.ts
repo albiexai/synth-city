@@ -8,11 +8,18 @@ import { inView, openAgentMail, scrollTop, showMailSetUp } from './mail-page'
 // visible without scrolling; the header counts link to the items they count;
 // Deck notices with the same subject and recipient collapse into one row.
 // Seed: 14 threads; the 4 "Release needed: issue #104" reminders collapse
-// into one row, so the list has 11 rows. L1, B1 and V1 wait on someone.
+// into one row, so the seed gives 11 rows. L1, B1 and V1 wait on someone.
 // Design reference: screen 14 (Agent Mail, Conversations).
 // @active since #529 merged into release/v3.1 (PR #680).
 
 test.use({ viewport: { width: 1440, height: 900 } })
+
+// The subjects of the 11 seeded rows (scripts/e2e/scenarios.py). Another journey on this instance can add a thread.
+const SEEDED_SUBJECTS = [
+  'Autonomous dispatch: issue #101', 'Progress check: issue #101', 'Plan for #102', 'Review PR #202',
+  'Handoff: #103 docs', 'Director note: keep #101 small', 'Release needed: issue #104',
+  'Pair on the CSV export', 'Docs for the export page', 'Journey for the export page', 'Export journeys pass',
+]
 
 // The fit journey shows Agent Mail as set up (showMailSetUp): the #552 rule
 // keeps the instance without Agent Mail setup, and the "Agent setup required"
@@ -24,7 +31,9 @@ test('@active at 1440 × 900 the Waiting on someone panel and 10 thread rows are
   const panel = page.getByRole('region', { name: /^Waiting on someone/ })
   await expect(panel).toBeVisible()
   const rows = page.getByTestId('conversation-row')
-  await expect(rows).toHaveCount(11)
+  for (const subject of SEEDED_SUBJECTS) {
+    await expect(rows.filter({ has: page.getByText(subject, { exact: true }) }), subject).toHaveCount(1)
+  }
   expect(await scrollTop(page)).toBe(0)
   expect(await inView(page, panel), 'the panel is in view').toBe(true)
   for (let index = 0; index < 10; index++) {

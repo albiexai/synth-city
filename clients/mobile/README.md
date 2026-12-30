@@ -1,6 +1,6 @@
 # Synth City mobile · Factory overview, work, teams and campaigns
 
-Android-first Flutter app for read-only factory work, teams, campaign progress and Supervisor status. Real factories require HTTPS and a read-only phone session on Synth City 4.6 or later. There is no operator key field or factory write action. iOS is not configured.
+Android-first Flutter app for factory work, teams, campaign progress and Supervisor status. Real factories require HTTPS and a phone session on Synth City 4.6 or later. A session is read-only unless you allow control at sign-in. There is no operator key field. iOS is not configured.
 
 The app follows the phone’s light/dark setting. Its Blue-Hour colours match the controller: orange for actions, teal for healthy or completed work, amber for attention, and a quiet surface for selection. Status text and check marks remain usable without colour. The launcher and splash use the repository’s Synth City mark; text uses system fonts.
 
@@ -18,8 +18,9 @@ The Google scanner may download on first use. You can type the address during th
 The app requests no camera permission. It accepts factory codes only through its scanner.
 
 Before confirmation, the app reads only the public sign-in status from the new address.
-It refuses an identity mismatch, a missing status endpoint or a factory with sign-in off.
+It refuses an identity mismatch, a missing status endpoint or a v4.6 factory with sign-in off.
 Only the debug loopback controller can use anonymous access.
+A v4.7 controller needs sign-in, so it gives no data to it.
 If phone sign-in is disabled, the app saves the address and shows **Sign-in from a phone is not enabled**.
 
 If a known factory reports a new address, the app saves a separate signed-out entry.
@@ -29,10 +30,22 @@ If that entry is the same factory, remove another entry first.
 
 ## Sign in
 
-1. Check the address again before you tap **Sign in**.
-2. Open `https://github.com/login/device`.
-3. Enter only the code on your phone.
-4. Return to Synth City to finish.
+1. Check the address again.
+2. Tap **Allow control** or **Read only**.
+3. Open `https://github.com/login/device`.
+4. Enter only the code on your phone.
+5. Return to Synth City to finish.
+
+**Allow control** lets the app type to your Supervisor, start it and stop it.
+Starting it can change which Supervisor a team has. Everything else stays read-only.
+
+Control needs Synth City 4.7 or later. An older factory gives a read-only session.
+A read-only session on a 4.7 factory shows **Sign in again to control it** on a team’s Supervisor card.
+A sign-in from before 4.7 stays read-only until you sign in again.
+The phone keeps the old session if you go back or the new sign-in fails.
+
+The app has no chat. To write to your Supervisor from the phone, use [Slack](../../docs/features/supervisor-chat.md).
+Chat does not start a stopped Supervisor. You can start it here.
 
 Polling pauses while GitHub is in front. If you close the app, start again.
 The app checks the factory identity before saving the session. If the identity differs, check the address with your administrator.
@@ -121,9 +134,9 @@ The default address is `http://127.0.0.1:18765`. The reverse mapping lets the ap
 
 Use **More options → Factories** from any tab. With two or more saved factories the app starts here; with one, it opens that factory directly. With none, enter an address (debug builds open the default loopback controller). Only debug loopback can be used anonymously. The list remembers up to eight addresses, most recent first. Tap a row to open its tabs.
 
-While visible, the list checks one factory at a time. It checks reachability first, then reads **Needs you** and **In review** from Overview only with that factory’s session. The list waits independently for each factory’s rate limit. A network failure is not a sign-out. A `401` clears only the affected session. The list saves identity, address, sign-in state and timestamps, not work counts.
+While visible, the list checks one factory at a time. It checks reachability first, then reads **Needs attention** and **In review** from Overview only with that factory’s session. The list waits independently for each factory’s rate limit. A network failure is not a sign-out. A `401` clears only the affected session. The list saves identity, address, sign-in state and timestamps, not work counts.
 
-Each factory has its own read-only session, encrypted using Android Keystore on an unlocked Android 9+ device. Factories and sessions are excluded from backup and transfer. **Remove** asks for confirmation. Removal and replacement of the oldest entry both try to sign out at that address before deleting the local session and entry. If the request fails, local removal still proceeds; the remote session may remain valid until revoked or expired. Switching factories discards the previous factory’s observations. Changing an address never transfers a session.
+Each factory has its own session, encrypted using Android Keystore on an unlocked Android 9+ device. Factories and sessions are excluded from backup and transfer. **Remove** asks for confirmation. Removal and replacement of the oldest entry both try to sign out at that address before deleting the local session and entry. If the request fails, local removal still proceeds; the remote session may remain valid until revoked or expired. Switching factories discards the previous factory’s observations. Changing an address never transfers a session.
 
 The bottom bar opens **Overview**, **Work**, **Teams** and **Campaigns**. Switching destinations keeps your place. Android Back returns from detail to its list, then from a root tab to Overview. Only the screen in front refreshes: on opening, then 30 seconds after its previous refresh completes. Pull down for an earlier read, or tap **Refresh** in the Overview toolbar. On narrower layouts, at larger text sizes, and on other tabs, use **More options → Refresh**. A menu, dialog, another screen, or putting the app in the background pauses automatic reads. Returning to a screen refreshes it once if due; missed intervals do not queue up.
 
@@ -132,8 +145,8 @@ When you sign in or restore a session, the app verifies the factory identity fro
 About and Overview use `controller_version` from that response.
 If the field is missing or invalid, About shows **Unknown** and Overview shows no version warning.
 
-The anonymous debug connection still reads the public version from `GET /health`.
-Factories with sign-in enabled omit the public version.
+The anonymous debug connection reads the public version from `GET /health`.
+A v4.7 factory gives no version there.
 
 The app's version check accepts its own minor release and the previous one within the same major version: for example, app 4.6 shows no version warning for controllers 4.5 and 4.6. Signing in with a phone session needs a 4.6 or later controller. Overview explains when to update the controller or the app. A version warning leaves readable data available. An unversioned development build cannot determine the supported range.
 
@@ -160,6 +173,10 @@ From **Teams → Team members**, tap a member marked **Watch terminal**. You can
 Watching is read-only. All 80 columns fit the phone’s width, even after rotation, and the 24-row grid keeps status bars in place. Scroll vertically for history. Increase the text size to zoom in and pan sideways, then choose **Fit terminal to width** to see every column again. These gestures never resize the agent’s terminal or send input. Leaving the view or backgrounding the app disconnects it; reconnect explicitly for a new grant. The app does not save terminal output or tickets. Android blocks screenshots and Recents previews from the first watch until this app activity is destroyed.
 
 Rotate a live terminal to landscape for full-screen output. Tap the terminal to show or hide its controls. Rotate back to portrait to restore the usual layout, or use Android Back to leave the viewer. If Android’s first full-screen prompt interrupts the stream, dismiss it and tap **Reconnect**.
+
+On your own Supervisor’s terminal, tap **Type**. This needs **Allow control** at sign-in. Use the keys, or write text and tap **Send text**. Send does not press **Enter**. If another writer takes the pane, or the connection stops, the app returns to watch and drops the unsent text. Leaving the app ends typing. The app does not save typed text, and it asks the keyboard not to learn it.
+
+With **Allow control**, the team page also offers **Stop Supervisor** and **Restart Supervisor** to its owner. Restart can resume the last conversation or start fresh. If no clear answer comes, the app does not send the request again. It reads the session list and shows what it finds.
 
 **Teams** shows each team’s description, autonomy, dispatch pause state and configured member count from the roster. Select a team to see its Supervisor. The app reads the selected team’s cached summary, never the protected Supervisor endpoint, and refresh does not force the controller to recompute it. Check-in and due times are relative; long-press for the absolute local time, also available to TalkBack. Status comes from the controller, not the phone’s clock. A missing observation is distinct from an explicitly unbound Supervisor. A failed refresh keeps the last observation with a retry banner; it does not mean the Supervisor missed a check-in.
 

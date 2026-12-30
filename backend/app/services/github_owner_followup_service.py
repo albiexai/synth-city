@@ -36,6 +36,7 @@ from app.services.github_coordination_service import (
 )
 from app.services.github_dispatch_service import github_dispatch_service as dispatch
 from app.utils import peer_process
+from app.utils.json_columns import same_value
 
 _SECRET = secrets.token_bytes(32)
 _TTL = 300
@@ -80,7 +81,7 @@ def _frozen(obj, fields):
 
 def _guard(model, obj, fields):
     return exists(select(model.id).where(model.id == obj.id,
-                                        *(getattr(model, key) == getattr(obj, key) for key in fields)))
+                                        *(same_value(getattr(model, key), getattr(obj, key)) for key in fields)))
 
 
 def _public(watch, item):
@@ -308,7 +309,7 @@ class GithubOwnerFollowupService:
             guards.append(guard & watch_guard & exists(select(GithubBacklogCoordination.scope_id).where(
                 GithubBacklogCoordination.scope_id == scope_id, GithubBacklogCoordination.enabled.is_(True),
                 GithubBacklogCoordination.policy_revision == context["policy_revision"],
-                GithubBacklogCoordination.issue_numbers == selected_issues)))
+                same_value(GithubBacklogCoordination.issue_numbers, selected_issues))))
             checked.append(value)
             if value["state"] == "capped":
                 value["notification_limit"] = (
@@ -584,7 +585,7 @@ class GithubOwnerFollowupService:
             GithubOwnerFollowup.work_item_id == watch.work_item_id,
             GithubOwnerFollowup.version == watch.version,
             GithubOwnerFollowup.sequence == watch.sequence,
-            GithubOwnerFollowup.context == context,
+            same_value(GithubOwnerFollowup.context, context),
         ).values(state="notified", outcome="coalesced" if coalesced else "notification_pending",
                  last_notified_at=now, notification_count=watch.notification_count + int(coalesced is None),
                  version=watch.version + 1).execution_options(synchronize_session=False))

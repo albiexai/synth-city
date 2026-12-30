@@ -20,7 +20,7 @@ func TestCampaignPanelScopeAndRefresh(t *testing.T) {
 		t.Fatal("wrong team scope or overlapping progress requests")
 	}
 	m.receiveCampaigns(msg, epoch)
-	m.key("end", epoch)
+	m.receiveCampaigns(m.key("right", epoch)().(campaignResult), epoch)
 	p := m.campaigns
 	// The panel polls while open, not on every workboard tick.
 	if p.due.Before(epoch.Add(30 * time.Second)) {

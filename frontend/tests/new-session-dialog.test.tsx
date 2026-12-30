@@ -8,6 +8,8 @@ import { clearOperatorToken, getOperatorToken, setOperatorToken } from '../src/f
 import { ApiHttpError } from '../src/lib/api'
 import { killSession, spawnSession } from '../src/features/cc-bridge/api'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 // The Radix select needs pointer events that jsdom lacks. A native select keeps the same values and options.
 vi.mock('../src/components/ui/select', () => ({
   Select: ({ value, onValueChange, children }: { value: string; onValueChange: (value: string) => void; children: React.ReactNode }) => (

@@ -4,11 +4,12 @@ import { ProviderProvider } from '../src/contexts/ProviderContext'
 import { HarnessesPage } from '../src/features/harnesses/HarnessesPage'
 import { updateNativeMetadata } from '../src/features/native-settings/surfaceRegistry'
 import { resetProviderOperations } from '../src/hooks/useProviders'
+import { withoutClaudeVersion } from '../src/features/harnesses/versionLine'
 import { fetchAgentTeamPresets } from '../src/features/agent-teams/api'
 import type { AgentProviderId, ProviderOperations } from '../src/types/providers'
 import fixture from './fixtures/provider-operations/v1/catalog.json'
 import { jsonResponse, operationsFixtureResponse, renderRoute, settle } from './helpers/factory'
-import { fixtureFetch } from './helpers/authStatus'
+import { fixtureFetch, asMember } from './helpers/authStatus'
 
 // #1069: the Harnesses UI shows the chosen user's Claude Code version, or the exact unknown message, whether or not
 // the controller has a claude of its own (installed describes the controller's binary).
@@ -27,7 +28,7 @@ const UNKNOWN = "version unknown (cannot read the agent user's install)"
 const catalogs = fixture.providers as unknown as Record<AgentProviderId, ProviderOperations>
 const ids = Object.keys(catalogs) as AgentProviderId[]
 
-type Claude = { installed: boolean; version?: string | null; version_user?: string | null; version_source?: string | null; version_unknown_reason?: string | null }
+type Claude = { installed: boolean; version?: string | null; version_user?: string | null; version_source?: string | null; version_unknown_reason?: string | null; binary_path?: string; version_path?: string | null; version_note?: string | null }
 
 function statusesWith(claude: Claude) {
   return ids.map(id => ({
@@ -57,6 +58,7 @@ const AGENT_KNOWN: Claude = { installed: true, version: '2.1.326', version_user:
 const AGENT_UNKNOWN: Claude = { installed: true, version: null, version_user: 'agentuser', version_source: null, version_unknown_reason: UNKNOWN }
 
 beforeEach(() => {
+  asMember()
   resetProviderOperations(); updateNativeMetadata([]); localStorage.clear()
   vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [] } as never)
 })
@@ -119,6 +121,21 @@ describe('the harness page shows the chosen user\'s Claude Code version', () => 
     await openPage(AGENT_UNKNOWN)
     expect(screen.getAllByText(UNKNOWN)).toHaveLength(1)
     expect(screen.getByText(`Selected user's Claude Code: ${UNKNOWN}`)).toBeInTheDocument()
+  })
+
+  it('names the launched path beside the scoped version, never beside the controller\'s path, and shows the note (#2705)', async () => {
+    const note = "The agent user's home has a different Claude Code: /home/agentuser/.local/bin/claude (version 2.1.353). A launch does not start it."
+    await openPage({ ...AGENT_KNOWN, version: '2.1.292', binary_path: '/controller/bin/claude', version_path: '/tools/claude', version_note: note })
+
+    expect(screen.getByText("Selected user's Claude Code: Version 2.1.292 (agentuser) · /tools/claude")).toBeInTheDocument()
+    expect(screen.getByText('Binary: installed · /controller/bin/claude')).toBeInTheDocument()
+    expect(screen.getByText(note)).toBeInTheDocument()
+  })
+
+  it('clears the launched path and the note of another scope (#2705)', () => {
+    const cleared = withoutClaudeVersion({ id: 'claude-code', version: '2.1.292', version_path: '/tools/claude', version_note: 'a note' })
+
+    expect([cleared.version, cleared.version_path, cleared.version_note]).toEqual([null, undefined, undefined])
   })
 
   it('keeps today\'s header for the controller\'s own scope', async () => {

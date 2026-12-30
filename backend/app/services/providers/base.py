@@ -29,6 +29,17 @@ def cli_search_path() -> str:
 
 
 @dataclass(frozen=True)
+class UnattendedLaunch:
+    """What a Supervisor gets that never asks for permission. Codex reads only the last two fields."""
+
+    allowed_tools: tuple[str, ...] = ()
+    mcp_config: str = ""  # JSON
+    settings: str = ""  # JSON
+    codex_mail: tuple[str, ...] = ()  # command-line options
+    codex_proof: tuple[str, ...] = ()  # goes before the command, checks its Mail server and becomes it
+
+
+@dataclass(frozen=True)
 class SpawnCommandOptions:
     """Provider-neutral launch options used by the tmux bridge."""
 
@@ -61,6 +72,9 @@ class SpawnCommandOptions:
     no_ask_user: bool = False
     omp_slot_id: int | None = None
     omp_plain_session_id: str | None = None
+    unattended: UnattendedLaunch | None = None  # only for a managed Supervisor, never for a team slot
+    ask_permissions: bool = False  # ask the person, whatever the harness does by default; only for a managed Supervisor
+    instructions: str | None = None  # the charter of a managed Supervisor, never for a team slot
 
 
 class ProviderLaunchError(ValueError):

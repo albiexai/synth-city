@@ -37,6 +37,12 @@ def result(ctx, subject=None, state="pass"):
                               severity="required", summary="checked", evidence={}, fix=None, checked_at=ctx.now)
 
 
+def test_registered_ids_match_the_expected_set():
+    ids = [row.id for row in checks.registered_checks()]
+    assert len(ids) == len(set(ids)) == len(checks.EXPECTED_CHECK_IDS) == 46
+    assert set(ids) == checks.EXPECTED_CHECK_IDS
+
+
 @pytest.mark.asyncio
 async def test_check_exception_is_unknown_without_message(context, caplog):
     async def fails(ctx):

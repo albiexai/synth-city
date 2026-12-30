@@ -1,4 +1,4 @@
-"""#2191: who may open a bridge terminal when sign-in is on, and which pane it opens.
+"""#2191: who may open a bridge terminal, and which pane it opens.
 
 Admins and the emergency key may watch any discovered agent session. A signed-in member may watch a pane
 with a live slot binding to a team they direct. Preview, ticket issuance, and attach enforce that rule.
@@ -15,11 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import AgentPaneBinding, AgentTeamSlot, TeamDirector
 from app.services.agent_bridge import discovery
-from app.services.bridge_terminal_tokens import TicketPrincipal
+from app.services.bridge_terminal_tokens import LOCAL_REQUEST_REQUIRED, TERMINAL_PROTOCOL_PREFIX, TicketPrincipal
 from app.services.principal import Principal
 from app.services.supervisor_sessions.tmux import SUPERVISOR_SESSION_PREFIX
 from app.services.user_bootstrap import bootstrap_user_id
-from app.services.user_sessions import signin_enabled
 from app.utils import peer_process
 
 
@@ -39,10 +38,9 @@ def _resolve_legacy_session(target: str) -> str | None:
 
 
 async def refuse_supervisor_pane(target: str) -> None:
-    if signin_enabled():
-        name = await asyncio.to_thread(_resolve_legacy_session, target)
-        if name is None or name.startswith(SUPERVISOR_SESSION_PREFIX):
-            raise HTTPException(403, detail={"code": _SUPERVISOR_FENCE, "message": "Use the Supervisor terminal"})
+    name = await asyncio.to_thread(_resolve_legacy_session, target)
+    if name is None or name.startswith(SUPERVISOR_SESSION_PREFIX):
+        raise HTTPException(403, detail={"code": _SUPERVISOR_FENCE, "message": "Use the Supervisor terminal"})
 
 
 async def allow_legacy_terminal(websocket: WebSocket, target: str) -> bool:
@@ -52,6 +50,24 @@ async def allow_legacy_terminal(websocket: WebSocket, target: str) -> bool:
         await websocket.close(code=4403, reason=_SUPERVISOR_FENCE)
         return False
     return True
+
+
+def refusal_protocol(token: str) -> str | None:
+    """The protocol a refused handshake returns: a browser drops a handshake without it and reads no close code."""
+    return f"{TERMINAL_PROTOCOL_PREFIX}{token}" if token else None
+
+
+async def close_refused(websocket: WebSocket, token: str, code: int, reason: str) -> None:
+    """Refuse before any terminal access. Complete the handshake first, so that the client can read why."""
+    await websocket.accept(subprotocol=refusal_protocol(token))
+    await websocket.close(code=code, reason=reason)
+
+
+async def close_not_local(websocket: WebSocket, token: str) -> None:
+    """Refuse the ticket of a local session so that the client can read why. A close before the handshake would reach
+    it as a plain HTTP 403, and a browser drops a handshake that does not return its protocol."""
+    await websocket.accept(subprotocol=f"{TERMINAL_PROTOCOL_PREFIX}{token}")
+    await websocket.close(code=4403, reason=LOCAL_REQUEST_REQUIRED)
 
 
 @dataclass(frozen=True)
@@ -130,7 +146,8 @@ async def user_ticket_principal(db: AsyncSession, identity: Principal | str) -> 
     if identity == "emergency_key":
         return TicketPrincipal(await bootstrap_user_id(db), None, True)
     if isinstance(identity, Principal):
-        return TicketPrincipal(identity.user_id, identity.session_id, identity.credential == "emergency_key")
+        return TicketPrincipal(identity.user_id, identity.session_id, identity.credential == "emergency_key",
+                               local_only=identity.sign_in_method == "local")
     raise HTTPException(403, detail={"code": "admin_required"})
 
 
@@ -158,22 +175,21 @@ async def require_preview_pane_id(target: str, request: Request) -> str:
     from app import database
     from app.api.v1.read_authority import read_identity
 
-    if signin_enabled():
-        identity = read_identity(request)
-        if identity != "emergency_key" and (
-            not isinstance(identity, Principal) or identity.role not in {"admin", "member"}
-        ):
-            raise HTTPException(status_code=401, detail="signin_required")
-        await refuse_supervisor_pane(target)
-        if isinstance(identity, Principal) and identity.role == "member":
-            pane = await asyncio.to_thread(discovered_pane, target)
-            if pane is None:
-                raise HTTPException(status_code=404, detail="session_not_found")
-            async with database.AsyncSessionLocal() as db:
-                allowed = await _directs_bound_pane(db, pane, identity.user_id)
-            if not allowed:
-                raise HTTPException(status_code=403, detail={"code": "admin_required"})
-            return pane.pane_id
+    identity = read_identity(request)
+    if identity != "emergency_key" and (
+        not isinstance(identity, Principal) or identity.role not in {"admin", "member"}
+    ):
+        raise HTTPException(status_code=401, detail="signin_required")
+    await refuse_supervisor_pane(target)
+    if isinstance(identity, Principal) and identity.role == "member":
+        pane = await asyncio.to_thread(discovered_pane, target)
+        if pane is None:
+            raise HTTPException(status_code=404, detail="session_not_found")
+        async with database.AsyncSessionLocal() as db:
+            allowed = await _directs_bound_pane(db, pane, identity.user_id)
+        if not allowed:
+            raise HTTPException(status_code=403, detail={"code": "admin_required"})
+        return pane.pane_id
 
     pane_id = await asyncio.to_thread(discovery.discovered_pane_id, target)
     if pane_id is None:

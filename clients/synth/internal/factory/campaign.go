@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,16 +17,56 @@ import (
 	"synth.local/client/internal/githubissue"
 )
 
-// CampaignProgress is one team's visible campaign. ToDo is a lower bound when
-// BacklogKnown is false. When Err is set, the team's progress is unavailable.
+// CampaignProgress is one team's visible campaign. ToDo is the queued and the not
+// started issues. BacklogKnown is false when the backlog or the total is unknown.
+// InScope and Closed are zero when the answer has no such count. When Err is set,
+// the team's progress is unavailable.
 type CampaignProgress struct {
 	Team                            Team
 	Name, Status                    string
 	ParentIssue                     string // owner/repo#number, when configured
+	Selector                        string // "milestone:v2"; empty without a campaign record
 	Done, UnderWay, ToDo, Attention int
+	Queued, InScope, Closed         int // Closed counts the issues closed without delivery
 	BacklogKnown, BacklogStale      bool
 	StartedAt, AsOf                 time.Time // UTC; from the same live campaign list snapshot
+	ID                              int64     // zero when the answer names no open campaign
+	Next                            []QueuedIssue
+	Delivered                       []Delivery  // newest first; nil when the answer has none
+	PerHour                         []int       // deliveries of each full hour, the oldest first; nil without counts
+	PerHourAtLeast                  bool        // some merge times are unknown
+	NotStarted                      []AreaCount // largest first
+	NeedsYou                        int         // the rows of Needs you in the same summary
+	NeedsUnknown                    bool        // that summary cannot say all that needs you
 	Err                             error
+
+	// SinceStart counts the done issues delivered at or after the campaign start.
+	// It means nothing when SinceStartKnown is false.
+	SinceStart      int
+	SinceStartKnown bool
+}
+
+// Delivery is one delivered issue. At is zero when the answer has no merge
+// time, and Number when it has no issue number.
+type Delivery struct {
+	Title  string
+	At     time.Time
+	Number int64
+}
+
+// AreaCount is the number of issues of one area that are not started.
+type AreaCount struct {
+	Area  string
+	Count int
+}
+
+// QueuedIssue is an issue that waits for dispatch. Position counts within its
+// repository. A nil list in CampaignProgress means the answer has none.
+type QueuedIssue struct {
+	Position   int64  `json:"dispatch_position"`
+	Number     int64  `json:"issue_number"`
+	Title      string `json:"title"`
+	Repository string `json:"repository"` // "owner/name", empty when the answer has none
 }
 
 // Campaigns reads one selected team or, for teamID zero, every team in roster
@@ -88,6 +129,8 @@ func (c *Client) readCampaign(ctx context.Context, team Team) CampaignProgress {
 		return CampaignProgress{Team: team, Err: err}
 	}
 	row := decodeCampaign(raw, team)
+	inbox := decodeInbox(raw, team)
+	row.NeedsYou, row.NeedsUnknown = len(inbox.Rows), inbox.err != nil || len(inbox.Warnings) > 0
 	if row.Status == "active" || row.Status == "finishing" {
 		c.readCampaignClock(ctx, &row)
 	}
@@ -153,15 +196,33 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 		Description    string
 		ParentIssueURL string `json:"parent_issue_url"`
 		Campaign       *struct {
-			Status        *string    `json:"campaign_status"`
-			Done          *int       `json:"done_count"`
-			UnderWay      *int       `json:"under_way_count"`
-			Attention     *int       `json:"attention_count"`
-			Queued        *int       `json:"queued_count"`
-			NotStarted    *int       `json:"not_started_count"`
-			DispatchOrder []struct{} `json:"dispatch_order"`
-			BacklogState  string     `json:"backlog_state"`
-			BacklogStale  bool       `json:"backlog_stale"`
+			ID            int64   `json:"campaign_id"`
+			Status        *string `json:"campaign_status"`
+			Selector      string
+			Closed        *int           `json:"closed_without_delivery_count"`
+			Done          *int           `json:"done_count"`
+			UnderWay      *int           `json:"under_way_count"`
+			Attention     *int           `json:"attention_count"`
+			Queued        *int           `json:"queued_count"`
+			NotStarted    *int           `json:"not_started_count"`
+			DispatchOrder []QueuedIssue  `json:"dispatch_order"`
+			BacklogState  string         `json:"backlog_state"`
+			BacklogStale  bool           `json:"backlog_stale"`
+			LatestDone    []deliveryWire `json:"latest_done"`
+			Recent        []deliveryWire `json:"delivered_recent"`
+			Groups        []AreaCount    `json:"not_started_groups"`
+
+			PerHour *struct {
+				Counts     []int
+				Incomplete bool
+			} `json:"delivered_per_hour"`
+
+			SinceStart *struct {
+				Count      *int
+				Incomplete *bool
+			} `json:"delivered_since_start"`
+
+			InScope json.RawMessage `json:"in_scope_count"`
 		}
 	}
 	invalid := func(why string) CampaignProgress {
@@ -204,6 +265,64 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 	if status == "observed" && *c.UnderWay == 0 && *c.Attention == 0 && *c.Queued == 0 && len(c.DispatchOrder) == 0 {
 		return CampaignProgress{}
 	}
+	// A null total says the controller cannot count it (#2718). An older answer has no total.
+	var inScope *int
+	if len(c.InScope) > 0 && json.Unmarshal(c.InScope, &inScope) != nil {
+		return invalid("invalid in-scope count")
+	}
+	uncertain := len(c.InScope) > 0 && inScope == nil
+	optional := func(n *int) int {
+		if n == nil {
+			return 0
+		}
+		return max(0, *n)
+	}
+	for i := range c.DispatchOrder {
+		c.DispatchOrder[i].Title = strings.TrimSpace(Plain(c.DispatchOrder[i].Title))
+		c.DispatchOrder[i].Repository = strings.TrimSpace(Plain(c.DispatchOrder[i].Repository))
+	}
+	// A 4.6 controller has only latest_done: at most three rows, without numbers.
+	rows := c.Recent
+	if rows == nil {
+		rows = c.LatestDone[:min(3, len(c.LatestDone))]
+	}
+	var delivered []Delivery
+	if rows != nil {
+		delivered = []Delivery{}
+	}
+	for _, d := range rows {
+		delivered = append(delivered, Delivery{strings.TrimSpace(Plain(d.Title)), controllerUTC(d.MergedAt), d.Number})
+	}
+	var areas []AreaCount
+	for _, g := range c.Groups {
+		if g.Count > 0 {
+			areas = append(areas, AreaCount{strings.TrimSpace(Plain(g.Area)), g.Count})
+		}
+	}
+	slices.SortStableFunc(areas, func(a, b AreaCount) int { return cmp.Compare(b.Count, a.Count) })
+	// The count is usable only when it is complete and fits inside the done issues.
+	var since int
+	sinceKnown := false
+	if d := c.SinceStart; d != nil && d.Count != nil && d.Incomplete != nil &&
+		!*d.Incomplete && *d.Count >= 0 && *d.Count <= *c.Done {
+		since, sinceKnown = *d.Count, true
+	}
+	// The hours hold at most the done issues. Other counts give no chart.
+	var perHour []int
+	atLeast := false
+	if h := c.PerHour; h != nil && len(h.Counts) > 0 && len(h.Counts) <= 12 {
+		left := *c.Done
+		for _, n := range h.Counts {
+			if n < 0 || n > left {
+				left = -1
+				break
+			}
+			left -= n
+		}
+		if left >= 0 {
+			perHour, atLeast = h.Counts, h.Incomplete
+		}
+	}
 	name := strings.TrimSpace(Plain(summary.Description))
 	if name == "" {
 		name = team.Name
@@ -211,7 +330,19 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 	return CampaignProgress{
 		Team: team, Name: name, Status: status,
 		ParentIssue: campaignParentRef(summary.ParentIssueURL),
+		Selector:    strings.TrimSpace(Plain(c.Selector)),
 		Done:        *c.Done, UnderWay: *c.UnderWay, Attention: *c.Attention, ToDo: todo,
-		BacklogKnown: c.BacklogState == "available", BacklogStale: c.BacklogStale,
+		Queued: *c.Queued, InScope: optional(inScope), Closed: optional(c.Closed),
+		BacklogKnown: c.BacklogState == "available" && !uncertain, BacklogStale: c.BacklogStale,
+		ID: max(0, c.ID), Next: c.DispatchOrder, Delivered: delivered, NotStarted: areas,
+
+		SinceStart: since, SinceStartKnown: sinceKnown,
+		PerHour: perHour, PerHourAtLeast: atLeast,
 	}
+}
+
+type deliveryWire struct {
+	Number   int64 `json:"issue_number"`
+	Title    string
+	MergedAt string `json:"merged_at"`
 }

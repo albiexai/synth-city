@@ -80,6 +80,21 @@ def _valid_evidence(scope: TeamGithubScope, item: GithubWorkItem, evidence_url) 
             and url.fragment.startswith("pullrequestreview-"))
 
 
+def review_link_prefix(scope: TeamGithubScope, pr_number: int) -> str:
+    """The start of the link that a verdict accepts for this pull request. The id of the review follows it."""
+    return f"https://github.com/{scope.repo_owner}/{scope.repo_name}/pull/{pr_number}#pullrequestreview-"
+
+
+def evidence_refusal(link_prefix: str | None = None) -> GithubApprovalError:
+    """Refuse a verdict link, and never repeat it. Give a prefix only to the eligible reviewer of this binding."""
+    code = "revision_review_evidence_invalid"
+    if link_prefix is None:
+        return GithubApprovalError(code, status_code=400)
+    return GithubApprovalError({"code": code, "message": (
+        "Publish a comment-only review on the pull request at the exact head, then record the verdict "
+        f"with its link: {link_prefix}<id>")}, status_code=400)
+
+
 async def record_head_review(db, item: GithubWorkItem, *, dispatch_nonce, head_sha, reviewer_member_id, verdict,
                              summary, evidence_url, actor=None, cause=None, corrections=None,
                              review_kind: HeadReviewKind = "general") -> GithubHeadReview:
@@ -96,7 +111,8 @@ async def record_head_review(db, item: GithubWorkItem, *, dispatch_nonce, head_s
         raise GithubApprovalError("stale_revision_review")
     scope = await db.get(TeamGithubScope, item.scope_id)
     if not _valid_evidence(scope, item, evidence_url):
-        raise GithubApprovalError("revision_review_evidence_invalid", status_code=400)
+        eligible = await current_reviewer(db, scope, item, reviewer_member_id) is not None
+        raise evidence_refusal(review_link_prefix(scope, item.pr_number) if eligible else None)
     if await current_reviewer(db, scope, item, reviewer_member_id) is None:
         raise GithubApprovalError("current_independent_reviewer_required", status_code=403)
     try:

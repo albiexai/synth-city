@@ -6,7 +6,7 @@ import { isOperatorTokenRequired } from "@/features/agent-teams/operatorAuth";
 import { ReadOnlyNotice } from "@/features/agent-teams/ReadOnlyNotice";
 import { useTeamAction } from "@/features/agent-teams/teamActionPermissions";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
-import { usePermissions } from "@/features/auth/usePermissions";
+import { usePermissions, useRolePending } from "@/features/auth/usePermissions";
 import { apiClient, ApiHttpError } from "@/lib/api";
 import type { DirectorCredential } from "@/lib/authHeaders";
 import { anchor } from "./styles";
@@ -29,7 +29,6 @@ type Observation = {
   result: WorkspaceReadiness;
   credential: DirectorCredential;
   fullView: boolean;
-  legacyKey: boolean;
 };
 
 const workspaceStates = { free: "Free", leased: "Leased", blocked: "Blocked", missing: "Missing" };
@@ -43,25 +42,29 @@ const waitingReasons: Record<string, string> = {
   no_free_workspace: "No workspace is free.",
 };
 
+const ACCESS_CHANGED = "Your access changed or could not be checked. Load the workspace status again.";
+
 export function RepositoryWorkspaces({ scopeId, presetId }: { scopeId: number; presetId: number }) {
   const { hash } = useLocation();
   const card = useRef<HTMLElement>(null);
-  const { mode, role } = usePermissions();
+  const { role } = usePermissions();
+  const rolePending = useRolePending();
   const access = useTeamAction(role === "admin" ? "admin" : "team_director", presetId);
   const { directorCredential, withOperatorToken, tokenDialog } = useOperatorTokenFlow("to read workspace status");
   const [observation, setObservation] = useState<Observation | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  // With sign-in off, the key authorizes the fetch. Later changes to the saved key leave its result visible.
-  const legacyView = mode === "signin_off" && observation?.legacyKey === true;
-  const fullView = role === "admin" || directorCredential?.kind === "key" || legacyView;
-  const matchesCredential = legacyView || (observation?.legacyKey === false
-    && observation.credential.kind === directorCredential?.kind && observation.credential.token === directorCredential.token);
+  const fullView = role === "admin" || directorCredential?.kind === "key";
+  const matchesCredential = observation !== null
+    && observation.credential.kind === directorCredential?.kind && observation.credential.token === directorCredential.token;
   const data = access.allowed && observation?.result.scope_id === scopeId && observation.fullView === fullView
     && matchesCredential ? observation.result : null;
 
   useEffect(() => {
-    if (!data && observation) setObservation(null);
+    if (data || !observation) return;
+    // The result belongs to an earlier role or credential. Say so, or the card is empty after a click.
+    setObservation(null);
+    setErrorMessage(ACCESS_CHANGED);
   }, [data, observation]);
 
   useEffect(() => {
@@ -79,14 +82,14 @@ export function RepositoryWorkspaces({ scopeId, presetId }: { scopeId: number; p
     try {
       const read = await withOperatorToken(async (credential) => {
         access.assertAllowed();
-        const legacyKey = mode === "signin_off" && credential.kind === "key";
         const result = await apiClient<WorkspaceReadiness>(`agent-teams/github-scopes/${scopeId}/workspaces/readiness`, {
           headers: operatorHeaders(credential),
         });
-        return { result, credential, legacyKey, fullView: role === "admin" || credential.kind === "key" };
+        return { result, credential, fullView: role === "admin" || credential.kind === "key" };
       });
       if (read.result.scope_id !== scopeId) throw new Error("Workspace status scope changed");
       if (access.isAllowed()) setObservation(read);
+      else setErrorMessage(ACCESS_CHANGED);
     } catch (error) {
       if (!isOperatorTokenRequired(error)) {
         if (error instanceof ApiHttpError && error.code === "workspace_readiness_limit") {
@@ -111,11 +114,12 @@ export function RepositoryWorkspaces({ scopeId, presetId }: { scopeId: number; p
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 id="repository-workspaces-title" className="text-base font-semibold">Workspaces</h3>
-        <Button type="button" variant="outline" size="sm" onClick={() => void load()} disabled={loading} {...access.aria}>
+        <Button type="button" variant="outline" size="sm" onClick={() => void load()} disabled={loading || rolePending} {...access.aria}>
           {data ? "Refresh workspace status" : "Load workspace status"}
         </Button>
       </div>
       <ReadOnlyNotice id={access.id} reason={access.reason} />
+      {access.allowed && rolePending && !loading && <p role="status" className="text-sm text-muted-foreground">Checking your access…</p>}
       {access.allowed && loading && <p role="status" className="text-sm text-muted-foreground">Loading workspace status…</p>}
       {access.allowed && errorMessage && <p role="alert" className="text-sm text-destructive">{errorMessage}</p>}
       {access.allowed && data && (

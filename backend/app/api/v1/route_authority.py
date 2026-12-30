@@ -53,23 +53,36 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("POST", "/supervisor-sessions/{session_id}/attachments/{attachment_id}/paste"): Authority("any_user"),
     ("WEBSOCKET", "/supervisor-sessions/{session_id}/terminal"): Authority("any_user", inline=True),
 
+    # conversation: the handler checks whose link it is
+    ("POST", "/conversation/link-codes"): Authority("any_user"),
+    ("PUT", "/conversation/links/{link_id}/unprompted"): Authority("any_user"),
+    ("DELETE", "/conversation/links/{link_id}"): Authority("any_user"),
+    ("POST", "/conversation/replies"): Authority(
+        "agent", reason="A managed Supervisor's own pane, checked by require_replying_supervisor.", inline=True,
+    ),
+    ("POST", "/conversation/confirmations/{reference}/claim"): Authority(
+        "agent", reason="A managed Supervisor's own pane, checked by require_replying_supervisor.", inline=True,
+    ),
+
     # user sessions
     ("GET", "/auth/status"): Authority("open", reason="Public sign-in availability."),
     ("GET", "/auth/me"): Authority("any_user"),
     ("POST", "/auth/sign-out"): Authority("any_user"),
+    ("POST", "/auth/sign-out-everywhere"): Authority("any_user"),
     ("GET", "/auth/sessions"): Authority("any_user"),
     ("DELETE", "/auth/sessions/{id}"): Authority("any_user"),
     ("POST", "/auth/github/web/start"): Authority("open", reason="Start a configured browser sign-in."),
     ("POST", "/auth/github/web/complete"): Authority("open", reason="Validate the signed state before exchanging a browser code."),
     ("POST", "/auth/github/device/start"): Authority("open", reason="Start a configured device sign-in within its attempt limits."),
     ("POST", "/auth/github/device/poll"): Authority("open", reason="Poll a live device sign-in by its opaque handle."),
+    ("POST", "/auth/local/complete"): Authority("open", reason="Redeem a one-time code, only on a local request."),
 
     # users
     ("POST", "/users"): Authority("admin", reason="Factory user management."),
     ("PATCH", "/users/{user_id}"): Authority("admin", reason="Factory user management."),
     ("DELETE", "/users/{user_id}"): Authority("admin", reason="Factory user management."),
-    ("POST", "/users/bootstrap/claim"): Authority("admin", reason="Bootstrap claim also requires the emergency key."),
-    ("DELETE", "/users/bootstrap/claim"): Authority("admin", reason="Bootstrap unclaim also requires the emergency key."),
+    ("POST", "/users/bootstrap/claim"): Authority("admin", reason="Bootstrap claim also requires the emergency key or a local session."),
+    ("DELETE", "/users/bootstrap/claim"): Authority("admin", reason="Bootstrap unclaim also requires the emergency key or a local session."),
 
     # config
     ("PUT", "/config/settings"): _SETTINGS,
@@ -411,6 +424,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("PUT", "/agent-teams/github-scopes/{scope_id}/work-items/{work_item_id}/disposition"): Authority(
         "agent_or_team_director", (("scope", "scope_id"), ("work_item", "work_item_id")),
     ),
+    ("DELETE", "/agent-teams/github-scopes/{scope_id}/work-items/{work_item_id}/disposition"): Authority(
+        "agent_or_team_director", (("scope", "scope_id"), ("work_item", "work_item_id")),
+    ),
     ("POST", "/agent-teams/github-scopes/{scope_id}/operator-action-contexts/prepare"): Authority(
         "agent", (("scope", "scope_id"),), reason="Agent Mail session and the route's existing session authority checks.",
     ),
@@ -429,7 +445,8 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     # external agent mail
     ("POST", "/external/agent-mail/actors"): Authority(
         "settings", allow_user_session=True,
-        reason="A signed-in user can provision their own tab actor. Other registration uses settings authority.",
+        reason="A signed-in user can provision their own tab actor, and an admin on the factory's computer can register "
+               "an outside tool. Other registration uses settings authority.",
     ),
     ("PUT", "/external/agent-mail/actors/{actor_id}/owner"): Authority(
         "admin", reason="Assign a Supervisor actor to a user.",

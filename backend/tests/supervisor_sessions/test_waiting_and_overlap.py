@@ -17,7 +17,7 @@ from tests.supervisor_sessions.test_stop_restart import FakePaneProbe
 from tests.users.test_user_sessions import signin_config as signin_config
 
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("signin_config")]
 
 QUESTION = "❯ 1. Confirm the next step\n☐ Continue\nEnter to select · ↑/↓ to navigate · Esc to cancel"
 

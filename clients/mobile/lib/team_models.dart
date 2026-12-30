@@ -136,11 +136,20 @@ final class TeamPreset {
 }
 
 final class TeamSummary {
-  const TeamSummary._(this.supervisor, this.activeCampaign, this.attentionPreview);
+  const TeamSummary._(
+    this.supervisor,
+    this.supervisorSource,
+    this.activeCampaign,
+    this.attentionPreview,
+  );
 
   // Null means that the controller supplied no observation, not that it
   // observed an unbound team. The legacy `supervisor: "none"` is not a report.
   final SupervisorObservation? supervisor;
+
+  /// Who set the Supervisor: 'team' (this team) or 'factory' (the default).
+  /// Null: there is none, or the controller did not say.
+  final String? supervisorSource;
   final TeamCampaignProgress? activeCampaign;
   final AttentionPreview attentionPreview;
 
@@ -151,6 +160,11 @@ final class TeamSummary {
     final value = data['supervisor_observation'];
     return TeamSummary._(
       value == null ? null : SupervisorObservation._decode(value),
+      switch (data['supervisor_source']) {
+        final String source when source == 'team' || source == 'factory' =>
+          source,
+        _ => null,
+      },
       TeamCampaignProgress._active(data['campaign']),
       _teamAttention(data, now),
     );
@@ -159,7 +173,12 @@ final class TeamSummary {
 
 /// Team progress is reported by the summary, not inferred from list measures.
 final class TeamCampaignProgress {
-  const TeamCampaignProgress._(this.done, this.inScope, this.closed, this.stale);
+  const TeamCampaignProgress._(
+    this.done,
+    this.inScope,
+    this.closed,
+    this.stale,
+  );
 
   final int? done, inScope, closed;
   final bool stale;
@@ -245,6 +264,58 @@ final class SupervisorObservation {
       nextCheckAt: nextCheckAt,
       note: note,
       overdue: !unknown && overdue,
+    );
+  }
+}
+
+final class TeamRepository {
+  const TeamRepository._(this.id, this.name);
+
+  final int id;
+  final String name; // owner/repository
+
+  static List<TeamRepository> _list(_Json data, int presetId) => [
+    for (final value in _expect<List<Object?>>(data['scopes']))
+      if (_expect<_Json>(value) case final row
+          when row['preset_id'] == presetId)
+        TeamRepository._(
+          _positiveId(row['id']),
+          '${_expect<String>(row['repo_owner'])}/'
+          '${_expect<String>(row['repo_name'])}',
+        ),
+  ];
+}
+
+/// What the factory offers for a launch of one team with one harness.
+final class SupervisorLaunchOptions {
+  const SupervisorLaunchOptions._(
+    this.defaultModel,
+    this.defaultEffort,
+    this.models,
+    this.permissionModes,
+    this.efforts,
+  );
+
+  final String? defaultModel, defaultEffort;
+  final List<String> models; // Only those that can be selected.
+  final List<String> permissionModes, efforts;
+
+  static SupervisorLaunchOptions _decode(_Json data) {
+    List<String> words(String key) => [
+      for (final value in _expect<List<Object?>>(data[key]))
+        _expect<String>(value),
+    ];
+    return SupervisorLaunchOptions._(
+      TeamMember._text(data['default_model']),
+      TeamMember._text(data['default_effort']),
+      [
+        for (final value in _expect<List<Object?>>(data['team_models']))
+          if (_expect<_Json>(value) case final row
+              when row['selectable'] == true)
+            _expect<String>(row['model']),
+      ],
+      words('permission_modes'),
+      words('efforts'),
     );
   }
 }

@@ -1,5 +1,5 @@
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentTeamsPage } from '../src/features/agent-teams/AgentTeamsPage'
@@ -10,6 +10,8 @@ import { clearOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { resetFactoryReads } from '../src/features/factory/reads'
 import type { AgentTeamPreset } from '../src/types/agentTeams'
 import { fixtureFetch, jsonResponse, settle } from './helpers/factory'
+
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
 
 // Format any thrown value, including a string or null, so a collect-all handler cannot throw itself.
 const describeError = (error: unknown) => (error instanceof Error ? error.message : String(error)).split('\n')[0]
@@ -143,6 +145,70 @@ describe('known and missing team ids', () => { // invariant
     expect(await screen.findByRole('heading', { level: 2, name: 'Quiet team' })).toBeInTheDocument()
     await waitFor(() => expect(fetchAgentTeamActivity).toHaveBeenCalledWith(2, expect.anything()))
     expect(vi.mocked(fetchAgentTeamActivity).mock.calls.every(([presetId]) => presetId === 2)).toBe(true)
+  })
+})
+
+// #3284: a read picks the first tab only while the person has not chosen one for this team.
+describe('the selected tab', () => { // invariant
+  const scopes = { scopes: [{ id: 7 }] } as unknown as Awaited<ReturnType<typeof fetchTeamGithubScopes>>
+  const tab = (name: string) => screen.getByRole('tab', { name })
+  const readsOf = (presetId: number) => vi.mocked(fetchTeamGithubScopes).mock.calls.filter(([id]) => id === presetId).length
+  /** The next scope read waits until the returned function answers it. */
+  function heldScopes(value = scopes) {
+    let answer!: () => void
+    vi.mocked(fetchTeamGithubScopes).mockImplementationOnce(() => new Promise(resolve => { answer = () => resolve(value) }))
+    return () => act(async () => answer())
+  }
+  beforeEach(() => { vi.mocked(fetchTeamGithubScopes).mockResolvedValue(scopes) })
+  afterEach(() => { vi.mocked(fetchTeamGithubScopes).mockReset().mockResolvedValue({ scopes: [] }) })
+
+  it('opens a team with a repository on Autonomy, and the next team too after a choice of Members', async () => {
+    vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [team(1, 'Release crew'), team(2, 'Quiet team')] })
+    const user = userEvent.setup()
+    open('/teams/1')
+    await waitFor(() => expect(tab('Autonomy')).toHaveAttribute('aria-selected', 'true'))
+    await user.click(tab('Members'))
+    await user.click(within(screen.getByRole('navigation', { name: 'Saved teams' })).getByRole('button', { name: /Quiet team/ }))
+    expect(await screen.findByRole('heading', { level: 2, name: 'Quiet team' })).toBeInTheDocument()
+    await waitFor(() => expect(tab('Autonomy')).toHaveAttribute('aria-selected', 'true'))
+  })
+
+  it.each(['/teams', '/teams/1'])('keeps Members when it is chosen before the repositories answer (%s)', async (path) => {
+    const answer = heldScopes()
+    open(path)
+    await screen.findByRole('heading', { level: 2, name: 'Release crew' })
+    await waitFor(() => expect(readsOf(1)).toBe(1))
+    await userEvent.setup().click(tab('Members'))
+    await answer()
+    await settle()
+    expect(tab('Members')).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it.each(['a click', 'an arrow key'])('keeps Members, chosen with %s, after Refresh', async (how) => {
+    const user = userEvent.setup()
+    open('/teams/1')
+    await waitFor(() => expect(tab('Autonomy')).toHaveAttribute('aria-selected', 'true'))
+    if (how === 'a click') await user.click(tab('Members'))
+    else {
+      act(() => tab('Autonomy').focus())
+      await user.keyboard('{ArrowLeft}')
+    }
+    expect(tab('Members')).toHaveAttribute('aria-selected', 'true')
+    const before = readsOf(1)
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(readsOf(1)).toBeGreaterThan(before))
+    await settle()
+    expect(tab('Members')).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('keeps Autonomy when Turn on autonomy opened it before the answer that the team has no repository', async () => {
+    const answer = heldScopes({ scopes: [] })
+    open('/teams/1')
+    await waitFor(() => expect(readsOf(1)).toBe(1))
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'Turn on autonomy' }))
+    await answer()
+    await settle()
+    expect(tab('Autonomy')).toHaveAttribute('aria-selected', 'true')
   })
 })
 

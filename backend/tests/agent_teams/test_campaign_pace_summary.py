@@ -1,17 +1,27 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from fastapi import HTTPException
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.models.database import AgentTeamPreset, Campaign, CampaignPaceRequest, CampaignSnapshot, MailMessage
+from app.api.v1.external_agent_mail import submit_supervisor_campaign_pace
+from app.config import settings
+from app.models.database import (
+    AgentTeamPreset, Campaign, CampaignPaceRequest, CampaignSnapshot, FactoryUser, MailExternalActor, MailMessage,
+    UserSession,
+)
 from app.services import campaign_ask_service as asks
 from app.services import campaign_finish_service as finish
 from app.services import campaign_pace_service as pace
 from app.services import campaign_snapshot_service as snapshots
+from app.services import user_sessions
+from app.services.agent_mail_service import ActorCredential
 from app.services.agent_team_supervisor_service import supervisor_inbox
+from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.campaign_pace_catalog import Finding, Submission, figure_failures, quotable_figures
+from app.services.user_sessions import create_session
 from tests.agent_teams.test_campaign_asks import OPERATOR, T0, db, fresh_cache, team, world
 from tests.agent_teams.test_campaign_record import FakeGithub
 
@@ -81,9 +91,76 @@ async def test_catalog_addresses_figures_by_key_and_uses_written_precision(db, t
     assert [row["path"] for row in figure_failures(bad.findings, figures)] == [QUEUE, RATE]
 
 
+async def _asked(db, team, monkeypatch):
+    """Finish the campaign and ask its Supervisor for the summary."""
+    monkeypatch.setattr(pace, "_now", lambda: NOW)
+    team.campaign.status, team.campaign.finished_at = "finished", NOW
+    db.add(CampaignSnapshot(campaign_id=team.campaign.id, version=1, payload=_payload(team.campaign),
+                            calculation_version=snapshots.CALCULATION_VERSION, created_by="operator"))
+    await db.commit()
+    await pace.ask_again(db, team.campaign.id, now=NOW)
+    return await db.scalar(select(CampaignPaceRequest.mail_root_id))
+
+
+@pytest.mark.invariant
+async def test_a_session_that_expires_in_the_last_wait_submits_nothing(db, team, monkeypatch):
+    monkeypatch.setattr(settings, "signin_required", True)
+    campaign_id, actor_id = team.campaign.id, team.actor.id
+    request_id = await _asked(db, team, monkeypatch)
+    person = FactoryUser(display_name="Fixture person", role="admin")
+    db.add(person)
+    await db.flush()
+    await create_session(db, person.id, "browser", None)
+    session_id = await db.scalar(select(UserSession.id).where(UserSession.user_id == person.id))
+    await db.execute(update(MailExternalActor).where(MailExternalActor.id == actor_id).values(
+        browser_user_id=person.id, browser_session_id=session_id))
+    await db.commit()
+    flush = AsyncSession.flush
+
+    async def waited_for_the_last_write(session, *args):
+        await flush(session, *args)
+        monkeypatch.setattr(user_sessions, "_utc_now", lambda: datetime.utcnow() + timedelta(days=8))
+
+    async with async_sessionmaker(db.bind, expire_on_commit=False)() as mine:
+        actor = await mine.get(MailExternalActor, actor_id)
+        monkeypatch.setattr(AsyncSession, "flush", waited_for_the_last_write)
+        with pytest.raises(HTTPException) as refused:
+            await submit_supervisor_campaign_pace(request_id, _submission(), actor=actor, db=mine)
+    assert (refused.value.status_code, refused.value.detail["code"]) == (403, "campaign_summary_wrong_author")
+    async with async_sessionmaker(db.bind)() as other:
+        view = await pace.read(other, campaign_id)
+    assert (view["status"], view["pace_summary"]) == ("open", None)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("change", ["revoke", "rotate"])
+async def test_a_credential_that_ends_in_flight_submits_nothing(change, db, team, monkeypatch):
+    campaign_id, actor_id = team.campaign.id, team.actor.id
+    request_id = await _asked(db, team, monkeypatch)
+    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
+
+    async def submit(during=None):
+        async with sessions() as mine:
+            actor = await mine.get(MailExternalActor, actor_id)  # let in
+            if during is not None:
+                async with sessions() as other:
+                    await external_agent_mail_service.change_actor_credential(
+                        other, actor_id, during, {"actor_kind": "operator", "actor_reference": "fixture"})
+            return await submit_supervisor_campaign_pace(request_id, _submission(), actor=actor, db=mine)
+
+    with pytest.raises(HTTPException) as refused:
+        await submit(change)
+    assert (refused.value.status_code, refused.value.detail["code"]) == (403, "campaign_summary_wrong_author")
+    assert (await pace.read(db, campaign_id))["pace_summary"] is None
+    if change == "revoke":
+        async with sessions.begin() as other:
+            (await other.get(MailExternalActor, actor_id)).revoked_at = None
+    assert (await submit())["author_role"] == "supervisor"
+
+
 @pytest.mark.invariant
 async def test_bad_figures_never_store_and_only_the_pinned_author_can_submit(db, team):
-    campaign, supervisor = team.campaign, team.actor.id
+    campaign, supervisor, credential = team.campaign, team.actor.id, ActorCredential.of(team.actor)
     member = SimpleNamespace(team_preset_id=team.world.team, team_slot_id=team.leader_slot.id, member_id=team.leader.id)
     campaign.status, campaign.finished_at = "finished", NOW
     version = CampaignSnapshot(campaign_id=campaign.id, version=1, payload=_payload(campaign),
@@ -104,7 +181,7 @@ async def test_bad_figures_never_store_and_only_the_pinned_author_can_submit(db,
 
     async def refused(code, request_data, *, actor=supervisor, session=None, key=request_id):
         with pytest.raises(pace.PaceError, match=f"^{code}$") as error:
-            await pace.submit(db, key, request_data, actor_id=actor, session=session, now=NOW)
+            await pace.submit(db, key, request_data, actor_id=actor, credential=credential, session=session, now=NOW)
         await db.rollback()
         return error.value
 
@@ -126,10 +203,10 @@ async def test_bad_figures_never_store_and_only_the_pinned_author_can_submit(db,
     await refused("campaign_summary_size_invalid", _submission(title="x" * 81))
     await refused("campaign_summary_anchor_unknown", _submission(links=("#another-page",)))
     good = _submission(_quote(), _quote(RATE, "60.0", "percent"))
-    result = await pace.submit(db, request_id, good, actor_id=supervisor, now=NOW)
+    result = await pace.submit(db, request_id, good, actor_id=supervisor, credential=credential, now=NOW)
     assert result["findings"][0]["figures"][0]["coverage"] == "partial"
     assert result["findings"][0]["figures"][0]["label"] == "Flow, queued: median"
-    assert await pace.submit(db, request_id, good, actor_id=supervisor, now=NOW) == result
+    assert await pace.submit(db, request_id, good, actor_id=supervisor, credential=credential, now=NOW) == result
     await refused("campaign_summary_already_recorded", _submission(title="Different"))
 
 
@@ -183,7 +260,7 @@ async def test_freeze_delivery_retries_and_ask_again_keeps_pinned_history(db, te
     root = await db.get(MailMessage, opened.mail_root_id)
     if role == "supervisor":
         assert root.id in [message.id for message in await supervisor_inbox(db, team.actor)]
-        author = {"actor_id": team.actor.id}
+        author = {"actor_id": team.actor.id, "credential": ActorCredential.of(team.actor)}
     else:
         assert root.recipient_member_id == team.leader.id
         author = {"session": SimpleNamespace(team_preset_id=team.world.team, team_slot_id=team.leader_slot.id,

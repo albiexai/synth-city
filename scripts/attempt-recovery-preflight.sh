@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+source "$(dirname -- "${BASH_SOURCE[0]}")/operator-token.sh"
+take_operator_token_file "$@" || exit 64
+set -- ${script_arguments[@]+"${script_arguments[@]}"}
+
 if [[ $# -ne 4 ]]; then
-  echo "usage: $0 <deck-base-url> <preset-id> <scope-id> <work-item-id>" >&2
+  echo "usage: $0 <deck-base-url> <preset-id> <scope-id> <work-item-id> [--operator-token-file <file>]" >&2
   exit 64
 fi
 
@@ -22,32 +26,17 @@ command -v curl >/dev/null || { echo "curl is required" >&2; exit 69; }
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 69; }
 
 MCP_SESSION_FRESHNESS_SECONDS=3600
-preflight_operator_token=${SYNTH_CITY_OPERATOR_TOKEN:-}
-
-if [[ -n $preflight_operator_token ]]; then
-  if [[ $preflight_operator_token == *$'\r'* || $preflight_operator_token == *$'\n'* ]]; then
-    echo "invalid operator token" >&2
-    exit 64
-  fi
-  if [[ $synth_city_base_url != https://* &&
-        ! $synth_city_base_url =~ ^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/|$) ]]; then
-    echo "operator token requires HTTPS or loopback HTTP" >&2
-    exit 64
-  fi
+if [[ -n $operator_token_file ]]; then
+  read_operator_token "$operator_token_file" "$synth_city_base_url" || exit 64
 fi
 
 get_json() {
-  local -a options=(--silent --show-error --fail --request GET
-    --header 'Accept: application/json')
-  if [[ -n $preflight_operator_token ]]; then
-    curl --disable "${options[@]}" --header @- "$1" <<<"X-Synth-City-Operator-Token: $preflight_operator_token"
-  else
-    curl "${options[@]}" "$1"
-  fi
+  operator_curl --silent --show-error --fail --request GET --header 'Accept: application/json' "$1"
 }
 
 health=$(get_json "$synth_city_base_url/health")
-if [[ -n $preflight_operator_token && $(jq -r '.version // empty' <<<"$health") == "" ]]; then
+require_operator_token_when_signin_is_on "$synth_city_base_url" || exit 64
+if [[ -n $operator_token && $(jq -r '.version // empty' <<<"$health") == "" ]]; then
   authenticated_health=$(get_json "$synth_city_base_url/api/v1/health")
   health=$(jq --arg version "$(jq -r '.version // "unknown"' <<<"$authenticated_health")" \
     '.version = $version' <<<"$health")

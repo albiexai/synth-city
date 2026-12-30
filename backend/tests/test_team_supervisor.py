@@ -4,7 +4,7 @@ Record shapes are taken from real Codex 0.159 rollouts and Claude Code 2.1
 transcripts on the factory host. The guard stops a team on a provider safety
 notice in the agent's own output, never on quoted user input or tool output.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import importlib.machinery
 import importlib.util
 import json
@@ -37,6 +37,12 @@ def isolated_case(tmp_path_factory, monkeypatch):
             yield tmp_path_factory.mktemp("supervisor-case"), patch
 
     return case
+
+
+@pytest.fixture(autouse=True)
+def controller_is_up(monkeypatch):
+    """A tick asks /health before it reads anything. These tests have no controller."""
+    monkeypatch.setattr(ts.Supervisor, "health", lambda self: None)
 
 
 def _codex_agent_message(text):
@@ -303,6 +309,7 @@ def test_muse_sessions_root_must_be_configured(tmp_path):
 # (v2.2.7): packages/core/src/database/schema.gen.ts. Assistant content is its
 # session_part rows by ordinal, then inline data.content (session/history.ts
 # L91-122); answer text is {type: "text", text} (schema/session-message.ts L185).
+import gc  # noqa: E402
 import os  # noqa: E402
 import shutil  # noqa: E402
 import sqlite3  # noqa: E402
@@ -321,9 +328,17 @@ OC_DDL = [
 ]
 
 
+@contextmanager
+def _oc_write(path):
+    """Commit and close. An open connection lives until the next garbage collection. If that runs just before the
+    guard connects, SQLite gets the same descriptor for the same file, and the guard sees no new file."""
+    with closing(sqlite3.connect(path)) as db, db:
+        yield db
+
+
 def _oc_db(path, *, schema=OC_DDL, directory=OC_REPO, session=OC_SESSION):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as db:
+    with _oc_write(path) as db:
         for statement in schema:
             db.execute(statement)
         if session:
@@ -337,7 +352,7 @@ def _oc_message(path, seq, *, kind="assistant", inline=None, completed=True, par
     data = {"time": {"created": 1, **({"completed": 2} if completed else {})}}
     if inline is not None:
         data["content"] = inline
-    with sqlite3.connect(path) as db:
+    with _oc_write(path) as db:
         db.execute("INSERT INTO session_message VALUES (?, ?, ?, ?, 1, 1, ?)",
                    (f"msg{seq}", OC_SESSION, kind, seq, json.dumps(data)))
         for ordinal, (part_type, part) in enumerate(parts):
@@ -399,7 +414,7 @@ def test_opencode_updated_or_reopened_message_is_rescanned(tmp_path, monkeypatch
     _oc_message(db, 1, parts=[_text("fine")])
     sup = _oc_supervisor(tmp_path)
     assert _oc_scan(sup, monkeypatch) == (True, [])
-    with sqlite3.connect(db) as conn:
+    with _oc_write(db) as conn:
         conn.execute("UPDATE session_part SET data=? WHERE message_id='msg1'", (json.dumps({"type": "text", "text": NOTICE}),))
         conn.execute("UPDATE session_message SET data=? WHERE id='msg1'", (json.dumps({"time": {"created": 1}}),))
     assert _oc_scan(sup, monkeypatch) == (False, ["cybersecurity_notice"])
@@ -516,7 +531,7 @@ def test_opencode_malformed_records_refuse(isolated_case, cases):
             elif case == "inline_non_string":
                 _oc_message(db, 1, inline=[{"type": "text", "text": ["x"]}])
             else:
-                with sqlite3.connect(db) as conn:
+                with _oc_write(db) as conn:
                     conn.execute("INSERT INTO session_message VALUES ('m1', ?, 'assistant', 1, 1, 1, '[1, 2]')", (OC_SESSION,))
             with pytest.raises(ValueError, match="opencode_record_malformed"):
                 _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
@@ -626,7 +641,7 @@ def test_opencode_workspace_binding_is_rechecked_in_the_content_snapshot(isolate
             original = sup.opencode_scan_session
 
             def moved(*args, **kwargs):
-                with sqlite3.connect(db) as conn:
+                with _oc_write(db) as conn:
                     if change == "moved":
                         conn.execute("UPDATE session_v2 SET directory='/w/another-member' WHERE id=?", (OC_SESSION,))
                     else:
@@ -693,6 +708,35 @@ def test_opencode_connection_must_hold_the_checked_inode(isolated_case):
             _swap_on_connect(monkeypatch, checked, replacement, call)
             with pytest.raises(ValueError, match="opencode_db_replaced"):
                 _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
+
+
+@pytest.fixture
+def collected_before_open(monkeypatch):
+    """The garbage collector runs only between the guard's first list of open files and its open."""
+    original = sqlite3.connect
+
+    def connect(target, **options):
+        if options.get("uri"):
+            gc.collect()
+        return original(target, **options)
+
+    monkeypatch.setattr(ts.sqlite3, "connect", connect)
+    gc.collect()
+    gc.disable()
+    yield
+    gc.enable()
+
+
+@pytest.mark.invariant
+def test_opencode_only_a_lost_connection_hides_the_open_file(tmp_path, monkeypatch, collected_before_open):
+    db = _oc_db(tmp_path / "oc-data" / "opencode.db")
+    _oc_message(db, 1, parts=[_text("safe")])
+    assert _oc_scan(_oc_supervisor(tmp_path), monkeypatch) == (True, [])
+    lost = [sqlite3.connect(db)]
+    lost.append(lost)  # only the collector can close it now
+    del lost
+    with pytest.raises(ValueError, match="opencode_db_unreadable"):
+        _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
 
 
 @pytest.mark.invariant
@@ -770,7 +814,7 @@ def _returned_strings(sup, monkeypatch):
 def test_opencode_text_ordinal_refuses_before_it_is_fetched(tmp_path, monkeypatch):
     db = _oc_db(tmp_path / "oc-data" / "opencode.db")
     _oc_message(db, 1, parts=[_text("safe")])
-    with sqlite3.connect(db) as conn:
+    with _oc_write(db) as conn:
         conn.execute("INSERT INTO session_part VALUES ('msg1', ?, ?, 'text', NULL, 1, 1, '{}')", (OC_SESSION, "o" * 10000))
     sup = _oc_supervisor(tmp_path)
     seen = _returned_strings(sup, monkeypatch)
@@ -801,7 +845,7 @@ def test_opencode_duplicate_rows_refuse_before_a_second_cell_is_fetched(isolated
                       OC_DDL[2].replace(", PRIMARY KEY(message_id, ordinal)", "")]
             db = _oc_db(tmp_path / "oc-data" / "opencode.db", schema=schema)
             _oc_message(db, 1, parts=[_text("safe")])
-            with sqlite3.connect(db) as conn:
+            with _oc_write(db) as conn:
                 if table == "session_message":
                     conn.execute("INSERT INTO session_message SELECT * FROM session_message WHERE id='msg1'")
                 else:

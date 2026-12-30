@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from app.services.supervisor_sessions.tmux import SUPERVISOR_SOCKET_OPTION
+from app.services.supervisor_sessions.tmux import SUPERVISOR_SOCKET_OPTION, supervisor_tmux_command
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +35,8 @@ EXPECTED_CHECK_IDS: frozenset[str] = frozenset({
     "scope.first_campaign_caution", "scope.usable_workspace", "scope.workspace_group_write",
     "teams.workspaces", "teams.members_registered", "teams.supervisor_checkin",
     "users.first_admin", "users.every_team_has_director", "signin.configured", "signin.allowlist",
+    "signin.local_not_public",
+    "channels.slack", "channels.harness",
 })
 ALL_MODES: frozenset[Mode] = frozenset({"quick_start", "dedicated"})
 DEDICATED: frozenset[Mode] = frozenset({"dedicated"})
@@ -51,14 +53,14 @@ def register(check: Check) -> Check:
 
 def registered_checks() -> tuple[Check, ...]:
     from . import (
-        git_github, harnesses, layout_checks, multi_user, permissions, platform_checks, resources, scopes,
-        secrets_env, services, teams,
+        channels, git_github, harnesses, layout_checks, local_signin, multi_user, permissions, platform_checks,
+        resources, scopes, secrets_env, services, teams,
     )
 
     return (
         *layout_checks.CHECKS, *permissions.CHECKS, *services.CHECKS, *secrets_env.CHECKS,
         *resources.CHECKS, *platform_checks.CHECKS, *git_github.CHECKS, *harnesses.CHECKS, *scopes.CHECKS,
-        *teams.CHECKS, *multi_user.CHECKS, *_registry.values(),
+        *teams.CHECKS, *multi_user.CHECKS, *local_signin.CHECKS, *channels.CHECKS, *_registry.values(),
     )
 
 
@@ -103,16 +105,21 @@ class MachineCheck:
         ]
 
 
-def _capture_command(argv: tuple[str, ...]) -> str | None:
+def _run_command(argv: tuple[str, ...]) -> subprocess.CompletedProcess[bytes] | None:
     # Commands need routing configuration, not the controller's full environment.
     environment = {name: os.environ[name] for name in ("PATH", "TMUX", "TMUX_TMPDIR") if name in os.environ}
     environment.update(LC_ALL="C", PATH=environment.get("PATH", os.defpath))
     try:
-        completed = subprocess.run(
-            argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=3, env=environment,
-        )
-        return completed.stdout.decode("utf-8") if completed.returncode == 0 else None
-    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=3, env=environment)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _capture_command(argv: tuple[str, ...]) -> str | None:
+    completed = _run_command(argv)
+    try:
+        return completed.stdout.decode("utf-8") if completed is not None and completed.returncode == 0 else None
+    except UnicodeError:
         return None
 
 
@@ -155,6 +162,8 @@ async def read_supervisor_tmux(ctx: CheckContext, *argv: str) -> str | None:
     command = await _configured_tmux(ctx)
     if command is None:
         return None
+    if ctx.layout.layout.mode == "quick_start":
+        return await read_command(*supervisor_tmux_command(ctx.layout), *argv)  # as a launch does (#3547)
     return await read_command(command[0], SUPERVISOR_SOCKET_OPTION, *argv)
 
 

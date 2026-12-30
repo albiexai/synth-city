@@ -4,15 +4,13 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models.database  # noqa: F401
 from app.config import settings
-from app.database import Base, get_db
-from app.main import app
+from app.database import Base
 from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
@@ -28,6 +26,8 @@ from app.services.github_dispatch_scheduler import GithubDispatchScheduler, gith
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt
 from app.services.github_verification_service import github_verification_service
+from tests.agent_teams.conftest import app_on
+from tests.auth_clients import admin, anonymous, member
 
 
 @asynccontextmanager
@@ -190,7 +190,7 @@ async def test_recovery_only_scheduler_skips_watcher_dispatch_and_other_items(db
         order.append("observe")
 
     class Watcher:
-        async def poll_scope(self, *_args):
+        async def poll_scope(self, *_args, **_options):
             raise AssertionError("watcher must not run in recovery-only mode")
 
     class Dispatch:
@@ -358,7 +358,7 @@ async def _assert_recovery_only_scheduler_refuses_stale_or_unsafe_target(db, mon
     await db.commit()
 
     class RefuseWork:
-        async def poll_scope(self, *_args):
+        async def poll_scope(self, *_args, **_options):
             raise AssertionError("watcher ran")
 
         async def monitor_continuation(self, *_args, **_kwargs):
@@ -532,29 +532,18 @@ async def test_recovery_gate_preflight_requires_operator_and_reports_paused_targ
     monkeypatch.setattr(settings, "operator_token", "test-operator-token")
     monkeypatch.setattr(github_dispatch_scheduler, "recovery_only_attempt", selector)
 
-    async def override_db():
-        yield db
-
-    app.dependency_overrides[get_db] = override_db
-    try:
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    with app_on(db) as app:
+        async with anonymous(app) as client, member(app, db) as reader, admin(app, db) as person:
             endpoint = "/api/v1/agent-teams/github-recovery-gate"
-            active_status = await client.get(f"{endpoint}/active")
+            active_status = await reader.get(f"{endpoint}/active")
             assert (await client.get(endpoint)).status_code == 401
             assert (
                 await client.get(endpoint, headers={"X-Synth-City-Operator-Token": "wrong"})
             ).status_code == 401
-            response = await client.get(
-                endpoint, headers={"X-Synth-City-Operator-Token": "test-operator-token"}
-            )
+            response = await person.get(endpoint)
             monkeypatch.setattr(github_dispatch_scheduler, "recovery_only_attempt", None)
-            inactive_status = await client.get(f"{endpoint}/active")
-            inactive_response = await client.get(
-                endpoint, headers={"X-Synth-City-Operator-Token": "test-operator-token"}
-            )
-    finally:
-        app.dependency_overrides.clear()
+            inactive_status = await reader.get(f"{endpoint}/active")
+            inactive_response = await person.get(endpoint)
 
     assert active_status.json() == {"active": True}
     assert inactive_status.json() == {"active": False}

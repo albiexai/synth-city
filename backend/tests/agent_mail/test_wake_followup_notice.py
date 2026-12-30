@@ -99,10 +99,11 @@ def no_wakes(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("result", ["delivered", "unsent", "deferred"])
 @pytest.mark.invariant
-async def test_a_silent_rewake_notifies_the_leader_and_the_supervisor_once_each(db, native, no_wakes):
+async def test_a_silent_rewake_notifies_the_leader_and_the_supervisor_once_each(db, native, no_wakes, result):
     t = await team(db)
-    await delivered_rewake(db, t.builder.id)
+    await delivered_rewake(db, t.builder.id, result=result)
     native[t.builder.id] = idle(aware(REWAKE_AT - timedelta(minutes=10)))
 
     await wake_followup_service.tick(db, NOW)

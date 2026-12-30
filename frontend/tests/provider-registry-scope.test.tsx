@@ -6,7 +6,7 @@ import { ProviderProvider } from '../src/contexts/ProviderContext'
 import { ThemeProvider } from '../src/contexts/ThemeContext'
 import { updateNativeMetadata } from '../src/features/native-settings/surfaceRegistry'
 import { resetProviderOperations } from '../src/hooks/useProviders'
-import { answeringAuthStatus } from './helpers/authStatus'
+import { answeringAuthStatus, asMember } from './helpers/authStatus'
 import { jsonResponse, settle } from './helpers/factory'
 
 // #1069: the provider registry follows the selected scope, and the header never shows another user's Claude Code version
@@ -68,7 +68,7 @@ function go(url: string) {
   act(() => { window.history.pushState({}, '', url); window.dispatchEvent(new PopStateEvent('popstate')) })
 }
 
-beforeEach(() => { resetProviderOperations(); updateNativeMetadata([]); localStorage.clear(); window.history.replaceState({}, '', '/harnesses') })
+beforeEach(() => { asMember(); resetProviderOperations(); updateNativeMetadata([]); localStorage.clear(); window.history.replaceState({}, '', '/harnesses') })
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); resetProviderOperations(); updateNativeMetadata([]); localStorage.clear(); window.history.replaceState({}, '', '/') })
 
 describe('the provider registry follows the selected scope', () => {

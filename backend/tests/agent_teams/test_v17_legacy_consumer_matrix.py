@@ -4,7 +4,6 @@ from datetime import datetime
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.config import settings
 from app.database import Base, _run_sqlite_compat_migrations
 from app.models.database import (
     AgentTeamPreset,
@@ -20,6 +19,7 @@ from app.services.github_approval_service import GithubApprovalError, github_app
 from app.services.github_coordination_service import CoordinationError, github_coordination_service
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_verification_service import github_verification_service
+from tests.agent_teams.ready_round import dispatch_ready
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
@@ -133,8 +133,10 @@ async def test_v17_routing_fails_closed_without_valid_leader():
             successor = await _slots(session, 2)
             invalid = await _slots(session, 3)
             disabled_only = await _slots(session, 4)
-            # The Leader is never an owner, so no case routes anything without a label.
-            for slots, leader in ((tied, 11), (successor, 20), (invalid, 999999), (disabled_only, None)):
+            # The Leader is never an owner. A team without area labels gives the issue to its other slot (#3503).
+            assert await github_dispatch_service.route_item(
+                session, item, tied, [], leader_slot_id=11) == (10, "no_area_labels")
+            for slots, leader in ((successor, 20), (invalid, 999999), (disabled_only, None)):
                 assert await github_dispatch_service.route_item(
                     session, item, slots, [], leader_slot_id=leader) == (None, "no_eligible_owner")
     finally:
@@ -176,7 +178,6 @@ async def test_v17_initial_sql_decision_refuses_self_approval_and_invalid_assign
 
 
 async def test_v17_coordination_refuses_invalid_assignment(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     engine = await _migrated_store()
     try:
         maker = async_sessionmaker(engine, expire_on_commit=False)
@@ -185,23 +186,6 @@ async def test_v17_coordination_refuses_invalid_assignment(monkeypatch):
             with pytest.raises(CoordinationError) as refused:
                 await github_coordination_service.current_leader(session, scope)
             assert str(refused.value) == "leader_unavailable"
-    finally:
-        await engine.dispose()
-
-
-async def test_v17_verification_gate_requires_enforced_identity(monkeypatch):
-    engine = await _migrated_store()
-    try:
-        maker = async_sessionmaker(engine, expire_on_commit=False)
-        async with maker() as session:
-            scope = await session.get(TeamGithubScope, 1)
-            item = await session.get(GithubWorkItem, 1)
-            monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-            reason = await github_verification_service._approval_gate_reason(session, scope, item)
-            assert reason == "capability token enforcement is disabled"
-            monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-            reason = await github_verification_service._approval_gate_reason(session, scope, item)
-            assert reason is not None
     finally:
         await engine.dispose()
 
@@ -229,7 +213,6 @@ async def test_v17_prompt_leader_check_uses_explicit_assignment():
 
 
 async def test_v17_dispatch_ack_evidence_refuses_invalid_and_self_ack(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     engine = await _migrated_store()
     try:
         maker = async_sessionmaker(engine, expire_on_commit=False)
@@ -245,10 +228,6 @@ async def test_v17_dispatch_ack_evidence_refuses_invalid_and_self_ack(monkeypatc
             # Owner on the Leader slot is a self-acknowledgement.
             self_ack = await github_dispatch_service._ack_evidence(session, item_two, slots_one)
             assert (self_ack.ok, self_ack.reason) == (False, "self_ack")
-            # Capability enforcement off is refused explicitly.
-            monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-            unenforced = await github_dispatch_service._ack_evidence(session, item_one, slots_one)
-            assert (unenforced.ok, unenforced.reason) == (False, "tokens_not_enforced")
     finally:
         await engine.dispose()
 
@@ -281,7 +260,6 @@ async def test_v17_monitoring_notification_fails_closed_without_valid_leader():
 
 
 async def test_v17_verification_gate_refuses_wrong_approver_and_self_approval(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     engine = await _migrated_store()
     try:
         maker = async_sessionmaker(engine, expire_on_commit=False)
@@ -337,7 +315,6 @@ async def _seed_continuation_request(conn, *, request_id, revision_id, item_id, 
 
 
 async def test_v17_continuation_sql_decision_binds_to_migrated_assignment(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     engine = await _migrated_store()
     try:
         conn = await engine.connect()
@@ -384,10 +361,10 @@ async def test_v17_continuation_sql_decision_binds_to_migrated_assignment(monkey
 
 async def test_v17_dispatch_brief_names_reordered_designated_leader(monkeypatch):
     from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    monkeypatch.setattr("app.services.agent_mail_service.agent_mail_service.send_message",
-                        lambda *args, **kwargs: None)
+    # The brief must be stored before the launch, so only the wake is replaced.
+    monkeypatch.setattr("app.services.agent_mail_service.agent_mail_service.auto_nudge_members", AsyncMock())
     engine = await _migrated_store()
     try:
         maker = async_sessionmaker(engine, expire_on_commit=False)
@@ -440,11 +417,11 @@ async def test_v17_dispatch_brief_names_reordered_designated_leader(monkeypatch)
                 "app.services.github_workspace_service.github_workspace_service.resolve_attempt_base_ref",
                 fake_base_ref)
 
-            await github_dispatch_service.dispatch_pending(
+            await dispatch_ready(
                 session, scope, slots,
                 launcher=fake_launcher,
-                issue_labels_by_number={1: [scope.dispatch_label, "area:v17"]},
-                issue_details_by_number={1: {"body": "migrated brief"}},
+                labels={1: [scope.dispatch_label, "area:v17"]},
+                details={1: {"body": "migrated brief"}},
             )
             request = launched.get("request")
             assert request is not None, (item.dispatch_status, item.pending_reason,
@@ -536,7 +513,6 @@ async def test_v17_completion_watch_refuses_invalid_assignment(monkeypatch):
     """V17: the completion-watch Leader consumer fails closed on migrated stores."""
     from app.services.github_owner_followup_service import github_owner_followup_service
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     engine = await _migrated_store()
     try:
         maker = async_sessionmaker(engine, expire_on_commit=False)

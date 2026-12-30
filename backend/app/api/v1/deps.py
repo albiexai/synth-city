@@ -3,7 +3,7 @@
 import hmac
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Annotated, AsyncIterator, Optional
+from typing import TYPE_CHECKING, Annotated, AsyncIterator, Literal, Optional
 
 from fastapi import Depends, Header, HTTPException, Query, Request
 from pydantic import Field, TypeAdapter, ValidationError
@@ -14,11 +14,11 @@ from starlette.requests import HTTPConnection
 from app.api.v1.route_authority import ROUTE_AUTHORITY, Authority, TargetKind
 from app.config import settings
 from app.database import get_db
-from app.models.database import AgentTeamPreset, MailAgentSession, TeamDirector
+from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, MailAgentSession, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
 from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
 from app.services.team_targets import team_for_route
-from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
+from app.services.user_sessions import USER_SESSION_HEADER
 from app.utils import peer_process
 from app.utils.path_utils import resolve_scope_user, set_scope_home, _scope_home
 
@@ -56,12 +56,18 @@ def resolve_request_pane(
     return resolve_request_pane_detailed(http_request).pane
 
 
+def _lost_its_slot(session: MailAgentSession) -> bool:
+    """Mail is for agents of a team: a session needs a team and a slot (#2641)."""
+    return session.team_preset_id is None or session.team_slot_id is None
+
+
 def require_current_mail_session(session: MailAgentSession) -> None:
-    """Reject ended sessions and role-bearing sessions whose pane is stale."""
+    """Reject ended sessions, role-bearing sessions whose pane is stale and sessions without a
+    slot. It has no database: ``mail_session`` also compares the session with the binding of its pane."""
     if session.closed_at is not None:
         raise HTTPException(status_code=401, detail="session_token_closed")
-    if not settings.mail_capability_tokens_required:
-        return
+    if _lost_its_slot(session):
+        raise HTTPException(status_code=401, detail="session_token_stale")
     if session.mailbox_status == "offline":
         raise HTTPException(status_code=401, detail="session_token_stale")
     if session.team_slot_id is None:
@@ -85,19 +91,34 @@ async def _session_for_capability(db: AsyncSession, token: str) -> MailAgentSess
     return next((session for session in candidates if hmac.compare_digest(session.capability_token_hash, hashed)), None)
 
 
+async def _pane_is_bound_to_its_slot(db: AsyncSession, session: MailAgentSession) -> bool:
+    """Does the binding of the session's pane process still name its team and slot, and is the slot still that team's?"""
+    return await db.scalar(
+        select(AgentPaneBinding.id)
+        .join(AgentTeamSlot, AgentTeamSlot.id == AgentPaneBinding.slot_id)
+        .where(
+            AgentPaneBinding.pane_pid == session.bound_pane_pid,
+            AgentPaneBinding.pane_proc_start == session.bound_pane_proc_start,
+            AgentPaneBinding.slot_id == session.team_slot_id,
+            AgentPaneBinding.preset_id == session.team_preset_id,
+            AgentTeamSlot.preset_id == session.team_preset_id,
+        )
+    ) is not None
+
+
 async def mail_session(
     x_synth_city_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
-) -> Optional[MailAgentSession]:
+) -> MailAgentSession:
     """Resolve the calling session from its capability token."""
     if not x_synth_city_session_token:
-        if settings.mail_capability_tokens_required:
-            raise HTTPException(status_code=401, detail="session_token_required")
-        return None
+        raise HTTPException(status_code=401, detail="session_token_required")
 
     session = await _session_for_capability(db, x_synth_city_session_token)
     if session is not None:
         require_current_mail_session(session)
+        if not await _pane_is_bound_to_its_slot(db, session):
+            raise HTTPException(status_code=401, detail="session_token_stale")
         return session
     raise HTTPException(status_code=401, detail="session_token_invalid")
 
@@ -191,59 +212,45 @@ _PRESET_PATH_ID = TypeAdapter(int)
 _MEMBER_PATH_ID = TypeAdapter(Annotated[int, Field(ge=1, le=2**63 - 1)])
 
 
-async def factory_read_visibility(
-    x_synth_city_operator_token: str | None = Header(default=None),
-    x_synth_city_session_token: str | None = Header(default=None),
-    db: AsyncSession = Depends(get_db),
-    request: Request = None,
-) -> tuple:
-    """Partition shared reads by verified visibility without changing public read access."""
-    if request is not None and signin_enabled():
-        from app.api.v1.read_authority import ActorReadIdentity, read_identity
-        from app.services.principal import Principal
+async def factory_read_visibility(request: Request) -> tuple:
+    """Partition shared reads by the identity that the read gate checked."""
+    from app.api.v1.read_authority import ActorReadIdentity, read_identity
+    from app.services.principal import Principal
 
-        identity = read_identity(request)
-        if identity == "emergency_key":
+    identity = read_identity(request)
+    if identity == "emergency_key":
+        return ("operator",)
+    if isinstance(identity, Principal):
+        if identity.role == "admin":
             return ("operator",)
-        if isinstance(identity, Principal):
-            if identity.role == "admin":
-                return ("operator",)
-            return ("user", identity.user_id, identity.role)
-        if isinstance(identity, ActorReadIdentity):
-            return ("actor", identity.actor_id, tuple(sorted(identity.team_ids)))
-        if isinstance(identity, MailAgentSession):
-            return ("member", identity.id, identity.member_id, identity.team_preset_id, identity.team_slot_id)
-    if x_synth_city_operator_token:
-        try:
-            await require_operator(x_synth_city_operator_token)
-        except HTTPException:
-            pass
-        else:
-            return ("operator",)
-    if x_synth_city_session_token:
-        try:
-            session = await mail_session(x_synth_city_session_token, db)
-        except HTTPException:
-            pass
-        else:
-            return ("member", session.id, session.member_id, session.team_preset_id, session.team_slot_id)
-    return ("public",)
+        return ("user", identity.user_id, identity.role)
+    if isinstance(identity, ActorReadIdentity):
+        return ("actor", identity.actor_id, tuple(sorted(identity.team_ids)))
+    if isinstance(identity, MailAgentSession):
+        return ("member", identity.id, identity.member_id, identity.team_preset_id, identity.team_slot_id)
+    raise HTTPException(401, detail="signin_required")
 
 
-def _attribution_session_is_current(session: MailAgentSession) -> bool:
-    """Is this session fresh enough to be named in an audit event? (#945)
+SessionProblem = Literal["invalid", "closed", "stale"]
 
-    The strict rules, whatever ``mail_capability_tokens_required`` says: the session is not closed, its mailbox is not
-    offline, and a role-bearing (slot-bound) session has a recorded pane that is alive. This is local to attribution. It
-    does not change ``require_current_mail_session`` or any Mail authentication, and it never decides the write.
+
+def _attribution_session_problem(session: MailAgentSession) -> SessionProblem | None:
+    """Why this session is not fresh enough to be named in an audit event, or None if it is. (#945)
+
+    A fresh session is not closed, its mailbox is not offline, and it has a slot (#2641) and a recorded pane that is
+    alive. A person's write that carries such a session is refused (#1292).
+    This does not change ``require_current_mail_session`` or any Mail authentication.
     """
-    if session.closed_at is not None or session.mailbox_status == "offline":
-        return False
+    if session.closed_at is not None:
+        return "closed"
+    if session.mailbox_status == "offline" or _lost_its_slot(session):
+        return "stale"
     if session.team_slot_id is None:
-        return True
+        return None
     if session.bound_pane_pid is None or session.bound_pane_proc_start is None:
-        return False
-    return peer_process.pane_is_alive(session.bound_pane_pid, session.bound_pane_proc_start) is True
+        return "stale"
+    alive = peer_process.pane_is_alive(session.bound_pane_pid, session.bound_pane_proc_start)
+    return None if alive is True else "stale"
 
 
 async def operator_write_context(
@@ -256,23 +263,22 @@ async def operator_write_context(
     The principal determines the write authority. A usable Mail
     session token is the one server-derived fact (``mail_tool``, with the session id read from the session row, never
     from the request). The other paths are labels from the browser's Origin header: a configured origin reads ``ui``,
-    anything else ``api``. Neither proves who called. A token that is unknown, closed or stale does not refuse the
-    write; it is reported as ``session_invalid`` so the event records the write as unattributed.
+    anything else ``api``. Neither proves who called. ``session_problem`` says why a token names no session: it is
+    unknown (``invalid``), ``closed`` or ``stale``. The route-authority check refuses a write with one (#1292).
     """
     session = None
-    invalid = False
+    problem: SessionProblem | None = None
     if x_synth_city_session_token:
         match = await _session_for_capability(db, x_synth_city_session_token)
-        if match is not None and _attribution_session_is_current(match):
+        problem = "invalid" if match is None else _attribution_session_problem(match)
+        if problem is None:
             session = match
-        else:
-            invalid = True
     if session is not None:
         via = "mail_tool"
     else:
         via = "ui" if origin and origin in settings.cors_origins else "api"
     return {"via": via, "session_id": session.id if session is not None else None,
-            "member_id": session.member_id if session is not None else None, "session_invalid": invalid}
+            "member_id": session.member_id if session is not None else None, "session_problem": problem}
 
 
 def operator_audit_actor(context: dict | None) -> dict:
@@ -320,6 +326,27 @@ async def enforce_director_access_path(
     })
 
 
+async def _refuse_unusable_mail_token(
+    db: AsyncSession, context: dict, principal: "Principal | None", *, source: str, preset_id: int | None = None,
+) -> None:
+    """Refuse a person's write that also carries an unknown, closed or stale Mail token (#1292)."""
+    if context["session_problem"] is None:
+        return
+    from app.services import factory_audit_service as audit
+
+    code = f"session_token_{context['session_problem']}"
+    # Recording the refusal commits. The refused request must not renew the person's session with it.
+    await db.rollback()
+    preset = await db.get(AgentTeamPreset, preset_id) if preset_id is not None and 0 < preset_id < 2**63 else None
+    with _audit_principal(principal):
+        await audit.record_observation(
+            db, event_kind="policy_change", source=source, occurred_at=datetime.now(timezone.utc),
+            actor=operator_audit_actor(context), team_preset_id=preset.id if preset is not None else None,
+            action_outcome="rejected", sanitized_reason=code,
+        )
+    raise HTTPException(status_code=401, detail=code)
+
+
 async def _uses_operator_key(request: Request, principal: "Principal") -> bool:
     if principal.role != "admin" or principal.credential != "emergency_key":
         return False
@@ -346,15 +373,15 @@ async def _authorize_user_route(
     from app.services.principal import resolve_principal, validate_supplied_operator_key
 
     holder = authority.holder
-    if authority.allow_user_session and signin_enabled() and USER_SESSION_HEADER in request.headers:
+    if authority.allow_user_session and USER_SESSION_HEADER in request.headers:
         holder = "any_user"
-    if holder == "settings" and not settings.operator_token:
-        return None
     session_token = request.headers.get("x-synth-city-session-token")
+    source = f"director_action.{request.scope['route'].name}"
+    is_write = request.method not in _READ_METHODS
     if SESSION_HEADER not in request.headers and session_token and (
         holder == "agent_or_team_director" or authority.allow_mail_session
     ):
-        session_supplied = USER_SESSION_HEADER in request.headers and signin_enabled()
+        session_supplied = USER_SESSION_HEADER in request.headers
         if session_supplied:
             await validate_supplied_operator_key(request.headers.get("x-synth-city-operator-token"))
         mail_identity = await mail_session(session_token, db)
@@ -364,15 +391,21 @@ async def _authorize_user_route(
     if context is None:
         context = await operator_write_context(origin=request.headers.get("origin"),
                                                x_synth_city_session_token=session_token, db=db)
-    route_name = request.scope["route"].name
     preset_id = None
-    # Preserve the team attribution of the preset patch's existing Mail refusal.
-    if route_name == "update_preset" and context["via"] == "mail_tool":
+    # Preserve the team attribution of the preset patch's Mail refusals.
+    if request.scope["route"].name == "update_preset" and session_token:
         try:
             preset_id = _PRESET_PATH_ID.validate_python(request.path_params.get("preset_id"))
         except ValidationError:
             pass
-    principal = await resolve_principal(request, db, context, source=f"director_action.{route_name}", preset_id=preset_id)
+    principal = await resolve_principal(request, db, context, source=source, preset_id=preset_id)
+    if is_write:
+        await _refuse_unusable_mail_token(db, context, principal, source=source, preset_id=preset_id)
+    if principal.credential == "session":
+        # Finish the session's last-use write before the handler starts. Its row must not stay locked while the handler
+        # waits for the policy lock: an end of access takes these locks in the other order (#2885). Nothing else is
+        # pending here, so a later refusal still takes back all of the handler's work.
+        await db.commit()
     via_supervisor = principal.credential == "supervisor_pane"
     if (via_supervisor or holder in {"admin", "settings"}) and principal.role != "admin":
         raise HTTPException(403, detail={"code": "admin_required"})
@@ -491,7 +524,7 @@ def _wake_precheck(request: Request) -> None:
     mail, key = "x-synth-city-session-token" in headers, "x-synth-city-operator-token" in headers
     if mail and key:
         raise HTTPException(status_code=400, detail="wake_principal_ambiguous")
-    if not mail and not key and not (signin_enabled() and USER_SESSION_HEADER in headers):
+    if not mail and not key and USER_SESSION_HEADER not in headers:
         raise HTTPException(status_code=401, detail="wake_auth_required")
 
 
@@ -509,7 +542,7 @@ async def _record_wake_refusal(request: Request, db: AsyncSession, exc: HTTPExce
         actor_type, source = "session_unverified", "manual_session"
     elif key:
         actor_type, source = "operator_unverified", "manual_operator"
-    elif signin_enabled() and USER_SESSION_HEADER in headers:
+    elif USER_SESSION_HEADER in headers:
         actor_type, source = "director_unverified", "manual_director"
     else:
         actor_type, source = "anonymous", "manual_anonymous"
@@ -552,26 +585,6 @@ def route_mail_session(request: Request) -> MailAgentSession | None:
     return identity if isinstance(identity, MailAgentSession) else None
 
 
-async def require_operator_for_writes(
-    request: Request,
-    x_synth_city_operator_token: str | None = Header(default=None),
-) -> None:
-    """Guard the writes of a router that changes the controller's own settings.
-
-    Hooks, MCP servers and the status line are commands that run as the
-    controller, and the MCP test route starts a configured command at once, so
-    a write on these routers is as strong as running a command. When a Director
-    key is configured, every write needs it; reads stay open.
-
-    An install without a configured key (one user on a laptop) keeps working as
-    before. That is deliberate and is the only difference from require_operator,
-    which refuses with 503 when no key is configured.
-    """
-    if request.method in _READ_METHODS or not settings.operator_token:
-        return
-    await require_operator(x_synth_city_operator_token)
-
-
 async def require_operator_for_file_access(
     x_synth_city_operator_token: str | None = Header(default=None),
     request: Request = None,
@@ -579,12 +592,9 @@ async def require_operator_for_file_access(
     """Guard the routes that return or change the content of a file the caller names (config viewer, memory editor).
 
     Codebase audit 2026-11-30, WS-3 CRIT-1: unlike other settings reads, these return file content, and the API process
-    can read every file on the machine. When a Director key is configured, every method needs it, reads included. An
-    install without a key keeps working as before, like require_operator_for_writes. The path allowlist
-    (app.utils.safe_paths) applies in both cases.
+    can read every file on the machine. Every method needs an admin's session or the emergency key, reads included. The
+    path allowlist (app.utils.safe_paths) applies too.
     """
-    if not settings.operator_token:
-        return
     await require_operator(x_synth_city_operator_token, request=request)
 
 

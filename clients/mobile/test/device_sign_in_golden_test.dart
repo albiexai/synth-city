@@ -64,7 +64,9 @@ void main() {
           );
           expect(find.text('Sign in needed'), findsOneWidget);
           await capture('ready');
-          await t.tap(find.text('Sign in').hitTestable());
+          await t.ensureVisible(find.text('Read only'));
+          await t.pumpAndSettle();
+          await t.tap(find.text('Read only').hitTestable());
           await t.pumpAndSettle();
           expect(find.text(fakeCode), findsOneWidget);
           expect(find.text(deviceOrigin.origin), findsOneWidget);

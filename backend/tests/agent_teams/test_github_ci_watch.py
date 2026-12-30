@@ -1,16 +1,18 @@
 """Required-check completion is durable and bound to explicit identities."""
+import sqlite3
 from datetime import datetime
 
 from contextlib import asynccontextmanager
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import inspect as sqlalchemy_inspect, select
+from sqlalchemy import inspect as sqlalchemy_inspect, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
 import app.models.github_work_progress  # Register snapshot tables before isolated fixture create_all.
-from app.models.database import (AgentTeamPreset, AgentTeamSlot, GithubAttemptScopeRevision, GithubWorkItem, GithubWorkspace,
+from app.models.database import (AgentTeamPreset, AgentTeamSlot, GithubAttemptScopeRevision, GithubRequiredCheckRecipient,
+    GithubRequiredCheckWatch, GithubWorkItem, GithubWorkspace,
     MailAgentSession, MailMessage, MailTeamMember, TeamGithubScope)
 from app.models.schemas import FactoryDeliveryPolicy
 from app.services.github_ci_watch_service import GithubCIWatchService
@@ -342,6 +344,48 @@ async def test_same_head_rerun_updates_view_without_new_completion_event(db,monk
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["recipient_not_current", "recipient_already_claimed", "policy_changed"])
+async def test_an_observation_that_stops_early_leaves_no_write_open(tmp_path, monkeypatch, reason):
+    async with _watch_database(tmp_path) as db:
+        _, scope, item, members, policy = await seed(db)
+        wakes = []
+        svc = service(monkeypatch, wakes)
+        await bind(svc, db, item, members)
+        await svc.observe(db, scope, item, HEAD, checks(first='failure'), policy)
+        assert sorted(wakes) == [members[0].id, members[1].id]
+        if reason == "policy_changed":
+            policy = FactoryDeliveryPolicy(required_checks=[{'name': 'backend', 'app_slug': 'github-actions'}])
+        elif reason == "recipient_not_current":  # A reviewer is no recipient of a failure.
+            watch_id = await db.scalar(select(GithubRequiredCheckWatch.id))
+            db.add(GithubRequiredCheckRecipient(watch_id=watch_id, member_id=members[2].id, wake_state='pending'))
+        else:
+            await db.execute(update(GithubRequiredCheckRecipient).values(wake_state='pending'))
+            real = svc._wake
+
+            async def wake(session, context, watch_id):
+                claim = svc._claim
+
+                async def claimed_elsewhere(*args):  # Another poll takes the recipients after this one listed them.
+                    held = await claim(*args)
+                    await session.execute(update(GithubRequiredCheckRecipient).values(wake_state='claimed'))
+                    return held
+                monkeypatch.setattr(svc, '_claim', claimed_elsewhere)
+                return await real(session, context, watch_id)
+            monkeypatch.setattr(svc, '_wake', wake)
+        await db.commit()
+
+        await svc.observe(db, scope, item, HEAD, checks(first='failure'), policy)
+
+        assert len(wakes) == 2  # Nobody is woken again.
+        other = sqlite3.connect(tmp_path / 'watch.db', timeout=0, isolation_level=None)
+        try:
+            other.execute('BEGIN IMMEDIATE')  # Refused while the observation still holds its write.
+        finally:
+            other.close()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_hold_during_mail_bundle_rolls_back_before_commit(db,monkeypatch):
     from app.services.agent_mail_service import agent_mail_service
     _,scope,item,members,policy=await seed(db);wakes=[];svc=service(monkeypatch,wakes)
@@ -523,6 +567,8 @@ async def _check_v1_hold_during_actual_mail_wake_prevents_transport(db, monkeypa
         if args[1]=='display-message':
             target=args[4]
             return SimpleNamespace(stdout=f'{target}|{100+int(target[1:])}')
+        if args[1]=='capture-pane':
+            return SimpleNamespace(returncode=0,stdout='')  # a box read
         sent.append((args[-1]=='Enter',bool(held)))
         return SimpleNamespace(stdout='')
     monkeypatch.setattr(agent_mail_service,'sync_observed_sessions',sync)
@@ -545,15 +591,13 @@ async def test_v1_registration_revalidates_leader_session_after_pull_read(tmp_pa
 
 
 async def _check_v1_registration_revalidates_leader_session_after_pull_read(db, monkeypatch, stale_during_read):
-    from app.models.database import MailAgentSession, GithubRequiredCheckWatch
+    from app.models.database import MailAgentSession
     from app.api.v1.deps import require_current_mail_session
-    from app.config import settings
     from app.utils import peer_process
     team,scope,item,members,policy=await seed(db);svc=service(monkeypatch,[])
     session=MailAgentSession(member_id=members[0].id,source='mcp',provider='codex-cli',session_key='v1-current-leader',team_preset_id=team.id,team_slot_id=members[0].team_slot_id,capability_token_hash='synthetic-hash',bound_pane_pid=123,bound_pane_proc_start='start',mailbox_status='connected')
     db.add(session);await db.commit()
     alive=[True]
-    monkeypatch.setattr(settings,'mail_capability_tokens_required',True)
     monkeypatch.setattr(peer_process,'pane_is_alive',lambda *args:alive[0])
     require_current_mail_session(session)
     original=svc._read_pull
@@ -680,6 +724,8 @@ async def _check_actual_transport_rechecks_authority_before_text_and_enter(db, m
         if args[1]=='display-message':
             target=args[4]
             return SimpleNamespace(stdout=f'{target}|{100+int(target[1:])}')
+        if args[1]=='capture-pane':
+            return SimpleNamespace(returncode=0,stdout='')  # a box read
         sends.append((args[3],args[-1]=='Enter'))
         return SimpleNamespace(stdout='')
     monkeypatch.setattr('app.services.agent_mail_service.subprocess.run',run)

@@ -18,8 +18,11 @@ const guideSidebar = [
     items: [
       { text: 'Factory Operating Model', link: '/guide/operating-model' },
       { text: 'Autonomous GitHub Dispatch', link: '/autonomy' },
+      { text: 'Dependencies Between Issues', link: '/guide/dependencies' },
       { text: 'Supervised Factory Playbook', link: '/guide/supervised-factory-playbook' },
       { text: 'Supervisor Guide', link: '/guide/supervisor-guide' },
+      { text: 'Chat with your Supervisor', link: '/features/supervisor-chat' },
+      { text: 'Connect Slack', link: '/guide/connect-slack' },
       { text: 'Security Model', link: '/guide/security' },
       { text: 'Upgrades & Factory Backups', link: '/guide/upgrades-and-backups' },
       { text: 'Moving to v4.0.0', link: '/guide/migration-v4' },

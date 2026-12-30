@@ -11,15 +11,16 @@ import re
 import secrets
 import subprocess
 import time
+import weakref
 from uuid import uuid4
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Awaitable, Callable, List, Optional
+from typing import Any, Awaitable, Callable, Collection, List, Optional
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.database import (
     AgentPaneBinding,
@@ -38,6 +39,7 @@ from app.models.database import (
     MailWakeAttempt,
     TeamDirector,
     TeamGithubScope,
+    UserSession,
 )
 from app.models.schemas import (
     MAIL_MESSAGE_KINDS,
@@ -52,7 +54,7 @@ from app.models.schemas import (
 )
 from app.services import decision_wait_service as decision_waits
 from app.services.agent_bridge.discovery import discover_agent_sessions
-from app.services.user_sessions import signin_enabled
+from app.services.user_sessions import live_session_method
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
 from app.utils.tmux_text import literal_send_commands
@@ -65,7 +67,12 @@ MCP_HEARTBEAT_TTL_SECONDS = 3600
 OBSERVED_TTL_SECONDS = 300
 STALE_REQUEST_MINUTES = 15
 AUTO_NUDGE_COOLDOWN_SECONDS = 30
-TMUX_ENTER_DELAY_SECONDS = 0.25
+HELD_BACK_REASON = "cooldown"  # of a wake that the cooldown held back, with the receipts that asked: "cooldown:7"
+# #2777: a Mail server's own proposal for its token, at least 256 bits (43 URL-safe characters).
+_PROPOSED_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43,128}")
+_MAX_REGISTRATION_PROOFS = 4096
+# The wait before a wake's Enter when the input box cannot be read (#3502). A shorter one adds a line instead.
+TMUX_ENTER_DELAY_SECONDS = 1.0
 TMUX_WAKE_PROVIDERS = {"claude-code", "codex-cli", "copilot-cli", "opencode-cli", "pi-cli", "muse-cli", "antigravity-cli", "omp-cli"}
 LEGACY_SYSTEM_PAYLOAD_KINDS = {
     "github_backlog_reconcile", "github_owner_followup",
@@ -84,7 +91,7 @@ LEGACY_SYSTEM_SUBJECTS = {
 }
 LEGACY_SYSTEM_SUBJECT_PATTERN = re.compile(
     r"(?:Autonomous dispatch|Continuation progress check|Recovery proposal requested|"
-    r"Release needed|Ack needed|Unread dispatch brief|Progress check|Blocker merged|Observation pause): issue #[0-9]+"
+    r"Release needed|Release retrying|Ack needed|Unread dispatch brief|Progress check|Blocker merged|Observation pause): issue #[0-9]+"
     r"|GitHub dispatch handoff: work item [0-9]+"
     r"|Owner turn completed: inspect remaining issue #[0-9]+"
     r"|Approved continuation revision [0-9]+ for work item [0-9]+"
@@ -107,6 +114,32 @@ class MailAuthorityError(ValueError):
         self.detail = detail
         self.status_code = status_code
         super().__init__(detail)
+
+
+def is_browser_actor(actor) -> bool:
+    """Is this row a browser tab's? A deleted user leaves only the admission behind."""
+    return actor.browser_user_id is not None or actor.browser_admission is not None
+
+
+@dataclass(frozen=True)
+class ActorCredential:
+    """What let a request in. The actor's row can get another token and session while the request runs."""
+    token_hash: str = field(repr=False)
+    session_id: int | None
+    user_id: int | None
+
+    @classmethod
+    def of(cls, actor) -> "ActorCredential":
+        return cls(actor.token_hash, actor.browser_session_id, actor.browser_user_id)
+
+    async def session_ended(self, db: AsyncSession) -> bool:
+        return await live_session_method(db, self.session_id, self.user_id) is None
+
+
+class ActorCredentialChanged(PermissionError):
+    """The credential that let a request in ended before the request could write."""
+    def __init__(self):
+        super().__init__("external_actor_credential_changed")
 
 
 class ActorSendScopeError(PermissionError):
@@ -160,6 +193,94 @@ class AgentMailService:
 
     def __init__(self) -> None:
         self._last_auto_nudge_at: dict[int, datetime] = {}
+        # #2725, in memory only: the number of the latest wake per pane, and the follow-ups that wait.
+        self._wake_generations: dict[str, int] = {}
+        self._wake_follow_ups: set[asyncio.Task] = set()
+        self._pane_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # one dict for each event loop
+        # #2777, both in memory only. (session_key, token hash) -> the process that registered it.
+        self._registration_proofs: dict[tuple[str, str], tuple[int, str, int, str]] = {}
+        # (session_key, token hash) -> pane pid, pane start and wake reason: its own Mail server was refused.
+        self._refused_registrations: dict[tuple[str, str | None], tuple[int, str, str]] = {}
+
+    @staticmethod
+    def is_proposed_token(value: str) -> bool:
+        return _PROPOSED_TOKEN_RE.fullmatch(value) is not None
+
+    @staticmethod
+    def _registering_process(pane: Optional[peer_process.PeerPane]) -> tuple[int, str, int, str] | None:
+        """The kernel-resolved caller: its pane, process id and start time. None when any part is unproven."""
+        stat = peer_process.read_proc_stat(pane.peer_pid) if pane is not None else None
+        return (pane.pane_pid, pane.pane_proc_start, pane.peer_pid, stat[1]) if stat is not None else None
+
+    async def _require_registering_process(
+        self, db: AsyncSession, session: MailAgentSession,
+        pane: Optional[peer_process.PeerPane], proposed_token: str | None,
+    ) -> None:
+        """#2777: while the registering process is on record, only that process may repeat the registration.
+
+        A proposal is the repeat of a lost reply, so it needs the record. Without one, as after a restart, a repeat
+        that presents the token behaves as before.
+        """
+        stored = session.capability_token_hash
+        proof = self._registration_proofs.get((session.session_key, stored)) if stored else None
+        refusal = None
+        if proposed_token is not None and not (
+            stored and hmac.compare_digest(stored, self.hash_capability_token(proposed_token))
+        ):
+            refusal = ("session_token_invalid", 401)
+        elif proof is None:
+            if proposed_token is not None:
+                refusal = ("token_required_for_rebind", 409)
+        else:
+            process = self._registering_process(pane)
+            if process is None or process[:3] != proof[:3]:
+                refusal = ("session_token_stale", 401)
+            elif process[3] != proof[3]:
+                refusal = ("session_token_stale", 401)
+        if refusal is not None:
+            await db.rollback()
+            raise MailAuthorityError(refusal[0], status_code=refusal[1])
+
+    async def note_refused_registration(
+        self, db: AsyncSession, session_key: str, pane: Optional[peer_process.PeerPane], *, proposed: bool,
+    ) -> None:
+        """#2777: remember that a registration's own Mail server was refused, for the team page.
+
+        Only the pane the registration is bound to counts. While its process is on record, a refusal of any other
+        process says nothing about the member. A repeat that cannot be verified proves no token missing.
+        """
+        session = await self.peek_session_by_key(db, session_key) if pane is not None else None
+        if session is None or (session.bound_pane_pid, session.bound_pane_proc_start) != (
+            pane.pane_pid, pane.pane_proc_start,
+        ):
+            return
+        key = (session.session_key, session.capability_token_hash)
+        proof = self._registration_proofs.get(key)
+        reason = "mail_token_missing"
+        if proof is not None:
+            process = self._registering_process(pane)
+            if pane.peer_pid != proof[2] or (process is not None and process != proof):
+                return
+            if process is None:
+                if not proposed:
+                    return  # It presents a token, so nothing is known to be missing.
+                reason = "mail_retry_unverified"
+        self._refused_registrations[key] = (pane.pane_pid, pane.pane_proc_start, reason)
+
+    def refused_registration(self, sessions: list[MailAgentSession]) -> str | None:
+        """The wake reason when the member's current registration was refused, else None."""
+        if not self._refused_registrations:
+            return None
+        current = max((s for s in sessions if s.source == "mcp" and s.closed_at is None),
+                      key=lambda s: s.id, default=None)
+        key = (current.session_key, current.capability_token_hash) if current is not None else None
+        entry = self._refused_registrations.get(key)
+        if entry is None:
+            return None
+        if peer_process.pane_is_alive(entry[0], entry[1]) is False:
+            del self._refused_registrations[key]
+            return None
+        return entry[2]
 
     def _repo_member_values(self, cwd: str) -> dict[str, str | int | None]:
         ident = derive_repo_identity(cwd)
@@ -276,7 +397,7 @@ class AgentMailService:
     async def register_session(
         self, db: AsyncSession, request: MailAgentRegisterRequest,
         *, pane: Optional[peer_process.PeerPane] = None,
-        require_existing_token: bool = False, capability_token: str | None = None,
+        capability_token: str | None = None, proposed_token: str | None = None,
     ) -> tuple[MailTeamMember, MailAgentSession]:
         if pane is not None:
             await db.execute(sqlite_insert(MailPaneLifecycle).values(
@@ -318,19 +439,19 @@ class AgentMailService:
             if guard.rowcount != 1:
                 await db.rollback()
                 raise MailAuthorityError("session_token_closed", status_code=409)
-            if require_existing_token:
-                if not capability_token or not session.capability_token_hash:
-                    await db.rollback()
-                    raise MailAuthorityError("token_required_for_rebind", status_code=409)
-                if not hmac.compare_digest(session.capability_token_hash, self.hash_capability_token(capability_token)):
-                    await db.rollback()
-                    raise MailAuthorityError("session_token_invalid", status_code=401)
-                if session.team_slot_id is not None and (
-                    pane is None or session.bound_pane_pid != pane.pane_pid
-                    or session.bound_pane_proc_start != pane.pane_proc_start
-                ):
-                    await db.rollback()
-                    raise MailAuthorityError("session_token_stale", status_code=401)
+            if not capability_token or not session.capability_token_hash:
+                await db.rollback()
+                raise MailAuthorityError("token_required_for_rebind", status_code=409)
+            if not hmac.compare_digest(session.capability_token_hash, self.hash_capability_token(capability_token)):
+                await db.rollback()
+                raise MailAuthorityError("session_token_invalid", status_code=401)
+            if session.team_slot_id is not None and (
+                pane is None or session.bound_pane_pid != pane.pane_pid
+                or session.bound_pane_proc_start != pane.pane_proc_start
+            ):
+                await db.rollback()
+                raise MailAuthorityError("session_token_stale", status_code=401)
+            await self._require_registering_process(db, session, pane, proposed_token)
         is_new_session = session is None
         old_member_id = session.member_id if session is not None else None
         old_provider = session.provider if session is not None else None
@@ -401,11 +522,30 @@ class AgentMailService:
         if pane is not None:
             session.bound_pane_pid = pane.pane_pid
             session.bound_pane_proc_start = pane.pane_proc_start
+        adopted = None
+        if is_new_session and proposed_token is not None:
+            # #2777: the hash is committed with the row, so the process that proposed it can always repeat.
+            adopted = session.capability_token_hash = self.hash_capability_token(proposed_token)
+        process = self._registering_process(pane) if adopted else None
         try:
+            if adopted:
+                await db.flush()  # Takes SQLite's writer lock, so no other insert can slip past the check below.
+                if await db.scalar(select(MailAgentSession.id).where(
+                    MailAgentSession.capability_token_hash == adopted, MailAgentSession.id != session.id,
+                ).limit(1)):
+                    await db.rollback()
+                    raise MailAuthorityError("session_token_invalid", status_code=401)
             await db.commit()
         except IntegrityError as exc:
             await db.rollback()
             raise MailAuthorityError("session_key_conflict", status_code=409) from exc
+        if process is not None:
+            # Recorded only after the commit, so a registration that lost cannot replace another one's record.
+            self._registration_proofs[(request.session_key, adopted)] = process
+            if len(self._registration_proofs) > _MAX_REGISTRATION_PROOFS:
+                del self._registration_proofs[next(iter(self._registration_proofs))]
+        if request.source == "mcp":  # A hook registers without the Mail server, so it clears nothing.
+            self._refused_registrations.pop((session.session_key, session.capability_token_hash), None)
         await db.refresh(member)
         await db.refresh(session)
         return member, session
@@ -1131,12 +1271,6 @@ class AgentMailService:
             owned_teams = await teams_acting(db, external_actor_id)
             bound_teams = select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == external_actor_id)
             roster_scope = MailTeamMember.team_preset_id.in_(bound_teams if owned_teams is None else owned_teams)
-            if owned_teams is None and not signin_enabled():
-                never_bound = select(MailExternalActor.id).where(
-                    MailExternalActor.id == external_actor_id,
-                    MailExternalActor.was_bound_as_supervisor.is_(False),
-                ).exists() & ~bound_teams.exists()
-                roster_scope = or_(roster_scope, never_bound)
             team_filters.append(roster_scope)
         if team_filters:
             member_query = member_query.where(*team_filters)
@@ -1226,6 +1360,7 @@ class AgentMailService:
         bypass_nudge_cooldown: bool = False,
         nudge_prompt: str = INBOX_CHECK_PROMPT,
         sender_actor_id: Optional[int] = None,
+        sender_credential: ActorCredential | None = None,
         authenticated_sender_member_id: Optional[int] = None,
         delivery_key: Optional[str] = None,
         operator_authorized: bool = False,
@@ -1241,6 +1376,7 @@ class AgentMailService:
             bypass_nudge_cooldown=bypass_nudge_cooldown,
             nudge_prompt=nudge_prompt,
             sender_actor_id=sender_actor_id,
+            sender_credential=sender_credential,
             authenticated_sender_member_id=authenticated_sender_member_id,
             delivery_key=delivery_key,
             operator_authorized=operator_authorized,
@@ -1282,6 +1418,7 @@ class AgentMailService:
         bypass_nudge_cooldown: bool = False,
         nudge_prompt: str = INBOX_CHECK_PROMPT,
         sender_actor_id: Optional[int] = None,
+        sender_credential: ActorCredential | None = None,
         authenticated_sender_member_id: Optional[int] = None,
         delivery_key: Optional[str] = None,
         authoritative_approval_round: int | None = None,
@@ -1362,6 +1499,7 @@ class AgentMailService:
                 db,
                 request,
                 sender_actor_id=sender_actor_id,
+                sender_credential=sender_credential,
                 sender_type=sender_type,
                 authenticated_sender_member_id=authenticated_sender_member_id,
                 authoritative_approval_round=authoritative_approval_round,
@@ -1376,6 +1514,7 @@ class AgentMailService:
                         db,
                         request,
                         sender_actor_id=sender_actor_id,
+                        sender_credential=sender_credential,
                         sender_type=sender_type,
                         authenticated_sender_member_id=authenticated_sender_member_id,
                         delivery_key=delivery_key,
@@ -1407,13 +1546,14 @@ class AgentMailService:
                     )
                 recipients = await self.recipient_ids_for_message(db, message.id)
         if commit:
-            if created:
-                await db.commit()
-                await db.refresh(message)
+            # Also for a delivery that exists already: its refused insert keeps the write open (#3266).
+            await db.commit()
+            await db.refresh(message)
             if created and auto_nudge:
                 await self.auto_nudge_members(
                     db,
                     recipients,
+                    message_ids=[message.id],
                     bypass_cooldown=bypass_nudge_cooldown,
                     nudge_prompt=nudge_prompt,
                 )
@@ -1646,23 +1786,72 @@ class AgentMailService:
             recipients.discard(sender_member_id)
         return recipients
 
-    async def lock_actor_send_scope(self, db: AsyncSession, actor_id: int) -> ActorSendScope | None:
-        """Lock the send authority through receipt creation. None preserves legacy sends."""
-        from app.services.supervisor_ownership import teams_acting
+    @staticmethod
+    async def _lock_browser_session(db: AsyncSession, credential: ActorCredential) -> None:
+        """Lock the user and the session that let a browser's request in."""
+        await db.execute(select(FactoryUser.id).where(
+            FactoryUser.id == credential.user_id,
+        ).with_for_update(key_share=True))
+        # An update that changes nothing locks the row on PostgreSQL and takes the write lock on SQLite.
+        await db.execute(
+            update(UserSession).where(UserSession.id == credential.session_id)
+            .values(revoked_at=UserSession.revoked_at).execution_options(synchronize_session=False)
+        )
 
-        # An update takes a SQLite write lock and also serializes PostgreSQL sends
-        # with changes to this actor's bindings until the receipts are committed.
-        actor = (await db.execute(
+    async def _lock_actor(self, db: AsyncSession, actor_id: int, credential: ActorCredential | None):
+        """Lock and return the actor's row as it is now. The order is the user, the session, the actor."""
+        # The policy lock can be this user's row, and it comes before the session.
+        # For another user, a new tab or an audit event needs this row last, for its foreign key. A key-share lock lets
+        # that check pass, and a role change or a removal still waits.
+        # A sign-out waits for the commit or comes before it.
+        if credential is not None:
+            await self._lock_browser_session(db, credential)
+        # An update takes a SQLite write lock and also serializes PostgreSQL writes
+        # with changes to this actor's credential and bindings until the commit.
+        return (await db.execute(
             update(MailExternalActor)
             .where(MailExternalActor.id == actor_id)
             .values(was_bound_as_supervisor=MailExternalActor.was_bound_as_supervisor)
             .returning(MailExternalActor.was_bound_as_supervisor, MailExternalActor.browser_user_id,
-                       MailExternalActor.browser_admission)
+                       MailExternalActor.browser_admission, MailExternalActor.browser_session_id,
+                       MailExternalActor.token_hash, MailExternalActor.revoked_at)
         )).one_or_none()
+
+    @staticmethod
+    def _still_let_in(actor, credential: ActorCredential | None) -> bool:
+        """The actor, a tab or a tool, can be revoked or get another token after its request was let in."""
+        return actor.revoked_at is None and credential == ActorCredential.of(actor)
+
+    async def lock_actor_credential(
+        self, db: AsyncSession, actor_id: int, credential: ActorCredential | None,
+    ) -> None:
+        """Lock the authority of an actor's write that is not a send. An ended credential writes nothing."""
+        actor = await self._lock_actor(db, actor_id, credential)
+        if actor is None or not self._still_let_in(actor, credential):
+            await db.rollback()
+            raise ActorCredentialChanged
+        await self.require_live_session(db, credential)
+
+    @staticmethod
+    async def require_live_session(db: AsyncSession, credential: ActorCredential) -> None:
+        """A tab's session can expire while its request waits for a lock, so call this after the last one."""
+        if credential.session_id is not None and await credential.session_ended(db):
+            await db.rollback()
+            raise ActorCredentialChanged
+
+    async def lock_actor_send_scope(
+        self, db: AsyncSession, actor_id: int, credential: ActorCredential | None = None,
+    ) -> ActorSendScope:
+        """Lock the send authority through receipt creation."""
+        from app.services.supervisor_ownership import teams_acting
+
+        actor = await self._lock_actor(db, actor_id, credential)
         supervisor_refusal = "supervisor_actor_not_bound"
         browser_refusal = "external_actor_send_forbidden"
         if actor is None:
             return ActorSendScope(set(), supervisor_refusal)
+        if not self._still_let_in(actor, credential):
+            return ActorSendScope(set(), browser_refusal)
         bound_teams = set(await db.scalars(
             select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor_id)
             .order_by(AgentTeamPreset.id).with_for_update()
@@ -1672,14 +1861,12 @@ class AgentMailService:
             bound_teams &= owned_teams
         tool_scope = (ActorSendScope(bound_teams, supervisor_refusal)
                       if owned_teams is not None or actor.was_bound_as_supervisor or bound_teams else None)
-        if not signin_enabled():
-            return tool_scope
         if actor.browser_user_id is None:
             return tool_scope or ActorSendScope(set(), browser_refusal)
         role = await db.scalar(select(FactoryUser.role).where(
             FactoryUser.id == actor.browser_user_id, FactoryUser.removed_at.is_(None),
             FactoryUser.browser_actor_admission == actor.browser_admission,
-        ).with_for_update())
+        ).with_for_update(key_share=True))
         if role == "admin":
             return tool_scope or ActorSendScope(None, browser_refusal)
         if role != "member":
@@ -1729,6 +1916,7 @@ class AgentMailService:
         *,
         sender_type: str,
         sender_actor_id: Optional[int] = None,
+        sender_credential: ActorCredential | None = None,
         authenticated_sender_member_id: Optional[int] = None,
         delivery_key: Optional[str] = None,
         authoritative_approval_round: int | None = None,
@@ -1742,7 +1930,8 @@ class AgentMailService:
             raise ValueError("messages cannot have both sender_member_id and sender_actor_id")
         is_broadcast = request.recipient_member_id is None and request.thread_root_id is None
         send_scope = (
-            await self.lock_actor_send_scope(db, sender_actor_id) if sender_actor_id is not None else None
+            await self.lock_actor_send_scope(db, sender_actor_id, sender_credential)
+            if sender_actor_id is not None else None
         )
         try:
             if send_scope is not None and send_scope.team_ids is not None and request.thread_root_id is not None:
@@ -1818,6 +2007,10 @@ class AgentMailService:
                     authenticated_sender_member_id=authenticated_sender_member_id,
                 )
 
+        # The session can expire while the send waits for its locks, so this comes after them and before the first write.
+        if (sender_credential is not None and sender_credential.session_id is not None
+                and await sender_credential.session_ended(db)):
+            raise ActorSendScopeError(send_scope.refusal_code)
         message = MailMessage(
             thread_root_id=request.thread_root_id,
             kind=request.kind,
@@ -2584,6 +2777,61 @@ class AgentMailService:
         )
         return session_id is not None
 
+    def _pane_lock(self, pane_id: str) -> asyncio.Lock:
+        locks = self._pane_locks.setdefault(asyncio.get_running_loop(), {})
+        return locks.setdefault(pane_id, asyncio.Lock())
+
+    def wake_generation(self, pane_id: str) -> int:
+        return self._wake_generations.get(pane_id, 0)
+
+    def _next_wake_generation(self, pane_id: str) -> int:
+        self._wake_generations[pane_id] = self.wake_generation(pane_id) + 1
+        return self._wake_generations[pane_id]
+
+    async def _verified_pane_start(self, db: AsyncSession, pane: MailAgentSession, now: datetime) -> str | None:
+        """The start time of the pane's process, from the fresh authenticated bindings of this pane, or None."""
+        starts = await db.scalars(select(MailAgentSession.bound_pane_proc_start).where(
+            MailAgentSession.member_id == pane.member_id,
+            MailAgentSession.provider == pane.provider,
+            MailAgentSession.source == "mcp",
+            MailAgentSession.mailbox_status == "connected",
+            MailAgentSession.closed_at.is_(None),
+            MailAgentSession.capability_token_hash.is_not(None),
+            MailAgentSession.last_seen_at >= now - timedelta(seconds=MCP_HEARTBEAT_TTL_SECONDS),
+            MailAgentSession.bound_pane_pid == pane.pid,
+            MailAgentSession.bound_pane_proc_start.is_not(None),
+        ))
+        live = [start for start in set(starts.all()) if peer_process.pane_is_alive(pane.pid, start) is True]
+        return live[0] if len(live) == 1 else None
+
+    async def _schedule_wake_follow_up(
+        self, db: AsyncSession, pane: MailAgentSession, *, attempt_id: int, member_id: int, prompt: str,
+        generation: int, entered_at: float, press: bool,
+    ) -> None:
+        """After a sent wake, look later whether its text stayed in the input line. This never fails the wake."""
+        try:
+            from app.services import unsent_prompt_service as unsent  # it imports this module
+
+            if pane.provider not in unsent.SUPPORTED_PROVIDERS:
+                return
+            pane_start = await self._verified_pane_start(db, pane, datetime.utcnow())
+            if pane_start is None:
+                return
+            member = await db.get(MailTeamMember, member_id)
+            preset = await db.get(AgentTeamPreset, member.team_preset_id) if member.team_preset_id else None
+            sent = unsent.SentWake(
+                attempt_id=attempt_id, member_id=member_id, provider=pane.provider, pane_id=pane.pane_id,
+                pane_pid=pane.pid, pane_start=pane_start, prompt=prompt, generation=generation, entered_at=entered_at,
+                team_was_autonomous=bool(preset and preset.autonomy_enabled),
+            )
+            factory = async_sessionmaker(db.bind, expire_on_commit=False)
+            task = asyncio.create_task(unsent.follow_up_wake(sent, session_factory=factory, press=press))
+        except Exception as exc:
+            logger.warning("wake follow-up not scheduled: %s", type(exc).__name__)
+            return
+        self._wake_follow_ups.add(task)
+        task.add_done_callback(self._wake_follow_ups.discard)
+
     def _send_tmux_inbox_check(
         self,
         session: MailAgentSession,
@@ -2613,12 +2861,23 @@ class AgentMailService:
                 # Before the text and before the Enter: the member's OpenCode may have changed.
                 self._require_opencode_2_pane(session)
 
+        from app.services import unsent_prompt_service as unsent  # it imports this module
+
+        key = unsent.pane_key(session.pane_id, session.pid)
         try:
-            for command in literal_send_commands(session.pane_id, nudge_prompt):
-                require_current_pane()
-                subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
-            time.sleep(TMUX_ENTER_DELAY_SECONDS)
-            require_current_pane()
+            before = unsent.look_before_typing(session.provider, session.pane_id, key)
+            if before != "enter_only":
+                for command in literal_send_commands(session.pane_id, nudge_prompt):
+                    require_current_pane()
+                    subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
+                unsent.remember_typed(key, nudge_prompt)  # only text that was written is ours
+            waited = unsent.wait_for_text(
+                session.provider, session.pane_id, nudge_prompt, before, key,
+                fixed_wait=TMUX_ENTER_DELAY_SECONDS, sleep=time.sleep, clock=time.monotonic)
+            unsent.require_safe_enter(session.provider, session.pane_id, nudge_prompt, before, key,
+                                      short_by=TMUX_ENTER_DELAY_SECONDS - waited, sleep=time.sleep)
+            require_current_pane()  # after the last read, which can take seconds
+            entered_at = time.monotonic()  # before the command: a slow one must not move the follow-up's window later
             subprocess.run(
                 ["tmux", "send-keys", "-t", session.pane_id, "Enter"],
                 capture_output=True,
@@ -2628,7 +2887,7 @@ class AgentMailService:
             )
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             raise MailWakeError("wake_transport_failed") from exc
-        return {"target": session.tmux_target, "prompt": nudge_prompt}
+        return {"target": session.tmux_target, "prompt": nudge_prompt, "entered_at": entered_at}
 
     async def record_wake_denial(
         self,
@@ -2679,20 +2938,34 @@ class AgentMailService:
 
         if not session.tmux_target or not session.pane_id or session.pid is None:
             raise MailWakeError("wake_target_unbound")
+        from app.services import unsent_prompt_service as unsent  # it imports this module
+
+        provider = getattr(session, "provider", None)
+        key = unsent.pane_key(session.pane_id, session.pid)
         try:
-            for command in literal_send_commands(session.pane_id, nudge_prompt):
-                await current()
-                # Once text may have been written, a failed guard or syscall is uncertain.
-                staged = True
-                await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=5, check=True)
-            await asyncio.sleep(TMUX_ENTER_DELAY_SECONDS)
-            await current()
+            before = await asyncio.to_thread(unsent.look_before_typing, provider, session.pane_id, key)
+            if before != "enter_only":
+                for command in literal_send_commands(session.pane_id, nudge_prompt):
+                    await current()
+                    # Once text may have been written, a failed guard or syscall is uncertain.
+                    staged = True
+                    await asyncio.to_thread(
+                        subprocess.run, command, capture_output=True, text=True, timeout=5, check=True)
+                unsent.remember_typed(key, nudge_prompt)
+            waited = await asyncio.to_thread(
+                unsent.wait_for_text, provider, session.pane_id, nudge_prompt, before, key,
+                fixed_wait=TMUX_ENTER_DELAY_SECONDS, sleep=time.sleep, clock=time.monotonic)
+            await asyncio.to_thread(
+                unsent.require_safe_enter, provider, session.pane_id, nudge_prompt, before, key,
+                short_by=TMUX_ENTER_DELAY_SECONDS - waited, sleep=time.sleep)
+            await current()  # authority and pane again, after the last read
+            staged, entered_at = True, time.monotonic()  # also for a text that waited in the box
             await asyncio.to_thread(subprocess.run,
                 ["tmux", "send-keys", "-t", session.pane_id, "Enter"],
                 capture_output=True, text=True, timeout=5, check=True)
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             raise MailWakeError("wake_transport_uncertain" if staged else "wake_transport_failed") from error
-        return {"method": "tmux", "target": session.tmux_target}
+        return {"method": "tmux", "target": session.tmux_target, "entered_at": entered_at}
 
     @staticmethod
     def _require_opencode_2_pane(session: MailAgentSession) -> None:
@@ -2787,30 +3060,60 @@ class AgentMailService:
         audit.result = "attempted"
         db.add(audit)
         await db.commit()
+
+        async def guard() -> bool:
+            allowed = await delivery_guard()
+            await db.commit()  # the guard only reads: no read transaction stays open while the send waits
+            return allowed
+
         try:
-            if expected_session_id is not None:
-                current = await self._nudge_session_for_member(db, member_id, datetime.utcnow())
-                if current.id != session.id or current.pid != session.pid:
+            # One send for each pane at a time: the send waits, so two wakes could otherwise type into one box.
+            # The guard is asked while no send runs, not under the lock: what it waits for can wake this pane.
+            lock = self._pane_lock(session.pane_id)
+            while True:
+                if lock.locked():
+                    async with lock:
+                        pass
+                if expected_session_id is not None:
+                    current = await self._nudge_session_for_member(db, member_id, datetime.utcnow())
+                    if current.id != session.id or current.pid != session.pid:
+                        raise MailWakeError("wake_session_mismatch")
+                if delivery_guard is not None and not await guard():
                     raise MailWakeError("wake_session_mismatch")
-            if delivery_guard is not None and not await delivery_guard():
-                raise MailWakeError("wake_session_mismatch")
-            if session.provider == "opencode-cli":
-                # Check again after the awaited audit commit and guard, just before transport.
-                self._require_opencode_2_pane(session)
-            if expected_session_id is not None:
-                if delivery_guard is None:
-                    raise MailWakeError("wake_session_mismatch")
-                result = await self._send_guarded_tmux_inbox_check(
-                    session, nudge_prompt, expected_start, delivery_guard, transport_guard)
-            else:
-                result = self._send_tmux_inbox_check(session, nudge_prompt)
+                if not lock.locked():
+                    break
+            async with lock:  # it is free, so no other task runs between the last answer and this
+                if session.provider == "opencode-cli":
+                    # Check again after the awaited audit commit and guard, just before transport.
+                    self._require_opencode_2_pane(session)
+                # Before any text is typed: an older follow-up for this pane must not press Enter from here on.
+                generation = self._next_wake_generation(session.pane_id)
+                if expected_session_id is not None:
+                    if delivery_guard is None:
+                        raise MailWakeError("wake_session_mismatch")
+                    result = await self._send_guarded_tmux_inbox_check(
+                        session, nudge_prompt, expected_start, guard, transport_guard)
+                else:
+                    await db.commit()
+                    result = await asyncio.to_thread(self._send_tmux_inbox_check, session, nudge_prompt)
+            entered_at = result.pop("entered_at", None)  # for the follow-up only, not part of the answer
         except MailWakeError as exc:
-            audit.result = "refused"
+            audit.result = {"wake_input_not_clear": "deferred", "wake_text_unsent": "unsent"}.get(exc.code, "refused")
             audit.failure_code = exc.code
             await db.commit()
+            if exc.code == "wake_text_unsent":
+                # For the callers this is what it always was: text may be in the pane.
+                raise MailWakeError("wake_transport_uncertain") from exc
             raise
         audit.result = "delivered"
         await db.commit()
+        # A wake with its caller's own guard gets no second Enter: that guard cannot be asked again later. It gets
+        # the last look only.
+        unguarded = expected_session_id is None and delivery_guard is None and transport_guard is None
+        if entered_at is not None:  # without the Enter's time there is no window to keep
+            await self._schedule_wake_follow_up(
+                db, session, attempt_id=audit.id, member_id=member_id, prompt=nudge_prompt, generation=generation,
+                entered_at=entered_at, press=unguarded)
         return {"method": "tmux", **result}
 
     async def auto_nudge_members(
@@ -2818,10 +3121,15 @@ class AgentMailService:
         db: AsyncSession,
         member_ids: set[int],
         *,
+        message_ids: Collection[int] = (),
         bypass_cooldown: bool = False,
         nudge_prompt: str = INBOX_CHECK_PROMPT,
     ) -> list[dict[str, str | int]]:
-        """Best-effort delivery wakeup for exactly bound team recipients."""
+        """Best-effort delivery wakeup for exactly bound team recipients.
+
+        ``message_ids`` names the Mail this wake is for. A wake that the cooldown holds back is sent later only while
+        one of them is unread; without them it is recorded and not sent later.
+        """
         if not member_ids:
             return []
         await self.sync_observed_sessions(db)
@@ -2835,6 +3143,15 @@ class AgentMailService:
                 and last_nudge_at is not None
                 and last_nudge_at > cooldown_cutoff
             ):
+                # #3192: keep it in the ledger. The wake follow-up sends it after the cooldown.
+                unread, pending = await self.counts_for_member(db, member_id)
+                asked = (await db.scalars(select(MailReceipt.id).where(
+                    MailReceipt.member_id == member_id, MailReceipt.message_id.in_(message_ids)))).all()
+                db.add(MailWakeAttempt(
+                    member_id=member_id, actor_type="server", source="auto_nudge",
+                    reason_code=":".join([HELD_BACK_REASON, *map(str, asked)]),
+                    correlation_id=uuid4().hex, unread_count=unread, pending_count=pending, result="refused"))
+                await db.commit()
                 continue
             try:
                 result = await self._wake_member(

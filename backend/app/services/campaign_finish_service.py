@@ -123,7 +123,7 @@ async def _record_transition(db, campaign_id, team, now, actor, status):
 async def _enroll(db, preset_id, staged):
     run = await db.get(CampaignFinishRun, staged.campaign_id, populate_existing=True)
     if run is not None:
-        return run, set()
+        return run, {}
     ids, recipients = await asks.send_finish_batch(db, preset_id, staged)
     run = CampaignFinishRun(campaign_id=staged.campaign_id, request_ids=ids,
                             deadline_at=staged.created_at + timedelta(seconds=DEFAULT_DURATION_SECONDS))
@@ -150,7 +150,7 @@ async def _nudge(db, recipients):
     if not recipients or settings.test_instance:
         return
     try:
-        await agent_mail_service.auto_nudge_members(db, recipients)
+        await agent_mail_service.auto_nudge_members(db, set(recipients), message_ids=list(recipients.values()))
     except Exception:
         await db.rollback()
         logger.warning("Campaign finish Mail wake unavailable")
@@ -236,7 +236,7 @@ async def advance(db: AsyncSession, campaign_id: int, *, now: datetime | None = 
         return None
     preset_id = campaign.preset_id
     run = await db.get(CampaignFinishRun, campaign_id, populate_existing=True)
-    recipients: set[int] = set()
+    recipients: dict[int, int] = {}
     if run is None:
         # A campaign could already be finishing when this version was installed.
         await db.commit()

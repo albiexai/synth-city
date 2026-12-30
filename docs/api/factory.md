@@ -4,28 +4,27 @@ These observational routes return versioned Albiex Synth City factory work, mile
 
 ## Route classification
 
-The access column describes v4.5. With sign-in configured, send the user session for user, admin, or assigned Team Director authority. The emergency operator key is accepted where the bootstrap admin can act. An eligible Mail session uses its separate session header. For credentials, exceptions, and the complete route list, see the [v4.5 API authority inventory](/api/v4.5-authority).
+Send the user session for user, admin, or assigned Team Director authority. The emergency key is accepted where the bootstrap admin can act. An eligible Mail session uses its separate session header. For credentials, exceptions, and the complete route list, see the [v4.5 API authority inventory](/api/v4.5-authority).
 
 | Class | Route | Access | Behavior |
 | --- | --- | --- | --- |
-| Safe observation | GET `/api/v1/factory/overview`, `/api/v1/factory/work-items`, `/api/v1/factory/work-items/{item_id}`, `/api/v1/factory/milestone-states`, `/api/v1/factory/repositories`, `/api/v1/factory/repositories/{scope_id}`, `/api/v1/factory/campaigns`, `/api/v1/factory/campaigns/{campaign_id}/bottlenecks`, `/api/v1/factory/campaigns/{campaign_id}/health`, `/api/v1/factory/campaigns/{campaign_id}/snapshot`, `/api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` | User read authority with sign-in on | Reads local records, cached campaign snapshots and a bounded scheduler observation. Shared reads partition their cache by verified visibility and support `ETag` / `If-None-Match` (`304`) |
-| Safe observation | GET `/api/v1/factory/metrics` | User read authority with sign-in on | Reads ledger aggregates |
-| Protected observation | GET `/api/v1/factory/audit-events` | User read authority with sign-in on. Members supply a team filter. Operator key with sign-in off. | Reads ledger history |
-| Protected observation | GET `/api/v1/factory/context-keys` | Admin. Operator key with sign-in off. | Reads context-key lookup tables |
+| Safe observation | GET `/api/v1/factory/overview`, `/api/v1/factory/work-items`, `/api/v1/factory/work-items/{item_id}`, `/api/v1/factory/milestone-states`, `/api/v1/factory/repositories`, `/api/v1/factory/repositories/{scope_id}`, `/api/v1/factory/campaigns`, `/api/v1/factory/campaigns/{campaign_id}/bottlenecks`, `/api/v1/factory/campaigns/{campaign_id}/chain`, `/api/v1/factory/campaigns/{campaign_id}/health`, `/api/v1/factory/campaigns/{campaign_id}/snapshot`, `/api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` | User read authority | Reads local records, cached campaign snapshots and a bounded scheduler observation. Shared reads partition their cache by verified visibility and support `ETag` / `If-None-Match` (`304`) |
+| Safe observation | GET `/api/v1/factory/metrics` | User read authority | Reads ledger aggregates |
+| Protected observation | GET `/api/v1/factory/audit-events` | User read authority. Members supply a team filter | Reads ledger history |
+| Protected observation | GET `/api/v1/factory/context-keys` | Admin | Reads context-key lookup tables |
 | Protected observation | POST `/api/v1/factory/setup-preflight` | Admin | Checks the checkout, GitHub access, labels, base branch and selected authentication presence. It creates or changes no records |
-| Protected observation | GET `/api/v1/agent-teams/github-work-items/{item_id}/scope-revisions` | User, eligible same-team Mail session, or an eligible bound external actor with sign-in on. Operator key or eligible same-team Mail session with sign-in off. | Reads revision history. Private fields are redacted for members and external actors. Private commands require admin, operator, or the matching current Mail owner. |
+| Protected observation | GET `/api/v1/agent-teams/github-work-items/{item_id}/scope-revisions` | User, eligible same-team Mail session, or an eligible bound external actor | Reads revision history. Private fields are redacted for members and external actors. Private commands require an admin, the emergency key, or the matching current Mail owner. |
 | Protected declaration | POST `/api/v1/factory/review-acceptances` | Admin | Records one audit declaration; never changes work state, approvals, merges, retries, leases or counters |
 | Protected mutation | POST `/api/v1/agent-teams/github-work-items/{work_item_id}/retry` | Assigned Team Director, operator key, or the Mail session of the current Leader under the conditions below | Resets the item for retry after current state and eligibility checks |
 
 A Mail session for retry qualifies only when all of these are true:
 
-- The backend enforces Agent Mail capability tokens (`mail_capability_tokens_required=true`).
 - The session comes from MCP and its mailbox is connected.
 - The session belongs to the member of the team's current enabled Leader slot.
 
 Otherwise the route returns 403 `current_leader_required`. Other team and recovery routes are in the [Agent Teams API](/api/agent-teams).
 
-All paths below begin with `/api/v1/factory`. These GET routes read local factory records and a bounded scheduler observation. They do not dispatch, claim a lease, send or acknowledge Mail, launch a provider, change the active project, or fetch GitHub issues. With sign-in on, these observations require user read authority. With sign-in off, the listed observations and metrics have no credential requirement. Recovery reads and mutations apply the authority and state checks in the table above.
+All paths below begin with `/api/v1/factory`. These GET routes read local factory records and a bounded scheduler observation. They do not dispatch, claim a lease, send or acknowledge Mail, launch a provider, change the active project, or fetch GitHub issues. These observations require user read authority. Recovery reads and mutations apply the authority and state checks in the table above.
 
 | Method and path | Response |
 | --- | --- |
@@ -37,6 +36,7 @@ All paths below begin with `/api/v1/factory`. These GET routes read local factor
 | `GET /api/v1/factory/repositories/{scope_id}` | One repository scope observation |
 | `GET /api/v1/factory/campaigns` | Paginated campaigns with their repositories and recorded issue counts (see [Campaigns list](#campaigns-list)) |
 | `GET /api/v1/factory/campaigns/{campaign_id}/bottlenecks` | Whole-campaign and last-4-hours bottleneck ranking and starter diagnosis rules |
+| `GET /api/v1/factory/campaigns/{campaign_id}/chain` | What waits for what in one campaign and repository (see [Campaign chain](#campaign-chain)) |
 | `GET /api/v1/factory/campaigns/{campaign_id}/health` | Item time, cost and the last-four-hours bottleneck for the Overview health block (see [Campaign health](#campaign-health)) |
 | `GET /api/v1/factory/campaigns/{campaign_id}/snapshot` | The campaign header and its full snapshot for the live campaign page (see [Campaign snapshot](#campaign-snapshot)) |
 | `GET /api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}` | Stored snapshot pinned by a campaign ask's `referenced_version_id` (see [Pinned snapshot version](#pinned-snapshot-version)) |
@@ -53,6 +53,7 @@ The work list also accepts:
 - `owner_slot_id`: optional positive integer (1 to 2^63−1) scoping the list to one team slot
 - `issue_number`: optional positive integer (1 to 2^63−1) matching the exact GitHub issue number (not Factory work item ID); because issue numbers are local to a repository, more than one work item can match
 - `sort`: `updated` (default), `status`, or `priority`
+- `dependency`: `true` lists only the work whose links to other issues need someone to act (see [Dependency filter](#dependency-filter)). `false` is the same as no parameter
 
 Both lists accept `limit` from 1 to 100 (default 50) and optional `cursor`. Details accept their path ID, without list filters or pagination.
 
@@ -64,9 +65,26 @@ Treat the cursor as opaque; pass `next_cursor` back with the same filters, sort 
 GET /api/v1/factory/work-items?team_id=1&category=attention&limit=50
 GET /api/v1/factory/work-items?issue_number=1574&team_id=1
 GET /api/v1/factory/repositories?provider=codex-cli&limit=50
+GET /api/v1/factory/work-items?campaign_id=1&dependency=true
 ```
 
 The IDs in examples are synthetic. Repeated GitHub names and issues in different scopes remain independent records.
+
+### Dependency filter
+
+`dependency=true` lists the work that does not go on by itself because of what its issue is "blocked by" on GitHub:
+
+- Each issue of a cycle, also one whose work has started.
+- A held item with a blocker that was cancelled or reopened, that cannot be read, whose repository cannot be matched, whose merge cannot be proven, or whose merge is not in the base branch. One such blocker is enough, whatever the others are.
+- An issue without the ready label, without a work item and without an undone blocker, while labelled work waits for it (`label_missing`).
+- A stopped item that waited for an issue which is done now (`dependency_done`).
+
+These are not listed: an item that only waits for open work (`blocked`), links that could not be read (`links_unread`), and an item that started before the link was made and has only a warning. An issue without a stored decision is not known yet, so it is not listed either. An empty list does not prove that nothing is blocked.
+
+- **With the other filters:** `total`, `counts`, every order and the cursor are those of the filtered list. A cursor belongs to one value of `dependency`. In the queue of one owner the cursor ends when an item leaves the filter.
+- **Issues without a work item** are in `campaign.not_started`, so they need `campaign_id`. The filter narrows that list too, and leaves the campaign's own counts as they are. As without this filter, the list is absent when `category` is neither `all` nor `open`, or with an owner or a harness selected.
+- **A finished campaign** shows the state at its end. The decisions are those of today, so the filter lists nothing there.
+- **What the caller may see:** the filter uses the field `dependencies` as this caller gets it. A blocker in a repository that the caller may not see stays without a name. A Supervisor gets only the items of its teams, also in `total`.
 
 ## Response envelopes
 
@@ -243,6 +261,19 @@ A missing or invalid frozen snapshot gives `no_snapshot` or `snapshot_invalid`.
 - `actor_labels` maps snapshot member actor identifiers to their display names for the bottleneck window's stages.
 - `cost` is the API-equivalent cost headline so far (covering readable Claude Code and Codex CLI sessions), with `value_usd`, `coverage` (`full`, `partial`, or `unavailable`), `members_total`, `members_known`, `unknown_members` (each with `member` and `reason`), `prices_as_of`, `reasons`, and optional `unattributed` (`events`, `value_usd`, `reasons` when usage events cannot be attributed to a member). Unknown is never zero: `value_usd` is `null` when nothing can be established, with reasons such as `cost_not_recorded`, `snapshot_building`, `no_snapshot`, or `cost_section_invalid`.
 
+### Campaign chain
+
+`GET /api/v1/factory/campaigns/{campaign_id}/chain?scope_id=` returns the campaign's issues in columns and lanes, with what holds what. It reads the database only, so it answers while GitHub is down, and `observed_at` and `links_read_at` (the oldest) say how old the facts are.
+
+- `repositories` lists the campaign's repositories. With several and no `scope_id`, `scope_id` is `null` and the lists are empty.
+- `stations` are the placed issues (`column`, `lane`, `row`, `state` and all `states`), `links` go `from` a blocker `to` the issue that waits, and `longest` is the longest remaining chain. It counts issues, not time.
+- `outside` lists undone blockers from outside the campaign. Their `id` (`outside-1`, …) is the order in this response, and a station names them by it.
+- A blocker in a repository that the reader may not see has `hidden: true` and no repository, number, title or address. The rules are those of the Work page.
+- `problems` are cycles, unread or incomplete links and cancelled blockers. An issue in or behind a cycle has no column: it is in `unplaced`, and its `problem` is an index into `problems`.
+- `pull` is the merged pull request that delivered the issue, else the open one of its work item.
+
+An unknown campaign or a retired team gives `404 resource_not_found`. A `scope_id` of another team gives `422 invalid_filter`. The answer can be up to 5 seconds old.
+
 ### Campaign snapshot
 
 `GET /api/v1/factory/campaigns/{campaign_id}/snapshot` returns what the live campaign page shows: the campaign header and its full snapshot. It is read only. It writes no row and applies nothing. A finished campaign reads its latest frozen version and builds nothing. A live or finishing campaign uses the campaign snapshot service and its short cache, as the bottleneck and health routes do.
@@ -273,13 +304,13 @@ These GET routes read the observation ledger and its context-key index. They nev
 
 | Method and path | Authentication | Parameters |
 | --- | --- | --- |
-| GET `/audit-events` | User read authority with sign-in on. Members supply a team filter. Operator key with sign-in off. | `page` (default 1), `page_size` (1–100, default 25), `event_kind`, `team_context_key`, `scope_context_key`, `item_context_key`, `team_id`, `scope_id`, `item_id`, `occurred_after`, `occurred_before` |
-| GET `/context-keys` | Admin. Operator key with sign-in off. | None |
-| GET `/metrics` | User read authority with sign-in on | `window_start`, `window_end` (required), `filter_scope` (`all` or `scoped`), `team_context_key`, `scope_context_key` |
+| GET `/audit-events` | User read authority. Members supply a team filter | `page` (default 1), `page_size` (1–100, default 25), `event_kind`, `team_context_key`, `scope_context_key`, `item_context_key`, `team_id`, `scope_id`, `item_id`, `occurred_after`, `occurred_before` |
+| GET `/context-keys` | Admin | None |
+| GET `/metrics` | User read authority | `window_start`, `window_end` (required), `filter_scope` (`all` or `scoped`), `team_context_key`, `scope_context_key` |
 
 `GET /api/v1/factory/context-keys` returns `{"teams": [...], "repositories": [...]}` for populating Audit filters across current and retired resources without allocating keys. Each entry has `context_key` (`null` for a live resource with no recorded events yet), `display_name` (current name or last stored snapshot name), `retired_at`, `event_count`, and `current` (`bool`). A renamed team keeps its context key and appears once under its current name.
 
-Audit events accept pagination, context filters, and optional `occurred_after` / `occurred_before` UTC timestamps (naive timestamps are treated as UTC). Metrics accept a required time window and context filters, without pagination. Agent session tokens do not authorize audit reads. With sign-in on, audit reads return 401 for a missing or invalid credential and 403 if a member omits the team filter. With sign-in off, an unconfigured operator key returns 503 and a missing or invalid operator header returns 401.
+Audit events accept pagination, context filters, and optional `occurred_after` / `occurred_before` UTC timestamps (naive timestamps are treated as UTC). Metrics accept a required time window and context filters, without pagination. Agent session tokens do not authorize audit reads. Audit reads return 401 for a missing or invalid credential and 403 if a member omits the team filter.
 
 An audit page has `items`, `total`, `page`, `page_size`, the applied keys and `snapshot_labels` (the observed snapshot keys in the page). Each item has its kind, source, record kind, fact source and fact time, actor kind and reference, live links and context keys, a typed safe `context_snapshot`, a sanitized reason, allowlisted before and after values, and the action, delivery and completion outcomes. Member and session IDs, operation identities and replay keys are not returned. `live_links_available` is false when every live link was removed by deletion.
 
@@ -332,6 +363,7 @@ The response has:
 - `status`: `ready`, `blocked` or `unknown`.
 - `observed_at` and `checked_at`.
 - `checks`: one entry for each check, with `status` (`ready`, `blocked` or `unknown`), a short `code` and a `remedy`.
+- `checks.checks_read`: whether the polling credential can read the check runs of the base branch. `checks_not_readable` means that it cannot, so nothing could merge.
 - `test_suite_suggestions`: list of suggested repository test suites (empty unless `include_suite_suggestions` is `true`).
 - `configuration_presence`: allowlisted setting names mapped to `true` or `false` only. It never contains values, key-file paths, hashes or raw environment output.
 - `host_guidance`: static host-procedure steps.

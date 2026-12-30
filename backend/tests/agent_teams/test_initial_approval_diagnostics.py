@@ -4,7 +4,6 @@ import sqlite3
 from datetime import datetime
 from types import SimpleNamespace
 
-import httpx
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
@@ -14,14 +13,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import agent_mail
 from app.config import settings
-from app.database import Base, get_db
-from app.main import app
-from app.models.database import GithubApprovalRequest, GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, MailReceipt
+from app.database import Base
+from app.models.database import AgentPaneBinding, AgentTeamSlot, GithubApprovalRequest, GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, MailReceipt
 from app.models.schemas import MailApprovalRequestCreate
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
 from app.utils import peer_process
 from tests.agent_mail.test_api import _dispatch_approval_fixture
+from tests.auth_clients import anonymous, emergency_key, gated_app
 
 
 
@@ -33,7 +32,6 @@ async def review_db(tmp_path, monkeypatch):
         await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(settings, "operator_token", "review-operator")
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
     async def no_wake(*_args, **_kwargs):
@@ -127,30 +125,26 @@ async def test_history_is_authenticated_bounded_and_reports_delivery(review_db):
         assert projected.pending_approval_delivery_status == "linked"
         assert projected.pending_approval_request_message_id == 42
         await db.rollback()
-    async def override():
-        async with f.maker() as db:
-            yield db
-    app.dependency_overrides[get_db] = override
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://review") as client:
+    with gated_app(f.maker) as app:
+        async with f.maker() as db, anonymous(app) as client, emergency_key(app) as key:
+            # The emergency key reads the other pages.
             path = f"/api/v1/agent-teams/github-work-items/{f.item_id}/approval-requests"
-            operator = {"X-Synth-City-Operator-Token": "review-operator"}
-            member = {"X-Synth-City-Session-Token": f.tokens[1]}
+            owner = {"X-Synth-City-Session-Token": f.tokens[1]}
             assert (await client.get(path)).status_code == 401
-            history = await client.get(path, headers=member)
+            history = await client.get(path, headers=owner)
             assert history.status_code == 200, history.text
             assert history.headers["cache-control"] == "no-store"
             row = history.json()[0]
             assert row["request_delivery_status"] == "delivery_pending"
-            assert (await client.get(path, headers=operator, params={"before_id": request_id})).json() == []
+            assert (await key.get(path, params={"before_id": request_id})).json() == []
             for limit in [0, 201]:
-                assert (await client.get(path, headers=operator, params={"limit": limit})).status_code == 422
+                assert (await key.get(path, params={"limit": limit})).status_code == 422
             for status, message_id, expected in [("pending", 42, "linked"), ("approved", None, "not_pending"), ("superseded", 42, "not_pending")]:
                 response = GithubApprovalRequestResponse(**{**row, "status": status, "request_message_id": message_id})
                 assert response.model_dump()["request_delivery_status"] == expected
             async with f.maker() as db:
                 await db.execute(update(MailAgentSession).where(MailAgentSession.id == f.session_id).values(team_preset_id=999))
+                await db.execute(update(AgentPaneBinding).values(preset_id=999))
+                await db.execute(update(AgentTeamSlot).values(preset_id=999))
                 await db.commit()
-            assert (await client.get(path, headers=member)).status_code == 403
-    finally:
-        app.dependency_overrides.clear()
+            assert (await client.get(path, headers=owner)).status_code == 403

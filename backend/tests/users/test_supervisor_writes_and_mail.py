@@ -8,13 +8,15 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from fastapi import Response, routing
-from sqlalchemy import literal, select
+from sqlalchemy import literal, select, update
 
 from app.api.v1 import agent_teams, deps, factory_maintenance, mobile_session_authority
 from app.api.v1.route_authority import ROUTE_AUTHORITY
+from app.config import settings
+from app.main import app
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, Campaign, CampaignPaceRequest, CampaignSnapshot, FactoryAuditEvent,
-    FactoryUser, GithubWorkItem, MailExternalActor, MailMessage, SupervisorSession, TeamDirector, TeamGithubScope,
+    FactoryUser, GithubWorkItem, MailAgentSession, MailExternalActor, MailMessage, SupervisorSession, TeamDirector, TeamGithubScope,
 )
 from app.services import factory_audit_service as audit
 from app.services import github_accepted_delivery_service as delivery
@@ -22,8 +24,10 @@ from app.services import github_issue_difficulty_service as difficulty
 from app.services import supervisor_caller as caller, supervisor_ownership
 from app.services.agent_mail_service import agent_mail_service
 from app.services.external_agent_mail_service import external_agent_mail_service
+from app.services.github_client import GithubMergeUnconfirmed
 from app.services.principal import current_principal
 from app.services.supervisor_caller import SUPERVISOR_WRITES
+from tests import auth_clients
 from tests.agent_teams.test_campaign_pace_summary import _payload, _submission
 from tests.agent_teams.test_end_stopped_work_item import _body
 from tests.agent_teams.test_scope_amendments import green_runs
@@ -33,7 +37,7 @@ from tests.users.test_supervisor_caller import API, HEADERS, MAIL, client, signi
 from tests.users.test_user_sessions import issue_session
 from tests.users.test_users_api import refusal
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 TEAMS = API + "/agent-teams"
 HEAD = "a" * 40
 CLOCK = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -46,6 +50,7 @@ WRITES = (
     ("POST", "/github-work-items/{work_item_id}/retry", None),
     ("PUT", "/presets/{preset_id}/dispatch-pause", PAUSE),
     ("POST", "/campaigns/{campaign_id}/snapshot/recompute", None),
+    ("DELETE", "/github-scopes/{scope_id}/work-items/{work_item_id}/disposition", {"reason": "Fixture."}),
     ("POST", "/presets/{preset_id}/work-items/{item_id}/recovery-merge",
      {"expected_head_sha": HEAD, "reason": "Recover the fixture's accepted head."}),
 )
@@ -158,7 +163,7 @@ async def recovery_merge_after_authority_change(client, user_store, monkeypatch,
     checks = AsyncMock(side_effect=observe_checks)
     github = SimpleNamespace(
         get_combined_status_for_ref=AsyncMock(return_value={"state": "success", "statuses": []}),
-        merge_pull=AsyncMock(return_value={"merged": False}),
+        merge_pull=AsyncMock(side_effect=GithubMergeUnconfirmed(False)),
     )
     monkeypatch.setattr(agent_teams, "github_client", github)
     monkeypatch.setattr(delivery.verification, "_approval_gate_reason", AsyncMock(return_value=None))
@@ -335,6 +340,48 @@ async def test_supervisor_inbox_and_shim_reads_are_scoped(client, teams, user_st
         assert response.status_code == (200 if target is teams[0] else 403), response.text
 
 
+@pytest.mark.parametrize("key", ["", auth_clients.EMERGENCY_KEY], ids=["no-key", "key"])
+@pytest.mark.parametrize("credential", ["pane", "token"])
+async def test_a_supervisor_reads_mail_only_through_its_own_teams(client, teams, user_store, monkeypatch, credential, key):
+    monkeypatch.setattr(settings, "operator_token", key)
+    token = "synthetic-supervisor-token"
+    async with user_store.begin() as db:
+        (await db.get(MailExternalActor, 41)).token_hash = external_agent_mail_service._hash_token(token)
+        roots = [MailMessage(kind="context_request", sender_actor_id=41, sender_type="external_actor",
+                             recipient_member_id=team["member_id"], request_status="pending",
+                             body_markdown=f"Fixture text {team['preset_id']}.") for team in teams]
+        db.add_all(roots)
+        await db.flush()
+        threads = [root.id for root in roots]
+        slot_id = await db.scalar(select(AgentTeamSlot.id).where(AgentTeamSlot.preset_id == 11))
+    headers = HEADERS if credential == "pane" else {"Authorization": f"Bearer {token}"}
+
+    # The factory's own Mail pages are for people and agents. The answer does not depend on a configured key.
+    for path in ("/team?sync=false", *(f"/messages/{thread}/thread" for thread in threads)):
+        response = await client.get(f"{API}/agent-mail{path}", headers=headers)
+        assert refusal(response) == (401, "operator_token_required"), path
+        assert "Fixture text" not in response.text
+
+    # Its own route opens the thread of the team it acts for, and no other.
+    answers = [await client.get(f"{MAIL}/threads/{thread}", headers=headers) for thread in threads]
+    assert [answer.status_code for answer in answers] == [200, 404, 404]
+    assert answers[0].json()["root"]["body_markdown"] == "Fixture text 11."
+
+    # A signed-in person reads every thread, and a team's agent reads its own.
+    _, _, person = await issue_session(user_store, "mail-reader")
+    for thread in threads:
+        assert (await client.get(f"{API}/agent-mail/messages/{thread}/thread", headers=person)).status_code == 200
+    async with user_store() as db, auth_clients.agent(app, db, slot_id=slot_id) as agent:
+        answers = [await agent.get(f"{API}/agent-mail/messages/{thread}/thread") for thread in threads]
+    assert [answer.status_code for answer in answers] == [200, 403, 403]
+
+    # The install pages stay with the admin, also without a key.
+    _, _, admin = await issue_session(user_store, "install-reader", role="admin")
+    snippets = f"{API}/agent-mail/install/snippets"
+    assert (await client.get(snippets, headers=admin)).status_code == 200
+    assert refusal(await client.get(snippets, headers=person)) == (403, "admin_required")
+
+
 async def dispatch_pause(client, headers):
     return await client.put(TEAMS + "/presets/11/dispatch-pause", headers=headers, json=PAUSE)
 
@@ -420,3 +467,56 @@ async def test_mobile_mixed_credential_guard_removal(client, user_store, monkeyp
     if refusal(response) != (403, "read_only_session"):
         pytest.fail("The isolated mobile write restriction did not run.")
     assert response.status_code == 400
+
+
+DISPOSITION = TEAMS + "/github-scopes/21/work-items/51/disposition"
+
+
+@pytest.mark.parametrize(("sender", "expected"), [
+    ("supervisor", (200, True)), ("director", (200, True)), ("leader", (200, True)),
+    ("member", (403, "not_team_director")), ("other_director", (403, "not_team_director")),
+    ("other_supervisor", (403, "supervisor_team_not_acting")), ("builder", (403, "current_leader_required")),
+    ("other_leader", (403, "current_leader_required")),
+])
+async def test_clear_authority(teams, user_store, sender, expected):
+    mark = {"kind": "waiting", "audit_event_id": 7, "dependency_issue_number": 2, "reason": "Fixture"}
+    async with user_store() as db:
+        slots = {slot.preset_id: slot for slot in await db.scalars(select(AgentTeamSlot))}
+        builder = AgentTeamSlot(preset_id=11, position=1, display_name="Builder", provider="codex-cli",
+                                repo_id="repo", repo_name="repo", repo_path="/fixture/repo")
+        db.add(builder)
+        for preset_id in (11, 12):
+            (await db.get(AgentTeamPreset, preset_id)).leader_slot_id = slots[preset_id].id
+        (await db.get(GithubWorkItem, 51)).attention_disposition = mark
+        if sender == "other_supervisor":
+            (await db.get(AgentTeamPreset, 11)).supervisor_actor_id = None
+        await db.commit()
+        async with auth_clients.agent(app, db, slot_id=slots[11].id) as leader, {
+            "director": lambda: auth_clients.director(app, db, 11), "member": lambda: auth_clients.member(app, db),
+            "other_director": lambda: auth_clients.director(app, db, 12),
+            "other_leader": lambda: auth_clients.agent(app, db, slot_id=slots[12].id),
+            "builder": lambda: auth_clients.agent(app, db, slot_id=builder.id),
+        }.get(sender, lambda: auth_clients.anonymous(app))() as other:
+            await db.execute(update(MailAgentSession).values(
+                mailbox_status="connected", wake_enabled=True, last_seen_at=CLOCK))
+            await db.commit()
+            response = await (leader if sender == "leader" else other).request(
+                "DELETE", "http://127.0.0.1:8000" + DISPOSITION, json={"reason": "Fixture."},
+                headers=HEADERS if "supervisor" in sender else {})
+        cleared = expected == (200, True)
+        assert ((200, response.json().get("cleared")) if cleared else refusal(response)) == expected, response.text
+        assert (await db.get(GithubWorkItem, 51, populate_existing=True)).attention_disposition == (
+            None if cleared else mark)
+
+
+async def _new_mark(client):
+    return await client.put(DISPOSITION, headers=HEADERS, json={
+        "kind": "waiting", "dependency_issue_number": 2, "reason": "Fixture."})
+
+
+async def test_new_mark_on_unstarted_item_explains_the_link(client, teams):
+    response = await _new_mark(client)
+    assert response.status_code == 409 and response.json()["detail"] == {
+        "code": "use_blocked_by_link",
+        "message": "This item has not started. Open issue #1 on GitHub and add 'blocked by #2'. "
+                   "The factory holds it until #2 is delivered."}

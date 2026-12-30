@@ -137,13 +137,13 @@ class AboutScreen extends StatelessWidget {
                   Semantics(
                     header: true,
                     child: Text(
-                      'Read-only prototype',
+                      'Read-only by default',
                       style: text.headlineSmall,
                     ),
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    'View work, teams and campaigns without changing controller data.',
+                    'View work, teams and campaigns. Only your Supervisor can be controlled, and only if you allow it at sign-in.',
                     style: text.bodyLarge,
                   ),
                   const SizedBox(height: 20),

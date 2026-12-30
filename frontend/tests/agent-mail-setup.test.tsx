@@ -33,6 +33,8 @@ vi.mock('@/features/agent-mail/api', async (importOriginal) => {
 })
 import { fetchAgentMailAuthenticationStatus, fetchAgentMailInstallStatus, fetchAgentMailMessages, fetchAgentMailSnippets, fetchAgentMailTeam } from '@/features/agent-mail/api'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 beforeEach(() => {
   setOperatorToken('test-director-key')
   vi.mocked(fetchAgentMailAuthenticationStatus).mockResolvedValue({ director_key_configured: true })
@@ -42,7 +44,6 @@ const FULL_HOOKS = ['SessionStart', 'UserPromptSubmit', 'SessionEnd', 'PostToolU
 
 function status(overrides: Partial<AgentMailInstallStatus> = {}): AgentMailInstallStatus {
   return {
-    mail_capability_tokens_required: true,
     pi_cli_available: true,
     pi_mail_ready: true,
     claude_code_hooks: FULL_HOOKS,

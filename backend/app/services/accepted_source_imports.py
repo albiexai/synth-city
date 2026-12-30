@@ -21,6 +21,7 @@ from app.services.factory_delivery_policy import (
 )
 from app.services.github_approval_service import github_approval_service
 from app.services.github_client import GithubClient, GithubTreeEntry, github_client
+from app.utils.json_columns import same_value
 
 
 class SourceImportRequest(BaseModel):
@@ -156,7 +157,7 @@ def source_import_claim_conditions(item, revision, workspace, scope):
     ]
     result = []
     for model, row, names in context_rows:
-        predicates = [getattr(model, key) == (getattr(row, key) if key == "acknowledged_at" else value)
+        predicates = [same_value(getattr(model, key), getattr(row, key) if key == "acknowledged_at" else value)
                       for key, value in fields(row, names).items()]
         if model is GithubWorkspace:
             predicates.append(GithubWorkspace.lease_token == workspace.lease_token)
@@ -288,7 +289,7 @@ async def register_source_import(db: AsyncSession, item: GithubWorkItem,
     confirmed = await client.get_pull(owner_name, repo, frozen_item["pr_number"], token=token)
     if not current_pull(confirmed):
         raise ValueError("source_import_head_changed")
-    revision_guard = [getattr(GithubAttemptScopeRevision, key) == value
+    revision_guard = [same_value(getattr(GithubAttemptScopeRevision, key), value)
                       for key, value in frozen_revision.items()]
     claimed = await db.execute(update(GithubWorkItem).where(
         *(getattr(GithubWorkItem, key) == value for key, value in frozen_item.items()),

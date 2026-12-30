@@ -6,7 +6,7 @@ Each section links to the reference page that has the details. This page does no
 
 ## Day one, in order
 
-1. **Server settings.** Set the operator token (`OPERATOR_TOKEN`, shown in the UI as the **Director key** with sign-in off and as the emergency key with sign-in on) and the GitHub token (`GITHUB_TOKEN`) in `backend/.env`, restrict permissions with `chmod 600 backend/.env`, and restart the backend. See [Server settings](#server-settings).
+1. **Sign-in and server settings.** [Sign in](/guide/users-and-team-directors#signing-in-and-out) as an admin. Set the GitHub token (`GITHUB_TOKEN`) in `backend/.env`, restrict permissions with `chmod 600 backend/.env`, and restart the backend. See [Server settings](#server-settings).
 2. **GitHub and local checkout.** Create the labels, make sure CI runs on pull requests (PRs) into your base branch, clone the target repository under `$HOME`, and run `gh auth login` as the agent user (ambient mode; see [Which GitHub account the factory uses](#which-github-account-the-factory-uses)). See [GitHub: labels, branch and CI](#github-labels-branch-and-ci).
 3. **Agent Mail.** Connect Agent Mail for each harness (agent program) you plan to use from **Harnesses → `<harness>` → Set up** (Pi and oh-my-pi have no **Set up** button: Synth City adds Agent Mail at launch, and their harness page checks readiness; for Antigravity CLI, **Set up** does not unblock team readiness). See [Harnesses](/features/harnesses) and [Agent Mail](/features/agent-mail).
 4. **Team.** Create a team, add its slots and choose the Leader. See [The team](#the-team) and [Slots](#slots-one-per-team-member).
@@ -28,22 +28,22 @@ These settings live in `backend/.env`. Nothing here is needed to start Synth Cit
 The backend reads `.env` from its working folder (`backend/` when started with `./scripts/dev.sh`). Real environment variables override the file. A setting that holds a list needs a JSON value, for example `GITHUB_COORDINATION_HOLD_PATHS=["/path/to/HOLD.json"]`.
 
 ```bash
-# From the repository root: create backend/.env safely and add OPERATOR_TOKEN if not already set
+# From the repository root: create backend/.env safely
 (umask 077; touch backend/.env)
-grep -qi '^OPERATOR_TOKEN=' backend/.env || printf 'OPERATOR_TOKEN=%s\n' "$(openssl rand -hex 32)" >> backend/.env
 chmod 600 backend/.env
 # Then add GITHUB_TOKEN=... in an editor so your GitHub token stays out of shell history
 ```
 
 | Setting | Default & example | What it decides |
 |---|---|---|
-| `OPERATOR_TOKEN` | Default: empty<br>Example: output of `openssl rand -hex 32` | Protects every operator change (shown in the UI as the **Director key**, sent in API calls as `X-Synth-City-Operator-Token`). With sign-in on, it is the emergency key and acts as the bootstrap admin; see [Users and team Directors](/guide/users-and-team-directors). **Set it.** |
+| `OPERATOR_TOKEN` | Default: empty<br>Example: output of `openssl rand -hex 32` | Optional. The emergency key, which some pages call the **Director key**, sent in API calls as `X-Synth-City-Operator-Token`. It acts as the bootstrap admin; see [Users and team Directors](/guide/users-and-team-directors#the-emergency-operator-key). Signed-in admins and Directors do not need it. Some administrator scripts do. |
+| `SLACK_APP_TOKEN`, `SLACK_BOT_TOKEN` | Default: empty<br>Example: the two tokens of one Slack app | Chat with a Supervisor in Slack. See [Connect Slack](/guide/connect-slack). |
+| `SUPERVISOR_PERMISSION_MODES` | Default: `unattended,ask` | The [permission modes](/guide/supervisor-guide#permission-limits) that a Supervisor may be started in. The first one is the default. |
 | `GITHUB_TOKEN` | Default: empty<br>Example: a token with access to the repository | Polls issues, PRs and checks, and merges. Autonomy needs it. |
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_APP_BOT_LOGIN` | Default: empty | Optional. Set all three to let the factory act as a GitHub App. A partial set is an error. |
 | `HOST`, `PORT` | Default: loopback, `8000`<br>Example: loopback, `8011` | `PORT` is the port that agents use to call back (the Mail shim and the git credential helper). The address that the backend listens on comes from the command that starts it (`--host`, `--port`). Keep it on localhost. |
 | `DATABASE_URL` | Default: `sqlite+aiosqlite:///./synth_city.db`<br>Example: a path in your state folder | The path is relative to the working folder. Use an absolute path on a factory. |
-| `HARNESS_AGENT_USER` | Default: none<br>Example: `agentuser` | The user whose `~/.claude` folder the Harnesses pages show as "global". Use it when the agents run as another user. |
-| `MAIL_CAPABILITY_TOKENS_REQUIRED` | Default: `true` | Agents must prove their session for Agent Mail writes. This ties a session to its terminal pane, and it works on Linux only. |
+| `HARNESS_AGENT_USER` | Default: none<br>Example: `agentuser` | The user whose `~/.claude` folder the Harnesses pages show as "global". Use it when the agents run as another user. The Harnesses pages then show the Claude Code version that an agent launch starts. They can prove this only with the shipped `controller-tmux` and `agent-tmux` wrappers (only the installation's paths, user and environment values can differ). The agent user's shell must be `sh`, `dash` or `bash` in `/bin` or `/usr/bin`, and no `tmux.conf` can exist. Otherwise the version is unknown. The version is also unknown when an access control list is on the path to a copy. An additional security policy, such as AppArmor, can stop the launch or change which copy starts, and the pages do not check such a policy. The pages also do not see a tmux server that starts with `-f`, or a change made inside a running tmux server. |
 | `GITHUB_DISPATCH_INTERVAL_SECONDS` | Default: `60` | How often the watcher polls GitHub. |
 | `GITHUB_MIN_AVAILABLE_MEMORY_MB` | Default: `3000` | Dispatch waits while the available memory (`MemAvailable`) is below this value. |
 | `GITHUB_LEADER_ACK_TIMEOUT_SECONDS`, `GITHUB_LEADER_ACK_MAX_WAIT_SECONDS` | Default: `300`, `1800` | How long the Leader has to answer a plan. Each team can override them. See [The team](#the-team). |
@@ -74,7 +74,7 @@ The factory reads labels. It does not read minds. A label is visible on the issu
 | **Ready label** (`dispatch_label`) | `my-project-ready` | Adding it queues the issue. Removing it while the item is pending or running escalates the item. |
 | **Design label** (`design_label`) | `my-project-design` | The issue becomes a design item. A person always reviews a design PR. |
 | **Review hold label** (`review_hold_label`) | `my-project-review-hold` | While the PR or its issue has this label, automatic merge waits. The backend only reads the label. People and agents add and remove it. |
-| **Area labels** | `area-core`, `area-ui` | Routing. Among eligible enabled builders whose capability tier allows the issue's difficulty and whose `area_labels` include one of the issue's labels, Synth City picks the first free builder without session ambiguity in roster order (falling back to the first matching builder in roster order if all matching builders are busy). The match is exact and case-sensitive. If none matches, the issue stays pending with `no_eligible_owner` (or `difficulty_above_tier` when capability tier excludes all matches). |
+| **Area labels** | `area-core`, `area-ui` | Routing. Among eligible enabled builders whose capability tier allows the issue's difficulty and whose `area_labels` include one of the issue's labels, Synth City picks the first free builder without session ambiguity in roster order (falling back to the first matching builder in roster order if all matching builders are busy). The match is exact and case-sensitive. A team without area labels and expertise texts needs no label on the issue: any builder that may take the difficulty takes it, except slots with a reviewer role. As soon as one enabled builder has either, each issue needs an area label. If none matches, the issue stays pending with `no_eligible_owner` (or `difficulty_above_tier` when capability tier excludes all matches). |
 | **Difficulty labels** | `difficulty:low`, `difficulty:medium`, `difficulty:high` | Only builders whose capability tier allows the difficulty can get the issue. See [Slots](#slots-one-per-team-member). |
 | **Priority labels** | `priority:1` to `priority:9999` | Queue order. The lowest number goes first. An issue without a priority label goes after all the others. |
 | **Milestone** | `v1.0` | The team's `backlog_milestone`. The team admits only issues in that milestone. See [The team](#the-team). |
@@ -82,7 +82,7 @@ The factory reads labels. It does not read minds. A label is visible on the issu
 | **CI checks** | five job names | The checks that the delivery policy names in `required_checks`. See [Delivery policy](#delivery-policy). |
 
 ::: tip Lanes
-Give each builder its own area label, and give each issue one area label and one priority. Two builders then rarely work on the same part of the code, and the queue stays clear. An issue without an area label is never picked up. That keeps tracking issues out of the queue.
+Give each builder its own area label, and give each issue one area label and one priority. Two builders then rarely work on the same part of the code, and the queue stays clear. In a team with area labels, an issue without one is never picked up. That keeps tracking issues out of the queue.
 :::
 
 Never hold a queue by removing ready labels, because that escalates items. Give an item a higher priority number instead, or turn autonomy off. See [Autonomous GitHub Dispatch](/autonomy).
@@ -93,7 +93,7 @@ Every action on GitHub is done as some account. The factory has three kinds of a
 
 | GitHub action | Done by | As which account |
 |---|---|---|
-| Read issues, PRs and checks | The backend | The owner of `GITHUB_TOKEN` |
+| Read issues, PRs and checks, for the setup check, the polls and the automatic merge | The backend | The owner of `GITHUB_TOKEN`, also in App mode |
 | Merge, and close an issue after a merge | The backend | The owner of `GITHUB_TOKEN`, also in App mode |
 | Push the branch | The builder | **Ambient mode:** the agent user's own `git` and `gh` login. **App mode:** a short-lived App token from a credential helper. The helper works only while the builder holds the lease of its workspace. |
 | Open the draft PR | The builder (ambient mode), or the backend (App mode) | Ambient mode: the agent's login. App mode: the App's bot. |
@@ -107,26 +107,56 @@ Three choices work, from simple to strong:
 | | Your own account | A machine user | A GitHub App |
 |---|---|---|---|
 | What it is | Your own login, for the agents and for `GITHUB_TOKEN` | A separate GitHub account for the factory, invited to the factory's repositories only | An App that you create and install on the repositories. Synth City makes short-lived tokens from its private key. |
-| Setup | None | A new account, an invitation with **Write** access (not Admin), and a fine-grained token | Create the App, keep its key, install it, and set the three `GITHUB_APP_*` settings |
+| Setup | None | A new account, an invitation with **Write** access (not Admin), and a token (see [Which token](#which-token)) | Create the App, keep its key, install it, and set the three `GITHUB_APP_*` settings |
 | If it is misused | Everything that you can do | Only the factory's repositories | Only the installed repositories, and pushes only while a lease is held |
 | Who did what on GitHub | You cannot tell your actions from the factory's | The factory's account and yours are separate | The bot and people are separate |
 | Good for | A trial on a test repository | A first real factory | A long-running factory, or several teams |
 
 ::: tip Recommendation
-Use a machine user for a dedicated factory from the first day. Give its fine-grained token only these permissions, and only on the factory's repositories:
-
-| Permission | Access | Why |
-|---|---|---|
-| Contents | Read and write | Push branches, and merge |
-| Pull requests | Read and write | Open PRs, mark them ready, and merge |
-| Issues | Read and write | Labels, comments, and closing issues |
-| Checks, Commit statuses, Actions | Read | Required checks and their jobs |
-| Metadata | Read | Required by GitHub |
+Use a machine user for a dedicated factory from the first day. Invite it only to the factory's repositories: that limits what its token can reach.
 
 Log the agent user in as that account (`gh auth login`, as the agent user). Use a token of the same account for `GITHUB_TOKEN`. Never give the agents an Owner or an Admin token. Keep branch protection with required checks on your main branch as a safety net.
 :::
 
-In App mode the backend still uses `GITHUB_TOKEN` for polling and for the merge call. With Auto merge policy it needs write access to contents, pull requests and issues. A read-only token works only with Human merge policy, and then the backend cannot close issues.
+In App mode the backend still uses `GITHUB_TOKEN` for polling and for the merge call. With Auto merge policy it needs write access to contents, to merge, and to issues, for comments and to close them. Read access to pull requests is enough. A read-only token works only with Human merge policy, and then the backend cannot close issues.
+
+### Which token
+
+GitHub has two kinds of personal token. Which one works for `GITHUB_TOKEN` depends on the repository:
+
+| Repository | Token for `GITHUB_TOKEN` |
+|---|---|
+| Private | A **classic** token with the `repo` scope |
+| Public, and the account is only an invited collaborator (not the owner, not a member of the organisation) | A **classic** token with the `public_repo` scope |
+| Public, and the account owns it or is a member of its organisation | A **fine-grained** token, only for the factory's repositories |
+
+The reason: GitHub [does not support the Checks API](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations) for fine-grained tokens, and offers no "Checks" permission for them. In a public repository everyone can read the checks, so nothing is missing. In a private one, the factory cannot see that a check passed, and it cannot merge. The setup check says so (`checks_not_readable`). The same GitHub page lists the limit for invited collaborators.
+
+The factory and its agents do different things on GitHub. When one account does both, its fine-grained token needs both columns:
+
+| Permission | `GITHUB_TOKEN` (the backend) | The agents' login (ambient mode) |
+|---|---|---|
+| Contents | Read and write, to merge | Read and write, to push branches |
+| Pull requests | Read | Read and write, to open PRs and mark them ready |
+| Issues | Read and write, for labels and comments, also on PRs, and to close an issue | Read and write, for labels and comments |
+| Commit statuses | Read | Read |
+| Actions | Read, for workflow runs and jobs | Read. A fine-grained token can then list the workflow runs of a private repository, but not its check runs. Another service that reports only check runs stays invisible to the agents. |
+| Workflows | Not needed | Read and write, only when agents change files in `.github/workflows/`. A classic token needs the `workflow` scope for this. |
+| Metadata | Read, set by GitHub | Read, set by GitHub |
+
+::: warning A classic token with `repo` reaches every repository of its account
+With your own account, that includes all your private repositories. Use a machine user that is invited only to the factory's repositories. Give the token an expiry date.
+:::
+
+### Private repositories
+
+The factory works with private repositories. Before the first issue, check these points:
+
+- **The token of the backend.** `GITHUB_TOKEN` is a classic token with the `repo` scope, as above. App settings do not replace it: the setup check and the check before an automatic merge use `GITHUB_TOKEN` in App mode too.
+- **The login of the agents.** It is separate from `GITHUB_TOKEN`. In ambient mode, this account needs push access to the repository. In App mode, the App pushes the branch. It can be a fine-grained token when the account owns the repository or is a member of its organisation. An organisation can require approval of the token first. The normal browser login of `gh auth login` works too.
+- **Protection of the main branch.** On the free GitHub plan, a private repository has no branch protection and no rulesets. The factory still waits for the checks before it merges by itself. But GitHub does not stop a person, or an agent with write access, from merging with a failed check or pushing to the main branch. Use the merge policy **Human** at the start, or a plan that includes branch protection.
+- **Cost of the checks.** Standard GitHub-hosted runners are free in public repositories. In private ones, they use the included allowance of your plan, and then cost money. The triggers in your workflow files decide which pushes start a run, and a factory pushes often, so look at the usage after the first day. A [self-hosted runner](https://docs.github.com/en/actions/concepts/runners/self-hosted-runners) does not use the allowance, but it runs the agents' code on your machine.
+- **Who can read the code.** GitHub stores the code and the PRs. The agents send parts of the code to the providers of their models. Everybody who can sign in to Synth City can see issue titles, plans and messages. Add only people who may see the private repository.
 
 ## The team
 
@@ -143,7 +173,7 @@ A team is a preset: a roster of slots with one Leader, and the campaign settings
 | **Leader** (`PUT …/presets/{id}/leader`) | Default: none<br>Example: the Leader slot | The Leader approves plans. It never owns an issue. You can change it only while autonomy is off and the team is quiet (no dispatched item, pending approval or leased workspace). |
 | `autonomy_enabled` | Default: `false`<br>Example: `false` until launch | The master switch for dispatch. Turning it on needs an enabled Leader slot. |
 
-On the **Teams** page, **Edit team → Work settings** edits per-team overrides for `mail_request_unanswered_seconds`, `github_team_idle_timeout_seconds`, `github_owner_idle_timeout_seconds`, `github_nudge_grace_seconds`, `wake_followup_enabled`, `wake_followup_delay_seconds` and `github_publish_summaries_enabled`. The UI shows the milestone, planned decisions and Leader timers, but does not edit them; change those with `PATCH /api/v1/agent-teams/presets/{preset_id}` and Team Director authority: the Director key (`X-Synth-City-Operator-Token`) with sign-in off, or a Director assigned to the team or the emergency key with sign-in on. See the [Agent Teams API](/api/agent-teams).
+On the **Teams** page, **Edit team → Work settings** edits per-team overrides for `mail_request_unanswered_seconds`, `github_team_idle_timeout_seconds`, `github_owner_idle_timeout_seconds`, `github_nudge_grace_seconds`, `wake_followup_enabled`, `wake_followup_delay_seconds` and `github_publish_summaries_enabled`. The UI shows the milestone, planned decisions and Leader timers, but does not edit them; change those with `PATCH /api/v1/agent-teams/presets/{preset_id}` and Team Director authority: a Director assigned to the team, or the emergency key (`X-Synth-City-Operator-Token`). See the [Agent Teams API](/api/agent-teams).
 
 ::: tip Why a Leader, and why a deadline?
 Builders are good at doing, but not at judging scope. They tend to do too much. The Leader reads each plan before any code exists, when a correction is cheap. It never builds, so it never approves its own work.
@@ -165,14 +195,14 @@ A slot is one seat in the team. The agent in it is the member. Add the slots on 
 | `provider` | Default: `codex-cli`<br>Example: `claude-code` | The harness: `claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli` or `antigravity-cli` (team launch stays blocked for `antigravity-cli`). `omp-cli` (`oh-my-pi`) is registered for isolated loopback-stub trials only; real-provider launches remain blocked pending a separate decision. |
 | `role` | Default: none<br>Example: `coordinator`, `implementer`, `verifier` | Free text. Two values have a meaning in the code. A `coordinator` slot never gets routed work. A `verifier` slot can accept a head for automatic merge. The Leader is chosen with the Leader field, not with the role. |
 | `repo_path` | Required<br>Example: `/home/agentuser/work/build-1` | The member's own folder. It must be an absolute path under the home folder. Keep it in the same repository as the scope. |
-| `area_labels` | Default: none<br>Example: `["area-core"]` | Routing: which issues this builder takes. |
+| `area_labels` | Default: none<br>Example: `["area-core"]` | Routing: which issues this builder takes. If no builder of the team has area labels or an `expertise` text, any builder takes any issue. |
 | `capability_tier` | Default: unset (counts as high)<br>Example: `medium` | `low`, `medium` or `high`. With difficulty labels, only slots whose tier allows the difficulty get the issue. Otherwise the issue stays pending with `difficulty_above_tier`. |
 | `charter` | Default: none<br>Example: member rules in plain sentences | **The most important field.** See [Recommended charter practices](#recommended-charter-practices). |
 | `bootstrap_prompt` | Default: none<br>Example: "Read your charter, then the open issues." | When set, it replaces the default first message. The Leader instructions and the delivery defaults are still added. |
 | `launch_mode` | Default: `plain`<br>Example: `plain`, then `resume` | `plain` starts a new conversation. `resume` continues a saved one. See below. |
 | `launch_options` | Default: `{}`<br>See the next table | Flags for the harness. |
 | `controlled_language_enabled` | Default: `true` | Asks the agent to write short ASD-STE100 sentences. |
-| `expertise` | Default: none | Stored. It does **not** route work. Use area labels. |
+| `expertise` | Default: none | Stored. It does **not** route work. Use area labels. A text here also means that issues need an area label. |
 | `enabled` | Default: `true` | A disabled slot gets no work and cannot accept a review. You cannot disable the Leader slot. |
 | `ui_color`, `position` | Default: none<br>Example: `blue` | Display only. The color is one of blue, purple, green, amber, red, cyan or slate. |
 
@@ -258,9 +288,9 @@ A repository scope is one team's watch on one GitHub repository. Add it on the [
 | `builds_out_of_tree`, `build_dir_template`, `build_command_hint`, `max_build_parallelism` | Defaults: `false`, `build`, none, `4` | For compiled projects that build outside the source folder. |
 | `enabled` | Default: `true` by API<br>Example: `false` until launch | Whether the watcher polls this scope. Guided setup saves a new scope disabled, with lower limits (one concurrent item, one verification retry, and no automatic merges under Human policy). |
 
-On the **Repositories** page (`/repositories/<scope_id>`), six settings sections provide UI edit dialogs: **Labels and routing** (including design review settings), **Merging and limits** (merge policy, concurrency, review rounds, verification retries, auto-merges a day, build settings, test suites), **Review hold and effort limit**, **Required checks**, **Delivery policy** and **Recovery** (continuation policy). The remaining scope fields (`max_plan_estimate_minutes`, `effort_extension_cap_*`, `merge_check_wait_minutes` and `github_auth_mode`) change via `PATCH /api/v1/agent-teams/github-scopes/{scope_id}` with Team Director authority: the Director key with sign-in off, or a Director assigned to the team or the emergency key with sign-in on. See [Repositories](/features/repositories) and the [Agent Teams API](/api/agent-teams).
+On the **Repositories** page (`/repositories/<scope_id>`), six settings sections provide UI edit dialogs: **Labels and routing** (including design review settings), **Merging and limits** (merge policy, concurrency, review rounds, verification retries, auto-merges a day, build settings, test suites), **Review hold and effort limit**, **Required checks**, **Delivery policy** and **Recovery** (continuation policy). The remaining scope fields (`max_plan_estimate_minutes`, `effort_extension_cap_*`, `merge_check_wait_minutes` and `github_auth_mode`) change via `PATCH /api/v1/agent-teams/github-scopes/{scope_id}` with Team Director authority: a Director assigned to the team, or the emergency key. See [Repositories](/features/repositories) and the [Agent Teams API](/api/agent-teams).
 
-The **Review hold and effort limit** dialog edits nine fields: review hold label, effort ceiling, `initial_paths_required`, the four amendment safety bounds (`max_scope_amendments`, `max_scope_amendment_requests`, `max_amendment_added_paths`, `max_companion_paths`), allowed continuation reasons (`continuation_allowed_reasons`) and verifier roles (`verifier_roles`). Widening any safety bound explains what the increase permits and asks the Director to type `safety_bounds`. Narrowing or decreasing saves with Team Director authority alone (the Director key with sign-in off).
+The **Review hold and effort limit** dialog edits nine fields: review hold label, effort ceiling, `initial_paths_required`, the four amendment safety bounds (`max_scope_amendments`, `max_scope_amendment_requests`, `max_amendment_added_paths`, `max_companion_paths`), allowed continuation reasons (`continuation_allowed_reasons`) and verifier roles (`verifier_roles`). Widening any safety bound explains what the increase permits and asks the Director to type `safety_bounds`. Narrowing or decreasing saves with Team Director authority alone.
 
 ::: tip Why limits on the scope?
 Each limit stops a different kind of runaway.
@@ -368,15 +398,17 @@ Each item that runs at the same time needs its own folder: a dispatch workspace.
 - When you enable a scope, Synth City creates up to `max_concurrent_dispatched` workspaces, named `dispatch-1`, `dispatch-2` and so on, beside the primary checkout.
 - To add one by hand, call `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces` with `{"path": "/home/agentuser/work/dispatch-1"}`. The path must be a direct sibling of the primary checkout. The checkout itself is refused.
 - With no workspace, the item stays pending (`queued_no_workspace`). The Work page shows the reason, and `GET …/workspaces/readiness` explains it.
-- The owner releases the workspace when the item is merged. If an item ends badly, the lease can stay. `POST …/workspaces/{workspace_id}/force-release` frees it. It needs Team Director authority (the operator credential with sign-in off; a Director assigned to the team or the emergency key with sign-in on) and a JSON body with `force` set to `true`, `expected_leased_at` and a `reason`. It shows the unpushed work that it discards. See the [Agent Teams API](/api/agent-teams#activation-workspace-coordination-and-recovery-routes).
+- The owner releases the workspace when the item is merged. If an item ends badly, the lease can stay. `POST …/workspaces/{workspace_id}/force-release` frees it. It needs Team Director authority (a Director assigned to the team, or the emergency key) and a JSON body with `force` set to `true`, `expected_leased_at` and a `reason`. It shows the unpushed work that it discards. See the [Agent Teams API](/api/agent-teams#activation-workspace-coordination-and-recovery-routes).
 
 When the controller and the agents run as different operating-system users, you need one `sudoers` rule and a `safe.directory` entry for each checkout. See [Installation](/guide/installation#separate-controller-and-agent-users) and the [Supervised Factory Playbook](/guide/supervised-factory-playbook).
 
 ## The supervisor
 
-A supervisor is optional. It is recommended for teams that run without a person at the keyboard. The Leader is inside the team. It cannot restart a crashed member, upgrade the factory or notice that it is stuck itself. The Supervisor watches from outside. It checks in on a schedule, reads the state of the team and its Mail, and handles incidents. It can be a person or an agent. You then decide only what only you can decide: the roster, the models, the budget and the releases. See the [Factory Operating Model](/guide/operating-model).
+A [supervisor](/guide/glossary) is optional. It is recommended for teams that run without a person at the keyboard. The Leader is inside the team. It cannot restart a crashed member, upgrade the factory or notice that it is stuck itself. The Supervisor watches from outside. It checks in on a schedule, reads the state of the team and its Mail, and handles incidents. It can be a person or an agent. The steps below set up an external Supervisor. You then decide only what only you can decide: the roster, the models, the budget and the releases. See the [Factory Operating Model](/guide/operating-model).
 
-1. **Create an external actor.** Call `POST /api/v1/external/agent-mail/actors` with an `actor_key`, a `display_name` and a `kind`. The call works from the same machine only. When an operator token is configured, send it in the header `X-Synth-City-Operator-Token` (with sign-in on, a signed-in admin can also call it, and a signed-in user can provision their own browser tab actor). The call returns an actor token, and it shows that token once. The actor token is a different credential: the Supervisor sends it as a bearer token in later calls. Keep it in a file that only that user can read. Calling it again with the same `actor_key` rotates the token; you can also list, rotate, revoke and restore external actor tokens in the UI at **Agent Mail → External actors** (`/agent-mail/external-actors`).
+The factory can also start a Supervisor for you, on the **Supervisor** page. You can [chat with that Supervisor](/features/supervisor-chat) from Slack. An external Supervisor cannot be reached by chat.
+
+1. **Create an external actor.** An admin does this on the factory's computer. Open **Agent Mail → External actors** (`/agent-mail/external-actors`) and select **Register an outside tool**. An administrator can also call `POST /api/v1/external/agent-mail/actors` with an `actor_key`, a `display_name`, a `kind` and the emergency key in `X-Synth-City-Operator-Token`, from the same machine only. Calling it again with the same `actor_key` rotates the token. The factory shows the actor token once. The actor token is a different credential: the Supervisor sends it as a bearer token in later calls. Keep it in a file that only that user can read. You can also list, rotate, revoke and restore external actor tokens on the **External actors** page.
 2. **Bind the actor to the team.** Call `PUT /api/v1/agent-teams/presets/{preset_id}/supervisor` with `actor_id` and, if you want, `grace_seconds`. Or use **Edit** in the supervisor section of the team page. One team has one supervisor.
 3. **Check in.** The Supervisor calls `POST /api/v1/external/agent-mail/supervisor-checkin` with the `preset_id` and the time of its next check-in (`next_check_at`, at most 24 hours ahead). It gets the supervisor observation back. It reads its Mail with the supervisor inbox.
 

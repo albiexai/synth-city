@@ -4,9 +4,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import select
 
 from app.api.v1 import deps
+from app.main import app
 from app.models import factory_schemas as wire
 from app.models.database import GithubWorkItem, MailAgentSession, TeamGithubScope
 from app.services import factory_projection_service as projection
@@ -15,6 +17,7 @@ from app.services import shared_read_cache as cache_module
 from app.services.github_watcher_service import defer_milestone_exit
 from app.services.agent_mail_service import agent_mail_service
 from app.services.operations_health_service import operations_health_service
+from tests.auth_clients import anonymous
 
 pytestmark = pytest.mark.asyncio
 FIXTURES = Path(__file__).parent / "fixtures" / "v1-p04"
@@ -24,6 +27,19 @@ NOW = datetime(2026, 9, 30, 12, tzinfo=timezone.utc)
 
 
 FRONTEND_LEGACY_FIXTURES = FRONTEND_FIXTURES.parent / "v1"
+
+
+@pytest.fixture
+def factory_client(member_client):
+    """Every request of this file is a signed-in member's, unless it says otherwise (#2655)."""
+    return member_client
+
+
+@pytest_asyncio.fixture
+async def nobody(factory_client):
+    """No user session: a refusal is recorded for the credential that it names, or for none."""
+    async with anonymous(app) as caller:
+        yield caller
 
 
 async def test_frontend_backend_fixture_parity():
@@ -48,7 +64,7 @@ async def test_frontend_backend_fixture_parity():
 
 
 @pytest.mark.invariant
-async def test_frozen_response_contract(factory_client, factory_store, monkeypatch, request):
+async def test_frozen_response_contract(factory_client, nobody, factory_store, monkeypatch, request):
     files = {}
     ids = factory_store.ids
     now = 0.0
@@ -61,7 +77,8 @@ async def test_frozen_response_contract(factory_client, factory_store, monkeypat
         nonlocal now
         # Each fixture scenario observes its own staged state after any preceding TTL.
         now += cache_module.READ_TTL_SECONDS
-        response = await factory_client.request(method, endpoint, params=query, **kwargs)
+        caller = factory_client if method == "GET" else nobody
+        response = await caller.request(method, endpoint, params=query, **kwargs)
         assert response.status_code == status, response.text
         files.setdefault(file, {})[scenario] = {
             "endpoint": endpoint, "query": query or {}, "method": method,
@@ -180,7 +197,6 @@ async def test_frozen_response_contract(factory_client, factory_store, monkeypat
         session.capability_token_hash = agent_mail_service.hash_capability_token(owner_token)
         await db.commit()
     with monkeypatch.context() as patch:
-        patch.setattr(projection.settings, "mail_capability_tokens_required", True)
         patch.setattr(
             deps.peer_process, "pane_is_alive",
             lambda pid, start: (pid, start) == (session.bound_pane_pid, session.bound_pane_proc_start),
@@ -244,7 +260,8 @@ async def test_v13_frozen_responses_enforce_explicit_field_allowlist():
     """
     safe_item_keys = set(wire.SafeWorkItem.model_fields) - {
         "scope_default_effort_limit_minutes", "plan_estimate_minutes", "plan_limit_minutes", "plan_refusal",
-        "difficulty_provenance", "dispatch_priority",
+        "difficulty_provenance", "dispatch_priority", "approximate_effort_used_minutes",
+        "approximate_effort_left_minutes",
     }
     summary = json.loads((FIXTURES / "schema.json").read_text())["models"]["AgentTeamSummaryResponse"]
     assert set(summary["properties"]) == set(wire.AgentTeamSummaryResponse.model_fields)
@@ -299,7 +316,8 @@ async def test_contract_versions_manifest_hashes():
         assert manifest["reviewed_head"] == "7a032daf3147c03f0c030137973b292d05224bf6"
         assert manifest["p01_source_sha"] == "eb31749bcae8f456d6df6709273afd5921d094ad"
         assert manifest["changed_from_p01"] == [
-            "mapping.json", "overview.json", "schema.json", "work-item.json", "work-items.json",
+            "mapping.json", "overview.json", "protected-errors.json", "schema.json", "work-item.json",
+            "work-items.json",
         ]
         for name, digest in manifest["artifact_sha256"].items():
             actual = hashlib.sha256((directory / name).read_bytes()).hexdigest()

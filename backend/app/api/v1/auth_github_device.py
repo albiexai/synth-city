@@ -31,6 +31,23 @@ router = APIRouter(prefix="/auth/github/device", dependencies=[Depends(_require_
 _poll_limiter = SigninStartLimiter(per_minute=30, per_hour=600)
 
 
+def _refuse_remember(payload) -> None:
+    """Only a browser session can be remembered."""
+    if isinstance(payload, dict) and "remember" in payload:
+        raise HTTPException(422, detail="remember_browser_only", headers=_NO_STORE)
+
+
+def _requested_control(payload) -> bool:
+    """Whether this phone asks to control its owner's Supervisor. No other client may send the field."""
+    if not isinstance(payload, dict) or "supervisor_control" not in payload:
+        return False
+    if payload.get("client") != "mobile":
+        raise HTTPException(422, detail="supervisor_control_mobile_only", headers=_NO_STORE)
+    if not isinstance(payload["supervisor_control"], bool):
+        raise HTTPException(400, detail="github_state_invalid", headers=_NO_STORE)
+    return payload["supervisor_control"]
+
+
 class DeviceSession(BaseModel):
     session_token: str
     user: UserIdentity
@@ -39,6 +56,7 @@ class DeviceSession(BaseModel):
 @router.post("/start")
 async def start(request: Request, db: Database) -> dict[str, str | int]:
     client: DeviceClient = "device"
+    supervisor_control = False
     try:
         address = request.client.host if request.client is not None else ""
         check_device_start_rate_limit(address)
@@ -53,12 +71,14 @@ async def start(request: Request, db: Database) -> dict[str, str | int]:
                 payload = json.loads(body)
             except (ValueError, RecursionError):
                 payload = None
+            _refuse_remember(payload)
+            supervisor_control = _requested_control(payload)
             requested = payload.get("client", "device") if isinstance(payload, dict) else None
             if requested not in ("device", "mobile"):
                 raise HTTPException(400, detail="github_state_invalid", headers=_NO_STORE)
             if requested == "mobile":
                 client = "mobile"
-        return await start_device_signin(db, client=client)
+        return await start_device_signin(db, client=client, supervisor_control=supervisor_control)
     except SigninError as error:
         raise HTTPException(error.status, detail=error.code, headers=_NO_STORE) from None
 
@@ -74,6 +94,7 @@ async def poll(request: Request, response: Response, db: Database) -> DeviceSess
         payload = await request.json()
     except ValueError:
         payload = None
+    _refuse_remember(payload)
     handle = payload.get("handle") if isinstance(payload, dict) else None
     if not isinstance(handle, str):
         raise HTTPException(400, detail="github_state_invalid", headers=_NO_STORE)

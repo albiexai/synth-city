@@ -76,7 +76,7 @@ export function TeamSummaryCard({ presetId, name, running, compact = false, slot
   const waiting = (summary?.waiting_input ?? []).filter((entry) => entry.label === 'Waiting for input')
   const blocked = (summary?.waiting_input ?? []).filter((entry) => entry.label === 'Blocked: provider refusal')
   const overdue = summary?.supervisor_observation?.attention ?? null
-  const reminders = parseReminders(summary?.reminder_attention)
+  const reminders = [...parseReminders(summary?.reminder_attention), ...parseReminders(summary?.release_retries)]
   const actions = summary?.human_actions.filter(
     (action) => action.state === 'requested' || action.state === 'context_pending',
   ) ?? []
@@ -124,7 +124,7 @@ export function TeamSummaryCard({ presetId, name, running, compact = false, slot
                 ) : 'None set.'}
               </Row>
             )}
-            <Row label={summary.supervisor_source === 'factory' ? 'Factory Supervisor' : 'Supervisor'}>
+            <Row label={summary.supervisor_source === 'factory' ? 'Default Supervisor' : 'Supervisor'}>
               <SupervisorStatus summary={summary} />
             </Row>
             <Row label="Attention">
@@ -138,6 +138,7 @@ export function TeamSummaryCard({ presetId, name, running, compact = false, slot
                       {item.work_item_id && item.issue_number ? (
                         <>{ATTENTION_TEXT[item.code]} on <Link className={anchor} to={`/work/${item.work_item_id}`}>#{item.issue_number}</Link></>
                       ) : ATTENTION_TEXT[item.code]}
+                      {item.reason === 'plan_unacknowledged' && <span> · {item.recipient} has not acknowledged the approved plan</span>}
                       {item.code === 'unanswered_request' && <span> · {unansweredRequestText(item)}</span>}
                       {item.code === 'unanswered_request_incomplete' && <span> · {incompleteRequestText(item)}</span>}
                       {item.code === 'team_idle' && <span> · Last recorded actor: {item.last_actor ?? 'Unknown'}
@@ -149,11 +150,13 @@ export function TeamSummaryCard({ presetId, name, running, compact = false, slot
                     <li key={`reminder-${row.kind}-${row.workItemId ?? row.issueNumbers.join('-')}`} className="text-amber-800 dark:text-amber-300">
                       {row.kind === 'workspace_release' ? (
                         <>
-                          <span>Release reminders unanswered</span> on{' '}
+                          <span>{row.retries ? 'Release retrying' : 'Release reminders unanswered'}</span> on{' '}
                           {row.workItemId
                             ? <Link className={anchor} to={`/work/${row.workItemId}`}>#{row.issueNumber}</Link>
                             : <>#{row.issueNumber}</>}
-                          . {row.owner ?? 'The owner'} · {row.count} of {row.cap} reminders
+                          . {row.retries
+                            ? `Albiex Synth City could not release the workspace and tries again by itself${row.count === 0 ? ' · no reminder was sent' : ''}`
+                            : `${row.owner ?? 'The owner'} · ${row.count} of ${row.cap} reminders`}
                           {reminderAge(row.elapsedSeconds) ? ` · ${reminderAge(row.elapsedSeconds)}` : ''}
                         </>
                       ) : (

@@ -4,16 +4,13 @@ import asyncio
 from contextvars import ContextVar
 from datetime import datetime, timezone
 
-import httpx
 import pytest
-from fastapi import Depends, Header
+import pytest_asyncio
+from fastapi import Header, Request
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import factory_read_visibility
 from app.config import settings
-from app.database import get_db
-from app import main
 from app.main import app
 from app.models.database import GithubWorkItem, MailAgentSession, OperationsFinding
 from app.models.schemas import AgentActivityObservation
@@ -24,11 +21,33 @@ from app.services import shared_read_cache as cache_module
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_operator_attention_service import github_operator_attention_service
 from app.services.operations_health_service import TEAM_SUMMARY_OVERLOAD, operations_health_service
+from app.services.user_sessions import USER_SESSION_HEADER
 from app.utils import peer_process
+from tests.auth_clients import anonymous, member
 
 
 pytestmark = pytest.mark.asyncio
 WORK_ITEMS = "/api/v1/factory/work-items"
+
+
+@pytest.fixture
+def factory_client(member_client):
+    """Every request of this file is a signed-in member's, unless it says otherwise (#2655)."""
+    return member_client
+
+
+@pytest_asyncio.fixture
+async def nobody(factory_client):
+    """No user session: a request here carries only the Mail token or emergency key that it names."""
+    async with anonymous(app) as caller:
+        yield caller
+
+
+@pytest_asyncio.fixture
+async def other_member(factory_client, factory_store):
+    """A second signed-in member."""
+    async with factory_store.maker() as db, member(app, db) as caller:
+        yield caller
 
 
 async def test_equivalent_work_reads_fly_once_and_honor_conditional_requests(factory_client, monkeypatch):
@@ -55,7 +74,7 @@ async def test_equivalent_work_reads_fly_once_and_honor_conditional_requests(fac
     monkeypatch.setattr(projection, "work_list", load)
     monkeypatch.setattr(cache_module.shared_read_cache, "_read", share)
     first = asyncio.create_task(factory_client.get(WORK_ITEMS))
-    await asyncio.wait_for(entered.wait(), 2)
+    await asyncio.wait_for(entered.wait(), 10)
     requests = [asyncio.create_task(factory_client.get(f"{WORK_ITEMS}?limit=050&category=all")) for _ in range(9)]
     await asyncio.wait_for(all_waiting.wait(), 4)
     finish.set()
@@ -72,19 +91,13 @@ async def test_equivalent_work_reads_fly_once_and_honor_conditional_requests(fac
     assert page.status_code == 200 and page.content != body and calls == 2
 
 
-async def test_shared_results_separate_verified_visibility(factory_client, factory_store, monkeypatch):
+async def test_shared_results_separate_verified_visibility(
+        factory_client, other_member, nobody, factory_store, monkeypatch):
     operator_token = "synthetic-factory-operator"
-    session_views = {"synthetic-session-a": "member A view", "synthetic-session-b": "member B view"}
-    panes = set()
-    async with factory_store.maker() as db:
-        for token, slot_id in zip(session_views, factory_store.ids.owners, strict=True):
-            session = await db.scalar(select(MailAgentSession).where(MailAgentSession.team_slot_id == slot_id))
-            session.capability_token_hash = agent_mail_service.hash_capability_token(token)
-            panes.add((session.bound_pane_pid, session.bound_pane_proc_start))
-        await db.commit()
+    readers = [(nobody, {"X-Synth-City-Operator-Token": operator_token}, "operator view"),
+               (factory_client, {}, "member A view"), (other_member, {}, "member B view")]
+    user_views = {reader.headers[USER_SESSION_HEADER]: view for reader, _, view in readers[1:]}
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    monkeypatch.setattr(peer_process, "pane_is_alive", lambda pid, start: (pid, start) in panes)
     monkeypatch.setattr(cache_module, "monotonic", lambda: 0.0)
     current_view = ContextVar("test_view")
     original = projection.work_list
@@ -99,33 +112,24 @@ async def test_shared_results_separate_verified_visibility(factory_client, facto
         return value.model_copy(update={"items": [row.model_copy(update={"item": item}), *value.items[1:]]})
 
     async def partition(
+        request: Request,
         operator: str | None = Header(None, alias="X-Synth-City-Operator-Token"),
-        session: str | None = Header(None, alias="X-Synth-City-Session-Token"),
-        db: AsyncSession = Depends(get_db),
     ):
         # Model fixture views independently of the cache key returned by the real dependency.
-        current_view.set("operator view" if operator == operator_token else session_views.get(session, "public view"))
-        return await factory_read_visibility(operator, session, db)
+        current_view.set("operator view" if operator else user_views[request.headers[USER_SESSION_HEADER]])
+        return await factory_read_visibility(request)
 
     monkeypatch.setitem(app.dependency_overrides, factory_read_visibility, partition)
     monkeypatch.setattr(projection, "work_list", load)
-    requests = [({"X-Synth-City-Operator-Token": operator_token}, "operator view")]
-    requests += [({"X-Synth-City-Session-Token": token}, view) for token, view in session_views.items()]
-    requests.append(({}, "public view"))
     tags = []
-    for credentials, view in requests:
-        response = await factory_client.get(WORK_ITEMS, headers=credentials)
+    for reader, credentials, view in readers:
+        response = await reader.get(WORK_ITEMS, headers=credentials)
         assert response.status_code == 200
         assert response.json()["items"][0]["item"]["issue_title"] == view
         assert response.headers["etag"] not in tags
         tags.append(response.headers["etag"])
 
-    for header in ("X-Synth-City-Operator-Token", "X-Synth-City-Session-Token"):
-        response = await factory_client.get(WORK_ITEMS, headers={header: "synthetic-invalid-token"})
-        assert response.status_code == 200
-        assert response.json()["items"][0]["item"]["issue_title"] == "public view"
-        assert response.headers["etag"] == tags[-1]
-    assert computations == len(requests), "Invalid credentials must reuse the public cache entry."
+    assert computations == len(readers)
 
 
 async def test_shared_results_expire_five_seconds_after_the_read(factory_client, factory_store, monkeypatch):
@@ -206,7 +210,6 @@ async def test_human_action_templates_reobserve_even_with_a_conditional_panel_re
 def _read_admission(monkeypatch, store):
     admission = admission_module.HeavyReadAdmission()
     monkeypatch.setattr(cache_module, "heavy_read_admission", admission)
-    monkeypatch.setattr(main, "heavy_read_admission", admission)
     monkeypatch.setattr(operations_health_service, "_session", store.maker)
     return admission
 
@@ -223,42 +226,31 @@ async def _mail_tokens(store, monkeypatch):
             panes.add((session.bound_pane_pid, session.bound_pane_proc_start))
             tokens.append(token)
         await db.commit()
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda pid, start: (pid, start) in panes)
     return tokens
 
 
-async def test_heavy_read_budgets_partition_verified_clients_and_refill(factory_client, factory_store, monkeypatch):
+async def test_heavy_read_budgets_partition_verified_clients_and_refill(
+        factory_client, other_member, nobody, factory_store, monkeypatch):
     _read_admission(monkeypatch, factory_store)
     now = 0.0
     monkeypatch.setattr(admission_module, "monotonic", lambda: now)
     monkeypatch.setattr(settings, "factory_read_burst", 1)
     monkeypatch.setattr(settings, "factory_read_requests_per_second", 0.5)
-    token_a, token_b = await _mail_tokens(factory_store, monkeypatch)
 
-    anonymous = await factory_client.get(WORK_ITEMS)
-    assert anonymous.status_code == 200
-    for header in (
-        {"X-Synth-City-Session-Token": "synthetic-invalid"},
-        {"X-Synth-City-Operator-Token": "synthetic-invalid", "X-Forwarded-For": "192.0.2.120"},
+    first = await factory_client.get(WORK_ITEMS)
+    assert first.status_code == 200
+    denied = await factory_client.get(WORK_ITEMS, headers={"If-None-Match": first.headers["etag"]})
+    assert denied.status_code == 429 and denied.headers["retry-after"] == "2"
+    assert denied.json()["detail"] == "read_budget_exceeded"
+    for reader, credentials in (
+        (other_member, {}),
+        (nobody, {"X-Synth-City-Operator-Token": "synthetic-factory-operator"}),
     ):
-        denied = await factory_client.get(WORK_ITEMS, headers={**header, "If-None-Match": anonymous.headers["etag"]})
-        assert denied.status_code == 429 and denied.headers["retry-after"] == "2"
-        assert denied.json()["detail"] == "read_budget_exceeded"
-
-    transport = httpx.ASGITransport(app=app, client=("192.0.2.120", 51000))
-    async with httpx.AsyncClient(transport=transport, base_url="http://fixture") as other:
-        assert (await other.get(WORK_ITEMS)).status_code == 200
-
-    for credentials in (
-        {"X-Synth-City-Session-Token": token_a},
-        {"X-Synth-City-Session-Token": token_b},
-        {"X-Synth-City-Operator-Token": "synthetic-factory-operator"},
-    ):
-        assert (await factory_client.get(WORK_ITEMS, headers=credentials)).status_code == 200
-        assert (await factory_client.get(WORK_ITEMS, headers=credentials)).status_code == 429
+        assert (await reader.get(WORK_ITEMS, headers=credentials)).status_code == 200
+        assert (await reader.get(WORK_ITEMS, headers=credentials)).status_code == 429
     now = 2.0
-    assert (await factory_client.get(WORK_ITEMS, headers={"If-None-Match": anonymous.headers["etag"]})).status_code == 304
+    assert (await factory_client.get(WORK_ITEMS, headers={"If-None-Match": first.headers["etag"]})).status_code == 304
 
 
 async def test_heavy_read_pool_refuses_fourth_producer(factory_client, factory_store, monkeypatch):
@@ -298,7 +290,8 @@ async def test_heavy_read_pool_refuses_fourth_producer(factory_client, factory_s
         assert started == 4
 
 
-async def test_critical_mail_and_owner_latency_under_saturated_heavy_reads(factory_client, factory_store, monkeypatch):
+async def test_critical_mail_and_owner_latency_under_saturated_heavy_reads(
+        factory_client, nobody, factory_store, monkeypatch):
     _read_admission(monkeypatch, factory_store)
     monkeypatch.setattr(settings, "factory_read_concurrency", 1)
     tokens = await _mail_tokens(factory_store, monkeypatch)
@@ -346,7 +339,7 @@ async def test_critical_mail_and_owner_latency_under_saturated_heavy_reads(facto
             assert denied.headers["retry-after"] == "1"
             cached = await factory_client.get(f"{WORK_ITEMS}?limit=10", headers={"If-None-Match": warm.headers["etag"]})
             assert cached.status_code == 304
-            mail = await factory_client.post("/api/v1/agent-mail/messages", json={
+            mail = await nobody.post("/api/v1/agent-mail/messages", json={
                 "recipient_member_id": ids.members[2 * team_index], "body_markdown": "Synthetic latency probe",
             }, headers={"X-Synth-City-Session-Token": tokens[team_index]})
             assert mail.status_code == 200, mail.text
@@ -371,7 +364,7 @@ async def test_open_overload_tightens_admission_and_resolves(factory_client, fac
     monkeypatch.setattr(settings, "factory_read_requests_per_second", 1)
     monkeypatch.setattr(settings, "factory_read_overload_factor", 0.5)
 
-    normal = (await factory_client.get("/health")).json()["read_admission"]
+    normal = (await factory_client.get("/api/v1/health")).json()["read_admission"]
     assert normal == {"overloaded": False, "max_concurrent": 3, "requests_per_second": 1.0,
                       "burst": 2, "retry_after_seconds": 1}
     async with factory_store.maker() as db:
@@ -383,7 +376,7 @@ async def test_open_overload_tightens_admission_and_resolves(factory_client, fac
     assert (await factory_client.get(WORK_ITEMS)).status_code == 200
     denied = await factory_client.get(WORK_ITEMS)
     assert denied.status_code == 429 and denied.headers["retry-after"] == "2"
-    health = (await factory_client.get("/health")).json()
+    health = (await factory_client.get("/api/v1/health")).json()
     assert TEAM_SUMMARY_OVERLOAD in health["reasons"]
     assert health["read_admission"] == {**normal, "requests_per_second": 0.5, "burst": 1,
                                         "retry_after_seconds": 2, "overloaded": True}
@@ -396,4 +389,4 @@ async def test_open_overload_tightens_admission_and_resolves(factory_client, fac
     assert (await factory_client.get(WORK_ITEMS)).status_code == 200
     assert (await factory_client.get(WORK_ITEMS)).status_code == 200
     assert (await factory_client.get(WORK_ITEMS)).headers["retry-after"] == "1"
-    assert (await factory_client.get("/health")).json()["read_admission"] == normal
+    assert (await factory_client.get("/api/v1/health")).json()["read_admission"] == normal

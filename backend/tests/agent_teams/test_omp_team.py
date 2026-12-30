@@ -48,6 +48,8 @@ async def test_omp_team_uses_saved_identity_and_separates_display_from_mail(db, 
 
     monkeypatch.setattr(teams, "spawn_session", spawn)
     monkeypatch.setattr(teams, "read_proc_stat", lambda pid: (1, "17"))
+    monkeypatch.setattr(teams, "process_is_confirmed_dead", lambda pid: False)  # the fake pane is alive
+    monkeypatch.setattr(teams, "START_CHECK_SECONDS", 0)
     monkeypatch.setattr(teams.agent_team_service, "_discover_sessions", lambda: [])
     result = await teams.agent_team_service.launch(db, preset.id, request)
     assert result.items[0].status == "spawned"

@@ -7,17 +7,20 @@ Native activity is faked in every test; none reads /proc or depends on a host PI
 import asyncio
 import hashlib
 import json
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
 import pytest_asyncio
 import sqlite3
 
-from sqlalchemy import text, update
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy import event, select, text, update
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError, ProgrammingError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import settings
 from app.database import Base, get_db
@@ -26,30 +29,45 @@ from app.models.database import (
     AgentPaneBinding,
     AgentTeamPreset,
     AgentTeamSlot,
+    GithubTeamProgress,
+    GithubWorkItem,
     MailAgentSession,
     MailExternalActor,
     MailMessage,
     MailReceipt,
     MailTeamMember,
+    TeamGithubScope,
 )
 from app.models.schemas import AgentActivityObservation, MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
 from app.services.mail_request_stall_service import MailRequestStallService
 
 THRESHOLD = 1200
+# With this setting the file runs on PostgreSQL, without it on SQLite.
+POSTGRES = os.environ.get("SYNTH_CITY_TEST_POSTGRES_URL", "")
+sqlite_only = pytest.mark.skipif(bool(POSTGRES), reason="Uses a tool or a row that only SQLite has")
+postgresql_only = pytest.mark.skipif(
+    not POSTGRES, reason="Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated PostgreSQL database")
 
 
 @asynccontextmanager
 async def fresh_db(directory):
     """A database of its own at ``directory / 'stall.db'``, for one variant of a folded test."""
     directory.mkdir(parents=True, exist_ok=True)
-    engine = create_async_engine(f"sqlite+aiosqlite:///{directory / 'stall.db'}")
+    schema = f"stall_{uuid4().hex}"
+    options = {"connect_args": {"server_settings": {"search_path": schema}}} if POSTGRES else {}
+    engine = create_async_engine(POSTGRES or f"sqlite+aiosqlite:///{directory / 'stall.db'}", **options)
     async with engine.begin() as conn:
+        if POSTGRES:
+            await conn.execute(text(f"CREATE SCHEMA {schema}"))
         await conn.run_sync(Base.metadata.create_all)
     try:
         async with async_sessionmaker(engine, expire_on_commit=False)() as session:
             yield session
     finally:
+        if POSTGRES:
+            async with engine.begin() as conn:
+                await conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
         await engine.dispose()
 
 
@@ -180,6 +198,20 @@ async def test_work_item_request_view_keeps_linked_and_unbound_requests(db):
     await add_reply(db, recipient, own_id)
     await db.commit()
     assert await stall.request_fence(db, team_id, target) != initial_fence
+
+
+@pytest.mark.asyncio
+async def test_only_a_proven_link_to_another_item_takes_a_request_out_of_an_items_view(db):
+    team, (sender, recipient, _) = await make_team(db)
+    counted = [None, {}, [101], 7, {"work_item_id": 101}]
+    counted += [{"work_item_id": link} for link in (None, "102", "x", 102.0, 102.5, 0, -102, True, [102], {"id": 102})]
+    others = [{"work_item_id": link} for link in (102, 1, 2**40)]
+    rows = [await add_request(db, sender, recipient, payload=payload) for payload in counted + others]
+    await db.commit()
+    stall = MailRequestStallService()
+    linked = await db.execute(select(MailMessage.id).where(stall.request_scope_filter(101)).order_by(MailMessage.id))
+    assert list(linked.scalars()) == [row.id for row in rows[:len(counted)]]
+    assert [entry[0] for entry in await stall.request_fence(db, team.id, 101)] == [row.id for row in rows[:len(counted)]]
 
 
 # --- threshold and recipient state -----------------------------------------------------------
@@ -397,6 +429,7 @@ async def test_a_legacy_reply_by_the_addressee_clears_at_any_depth(tmp_path):
             assert view.items == [] and view.complete is True and view.reason is None, depth
 
 
+@sqlite_only
 @pytest.mark.asyncio
 async def test_a_reply_that_is_not_part_of_the_requests_thread_neither_clears_nor_blocks_the_proof(db):
     # Adapted for the indexed descent: a reply by the addressee under a missing parent cannot belong to
@@ -1036,6 +1069,7 @@ async def test_a_new_session_of_the_same_member_after_the_names_read_is_not_old_
 
 
 @pytest.mark.invariant
+@sqlite_only
 @pytest.mark.asyncio
 async def test_an_input_change_before_the_final_read_changes_the_fence(db, monkeypatch):
     team, people = await bound_fixture(db, monkeypatch, pid=19503)
@@ -1050,6 +1084,7 @@ async def test_an_input_change_before_the_final_read_changes_the_fence(db, monke
 
 
 @pytest.mark.invariant
+@sqlite_only
 @pytest.mark.asyncio
 async def test_a_change_between_the_builders_component_reads_discards_the_attempt(db, monkeypatch):
     from app.services import agent_activity_service as activity
@@ -1074,6 +1109,7 @@ async def test_a_change_between_the_builders_component_reads_discards_the_attemp
 
 
 @pytest.mark.invariant
+@sqlite_only
 @pytest.mark.asyncio
 async def test_three_incoherent_attempts_fail_closed(db, monkeypatch):
     from app.services import agent_activity_service as activity
@@ -1222,6 +1258,7 @@ async def test_the_snapshot_attempt_is_pinned_to_one_physical_connection(db, mon
 
 
 @pytest.mark.invariant
+@sqlite_only
 @pytest.mark.asyncio
 async def test_an_open_transaction_pinning_an_old_snapshot_is_never_certified(db, monkeypatch):
     team, people = await bound_fixture(db, monkeypatch, pid=19510)
@@ -1236,6 +1273,53 @@ async def test_an_open_transaction_pinning_an_old_snapshot_is_never_certified(db
     await db.rollback()
     inputs, identity = await service._coherent_snapshot(db, team_id)    # fresh again after the rollback
     assert slot_id in identity
+
+
+@postgresql_only
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [{}, {"work_item_id": 101}], ids=["team", "one item"])
+async def test_a_postgresql_snapshot_is_one_committed_state_and_leaves_the_callers_transaction(db, monkeypatch, scoped):
+    from app.services import agent_activity_service as activity
+
+    team, people = await bound_fixture(db, monkeypatch, pid=19511)
+    service, original, read = MailRequestStallService(), activity._team_inputs, []
+
+    async def commit_between_two_reads(session, *args, **kwargs):
+        read.append(await original(session, *args, **kwargs))
+        async with second_session(db) as other:
+            await other.execute(update(AgentTeamSlot).where(AgentTeamSlot.id == people[1].slot.id)
+                                .values(launch_options={"session_id": f"changed-{len(read)}"}))
+            await other.commit()
+        read.append(await original(session, *args, **kwargs))
+        return read[-1]
+
+    monkeypatch.setattr(activity, "_team_inputs", commit_between_two_reads)
+    await db.execute(update(AgentTeamPreset).where(AgentTeamPreset.id == team.id).values(description="not committed"))
+    first, _ = await service._coherent_snapshot(db, team.id, **scoped)
+    second, _ = await service._coherent_snapshot(db, team.id, **scoped)
+    assert read[0] == read[1] and read[2] == read[3] and first != second
+    assert db.bind.pool.checkedout() == 1                 # only the caller's connection is in use
+    assert await db.scalar(select(AgentTeamPreset.description)) == "not committed"
+
+    # Without the isolation each query has a snapshot of its own. The read refuses to certify them.
+    connection = AsyncSession.connection
+    with monkeypatch.context() as without_isolation:
+        without_isolation.setattr(AsyncSession, "connection", lambda self, **_: connection(self))
+        with pytest.raises(ValueError):
+            await service._coherent_snapshot(db, team.id, **scoped)
+
+    async def end_the_transaction(session, *args, **kwargs):
+        result = await original(session, *args, **kwargs)
+        await (await service._pinned_driver(session)).execute(
+            "ROLLBACK; SET default_transaction_isolation TO 'repeatable read'")
+        return result
+
+    # The same when the transaction ended early, also on a server that has this isolation as its default.
+    monkeypatch.setattr(activity, "_team_inputs", end_the_transaction)
+    with pytest.raises(ValueError):
+        await service._coherent_snapshot(db, team.id, **scoped)
+    assert db.bind.pool.checkedout() == 1
 
 
 # --- the summary takes its identity baseline before its native await (F2, revision C2b) -------------
@@ -1384,6 +1468,7 @@ def candidate_of(request, person):
     return SimpleNamespace(id=request.id, recipient_member_id=person.id)
 
 
+@sqlite_only
 @pytest.mark.asyncio
 async def test_unrelated_rows_never_cost_the_proof(tmp_path):
     # Scenario: 200 unrelated replies spend no row budget; the proof's VM work does not grow from 600 to 6,000
@@ -1419,7 +1504,7 @@ async def test_unrelated_rows_never_cost_the_proof(tmp_path):
         request = await add_request(db, people[0], people[1])
         await db.commit()
         query = MailRequestStallService._reply_probe(request.id, request.id, 33)
-        sql = str(query.compile(compile_kwargs={"literal_binds": True}))
+        sql = str(query.compile(db.bind, compile_kwargs={"literal_binds": True}))
         detail = " ".join(row[3] for row in (await db.execute(text("EXPLAIN QUERY PLAN " + sql))).all())
         assert "SEARCH" in detail and "ix_mail_messages_thread_root_id" in detail
         assert "TEMP B-TREE" not in detail and "SCAN" not in detail
@@ -2058,6 +2143,7 @@ async def test_the_authenticated_checkin_returns_the_view_next_to_an_unchanged_t
     assert [item["request_id"] for item in body["unanswered_requests"]["items"]] == [request.id]
     assert body["unanswered_requests"]["complete"] is True
     assert "PRIVATE-BODY" not in response.text and "PRIVATE-SUBJECT" not in response.text
+    assert db.bind.pool.checkedout() <= 1                 # the reads gave their connections and transactions back
 
 
 @pytest.mark.invariant
@@ -2078,3 +2164,150 @@ async def test_the_checkin_promise_is_committed_and_returned_when_the_observatio
     assert body["unanswered_requests"]["items"] == []
     await db.refresh(team)
     assert team.supervisor_next_check_at is not None
+
+
+# One statement under each handler of the two observations: its text, and which of the statements with it.
+NATIVE, UPDATE_PROGRESS = "SELECT 'native'", "UPDATE github_team_progress"
+SNAPSHOT = "transaction_isolation" if POSTGRES else "data_version"
+HANDLERS = {
+    "idle-read": [(NATIVE, 1)], "idle-clean-up": [(NATIVE, 1), (UPDATE_PROGRESS, 1)], "idle-store": [(UPDATE_PROGRESS, 1)],
+    "requests-baseline": [(SNAPSHOT, 1)], "requests-native": [(NATIVE, 2)], "requests-view": [("AS recipient_name", 1)]}
+
+
+def lose():
+    """PostgreSQL ends the connection. SQLite has none to lose, so the test raises what SQLAlchemy raises then."""
+    if POSTGRES:
+        return "SELECT pg_terminate_backend(pg_backend_pid())", ()
+    raise DBAPIError("SELECT", (), Exception("connection was closed"), connection_invalidated=True)
+
+
+def ask_wrongly():
+    if POSTGRES:
+        return "SELECT missing_column", ()
+    raise ProgrammingError("SELECT", (), Exception("missing column"))  # aiosqlite has OperationalError for this
+
+
+def busy():
+    raise OperationalError("SELECT", (), Exception("database is locked"))
+
+
+def refuse_connection():
+    raise ConnectionRefusedError
+
+
+def written_by_another_poll():
+    raise IntegrityError("INSERT", (), Exception("duplicate key"))
+
+
+@pytest_asyncio.fixture
+async def checkin(db, supervisor_client, monkeypatch):
+    """A check-in in which the listed statements fail; its answer, the saved promise and the saved progress."""
+    from app.services import agent_activity_service
+
+    team, people = await make_team(db)
+    request = await add_request(db, people[0], people[1])
+    db.add(GithubTeamProgress(preset_id=team.id, fingerprint="before", last_progress_at=datetime(2026, 1, 1), items={}))
+    await db.commit()
+    auth = await bound_supervisor(db, supervisor_client, team)
+    fake_native(monkeypatch, people)
+    observe, failures, seen = agent_activity_service.observe_team, {}, {}
+
+    async def observe_team(session, *args, **kwargs):
+        await session.execute(text(NATIVE))
+        return await observe(session, *args, **kwargs)
+
+    def before_statement(_connection, _cursor, statement, parameters, _context, _many):
+        named = f"last {statement}" if "progress" in seen else statement
+        if "FROM github_team_progress" in statement:    # the reads after this one decide about an idle team
+            seen["progress"] = 1
+        for part in {part for part, _number in failures if part in named}:
+            seen[part] = seen.get(part, 0) + 1
+            if (part, seen[part]) in failures:
+                return failures.pop((part, seen[part]))()
+        return statement, parameters
+
+    monkeypatch.setattr(agent_activity_service, "observe_team", observe_team)
+    event.listen(db.bind.sync_engine, "before_cursor_execute", before_statement, retval=True)
+
+    async def run(failing):
+        failures.update(failing)
+        seen.clear()
+        promise = checkin_payload()
+        try:
+            response = await supervisor_client.post("/api/v1/external/agent-mail/supervisor-checkin",
+                                                    json={**promise, "preset_id": team.id}, headers=auth)
+        finally:
+            assert not failures                       # each listed statement ran
+            await db.refresh(team)
+            assert team.supervisor_next_check_at.isoformat() == promise["next_check_at"].removesuffix("+00:00")
+        assert response.status_code == 200, response.status_code
+        progress = await db.scalar(select(GithubTeamProgress.fingerprint).execution_options(populate_existing=True))
+        return response.json(), progress, request.id
+
+    return run
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [lose, busy])
+@pytest.mark.parametrize("handler", HANDLERS)
+async def test_a_connection_lost_after_the_checkin_is_a_failed_read(checkin, handler, failure):
+    body, progress, request_id = await checkin({statement: failure for statement in HANDLERS[handler]})
+    view = body["unanswered_requests"]
+    assert body["status"] == "healthy" and body["team_idle"] == []
+    if handler.startswith("requests"):
+        assert (view["complete"], view["reason"], view["items"]) == (False, "native_unknown", [])
+    else:
+        assert view["complete"] is True and [item["request_id"] for item in view["items"]] == [request_id]
+    if handler.startswith("idle"):                    # unknown: no idle time is claimed from before the failure
+        assert progress == ("unknown" if handler == "idle-read" else "before")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handler", HANDLERS)
+async def test_a_wrong_query_after_the_checkin_is_still_raised(checkin, handler):
+    *earlier, last = HANDLERS[handler]
+    with pytest.raises(ProgrammingError):
+        await checkin({**{statement: lose for statement in earlier}, last: ask_wrongly})
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures", [
+    {(NATIVE, 1): lose, (UPDATE_PROGRESS, 1): refuse_connection},
+    {(NATIVE, 1): lose, (UPDATE_PROGRESS, 1): written_by_another_poll},
+    {(UPDATE_PROGRESS, 1): written_by_another_poll},
+], ids=["no-new-connection", "clean-up-overtaken", "store-overtaken"])
+async def test_the_checkin_answers_when_the_progress_is_not_saved(checkin, failures):
+    body, progress, _ = await checkin(failures)
+    assert body["team_idle"] == [] and progress == "before" and body["unanswered_requests"]["complete"] is True
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [lose, busy])
+@pytest.mark.parametrize("last_read", ["last SELECT agent_team_presets", "last SELECT team_github_scopes"])
+async def test_a_failed_last_read_ends_the_idle_interval(db, checkin, monkeypatch, last_read, failure):
+    """Nothing changed for a long time, so a good check-in reports the item. The failed one leaves no old time."""
+    monkeypatch.setattr("app.services.github_team_idle_service.hold_code", lambda: None)
+    team = await db.scalar(select(AgentTeamPreset))
+    team.autonomy_enabled = True
+    scope = TeamGithubScope(preset_id=team.id, repo_owner="example", repo_name="repo", repo_path="/fixture", enabled=True)
+    db.add(scope)
+    await db.flush()
+    db.add(GithubWorkItem(scope_id=scope.id, issue_number=1, issue_title="Idle", issue_url="https://example.test/1",
+                          github_updated_at=datetime.utcnow(), dispatch_status="dispatched", dispatch_nonce="attempt"))
+    await db.commit()
+    _, fingerprint, _ = await checkin({})
+    old = datetime(2026, 1, 1)
+    await db.execute(update(GithubTeamProgress).values(last_progress_at=old))
+    await db.commit()
+    assert [entry["issue_number"] for entry in (await checkin({}))[0]["team_idle"]] == [1]
+
+    body, progress, _ = await checkin({(last_read, 1): failure})
+    assert (body["team_idle"], progress) == ([], "unknown") and body["unanswered_requests"]["complete"] is True
+
+    body, progress, _ = await checkin({})
+    since = await db.scalar(select(GithubTeamProgress.last_progress_at).execution_options(populate_existing=True))
+    assert (body["team_idle"], progress) == ([], fingerprint) and since > old

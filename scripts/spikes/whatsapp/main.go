@@ -1,0 +1,516 @@
+// Command whatsapp-spike is the throwaway WhatsApp spike (CV-X2a). W1 deletes it.
+//
+// README.md says how to run the trial with a phone.
+//
+// The result file holds ids and times. It never holds message text, a phone
+// number or an account id.
+//
+//	go run . -dry -state DIR -send 3              # fake library, no phone
+//	go run . -dry -state DIR -send 3 -own         # the "message yourself" chat
+//	go run . -dry -state DIR -send 3 -twice       # one more, sent twice with one id
+//	go run . -dry -state DIR -send 3 -kill before-send # also: after-send, in-handler
+//
+// Run it again with the same -state folder after a kill. It sends each
+// unfinished message again with the same id.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	resultFile = "results.jsonl"
+	peerFile   = "peer" // separate number: the owner's chat, so a restart knows it
+	fakeOwner  = "15550001111@s.whatsapp.net"
+	fakeSelf   = "15550002222@s.whatsapp.net"
+)
+
+var (
+	numbered = regexp.MustCompile(`^spike-(\d+)$`)
+	accounts = regexp.MustCompile(`\S*@\S+|\d{5,}`)
+)
+
+func scrub(text string) string { return accounts.ReplaceAllString(text, "#") }
+
+// incoming is one message, with no library types. Only Text holds content.
+type incoming struct {
+	ID, Chat, Alt, Kind, Text string
+	Sent                      time.Time
+	FromMe, Group, Forwarded  bool
+}
+
+// record is one line of the result file. Do not add a field for text or accounts.
+type record struct {
+	At        time.Time  `json:"at"`
+	Event     string     `json:"event"`
+	ID        string     `json:"id,omitempty"`
+	N         int        `json:"n,omitempty"`
+	Sent      *time.Time `json:"sent,omitempty"` // the channel's time
+	Kind      string     `json:"kind,omitempty"`
+	Form      string     `json:"id_form,omitempty"` // the server part only
+	Detail    string     `json:"detail,omitempty"`
+	Forwarded bool       `json:"forwarded,omitempty"`
+	Repeat    bool       `json:"repeat,omitempty"`
+}
+
+type library interface {
+	Connect(context.Context) error
+	Own() []string // our chat, in each id form
+	NewID() string
+	Send(ctx context.Context, to, id, text string) (time.Time, error)
+	Linked() bool                 // false: Connect would start a new link
+	Unlink(context.Context) error // log out and delete the session
+}
+
+type spike struct {
+	dir    string
+	own    bool
+	killAt string
+	die    func()
+	lib    library
+	found  chan struct{} // closed when the peer is known
+	kind   string        // "dry=true" or "dry=false", from the first run here
+	mode   string        // "own=true" or "own=false", from the same record
+
+	mu         sync.Mutex
+	file       *os.File
+	peer       []string
+	ours       map[string]int // ids we chose, saved before each send
+	done, seen map[string]bool
+	last       int
+	torn       bool // the result file does not end with a line end
+}
+
+// resolve follows links in the part of a path that exists.
+func resolve(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	for rest := ""; ; {
+		at, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			return filepath.Join(at, rest), nil
+		}
+		if !os.IsNotExist(err) || path == filepath.Dir(path) {
+			return "", err
+		}
+		rest, path = filepath.Join(filepath.Base(path), rest), filepath.Dir(path)
+	}
+}
+
+// open makes the state folder private and reads what earlier runs recorded.
+func open(dir string, own bool) (*spike, error) {
+	dir, err := resolve(dir)
+	if err != nil {
+		return nil, err
+	}
+	for at := dir; ; at = filepath.Dir(at) {
+		if _, err := os.Lstat(filepath.Join(at, ".git")); err == nil {
+			return nil, errors.New("the state folder must be outside every repository")
+		}
+		if at == filepath.Dir(at) {
+			break
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, err
+	}
+	s := &spike{dir: dir, own: own, found: make(chan struct{}),
+		ours: map[string]int{}, done: map[string]bool{}, seen: map[string]bool{}}
+	s.die = func() {
+		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		select {}
+	}
+	s.file, err = os.OpenFile(filepath.Join(dir, resultFile), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(filepath.Join(dir, resultFile))
+	if err != nil {
+		return nil, err
+	}
+	s.torn = len(data) > 0 && data[len(data)-1] != '\n'
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		var r record
+		if json.Unmarshal(line, &r) != nil {
+			continue // a line cut by a kill
+		}
+		switch r.Event {
+		case "sending":
+			s.ours[r.ID], s.last = r.N, max(s.last, r.N)
+		case "sent":
+			s.done[r.ID] = true
+		case "input":
+			s.seen[r.ID] = true
+		case "run":
+			var rest string
+			s.kind, rest, _ = strings.Cut(r.Detail, " ")
+			s.mode, _, _ = strings.Cut(rest, " ")
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, peerFile)); err == nil {
+		if peer := strings.Fields(string(data)); len(peer) > 0 {
+			s.peer = peer
+			close(s.found)
+		}
+	}
+	return s, nil
+}
+
+// write saves one record to the disk before it returns. The caller holds mu.
+func (s *spike) write(r record) error {
+	r.At = time.Now().UTC()
+	line, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	if s.torn {
+		line = append([]byte("\n"), line...) // end the cut line first
+	}
+	_, err = s.file.Write(line)
+	s.torn = err != nil
+	if err != nil {
+		return err
+	}
+	return s.file.Sync()
+}
+
+func (s *spike) note(event, id, detail string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.write(record{Event: event, ID: id, Detail: detail}); err != nil {
+		log.Print("record failed: ", scrub(err.Error()))
+	}
+}
+
+func (s *spike) reach(point string) {
+	if s.killAt == point {
+		s.die()
+	}
+}
+
+// refuse says why a message is not input. In separate mode the first
+// numbered message chooses the peer. An error means that the choice is not saved.
+func (s *spike) refuse(m incoming) (string, error) {
+	server := m.Chat[strings.LastIndexByte(m.Chat, '@')+1:]
+	switch {
+	case m.Group || (server != "s.whatsapp.net" && server != "lid"):
+		return "not_one_to_one", nil
+	case s.own:
+		if !m.FromMe || !slices.Contains(s.lib.Own(), m.Chat) {
+			return "other_chat", nil
+		}
+	case m.FromMe:
+		return "from_me", nil
+	case s.peer == nil:
+		if !numbered.MatchString(m.Text) {
+			return "no_peer_yet", nil
+		}
+		peer := strings.Fields(m.Chat + " " + m.Alt)
+		// Write, then rename: a restart never reads a cut id.
+		file := filepath.Join(s.dir, peerFile)
+		err := os.WriteFile(file+".tmp", []byte(strings.Join(peer, " ")), 0o600)
+		if err == nil {
+			err = os.Rename(file+".tmp", file)
+		}
+		if err != nil {
+			return "", err
+		}
+		s.peer = peer
+		close(s.found)
+	case !slices.Contains(s.peer, m.Chat) && !slices.Contains(s.peer, m.Alt):
+		return "other_chat", nil
+	}
+	return "", nil
+}
+
+// message is the handler. False means: send no receipt to WhatsApp.
+func (s *spike) message(m incoming) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m.Kind == "history" || m.Kind == "protocol" {
+		return s.write(record{Event: m.Kind + "_message"}) == nil
+	}
+	if _, ok := s.ours[m.ID]; ok {
+		return s.write(record{Event: "own_reply_dropped", ID: m.ID}) == nil
+	}
+	reason, err := s.refuse(m)
+	if err != nil {
+		log.Print("peer not saved: ", scrub(err.Error()))
+		return false
+	}
+	if reason != "" {
+		return s.write(record{Event: "dropped", Detail: reason}) == nil
+	}
+	form := m.Chat[strings.LastIndexByte(m.Chat, '@')+1:]
+	if m.Alt != "" {
+		form += "+" + m.Alt[strings.LastIndexByte(m.Alt, '@')+1:]
+	}
+	r := record{Event: "input", ID: m.ID, Kind: m.Kind, Form: form, Sent: &m.Sent,
+		Forwarded: m.Forwarded, Repeat: s.seen[m.ID]}
+	if match := numbered.FindStringSubmatch(m.Text); match != nil {
+		r.N, _ = strconv.Atoi(match[1])
+	}
+	if err := s.write(r); err != nil {
+		return false
+	}
+	s.seen[m.ID] = true
+	s.reach("in-handler")
+	return true
+}
+
+func (s *spike) send(ctx context.Context, to, id string, n int) {
+	s.mu.Lock()
+	s.ours[id] = n
+	err := s.write(record{Event: "sending", ID: id, N: n})
+	s.mu.Unlock()
+	if err != nil {
+		log.Print("not sent, record failed: ", scrub(err.Error()))
+		return
+	}
+	s.reach("before-send")
+	at, err := s.lib.Send(ctx, to, id, fmt.Sprintf("spike-%d", n))
+	if err != nil {
+		log.Print("send failed: ", scrub(err.Error()))
+		s.note("send_failed", id, "")
+		return
+	}
+	s.reach("after-send")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.done[id] = true
+	if err := s.write(record{Event: "sent", ID: id, N: n, Sent: &at}); err != nil {
+		log.Print("record failed: ", scrub(err.Error()))
+	}
+}
+
+// run connects, sends unfinished messages again, then sends count new ones.
+func (s *spike) run(ctx context.Context, count int, twice bool, every time.Duration) error {
+	if err := s.lib.Connect(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	var pending []string
+	for id := range s.ours {
+		if !s.done[id] {
+			pending = append(pending, id)
+		}
+	}
+	sort.Slice(pending, func(i, j int) bool { return s.ours[pending[i]] < s.ours[pending[j]] })
+	s.mu.Unlock()
+	if count == 0 && !twice && len(pending) == 0 {
+		return nil
+	}
+	var to string
+	if s.own {
+		to = s.lib.Own()[0]
+	} else {
+		select {
+		case <-s.found:
+		default:
+			log.Print(`waiting: send "spike-1" from the owner's phone`)
+		}
+		select {
+		case <-s.found:
+			to = s.peer[0]
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	for i := 0; i < len(pending) && ctx.Err() == nil; i++ {
+		s.send(ctx, to, pending[i], s.ours[pending[i]])
+	}
+	for i := 0; i < count && ctx.Err() == nil; i++ {
+		s.last++
+		s.send(ctx, to, s.lib.NewID(), s.last)
+		select {
+		case <-ctx.Done():
+		case <-time.After(every):
+		}
+	}
+	if twice && ctx.Err() == nil {
+		s.last++
+		id := s.lib.NewID()
+		s.send(ctx, to, id, s.last)
+		if ctx.Err() == nil {
+			s.send(ctx, to, id, s.last)
+		}
+	}
+	return nil
+}
+
+// unlink connects, logs out, then forgets the chosen chat. When the logout
+// fails, every file stays, so that you can try again.
+func (s *spike) unlink(ctx context.Context) error {
+	if !s.lib.Linked() {
+		return errors.New("not linked: nothing to unlink")
+	}
+	if err := s.lib.Connect(ctx); err != nil {
+		return err
+	}
+	if err := s.lib.Unlink(ctx); err != nil {
+		return err
+	}
+	return s.forgetPeer()
+}
+
+// forgetPeer removes the files that name the chosen chat.
+func (s *spike) forgetPeer() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, name := range []string{peerFile, peerFile + ".tmp"} {
+		if err := os.Remove(filepath.Join(s.dir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// fake is the dry mode. Each send echoes back and gets an answer.
+type fake struct {
+	spike *spike
+	sent  []string
+}
+
+func (f *fake) Connect(context.Context) error {
+	if !f.spike.own {
+		f.spike.message(incoming{ID: "dry-hello", Chat: fakeOwner, Kind: "text", Text: "spike-0"})
+	}
+	return nil
+}
+func (f *fake) Own() []string                { return []string{fakeSelf} }
+func (f *fake) NewID() string                { return fmt.Sprintf("dry-%d", time.Now().UnixNano()) }
+func (f *fake) Linked() bool                 { return true }
+func (f *fake) Unlink(context.Context) error { return nil }
+
+func (f *fake) Send(_ context.Context, to, id, text string) (time.Time, error) {
+	f.sent = append(f.sent, id)
+	now := time.Now().UTC()
+	reply := incoming{ID: "re-" + id, Chat: to, Kind: "text", Text: text, Sent: now, FromMe: f.spike.own}
+	if f.spike.own {
+		f.spike.message(incoming{ID: id, Chat: to, Kind: "text", Text: text, FromMe: true})
+	}
+	f.spike.message(reply)
+	f.spike.message(incoming{ID: "group-" + id, Chat: "1@g.us", Group: true, Kind: "text"})
+	return now, nil
+}
+
+func run(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("whatsapp-spike", flag.ContinueOnError)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	usual := filepath.Join(home, ".local", "state", "synth-whatsapp-spike")
+	dir := flags.String("state", usual, "private folder for the session and the results")
+	own := flags.Bool("own", false, `use the owner's "message yourself" chat`)
+	dry := flags.Bool("dry", false, "use a fake library; needs its own -state folder")
+	count := flags.Int("send", 0, "send this many numbered messages")
+	twice := flags.Bool("twice", false, "send one message twice with one id")
+	every := flags.Duration("every", 2*time.Second, "pause between sends")
+	kill := flags.String("kill", "", "SIGKILL this program at: before-send, after-send or in-handler")
+	buffer := flags.Bool("event-buffer", false, "EXPERIMENT, test accounts and numbered messages only: the session file holds message text until the handler succeeds")
+	unlink := flags.Bool("unlink", false, "log out and delete the session")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if !slices.Contains([]string{"", "before-send", "after-send", "in-handler"}, *kill) {
+		return errors.New("unknown kill point")
+	}
+	if *buffer && *own {
+		return errors.New("-event-buffer is for test accounts only, not for an owner's own number")
+	}
+	// An unlink needs a session. Without one, the library starts a new link.
+	if *unlink {
+		if _, err := os.Stat(filepath.Join(*dir, sessionFile)); err != nil {
+			return errors.New("no session in this state folder: nothing to unlink")
+		}
+	}
+	// A dry run saves a fake peer. A real run must not find it.
+	if *dry {
+		at, err := resolve(*dir)
+		if err != nil {
+			return err
+		}
+		if usual, err = resolve(usual); err != nil || at == usual {
+			return errors.New("-dry needs its own -state folder")
+		}
+	}
+	syscall.Umask(0o077)
+	s, err := open(*dir, *own)
+	if err != nil {
+		return err
+	}
+	defer s.file.Close()
+	kind := "dry=" + strconv.FormatBool(*dry)
+	if s.kind != "" && s.kind != kind {
+		return errors.New("this state folder belongs to the other kind of run, dry or real")
+	}
+	if *unlink {
+		// An unlink needs no -own. It keeps the folder's mode and opens no buffer.
+		if s.mode != "" {
+			s.own = s.mode == "own=true"
+		}
+		*own, *buffer = s.own, false
+	} else if s.mode != "" && s.mode != "own="+strconv.FormatBool(*own) {
+		// Without -own, the owner's own number would run as a test number.
+		return errors.New("this state folder was used with the other -own setting")
+	}
+	s.killAt = *kill
+	// This record marks the folder as dry or real. It is saved before the real
+	// library opens. Without it, nothing connects.
+	mark := fmt.Sprintf("%s own=%v kill=%s event_buffer=%v", kind, *own, *kill, *buffer)
+	if err := s.write(record{Event: "run", Detail: mark}); err != nil {
+		return err
+	}
+	if *dry {
+		s.lib = &fake{spike: s}
+	} else if s.lib, err = openReal(ctx, s, *buffer); err != nil {
+		return err
+	}
+	if c, ok := s.lib.(io.Closer); ok {
+		defer c.Close()
+	}
+	if *unlink {
+		return s.unlink(ctx)
+	}
+	log.Print("results: ", filepath.Join(s.dir, resultFile))
+	if err := s.run(ctx, *count, *twice, *every); err != nil {
+		return err
+	}
+	if !*dry {
+		<-ctx.Done() // a real run stays connected until Ctrl-C
+	}
+	return nil
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil {
+		log.Fatal(scrub(err.Error()))
+	}
+}
