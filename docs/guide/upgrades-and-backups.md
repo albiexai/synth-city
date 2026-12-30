@@ -112,6 +112,8 @@ Finish the work before you upgrade. A factory that already has all five v4.6 sig
 
 6. Start v4.7 and sign in. Launch each agent again, and check that it has Mail and its team slot. Start each Supervisor fresh. Only then enable the repositories and autonomy, and put the labels back.
 
+A Supervisor from v4.6 asks for each permission in its terminal, and **Restart** keeps that. If you want to [chat with it](/features/supervisor-chat), stop it, select **Launch with other settings** and choose **Work without asking**. In **Ask in the terminal**, it can need your permission there before each chat answer.
+
 An upgrade in the same folder needs no new installation of the harness hooks. After a move to another folder, install them again.
 
 #### When `upgrade-check` cannot find the database
