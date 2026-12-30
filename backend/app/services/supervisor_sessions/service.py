@@ -507,6 +507,7 @@ async def launch(
             trust_prepared = await asyncio.to_thread(
                 prepare_workspace_trust_via_helper, record.provider, str(checkout),
             )
+        await github_workspace_service.prepare_supervisor_git_trust(scope, checkout)
         step = "mail"
         await ensure_supervisor_mail(record.provider)
         if (record.provider, record.permission_mode) == ("codex-cli", "unattended"):
