@@ -112,6 +112,8 @@ Finish the work before you upgrade. A factory that already has all five v4.6 sig
 
 6. Start v4.7 and sign in. Launch each agent again, and check that it has Mail and its team slot. Start each Supervisor fresh. Only then enable the repositories and autonomy, and put the labels back.
 
+**Restart** keeps the recorded permission mode. A Supervisor from v4.6 without a recorded mode uses **Ask in the terminal**. After a fresh start, you can [chat](/features/supervisor-chat) in this mode. You may need to approve each reply in the terminal. If you want replies without these prompts, review the [permission limits](/guide/supervisor-guide#permission-limits). If your factory offers **Work without asking** and you want those permissions, stop the Supervisor, select **Launch with other settings** and choose that mode.
+
 An upgrade in the same folder needs no new installation of the harness hooks. After a move to another folder, install them again.
 
 #### When `upgrade-check` cannot find the database
