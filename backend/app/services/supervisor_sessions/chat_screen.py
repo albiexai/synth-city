@@ -56,6 +56,15 @@ _ESCAPE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[([0-?]*)[ -/]*([@
 MIN_WIDTH = 80
 _RULE = re.compile(rf"─{{{MIN_WIDTH},}}")
 _MAX_STATUS_LINES = 3
+# Codex wraps ``model · folder · title``. With a long folder path the status area has four rows, never more (#3555).
+# Each part has its own colour, and every row must continue it. tmux ends a colour at the row's end or in the next row.
+_COLOUR, _END, _PART = r"\x1b\[38;[0-9;]+m", r"\x1b\[39m", r"[^\x1b\n]"
+_CODEX_STATUS = re.compile(
+    rf"(?:{_END})?  {_COLOUR}{_PART}+{_END} · (?P<folder>{_COLOUR})[~/]{_PART}*(?:{_END}\n  (?P=folder){_PART}+)*"
+    rf"(?:{_END}(?: |\n  )·(?: |\n  )(?P<title>{_COLOUR}){_PART}+(?:{_END}\n  (?P=title){_PART}+)*)?(?:{_END})?"
+)
+_CODEX_HINT = re.compile(
+    r"  tab to queue message|  (?:← for agents · \? for shortcuts)?(?: +⚠ \d{1,3} warnings? · f2 to view)?")
 
 # A prompt that replaces the input line has a line with its keys at the bottom.
 _KEYS = re.compile(r"\b(?:enter|esc)\b|^\s*ctrl\+g to edit", re.IGNORECASE)
@@ -145,7 +154,7 @@ def _plain(row: _Row) -> str:
     return "".join(cell.char for cell in row)
 
 
-def _find_box(provider: str, rows: list[_Row]) -> _Box | None:
+def _find_box(provider: str, rows: list[_Row], max_status: int = _MAX_STATUS_LINES) -> _Box | None:
     """The active input line: between the last two rules, with only status lines below."""
     lines = [_plain(row) for row in rows]
     rules = [index for index, line in enumerate(lines) if _RULE.fullmatch(line)]
@@ -153,13 +162,22 @@ def _find_box(provider: str, rows: list[_Row]) -> _Box | None:
         return None
     top, bottom = rules[-2:]
     status, box = lines[bottom + 1:], lines[top + 1:bottom]
-    if len(status) > _MAX_STATUS_LINES or any(not line.startswith("  ") for line in status):
+    if len(status) > max_status or any(not line.startswith("  ") for line in status):
         return None
     if not box or not box[0].startswith((_GLYPH[provider], "!")) or box[0][1:2] not in ("", " "):
         return None
     if any(line and not line.startswith("  ") for line in box[1:]):
         return None
     return _Box([row[2:] for row in rows[top + 1:bottom]], len(lines[top]), lines[:top], len(status))
+
+
+def _four_status_rows(screen: str, rows: list[_Row]) -> bool:
+    """The last four rows are the whole status area of Codex, and nothing else."""
+    last = len(rows)
+    status = [row.rstrip() for row in screen.split("\n")[max(0, last - 4):last]]
+    if rows and _CODEX_HINT.fullmatch(_plain(rows[-1])):
+        status.pop()
+    return bool(_CODEX_STATUS.fullmatch("\n".join(status).replace("\n\x1b[39m", "\x1b[39m\n")))
 
 
 def _only_dimmed(rows: list[_Row]) -> bool:
@@ -192,12 +210,19 @@ def _named_prompt(provider: str, lines: list[str]) -> str:
     return "menu"
 
 
-def _read(provider: str, screen: str) -> tuple[ChatScreen, _Box | None]:
+def _read(
+    provider: str, screen: str, pasted: str | None = None, *, chat: bool = False,
+) -> tuple[ChatScreen, _Box | None]:
+    """``pasted``: the whole text that was just pasted into a proven empty line. Only this can prove a full line.
+
+    ``chat``: also know four status rows of Codex. The Agent Mail wake reads without it.
+    """
     unknown = ChatScreen("unknown"), None
     if provider not in CHAT_HARNESSES or len(screen) > MAX_SCREEN_CHARS:
         return unknown
     rows = _rows(screen)
-    box = _find_box(provider, rows)
+    four = chat and provider == "codex-cli" and _four_status_rows(screen, rows)
+    box = _find_box(provider, rows, 4 if four else _MAX_STATUS_LINES)
     if box is None:
         lines = [line for line in map(_plain, rows) if line]
         if any(_KEYS.search(line) for line in lines[-_KEY_LINES:]):
@@ -210,7 +235,7 @@ def _read(provider: str, screen: str) -> tuple[ChatScreen, _Box | None]:
     shell_mode = _plain(rows[len(box.above) + 1]).startswith("!")
     if not shell_mode and _only_dimmed(box.rows):
         return (ChatScreen("empty_input", box=""), box) if box.status_lines else unknown
-    if not box.status_lines and not _is_tall(provider, box):
+    if not box.status_lines and not _is_tall(provider, box) and not _is_full(provider, screen, box, pasted):
         return unknown  # the screen is cut
     menu = provider == "codex-cli" and bool(box.above) and _CODEX_MENU.match(box.above[-1])
     # In shell mode Enter runs the text as a command, so the line never holds a message.
@@ -219,20 +244,21 @@ def _read(provider: str, screen: str) -> tuple[ChatScreen, _Box | None]:
 
 def read_chat_screen(provider: str, screen: str) -> ChatScreen:
     """What the screen shows. The caller also checks ``pane_in_mode`` and ``pane_dead``."""
-    return _read(provider, screen)[0]
+    return _read(provider, screen, chat=True)[0]
 
 
-def box_holds(provider: str, screen: str, text: str, *, line_was_empty: bool = False) -> bool:
+def box_holds(provider: str, screen: str, text: str, *, line_was_empty: bool = False, same_size: bool = False) -> bool:
     """True when the screen has an active input line, no prompt anywhere, and shows exactly this text or
     exactly this harness's label for it.
 
     A label shows only a count, and a tall text in Codex shows only its end. Both match only with
-    ``line_was_empty``: the caller read ``empty_input`` directly before it pasted this text.
+    ``line_was_empty``: the caller read ``empty_input`` directly before it pasted this text. A text
+    that fills the line of Codex exactly also needs ``same_size``: no look since then had another terminal size.
     """
-    shown, box = _read(provider, screen)
+    text = text.replace("\xa0", " ")
+    shown, box = _read(provider, screen, text if line_was_empty and same_size else None, chat=True)
     if shown.kind != "unsent_text" or shown.prompt or box is None or not text.strip():
         return False
-    text = text.replace("\xa0", " ")
     rows = [_plain(row) for row in box.rows]
     if _shows(rows, text, box.width):
         return True
@@ -243,13 +269,15 @@ def box_holds(provider: str, screen: str, text: str, *, line_was_empty: bool = F
     return _is_tall(provider, box) and _shows_end([_plain(box.rows[0][:-1]).rstrip(), *rows[1:]], text, box.width)
 
 
-def sent_after_enter(provider: str, before: str, after: str, text: str, *, line_was_empty: bool = False) -> bool:
+def sent_after_enter(
+    provider: str, before: str, after: str, text: str, *, line_was_empty: bool = False, same_size: bool = False,
+) -> bool:
     """True only when the line held this text before the Enter and is a proven empty line after it.
 
     An unchanged screen is False. Claude Code can show the old line for 65 ms, so read again. After a False
     never press Enter again: it can answer a prompt.
     """
-    return box_holds(provider, before, text, line_was_empty=line_was_empty) and (
+    return box_holds(provider, before, text, line_was_empty=line_was_empty, same_size=same_size) and (
         read_chat_screen(provider, after).kind == "empty_input"
     )
 
@@ -268,6 +296,21 @@ def _is_tall(provider: str, box: _Box) -> bool:
     """Codex scrolls a tall text in the line. A dimmed arrow then ends the first visible row."""
     first = box.rows[0]
     return provider == "codex-cli" and len(first) > 1 and first[-1].char == "↑" and first[-1].dim
+
+
+def _is_full(provider: str, screen: str, box: _Box, pasted: str | None) -> bool:
+    """A text that fills the line of Codex exactly hides the status lines, and nothing scrolls, so no arrow is there.
+
+    A terminal that just got smaller can look the same until Codex draws again. The proof is the whole text, the lower
+    rule in the last row, and the height that Codex gives a full line: two thirds of the terminal, rounded down, with
+    both rules. Measured at 14 heights from 15 to 60 rows, such as 24 -> 14 rows of text, 30 -> 18, 40 -> 24, 60 -> 38.
+    """
+    if provider != "codex-cli" or pasted is None:
+        return False
+    last = len(screen.removesuffix("\n").split("\n"))  # with the empty rows at the end, which ``_rows`` drops
+    height = len(box.rows) + 2
+    return len(box.above) + height == last and height == last * 2 // 3 and _shows(
+        [_plain(row) for row in box.rows], pasted, box.width)
 
 
 def _shows_end(rows: list[str], text: str, width: int) -> bool:
