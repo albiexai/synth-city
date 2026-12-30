@@ -75,12 +75,6 @@ SAFE_VALUE_FIELDS = {
     "size_all_lines", "size_counted_lines", "size_excluded_lines", "size_filtered", "size_filter_reason",
     # #2374: Supervisor terminal access and its writer reservation, never console contents.
     "supervisor_session_id", "holder_kind", "user_id", "terminal_mode", "break_glass", "duration_seconds",
-    # #2726: how a Supervisor asks for permission.
-    "permission_mode",
-    # #2740: the chat app of a link, never the chat, the sender or the code.
-    "channel",
-    # #2897: the user who receives an external actor.
-    "owner_user_id",
 }
 
 # C10: typed, named fields for event-time snapshots. Values are primitive
@@ -91,6 +85,8 @@ SAFE_SNAPSHOT_FIELDS = {
     "team_created_at", "team_display_name", "slot_display_name",
     "issue_number", "pr_number", "issue_type", "artifact", "fact_source", "external_actor_id",
     "event_time_labels", "scope_changed_fields",
+    # #945: the session token on an operator write was not usable, so the write is unattributed (a flag, never the token).
+    "session_invalid",
     # C06/C12: stable non-secret attempt identities and the retry class.
     "attempt", "launch_attempt", "retry_class",
     # A20: native runtime observation results; no argument value is stored.
@@ -104,8 +100,6 @@ SAFE_SNAPSHOT_FIELDS = {
     "revision_created_at",
     # #1238: marks a delivery fact whose pull request facts are still to be read.
     "pull_facts",
-    # #2686: the commit a confirmed merge put on the base branch. Never stable evidence: a first record may lack it.
-    "merge_commit_sha",
 }
 
 # C10/C03: the typed fields of a human review evidence record.
@@ -252,10 +246,6 @@ def project_snapshot(snapshot: dict[str, Any] | None) -> dict[str, Any] | None:
             if isinstance(value, (list, tuple)) and len(value) <= len(fields):
                 safe[key] = sorted({name for name in value if isinstance(name, str) and name in fields})
             continue
-        if key == "merge_commit_sha":
-            if commit_sha(value) is not None:
-                safe[key] = value
-            continue
         keep, projected = _safe_primitive(value)
         if keep:
             safe[key] = projected
@@ -333,8 +323,7 @@ def derive_actor(
         if principal is not None:
             actor["actor_user_id"] = principal.user_id
             if principal.credential in {"session", "supervisor_pane"}:
-                actor["actor_credential"] = (
-                    "local_signin" if principal.sign_in_method == "local" else principal.credential)
+                actor["actor_credential"] = principal.credential
                 actor["actor_reference"] = f"user:{principal.user_id}"
             if principal.credential == "supervisor_pane":
                 actor["external_actor_id"] = principal.supervisor_actor_id
@@ -738,33 +727,10 @@ def _text(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def commit_sha(value: Any) -> str | None:
-    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) else None
-
-
-def _merged_pull_commit(pull: dict[str, Any], *, number: int | None, repository: str | None) -> Any:
-    """#2686: the merge commit of this pull request, only once it is merged: an open one names a test merge."""
-    base = pull.get("base")
-    repo = base.get("repo") if isinstance(base, dict) else None
-    name = repo.get("full_name") if isinstance(repo, dict) else None
-    # Python reads True and 1.0 as equal to 1: only two positive integers name the same pull request.
-    if any(type(each) is not int or each <= 0 for each in (pull.get("number"), number)):
-        return None
-    if (pull.get("number") != number
-            or repository is None or not isinstance(name, str) or name.lower() != repository.lower()):
-        return None
-    if pull.get("merged") is not True:
-        return None
-    if _parse_time(pull.get("merged_at")) is None:
-        return None
-    return pull.get("merge_commit_sha")
-
-
 async def record_merged_delivery(
     db: AsyncSession, item: Any, pull: dict | None, *, source: str,
     attempt_identity: tuple[str, int | None, str] | None = None,
     original_context: dict[str, Any] | None = None,
-    confirmed_merge_sha: str | None = None, verified_pr_number: int | None = None,
 ) -> FactoryAuditEvent:
     """R02: the sourced delivery fact of a merged pull request.
 
@@ -773,9 +739,6 @@ async def record_merged_delivery(
     Independent human review is not inferred from a merge. A34: a later
     reconciliation passes the original ``attempt_identity`` (attempt key,
     revision ID, launch key) so that the fact stays on its original attempt.
-    #2686: ``confirmed_merge_sha`` is the commit in GitHub's confirmed answer
-    to our merge request. Without it the commit comes from ``pull``, checked
-    against ``verified_pr_number`` (the original attempt's) or the item's own.
     """
     from app.models.database import TeamGithubScope
 
@@ -799,10 +762,6 @@ async def record_merged_delivery(
     snapshot: dict[str, Any] = {}
     if isinstance(version, str) and version:
         snapshot["artifact_version"] = version
-    # The snapshot projection keeps it only when it is a commit id.
-    snapshot["merge_commit_sha"] = confirmed_merge_sha if confirmed_merge_sha is not None else _merged_pull_commit(
-        pull, number=item.pr_number if verified_pr_number is None else verified_pr_number,
-        repository=f"{scope.repo_owner}/{scope.repo_name}" if scope is not None else None)
     # T04: a later fact keeps the original attempt's type and lifetime keys.
     original = original_context or {}
     issue_type = original.get("issue_type") or item.issue_type
@@ -1052,8 +1011,6 @@ async def record_event(
     only when an explicit operation id is supplied; legacy callers keep their
     existing guards and are never blocked by missing ledger state.
     """
-    # #2840: the columns have no zone. Store the same instant in UTC; PostgreSQL refuses a time with a zone.
-    occurred_at, fact_time = _naive(occurred_at), _naive(fact_time)
     # R04: resolve parent identities from the live child before allocation,
     # so team and scope filters include item- and scope-level facts.
     team_preset_id, scope_id = await _resolve_parents(

@@ -9,7 +9,6 @@ from sqlalchemy import (
     Integer,
     Boolean,
     DateTime,
-    Float,
     ForeignKey,
     JSON,
     Index,
@@ -462,14 +461,6 @@ class GithubWorkItem(Base):
     brief_delivery_nudge_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     brief_delivery_nudge_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     brief_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # "Started": the moment the first assignment Mail was committed. It is never cleared.
-    first_brief_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # The dispatch_attempt that v4.7 prepared. For that attempt, an empty first_brief_at is a fact.
-    unstarted_attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # The dependency evaluation that holds the item. Empty: free, or not evaluated yet.
-    dependency_hold: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
-    # When the readings of the newest decision began, also of a free one.
-    dependency_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ack_approver_member_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ack_evidence_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     dispatch_nonce: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -542,79 +533,6 @@ class GithubMilestoneWait(Base):
     milestone_title: Mapped[str | None] = mapped_column(String)
     github_updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     repository: Mapped[str | None] = mapped_column(String)
-
-
-class CampaignBacklogReading(Base):
-    """#2798: the last complete reading of a campaign's selection in one repository scope, for display only.
-
-    ``campaign_key`` is the campaign id, or 0 for a team without a campaign record, so a finished campaign keeps its
-    reading. ``observed_at`` belongs to ``issues``; ``attempted_at`` belongs to ``outcome`` and ``missing``.
-    """
-
-    __tablename__ = "campaign_backlog_readings"
-    __table_args__ = (UniqueConstraint("scope_id", "campaign_key", name="uix_campaign_reading_scope_campaign"),)
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    scope_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("team_github_scopes.id", ondelete="CASCADE"), nullable=False,
-    )
-    campaign_key: Mapped[int] = mapped_column(Integer, nullable=False)
-    target: Mapped[str] = mapped_column(Text, nullable=False)
-    issues: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
-    observed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    attempted_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    outcome: Mapped[str] = mapped_column(String, nullable=False)
-    missing: Mapped[str | None] = mapped_column(Text, nullable=True)
-
-
-class GithubIssueLinks(Base):
-    """#2692: the "blocked by" links of one issue, as the reading job last read them. Display only: no start reads them.
-
-    ``status`` and ``attempted_at`` belong to the last attempt. The other columns belong to ``read_at``, so a failed
-    reading keeps the blockers that were known.
-    """
-
-    __tablename__ = "github_issue_links"
-
-    repository: Mapped[str] = mapped_column(String, primary_key=True)  # "owner/name" in lower case
-    issue_number: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
-    status: Mapped[str] = mapped_column(String, nullable=False)  # read, unread
-    complete: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    total: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    blockers: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
-    read_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    attempted_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-
-
-class DependencyDisplayDecision(Base):
-    """#2693: what an unfinished issue waits for in one repository scope, for the pages. No start reads it.
-
-    ``evaluation`` also has the ``base_ref`` of the scope for which it was made. ``observed_at`` is the start of the
-    round that made it. The row with ``issue_number`` 0 is no decision: it holds the start of the newest stored round.
-    """
-
-    __tablename__ = "dependency_display_decisions"
-
-    scope_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("team_github_scopes.id", ondelete="CASCADE"), primary_key=True, autoincrement=False,
-    )
-    issue_number: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
-    evaluation: Mapped[dict] = mapped_column(JSON, nullable=False)
-    observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-
-
-class GithubRepositoryName(Base):
-    """GitHub's number for a repository name (#2688). The number stays when the repository gets another name.
-
-    ``conflict``: the name had two numbers, so records under it can belong to either repository. That is final.
-    """
-
-    __tablename__ = "github_repository_names"
-
-    name: Mapped[str] = mapped_column(String, primary_key=True)  # "owner/name" in lower case
-    repository_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)  # None: GitHub does not show it
-    conflict: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
-    checked_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
 class GithubIssueClosure(Base):
@@ -1076,8 +994,6 @@ class MailWakeAttempt(Base):
     result: Mapped[str] = mapped_column(String, nullable=False)
     failure_code: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
-    # #2725: when a second Enter submitted the wake text that had stayed in the input line.
-    resubmitted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class MailExternalActor(Base):
@@ -1102,8 +1018,6 @@ class MailExternalActor(Base):
     was_bound_as_supervisor: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
     browser_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id", ondelete="SET NULL"))
     browser_admission: Mapped[int | None] = mapped_column(Integer)
-    # The session that made the token (v4.7). A row from v4.6 has none.
-    browser_session_id: Mapped[int | None] = mapped_column(Integer)
     owner_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("factory_users.id", ondelete="SET NULL"), index=True,
     )
@@ -1182,10 +1096,6 @@ class UserSession(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
     user_agent: Mapped[str | None] = mapped_column(String(200))
-    sign_in_method: Mapped[str] = mapped_column(String, default="github", server_default="github", nullable=False)
-    remembered: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
-    # #2731: the owner of this phone agreed at sign-in that it may control their own Supervisor.
-    supervisor_control: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
 
 
 class SigninAttempt(Base):
@@ -1202,7 +1112,6 @@ class SigninAttempt(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime)
     last_polled_at: Mapped[datetime | None] = mapped_column(DateTime)
-    supervisor_control: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
 
 
 class TeamDirector(Base):
@@ -1276,10 +1185,6 @@ class SupervisorSession(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime)
     end_reason: Mapped[str | None] = mapped_column(String)
-    # The chat rules this session was started with (v4.7). None means no chat.
-    chat_revision: Mapped[int | None] = mapped_column(Integer)
-    # How this session asks for permission (v4.7). None is a session from before v4.7: it asks.
-    permission_mode: Mapped[str | None] = mapped_column(String)
 
 
 class SupervisorWriterReservation(Base):
@@ -1303,173 +1208,6 @@ class SupervisorWriterReservation(Base):
     heartbeat_at: Mapped[datetime] = mapped_column(DateTime)
     released_at: Mapped[datetime | None] = mapped_column(DateTime)
     release_reason: Mapped[str | None] = mapped_column(String)
-
-
-# The conversation route (v4.7, #2739). These tables have no CHECK constraints: PostgreSQL can print the whole refused
-# row, with the chat text, in its error. All times are UTC. ``created_at`` is set once by the controller.
-class ConversationLink(Base):
-    """One private chat of a user, tied to their Supervisor. The actor stays the same when its session restarts."""
-
-    __tablename__ = "conversation_links"
-    __table_args__ = (
-        Index("uix_conversation_links_live_chat", "channel", "account_key", "chat_key", unique=True,
-              sqlite_where=text("removed_at IS NULL"), postgresql_where=text("removed_at IS NULL")),
-        Index("uix_conversation_links_unprompted", "actor_id", unique=True,
-              sqlite_where=text("receives_unprompted AND removed_at IS NULL"),
-              postgresql_where=text("receives_unprompted AND removed_at IS NULL")),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    channel: Mapped[str] = mapped_column(String)  # slack, whatsapp
-    account_key: Mapped[str] = mapped_column(String)
-    chat_key: Mapped[str] = mapped_column(String)
-    sender_key: Mapped[str] = mapped_column(String)
-    sender_alt_key: Mapped[str | None] = mapped_column(String)
-    actor_id: Mapped[int] = mapped_column(ForeignKey("mail_external_actors.id"))
-    owner_user_id: Mapped[int] = mapped_column(ForeignKey("factory_users.id"))
-    conversation_id: Mapped[UUID] = mapped_column(Uuid)
-    receives_unprompted: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime)
-    linked_at: Mapped[datetime] = mapped_column(DateTime)
-    removed_at: Mapped[datetime | None] = mapped_column(DateTime)
-    removed_reason: Mapped[str | None] = mapped_column(String)
-
-
-class ConversationLinkCode(Base):
-    """A one-time code that links a chat, stored by digest."""
-
-    __tablename__ = "conversation_link_codes"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    code_sha256: Mapped[str] = mapped_column(String(64), unique=True)
-    channel: Mapped[str] = mapped_column(String)
-    actor_id: Mapped[int] = mapped_column(ForeignKey("mail_external_actors.id"))
-    user_id: Mapped[int] = mapped_column(ForeignKey("factory_users.id"))
-    created_at: Mapped[datetime] = mapped_column(DateTime)
-    expires_at: Mapped[datetime] = mapped_column(DateTime)
-    used_at: Mapped[datetime | None] = mapped_column(DateTime)
-    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime)
-
-
-class ConversationMessage(Base):
-    """One message of the owner, the Supervisor or the factory. ``id`` is the order of receipt, ``seq`` is not."""
-
-    __tablename__ = "conversation_messages"
-    __table_args__ = (
-        UniqueConstraint("conversation_id", "seq"),
-        UniqueConstraint("channel", "account_key", "chat_key", "external_message_id"),
-        UniqueConstraint("actor_id", "idempotency_key"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    format_version: Mapped[int] = mapped_column(Integer, default=1)
-    link_id: Mapped[int] = mapped_column(ForeignKey("conversation_links.id"), index=True)
-    actor_id: Mapped[int] = mapped_column(ForeignKey("mail_external_actors.id"))
-    conversation_id: Mapped[UUID] = mapped_column(Uuid)
-    seq: Mapped[int] = mapped_column(Integer)
-    direction: Mapped[str] = mapped_column(String)  # in, out
-    speaker: Mapped[str] = mapped_column(String)  # owner, supervisor, factory
-    # in: text, link_code; out: progress, final, confirmation_request, unprompted, notice
-    kind: Mapped[str] = mapped_column(String)
-    content_kind: Mapped[str] = mapped_column(String, default="text")  # text, file, voice, other
-    entry_method: Mapped[str] = mapped_column(String, default="unknown")  # typed, voice, unknown
-    channel: Mapped[str] = mapped_column(String)
-    account_key: Mapped[str] = mapped_column(String)
-    chat_key: Mapped[str] = mapped_column(String)
-    external_message_id: Mapped[str | None] = mapped_column(String)
-    thread_id: Mapped[str | None] = mapped_column(String)  # the channel's id of the thread's first message
-    reference: Mapped[str] = mapped_column(String(6), unique=True)
-    # A reply can be younger than its message. The clean-up after 30 days deletes the message first.
-    in_reply_to_id: Mapped[int | None] = mapped_column(
-        ForeignKey("conversation_messages.id", ondelete="SET NULL"), index=True)
-    body: Mapped[str | None] = mapped_column(Text)
-    idempotency_key: Mapped[str | None] = mapped_column(String)
-    request_sha256: Mapped[str | None] = mapped_column(String(64))
-    created_at: Mapped[datetime] = mapped_column(DateTime, index=True)
-    sent_at: Mapped[datetime | None] = mapped_column(DateTime)  # the channel's time
-    received_at: Mapped[datetime | None] = mapped_column(DateTime)
-    expires_at: Mapped[datetime | None] = mapped_column(DateTime)
-    state: Mapped[str] = mapped_column(String)
-    state_reason: Mapped[str | None] = mapped_column(String)
-    state_changed_at: Mapped[datetime] = mapped_column(DateTime)
-    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime)
-    cancel_reason: Mapped[str | None] = mapped_column(String)
-    notified_reasons: Mapped[list] = mapped_column(JSON, default=list)
-    waiting_notices: Mapped[int] = mapped_column(Integer, default=0)
-    forwarded: Mapped[bool] = mapped_column(Boolean, default=False)
-    edited: Mapped[bool] = mapped_column(Boolean, default=False)
-    delivered_session_id: Mapped[int | None] = mapped_column(ForeignKey("supervisor_sessions.id"))
-    media_ref: Mapped[str | None] = mapped_column(String)
-    transcription_confidence: Mapped[float | None] = mapped_column(Float)
-
-
-class ConversationPart(Base):
-    """One piece of a reply, as positions in its body. The text is not stored twice."""
-
-    __tablename__ = "conversation_parts"
-    __table_args__ = (UniqueConstraint("message_id", "part_no"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    message_id: Mapped[int] = mapped_column(ForeignKey("conversation_messages.id"))
-    part_no: Mapped[int] = mapped_column(Integer)
-    start: Mapped[int] = mapped_column(Integer)
-    end: Mapped[int] = mapped_column(Integer)
-    state: Mapped[str] = mapped_column(String)  # waiting, sending, sent, failed
-    attempts: Mapped[int] = mapped_column(Integer, default=0)
-    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime)
-    lease_id: Mapped[str | None] = mapped_column(String)
-    lease_until: Mapped[datetime | None] = mapped_column(DateTime)
-    external_message_id: Mapped[str | None] = mapped_column(String)
-    created_at: Mapped[datetime] = mapped_column(DateTime)
-    sent_at: Mapped[datetime | None] = mapped_column(DateTime)
-    failure_code: Mapped[str | None] = mapped_column(String)
-
-
-class ConversationImage(Base):
-    """One image or file of a message. It is in its ``image_folder``, and its row goes with the message or the part.
-
-    Never a file name, an address or a token of the chat service.
-    """
-
-    __tablename__ = "conversation_images"
-    __table_args__ = (
-        UniqueConstraint("message_id", "position"),
-        CheckConstraint("state <> 'ready' OR (file_name IS NOT NULL AND mime_type IS NOT NULL "
-                        "AND size_bytes IS NOT NULL AND sha256 IS NOT NULL)", name="ck_conversation_images_ready"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    message_id: Mapped[int] = mapped_column(ForeignKey("conversation_messages.id", ondelete="CASCADE"))
-    # Only for an image to the owner
-    part_id: Mapped[int | None] = mapped_column(ForeignKey("conversation_parts.id", ondelete="CASCADE"), unique=True)
-    position: Mapped[int] = mapped_column(Integer)
-    state: Mapped[str] = mapped_column(String)  # waiting, ready, failed
-    external_file_id: Mapped[str | None] = mapped_column(String)
-    mime_type: Mapped[str | None] = mapped_column(String)
-    size_bytes: Mapped[int | None] = mapped_column(Integer)
-    sha256: Mapped[str | None] = mapped_column(String(64))
-    file_name: Mapped[str | None] = mapped_column(String)  # made by the factory
-    created_at: Mapped[datetime] = mapped_column(DateTime)
-
-
-class ConversationConfirmation(Base):
-    """An action that the Supervisor asked the owner to confirm."""
-
-    __tablename__ = "conversation_confirmations"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    message_id: Mapped[int] = mapped_column(ForeignKey("conversation_messages.id"), unique=True)
-    state: Mapped[str] = mapped_column(String)
-    action: Mapped[str] = mapped_column(Text)
-    target: Mapped[str] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime)
-    fully_sent_at: Mapped[datetime | None] = mapped_column(DateTime)
-    answer_message_id: Mapped[int | None] = mapped_column(ForeignKey("conversation_messages.id"), unique=True)
-    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime)
-    claimed_at: Mapped[datetime | None] = mapped_column(DateTime)
-    claimed_session_id: Mapped[int | None] = mapped_column(ForeignKey("supervisor_sessions.id"))
-    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime)
-    cancel_reason: Mapped[str | None] = mapped_column(String)
 
 
 class ManagedSupervisorRun(Base):
@@ -1555,7 +1293,6 @@ class MailMessage(Base):
             "delivery_key",
             unique=True,
             sqlite_where=text("delivery_key IS NOT NULL"),
-            postgresql_where=text("delivery_key IS NOT NULL"),
         ),
     )
 
@@ -1663,7 +1400,6 @@ class GithubApprovalRequest(Base):
             "work_item_id",
             unique=True,
             sqlite_where=text("status = 'pending'"),
-            postgresql_where=text("status = 'pending'"),
         ),
     )
 

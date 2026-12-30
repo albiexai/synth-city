@@ -13,13 +13,10 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter, deque
-from collections.abc import Collection, Mapping, Set
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 from typing import TYPE_CHECKING
 
-import httpx
 from sqlalchemy import DateTime, String, and_, bindparam, cast, func, literal, or_, select, text, update
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,7 +26,6 @@ from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
     FactoryAuditEvent,
-    GithubApprovalRequest,
     GithubRequiredCheckWatch,
     GithubWorkItem,
     GithubWorkspace,
@@ -43,33 +39,25 @@ from app.services.agent_status_service import agent_status_service
 from app.services.github_rate_limit_service import github_rate_limit_service
 
 if TYPE_CHECKING:
-    from app.services.dependency_rules import BaseTarget
     from app.services.installation.engine import CheckResult
 
 logger = logging.getLogger(__name__)
 
 VERIFYING_AFTER_MERGE = "verifying_after_merge"
 ITEM_SKIPPED = "item_skipped"
-PLAN_UNACKNOWLEDGED = "plan_unacknowledged"
 ADMISSION_MISSING = "admission_missing"
 POLL_ROLLED_BACK = "poll_rolled_back"
 TEAM_SUMMARY_OVERLOAD = "team_summary_overload"
 CAMPAIGN_FINISH_POLL_FAILED = "campaign_finish_poll_failed"
 ASSIGNED_MEMBER_CANNOT_WAKE = "assigned_member_cannot_wake"
-DEPENDENCY_BASE_MISMATCH = "dependency_base_mismatch"
-DEPENDENCY_LINKS_UNREADABLE = "dependency_links_unreadable"
-DISPATCH_ROUND_OVERDUE = "dispatch_round_overdue"
 INSTALLATION_CHECK_FAILED = "installation_check_failed"
 INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
-READY_LIST_UNREADABLE = "ready_list_unreadable"
 RECOVERY_MERGE_PARENT_MISMATCH = "recovery_merge_parent_mismatch"
-REPOSITORY_RENAMED = "repository_renamed"
 SUPERVISOR_NOTICE_UNCOVERED = "supervisor_notice_uncovered"
 TWO_SUPERVISORS = "two_supervisors"
 WORKSPACE_PROVISION_FAILED = "workspace_provision_failed"
-KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, DEPENDENCY_BASE_MISMATCH,
-         DEPENDENCY_LINKS_UNREADABLE, DISPATCH_ROUND_OVERDUE, INSTALLATION_CHECK_FAILED, ITEM_SKIPPED,
-         PLAN_UNACKNOWLEDGED, POLL_ROLLED_BACK, READY_LIST_UNREADABLE, RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED, SUPERVISOR_NOTICE_UNCOVERED,
+KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, INSTALLATION_CHECK_FAILED,
+         ITEM_SKIPPED, POLL_ROLLED_BACK, RECOVERY_MERGE_PARENT_MISMATCH, SUPERVISOR_NOTICE_UNCOVERED,
          TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE, WORKSPACE_PROVISION_FAILED)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
@@ -77,14 +65,8 @@ KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FA
 VERIFYING_AFTER_MERGE_MINUTES = 15  # an item still 'verifying' this long after GitHub reports its PR merged
 SKIPPED_POLLS = 5                   # verification skipped the same item this many polls in a row
 MISSING_ADMISSION_POLLS = 3         # a labeled ready issue had no work item for this many polls in a row
-UNREAD_LINK_POLLS = 5               # a scope had unreadable issue links this many polls in a row
-READY_LIST_POLLS = 3                # a scope's list of ready issues could not be read this many polls in a row
-BASE_MISSES = 3                     # the workspaces of an item lacked the same merges this many times in a row
-BASE_RETRY_SECONDS = 600            # from then on, the time between two tries
-PLAN_ACK_MINUTES = 10               # an approved plan with no acknowledgement after this long is a stall (#2776)
 SWEEP_LIMIT = 8                     # PR reads per poll for the merged check
 NOTICE_SUBJECT = "Operations finding"
-_NAME_TAKEN = "another repository has also had that name"
 _SUMMARY_WINDOW = 300
 _SUMMARY_FAILURE_THRESHOLD = 10
 _SUMMARY_RECOVERY = 600
@@ -127,61 +109,10 @@ async def resolve_uncovered_notices(db: AsyncSession, preset_id: int, *, now: da
     ).values(status="resolved", resolved_at=now or datetime.utcnow()).execution_options(synchronize_session=False))
 
 
-async def unacknowledged_plans(db: AsyncSession, *conditions):
-    """Items whose approved initial plan the builder has not acknowledged in time (#2599). Read only.
-
-    The approval must be for the current attempt, round and owner. Rows: id, scope_id, issue_number,
-    member_id and builder.
-    """
-    return (await db.execute(
-        select(GithubWorkItem.id, GithubWorkItem.scope_id, GithubWorkItem.issue_number,
-               MailTeamMember.id.label("member_id"), MailTeamMember.display_name.label("builder"))
-        .join(GithubApprovalRequest, and_(
-            GithubApprovalRequest.work_item_id == GithubWorkItem.id,
-            GithubApprovalRequest.dispatch_nonce == GithubWorkItem.dispatch_nonce,
-            GithubApprovalRequest.approval_round == GithubWorkItem.approval_round_count,
-        ))
-        .join(MailTeamMember, and_(
-            MailTeamMember.id == GithubApprovalRequest.owner_member_id,
-            MailTeamMember.team_slot_id == GithubWorkItem.owner_slot_id,
-        ))
-        .where(
-            GithubApprovalRequest.request_kind == "initial_plan",
-            GithubApprovalRequest.status == "approved",
-            GithubApprovalRequest.decided_at <= datetime.utcnow() - timedelta(minutes=PLAN_ACK_MINUTES),
-            GithubWorkItem.dispatch_status == "dispatched",
-            GithubWorkItem.ack_received_at.is_(None),
-            GithubWorkItem.pr_number.is_(None),
-            GithubWorkItem.milestone_replaced_at.is_(None),
-            *conditions,
-        )
-        .order_by(GithubWorkItem.id)
-    )).all()
-
-
-def is_redirect(error: Exception) -> bool:
-    """GitHub redirects the name of a repository only when it has another one."""
-    return isinstance(error, httpx.HTTPStatusError) and error.response.is_redirect
-
-
 def _visible_finding():
     from app.services.installation.runner import installation_runner
 
     return True if installation_runner.contributes_health() else OperationsFinding.kind != INSTALLATION_CHECK_FAILED
-
-
-@dataclass(frozen=True)
-class _BaseMiss:
-    """The merges that the last workspace of an item lacked."""
-
-    scope_id: int
-    target: BaseTarget
-    missing: frozenset[str]
-    times: int  # in a row, for the same target and merges
-    at: float
-
-    def still_needed(self, target: BaseTarget, required: Collection[str]) -> bool:
-        return self.target == target and self.missing.issubset(required)
 
 
 class _SummaryFailureWindow:
@@ -235,10 +166,6 @@ class OperationsHealthService:
         # finding, never invent one.
         self._skips: dict[tuple[int, int], int] = {}      # (scope id, work item id) -> polls in a row
         self._missing: dict[tuple[int, int], int] = {}    # (scope id, issue number) -> polls in a row
-        self._unread_links: dict[int, int] = {}           # scope id -> polls in a row
-        self._ready_list: dict[int, int] = {}             # scope id -> failed readings in a row
-        self._base_misses: dict[int, _BaseMiss] = {}      # work item id -> its last try
-        self._base_clock = monotonic
         self._assigned_unwakeable_since: dict[int, dict[int, float]] = {}
         self._wake_clock = monotonic
         self._summary_windows: dict[int, _SummaryFailureWindow] = {}
@@ -396,7 +323,7 @@ class OperationsHealthService:
             return await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope_id))
         if finding.kind == TEAM_SUMMARY_OVERLOAD:
             return int(finding.subject.removeprefix("team:"))
-        if finding.kind in (POLL_ROLLED_BACK, DISPATCH_ROUND_OVERDUE) and finding.subject.startswith("repo:"):
+        if finding.kind == POLL_ROLLED_BACK and finding.subject.startswith("repo:"):
             owner, _, repo = finding.subject.removeprefix("repo:").partition("/")
             return await db.scalar(
                 select(TeamGithubScope.preset_id).where(
@@ -528,131 +455,6 @@ class OperationsHealthService:
                         await self._resolve(db, [finding])
         except Exception:
             self._failed("admission record")
-
-    # ---- detector: a ready list that stays unreadable ---------------------------------------------------
-
-    async def record_ready_list(self, scope_id: int, error: Exception | None) -> None:
-        """Called once in each poll. The third failure in a row opens the finding, a full list closes it."""
-        reason = "GitHub redirects its name, so the repository has another name" if error and is_redirect(error) \
-            else type(error).__name__
-        failures = self._ready_list[scope_id] = self._ready_list.get(scope_id, 0) + 1 if error else 0
-        subject = f"scope:{scope_id}"
-        try:
-            async with self._session() as db:
-                if not error:
-                    await self._resolve(db, await self._open_findings(db, READY_LIST_UNREADABLE, subject=subject))
-                elif failures >= READY_LIST_POLLS:
-                    await self._open(
-                        db, kind=READY_LIST_UNREADABLE, subject=subject, scope_id=scope_id,
-                        detail=(f"The list of ready issues of scope {scope_id} could not be read for {failures} polls "
-                                f"in a row ({reason}). No new work starts there. Work under way goes on."))
-        except Exception:
-            self._failed("ready list record")
-
-    # ---- detector: links that stay unreadable ----------------------------------------------------------
-
-    async def record_unread_links(self, scope_id: int, unread: Set[int], paused_until: datetime | None) -> None:
-        """Called once in each poll that evaluates the scope, with the waiting issues whose links it could not read.
-
-        It opens the finding in the fifth poll in a row, and closes it in the first poll that reads all.
-        """
-        if unread:
-            self._unread_links[scope_id] = self._unread_links.get(scope_id, 0) + 1
-        else:
-            self._unread_links.pop(scope_id, None)
-        subject = f"scope:{scope_id}"
-        try:
-            async with self._session() as db:
-                findings = await self._open_findings(db, DEPENDENCY_LINKS_UNREADABLE, subject=subject)
-                if not unread:
-                    await self._resolve(db, findings)
-                elif findings or self._unread_links[scope_id] >= UNREAD_LINK_POLLS:
-                    named = ", ".join(f"#{number}" for number in sorted(unread)[:10])
-                    more = f" and {len(unread) - 10} more" if len(unread) > 10 else ""
-                    pause = (f" GitHub's GraphQL limit stops the reading until {paused_until:%Y-%m-%d %H:%M} UTC."
-                             if paused_until else "")
-                    await self._open(
-                        db, kind=DEPENDENCY_LINKS_UNREADABLE, subject=subject, scope_id=scope_id,
-                        detail=(f"The \"blocked by\" links of waiting issues in scope {scope_id} could not be read for "
-                                f"at least {UNREAD_LINK_POLLS} polls in a row: {named}{more}.{pause}"))
-        except Exception:
-            self._failed("unread links record")
-
-    async def record_base_check(
-        self, scope_id: int, item: GithubWorkItem, target: BaseTarget, missing: Collection[str], prepared: str,
-    ) -> None:
-        """Called after each check of a workspace. The third equal failure in a row opens the finding."""
-        item_id, last, times = item.id, self._base_misses.pop(item.id, None), 1
-        if missing:
-            if last and (last.target, last.missing) == (target, frozenset(missing)):
-                times += last.times
-            self._base_misses[item_id] = _BaseMiss(scope_id, target, frozenset(missing), times, self._base_clock())
-        subject = f"work_item:{item_id}"
-        try:
-            async with self._session() as db:
-                if not missing:
-                    await self._resolve(db, await self._open_findings(db, DEPENDENCY_BASE_MISMATCH, subject=subject))
-                elif times >= BASE_MISSES:
-                    await self._open(
-                        db, kind=DEPENDENCY_BASE_MISMATCH, subject=subject, scope_id=scope_id, work_item_id=item_id,
-                        detail=(f"Issue #{item.issue_number} could not start {times} times in a row. The base branch is "
-                                f"{target.branch}. Its workspace was made from {prepared} and does not prove these "
-                                f"merges: {', '.join(sorted(missing))}."))
-        except Exception:
-            self._failed("base check record")
-
-    def missing_from_base(self, item_id: int, target: BaseTarget, required: Collection[str]) -> frozenset[str]:
-        """The merges that keep the item from another try now. Another target or requirement is tried at once."""
-        last = self._base_misses.get(item_id)
-        if (last is None or last.times < BASE_MISSES or not last.still_needed(target, required)
-                or self._base_clock() - last.at >= BASE_RETRY_SECONDS):
-            return frozenset()
-        return last.missing
-
-    async def settle_base_checks(
-        self, scope_id: int, needs: Mapping[int, tuple[BaseTarget, Collection[str]] | None],
-    ) -> None:
-        """Called in each poll with what each waiting item needs now. ``None``: the poll does not know it.
-
-        It forgets the failures of an item that needs something else or waits no more, and closes their findings.
-        After a restart the failures are not known: the finding then stays while the item needs any merge.
-        """
-        known = dict(self._base_misses)
-
-        def is_over(item_id: int) -> bool:
-            if item_id not in needs or needs[item_id] is None:
-                return item_id not in needs
-            target, required = needs[item_id]
-            return not (known[item_id].still_needed(target, required) if item_id in known else required)
-
-        for item_id in [item_id for item_id, last in known.items() if last.scope_id == scope_id and is_over(item_id)]:
-            del self._base_misses[item_id]
-        try:
-            async with self._session() as db:
-                await self._resolve(db, [
-                    finding for finding in await self._open_findings(db, DEPENDENCY_BASE_MISMATCH, scope_id=scope_id)
-                    if is_over(finding.work_item_id)])
-        except Exception:
-            self._failed("base check settlement")
-
-    async def record_unacknowledged_plans(self, scope_id: int) -> None:
-        """Report the approved plans that no builder acknowledged. It sends no wake and changes no item."""
-        try:
-            async with self._session() as db:
-                current = set()
-                for row in await unacknowledged_plans(db, GithubWorkItem.scope_id == scope_id):
-                    subject = f"work_item:{row.id}"
-                    current.add(subject)
-                    await self._open(
-                        db, kind=PLAN_UNACKNOWLEDGED, scope_id=scope_id, work_item_id=row.id, subject=subject,
-                        detail=(f"The plan for issue #{row.issue_number} (work item {row.id}) was approved more than "
-                                f"{PLAN_ACK_MINUTES} minutes ago. The builder {row.builder} (member {row.member_id}) "
-                                "has not acknowledged it."),
-                    )
-                findings = await self._open_findings(db, PLAN_UNACKNOWLEDGED, scope_id=scope_id)
-                await self._resolve(db, [finding for finding in findings if finding.subject not in current])
-        except Exception:
-            self._failed("unacknowledged plan observation")
 
     async def record_assigned_mail_wakes(self, scope_id: int, interval_seconds: int) -> None:
         """Observe assigned owners and current reviewers without sending a wake."""
@@ -790,62 +592,6 @@ class OperationsHealthService:
                 await self.record_workspace_health(scope_id)
         except Exception:
             self._failed("poll success record")
-
-    # ---- detector: the rounds of a repository do not end --------------------------------------------------
-
-    async def record_overdue_rounds(self, overdue: Mapping[str, str], unknown: Set[str]) -> None:
-        """``overdue`` has a text for each repository. ``unknown``: without a finished round, an old finding stays."""
-        try:
-            async with self._session() as db:
-                for repository, detail in overdue.items():
-                    await self._open(db, kind=DISPATCH_ROUND_OVERDUE, subject=f"repo:{repository}", detail=detail)
-                kept = {f"repo:{repository}" for repository in overdue.keys() | unknown}
-                await self._resolve(db, [finding for finding in await self._open_findings(db, DISPATCH_ROUND_OVERDUE)
-                                         if finding.subject not in kept])
-        except Exception:
-            self._failed("overdue dispatch rounds")
-
-    # ---- detector: a watched repository has another name -------------------------------------------------
-
-    async def record_repository_names(self, current: Mapping[str, str | None], conflicts: Set[str]) -> None:
-        """``current`` has GitHub's present name for a name in lower case. None: the name has had two repositories.
-
-        ``conflicts``: every name that has had two, also without an answer in this round.
-        """
-        try:
-            async with self._session() as db:
-                scopes = (await db.execute(select(
-                    TeamGithubScope.id, TeamGithubScope.repo_owner, TeamGithubScope.repo_name))).all()
-                kept = set()
-                for scope_id, owner, repo in scopes:
-                    watched = f"{owner}/{repo}"
-                    subject = f"scope:{scope_id}:{watched.lower()}"
-                    now_named = current.get(watched.lower(), "")
-                    if now_named is not None and now_named.lower() == watched.lower():
-                        continue
-                    kept.add(subject)
-                    if now_named == "":  # not asked in this round
-                        # #2984: the finding of a conflict can fail after the conflict is stored, so make a missing
-                        # one. An open finding keeps its text, and a resolved conflict finding stays resolved.
-                        if watched.lower() not in conflicts or await db.scalar(select(OperationsFinding.id).where(
-                                OperationsFinding.kind == REPOSITORY_RENAMED, OperationsFinding.subject == subject,
-                                or_(OperationsFinding.status == "open",
-                                    OperationsFinding.detail.contains(_NAME_TAKEN))).limit(1)):
-                            continue
-                        now_named = None
-                    detail = (
-                        f"Scope {scope_id} watches {watched}, and {_NAME_TAKEN}. Records under the name can belong "
-                        "to either one, so a dependency on them waits. Make sure that the scope points to the right "
-                        "repository. If it has work of the other one, remove the scope and add it again."
-                        if now_named is None else
-                        f"Scope {scope_id} watches {watched}, but the repository is now {now_named}. Change the name "
-                        "in the settings of this repository. Waiting work stays. Work that has started or stopped must "
-                        "end first.")
-                    await self._open(db, kind=REPOSITORY_RENAMED, subject=subject, scope_id=scope_id, detail=detail)
-                await self._resolve(db, [finding for finding in await self._open_findings(db, REPOSITORY_RENAMED)
-                                         if finding.subject not in kept])
-        except Exception:
-            self._failed("repository names")
 
     async def record_campaign_finish_poll(self, failure: str | None) -> None:
         """Expose a failed finish tick through operations health until a clean tick succeeds."""

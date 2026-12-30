@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 from pydantic import AfterValidator, BaseModel as PydanticBaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 from app.models.api_model import ApiModel as BaseModel, naive_utc_confirmation
 from app.models.repository_test_suites import RepositoryTestSuite, RepositoryTestSuites
+from app.config import settings
 from mcp_shim.work_remaining_protocol import public_generation
 
 
@@ -2279,7 +2280,6 @@ class GithubReviewBindingResponse(BaseModel):
     pr_number: int
     dispatch_nonce: str
     active_scope_revision: int
-    review_link_prefix: str
     initial_path_comparison: InitialPathComparison | None = Field(default=None, exclude_if=lambda value: value is None)
     review_causes: list[str] = Field(default_factory=lambda: list(DEFAULT_REVIEW_CAUSES))
     blocking_reviews: list[GithubBlockingReview] = Field(default_factory=list)
@@ -2327,10 +2327,7 @@ class GithubRevisionReviewResponse(GithubReviewCauseResponse):
 
 
 class GithubEffortView(BaseModel):
-    """The recorded estimate and effort limit of a work item (#968): plain minutes and no secret.
-
-    The used and left minutes are the advisory ledger's and are approximate (#2623).
-    """
+    """The recorded estimate and effort limit of a work item (#968): plain minutes, no ledger time and no secret."""
 
     estimate_minutes: Optional[int] = None
     limit_minutes: int
@@ -2338,8 +2335,6 @@ class GithubEffortView(BaseModel):
     effective_limit_minutes: int
     ceiling_minutes: Optional[int] = None
     extension_cap_minutes: int = 0
-    approximate_used_minutes: Optional[int] = None
-    approximate_left_minutes: Optional[int] = None
 
 
 class GithubScopeRevisionResponse(BaseModel):
@@ -2466,27 +2461,6 @@ class GithubApprovalRequestResponse(BaseModel):
         return "linked" if self.request_message_id is not None else "delivery_pending"
 
 
-class RedactedGithubApprovalRequestResponse(BaseModel):
-    """The approval row without the attempt's nonce and the free-text reason. (#3255)"""
-
-    id: int
-    work_item_id: int
-    request_kind: str
-    approval_round: int
-    owner_member_id: int
-    leader_member_id: int
-    request_message_id: Optional[int] = None
-    decision_message_id: Optional[int] = None
-    scope_revision_id: Optional[int] = None
-    status: str
-    created_at: datetime
-    decided_at: Optional[datetime] = None
-    superseded_at: Optional[datetime] = None
-    request_delivery_status: Literal["linked", "delivery_pending", "not_pending"]
-    # Required: it tells the short row from the full one. ApiModel drops the type from the OpenAPI document.
-    details_redacted: Literal[True] = Field(json_schema_extra={"type": "boolean", "const": True})
-
-
 class MailMessageResponse(BaseModel):
     id: int
     thread_root_id: Optional[int] = None
@@ -2531,8 +2505,6 @@ class MailExternalActorCreate(BaseModel):
     display_name: str
     kind: str = "external_tool"
     description: Optional[str] = None
-    # Not validated here: only a user session uses it, and v4.6 ignores any value (v4.7 SI-A5c).
-    register_external: Any = Field(default=False, json_schema_extra={"type": "boolean"})
 
 
 class MailExternalActorInventoryEntry(BaseModel):
@@ -2630,7 +2602,7 @@ class MailAgentRegisterResponse(BaseModel):
 
 class AgentMailInstallStatus(BaseModel):
     provider_upgrades: Dict[str, Dict[str, str]] = Field(default_factory=dict)
-    mail_capability_tokens_required: bool = True  # always; older clients read it, so it stays until v4.8
+    mail_capability_tokens_required: bool = Field(default_factory=lambda: settings.mail_capability_tokens_required)
     pi_cli_available: bool = False
     pi_mail_ready: bool = False
     pi_mail_reason: Optional[str] = None
@@ -2774,8 +2746,6 @@ class AgentTeamSlotResponse(BaseModel):
     capability_tier: CapabilityTier | None = None
     warnings: List[str] = Field(default_factory=list)
     workspace_trust_status: str | None = None
-    # Why the last start ended at once; left out when there is nothing to say (#3187).
-    last_start_notice: str | None = Field(default=None, exclude_if=lambda value: value is None)
     enabled: bool
     created_at: datetime
     updated_at: datetime
@@ -3577,17 +3547,6 @@ class WorkItemDispositionResult(BaseModel):
     audit_event_id: int
 
 
-class ClearWorkItemDispositionRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    reason: str = Field(min_length=1, max_length=500)
-
-
-class WorkItemDispositionCleared(BaseModel):
-    cleared: bool  # False: the item had no mark
-    audit_event_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
 class GithubWorkItemResponse(BaseModel):
     id: int
     scope_id: int
@@ -3632,8 +3591,6 @@ class GithubWorkItemResponse(BaseModel):
     scope_default_effort_limit_minutes: int | None = Field(default=None, exclude=True)
     plan_estimate_minutes: int | None = Field(default=None, exclude=True)
     plan_limit_minutes: int | None = Field(default=None, exclude=True)
-    approximate_effort_used_minutes: int | None = Field(default=None, exclude=True)
-    approximate_effort_left_minutes: int | None = Field(default=None, exclude=True)
     auto_merged_at: Optional[datetime] = None
     active_scope_revision: int
     active_scope_summary: Optional[str] = None
@@ -3667,6 +3624,11 @@ class GithubWorkItemResponse(BaseModel):
         if self.dispatch_generation is None and self.dispatch_nonce:
             self.dispatch_generation = public_generation(self.id, self.dispatch_nonce)
         return self
+
+
+class GithubWorkItemListResponse(BaseModel):
+    items: List[GithubWorkItemResponse] = Field(default_factory=list)
+    total: int | None = None
 
 
 class GithubWorkItemContinuationResponse(BaseModel):
@@ -3837,8 +3799,6 @@ class FactoryAuditEventRead(BaseModel):
     fact_time: datetime | None = None
     actor_kind: str
     actor_reference: str | None = None
-    # Left out when there is none.
-    actor_credential: str | None = Field(default=None, exclude_if=lambda value: value is None)
     team_preset_id: int | None = None
     team_slot_id: int | None = None
     scope_id: int | None = None

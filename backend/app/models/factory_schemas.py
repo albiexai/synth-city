@@ -5,9 +5,8 @@ from typing import Annotated, Literal
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 from app.models.api_model import ApiModel as BaseModel
 from app.models.schemas import (
-    AgentStatus, GithubWorkItemResponse, HeadReviewKind, InitialPathComparison, IssueDifficultyProvenance,
-    RequiredCIUnreadableSignal, SupervisorObservation, UnansweredRequestReason, WorkItemDisplayState,
-    wait_label_from_reason,
+    AgentStatus, HeadReviewKind, InitialPathComparison, IssueDifficultyProvenance, RequiredCIUnreadableSignal,
+    SupervisorObservation, UnansweredRequestReason, WorkItemDisplayState, wait_label_from_reason,
 )
 
 
@@ -39,8 +38,6 @@ class WorkFilters(FactoryFilters):
         default=None, exclude_if=lambda value: value is None)
     category: Literal["all", "open", "queued", "active", "review", "attention", "split", "waiting", "deferred", "finished", "unknown"] = "all"
     sort: Literal["updated", "status", "priority"] = Field(default="updated", exclude_if=lambda value: value == "updated")
-    # Only what dependency_projection.needs_attention lists. Not a category: released clients read that list.
-    dependency: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class FactoryCounts(FactoryModel):
@@ -200,9 +197,6 @@ class SafeWorkItem(FactoryModel):
     # The accepted plan estimate and the scope's plan limit. Both are left out when the item has no estimate.
     plan_estimate_minutes: int | None = Field(default=None, exclude_if=lambda value: value is None)
     plan_limit_minutes: int | None = Field(default=None, exclude_if=lambda value: value is None)
-    # The advisory ledger's minutes used and left, for an item with a limit. Both are approximate.
-    approximate_effort_used_minutes: int | None = Field(default=None, exclude_if=lambda value: value is None)
-    approximate_effort_left_minutes: int | None = Field(default=None, exclude_if=lambda value: value is None)
     plan_refusal: PlanRefusal | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
@@ -230,74 +224,6 @@ class WorkProjection(FactoryModel):
     workspace: WorkspaceAssociation | None
     actions: list[FactoryAction]
     links: LinkHints
-    dependencies: "DependencyInfo | None" = Field(default=None, exclude_if=lambda value: value is None)
-
-
-# The same words as dependency_rules.HoldReason.
-DependencyReason = Literal[
-    "links_unread", "blocker_unknown", "repository_unresolved", "blocker_cancelled", "blocker_reopened",
-    "merge_unproven", "merge_not_in_base", "blocked",
-]
-
-
-class DependencyBlocker(FactoryModel):
-    """An undone blocker. One that the reader may not see is ``hidden`` and names nothing."""
-    repository: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    number: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
-    title: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    url: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    reason: DependencyReason
-    text: str
-    hidden: bool
-
-
-class DependencyInfo(FactoryModel):
-    """What an item waits for, for one reader. Only dependency_projection.py makes it.
-
-    ``action``: it waits for nothing, but someone must act, for ``label_missing`` and ``dependency_done``.
-    """
-    state: Literal["held", "warning", "action"]
-    reason: DependencyReason | Literal["cycle", "label_missing", "dependency_done"]
-    text: str
-    blockers: list[DependencyBlocker]
-    cycle: "CycleInfo | None" = Field(default=None, exclude_if=lambda value: value is None)
-    read_at: Timestamp | None  # None: the links could not be read
-
-
-class CycleIssue(FactoryModel):
-    repository: str
-    number: PositiveId
-    url: str
-
-
-class CycleInfo(FactoryModel):
-    """Issues that wait for each other. ``hidden``: there are more, which the reader may not see."""
-    text: str
-    issues: list[CycleIssue]
-    hidden: bool
-
-
-class ListedGithubWorkItem(GithubWorkItemResponse):
-    """A row of the work item list, with what it waits for as this caller may know it."""
-    dependencies: DependencyInfo | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
-class GithubWorkItemListResponse(BaseModel):
-    items: list[ListedGithubWorkItem] = Field(default_factory=list)
-    total: int | None = None
-
-
-class DependencyProblem(FactoryModel):
-    """What someone must do about a dependency. A cycle is one entry with its issues of this repository."""
-    scope_id: PositiveId
-    repository: str
-    reason: DependencyReason | Literal["cycle", "label_missing", "dependency_done"]
-    issue_numbers: list[PositiveId]
-    work_item_id: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
-    blocker: DependencyBlocker | None = Field(default=None, exclude_if=lambda value: value is None)
-    text: str
-    action: Literal["retry", "add_label", "change_link"] | None = Field(
-        default=None, exclude_if=lambda value: value is None)
 
 
 class IntakeProjection(FactoryModel):
@@ -347,7 +273,6 @@ class ReminderAttention(FactoryModel):
     waiting_since: Timestamp | None = None
     elapsed_seconds: int | None = Field(default=None, ge=0)
     notification_budget_resets_at: Timestamp | None = None
-    retries_by_itself: bool = False  # a failed release that the factory repeats: nobody has to act
 
 
 class OverviewResponse(FactoryEnvelope):
@@ -356,27 +281,6 @@ class OverviewResponse(FactoryEnvelope):
     automation: AutomationSummary
     reminder_attention: list[ReminderAttention] = Field(default_factory=list)
     reminder_attention_complete: bool = True
-    # Retries that no reminder can report. A separate list: released clients refuse a count below the cap above.
-    release_retries: list[ReminderAttention] = Field(default_factory=list)
-
-
-class CampaignCounts(FactoryModel):
-    done: int = Field(ge=0)
-    under_way: int = Field(ge=0)
-    attention: int = Field(ge=0)
-    held_or_queued: int = Field(ge=0)
-    not_started: int = Field(ge=0)
-    total: int = Field(ge=0)
-
-
-class CampaignBacklogRepository(FactoryModel):
-    scope_id: PositiveId
-    repository: str
-    # A repository with a stored reading and a newer not_found or too_large attempt keeps its count.
-    state: Literal["read", "unread", "not_found", "too_large"]
-    missing: str | None = None
-    observed_at: Timestamp | None = None
-    stale: bool = False
 
 
 class WorkNotStartedIssue(FactoryModel):
@@ -386,7 +290,6 @@ class WorkNotStartedIssue(FactoryModel):
     labels: list[str]
     reason: Literal["scope_filtered", "design_label", "dispatch_label_missing", "waiting_for_builder", "ready"]
     lanes: list[str] = Field(default_factory=list)
-    dependencies: "DependencyInfo | None" = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkCampaign(FactoryModel):
@@ -395,13 +298,6 @@ class WorkCampaign(FactoryModel):
     in_scope: int | None
     done: int
     not_started: list[WorkNotStartedIssue] | None = Field(default=None, exclude_if=lambda value: value is None)
-    # DP-C4. As on TeamCampaignSummary; "not_recorded" is a finished campaign with nothing stored to count.
-    counts: CampaignCounts | None = Field(default=None, exclude_if=lambda value: value is None)
-    note: Literal["reading", "no_scope", "partial", "not_found", "too_large", "failed", "not_recorded"] | None = Field(
-        default=None, exclude_if=lambda value: value is None)
-    repositories: list[CampaignBacklogRepository] = Field(default_factory=list, exclude_if=lambda value: not value)
-    uncertain_closed_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
-    observed_at: Timestamp | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkListResponse(FactoryEnvelope):
@@ -412,101 +308,6 @@ class WorkListResponse(FactoryEnvelope):
     counts: FactoryCounts
     items: list[WorkProjection]
     campaign: WorkCampaign | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
-ChainStateName = Literal["delivered", "under_way", "ready", "blocked", "label_missing", "needs_attention"]
-
-
-class ChainCampaign(FactoryModel):
-    id: PositiveId
-    selector: str
-    status: str
-
-
-class ChainRepository(FactoryModel):
-    scope_id: PositiveId
-    repository: str
-
-
-class ChainPull(FactoryModel):
-    number: PositiveId
-    url: str
-    state: Literal["open", "merged"]
-
-
-class ChainStation(FactoryModel):
-    issue_number: PositiveId
-    title: str
-    url: str
-    column: int
-    lane: str
-    row: int
-    state: ChainStateName
-    states: list[ChainStateName]
-    delivery_note: Literal["closed_without_delivery"] | None = Field(default=None, exclude_if=lambda value: value is None)
-    owner: str | None
-    work_item_id: PositiveId | None
-    pull: ChainPull | None = Field(default=None, exclude_if=lambda value: value is None)
-    dependencies: DependencyInfo | None = Field(default=None, exclude_if=lambda value: value is None)
-    waits_for: list[PositiveId]
-    outside: list[str]  # ids in ``outside``
-
-
-class ChainLink(FactoryModel):
-    from_issue: PositiveId = Field(serialization_alias="from")  # the blocker
-    to_issue: PositiveId = Field(serialization_alias="to")
-    longest: bool
-
-
-class ChainOutside(FactoryModel):
-    """An undone blocker from outside the campaign. One that the reader may not see is ``hidden`` and names nothing."""
-    id: str  # "outside-1", "outside-2": the order of this response, never the issue's number
-    hidden: bool
-    repository: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    issue_number: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
-    title: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    url: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    reason: DependencyReason
-    holds: list[PositiveId]
-
-
-class ChainLongest(FactoryModel):
-    issue_numbers: list[PositiveId]
-    length: int = Field(ge=0)  # the issues on the path that are not done
-    incomplete: bool
-
-
-class ChainProblem(FactoryModel):
-    reason: Literal["cycle", "links_unread", "blocker_unknown", "blocker_cancelled"]
-    text: str
-    issue_numbers: list[PositiveId]
-    blocker: DependencyBlocker | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
-class ChainUnplaced(FactoryModel):
-    """A campaign issue without a column: it is in a cycle, or behind one."""
-    issue_number: PositiveId
-    title: str
-    url: str
-    state: ChainStateName
-    states: list[ChainStateName]
-    problem: int = Field(ge=0)  # the cycle, as an index into ``problems``
-
-
-class CampaignChainResponse(FactoryEnvelope):
-    campaign: ChainCampaign
-    repositories: list[ChainRepository]
-    scope_id: PositiveId | None  # None: choose a repository; the lists below are then empty
-    note: Literal["reading", "no_scope", "partial", "not_found", "too_large", "failed", "not_recorded"] | None
-    observed_at: Timestamp | None
-    links_read_at: Timestamp | None  # the oldest
-    lanes: list[str]
-    stations: list[ChainStation]
-    links: list[ChainLink]
-    outside: list[ChainOutside]
-    longest: ChainLongest
-    problems: list[ChainProblem]
-    unplaced: list[ChainUnplaced]
 
 
 class WorkDetailResponse(FactoryEnvelope):
@@ -572,8 +373,6 @@ class TeamSummaryAttention(FactoryModel):
     code: Literal["attempt_stopped", "recovery_decision", "human_review", "owner_stalled",
                   "observation_pause", "hold", "recovery_only", "hold_unavailable", "team_idle",
                   "unanswered_request", "unanswered_request_incomplete", "milestone_routing_conflict"]
-    # A new reason, not a new code: released clients keep their text for the code (#2776).
-    reason: Literal["plan_unacknowledged"] | None = None
     work_item_id: PositiveId | None = None
     scope_id: PositiveId | None = None
     issue_number: PositiveId | None = None
@@ -618,25 +417,6 @@ class TeamRemainingWork(FactoryModel):
 class CampaignDoneItem(FactoryModel):
     title: str
     merged_at: Timestamp | None
-
-
-class CampaignDelivery(FactoryModel):
-    issue_number: PositiveId
-    title: str
-    pull_number: PositiveId | None
-    merged_at: Timestamp | None
-
-
-class CampaignHourlyDeliveries(FactoryModel):
-    # The end of the last full hour. The counts are by hour, the oldest first.
-    until: Timestamp
-    counts: list[int] = Field(max_length=12)
-    incomplete: bool = Field(default=False, exclude_if=lambda value: not value)
-
-
-class CampaignStartDeliveries(FactoryModel):
-    count: int = Field(ge=0)
-    incomplete: bool
 
 
 class CampaignUnderWayItem(FactoryModel):
@@ -705,19 +485,6 @@ class TeamCampaignSummary(FactoryModel):
     # Every recorded finish in the current lifetime, for the "N finished campaigns" line: a new campaign never hides an
     # earlier finish, and a team with two finishes counts two (V1 review 6089398890).
     finished_campaign_count: int = Field(default=0, ge=0)
-    # DP-C3b. The five groups and their sum, for the repositories that have a stored reading.
-    counts: CampaignCounts | None = Field(default=None, exclude_if=lambda value: value is None)
-    backlog_note: Literal["reading", "no_scope", "partial", "not_found", "too_large", "failed"] | None = Field(
-        default=None, exclude_if=lambda value: value is None)
-    backlog_repositories: list[CampaignBacklogRepository] = Field(
-        default_factory=list, exclude_if=lambda value: not value)
-    # Closed issues that an unmatched delivery may belong to. They are beside the total, never in it.
-    uncertain_closed_count: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
-    # #2869. The deliveries of done_count. All three are absent when the view has no repository, never zero.
-    delivered_recent: list[CampaignDelivery] | None = Field(default=None, exclude_if=lambda value: value is None)
-    delivered_per_hour: CampaignHourlyDeliveries | None = Field(default=None, exclude_if=lambda value: value is None)
-    # Absent also without a known campaign start.
-    delivered_since_start: CampaignStartDeliveries | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TeamRequiredCIUnreadable(RequiredCIUnreadableSignal):
@@ -775,13 +542,8 @@ class AgentTeamSummaryResponse(FactoryModel):
     required_ci_unreadable: list[TeamRequiredCIUnreadable] = Field(default_factory=list)
     reminder_attention: list[ReminderAttention] = Field(default_factory=list)
     reminder_attention_complete: bool = True
-    # Retries that no reminder can report. A separate list: released clients refuse a count below the cap above.
-    release_retries: list[ReminderAttention] = Field(default_factory=list)
     human_actions: list[TeamSummaryHumanAction]
     remaining_work: TeamRemainingWork
     next_actors: list[Literal["owner", "leader", "operator", "controller", "reviewer"]]
     next_actor_coverage_complete: bool
-    # The first 64 problems, and the number of all. Absent: not read, which never means that there are none.
-    dependency_problems: list[DependencyProblem] | None = Field(default=None, exclude_if=lambda value: value is None)
-    dependency_problem_count: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     campaign: TeamCampaignSummary
