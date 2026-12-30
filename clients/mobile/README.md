@@ -32,9 +32,12 @@ If that entry is the same factory, remove another entry first.
 
 1. Check the address again.
 2. Tap **Allow control** or **Read only**.
-3. Open `https://github.com/login/device`.
-4. Enter only the code on your phone.
+3. Tap **Copy code and open GitHub**.
+4. Paste the code at `https://github.com/login/device`.
 5. Return to Synth City to finish.
+
+**Copy code** copies the code only. You can also press and hold the code to copy it.
+You can type the code on another device instead.
 
 **Allow control** lets the app type to your Supervisor, start it and stop it.
 Starting it can change which Supervisor a team has. Everything else stays read-only.
