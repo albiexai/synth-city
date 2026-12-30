@@ -19,13 +19,15 @@ from app.models.database import (
     ConversationConfirmation, ConversationImage, ConversationMessage, SupervisorSession, SupervisorWriterReservation,
 )
 from app.services import factory_audit_service as audit
-from app.services.conversation import images, retention, signals
+from app.services.conversation import channels, images, retention, signals
 from app.services.conversation.authority import resolve_link
 from app.services.conversation.channels import ChannelAdapter
 from app.services.conversation.claims import expire_unclaimed
 from app.services.conversation.confirmations import evaluate
 from app.services.conversation.header import Attached, confirmed, not_confirmed, render
-from app.services.conversation.limits import ABANDONED_SWEEP_INTERVAL, DELIVERY_CLEAN_UP, WORKER_TICK
+from app.services.conversation.limits import (
+    ABANDONED_SWEEP_INTERVAL, CONNECTED_BEFORE, DELIVERY_CLEAN_UP, WORKER_TICK,
+)
 from app.services.conversation.loader import ImageLoader
 from app.services.conversation.notices import notify
 from app.services.conversation.outbound import lock_transaction
@@ -50,6 +52,7 @@ _NOT_TOLD = {"link_removed", "user_removed"}  # The chat is gone.
 # These reasons of a delivery have their own notice. ``not_now`` has none: the next look finds out what changed.
 _WAITS = {"unsent_text", "typing", "narrow_terminal", "no_bracketed_paste", "not_now"}
 _LOADING = "images_loading"  # The owner is not told: the loader ends this wait, or the expiry does.
+_NOT_CONNECTED = "not_connected"  # A wait without a notice, too. It ends with the next connection, or the expiry.
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,13 @@ async def _judge(db: AsyncSession, message: ConversationMessage, now: datetime) 
         return _Next(message, "failed", target)
     if target.situation == "outside":
         return _Next(message, "failed", "outside")
+    if message.state == "waiting":  # A gap does not stop a delivery that has begun.
+        since = channels.connected_since(message.channel)
+        if since is None:
+            return _Next(message, "waiting", _NOT_CONNECTED)
+        # The owner can have changed it in a gap. The factory's time of receipt also holds when the clocks differ.
+        if message.created_at < since or message.sent_at < since + CONNECTED_BEFORE:
+            return _Next(message, "failed", _NOT_CONNECTED)
     if target.situation != "running":
         return _Next(message, "waiting", "ended" if target.situation == "ended" else "other_wait")
     if target.session.provider not in CHAT_HARNESSES:
@@ -169,7 +179,7 @@ class ConversationWorker:
             stop_if_cancelled()
             found = await to_the_end(self._read(_first, actor_id, self._clock()))
             if found is None or found.state == "waiting" and found.reason in (
-                    _LOADING, *found.message.notified_reasons):
+                    _LOADING, _NOT_CONNECTED, *found.message.notified_reasons):
                 return
             lost = False
             if found.state == "delivering":
@@ -228,7 +238,7 @@ class ConversationWorker:
             if found is not None and lost and found.message.id == message.id and found.state == "delivering":
                 found = _Next(found.message, "failed", "file_not_loaded")
             if (found is None or found.message.id != message.id or found.state == "delivering"
-                    or found.reason == _LOADING):
+                    or found.state == "waiting" and found.reason in (_LOADING, _NOT_CONNECTED)):
                 return True  # It changed since the first look.
             if found.state != "waiting":
                 await move(db, ConversationMessage, found.message.id, from_="waiting", to=found.state,
