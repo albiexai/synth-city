@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Literal, cast
 
-from fastapi import HTTPException, Request, Response
+from fastapi import Header, HTTPException, Request, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import HTTPConnection
@@ -20,7 +20,7 @@ from app.services.principal import Principal, resolve_principal, validate_suppli
 from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller, supervisor_header_gate
 from app.services.supervisor_ownership import is_active_team_director
 from app.services.team_targets import team_for_route
-from app.services.user_sessions import USER_SESSION_HEADER
+from app.services.user_sessions import USER_SESSION_HEADER, signin_enabled
 
 ReadAuthority = Literal["public", "user", "admin", "admin_or_team_director", "agent_or_user", "ticket"]
 
@@ -34,8 +34,7 @@ class ActorReadIdentity:
 ReadIdentity = Principal | MailAgentSession | ActorReadIdentity | Literal["emergency_key"]
 
 # Each shim read either has an existing subject check, filters its collection
-# in the handler, or names a resource whose team can be checked here. The
-# approval history is no shim read. It is here for the same team check.
+# in the handler, or names a resource whose team can be checked here.
 _SHIM_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
     "/agent-bridge/token": (("pane", "target"),),
     "/agent-mail/agent/inbox": (),
@@ -44,7 +43,6 @@ _SHIM_READ_TARGETS: dict[str, tuple[tuple[TargetKind, str], ...]] = {
     "/agent-teams/campaign-design-reviews": (),
     "/agent-teams/github-pull-summaries/{scope_id}/{pull_number}": (("scope", "scope_id"),),
     "/agent-teams/github-scopes/{scope_id}/coordination-request": (("scope", "scope_id"),),
-    "/agent-teams/github-work-items/{item_id}/approval-requests": (("work_item", "item_id"),),
     "/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace/context": (("work_item", "item_id"),),
     "/agent-teams/github-work-items/{item_id}/remaining-work-context": (("work_item", "item_id"),),
     "/agent-teams/github-work-items/{item_id}/review-binding": (("work_item", "item_id"),),
@@ -96,7 +94,6 @@ SUPERVISOR_READS: dict[tuple[str, str], tuple[tuple[TargetKind, str], ...] | Lit
         ("/factory/campaigns/{campaign_id}/snapshot", _CAMPAIGN),
         ("/factory/campaigns/{campaign_id}/health", _CAMPAIGN),
         ("/factory/campaigns/{campaign_id}/bottlenecks", _CAMPAIGN),
-        ("/factory/campaigns/{campaign_id}/chain", _CAMPAIGN),
         ("/factory/work-items", "filter"),
         ("/factory/campaigns", "filter"),
     )
@@ -124,12 +121,9 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/agent-teams/presets/{preset_id}/terminal-revisions",
         "/cc-bridge/sessions",
         "/cc-bridge/sessions/{target}/preview",
-        "/conversation/channels",
-        "/conversation/links",
         "/factory/audit-events",
         "/factory/campaigns",
         "/factory/campaigns/{campaign_id}/bottlenecks",
-        "/factory/campaigns/{campaign_id}/chain",
         "/factory/campaigns/{campaign_id}/health",
         "/factory/campaigns/{campaign_id}/snapshot",
         "/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}",
@@ -190,7 +184,6 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/config/settings/{scope}",
         "/context/active",
         "/context/{project_folder}/{session_id}",
-        "/conversation/activity",
         "/external/agent-mail/actors",
         "/external/agent-mail/actors/unowned-supervisors",
         "/factory/context-keys",
@@ -265,6 +258,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         *_SHIM_READ_TARGETS,
         "/agent-mail/authentication-status",
         "/agent-mail/messages",
+        "/agent-teams/github-work-items/{item_id}/approval-requests",
         "/external/agent-mail/actors/me",
         "/external/agent-mail/members",
         "/external/agent-mail/requests/{message_id}/status",
@@ -338,25 +332,18 @@ def is_admin_read_session(request: Request | None) -> bool:
 
 async def require_user_or_legacy_operator(
     request: Request,
-) -> Principal | ActorReadIdentity | Literal["emergency_key"]:
-    """The person or operator key that the read gate checked, or a Supervisor read that it admitted."""
+    x_synth_city_operator_token: str | None = Header(default=None),
+) -> Principal | ActorReadIdentity | Literal["emergency_key"] | None:
+    """Use the app-authenticated user for switched reads, a Supervisor read the gate admitted, or the old key check."""
+    if not signin_enabled():
+        await require_operator(x_synth_city_operator_token)
+        return None
     identity = read_identity(request)
     if isinstance(identity, Principal) or identity == "emergency_key":
         return identity
     if isinstance(identity, ActorReadIdentity) and is_supervisor_read(request):
         return identity
     raise HTTPException(401, detail="signin_required")
-
-
-async def require_agent_or_user(request: Request) -> ReadIdentity:
-    """The person, agent or operator key that the read gate checked. (#3250)
-
-    A Supervisor passes only with a read that the gate admitted from SUPERVISOR_READS.
-    """
-    identity = read_identity(request)
-    if identity is None or (isinstance(identity, ActorReadIdentity) and not is_supervisor_read(request)):
-        raise HTTPException(401, detail="signin_required")
-    return identity
 
 
 async def _authenticate_read(
@@ -509,7 +496,7 @@ async def _enforce_read_authority(request: Request, path: str) -> None:
 
 async def require_read_authority(connection: HTTPConnection) -> None:
     """Apply the sign-in read gate once to the effective app route."""
-    if not isinstance(connection, Request):
+    if not isinstance(connection, Request) or not signin_enabled():
         return
     if SESSION_HEADER not in connection.headers:
         await validate_supplied_operator_key(connection.headers.get(_OPERATOR_HEADER))
@@ -522,8 +509,9 @@ def protect_api_documentation(route: Route) -> Route:
     """Keep FastAPI's built-in docs responses behind the same read gate."""
     async def protected(request: Request) -> Response:
         await supervisor_header_gate(request)
-        await validate_supplied_operator_key(request.headers.get(_OPERATOR_HEADER))
-        await _enforce_read_authority(request, route.path_format)
+        if signin_enabled():
+            await validate_supplied_operator_key(request.headers.get(_OPERATOR_HEADER))
+            await _enforce_read_authority(request, route.path_format)
         return await route.endpoint(request)
 
     return Route(route.path, protected, methods=route.methods, name=route.name, include_in_schema=False)

@@ -3,8 +3,8 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request
-from pydantic import UUID4, BaseModel, ConfigDict, model_serializer
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from pydantic import UUID4, BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,25 +14,25 @@ from app.database import get_db
 from app.models.database import FactoryUser, UserSession
 from app.services.instance_identity import configured_factory_name, read_factory_instance_id
 from app.services.principal import Principal
-from app.services.request_locality import is_local_request
-from app.services.team_directors_service import UserPolicyError, list_directed_preset_ids, sign_out_everywhere
+from app.services.team_directors_service import list_directed_preset_ids
 from app.services.user_sessions import (
-    USER_SESSION_HEADER, SessionClient, SignInMethod, device_flow_enabled, github_signin_available,
-    resolve_mobile_session_identity, revoke_session,
+    USER_SESSION_HEADER, SessionClient, device_flow_enabled, resolve_mobile_session_identity, revoke_session,
+    signin_enabled,
 )
 
+router = APIRouter(prefix="/auth")
 Database = Annotated[AsyncSession, Depends(get_db)]
 UserPrincipal = Annotated[Principal, Depends(route_principal)]
 SessionId = Annotated[int, Path(alias="id", ge=1, le=2**63 - 1)]
 
 
-def require_github_signin() -> None:
-    if not github_signin_available():
+def require_signin_configured(response: Response) -> None:
+    if not signin_enabled():
         raise HTTPException(404, detail="signin_not_configured")
+    response.headers["Cache-Control"] = "no-store"
 
 
-router = APIRouter(prefix="/auth")
-protected = APIRouter(dependencies=[Depends(require_route_authority)])
+protected = APIRouter(dependencies=[Depends(require_signin_configured), Depends(require_route_authority)])
 
 
 class UserIdentity(BaseModel):
@@ -48,29 +48,14 @@ class UserIdentity(BaseModel):
 class AuthenticatedFactoryIdentity(UserIdentity):
     instance_id: UUID4
     factory_name: str | None
-    # #2402: signed-in clients compare their version with this one; the public /health omits it.
+    # #2402: signed-in clients compare their version with this one; the public /health omits it with sign-in on.
     controller_version: str
-    # Whether this request's own phone session may control its user's Supervisor. False for every other credential.
-    supervisor_control: bool
-    # Only for a session: left out for the emergency key.
-    sign_in_method: SignInMethod | None = None
-
-    @model_serializer(mode="wrap")
-    def _leave_out_no_method(self, handler):
-        answer = handler(self)
-        if self.sign_in_method is None:
-            del answer["sign_in_method"]
-        return answer
 
 
 class AuthStatus(BaseModel):
     signin_enabled: bool
     device_flow_enabled: bool
     instance_id: UUID4
-    github_signin_available: bool
-    remembered_sessions: bool
-    # Whether this request may redeem a one-time code: it comes from the factory's own computer.
-    local_signin_available: bool
 
 
 async def read_user_identity(
@@ -95,19 +80,14 @@ class SessionRead(BaseModel):
     expires_at: datetime
     revoked_at: datetime | None
     user_agent: str | None
-    sign_in_method: SignInMethod
-    remembered: bool
 
 
 @router.get("/status")
-async def auth_status(request: Request, db: Database) -> AuthStatus:
+async def auth_status(db: Database) -> AuthStatus:
     return AuthStatus(
-        signin_enabled=True,
+        signin_enabled=signin_enabled(),
         device_flow_enabled=device_flow_enabled(),
         instance_id=await read_factory_instance_id(db),
-        github_signin_available=github_signin_available(),
-        remembered_sessions=True,
-        local_signin_available=is_local_request(request),
     )
 
 
@@ -117,16 +97,11 @@ async def auth_me(principal: UserPrincipal, db: Database) -> AuthenticatedFactor
     if user is None:
         raise HTTPException(401, detail="user_session_invalid")
     identity = await read_user_identity(db, user, principal.credential)
-    supervisor_control = await db.scalar(
-        select(UserSession.supervisor_control).where(UserSession.id == principal.session_id)
-    )
     return AuthenticatedFactoryIdentity(
         **identity.model_dump(),
         instance_id=await read_factory_instance_id(db),
         factory_name=configured_factory_name(),
         controller_version=settings.app_version,
-        supervisor_control=bool(supervisor_control),
-        sign_in_method=principal.sign_in_method,
     )
 
 
@@ -134,26 +109,12 @@ async def auth_me(principal: UserPrincipal, db: Database) -> AuthenticatedFactor
 async def sign_out(request: Request, principal: UserPrincipal, db: Database):
     if principal.session_id is not None:
         await revoke_session(db, principal.session_id, owner_id=principal.user_id)
-    else:
-        # A supplied operator key can take precedence over the mobile credential.
-        mobile = await resolve_mobile_session_identity(db, request.headers.get(USER_SESSION_HEADER, ""))
-        if mobile is not None:
-            await revoke_session(db, mobile.session_id, owner_id=mobile.user.id)
-    # get_db commits only after the answer is sent. An ended session must be saved as ended before that (#2969).
-    await db.commit()
-
-
-class SignedOutEverywhere(BaseModel):
-    ended_sessions: int
-
-
-@protected.post("/sign-out-everywhere")
-async def sign_out_of_everything(principal: UserPrincipal, db: Database) -> SignedOutEverywhere:
-    """End every session, browser Mail credential and live terminal of the caller's own user."""
-    try:
-        return SignedOutEverywhere(ended_sessions=await sign_out_everywhere(db, principal))
-    except UserPolicyError as exc:
-        raise HTTPException(exc.status, detail=exc.detail) from exc
+        return
+    # A supplied operator key can take precedence over the mobile credential.
+    mobile = await resolve_mobile_session_identity(db, request.headers.get(USER_SESSION_HEADER, ""))
+    if mobile is not None:
+        user, session_id = mobile
+        await revoke_session(db, session_id, owner_id=user.id)
 
 
 @protected.get("/sessions", response_model=list[SessionRead])
@@ -168,7 +129,6 @@ async def list_sessions(principal: UserPrincipal, db: Database):
 async def delete_session(session_id: SessionId, principal: UserPrincipal, db: Database):
     owner_id = None if principal.role == "admin" else principal.user_id
     if await revoke_session(db, session_id, owner_id=owner_id):
-        await db.commit()
         return
     if owner_id is not None:
         raise HTTPException(403, detail="user_session_revoke_forbidden")

@@ -2,6 +2,7 @@
 import logging
 import os
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import asdict
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,13 +12,12 @@ from sqlalchemy.exc import OperationalError
 from starlette.routing import Route
 from mcp_shim.environment_warning import warn_legacy_environment
 
-from app.api.v1.auth_no_store import AuthNoStore
 from app.api.v1.mobile_session_authority import MobileSessionAuthority
 from app.api.v1.read_authority import (
     API_DOCUMENTATION_PATHS, protect_api_documentation, require_read_authority,
 )
 from app.api.v1.router import router as api_v1_router
-from app.config import RETIRED_SETTINGS, settings, slack_set_up
+from app.config import settings
 from app.database import AsyncSessionLocal, engine, init_db
 from app.services.access_revocation import revocation_sweep
 from app.services.supervisor_sessions.reconcile import reconcile_supervisor_sessions
@@ -26,16 +26,15 @@ from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_offline import warn_ignored_github_api_base
 from app.services.github_rate_limit_history import GithubRateLimitHistory
 from app.services.github_rate_limit_service import github_rate_limit_service
+from app.services.heavy_read_admission import heavy_read_admission
 from app.services.installation.runner import installation_runner_lifespan
 from app.services.memory_diagnostics import memory_diagnostics
+from app.services.operations_health_service import operations_health_service
 from app.services.campaign_finish_service import poller as campaign_finish_poller
-from app.services.campaign_reading_job import campaign_reading_job
 from app.services.campaign_snapshot_service import stop_live_snapshot_reads
-from app.services.conversation.slack.adapter import SlackChannel
-from app.services.conversation.slack.client import SlackClient
-from app.services.conversation.worker import conversation_lifespan
 from app.services.test_instance_campaign_service import test_instance_campaign_poller
 from app.services.supervisor_caller import supervisor_header_gate
+from app.services.user_sessions import missing_signin_settings, signin_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -50,21 +49,16 @@ class CallbackAccessLogFilter(logging.Filter):
         return True
 
 
-def warn_retired_settings() -> None:
-    """One line for each retired setting that is still set. The value can be anything, so it is not logged."""
-    for name in RETIRED_SETTINGS:
-        if getattr(settings, name) is not None:
-            logger.warning("%s is no longer used. Remove it from the settings.", name.upper())
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
     warn_legacy_environment()
     warn_ignored_github_api_base(settings)
-    warn_retired_settings()
     history = GithubRateLimitHistory(AsyncSessionLocal)
     async with AsyncExitStack() as cleanup:
+        missing = missing_signin_settings()
+        if missing:
+            logger.warning("GitHub sign-in is off. Missing or disabled settings: %s", ", ".join(missing))
         access_log = logging.getLogger("uvicorn.access")
         callback_filter = CallbackAccessLogFilter()
         access_log.addFilter(callback_filter)
@@ -101,11 +95,6 @@ async def lifespan(app: FastAPI):
             await test_instance_campaign_poller.start()
         else:
             await cleanup.enter_async_context(reconcile_supervisor_sessions(AsyncSessionLocal))
-            slack = SlackChannel(SlackClient(
-                settings.slack_bot_token.strip(), settings.slack_app_token.strip())) if slack_set_up(settings) else None
-            await cleanup.enter_async_context(conversation_lifespan(AsyncSessionLocal, {"slack": slack} if slack else {}))
-            if slack:
-                await cleanup.enter_async_context(slack.running(AsyncSessionLocal))
             try:
                 await github_dispatch_scheduler.start()
             except Exception:
@@ -115,8 +104,6 @@ async def lifespan(app: FastAPI):
             cleanup_orphaned_relays()
             await cleanup.enter_async_context(installation_runner_lifespan())
             await cleanup.enter_async_context(revocation_sweep())
-            # Not in a test instance: it stores its readings offline, from its seed (#2848).
-            await cleanup.enter_async_context(campaign_reading_job.poller())
         await cleanup.enter_async_context(campaign_finish_poller())
         yield
 
@@ -142,8 +129,6 @@ app.add_middleware(
     allow_headers=settings.cors_headers,
 )
 app.add_middleware(MobileSessionAuthority, api_prefix=settings.api_v1_prefix)
-# Added last, so it also sees the refusals of the other two.
-app.add_middleware(AuthNoStore, api_prefix=settings.api_v1_prefix)
 
 # Include API routers
 app.include_router(api_v1_router, prefix=settings.api_v1_prefix,
@@ -152,8 +137,15 @@ app.include_router(api_v1_router, prefix=settings.api_v1_prefix,
 
 @app.get("/health", dependencies=[Depends(supervisor_header_gate), Depends(require_read_authority)])
 async def health():
-    """Does the controller run? Everyone can read it, so it says nothing else. /api/v1/health has the rest."""
-    body: dict = {"status": "running"}
+    """Health check endpoint."""
+    if signin_enabled():
+        body = {"status": "running"}
+    else:
+        body = {"name": settings.app_name, "version": settings.app_version, "status": "running"}
+        findings = await operations_health_service.health()
+        body["read_admission"] = asdict(heavy_read_admission.health_limits(findings["reasons"]))
+        if findings["reasons"]:
+            body.update(findings)
     if settings.test_instance:
         # The E2E harness checks that this server is its own run's instance.
         body["test_instance"] = {
@@ -215,17 +207,15 @@ async def spa_not_found_exception_handler(request, exc):
     )
 
 
-async def root():
-    """Root endpoint fallback when frontend is not built. Everyone can read it, so it names no version."""
-    return {"name": settings.app_name, "message": "Frontend not found. Please build the frontend."}
-
-
-def serve_start_page(target: FastAPI, build: str) -> None:
-    if os.path.exists(build):
-        target.mount("/", FrontendFiles(directory=build, html=True), name="frontend")
-        target.add_exception_handler(404, spa_not_found_exception_handler)
-    else:
-        target.add_api_route("/", root, methods=["GET"], dependencies=[Depends(supervisor_header_gate)])
-
-
-serve_start_page(app, frontend_path)
+if os.path.exists(frontend_path):
+    app.mount("/", FrontendFiles(directory=frontend_path, html=True), name="frontend")
+    app.add_exception_handler(404, spa_not_found_exception_handler)
+else:
+    @app.get("/", dependencies=[Depends(supervisor_header_gate)])
+    async def root():
+        """Root endpoint fallback when frontend is not built."""
+        return {
+            "name": settings.app_name,
+            "version": settings.app_version,
+            "message": "Frontend not found. Please build the frontend."
+        }

@@ -3,13 +3,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from sqlalchemy import exists, select, update
+from sqlalchemy import JSON, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.database import AgentTeamPreset, GithubDeliveryPolicyEvent, GithubWorkItem, TeamGithubScope
 from app.models.schemas import DeliveryRequiredCheck, FactoryDeliveryPolicy
-from app.utils.json_columns import same_json, same_value
 
 
 def scope_policy(scope: TeamGithubScope) -> FactoryDeliveryPolicy:
@@ -41,7 +40,9 @@ def policy_context(item: GithubWorkItem) -> tuple:
 
 def policy_context_conditions(context: tuple) -> list:
     revision, policy = context
-    return [GithubWorkItem.delivery_policy_revision == revision, same_json(GithubWorkItem.delivery_policy, policy)]
+    value = (or_(GithubWorkItem.delivery_policy.is_(None), GithubWorkItem.delivery_policy == JSON.NULL)
+             if policy is None else GithubWorkItem.delivery_policy == policy)
+    return [GithubWorkItem.delivery_policy_revision == revision, value]
 
 
 async def claim_policy_context(db: AsyncSession, item: GithubWorkItem, context: tuple) -> bool:
@@ -93,7 +94,7 @@ async def adopt_attempt_policy(db: AsyncSession, item: GithubWorkItem, scope: Te
         exists(select(TeamGithubScope.id).where(
             TeamGithubScope.id == scope.id,
             TeamGithubScope.delivery_policy_revision == target_policy_revision,
-            same_value(TeamGithubScope.delivery_policy, scope.delivery_policy or {}),
+            TeamGithubScope.delivery_policy == (scope.delivery_policy or {}),
         )),
     ).values(delivery_policy=value, delivery_policy_revision=target_policy_revision)
       .execution_options(synchronize_session=False))
@@ -162,5 +163,5 @@ def policy_guidance(policy: FactoryDeliveryPolicy, revision: int | None) -> str:
     if policy.regression_proof_required:
         lines.append("For each regression, show an assertion failure on its known defective source and a pass on the candidate.")
         lines.append("Keep the baseline production code intact. Import and fixture errors are not regression proof.")
-    lines.append("The work-item plan owns effort limits and acceptance criteria. Record work and wait intervals. At the limit, ask the Leader: the Leader extends within the scope ceiling; beyond it, the Supervisor decides. The limit is advisory: reaching it stops nothing.")
+    lines.append("The work-item plan owns effort limits and acceptance criteria. Record work and wait intervals. At the limit, ask the Leader: the Leader extends within the scope ceiling; beyond it, the Supervisor decides.")
     return "\n".join(lines)
