@@ -16,6 +16,7 @@ STALE = "no server running on /fixture/tmux-supervisor.sock\n"
 DENIED = "error connecting to /fixture/tmux-supervisor.sock (Permission denied)\n"
 REFUSED = "agent-tmux: refusing an overridden Supervisor socket\n"
 EMPTY = "no current target\n"
+AUDIT = "sudo: unable to send audit message: Operation not permitted\n"  # #3575: the unit has no CAP_AUDIT_WRITE
 
 
 def fake_tmux(monkeypatch, *, list_stderr, probe=None, sessions=None):
@@ -82,6 +83,40 @@ def test_an_empty_server_needs_a_clear_second_answer(monkeypatch, sessions):
     with pytest.raises(OSError):
         PaneProbe().panes()
     assert [call[0] for call in calls] == ["list-panes", "list-sessions"]
+
+
+def test_the_audit_warning_of_sudo_does_not_hide_an_empty_server(monkeypatch):
+    calls = fake_tmux(monkeypatch, list_stderr=AUDIT + EMPTY, sessions=(0, "", AUDIT))
+    assert PaneProbe().panes() == {}
+    assert [call[0] for call in calls] == ["list-panes", "list-sessions"]
+
+
+def test_the_audit_warning_of_sudo_does_not_hide_a_stale_socket(monkeypatch):
+    calls = fake_tmux(monkeypatch, list_stderr=AUDIT + STALE)
+    assert PaneProbe().panes() == {}
+    assert [call[0] for call in calls] == ["list-panes"]
+
+
+@pytest.mark.parametrize(("list_stderr", "sessions"), [
+    (AUDIT, None),
+    (AUDIT + DENIED, None),
+    (AUDIT + "sudo: a password is required\n", None),
+    ("sudo: unable to resolve host fixture\n" + EMPTY, None),
+    ("sudo: unable to resolve host fixture\n" + STALE, None),
+    (AUDIT.replace("not permitted", "not permitted: fixture") + EMPTY, None),
+    (AUDIT + "fixture warning\n" + EMPTY, None),
+    (AUDIT + STALE + DENIED, None),
+    (AUDIT + EMPTY, (0, "$1\n", AUDIT)),
+    (AUDIT + EMPTY, (0, "", AUDIT + "fixture warning\n")),
+    (AUDIT + EMPTY, (0, "", "sudo: unable to resolve host fixture\n")),
+    (AUDIT + EMPTY, (1, "", AUDIT)),
+    (AUDIT + EMPTY, (1, "", AUDIT + STALE)),
+])
+def test_only_the_audit_warning_of_sudo_is_left_out(monkeypatch, list_stderr, sessions):
+    calls = fake_tmux(monkeypatch, list_stderr=list_stderr, probe=(0, "present\n"), sessions=sessions)
+    with pytest.raises(OSError):
+        PaneProbe().panes()
+    assert calls[-1][0] == ("list-sessions" if sessions else "--probe-socket-state")
 
 
 def test_a_real_server_that_outlives_its_last_session(private_tmux, monkeypatch):
