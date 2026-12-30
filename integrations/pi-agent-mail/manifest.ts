@@ -150,6 +150,23 @@ export const manifest = [
     }
   },
   {
+    "name": "synth_city_claim_confirmation",
+    "description": "Claim the owner's yes once, right before you act. A refusal means: do not act.\n\n    Only a managed Supervisor can call this, from its own terminal. request_reference is the reference of your\n    confirmation_request. The answer has the exact action and target: do only that, once. A yes can be claimed for 30\n    minutes. If the outcome is unknown, do not act; call again.\n    ",
+    "inputSchema": {
+      "properties": {
+        "request_reference": {
+          "title": "Request Reference",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_reference"
+      ],
+      "title": "synth_city_claim_confirmationArguments",
+      "type": "object"
+    }
+  },
+  {
     "name": "synth_city_create_handoff",
     "description": "Hand work over to another Agent Mail participant with a summary, touched files, and next\n    steps. The recipient acknowledges it to accept the handoff.",
     "inputSchema": {
@@ -322,7 +339,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_extend_effort_limit",
-    "description": "Leader only: extend a work item's effort limit, and extend again up to the scope ceiling.\n\n    The scope sets the minutes and percentage bounds for one step. The default is the smaller of 30 minutes and\n    25 percent of the original limit. The limit plus all extensions must stay within the scope ceiling\n    (max_item_effort_minutes). An extension beyond the ceiling is refused with\n    extension_exceeds_ceiling and notifies the Supervisor once per attempt, because beyond the ceiling the Supervisor\n    decides. The item's effort shows the room left as extension_cap_minutes.\n\n    The limit and its ledger are advisory elapsed working time from the system, not the owner's reported active\n    effort. The extension changes no expiry, nonce, lease or status. The owner asks for it by Mail.\n\n    expected_extension_minutes is the extension total you saw in the item's effort (0 before any extension). A call\n    whose total is no longer the recorded one is refused with effort_extension_total_changed and grants nothing, so a\n    repeated call never extends twice. evidence is the work so far that supports the extension; it is recorded with\n    the reason.\n    ",
+    "description": "Leader only: extend a work item's effort limit, and extend again up to the scope ceiling.\n\n    The scope sets the minutes and percentage bounds for one step. The default is the smaller of 30 minutes and\n    25 percent of the original limit. The limit plus all extensions must stay within the scope ceiling\n    (max_item_effort_minutes). An extension beyond the ceiling is refused with\n    extension_exceeds_ceiling and notifies the Supervisor once per attempt, because beyond the ceiling the Supervisor\n    decides. The item's effort shows the room left as extension_cap_minutes.\n\n    The limit and its ledger are advisory elapsed working time from the system, not the owner's reported active\n    effort. The extension changes no expiry, nonce, lease or status. The owner asks for it by Mail.\n    Reaching the limit stops nothing. minutes means that many more working minutes from now: time already past\n    the limit is added to the step, within the same ceiling.\n\n    expected_extension_minutes is the extension total you saw in the item's effort (0 before any extension). A call\n    whose total is no longer the recorded one is refused with effort_extension_total_changed and grants nothing, so a\n    repeated call never extends twice. evidence is the work so far that supports the extension; it is recorded with\n    the reason.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -364,7 +381,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_get_backlog_coordination",
-    "description": "Current Leader: read the assigned backlog, observations and request version.\n\n    Reconcile reviewed dependency/milestone gates and already-landed fixes even for\n    issues without a dispatch-ready label. While ON, this read returns a short-lived\n    snapshot_token for publishing a current assessment without another notification.\n    Read again immediately before reporting; keep the token private. OFF/HOLD reads\n    grant no publication challenge. This tool grants no implementation authority.\n    ",
+    "description": "Current Leader: read the assigned backlog, observations and request version.\n\n    Reconcile reviewed milestone gates and already-landed fixes even for\n    issues without a dispatch-ready label. While ON, this read returns a short-lived\n    snapshot_token for publishing a current assessment without another notification.\n    Read again immediately before reporting; keep the token private. OFF/HOLD reads\n    grant no publication challenge. This tool grants no implementation authority.\n    ",
     "inputSchema": {
       "properties": {
         "scope_id": {
@@ -398,7 +415,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_get_review_binding",
-    "description": "Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).\n\n    Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the\n    PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and\n    the optional current first-plan path comparison for the observed PR head and base.\n    Also returns the scope's review causes and recent findings with outstanding correction evidence.\n    The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,\n    and never publish it.\n    ",
+    "description": "Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).\n\n    Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the\n    PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and\n    the optional current first-plan path comparison for the observed PR head and base.\n    review_link_prefix is the start of the link that a verdict accepts. The id of your review follows it.\n    Also returns the scope's review causes and recent findings with outstanding correction evidence.\n    The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,\n    and never publish it.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -774,7 +791,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_list_work_items",
-    "description": "Leader-only: list this team's GitHub dispatch work items with their\n    work_item_id and issue_number. Defaults to escalated items (pass status=\"\"\n    for all). Use at team start to resolve which escalated dependents are now\n    unblocked (per your dependency map) so you can call synth_city_retry_work_item\n    with the correct work_item_id.\n    ",
+    "description": "Leader-only: list this team's work items, their state and what they wait for.\n\n    Defaults to escalated items (pass status=\"\" for all). ``dependencies`` says\n    what holds an item, or that a stopped item can be retried.\n    ",
     "inputSchema": {
       "properties": {
         "status": {
@@ -1220,7 +1237,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_record_head_review",
-    "description": "Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.\n\n    The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the\n    current head. The fact grants no source or readiness authority; link the source review on this PR.\n    For changes required, use a cause from the review binding. An acceptance can\n    link earlier findings via corrections with review_kind, review_id and an\n    optional repository-relative regression_test.\n    The review_kind argument records a general or security verdict for that head.\n    ",
+    "description": "Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.\n\n    The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the\n    current head. The fact grants no source or readiness authority.\n    First publish a comment-only review on the pull request at the exact head. Then record the verdict with\n    that review's link as evidence_url: https://github.com/<owner>/<repo>/pull/<number>#pullrequestreview-<id>.\n    For changes required, use a cause from the review binding. An acceptance can\n    link earlier findings via corrections with review_kind, review_id and an\n    optional repository-relative regression_test.\n    The review_kind argument records a general or security verdict for that head.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1299,7 +1316,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_record_revision_review",
-    "description": "Assigned independent reviewer records CHANGES REQUIRED (default) or ACCEPTED for this exact submitted head.\n\n    This fact grants no source, readiness or merge authority. Link the source review;\n    a separate current-Leader settlement must act on it. For changes required,\n    choose a cause from the review binding. On acceptance, corrections can name\n    earlier findings with review_kind, review_id and an optional regression_test.\n    ",
+    "description": "Assigned independent reviewer records CHANGES REQUIRED (default) or ACCEPTED for this exact submitted head.\n\n    First publish a comment-only review on the pull request at the exact head. Then record the verdict with\n    that review's link as evidence_url: https://github.com/<owner>/<repo>/pull/<number>#pullrequestreview-<id>.\n    This fact grants no source, readiness or merge authority.\n    A separate current-Leader settlement must act on it. For changes required,\n    choose a cause from the review binding. On acceptance, corrections can name\n    earlier findings with review_kind, review_id and an optional regression_test.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1448,6 +1465,90 @@ export const manifest = [
         "body"
       ],
       "title": "synth_city_replyArguments",
+      "type": "object"
+    }
+  },
+  {
+    "name": "synth_city_reply_to_owner",
+    "description": "Send a message to your owner's chat. Only a managed Supervisor can call this, from its own terminal.\n\n    progress and final answer a message of the owner: give its reference. final also marks it as answered.\n    unprompted starts a message yourself, without a reference. It goes to the chat your owner chose, at most 6 in\n    an hour and 30 in a day. confirmation_request asks the owner to confirm one action on one target; only this\n    kind has action and target. After it, send nothing else until the owner writes: any other message, also a final,\n    cancels the request.\n    idempotency_key is 8 to 64 characters of A-Z a-z 0-9 _ -. Make a new key for each new message. If the outcome is\n    unknown, repeat the call with the same key and the same arguments: it never sends twice. The same call later\n    reads the state again: queued, sent or failed.\n    files are absolute paths of up to 5 files, not links, 10 MB each and 20 MB together: images (.png .jpg .jpeg .gif\n    .webp), .pdf, and text in UTF-8 (.txt .md .csv .json .log). A PDF or text from a hidden folder, or with the name\n    of a credential file, is refused. So copy a file that you received into your checkout first. Look through a log\n    before you send it. The files arrive after the body, which is still required. Not with confirmation_request.\n    Such a call can take 90 seconds. If it ends without an answer, repeat it with the same key, body and files. The\n    files must not change until then, so copy a log that still grows and send the copy.\n    The body is plain text of at most 20,000 characters and 20 parts. Very long code fence marks can need more\n    parts, and are refused.\n    ",
+    "inputSchema": {
+      "properties": {
+        "body": {
+          "title": "Body",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "progress",
+            "final",
+            "confirmation_request",
+            "unprompted"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "idempotency_key": {
+          "title": "Idempotency Key",
+          "type": "string"
+        },
+        "reference": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reference"
+        },
+        "action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Action"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target"
+        },
+        "files": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Files"
+        }
+      },
+      "required": [
+        "body",
+        "kind",
+        "idempotency_key"
+      ],
+      "title": "synth_city_reply_to_ownerArguments",
       "type": "object"
     }
   },
@@ -1972,7 +2073,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_retry_work_item",
-    "description": "Leader-only: request re-dispatch of an ESCALATED GitHub work item whose\n    blockers are now resolved. Pass the work_item_id (from the blocker-merged\n    notification's escalated_items) and a short reason, e.g.\n    'prerequisite #816 merged'. Rejected (409) if the item is not escalated.\n    ",
+    "description": "Leader-only: request a new attempt of a stopped item after its cause is fixed.\n\n    Not for dependencies, unless the item's reason says that it can be retried.\n    Pass the work_item_id and a short reason. Rejected (409) if the item is not\n    escalated.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
