@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from app.services import unsent_prompt_service
 from app.services.supervisor_sessions.chat_screen import (
     MEASURED_VERSIONS, box_holds, read_chat_screen, sent_after_enter,
 )
@@ -209,6 +210,27 @@ def test_text_in_a_cut_screen_stays_unknown(provider):
         assert read_chat_screen(provider, shown).kind == "unknown"
     assert not box_holds(provider, cut + "\n\n", draft, line_was_empty=True)
     assert box_holds(provider, cut, draft, line_was_empty=True) is (provider == "codex-cli")
+
+
+@pytest.mark.parametrize("name", [
+    "path75-title-idle", "path230-start-idle", "path230-start-pasted", "path230-title-idle", "path230-title-pasted"])
+def test_four_status_rows_of_codex_need_the_whole_pattern(name):
+    """A long folder path. Each row must continue the coloured model, folder and title of Codex."""
+    shown = screen("codex-cli", f"status-80x24-{name}")
+    lines = shown.rstrip("\n").split("\n")
+    (top, bottom), kind = rules(lines), read_chat_screen("codex-cli", shown).kind
+    head, status = lines[:bottom + 1], lines[bottom + 1:]
+    assert len(status) == 4 and kind == ("empty_input" if name.endswith("idle") else "unsent_text")
+    others = ["  model output", "\x1b[39m  1. Yes, continue", "› 1. Yes", "", "  \x1b[38;5;1mcoloured output\x1b[39m",
+              "  \x1b[1mtab\x1b[0m to change the answer"]
+    wrong = [[*status[:row], other, *status[row + 1:]] for row in range(4) for other in others if row < 3 or other]
+    wrong += [[*status, status[-1]], [*status, "  x"], [status[0].replace("~", "folder"), *status[1:]], status[::-1]]
+    for rows in wrong:
+        assert read_chat_screen("codex-cli", "\n".join([*head, *rows])).kind == "unknown", rows
+    assert read_chat_screen("codex-cli", "\n".join([" esc to cancel", *lines[top:]])).kind == "prompt"
+    claude = lines_of("claude-code", "idle-80x24")
+    assert read_chat_screen("claude-code", "\n".join([*claude[:rules(claude)[1] + 1], *status])).kind == "unknown"
+    assert unsent_prompt_service.read_box("codex-cli", shown)[0] == "unknown"  # the Mail wake does not change
 
 
 def test_matching_label_under_a_prompt_does_not_match():

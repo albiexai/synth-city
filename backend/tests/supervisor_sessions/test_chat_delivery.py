@@ -164,13 +164,16 @@ async def test_empty_line_gets_text_then_one_enter(chat, provider):
 
 
 @pytest.mark.parametrize("provider", ["codex-cli"])
-@pytest.mark.parametrize("changed", [False, True], ids=["exact", "changed letter"])
-async def test_text_that_fills_the_line_exactly_gets_one_enter(chat, provider, changed):
-    """Codex shows no status line then (#3555)."""
-    text = TEXTS["texts"]["rows_14"]
+@pytest.mark.parametrize("case", ["exact", "changed letter", "long folder"])
+async def test_text_that_fills_the_line_exactly_or_a_long_folder_gets_one_enter(chat, provider, case):
+    """Codex shows no status line for a full line, and four status lines for a long folder (#3555)."""
+    changed, text = case == "changed letter", TEXTS["texts"]["rows_14"]
+    shown = "fill-80x24-14-after", "fill-80x24-14-pasted"
+    if case == "long folder":
+        text, shown = "a second message", ("status-80x24-path230-title-idle", "status-80x24-path230-title-pasted")
+        chat.terminal.show(shown[0])
     chat.terminal.at["reserve", 1] = lambda: text.replace("row 7 of", "row 7 oF") if changed else text
-    chat.terminal.width, chat.terminal.after_paste, chat.terminal.after_enter = (
-        "80", "fill-80x24-14-pasted", "fill-80x24-14-after")
+    chat.terminal.width, (chat.terminal.after_enter, chat.terminal.after_paste) = "80", shown
     result = await chat.deliver()
     assert chat.terminal.steps.count("Enter") == (0 if changed else 1)
     assert result == (DeliveryResult("unclear", "unknown_screen", "no_match") if changed else DELIVERED)
