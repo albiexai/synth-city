@@ -108,7 +108,7 @@ When a control is read-only, look for the reason near the control. If a role or 
 
 As a team Director, use this panel to review and change the team’s assignments. If you have **Remove yourself** on your own row, read the confirmation before removing your assignment. When you are the sole Director, add another person first.
 
-**A Supervisor keeps running when its owner is removed as a Director.** It no longer acts for that team, and its waiting chat messages are cancelled. Its owner can still type into its terminal, and the web app gives an admin no button to stop it. Ask the owner to select **Stop Supervisor** before you remove them as a Director. Removing the person from the factory also stops it.
+**A Supervisor keeps running when its owner is removed as a Director.** It no longer acts for that team, and its waiting chat messages are cancelled. Its owner can still type into its terminal, and the web app gives an admin no button to stop it. Ask the owner to open the Supervisor page and select **Stop** before you remove them as a Director. If you remove the person from the factory, the factory tries to stop their Supervisor. If it cannot verify the terminal’s identity, it marks the session as lost and reports the problem.
 
 ![Directors panel showing the current assignments and the controls for managing them](/images/users-and-team-directors/team-directors.png)
 
