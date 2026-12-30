@@ -78,7 +78,7 @@ def test_every_capture(provider, name):
         assert result.prompt == PROMPTS.get(entry["state"], entry["state"])
     if entry.get("moment") == "pasted":
         held = "unsent_text" in (want, entry["want"]) and (provider, name) not in NOT_HELD
-        assert box_holds(provider, shown, text_of(entry), line_was_empty=True) is held
+        assert box_holds(provider, shown, text_of(entry), line_was_empty=True, same_size=True) is held
 
 
 @BOTH
@@ -179,7 +179,9 @@ FULL = {f"fill-{size}-{count}-pasted": count for size, count in (
 def test_full_codex_line_needs_the_whole_text_down_to_the_last_row(name):
     """A text that fills the line exactly hides the status lines, and no arrow is there. The screen looks cut."""
     shown, text = screen("codex-cli", name), TEXTS["texts"][f"rows_{FULL[name]}"]
-    assert box_holds("codex-cli", shown, text, line_was_empty=True) and not box_holds("codex-cli", shown, text)
+    assert box_holds("codex-cli", shown, text, line_was_empty=True, same_size=True)
+    assert not box_holds("codex-cli", shown, text, line_was_empty=True)
+    assert not box_holds("codex-cli", shown, text, same_size=True)
     lines = shown.removesuffix("\n").split("\n")
     top, bottom = rules(lines)
     assert bottom == len(lines) - 1  # the lower rule is the last row of the terminal
@@ -196,20 +198,26 @@ def test_full_codex_line_needs_the_whole_text_down_to_the_last_row(name):
         "shell mode": shown.replace("›", "!"),
     }
     for case, other in refused.items():
-        assert other != shown and not box_holds("codex-cli", other, text, line_was_empty=True), case
+        assert other != shown and not box_holds("codex-cli", other, text, line_was_empty=True, same_size=True), case
+    # One row of text less or more, whole and exact, at the same height of the terminal: a cut screen.
+    less = [*lines[:bottom - 1], lines[bottom]], text.rsplit("\n", 1)[0]
+    more = [*lines[:bottom], "  one more row", lines[bottom]], text + "\none more row"
+    for rows, words in (less, more):
+        held = {height: box_holds("codex-cli", "\n".join(([""] * 9 + rows)[-height:]), words, line_was_empty=True,
+                                  same_size=True) for height in range(len(lines) - 2, len(lines) + 3)}
+        assert not held[len(lines)] and any(held.values()), held  # in a terminal of its own height it is full
     for other in (text + " and more", text[:-1], text[text.index("\n") + 1:], "x" * 1001):
-        assert not box_holds("codex-cli", shown, other, line_was_empty=True), other
+        assert not box_holds("codex-cli", shown, other, line_was_empty=True, same_size=True), other
 
 
 @BOTH
 def test_text_in_a_cut_screen_stays_unknown(provider):
-    """Only Codex hides its status lines. An empty row below shows that the screen is not complete."""
+    """A terminal that got smaller cuts the status lines. The box does not have the height of a full line."""
     lines, draft = lines_of(provider, "unsent_multiline-80x24"), "draft one\ndraft two\ndraft three"
     cut = "\n".join(lines[:rules(lines)[1] + 1])
     for shown in (cut, cut + "\n\n"):
         assert read_chat_screen(provider, shown).kind == "unknown"
-    assert not box_holds(provider, cut + "\n\n", draft, line_was_empty=True)
-    assert box_holds(provider, cut, draft, line_was_empty=True) is (provider == "codex-cli")
+        assert not box_holds(provider, shown, draft, line_was_empty=True, same_size=True)
 
 
 @pytest.mark.parametrize("name", [

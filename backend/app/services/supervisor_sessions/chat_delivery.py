@@ -38,7 +38,7 @@ SENT_SECONDS = 2
 READ_PAUSE_SECONDS = 0.05
 # Codex holds a new prompt back for one second after a paste. A later Enter can answer that prompt.
 ENTER_WITHIN_SECONDS = {"codex-cli": 0.8}
-_STATE = "#{pane_in_mode} #{pane_width} #{bracket_paste_flag} #{version}"
+_STATE = "#{pane_in_mode} #{pane_width} #{pane_height} #{bracket_paste_flag} #{version}"
 _pause = asyncio.sleep
 
 
@@ -68,6 +68,7 @@ def stopped(progress: DeliveryProgress, reason: str, detail: str | None = None) 
 class _Look:
     mode: str
     width: str
+    height: str
     bracketed: bool
     version: str
     screen: str = field(repr=False)
@@ -100,6 +101,7 @@ class ChatDelivery:
     _taking: asyncio.Task | None = field(default=None, init=False)
     _pasting: asyncio.Task | None = field(default=None, init=False)
     _paste_tmux: _PasteTmux | None = field(default=None, init=False)
+    _size: tuple[str, str] | None = field(default=None, init=False)  # at the empty line; None after another size
 
     async def run(self) -> DeliveryResult:
         try:
@@ -196,8 +198,10 @@ class ChatDelivery:
             progress.reserved = False
             return self._stop("not_now")
         text = clean_chat_text(text)
-        if blocked := self._blocked(await self._look()):
+        empty = await self._look()
+        if blocked := self._blocked(empty):
             return self._stop(*blocked)
+        self._size = empty.width, empty.height
         if reason := await refused():
             return self._stop(reason)
         progress.paste_started = True
@@ -238,7 +242,8 @@ class ChatDelivery:
             if after is None:
                 return self._left(await self._look(), "no_proof")
             if after.mode == "0" and sent_after_enter(
-                    self.provider, before.screen, after.screen, text, line_was_empty=True):
+                    self.provider, before.screen, after.screen, text, line_was_empty=True,
+                    same_size=self._size is not None):
                 return DeliveryResult("delivered", "sent")
             await _pause(READ_PAUSE_SECONDS)
 
@@ -257,8 +262,8 @@ class ChatDelivery:
         output = await self.pane.command(f"display-message -p -t {target} '{_STATE}' ; capture-pane -p -e -t {target}")
         state, _, screen = output.decode("utf-8", "replace").partition("\n")
         # Before tmux 3.7 the sign of bracketed paste is empty.
-        mode, width, sign, version = (state.split(" ", 3) + [""] * 4)[:4]
-        return _Look(mode, width, sign == "1", version, screen)
+        mode, width, height, sign, version = (state.split(" ", 4) + [""] * 5)[:5]
+        return _Look(mode, width, height, sign == "1", version, screen)
 
     def _blocked(self, look: _Look) -> tuple[str, str | None] | None:
         """Why nothing may be typed now. None only for a proven empty line that takes a block."""
@@ -274,7 +279,14 @@ class ChatDelivery:
         return None if look.bracketed else ("no_bracketed_paste", f"tmux {look.version}")
 
     def _holds(self, look: _Look, text: str) -> bool:
-        return look.mode == "0" and box_holds(self.provider, look.screen, text, line_was_empty=True)
+        """For each look from the paste to the Enter. A full line of Codex counts only while none has another size.
+        Two things are not seen: a resize that is undone between two looks, and one before the look at the empty
+        line when Codex has not drawn again yet. The whole text and the height of a full line are needed then too.
+        """
+        if (look.width, look.height) != self._size:
+            self._size = None
+        return look.mode == "0" and box_holds(
+            self.provider, look.screen, text, line_was_empty=True, same_size=self._size is not None)
 
     def _left(self, look: _Look, why: str) -> DeliveryResult:
         """After the paste. The owner must know when the text is still in the input line."""

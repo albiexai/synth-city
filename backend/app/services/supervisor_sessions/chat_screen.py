@@ -247,16 +247,16 @@ def read_chat_screen(provider: str, screen: str) -> ChatScreen:
     return _read(provider, screen, chat=True)[0]
 
 
-def box_holds(provider: str, screen: str, text: str, *, line_was_empty: bool = False) -> bool:
+def box_holds(provider: str, screen: str, text: str, *, line_was_empty: bool = False, same_size: bool = False) -> bool:
     """True when the screen has an active input line, no prompt anywhere, and shows exactly this text or
     exactly this harness's label for it.
 
     A label shows only a count, and a tall text in Codex shows only its end. Both match only with
-    ``line_was_empty``: the caller read ``empty_input`` directly before it pasted this text. So does a text
-    that fills the line of Codex exactly.
+    ``line_was_empty``: the caller read ``empty_input`` directly before it pasted this text. A text
+    that fills the line of Codex exactly also needs ``same_size``: no look since then had another terminal size.
     """
     text = text.replace("\xa0", " ")
-    shown, box = _read(provider, screen, text if line_was_empty else None, chat=True)
+    shown, box = _read(provider, screen, text if line_was_empty and same_size else None, chat=True)
     if shown.kind != "unsent_text" or shown.prompt or box is None or not text.strip():
         return False
     rows = [_plain(row) for row in box.rows]
@@ -269,13 +269,15 @@ def box_holds(provider: str, screen: str, text: str, *, line_was_empty: bool = F
     return _is_tall(provider, box) and _shows_end([_plain(box.rows[0][:-1]).rstrip(), *rows[1:]], text, box.width)
 
 
-def sent_after_enter(provider: str, before: str, after: str, text: str, *, line_was_empty: bool = False) -> bool:
+def sent_after_enter(
+    provider: str, before: str, after: str, text: str, *, line_was_empty: bool = False, same_size: bool = False,
+) -> bool:
     """True only when the line held this text before the Enter and is a proven empty line after it.
 
     An unchanged screen is False. Claude Code can show the old line for 65 ms, so read again. After a False
     never press Enter again: it can answer a prompt.
     """
-    return box_holds(provider, before, text, line_was_empty=line_was_empty) and (
+    return box_holds(provider, before, text, line_was_empty=line_was_empty, same_size=same_size) and (
         read_chat_screen(provider, after).kind == "empty_input"
     )
 
@@ -299,12 +301,16 @@ def _is_tall(provider: str, box: _Box) -> bool:
 def _is_full(provider: str, screen: str, box: _Box, pasted: str | None) -> bool:
     """A text that fills the line of Codex exactly hides the status lines, and nothing scrolls, so no arrow is there.
 
-    A cut screen looks the same. The proof is the whole text, and the lower rule in the last row of the terminal.
+    A terminal that just got smaller can look the same until Codex draws again. The proof is the whole text, the lower
+    rule in the last row, and the height that Codex gives a full line: two thirds of the terminal, rounded down, with
+    both rules. Measured at 14 heights from 15 to 60 rows, such as 24 -> 14 rows of text, 30 -> 18, 40 -> 24, 60 -> 38.
     """
     if provider != "codex-cli" or pasted is None:
         return False
     last = len(screen.removesuffix("\n").split("\n"))  # with the empty rows at the end, which ``_rows`` drops
-    return len(box.above) + len(box.rows) + 2 == last and _shows([_plain(row) for row in box.rows], pasted, box.width)
+    height = len(box.rows) + 2
+    return len(box.above) + height == last and height == last * 2 // 3 and _shows(
+        [_plain(row) for row in box.rows], pasted, box.width)
 
 
 def _shows_end(rows: list[str], text: str, width: int) -> bool:

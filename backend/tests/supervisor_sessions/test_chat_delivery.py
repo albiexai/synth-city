@@ -34,7 +34,7 @@ class Terminal:
     def __init__(self, provider):
         self.provider = provider
         self.pane = FakePane(pane_id="%7", pane_pid=4242)
-        self.width = "120"
+        self.width, self.height = "120", "40"
         self.steps, self.calls, self.at = [], [], {("reserve", 1): lambda: HELLO}
         self.after_paste, self.after_enter = "idle-one_line-header-pasted", "idle-one_line-header-after"
         self.show("idle-120x40")
@@ -69,7 +69,8 @@ class Terminal:
             return 0, expand(shlex.split(args[6])[-1], self.pane).encode()
         if name == "read":
             assert command[6:] == ["capture-pane", "-p", "-e", "-t", "%7"]
-            state = expand(command[4].replace("#{pane_width}", self.width), self.pane)
+            sized = command[4].replace("#{pane_width}", self.width).replace("#{pane_height}", self.height)
+            state = expand(sized, self.pane)
             return 0, f"{state}\n{self.screen}".encode()
         if name in ("paste", "Enter"):
             self.show(self.after_paste if name == "paste" else self.after_enter)
@@ -177,6 +178,22 @@ async def test_text_that_fills_the_line_exactly_or_a_long_folder_gets_one_enter(
     result = await chat.deliver()
     assert chat.terminal.steps.count("Enter") == (0 if changed else 1)
     assert result == (DeliveryResult("unclear", "unknown_screen", "no_match") if changed else DELIVERED)
+
+
+@pytest.mark.parametrize("provider", ["codex-cli"])
+@pytest.mark.parametrize("read", [3, 4, 5], ids=["first look", "second look", "last look"])
+@pytest.mark.parametrize("size", [{"height": "22"}, {"width": "81"}], ids=["height", "width"])
+@pytest.mark.parametrize("back", [False, True], ids=["stays", "comes back"])
+async def test_full_line_gets_no_enter_after_a_resize(chat, provider, read, size, back):
+    """A smaller terminal cuts the status lines of Codex. Then a line that is not full looks full."""
+    terminal = chat.terminal
+    before = {key: getattr(terminal, key) for key in size}
+    terminal.after_paste, terminal.at["reserve", 1] = "fill-80x24-14-pasted", lambda: TEXTS["texts"]["rows_14"]
+    terminal.at["read", read] = lambda: vars(terminal).update(size)
+    if back:
+        terminal.at["read", read + 1] = lambda: vars(terminal).update(before)
+    assert await chat.deliver() == DeliveryResult("unclear", "unknown_screen", "no_match")
+    assert "Enter" not in terminal.steps and terminal.steps.count("read") >= read
 
 
 @pytest.mark.parametrize(("provider", "name"), PROMPTS)
