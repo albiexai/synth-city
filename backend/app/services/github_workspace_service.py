@@ -23,7 +23,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.services.agent_bridge.discovery import discover_agent_sessions
-from app.services.agent_config_client import AgentConfigError, restore_dispatch_group_access_via_helper
+from app.services.agent_config_client import (
+    AgentConfigError, prepare_dispatch_git_trust_via_helper, restore_dispatch_group_access_via_helper,
+)
 from app.services.agent_mail_install_service import synth_city_base_url
 from app.services.github_app_auth_service import (
     GithubAppAuthError,
@@ -582,6 +584,20 @@ class GithubWorkspaceService:
             raise mismatch
         await self._configure_supervisor_identity(checkout, actor_id, actor_display_name)
         return checkout
+
+    async def prepare_supervisor_git_trust(self, scope: TeamGithubScope, checkout: pathlib.Path) -> None:
+        """#3571: a separate agent user may use git in this one folder, which belongs to the controller's user.
+
+        Nothing here is fatal: without the trust, the check `git.safe_directory` names the command to run.
+        """
+        try:
+            if _dedicated_agent_helper_applies(str(checkout)):
+                info = os.lstat(checkout)
+                await asyncio.to_thread(
+                    prepare_dispatch_git_trust_via_helper, str(checkout), str(pathlib.Path(scope.repo_path).resolve()),
+                    (info.st_dev, info.st_ino))
+        except (OSError, ValueError) as exc:
+            logger.warning("Git trust for a Supervisor's folder was not prepared: %s", type(exc).__qualname__)
 
     async def resolve_attempt_base_ref(
         self,

@@ -286,6 +286,48 @@ def _restore_payload(destination: Path, repo: Path, *, inode_offset: int = 0) ->
 
 
 @pytest.mark.invariant
+@pytest.mark.parametrize("case", [
+    "valid", "outside-work-root", "linked-folder", "linked-parent", "different-repo", "main-checkout", "changed-inode",
+    "supervisors/x7", "supervisors/07", "supervisors/7/8", "others/7"])
+def test_git_trust_accepts_a_supervisors_own_worktree_and_nothing_like_it(helper, case):
+    """#3571: `supervisors/<number>` beside the checkout passes the same checks as a dispatch folder."""
+    run, workspace, home, _ = helper
+    root = home.parent / "outside" if case == "outside-work-root" else workspace.parent
+    root.mkdir(exist_ok=True)
+    name = case if "/" in case else "real/7" if case == "linked-parent" else "supervisors/7"
+    repo, folder, _ = _private_dispatch_worktree(root, name)
+    identity = folder.stat()
+    if case == "linked-folder":
+        folder = root / "supervisors" / "8"
+        folder.symlink_to("7", target_is_directory=True)
+    elif case == "linked-parent":
+        (root / "supervisors").symlink_to("real", target_is_directory=True)
+        folder = root / "supervisors" / "7"
+    elif case == "main-checkout":
+        folder, identity = repo, repo.stat()
+    elif case == "different-repo":
+        repo = root / "other"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    config = home / ".gitconfig"
+    original = "[user]\n\tname = existing value\n"
+    config.write_text(original, encoding="utf-8")
+    request = {"operation": "dispatch_git_trust", "folder": str(folder), "repo": str(repo),
+               "device": identity.st_dev, "inode": identity.st_ino + int(case == "changed-inode")}
+    refused = (1, {"ok": False, "error": "agent_config_refused"})
+
+    if case != "valid":
+        assert run(payload=json.dumps(request).encode()) == refused
+        assert config.read_text(encoding="utf-8") == original
+        return
+    assert run(payload=json.dumps(request).encode()) == (0, {"ok": True, "changed": True})
+    assert run(payload=json.dumps(request).encode()) == (0, {"ok": True, "changed": False})
+    assert config.read_text(encoding="utf-8") == f"{original}[safe]\n\tdirectory = {folder}\n"
+    # The other operation changes files. It stays with the dispatch folders.
+    assert run(payload=_restore_payload(folder, repo)) == refused
+    assert stat.S_IMODE((folder / "node_modules").stat().st_mode) == 0o700
+
+
+@pytest.mark.invariant
 def test_restore_group_access_opens_only_this_users_files_and_folders_to_the_shared_group(helper):
     run, workspace, _, _ = helper
     repo, destination, outside = _private_dispatch_worktree(workspace.parent)
