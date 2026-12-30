@@ -108,6 +108,8 @@ When a control is read-only, look for the reason near the control. If a role or 
 
 As a team Director, use this panel to review and change the team’s assignments. If you have **Remove yourself** on your own row, read the confirmation before removing your assignment. When you are the sole Director, add another person first.
 
+**A Supervisor keeps running when its owner is removed as a Director.** It no longer acts for that team, and its waiting chat messages are cancelled. Its owner can still type into its terminal, and the web app gives an admin no button to stop it. Ask the owner to select **Stop Supervisor** before you remove them as a Director. Removing the person from the factory also stops it.
+
 ![Directors panel showing the current assignments and the controls for managing them](/images/users-and-team-directors/team-directors.png)
 
 To start a campaign, open **Retrospectives**, select your team under **Team to start**, and choose **Start a campaign**. Enter the GitHub label or milestone and the start time, then type `START` and submit. A signed-in Director uses their session for this action. An admin who lacks the team assignment can follow **Add yourself as a Director** and return to start the campaign.
