@@ -192,7 +192,8 @@ def _named_prompt(provider: str, lines: list[str]) -> str:
     return "menu"
 
 
-def _read(provider: str, screen: str) -> tuple[ChatScreen, _Box | None]:
+def _read(provider: str, screen: str, pasted: str | None = None) -> tuple[ChatScreen, _Box | None]:
+    """``pasted``: the whole text that was just pasted into a proven empty line. Only this can prove a full line."""
     unknown = ChatScreen("unknown"), None
     if provider not in CHAT_HARNESSES or len(screen) > MAX_SCREEN_CHARS:
         return unknown
@@ -210,7 +211,7 @@ def _read(provider: str, screen: str) -> tuple[ChatScreen, _Box | None]:
     shell_mode = _plain(rows[len(box.above) + 1]).startswith("!")
     if not shell_mode and _only_dimmed(box.rows):
         return (ChatScreen("empty_input", box=""), box) if box.status_lines else unknown
-    if not box.status_lines and not _is_tall(provider, box):
+    if not box.status_lines and not _is_tall(provider, box) and not _is_full(provider, screen, box, pasted):
         return unknown  # the screen is cut
     menu = provider == "codex-cli" and bool(box.above) and _CODEX_MENU.match(box.above[-1])
     # In shell mode Enter runs the text as a command, so the line never holds a message.
@@ -227,12 +228,13 @@ def box_holds(provider: str, screen: str, text: str, *, line_was_empty: bool = F
     exactly this harness's label for it.
 
     A label shows only a count, and a tall text in Codex shows only its end. Both match only with
-    ``line_was_empty``: the caller read ``empty_input`` directly before it pasted this text.
+    ``line_was_empty``: the caller read ``empty_input`` directly before it pasted this text. So does a text
+    that fills the line of Codex exactly.
     """
-    shown, box = _read(provider, screen)
+    text = text.replace("\xa0", " ")
+    shown, box = _read(provider, screen, text if line_was_empty else None)
     if shown.kind != "unsent_text" or shown.prompt or box is None or not text.strip():
         return False
-    text = text.replace("\xa0", " ")
     rows = [_plain(row) for row in box.rows]
     if _shows(rows, text, box.width):
         return True
@@ -268,6 +270,17 @@ def _is_tall(provider: str, box: _Box) -> bool:
     """Codex scrolls a tall text in the line. A dimmed arrow then ends the first visible row."""
     first = box.rows[0]
     return provider == "codex-cli" and len(first) > 1 and first[-1].char == "↑" and first[-1].dim
+
+
+def _is_full(provider: str, screen: str, box: _Box, pasted: str | None) -> bool:
+    """A text that fills the line of Codex exactly hides the status lines, and nothing scrolls, so no arrow is there.
+
+    A cut screen looks the same. The proof is the whole text, and the lower rule in the last row of the terminal.
+    """
+    if provider != "codex-cli" or pasted is None:
+        return False
+    last = len(screen.removesuffix("\n").split("\n"))  # with the empty rows at the end, which ``_rows`` drops
+    return len(box.above) + len(box.rows) + 2 == last and _shows([_plain(row) for row in box.rows], pasted, box.width)
 
 
 def _shows_end(rows: list[str], text: str, width: int) -> bool:

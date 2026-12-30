@@ -15,7 +15,7 @@ from sqlalchemy import event
 from app.models.database import SupervisorSession, SupervisorWriterReservation as Reservation
 from app.services.supervisor_sessions import chat_delivery, pane_hub, writer
 from app.services.supervisor_sessions.chat_delivery import DeliveryProgress, DeliveryResult
-from tests.supervisor_sessions.test_chat_screen import BOTH, CAPTURES, HELLO, in_width, screen
+from tests.supervisor_sessions.test_chat_screen import BOTH, CAPTURES, HELLO, TEXTS, in_width, screen
 from tests.supervisor_sessions.test_pane_hub import layout as layout
 from tests.supervisor_sessions.test_pane_tmux import FakePane, allows_write, expand
 from tests.supervisor_sessions.test_writer_reservation import env as env, rows, take
@@ -161,6 +161,19 @@ async def test_empty_line_gets_text_then_one_enter(chat, provider):
     assert chat.terminal.steps == [
         "read", "reserve", "read", "recheck", "paste", "read", "read", "recheck", "read", "Enter", "read"]
     assert await rows(chat.env) == {"chat-1": (False, "done")}
+
+
+@pytest.mark.parametrize("provider", ["codex-cli"])
+@pytest.mark.parametrize("changed", [False, True], ids=["exact", "changed letter"])
+async def test_text_that_fills_the_line_exactly_gets_one_enter(chat, provider, changed):
+    """Codex shows no status line then (#3555)."""
+    text = TEXTS["texts"]["rows_14"]
+    chat.terminal.at["reserve", 1] = lambda: text.replace("row 7 of", "row 7 oF") if changed else text
+    chat.terminal.width, chat.terminal.after_paste, chat.terminal.after_enter = (
+        "80", "fill-80x24-14-pasted", "fill-80x24-14-after")
+    result = await chat.deliver()
+    assert chat.terminal.steps.count("Enter") == (0 if changed else 1)
+    assert result == (DeliveryResult("unclear", "unknown_screen", "no_match") if changed else DELIVERED)
 
 
 @pytest.mark.parametrize(("provider", "name"), PROMPTS)
