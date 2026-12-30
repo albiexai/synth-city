@@ -3,6 +3,7 @@ tmux, harness login or agent home is read."""
 import asyncio
 import base64
 import json
+import os
 import subprocess
 from collections import Counter
 from contextlib import asynccontextmanager
@@ -18,7 +19,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
 from app.models.base import Base
-from app.models.database import AgentTeamPreset, AgentTeamSlot, TeamGithubScope
+from app.models.database import AgentTeamPreset, AgentTeamSlot, SupervisorSession, TeamGithubScope
 from app.services.github_client import GithubClient
 from app.services.installation import engine
 from app.services.installation.checks import git_github, harnesses, multi_user, scopes
@@ -572,6 +573,30 @@ async def test_safe_directory_honours_resets_and_unreadable_config(database, tmp
     [row] = await git_github._safe_directory(context(database, tmp_path))
 
     assert (row.subject, row.state) == (str(tmp_path), state)
+
+
+@pytest.mark.asyncio
+async def test_safe_directory_covers_the_supervisors_that_run(database, tmp_path, monkeypatch):
+    """#3571: the controller's user owns these folders, and a Supervisor works there as the agents' user."""
+    folders = {state: str(tmp_path / "supervisors" / state) for state in ("trusted", "refused", "ended")}
+    monkeypatch.setattr(git_github.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid() + 1, pw_dir="/agent"))
+    monkeypatch.setattr(git_github, "_protected_values",
+                        lambda home: [folders["trusted"]] if home == Path("/agent") else [])
+    monkeypatch.setattr(git_github, "_owner", lambda path: os.getuid())
+    scope_id = await team(database, repo_path=folders["trusted"])
+    async with database() as session:
+        session.add_all([SupervisorSession(
+            actor_id=number, owner_user_id=1, preset_id=1, scope_id=scope_id, provider="codex-cli", state="running",
+            checkout_path=path, ended_at=NOW.replace(tzinfo=None) if state == "ended" else None,
+        ) for number, (state, path) in enumerate(folders.items(), 1)])
+        session.add(SupervisorSession(actor_id=9, owner_user_id=1, preset_id=1, scope_id=scope_id, provider="codex-cli"))
+        await session.commit()
+
+    refused, trusted = await git_github._safe_directory(context(database, tmp_path, "dedicated"))
+
+    assert (trusted.subject, trusted.state) == (folders["trusted"], "pass")
+    assert (refused.subject, refused.state) == (folders["refused"], "fail")
+    assert refused.fix.text == f"sudo -u agent -H git config --global --add safe.directory {folders['refused']}"
 
 
 @pytest.mark.asyncio

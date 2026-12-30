@@ -5,7 +5,9 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from inspect import getsource, getsourcefile
 import json
+import os
 from pathlib import Path
+import pwd
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -496,6 +498,76 @@ async def test_failed_launch_step_is_logged_and_named(
     assert f"step={logged_step} exception={exception} code={logged_code} " in message
     assert f"failure_code={failure_code}" in message
     assert _FAKE_SECRET not in caplog.text and _FAKE_PATH not in caplog.text and record.exc_info is None
+
+
+def _separate_users(env, monkeypatch, git_answer='{"ok": true, "changed": true}'):
+    """#3571: agents with their own user. The real helper client runs, and only the helper program is a fake."""
+    folder = env.path / "supervisors" / "1"
+    folder.mkdir(parents=True)
+    env.checkout.return_value = folder
+    policy = AgentConfigSettings(agent_config_agent_user="fixture-agent", agent_config_work_root=str(env.path))
+    requests = []
+
+    def run(argv, **kwargs):
+        requests.append(json.loads(kwargs["input"]))
+        if requests[-1]["operation"] == "folder_trust":
+            return subprocess.CompletedProcess(argv, 0, '{"ok": true, "changed": true}', "")
+        if git_answer == "timeout":
+            raise subprocess.TimeoutExpired(argv, 6)
+        return subprocess.CompletedProcess(argv, int('"ok": false' in git_answer), git_answer, "")
+
+    def read_policy(_settings):
+        if git_answer == "unreadable policy" and requests:
+            raise ValueError(f"Invalid policy at {_FAKE_PATH}")
+        return policy
+
+    monkeypatch.setattr(settings, "harness_agent_user", "fixture-agent")
+    monkeypatch.setattr(settings, "team_workspace_trust_helper_enabled", True)
+    monkeypatch.setattr(type(settings), "agent_config", property(read_policy))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.geteuid() + 1))
+    monkeypatch.setattr(agent_config_client.subprocess, "run", run)
+    monkeypatch.setattr(service, "uses_agent_config", agent_config_client.uses_agent_config)
+    info = folder.stat()
+    return requests, {"operation": "dispatch_git_trust", "folder": str(folder), "repo": str(env.path),
+                      "device": info.st_dev, "inode": info.st_ino}
+
+
+@pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+@pytest.mark.asyncio
+async def test_each_start_with_separate_users_asks_for_git_trust_of_the_one_folder(env, monkeypatch, provider):
+    requests, git_trust = _separate_users(env, monkeypatch)
+    row = await _launch(env, payload=env.payload.model_copy(update={"provider": provider}))
+    expected = [{"operation": "folder_trust", "provider": provider, "folder": git_trust["folder"]}, git_trust]
+    assert (row.state, requests) == ("running", expected)
+
+    async with env.sessions() as db:
+        ended = await db.get(SupervisorSession, row.id)
+        ended.state, ended.ended_at = "failed", datetime.utcnow()
+        await db.commit()
+        again = await service.restart(db, env.principal, row.id, service.SupervisorRestart(mode="plain"),
+                                      probe=NO_PANES, spawner=env.spawner)
+    assert (again.state, requests) == ("running", expected * 2)
+
+
+@pytest.mark.parametrize("answer", ['{"ok": false, "error": "agent_config_refused"}', "timeout", "unreadable policy"])
+@pytest.mark.asyncio
+async def test_a_supervisor_starts_without_git_trust(env, monkeypatch, caplog, answer):
+    """An older installed helper refuses the folder. The installation check then names the command."""
+    _separate_users(env, monkeypatch, answer)
+    with caplog.at_level("WARNING"):
+        assert (await _launch(env)).state == "running"
+    [record] = [record for record in caplog.records if "Git trust" in record.getMessage()]
+    assert record.exc_info is None and str(env.path) not in caplog.text and _FAKE_PATH not in caplog.text
+
+
+@pytest.mark.parametrize("setting, value", [("harness_agent_user", None), ("team_workspace_trust_helper_enabled", False)],
+                         ids=["quick start", "helper off"])
+@pytest.mark.asyncio
+async def test_no_git_trust_is_asked_for_without_separate_users_or_the_helper(env, monkeypatch, setting, value):
+    requests, _ = _separate_users(env, monkeypatch)
+    monkeypatch.setattr(settings, setting, value)
+    assert (await _launch(env)).state == "running"
+    assert "dispatch_git_trust" not in [request["operation"] for request in requests]
 
 
 _AUTHORITY_CHANGES = (
