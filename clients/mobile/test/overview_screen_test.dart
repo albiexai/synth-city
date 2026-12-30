@@ -15,6 +15,7 @@ import 'overflow_actions.dart';
 import 'factory_fixture.dart' show ok, quietAttention;
 import 'recent_history_fixture.dart';
 import 'overview_campaign_fixture.dart';
+import 'version_line.dart';
 
 class _Transport implements FactoryTransport {
   final replies = Queue<FutureOr<FactoryResponse> Function()>();
@@ -105,7 +106,7 @@ void main() {
   setUp(mockRecentControllerHistory);
   testWidgets('401 requires sign-in, not permission or network recovery', (t) async {
     final transport = _Transport()
-      ..health = FactoryResponse(200, '{"version":"4.4.0"}'.codeUnits)
+      ..health = FactoryResponse(200, '{"version":"$tooOldVersion"}'.codeUnits)
       ..replies.add(() => FactoryResponse(401, '{"detail":{"code":"signin_required"}}'.codeUnits));
     await open(t, transport);
     expect(find.text('Sign-in required'), findsOneWidget);
@@ -116,7 +117,7 @@ void main() {
 
   testWidgets('403 replaces old counts, names the reason and stops polling', (t) async {
     final transport = _Transport()
-      ..health = FactoryResponse(200, '{"version":"4.7.0"}'.codeUnits)
+      ..health = FactoryResponse(200, '{"version":"$tooNewVersion"}'.codeUnits)
       ..replies.addAll([
         () => counts(5),
         () => FactoryResponse(403, '{"detail":{"code":"admin_required"}}'.codeUnits),

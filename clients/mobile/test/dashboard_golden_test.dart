@@ -12,6 +12,7 @@ import 'overflow_actions.dart';
 import 'overview_campaign_fixture.dart';
 import 'recent_history_fixture.dart';
 import 'retrospective_fixture.dart';
+import 'version_line.dart';
 
 const _historyScreens = ['finished_campaign', 'retrospective', 'not_recorded'];
 
@@ -38,9 +39,9 @@ final class _Seed implements FactoryTransport {
     if (uri.path == '/health') {
       return ok({
         'version': switch (screen) {
-          'controller_old' => '4.4.3',
-          'controller_new' => '4.7.0',
-          _ => '4.5.0',
+          'controller_old' => tooOldVersion,
+          'controller_new' => tooNewVersion,
+          _ => supportedVersion,
         },
       });
     }
@@ -382,7 +383,7 @@ void main() {
             await tap(find.byTooltip('More options'));
             await tap(find.text('About'));
             expect(find.text('Read-only by default'), findsOneWidget);
-            expect(find.text('Controller version 4.5.0'), findsOneWidget);
+            expect(find.text('Controller version $supportedVersion'), findsOneWidget);
           } else if (screen == 'controller_old' || screen == 'controller_new') {
             expect(find.text('Overview unavailable'), findsNothing);
             expect(
