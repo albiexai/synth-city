@@ -14,7 +14,7 @@ A Supervisor can also write first, for example when it needs a decision. These m
 
 ## When your message is delivered
 
-Your message is delivered at once when the Supervisor shows an empty input line and no prompt. A busy Supervisor reads it when it can.
+Your message is delivered at once when the Supervisor shows an empty input line and no prompt. A busy Supervisor reads it when it can. Codex also reads new messages during its work, so it can answer a short question before an earlier, longer one.
 
 Otherwise the message waits, and after a few seconds you get a notice that says why. It waits for at most 20 minutes from the time you sent it. A stopped Supervisor is not started from chat: start it in the web app, the Android app or the terminal client.
 
@@ -141,7 +141,7 @@ A link connects one chat to one Supervisor. It does not expire, and **signing ou
 - When the team's repository is inside a hidden folder (a name that starts with a dot), the Supervisor can send images, but no PDF or text files. Keep the repository in a folder that is not hidden.
 - A yes is refused after a lost connection or a restart of the controller since the request. Answer the next request.
 - A message that you send in the first 10 seconds after a connection to Slack begins is not delivered, because the clocks of Slack and the factory can differ. You get the notice that the factory was not connected.
-- Slack can lose an event without a sign. If you get no answer and no notice, look at the terminal before you send the message again.
+- Slack can lose an event without a sign. If you get no answer and no notice, look at the terminal before you send the message again. This can also happen to a message that you sent while the factory was off for a longer time.
 - A forwarded message that Slack does not mark looks typed.
 - If you remove a chat in the last moment of a delivery, that message still arrives.
 - A prompt that appears right after the last screen check could receive the text.
