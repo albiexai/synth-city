@@ -3,11 +3,11 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 import logging
-import re
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import GithubWorkItem, TeamGithubScope
+from app.services.factory_audit_service import commit_sha
 from app.services.github_accepted_delivery_service import DeliveryPolicy, _merge_flow
 from app.services.github_client import GithubClient
 from app.services.operations_health_service import operations_health_service
@@ -31,8 +31,7 @@ async def recovery_merge(
         # GitHub has confirmed the irreversible action. Its request budget must
         # not cancel local settlement, and parent evidence gets its own bound.
         merge_budget.reschedule(None)
-        sha = result.get("sha")
-        merge_sha = sha if isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}", sha) else None
+        merge_sha = commit_sha(result.get("sha"))
         parent_check = "unavailable"
         remaining = min(5.0, deadline - loop.time())
         if merge_sha is not None and remaining > 0:

@@ -29,6 +29,12 @@ class _Representation:
     expires_at: float
 
 
+@dataclass(frozen=True, slots=True)
+class _Value:
+    value: Any
+    expires_at: float
+
+
 def _not_modified(condition: str, etag: str) -> bool:
     condition = condition.strip()
     if condition == "*":
@@ -49,13 +55,13 @@ def _not_modified(condition: str, etag: str) -> bool:
 
 class SharedReadCache:
     def __init__(self) -> None:
-        self._entries: OrderedDict[Hashable, _Representation] = OrderedDict()
-        self._flights: dict[Hashable, asyncio.Future[_Representation | None]] = {}
+        self._entries: OrderedDict[Hashable, _Representation | _Value] = OrderedDict()
+        self._flights: dict[Hashable, asyncio.Future[_Representation | _Value | None]] = {}
 
     async def _read(
-        self, key: Hashable, load: Callable[[], Awaitable[Any]], model: type[BaseModel] | None,
+        self, key: Hashable, load: Callable[[], Awaitable[Any]], entry_of: Callable[[Any, float], Any],
         retain: Callable[[Any], bool] | None,
-    ) -> _Representation:
+    ) -> Any:
         while True:
             entry = self._entries.get(key)
             if entry is not None:
@@ -77,9 +83,7 @@ class SharedReadCache:
         expires_at = monotonic() + READ_TTL_SECONDS
         try:
             value = await load()
-            body = (model.model_validate(value).model_dump_json(by_alias=True).encode() if model else
-                    JSONResponse(jsonable_encoder(value)).body)
-            entry = _Representation(body, f'"{hashlib.sha256(body).hexdigest()}"', expires_at)
+            entry = entry_of(value, expires_at)
             if expires_at > monotonic() and (retain is None or retain(value)):
                 self._entries[key] = entry
                 if len(self._entries) > _ENTRY_LIMIT:
@@ -97,22 +101,42 @@ class SharedReadCache:
         finally:
             del self._flights[key]
 
+    async def _admitted(self, database, visibility, remote_address, load):
+        limits = await heavy_read_admission.admit(database, visibility, remote_address)
+
+        async def admitted_load():
+            with heavy_read_admission.producer(limits):
+                return await load()
+
+        return admitted_load
+
+    async def value(
+        self, *, database: Hashable, visibility: Hashable, query: Hashable,
+        load: Callable[[], Awaitable[Any]], remote_address: str,
+    ) -> Any:
+        """One loaded value that all readers share, with the lifetime, single flight and admission of ``response``.
+
+        ``visibility`` counts only for admission. The value is not projected for any reader, so it must not leave the
+        caller as it is: not in a response, an ETag or a log.
+        """
+        load = await self._admitted(database, visibility, remote_address, load)
+        # "value" cannot be the visibility of a ``response``, which is a tuple.
+        return (await self._read((database, "value", query), load, _Value, None)).value
+
     async def response(
         self, *, database: Hashable, visibility: Hashable, query: Hashable, condition: str,
         load: Callable[[], Awaitable[Any]], model: type[BaseModel] | None = None,
         retain: Callable[[Any], bool] | None = None, cache_control: str = "private, no-cache",
         remote_address: str | None = None,
     ) -> Response:
-        loader = load
+        def representation(value, expires_at):
+            body = (model.model_validate(value).model_dump_json(by_alias=True).encode() if model else
+                    JSONResponse(jsonable_encoder(value)).body)
+            return _Representation(body, f'"{hashlib.sha256(body).hexdigest()}"', expires_at)
+
         if remote_address is not None:
-            limits = await heavy_read_admission.admit(database, visibility, remote_address)
-
-            async def admitted_load():
-                with heavy_read_admission.producer(limits):
-                    return await load()
-
-            loader = admitted_load
-        entry = await self._read((database, visibility, query), loader, model, retain)
+            load = await self._admitted(database, visibility, remote_address, load)
+        entry = await self._read((database, visibility, query), load, representation, retain)
         headers = {"ETag": entry.etag, "Cache-Control": cache_control, "Vary": _VARY}
         if _not_modified(condition, entry.etag):
             return Response(status_code=304, headers=headers)

@@ -16,7 +16,7 @@ from app.models.schemas import GithubWorkItemResponse, InitialPathComparison, Wo
 from app.services.github_approval_service import continuation_reasons
 from app.services.github_dispatch_difficulty import project_issue_difficulty
 from app.services.github_dispatch_service import HANDOFF_QUEUE_TTL, github_dispatch_service
-from app.services.github_effort_limit_service import effort_limit_service
+from app.services.github_effort_limit_service import approximate_minutes, effort_limit_service
 from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.github_work_item_disposition_service import load_deferred_displays, load_display_states
 from app.services.github_workspace_readiness import work_item_workspace_wait_reason
@@ -142,6 +142,8 @@ def _work_item_response(
         plan_limit_minutes=(
             effort_limit_service.plan_estimate_limit(scope) if item.effort_estimate_minutes is not None else None
         ),
+        **dict(zip(("approximate_effort_used_minutes", "approximate_effort_left_minutes"),
+                   approximate_minutes(item) or ())),
         auto_merged_at=item.auto_merged_at,
         active_scope_revision=item.active_scope_revision,
         active_scope_summary=(

@@ -28,9 +28,11 @@ from app.utils.path_utils import get_claude_projects_dir, get_project_display_na
 # Model context window limits (input tokens). Keys are normalized
 # substrings — `_normalize_model` strips dated suffixes before lookup.
 MODEL_CONTEXT_LIMITS: dict[str, int] = {
-    # Claude 5.x
+    # Claude 5.x: a key also covers its later versions, by the longest match
+    "claude-opus-5": 1_000_000,
     "claude-sonnet-5": 1_000_000,
-    "claude-fable-5": 200_000,
+    "claude-haiku-5-5": 1_000_000,
+    "claude-fable-5": 1_000_000,
     # Claude 4.7 — 1M window
     "claude-opus-4-7": 1_000_000,
     # Claude 4.6

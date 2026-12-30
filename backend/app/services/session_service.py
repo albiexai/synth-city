@@ -4,8 +4,11 @@ Session parsing logic adapted from claude-code-transcripts by Simon Willison
 https://github.com/simonw/claude-code-transcripts
 Licensed under Apache 2.0
 """
+import errno
 import json
 import hashlib
+import os
+import stat
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Dict, Any
@@ -20,7 +23,39 @@ from app.models.schemas import (
     SessionStatsResponse, SessionListResponse, SessionProjectListResponse,
     SessionDetailResponse
 )
+from app.services.supervisor_sessions.private_folders import is_private_folder, supervisor_project_folders
 from app.utils.path_utils import get_claude_projects_dir, get_project_display_name
+
+
+def _is_one_name(name: str) -> bool:
+    return name not in ("", ".", "..") and "/" not in name
+
+
+def _own_child(parent: Path, name: str) -> Optional[Path]:
+    """``parent / name``, or ``None`` when it is missing, a symbolic link, or not one path component.
+
+    ``parent`` is a real path. So the result is a real path in it, whatever the request put into ``name``.
+    """
+    if not _is_one_name(name):
+        return None
+    try:
+        return None if stat.S_ISLNK((parent / name).lstat().st_mode) else parent / name
+    except (OSError, ValueError):
+        return None
+
+
+def _open_transcript(path: str, flags: int) -> int:
+    """An opener for ``open``. A link that took the place of the transcript or of its folder counts as missing."""
+    try:
+        folder = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            return os.open(os.path.basename(path), flags | os.O_NOFOLLOW, dir_fd=folder)
+        finally:
+            os.close(folder)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise FileNotFoundError(errno.ENOENT, "Session not found") from None
+        raise
 
 
 class SessionService:
@@ -32,6 +67,38 @@ class SessionService:
     def __init__(self, db: Optional[AsyncSession] = None):
         self.db = db
         self.projects_dir = get_claude_projects_dir()
+        self._private: Optional[frozenset[str]] = None  # read once for each request
+
+    # === What may be shown ===
+
+    async def _visible_folder(self, name: str) -> Optional[Path]:
+        """The one check before each list, scan, cache access and direct read of a project folder.
+
+        ``None`` for a folder that is missing, not directly in the projects folder, a link, or a Supervisor's.
+        Without a database nobody can tell whose folder it is, so none is visible.
+        """
+        folder = _own_child(self.projects_dir.resolve(), name) if self.db else None
+        if folder is None or not folder.is_dir():
+            return None
+        # Read after the folder was found: a Supervisor's launch is committed before its folder exists.
+        if self._private is None:
+            self._private = await supervisor_project_folders(self.db)
+        return None if is_private_folder(folder.name, self._private) else folder
+
+    async def _visible_folders(self) -> List[Path]:
+        names = [entry.name for entry in self.projects_dir.iterdir()]
+        return [folder for name in names if (folder := await self._visible_folder(name))]
+
+    async def _visible_transcript(self, project_folder: str, session_id: str) -> Optional[Path]:
+        """The check directly before a transcript is read or its summary is used."""
+        folder = await self._visible_folder(project_folder) if _is_one_name(session_id) else None
+        return _own_child(folder, f"{session_id}.jsonl") if folder else None
+
+    @staticmethod
+    def _transcripts(folder: Path) -> List[Path]:
+        """The transcripts of a visible folder. Those of subagents are in folders below it and are left out."""
+        return [path for entry in folder.glob("*.jsonl")
+                if _is_one_name(entry.name.removesuffix(".jsonl")) and (path := _own_child(folder, entry.name))]
 
     # === Cache Management ===
 
@@ -45,12 +112,14 @@ class SessionService:
 
     async def get_cached_summary(self, session_id: str, project_folder: str) -> Optional[SessionSummary]:
         """Get session summary from cache if valid."""
-        if not self.db:
+        filepath = await self._visible_transcript(project_folder, session_id)
+        if filepath is None:
             return None
 
         result = await self.db.execute(
             select(SessionCache).where(
                 SessionCache.session_id == session_id,
+                SessionCache.project_folder == project_folder,
             )
         )
         cache_entry = result.scalar_one_or_none()
@@ -64,10 +133,6 @@ class SessionService:
             return None
 
         # Check if file changed
-        filepath = self.projects_dir / project_folder / f"{session_id}.jsonl"
-        if not filepath.exists():
-            return None
-
         file_hash = await self.get_file_hash(filepath)
         if file_hash != cache_entry.file_hash:
             return None
@@ -85,7 +150,7 @@ class SessionService:
 
     async def save_to_cache(self, summary: SessionSummary, filepath: Path):
         """Save session summary to cache."""
-        if not self.db:
+        if await self._visible_transcript(summary.project_folder, summary.id) is None:
             return
 
         file_hash = await self.get_file_hash(filepath)
@@ -143,7 +208,7 @@ class SessionService:
     async def parse_jsonl_file(self, filepath: Path) -> List[Dict[str, Any]]:
         """Parse JSONL file into list of entry objects."""
         entries = []
-        async with aiofiles.open(filepath, 'r', encoding='utf-8') as f:
+        async with aiofiles.open(filepath, 'r', encoding='utf-8', opener=_open_transcript) as f:
             async for line in f:
                 line = line.strip()
                 if not line:
@@ -167,7 +232,7 @@ class SessionService:
         total_messages = 0
         total_tool_calls = 0
 
-        async with aiofiles.open(filepath, 'r', encoding='utf-8') as f:
+        async with aiofiles.open(filepath, 'r', encoding='utf-8', opener=_open_transcript) as f:
             async for line in f:
                 line = line.strip()
                 if not line:
@@ -279,11 +344,8 @@ class SessionService:
         if not self.projects_dir.exists():
             return SessionProjectListResponse(projects=[], total_sessions=0)
 
-        for project_folder in self.projects_dir.iterdir():
-            if not project_folder.is_dir():
-                continue
-
-            jsonl_files = list(project_folder.glob("*.jsonl"))
+        for project_folder in await self._visible_folders():
+            jsonl_files = self._transcripts(project_folder)
             if not jsonl_files:
                 continue
 
@@ -333,26 +395,22 @@ class SessionService:
             return SessionListResponse(sessions=[], total=0)
 
         # Determine which project folders to scan
-        if project_folder:
-            folders = [self.projects_dir / project_folder]
+        if project_folder is not None:
+            folder = await self._visible_folder(project_folder)
+            folders = [folder] if folder else []
         else:
-            folders = [f for f in self.projects_dir.iterdir() if f.is_dir()]
+            folders = await self._visible_folders()
 
         # Phase 1: collect lightweight file metadata without parsing content.
-        # Skip subagent directories — they're internal and shouldn't appear as
-        # top-level sessions.
         file_entries: List[Dict[str, Any]] = []
         for folder in folders:
-            if not folder.exists():
-                continue
-            for jsonl_file in folder.glob("*.jsonl"):
-                stat = jsonl_file.stat()
+            for jsonl_file in self._transcripts(folder):
+                info = jsonl_file.stat()
                 file_entries.append({
-                    "path": jsonl_file,
                     "folder": folder.name,
                     "session_id": jsonl_file.stem,
-                    "mtime": stat.st_mtime,
-                    "size": stat.st_size,
+                    "mtime": info.st_mtime,
+                    "size": info.st_size,
                 })
 
         total = len(file_entries)
@@ -377,8 +435,15 @@ class SessionService:
                 sessions.append(cached)
                 continue
 
-            jsonl_file = entry["path"]
-            summary = await self._scan_summary(session_id, folder_name, jsonl_file, entry["mtime"], entry["size"])
+            # Not cached, or no longer visible. Only a new check can tell, and the open refuses a link after it.
+            jsonl_file = await self._visible_transcript(folder_name, session_id)
+            try:
+                if jsonl_file is None:
+                    raise FileNotFoundError
+                summary = await self._scan_summary(session_id, folder_name, jsonl_file, entry["mtime"], entry["size"])
+            except FileNotFoundError:
+                total -= 1
+                continue
 
             sessions.append(summary)
             await self.save_to_cache(summary, jsonl_file)
@@ -392,9 +457,9 @@ class SessionService:
         page: int = 1,
     ) -> SessionDetailResponse:
         """Get full session detail with pagination."""
-        filepath = self.projects_dir / project_folder / f"{session_id}.jsonl"
+        filepath = await self._visible_transcript(project_folder, session_id)
 
-        if not filepath.exists():
+        if filepath is None:
             raise FileNotFoundError(f"Session not found: {session_id}")
 
         entries = await self.parse_jsonl_file(filepath)
@@ -454,11 +519,10 @@ class SessionService:
         total_sessions = 0
         present: set[tuple[str, str]] = set()  # (folder, session id) under this request's home
         if self.projects_dir.exists():
-            for folder in self.projects_dir.iterdir():
-                if folder.is_dir():
-                    files = list(folder.glob("*.jsonl"))
-                    total_sessions += len(files)
-                    present.update((folder.name, file.stem) for file in files)
+            for folder in await self._visible_folders():
+                files = self._transcripts(folder)
+                total_sessions += len(files)
+                present.update((folder.name, file.stem) for file in files)
 
         # Query cache DB for stats (avoids parsing files)
         sessions_today = 0
@@ -476,20 +540,25 @@ class SessionService:
             for entry in result.scalars().all():
                 if (entry.project_folder, entry.session_id) not in present:
                     continue
-                path = self.projects_dir / entry.project_folder / f"{entry.session_id}.jsonl"
+                path = await self._visible_transcript(entry.project_folder, entry.session_id)
                 try:
+                    if path is None:
+                        raise FileNotFoundError
                     if await self.get_file_hash(path) != entry.file_hash:
-                        stat = path.stat()
+                        info = path.stat()
                         summary = await self._scan_summary(entry.session_id, entry.project_folder, path,
-                                                           stat.st_mtime, stat.st_size)
+                                                           info.st_mtime, info.st_size)
                         await self.save_to_cache(summary, path)
                         # Count what was just scanned from the scoped file. The row is shared by every home, so
                         # another request may replace it any moment after the save: it is never read back here.
                         counted.append((datetime.fromisoformat(summary.modified_at), summary.total_messages,
                                         summary.project_name or summary.project_folder))
                         continue
+                except FileNotFoundError:
+                    total_sessions -= 1  # it went away, or became a link, since it was listed
+                    continue
                 except OSError:
-                    continue  # the file went away since it was listed
+                    continue
                 counted.append((entry.modified_at, entry.total_messages, entry.project_name or entry.project_folder))
 
             for modified, messages, name in counted:
