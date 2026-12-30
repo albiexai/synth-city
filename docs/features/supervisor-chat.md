@@ -8,7 +8,7 @@ Chat needs [required sign-in](/guide/users-and-team-directors), a Supervisor tha
 
 The factory stores your message first. Then it types the message into the Supervisor's terminal, with a header that says who sent it and when. The Supervisor answers with a tool of the factory. It does not read your chat, and the factory does not copy the answer from the screen.
 
-A chat message gives the Supervisor no authority that it does not already have. What it may do without asking depends on its [permission mode](/guide/supervisor-guide#permission-limits). In **Ask in the terminal**, it can ask there before each answer to you. Then your message has the eyes, but no answer comes until you answer in the terminal.
+A chat message gives the Supervisor no authority that it does not already have. What it may do without asking depends on its [permission mode](/guide/supervisor-guide#permission-limits). In **Ask in the terminal**, it can ask there before each answer to you. You may see 👀 on your delivered message while the Supervisor waits for permission to reply. Open its terminal to answer the prompt.
 
 A Supervisor can also write first, for example when it needs a decision. These messages go to the chat that shows `Messages it starts go here`, at most 6 an hour and 30 a day. After a restart it can write first, also when you have not written.
 
