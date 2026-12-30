@@ -191,10 +191,9 @@ def test_dedicated_and_unreadable_layouts_never_leave_the_wrapper(install, monke
 
 @pytest.mark.parametrize("args", [
     ["-S", "/fixture", "list-panes"], ["-S/fixture", "list-panes"], ["-vS", "/fixture", "list-panes"],
-    ["-L", "other", "list-panes"], ["-Lother", "--probe-socket-state"], ["kill-server"], ["kill-ser"],
-    ["list-panes", ";", "kill-server"], ["list-panes;", "kill-serv"],
+    ["-L", "other", "list-panes"], ["-Lother", "--probe-socket-state"],
 ])
-def test_another_socket_and_kill_server_are_refused(install, program, args):
+def test_another_socket_is_refused(install, program, args):
     found = install()
     program(PLAIN)
     refused = ask(found, *args)
@@ -202,6 +201,30 @@ def test_another_socket_and_kill_server_are_refused(install, program, args):
     # The same letters behind a command belong to the command.
     allowed = ask(found, "capture-pane", "-p", "-S", "-5")
     assert allowed.stdout == f"ran -f /dev/null -S {found.layout.supervisor_tmux_socket} capture-pane -p -S -5\n"
+
+
+@pytest.mark.parametrize("command", ["kill-ser", "kill-serv", "kill-serve", "kill-server"])
+@pytest.mark.parametrize("prefix", [(), ("list-panes", ";"), ("list-panes", "\\;"), ("list-panes;",)])
+def test_kill_server_is_refused(install, program, command, prefix):
+    found = install()
+    program(PLAIN)
+
+    refused = ask(found, *prefix, command)
+
+    assert (refused.returncode, refused.stdout) == (1, "")
+    assert "refusing kill-server" in refused.stderr
+
+
+@pytest.mark.parametrize("command", ["kill-ses", "kill-sess", "kill-sessi", "kill-sessio", "kill-session"])
+def test_kill_session_is_allowed(install, program, command):
+    found = install()
+    program(PLAIN)
+    args = ("list-panes", ";", command, "-t", "fixture")
+
+    allowed = ask(found, *args)
+
+    assert allowed.returncode == 0
+    assert allowed.stdout == f"ran -f /dev/null -S {found.layout.supervisor_tmux_socket} {' '.join(args)}\n"
 
 
 @pytest.mark.parametrize("damage", ["open folder", "linked folder", "linked socket", "socket is a file", "long path"])

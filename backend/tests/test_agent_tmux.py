@@ -108,13 +108,15 @@ def test_non_team_or_caller_socket_commands_keep_their_output(monkeypatch, capsy
 
 
 @pytest.mark.invariant
-def test_kill_server_against_live_socket_is_refused(monkeypatch):
+@pytest.mark.parametrize("command", ["kill-ser", "kill-serv", "kill-serve", "kill-server"])
+def test_kill_server_against_live_socket_is_refused(monkeypatch, command):
     argv_cases = [
-        ["kill-server"],
-        ["-f", "/dev/null", "kill-server"],
-        ["-S", LIVE_SOCKET, "kill-server"],
-        ["new-session", "-d", ";", "kill-server"],
-        ["list-sessions", "\\;", "kill-server"],
+        [command],
+        ["-f", "/dev/null", command],
+        ["-S", LIVE_SOCKET, command],
+        ["new-session", "-d", ";", command],
+        ["list-sessions", "\\;", command],
+        ["list-sessions;", command],
     ]
     for argv in argv_cases:
         with monkeypatch.context() as patch:
@@ -124,17 +126,27 @@ def test_kill_server_against_live_socket_is_refused(monkeypatch):
 
 
 @pytest.mark.invariant
-def test_kill_server_on_caller_socket_is_allowed(monkeypatch):
+@pytest.mark.parametrize("command", ["kill-ser", "kill-serv", "kill-serve", "kill-server"])
+def test_kill_server_on_caller_socket_is_allowed(monkeypatch, command):
     argv_cases = [
-        ["-L", "private-name", "kill-server"],
-        ["-S", "/tmp/private.sock", "kill-server"],
-        ["-Lprivate-name", "kill-server"],
+        ["-L", "private-name", command],
+        ["-S", "/tmp/private.sock", command],
+        ["-Lprivate-name", command],
     ]
     for argv in argv_cases:
         with monkeypatch.context() as patch:
             _module, calls, code = _run(patch, argv)
             assert code == 0
             assert calls == [("/usr/bin/tmux", ["tmux", *argv], CALLER_ENV)]
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("command", ["kill-ses", "kill-sess", "kill-sessi", "kill-sessio", "kill-session"])
+def test_kill_session_against_live_socket_is_allowed(monkeypatch, command):
+    argv = ["list-sessions", ";", command, "-t", "fixture"]
+    _module, calls, code = _run(monkeypatch, argv)
+    assert code == 0
+    assert calls == [("/usr/bin/tmux", ["tmux", "-S", LIVE_SOCKET, *argv], {"SANITIZED": "yes"})]
 
 
 @pytest.mark.invariant
