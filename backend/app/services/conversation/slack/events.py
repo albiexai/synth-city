@@ -5,6 +5,7 @@ socket has checked the workspace and the app of each event. Intake checks the ch
 """
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -152,7 +153,10 @@ def read(payload: dict) -> tuple[InboundEvent, Change | None] | None:
         images=files), None
 
 
-async def store(sessions: async_sessionmaker[AsyncSession], payload: dict, *, clock: Callable[[], datetime]) -> None:
+async def store(
+    sessions: async_sessionmaker[AsyncSession], payload: dict, *, clock: Callable[[], datetime],
+    sent_again: bool = False,
+) -> None:
     """Store the event and commit. When it raises, nothing is stored, and Slack must send it again."""
     found = read(payload)
     if found is None:
@@ -164,6 +168,6 @@ async def store(sessions: async_sessionmaker[AsyncSession], payload: dict, *, cl
             if change:
                 await intake.changed(db, event, change=change, now=clock())
             else:
-                await intake.receive(db, event, now=clock())
+                await intake.receive(db, replace(event, sent_again=sent_again), now=clock())
 
     await to_the_end(write())

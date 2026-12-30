@@ -34,6 +34,8 @@ _TEXTS = {
     "no_team": "This chat's Supervisor no longer serves a team. Link this chat again on the Supervisor page.",
     "team_lost": "Your Supervisor lost a team, so your waiting message was cancelled.",
     "outside": "Your Supervisor runs outside the factory, so chat cannot reach it.",
+    "not_connected": (
+        "The factory was not connected. Your message was not carried out. Send it again if you still need it."),
     "expired": (
         f"Your message was not delivered in {_minutes(limits.MESSAGE_EXPIRY)} minutes. "
         "Send it again if you still need it."),

@@ -13,6 +13,7 @@ IMAGE_LOADS_AT_ONCE = 3  # for the whole factory
 IMAGE_LOAD_LIMIT = timedelta(seconds=60)  # one try, with the time for the disk
 IMAGE_LOOK_INTERVAL = timedelta(seconds=15)  # for a wake that was lost
 CLOCK_AHEAD_ACCEPTED = timedelta(minutes=2)  # beyond it, the received time is used
+CONNECTED_BEFORE = timedelta(seconds=10)  # The connection is this much older than a message, or it is not delivered.
 
 # Delivery to the terminal
 KEYSTROKE_PAUSE = timedelta(seconds=60)
