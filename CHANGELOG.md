@@ -11,19 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 You can now talk to your Supervisor from Slack, and control it from your phone. GitHub's "blocked by" links decide when an issue may start. Every person signs in, and the first sign-in needs no GitHub account and no key: the factory's own computer shows a link.
 
-**Read [Upgrading to v4.7](docs/guide/upgrades-and-backups.md#upgrading-to-v4-7) before you upgrade.** This release changes what a factory needs.
+**Read [Upgrading to v4.7](https://github.com/albiexai/synth-city/blob/v4.7.0/docs/guide/upgrades-and-backups.md#upgrading-to-v47) before you upgrade.** This release changes what a factory needs. In short:
+
+1. Finish the work, then stop and back up the factory, as the [upgrade procedure](https://github.com/albiexai/synth-city/blob/v4.7.0/docs/guide/upgrades-and-backups.md#the-upgrade-procedure) says.
+2. Install v4.7, but do not start it. Run `bash scripts/synth-city upgrade-check` and `bash scripts/synth-city dependencies before-upgrade` on the stopped database. Go on only when `upgrade-check` ends with code 0.
+3. Start v4.7 and sign in. Start each Supervisor fresh, so that it knows the chat rules.
 
 ### Security: update if you use `--host`
 
-- **Vite.** Earlier versions of the development server let anyone who could reach it over the network run code on your computer. This concerns `./scripts/dev.sh --host`. After the update, run `./scripts/install.sh` again and restart. ([#3388](https://github.com/albiexai/synth-city/issues/3388))
+- **Vite.** Earlier versions of the development server let anyone who could reach it over the network run code on your computer. This concerns `./scripts/dev.sh --host`. The upgrade procedure installs the corrected version. ([#3388](https://github.com/albiexai/synth-city/issues/3388))
 - **certifi.** The backend no longer trusts a compromised root certificate. ([#3388](https://github.com/albiexai/synth-city/issues/3388))
 
 ### Breaking changes
 
-- **Sign-in is always required.** A request without a credential gets `401 signin_required`. `SIGNIN_REQUIRED` and `MAIL_CAPABILITY_TOKENS_REQUIRED` do nothing any more; you can remove both lines. ([#2666](https://github.com/albiexai/synth-city/issues/2666), [#2670](https://github.com/albiexai/synth-city/issues/2670), [#2671](https://github.com/albiexai/synth-city/issues/2671))
+- **Sign-in is always required.** A protected request without a credential gets `401 signin_required`. The short health answer and the sign-in pages stay public. `SIGNIN_REQUIRED` and `MAIL_CAPABILITY_TOKENS_REQUIRED` do nothing any more; you can remove both lines. ([#2666](https://github.com/albiexai/synth-city/issues/2666), [#2670](https://github.com/albiexai/synth-city/issues/2670), [#2671](https://github.com/albiexai/synth-city/issues/2671))
 - **The emergency key (`OPERATOR_TOKEN`) is optional.** ([#2670](https://github.com/albiexai/synth-city/issues/2670))
 - **Agent Mail is for agents that a team launched,** and an agent always needs its Mail token. An outside tool gets its own token on **Agent Mail → External actors**. ([#2668](https://github.com/albiexai/synth-city/issues/2668), [#2671](https://github.com/albiexai/synth-city/issues/2671))
-- **"Blocked by" links hold work.** An issue starts only when its blockers are done. Before the upgrade, `synth-city dependencies before-upgrade` shows what will be held. ([#3174](https://github.com/albiexai/synth-city/issues/3174))
+- **"Blocked by" links hold work.** An issue starts only when its blockers are done. The check before the upgrade shows what will be held. ([#3174](https://github.com/albiexai/synth-city/issues/3174))
 - **A team without area labels now gets work.** When no builder has an area label or an expertise text, any builder can take an issue with the ready label. Verifiers, coordinators and the Leader do not. ([#3503](https://github.com/albiexai/synth-city/issues/3503))
 - **A new Supervisor works without asking by default.** To keep the questions in the terminal, set `SUPERVISOR_PERMISSION_MODES=ask`. ([#2728](https://github.com/albiexai/synth-city/issues/2728))
 - **`GET /health` answers only `{"status": "running"}`.** The details are in `GET /api/v1/health`, for signed-in people. ([#2670](https://github.com/albiexai/synth-city/issues/2670))
@@ -32,13 +36,13 @@ You can now talk to your Supervisor from Slack, and control it from your phone. 
 
 ### Talk to your Supervisor
 
-- **Slack.** Link a private chat with your factory's own Slack app by a one-time code. Write to your Supervisor there, get its answers, and let it write to you first. Chat is off until an admin sets it up. It needs tmux 3.7 or newer. See [Connect Slack](docs/guide/connect-slack.md). ([#3373](https://github.com/albiexai/synth-city/issues/3373), [#2765](https://github.com/albiexai/synth-city/issues/2765))
-- **Images, PDF and text files in the chat.** You and your Supervisor can send up to 5 with a message or a reply, 10 MB each: a screenshot, a report or a log. The Supervisor treats a file as information, unless your message asks it to follow the file. A file is never a "yes". The Slack app needs `files:read` and `files:write`. See [Images and files](https://github.com/albiexai/synth-city/blob/master/docs/features/supervisor-chat.md#images-and-files).
+- **Slack.** Link a private chat with your factory's own Slack app by a one-time code. Write to your Supervisor there, get its answers, and let it write to you first. Chat is off until an admin sets it up. It needs tmux 3.7 or newer. See [Connect Slack](https://github.com/albiexai/synth-city/blob/v4.7.0/docs/guide/connect-slack.md). ([#3373](https://github.com/albiexai/synth-city/issues/3373), [#2765](https://github.com/albiexai/synth-city/issues/2765))
+- **Images, PDF and text files in the chat.** You and your Supervisor can send up to 5 with a message or a reply, 10 MB each and 20 MB together for a reply: a screenshot, a report or a log. The Supervisor treats a file as information, unless your message asks it to follow the file. A file is never a "yes". The Slack app needs `files:read` and `files:write`. See [Images and files](https://github.com/albiexai/synth-city/blob/v4.7.0/docs/features/supervisor-chat.md#images-and-files).
 - **Eyes on your message** show that the Supervisor has it. They go away with its first answer. The Slack app needs the permission `reactions:write` for this. ([#3513](https://github.com/albiexai/synth-city/issues/3513))
 - **A typed "yes" for reserved actions.** The Supervisor asks with the exact action. Answer within 10 minutes. Your yes counts once, and not after another message or a restart. ([#2755](https://github.com/albiexai/synth-city/issues/2755), [#2758](https://github.com/albiexai/synth-city/issues/2758))
 - **Permission modes.** Choose "Work without asking", "Ask in the terminal" or, if an admin allows it, "Full access". ([#2726](https://github.com/albiexai/synth-city/issues/2726), [#2727](https://github.com/albiexai/synth-city/issues/2727), [#2728](https://github.com/albiexai/synth-city/issues/2728))
 - **A lost or failed Supervisor can be restarted** with its settings, once the factory has proved that the old process is gone. ([#2729](https://github.com/albiexai/synth-city/issues/2729))
-- **Conversations are deleted after 30 days.** An admin can see when messages were sent, not their text. ([#2756](https://github.com/albiexai/synth-city/issues/2756))
+- **The factory normally keeps chat records for 30 days.** The admin's activity view shows when messages were sent, not their text. Text can stay visible in the terminal's history, the harness's files, Slack and backups. See [Who can read a conversation](https://github.com/albiexai/synth-city/blob/v4.7.0/docs/features/supervisor-chat.md#who-can-read-a-conversation). ([#2756](https://github.com/albiexai/synth-city/issues/2756))
 
 ### Phone and terminal client
 
@@ -50,7 +54,7 @@ You can now talk to your Supervisor from Slack, and control it from your phone. 
 - **The Work page and the Overview say why work waits,** with links to the blockers and what someone must do. ([#2710](https://github.com/albiexai/synth-city/issues/2710))
 - **Chain view:** who waits for whom in a campaign, and the longest chain that is left. ([#2714](https://github.com/albiexai/synth-city/issues/2714))
 - **Campaign counts are exact.** They come from the last complete GitHub reading, so a restart or a GitHub outage does not change them, and an old reading shows its time. ([#2916](https://github.com/albiexai/synth-city/issues/2916))
-- **Before you go back to 4.6,** `synth-city dependencies before-downgrade` lists what is left to do. ([#2717](https://github.com/albiexai/synth-city/issues/2717))
+- **Before you go back to 4.6,** `synth-city dependencies before-downgrade` lists the dependency work that is left. It is one step only: follow [Going back from v4.7 to v4.6.1](https://github.com/albiexai/synth-city/blob/v4.7.0/docs/guide/upgrades-and-backups.md#going-back-from-v47-to-v461), also when you never used the chat. ([#2717](https://github.com/albiexai/synth-city/issues/2717))
 
 ### Setup and sign-in
 
@@ -61,7 +65,7 @@ You can now talk to your Supervisor from Slack, and control it from your phone. 
 ### Fixed
 
 - A quick start installation can start a Supervisor. Before, only a Dedicated installation could. ([#3547](https://github.com/albiexai/synth-city/issues/3547))
-- A Supervisor that you start with "Ask in the terminal" asks you before it acts, also when the harness would otherwise decide by itself. ([#3548](https://github.com/albiexai/synth-city/issues/3548))
+- A Supervisor that you start with "Ask in the terminal" sends its permission questions to you, and no longer lets the harness answer them by itself. Actions that your settings already allow still run without a question. ([#3548](https://github.com/albiexai/synth-city/issues/3548))
 - Dispatch no longer stops when the computer's clock jumps, and a dispatch round can no longer hang. ([#3046](https://github.com/albiexai/synth-city/issues/3046), [#3185](https://github.com/albiexai/synth-city/issues/3185))
 - A slow poll no longer replaces a newer decision about a work item, and no longer blocks the database while a check fails. ([#3136](https://github.com/albiexai/synth-city/issues/3136), [#3147](https://github.com/albiexai/synth-city/issues/3147), [#3166](https://github.com/albiexai/synth-city/issues/3166), [#3266](https://github.com/albiexai/synth-city/issues/3266))
 - An agent wake that stayed in the input line, or was held back by the cooldown, is no longer lost. ([#2725](https://github.com/albiexai/synth-city/issues/2725), [#3192](https://github.com/albiexai/synth-city/issues/3192))

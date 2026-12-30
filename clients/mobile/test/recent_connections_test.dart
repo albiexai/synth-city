@@ -11,6 +11,7 @@ import 'package:synth_mobile/main.dart';
 import 'factory_fixture.dart';
 import 'overflow_actions.dart';
 import 'overview_campaign_fixture.dart';
+import 'version_line.dart';
 
 const _status = '/api/v1/auth/status';
 const _me = '/api/v1/auth/me';
@@ -206,9 +207,9 @@ void main() {
   );
 
   for (final (value, label, warning) in [
-    ('4.5.0', '4.5.0', null),
-    ('4.4.0', '4.4.0', 'Controller too old'),
-    ('4.7.0', '4.7.0', 'Controller too new'),
+    (supportedVersion, supportedVersion, null),
+    (tooOldVersion, tooOldVersion, 'Controller too old'),
+    (tooNewVersion, tooNewVersion, 'Controller too new'),
     ('dev', 'dev', null),
     (null, 'Unknown', null),
     (42, 'Unknown', null),
@@ -230,7 +231,7 @@ void main() {
 
   testWidgets('only a verified sign-in can supply a private version', (t) async {
     wire.stored.remove(_first);
-    wire.signedInVersion = '4.7.0';
+    wire.signedInVersion = tooNewVersion;
     await start(t);
     expect(paths(), [_status]);
     expect(find.text('Controller too new'), findsNothing);
@@ -365,14 +366,14 @@ void main() {
   testWidgets('late 401 after changing ports cannot revoke another selection', (
     t,
   ) async {
-    wire.signedInVersion = '4.4.0';
+    wire.signedInVersion = tooOldVersion;
     await start(t);
     expect(find.text('Controller too old'), findsOneWidget);
     final late = Completer<FactoryResponse>();
     wire.lateOverview = late;
     await tapRefresh(t);
     wire.lateOverview = null;
-    wire.signedInVersion = '4.6.1';
+    wire.signedInVersion = supportedVersion;
     await _select(t, _second);
     await approve(t);
     late.complete(const FactoryResponse(401, []));
@@ -382,7 +383,7 @@ void main() {
     expect(find.text('Controller too old'), findsNothing);
     await chooseOverflow(t, 'About');
     await t.pumpAndSettle();
-    expect(find.text('Controller version 4.6.1'), findsOneWidget);
+    expect(find.text('Controller version $supportedVersion'), findsOneWidget);
   });
 
   for (final id in [_otherId, null]) {
@@ -439,7 +440,7 @@ void main() {
     await start(t);
     expect(find.textContaining('does not report phone sign-in support'), findsOneWidget);
     expect(find.textContaining('Update the controller.'), findsNothing);
-    wire.version = '4.4.0';
+    wire.version = tooOldVersion;
     await t.tap(find.text('Retry'));
     await t.pumpAndSettle();
     expect(find.textContaining('Update the controller.'), findsOneWidget);
