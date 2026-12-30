@@ -70,13 +70,13 @@ def above_line(provider: str, name: str, added: list[str]) -> str:
 def test_every_capture(provider, name):
     entry, shown = CAPTURES[provider, name], screen(provider, name)
     result = read_chat_screen(provider, shown)
-    # Copy mode is not in the text. The caller asks tmux for it.
-    want = entry["text_shows"] if entry["want"] == "copy_mode" else entry["want"]
+    # What the screen alone can show. Copy mode is not in it, and a Codex line that is exactly full looks cut.
+    want = entry.get("text_shows", entry["want"])
     assert result.kind == want
     if want == "prompt" and entry["state"] != "plan_approval" and name != "idle-slash-plain-after":
         assert result.prompt == PROMPTS.get(entry["state"], entry["state"])
     if entry.get("moment") == "pasted":
-        held = want == "unsent_text" and (provider, name) not in NOT_HELD
+        held = "unsent_text" in (want, entry["want"]) and (provider, name) not in NOT_HELD
         assert box_holds(provider, shown, text_of(entry), line_was_empty=True) is held
 
 
@@ -168,6 +168,47 @@ def test_end_of_a_tall_codex_text():
         assert box_holds("codex-cli", other, held, line_was_empty=True) is (other is shown)
     # An arrow that is not dimmed was typed.
     assert read_chat_screen("codex-cli", re.sub(r"\x1b\[2m↑", "↑", shown)).kind == "unknown"
+
+
+FULL = {f"fill-{size}-{count}-pasted": count for size, count in (
+    ("80x24", 14), ("80x30", 18), ("120x24", 14), ("120x40", 24))}
+
+
+@pytest.mark.parametrize("name", FULL)
+def test_full_codex_line_needs_the_whole_text_down_to_the_last_row(name):
+    """A text that fills the line exactly hides the status lines, and no arrow is there. The screen looks cut."""
+    shown, text = screen("codex-cli", name), TEXTS["texts"][f"rows_{FULL[name]}"]
+    assert box_holds("codex-cli", shown, text, line_was_empty=True) and not box_holds("codex-cli", shown, text)
+    lines = shown.removesuffix("\n").split("\n")
+    top, bottom = rules(lines)
+    assert bottom == len(lines) - 1  # the lower rule is the last row of the terminal
+    refused = {
+        "changed letter": shown.replace("row 7 of", "row 7 oF"),
+        "missing last row": "\n".join([*lines[:bottom - 1], lines[bottom]]),
+        "missing row": "\n".join([*lines[:top + 2], *lines[top + 3:]]),
+        "typed text at the end": "\n".join([*lines[:bottom - 1], lines[bottom - 1] + " and more", lines[bottom]]),
+        "a typed row": "\n".join([*lines[:bottom], "  and more", lines[bottom]]),
+        "empty row below": shown + "\n",
+        "no lower rule": "\n".join(lines[:bottom]),
+        "open prompt above": "\n".join([*lines[:top], " esc to cancel", *lines[top:]]),
+        "open menu above": "\n".join([*lines[:top], "  enter select", *lines[top:]]),
+        "shell mode": shown.replace("›", "!"),
+    }
+    for case, other in refused.items():
+        assert other != shown and not box_holds("codex-cli", other, text, line_was_empty=True), case
+    for other in (text + " and more", text[:-1], text[text.index("\n") + 1:], "x" * 1001):
+        assert not box_holds("codex-cli", shown, other, line_was_empty=True), other
+
+
+@BOTH
+def test_text_in_a_cut_screen_stays_unknown(provider):
+    """Only Codex hides its status lines. An empty row below shows that the screen is not complete."""
+    lines, draft = lines_of(provider, "unsent_multiline-80x24"), "draft one\ndraft two\ndraft three"
+    cut = "\n".join(lines[:rules(lines)[1] + 1])
+    for shown in (cut, cut + "\n\n"):
+        assert read_chat_screen(provider, shown).kind == "unknown"
+    assert not box_holds(provider, cut + "\n\n", draft, line_was_empty=True)
+    assert box_holds(provider, cut, draft, line_was_empty=True) is (provider == "codex-cli")
 
 
 def test_matching_label_under_a_prompt_does_not_match():
