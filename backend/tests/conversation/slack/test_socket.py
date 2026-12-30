@@ -49,7 +49,7 @@ class Running:
             self.seven_waits.set()
             await asyncio.Event().wait()
 
-    async def handle(self, payload):
+    async def handle(self, payload, sent_again):
         if self.fail:
             self.fail -= 1
             self.at_failure.append(self.socket.connected_since)
@@ -87,7 +87,7 @@ DISCONNECT = json.dumps({"type": "disconnect", "reason": "refresh_requested"})
 async def test_ack_after_commit(slack):
     entered, commit = asyncio.Event(), asyncio.Event()
 
-    async def handle(payload):
+    async def handle(payload, sent_again):
         entered.set()
         await commit.wait()
 

@@ -135,10 +135,10 @@ class SlackChannel:
         return None
 
     async def _run(self, sessions: async_sessionmaker[AsyncSession]) -> None:
-        async def handle(payload: dict) -> None:
+        async def handle(payload: dict, sent_again: bool) -> None:
             # The socket passes on only events of the account that it has proved.
             self._proof().done = True
-            await events.store(sessions, payload, clock=self._clock)
+            await events.store(sessions, payload, clock=self._clock, sent_again=sent_again)
 
         channels.register(self.channel, lambda: self.socket.connected_since)
         try:

@@ -19,6 +19,7 @@ from app.services.conversation.slack.adapter import SlackChannel
 from app.services.conversation.slack.client import SlackClient
 from tests.conversation.conftest import ACTOR
 from tests.conversation.slack.conftest import Chats, served_links, shown_signs, ts
+from tests.conversation.slack.test_socket import DISCONNECT
 from tests.conversation.test_confirmation_delivery import CALLER, CONFIRMED, NOT_CONFIRMED, chat as chat, notes, texts
 from tests.conversation.test_worker import MAYBE, WORDS, desk as desk, layout as layout
 
@@ -41,11 +42,17 @@ class Office:
     async def controller(self):
         """In the order of the application's lifespan. A new one has nothing of the old one's memory."""
         self.desk.worker = type(self.desk.worker)(self.desk.sessions, hub=self.desk.hub, clock=lambda: self.desk.now)
-        slack = SlackChannel(self.slack.client(), clock=lambda: self.desk.now, connect=self.slack.connect)
+        slack = SlackChannel(self.slack.client(), clock=lambda: self.desk.now, connect=self.slack.connect,
+                             sleep=lambda _: asyncio.sleep(0))
         async with asyncio.timeout(30), worker.conversation_lifespan(self.desk.sessions, {"slack": slack}):
             async with slack.running(self.desk.sessions):
-                self.connection = await self.slack.opened.get()
+                await self.connects()
                 yield
+
+    async def connects(self):
+        self.connection = await self.slack.opened.get()
+        while channels.connected_since("slack") is None:  # The clock of the test must not go on before that.
+            await asyncio.sleep(0)
 
     async def owner_writes(self, text, *, chat="D1", user="U1", app="A1", at=None, **event) -> str:  # noqa: F811
         """One minute later. Returns when the factory has stored it. ``at`` repeats an earlier event."""
@@ -55,9 +62,9 @@ class Office:
                                   "ts": sent, **event}, sent, app=app)
         return sent
 
-    async def slack_reports(self, event, envelope_id, *, app="A1", bots=("UBOT",)):
+    async def slack_reports(self, event, envelope_id, *, app="A1", bots=("UBOT",), **envelope):
         """Returns when the factory has acknowledged the event."""
-        await self.connection.send(json.dumps({"type": "events_api", "envelope_id": envelope_id, "payload": {
+        await self.connection.send(json.dumps({"type": "events_api", "envelope_id": envelope_id, **envelope, "payload": {
             "team_id": "T1", "api_app_id": app,
             "authorizations": [{"team_id": "T1", "user_id": bot, "is_bot": True} for bot in bots], "event": event}}))
         assert await self.connection.acks.get() == envelope_id
@@ -136,21 +143,79 @@ async def test_confirm_and_claim(office):
         assert (claim.action, claim.target) == tuple(asks.values())
 
 
-async def test_controller_restart_between_store_and_delivery(office):
-    """Slack can repeat an event whose acknowledgement it did not get. The Supervisor gets it once."""
+OLD_WORDS, NEW_WORDS = "synthetic old words", "synthetic new words"
+NOTICES = {
+    None: "The factory was not connected. Your message was not carried out. Send it again if you still need it.",
+    "message_changed": "You changed the message before it was delivered, so it was cancelled.",
+    "message_deleted": "You deleted the message before it was delivered, so it was cancelled."}
+
+
+@pytest.mark.parametrize("order", [1, -1], ids=["message first", "change first"])
+@pytest.mark.parametrize("change", [None, "message_changed", "message_deleted"])
+@pytest.mark.parametrize("case", ["late", "restart", "short gap"])
+async def test_message_from_before_an_interruption_is_not_carried_out(office, monkeypatch, caplog, case, change, order):
+    """Slack sends the events again, in each order. There is one notice, and the next message arrives as always."""
+    desk, sent = office.desk, ts(office.desk.now + timedelta(minutes=1))
+    old = {"type": "message", "user": "U1", "text": OLD_WORDS, "ts": sent}
+    new = {**old, "text": NEW_WORDS, "edited": {"user": "U1", "ts": sent}}
+    events = [old] + [{"type": "message", "subtype": change, "previous_message": old, "message": new,
+                       "deleted_ts": sent}] * bool(change)
+    monkeypatch.setattr(worker, "WORKER_TICK", timedelta(milliseconds=20))
+    caplog.set_level(logging.DEBUG)
+
+    async def after_it():
+        await desk.change(SupervisorSession, state="running")
+        for number, event in enumerate(events[::order]):
+            while order == 1 and ("in", "text", "waiting") in await office.messages():
+                await asyncio.sleep(0)
+            await office.slack_reports({"channel": "D1", "channel_type": "im", **event}, f"again-{number}")
+        await office.delivers()
+        [text] = texts(desk)
+        assert WORDS in text and OLD_WORDS not in text
+        while not office.chats.posts:
+            await office.idle.get()
+
+    await desk.change(SupervisorSession, state="stopping")
+    async with office.controller():
+        if case != "late":
+            assert await office.owner_writes(OLD_WORDS) == sent
+        if case == "short gap":
+            office.connection.transport.abort()
+            await office.connects()
+            await after_it()
+    if case != "short gap":
+        desk.now += timedelta(minutes=2)
+        async with office.controller():
+            await after_it()
+    [told] = [post["text"].removeprefix("Synth City: ") for post in office.chats.posts]
+    assert told == NOTICES[None] or order == -1 and told == NOTICES[change]
+    assert sum(kind == "notice" for _, kind, _ in await office.messages()) == 1
+    assert OLD_WORDS not in caplog.text and NEW_WORDS not in caplog.text
+
+
+async def test_planned_reconnect_changes_nothing(office):
     desk = office.desk
     await desk.change(SupervisorSession, state="stopping")
     async with office.controller():
-        sent = await office.owner_writes(WORDS)
-    assert texts(desk) == [] and await office.messages() == [("in", "text", "waiting")]
-    await desk.change(SupervisorSession, state="running")
-    entered = asyncio.Event()
-    desk.terminal.at["Enter", 1] = entered.set
-    async with office.controller():
-        await office.owner_writes(WORDS, at=sent)
-        await entered.wait()
+        await office.owner_writes(WORDS)
+        await office.connection.send(DISCONNECT)
+        await office.connects()
+        await desk.change(SupervisorSession, state="running")
         await desk.finish()
     assert len(texts(desk)) == 1 and await office.messages() == [("in", "text", "delivered")]
+
+
+@pytest.mark.parametrize(("mark", "state"), [(1, "failed"), (0, "delivered"), (None, "delivered"), ("1", "delivered"),
+                                             (True, "delivered")])
+async def test_clear_mark_of_a_repeat(office, mark, state):
+    """Slack does not document the mark. So an odd one decides nothing, or it could stop the whole chat."""
+    desk = office.desk
+    async with office.controller():
+        desk.now += timedelta(minutes=1)
+        await office.slack_reports({"type": "message", "channel": "D1", "channel_type": "im", "user": "U1",
+                                    "text": WORDS, "ts": ts(desk.now)}, "marked", retry_attempt=mark)
+        await desk.finish()
+    assert (await office.messages())[0] == ("in", "text", state) and len(texts(desk)) == (state == "delivered")
 
 
 async def test_link_does_not_pass_to_another_app(office):

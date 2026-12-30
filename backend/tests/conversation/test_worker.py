@@ -19,10 +19,10 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 
 from app.models.database import (
-    AgentTeamPreset, ConversationLink, ConversationMessage, FactoryUser, MailExternalActor, SupervisorSession,
-    SupervisorWriterReservation, TeamDirector, TeamGithubScope,
+    AgentTeamPreset, ConversationImage, ConversationLink, ConversationMessage, FactoryUser, MailExternalActor,
+    SupervisorSession, SupervisorWriterReservation, TeamDirector, TeamGithubScope,
 )
-from app.services.conversation import outbound, states, store, worker
+from app.services.conversation import channels, outbound, states, store, worker
 from app.services.conversation.authority import cancel_for
 from app.services.supervisor_sessions import chat_delivery, pane_hub, writer
 from tests.conversation.conftest import ACTOR, link
@@ -36,8 +36,10 @@ SENT, NOW = datetime(2026, 12, 23, 14, 2), datetime(2026, 12, 23, 14, 5)  # as i
 WORDS = TEXTS["texts"]["one_line"]
 OTHER_ACTOR = 8
 WAITS = ("waiting", None)
+SECOND = timedelta(seconds=1)
 CANNOT_READ, STOPPED = "Your Supervisor cannot read messages right now", "Your Supervisor is stopped"
 EXPIRED = "Your message was not delivered in 20 minutes"
+OLD = ("failed", "not_connected", "The factory was not connected")
 MAYBE = "Your message may not have arrived, and its text may still be in the terminal's input line"
 IDLE, PASTED = "idle-120x40", "idle-one_line-header-pasted"
 
@@ -73,13 +75,14 @@ class Pane(Terminal):
 class Desk:
     def __init__(self, sessions, terminal, hub):
         self.sessions, self.terminal, self.hub, self.now = sessions, terminal, hub, NOW
+        self.connected_since = SENT - timedelta(hours=1)
         self.worker = worker.ConversationWorker(sessions, hub=hub, clock=lambda: self.now)
 
-    async def receive(self, reference=None, *, chat=1, sent=SENT) -> int:
+    async def receive(self, reference=None, *, chat=1, sent=SENT, received=None) -> int:
         async with self.sessions.begin() as db:
             message = await store.add_message(
                 db, await db.get_one(ConversationLink, chat), direction="in", speaker="owner", kind="text",
-                state="waiting", body=WORDS, now=sent, sent_at=sent, expires_at=sent + timedelta(minutes=20))
+                state="waiting", body=WORDS, now=received or sent, sent_at=sent, expires_at=sent + timedelta(minutes=20))
             message.reference = reference or message.reference
         return message.id
 
@@ -142,6 +145,7 @@ async def desk(sessions, layout, monkeypatch):  # noqa: F811
     monkeypatch.setattr(chat_delivery, "CLEAN_UP_SECONDS", 10)  # a slow runner still releases the reservation
     monkeypatch.setattr(pane_hub, "_hubs", {})
     desk = Desk(sessions, terminal, hub)
+    monkeypatch.setattr(channels, "_connected_since", {"slack": lambda: desk.connected_since})
     desk.limit = operation_limit(monkeypatch)
     yield desk
     tasks = list(desk.worker._tasks)
@@ -174,6 +178,39 @@ async def test_expired_message_does_not_block(desk):
     await desk.tick()
     assert await desk.end(1) == ("expired", "expired", CANNOT_READ, EXPIRED)
     assert await desk.end(2) == (*WAITS, CANNOT_READ)
+
+
+@pytest.mark.parametrize(("since", "received", "end"), [
+    (SENT - 10 * SECOND, SENT, ("delivered", None)), (SENT - 9 * SECOND, SENT, OLD),
+    (SENT + SECOND, SENT + 2 * SECOND, OLD),  # it arrives late
+    (SENT - 20 * SECOND, SENT - 21 * SECOND, OLD),  # it waited, and Slack's clock is ahead
+])
+async def test_only_a_message_of_this_connection_is_delivered(desk, since, received, end):
+    """While nothing is connected it waits without a notice. Its files are not needed for its end."""
+    message, desk.connected_since = await desk.receive(received=received), None
+    if end == OLD:
+        async with desk.sessions.begin() as db:
+            db.add(ConversationImage(message_id=message, position=1, state="waiting", created_at=SENT))
+    await desk.tick()
+    assert await desk.end() == WAITS
+    desk.connected_since = since
+    await desk.tick()
+    assert await desk.end() == end and len(desk.terminal.pasted) == (end != OLD)
+
+
+async def test_expiry_does_not_wait_for_the_connection(desk):
+    await desk.receive(sent=NOW - timedelta(minutes=20))
+    desk.connected_since = None
+    await desk.tick()
+    assert await desk.end() == ("expired", "expired", EXPIRED)
+
+
+@pytest.mark.parametrize("step", [("read", 2), ("Enter", 1)])
+async def test_gap_does_not_stop_a_delivery(desk, step):
+    await desk.receive()
+    desk.terminal.at[step] = lambda: setattr(desk, "connected_since", None)
+    await desk.tick()
+    assert await desk.end() == ("delivered", None)
 
 
 async def test_waiting_message_survives_a_restart_of_the_supervisor(desk):
