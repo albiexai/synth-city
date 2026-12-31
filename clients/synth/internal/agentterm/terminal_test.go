@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -175,5 +177,77 @@ func TestRemoteFailureAndCancellationInterruptIdleStdin(t *testing.T) {
 				t.Fatal("stuck waiting for input after connection ended")
 			}
 		})
+	}
+}
+
+// sizedInput is a stream with a pane size that keeps what the client sends.
+type sizedInput struct {
+	*testStream
+	sent chan string
+}
+
+func (sizedInput) PaneSize() (int, int) { return 80, 24 }
+
+func (s sizedInput) WriteInput(b []byte) error { s.sent <- string(b); return nil }
+
+// asked keeps the output and tells when the question about the wheel is in it.
+type asked struct {
+	bytes.Buffer
+	once sync.Once
+	now  chan struct{}
+}
+
+func (a *asked) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte(wheelQuestion)) {
+		defer a.once.Do(func() { close(a.now) })
+	}
+	return a.Buffer.Write(b)
+}
+
+func TestRelayKeepsTheTerminalsAnswerFromThePane(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	reader, w := pipeInput(t)
+	closed, framed := make(chan struct{}), false
+	stream := sizedInput{sent: make(chan string, 8), testStream: &testStream{closed: closed, sizes: make(chan [2]int, 3)}}
+	stream.read = func() ([]byte, error) {
+		if !framed {
+			framed = true
+			return []byte("pane"), nil
+		}
+		<-closed
+		return nil, io.EOF
+	}
+	out := &asked{now: make(chan struct{})}
+	terminal := Terminal{ctx: ctx, out: out, interactive: true}
+	done := make(chan error, 1)
+	go func() {
+		done <- terminal.relay(reader, stream, func() (int, int, error) { return 80, 24, nil }, nil)
+	}()
+	select {
+	case <-out.now:
+	case <-ctx.Done():
+		t.Fatal("no question about the wheel")
+	}
+	w.Write([]byte("\x1b[?1007;1$yk"))
+	select {
+	case got := <-stream.sent:
+		if got != "k" {
+			t.Errorf("the pane got %q", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("the key did not reach the pane")
+	}
+	w.Write([]byte{detach})
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("no detach")
+	}
+	if got := out.String(); !strings.Contains(got, "\x1b[?1007l") || !strings.HasSuffix(got, "\x1b[?1007h\x1b[?7h") {
+		t.Errorf("output %q", got)
 	}
 }

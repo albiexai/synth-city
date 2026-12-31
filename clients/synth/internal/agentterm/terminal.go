@@ -132,7 +132,7 @@ func (t *Terminal) relay(reader cancelreader.CancelReader, stream Stream, size f
 	view := newPaneView(t.out, stream)
 	start(func() error { return copyOutput(view, stream) })
 	start(func() error {
-		return copyInput(reader, t.interactive, func(b []byte) error {
+		return copyInput(&keyReader{in: reader, view: view}, t.interactive, func(b []byte) error {
 			write.Lock()
 			defer write.Unlock()
 			return stream.WriteInput(b)
