@@ -39,6 +39,7 @@ INTERVAL_SECONDS = 30.0
 RECORD_SECONDS = 120  # a normal restart of the controller is shorter
 TELL_SECONDS = 300
 REMIND_SECONDS = 24 * 3600
+TIMER_GRACE_SECONDS = 15 * 60
 SUBJECT = "Time away"
 _WORDS = {"computer": "The computer of the factory restarted.", "sleep": "The computer of the factory slept.",
           "controller": "The controller of the factory did not run."}
@@ -121,6 +122,49 @@ class TimeAway:
         self._found = None  # what this controller found at its start: the note, inbox reads and Mail sessions
         self._earlier = 0.0  # The counter of elapsed seconds is this plus the seconds since the boot.
         self._unstored: list[Gap] = []
+        self._timer_until = 0.0
+        self._team_timer_until: dict[int, float] = {}
+        self._waiting_teams: set[int] = set()
+
+    def timers_wait(self, preset_id: int) -> bool:
+        """The scheduler can wake from sleep before the clock reader. Check the clocks here too."""
+        if self._last is None:
+            return False  # The test instance has no running clock reader.
+        now = self._clocks()
+        if now.boot - self._last.boot >= RECORD_SECONDS:
+            return True
+        if self._first is not None and now.boot_id is not None:
+            return True  # A start has yet to compare the clocks with its saved note.
+        if any(gap.reason == "computer" or now.boot < gap.after.boot + TIMER_GRACE_SECONDS
+               for gap in self._unstored):
+            return True  # The reader is storing a known gap, or must try the write again.
+        elapsed = self._earlier + now.boot
+        return (preset_id in self._waiting_teams
+                or elapsed < max(self._timer_until, self._team_timer_until.get(preset_id, 0.0)))
+
+    def _restore_timer_grace(self, values: dict, now: Clocks) -> None:
+        """Restore only valid, unexpired deadlines from this boot's clock note."""
+        elapsed = self._earlier + now.boot
+        grace = values.get("timer_grace")
+        if not isinstance(grace, dict):
+            return
+
+        def valid(value):
+            return type(value) in (float, int) and elapsed < value <= elapsed + TIMER_GRACE_SECONDS
+
+        until = grace.get("all")
+        if valid(until):
+            self._timer_until = until
+        teams = grace.get("teams")
+        if isinstance(teams, dict):
+            self._team_timer_until = {int(key): value for key, value in teams.items()
+                                      if isinstance(key, str) and key.isascii() and key.isdecimal()
+                                      and len(key) <= 19 and valid(value)}
+
+    @staticmethod
+    async def _unstarted_teams(db, factory_id: UUID) -> set[int]:
+        return set(await db.scalars(select(HostGapTeam.preset_id).join(HostGap, HostGap.id == HostGapTeam.gap_id)
+                      .where(HostGap.factory_id == factory_id, HostGapTeam.started_at.is_(None)).distinct()))
 
     async def check(self) -> None:
         """Note the clocks and store each gap once. A failure is logged, and the next check stores what is missing."""
@@ -153,10 +197,14 @@ class TimeAway:
                             values={**last_note[0], "unknown": True}))
                         await db.commit()
                     return
+                # Read durable waiting teams before changing the startup comparison state.
+                self._waiting_teams = await self._unstarted_teams(db, factory_id)
                 damaged = stored and not last_note
                 if last_note:
                     values, before = last_note
                     self._earlier = values["earlier"]
+                    if before.boot_id == now.boot_id:
+                        self._restore_timer_grace(values, now)
                     if gap := find_gap(before, self._first._replace(boot_id=now.boot_id), "unknown" in values):
                         self._unstored.insert(0, gap)
                         if gap.reason == "computer":
@@ -172,15 +220,27 @@ class TimeAway:
                 if not (self._unstored or damaged):
                     return  # a start without a gap changes nothing in the database (T-G2)
             await db.commit()  # SQLite does not wait for a busy database when a transaction reads and then writes
+            elapsed = self._earlier + now.boot
+            timer_until = self._timer_until
+            team_until = {team: until for team, until in self._team_timer_until.items() if until > elapsed}
+            for gap in self._unstored:
+                if gap.reason == "computer":
+                    timer_until, team_until = 0.0, {}
+                else:
+                    timer_until = max(timer_until, self._earlier + gap.after.boot + TIMER_GRACE_SECONDS)
+                await self._record(db, factory_id, gap)
+            waiting, started = await self._follow_teams(db, factory_id, now)
+            team_until.update({team: elapsed + TIMER_GRACE_SECONDS for team in started})
             values = {"boot_id": str(now.boot_id), "boot": now.boot, "awake": now.awake, "earlier": self._earlier}
+            if timer_until > elapsed or team_until:
+                values["timer_grace"] = {"all": timer_until, "teams": {str(team): until for team, until in team_until.items()}}
             if not (await db.execute(update(HostReading).where(*note).values(
                     values=values, observed_at=now.wall))).rowcount:
                 db.add(HostReading(factory_id=factory_id, source_key=SOURCE_KEY, kind=CLOCKS_KIND,
                                    observed_at=now.wall, values=values))
-            for gap in self._unstored:
-                await self._record(db, factory_id, gap)
-            await self._follow_teams(db, factory_id, now)
             await db.commit()
+            self._timer_until, self._team_timer_until = timer_until, team_until
+            self._waiting_teams = waiting
         self._unstored = []
 
     @staticmethod
@@ -210,13 +270,14 @@ class TimeAway:
                 self._tell(db, "host_time_away", row, team)
         await db.flush()  # _follow_teams must see this restart: an answer from before it does not count
 
-    async def _follow_teams(self, db, factory_id: UUID, now: Clocks) -> None:
+    async def _follow_teams(self, db, factory_id: UUID, now: Clocks) -> tuple[set[int], set[int]]:
         """Note which teams are started after a restart of the computer. After 24 hours, remind once of the others."""
         waiting = (await db.execute(
             select(HostGapTeam, HostGap, AgentTeamPreset).join(HostGap, HostGap.id == HostGapTeam.gap_id)
             .join(AgentTeamPreset, AgentTeamPreset.id == HostGapTeam.preset_id)
             .where(HostGap.factory_id == factory_id, HostGapTeam.started_at.is_(None))
             .order_by(HostGapTeam.preset_id, HostGap.id))).all()
+        waiting_ids, started_ids = {row.preset_id for row, _, _ in waiting}, set()
         for _, group in groupby(waiting, key=lambda entry: entry[2].id):
             rows = list(group)
             team = rows[0][2]
@@ -226,6 +287,7 @@ class TimeAway:
             if await self._answers(db, team, owners, rows[-1][0].seen):
                 for row, _, _ in rows:
                     row.started_at, row.seen = now.wall, {}
+                started_ids.add(team.id)
                 continue
             reminded = any(row.reminder == "sent" for row, _, _ in rows)
             for row, gap, _ in rows:
@@ -234,6 +296,7 @@ class TimeAway:
                     reminded |= needed
                     sent = needed and self._tell(db, "host_team_not_started", gap, team)
                     row.reminder = "sent" if sent else "not_needed"
+        return waiting_ids - started_ids, started_ids
 
     async def _answers(self, db, team: AgentTeamPreset, owners: set, seen: dict) -> bool:
         """The Leader and each owner of open work read their inbox since the restart, and their session is connected.

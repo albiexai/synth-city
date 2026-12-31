@@ -2119,10 +2119,15 @@ class GithubApprovalService:
         leader_nudge_cooldown: timedelta,
         owner_ack_nudge_cooldown: timedelta,
     ) -> str:
+        from app.services.host_time_away import time_away
+
         await db.refresh(item)
         await db.refresh(request)
         await db.refresh(revision)
+        preset_id = await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == item.scope_id))
         if request.status == "pending":
+            if preset_id is not None and time_away.timers_wait(preset_id):
+                return "wait_after_outage"
             expired = await self.expire_continuation_if_needed(
                 db,
                 request,
@@ -2166,6 +2171,9 @@ class GithubApprovalService:
             raise
         if request.status == "rejected":
             return "rejection_delivered"
+        # The decision Mail above can have waited through a gap of its own.
+        if preset_id is not None and time_away.timers_wait(preset_id):
+            return "wait_after_outage"
         expired = await self.expire_continuation_if_needed(
             db,
             request,
