@@ -4,9 +4,10 @@ package main
 
 import (
 	"context"
+	"runtime"
 	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -111,20 +112,31 @@ func (o ownSecrets) PutMessageSecrets(ctx context.Context, all []store.MessageSe
 }
 
 // sourceLog writes nothing. Before each decryption the library names the source in a debug
-// line, and only there can the own store learn that a message came in a group.
-type sourceLog struct{ direct *atomic.Bool }
+// line, and only there can the own store learn that a message came in a group. The library
+// then decrypts and stores on the same goroutine, so the note is kept for that goroutine.
+type sourceLog struct{ direct *sync.Map }
 
 func (l sourceLog) Debugf(format string, args ...any) {
 	if format == "Decrypting message from %s" && len(args) == 1 {
 		source, _ := args[0].(string) // "chat", or "sender in chat"
 		chat := source[strings.LastIndex(source, " ")+1:]
-		l.direct.Store(strings.HasSuffix(chat, "@"+types.DefaultUserServer) || strings.HasSuffix(chat, "@"+types.HiddenUserServer))
+		if strings.HasSuffix(chat, "@"+types.DefaultUserServer) || strings.HasSuffix(chat, "@"+types.HiddenUserServer) {
+			l.direct.Store(goroutine(), true)
+		} else {
+			l.direct.Delete(goroutine())
+		}
 	}
 }
 func (sourceLog) Infof(string, ...any)      {}
 func (sourceLog) Warnf(string, ...any)      {}
 func (sourceLog) Errorf(string, ...any)     {}
 func (l sourceLog) Sub(string) waLog.Logger { return waLog.Noop }
+
+// goroutine is the number of this goroutine, from the first line of its stack.
+func goroutine() string {
+	buf := make([]byte, 32) // "goroutine 123 [running]:"
+	return strings.Fields(string(buf[:runtime.Stack(buf, false)]))[1]
+}
 
 type sendersKey struct{}
 
@@ -143,7 +155,7 @@ func (n senderNote) GetSession(ctx context.Context, address string) ([]byte, err
 type ownBuffer struct {
 	store.EventBuffer
 	device *store.Device
-	direct *atomic.Bool // the message is in a one-to-one chat
+	direct *sync.Map // the goroutines whose message is in a one-to-one chat
 }
 
 func (b ownBuffer) DoDecryptionTxn(ctx context.Context, fn func(context.Context) error) error {
@@ -170,7 +182,7 @@ func (b ownBuffer) fromOwn(ctx context.Context) bool {
 
 func (b ownBuffer) PutBufferedEvent(ctx context.Context, hash [32]byte, plaintext []byte, at time.Time) error {
 	m, own := buffered(plaintext), ownIDs(b.device)
-	if !b.direct.Load() || !b.fromOwn(ctx) || len(own) == 0 {
+	if _, direct := b.direct.LoadAndDelete(goroutine()); !direct || !b.fromOwn(ctx) || len(own) == 0 {
 		return nil
 	}
 	m.FromMe, m.Sender = true, own[0]

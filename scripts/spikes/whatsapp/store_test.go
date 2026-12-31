@@ -31,6 +31,7 @@ import (
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -190,6 +191,17 @@ func deviceSent(to types.JID, inner *waE2E.Message) *waE2E.Message {
 
 func text(s string) *waE2E.Message { return &waE2E.Message{Conversation: &s} }
 
+// overtaken writes the line of another delivery after each line of this one, as the library
+// can when one message takes more than 50 seconds.
+type overtaken struct{ waLog.Logger }
+
+func (o overtaken) Debugf(format string, args ...any) {
+	o.Logger.Debugf(format, args...)
+	done := make(chan struct{})
+	go func() { defer close(done); o.Logger.Debugf(format, fakeSelf) }()
+	<-done
+}
+
 // Guard: the own store and the filter decide the same for each form of a message, and only a
 // message of the own account to itself gets a row. Forms that no phone sends are made here.
 func TestOwnStoreAndFilterAgree(t *testing.T) {
@@ -206,6 +218,7 @@ func TestOwnStoreAndFilterAgree(t *testing.T) {
 			transports = append(transports, fb.Transport != nil)
 		}
 	})
+	p.client.Log = overtaken{p.client.Log}
 	for name, form := range map[string]struct {
 		node *waBinary.Node
 		want bool
