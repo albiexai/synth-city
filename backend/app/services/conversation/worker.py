@@ -19,6 +19,7 @@ from app.models.database import (
     ConversationConfirmation, ConversationImage, ConversationMessage, SupervisorSession, SupervisorWriterReservation,
 )
 from app.services import factory_audit_service as audit
+from app.services import maintainer_messages
 from app.services.conversation import channels, images, retention, signals
 from app.services.conversation.authority import resolve_link
 from app.services.conversation.channels import ChannelAdapter
@@ -380,12 +381,13 @@ class ConversationWorker:
         if self._deleted_at is not None and now - self._deleted_at < retention.INTERVAL:
             return
         first, self._deleted_at = self._deleted_at is None, now  # also after a failure: the next try is one hour later
-        for what, delete in (("messages", partial(retention.delete_old, self._sessions, now=now)),
-                             ("images", partial(self._delete_images, now, first))):
+        for what, delete in (("chat messages", partial(retention.delete_old, self._sessions, now=now)),
+                             ("maintainer messages", partial(maintainer_messages.delete_old, self._sessions, now=now)),
+                             ("chat images", partial(self._delete_images, now, first))):
             try:
                 await delete()
             except Exception as error:
-                logger.error("Old chat %s were not deleted (%s)", what, type(error).__name__)
+                logger.error("Old %s were not deleted (%s)", what, type(error).__name__)
                 stop_if_cancelled()
 
     async def _delete_images(self, now: datetime, first: bool) -> None:

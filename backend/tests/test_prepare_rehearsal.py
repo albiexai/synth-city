@@ -55,6 +55,7 @@ ALIVE = {
     "supervisor_report_grants": {"digest": (HASH, GONE)},
     "mail_external_actors": {"token_hash": (HASH, "ended:1"), "revoked_at": (None, None)},
     "factory_maintainers": {"ended_at": (None, SET), "token_sha256": (HASH, HASH)},
+    "maintainer_messages": {"text": ("Hello", GONE)},
     "mail_agent_sessions": {"closed_at": (None, SET), "capability_token_hash": (HASH, None),
                             "mailbox_status": ("connected", "offline"), "wake_enabled": (1, 0)},
     "conversation_links": {"removed_at": (None, SET)},
@@ -237,7 +238,7 @@ def test_repositories_and_paths_point_to_the_rehearsal_and_other_values_stay(pre
         assert after["agent_team_slots"][1][name] is None
 
     named = {(rule.table, column) for rule in script.RULES for column in rule.sets or ()}
-    assert {table for table in script.TABLES if not after[table]} == set("""signin_attempts backups
+    assert {table for table in script.TABLES if not after[table]} == set("""signin_attempts maintainer_messages backups
         supervisor_report_grants agent_pane_bindings bridge_session_attachments session_cache usage_cache mcp_server_cache
         github_repository_names github_issue_links github_milestone_waits campaign_backlog_readings github_team_progress
         dependency_display_decisions github_work_progress_snapshots github_owner_followups campaign_design_reviews
