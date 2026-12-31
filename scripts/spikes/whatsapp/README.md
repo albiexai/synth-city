@@ -42,7 +42,7 @@ Without a buffer a second delivery cannot be decrypted and does not reach the pr
 
 ## Kills, reconnect, warnings and repeats (#3599)
 
-The library does not reconnect by itself and keeps no store of sent messages, as in the product. The program reconnects with the product's waits (1 second to 5 minutes), and records each attempt as `reconnect`.
+The library does not reconnect by itself and keeps no store of sent messages, as in the product. The program reconnects with the product's waits (1 second to 5 minutes), and records each attempt as `reconnect`. Only the restart that ends a new link has no wait.
 
 | Step | Command or action | What to read |
 |---|---|---|
@@ -56,7 +56,8 @@ The library does not reconnect by itself and keeps no store of sent messages, as
 - At `during-upload`, half of the body was handed to the network layer. What the server got is not known.
 - `library.json` counts the library's warnings and errors by their fixed format, without arguments.
 - In an `-own` run, `another chat,` marks a line written while a message of another chat is handled, from its decryption on. Other lines, also from background work, have no mark.
-- Lines that the library writes through its second logger, in the buffer code, are not counted.
+- The library has two more loggers, and both are counted. Its second logger is counted by its fixed message. The Signal library's lines are counted as `signal` with the file and line, never the message.
+- `error: Failed to clear buffered event plaintext` means that message text stays in the session file.
 
 ## Files and downloads (#3600)
 

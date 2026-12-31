@@ -99,15 +99,18 @@ func TestReconnectWaitsAsTheProduct(t *testing.T) {
 	l.p.handle(&events.ConnectFailure{})
 	near(t, "after a stable connection", l.attempt(t), time.Second)
 
+	l.p.linking.Store(true)
 	l.p.handle(&events.ManualLoginReconnect{})
 	if got := l.attempt(t); got != 0 {
 		t.Errorf("after a new link: waited %v", got)
 	}
+	l.p.handle(&events.ManualLoginReconnect{})
+	near(t, "asked again", l.attempt(t), 2*time.Second)
 	l.failing.Store(true)
 	l.p.handle(&events.Disconnected{})
 	l.attempt(t)
 	l.failing.Store(false)
-	near(t, "after a failed dial", l.attempt(t), 5*time.Second)
+	near(t, "after a failed dial", l.attempt(t), 15*time.Second)
 }
 
 // A new link ends with the request for a new connection and then the close of the old one.
@@ -121,6 +124,15 @@ func TestOneLossGivesOneAttempt(t *testing.T) {
 	l.p.handle(&events.Disconnected{})
 	l.attempt(t)
 	l.none(t, "the same loss")
+}
+
+// Only the restart that ends a new link has no wait. A run that did not link has none.
+func TestARestartRequestWaitsWithoutANewLink(t *testing.T) {
+	l := keeping(t)
+	for _, want := range []time.Duration{time.Second, 2 * time.Second} {
+		l.p.handle(&events.ManualLoginReconnect{})
+		near(t, "asked", l.attempt(t), want)
+	}
 }
 
 func TestReconnectClosesASilentOrUnfinishedConnection(t *testing.T) {

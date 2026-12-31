@@ -2,12 +2,18 @@ package main
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/rs/zerolog"
+	signallog "go.mau.fi/libsignal/logger"
+	"go.mau.fi/libsignal/protocol"
+	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
@@ -74,5 +80,65 @@ func TestRepeatsOfTheLibraryAreRecorded(t *testing.T) {
 		if strings.Count(got, `"`+event+`","id":"mine"`) != 1 || strings.Count(got, `"`+event+`"`) != 1 {
 			t.Errorf("%s:\n%s", event, got)
 		}
+	}
+}
+
+// The clear of the buffer fails: the text stays in the session file, and only the second
+// logger of the library says so.
+func TestTheSecondLoggerIsCountedByMessageOnly(t *testing.T) {
+	p := adapter(t, t.TempDir(), true, true, "")
+	if _, err := p.db.Exec(`CREATE TRIGGER kept BEFORE UPDATE ON whatsmeow_event_buffer
+		BEGIN SELECT RAISE(ABORT, 'MARKER'); END`); err != nil {
+		t.Fatal(err)
+	}
+	receive(p, encrypted(t, p, "MINE", ownPhone, deviceSent(ownPhone, text("spike-1"))))
+	got := files(t, p.spike.dir)[filepath.Join(p.spike.dir, libraryFile)]
+	if !strings.Contains(got, `"error: Failed to clear buffered event plaintext":1`) {
+		t.Errorf("not counted: %s", got)
+	}
+	if strings.Contains(got, "MARKER") || strings.Contains(got, "MINE") || strings.Contains(got, ownPhone.User) {
+		t.Errorf("an argument or a field is in the counts: %s", got)
+	}
+}
+
+// Calls with a context of the program reach the same logger.
+func TestSendsAndTheLogoutAreCounted(t *testing.T) {
+	p := offline(t, false)
+	line := func(ctx context.Context) { zerolog.Ctx(ctx).Warn().Str("id", "MARKER").Msg("fixed") }
+	p.deliver = func(ctx context.Context, _ types.JID, _ *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		line(ctx)
+		return whatsmeow.SendResponse{}, nil
+	}
+	p.upload = func(ctx context.Context, _ []byte, _ whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+		line(ctx)
+		return whatsmeow.UploadResponse{}, nil
+	}
+	p.logout = func(ctx context.Context) error { line(ctx); return errors.New("kept") }
+	ctx := context.Background()
+	_, _ = p.Send(ctx, fakeOwner, "ID1", "x")
+	_, _ = p.SendFile(ctx, fakeOwner, "ID2", trialFile(fileKinds[0]))
+	_ = p.Unlink(ctx)
+	got := files(t, p.spike.dir)[filepath.Join(p.spike.dir, libraryFile)]
+	if got != `{"warning: fixed":4}` {
+		t.Errorf("counts: %s", got)
+	}
+}
+
+// The Signal library puts the arguments into its message, so only its source place is kept.
+func TestSignalLinesAreCountedByPlaceOnly(t *testing.T) {
+	p := adapter(t, t.TempDir(), false, false, "")
+	_, err := protocol.NewSignalMessageFromBytes([]byte("3MARKER-MARKER-MARKER"), store.SignalProtobufSerializer.SignalMessage)
+	if err == nil {
+		t.Fatal("the library read a damaged message")
+	}
+	signallog.Error("MARKER", them)
+	got := files(t, p.spike.dir)[filepath.Join(p.spike.dir, libraryFile)]
+	for _, want := range []string{`error: signal serialize/ProtoBufferSerializer.go:`, `error: signal library_test.go:`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %s in %s", want, got)
+		}
+	}
+	if strings.Contains(got, "MARKER") || strings.Contains(got, them.User) {
+		t.Errorf("an argument is in the counts: %s", got)
 	}
 }

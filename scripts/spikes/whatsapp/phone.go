@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/mdp/qrterminal/v3"
+	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -50,7 +51,8 @@ type phone struct {
 	fetch   func(context.Context, whatsmeow.DownloadableMessage, whatsmeow.File) error
 
 	// The reconnect of link.go.
-	lost    chan bool // true: dial at once
+	lost    chan bool   // true: dial at once
+	linking atomic.Bool // a new link, whose restart has no wait
 	final   atomic.Bool
 	upSince atomic.Int64
 	stop    context.CancelFunc
@@ -89,6 +91,9 @@ func openPhone(ctx context.Context, s *spike, eventBuffer bool) (*phone, error) 
 	s.stores(device)
 	client := whatsmeow.NewClient(device, sourceLog{s})
 	productSettings(client)
+	useSignalLog(s)
+	lines := s.contextLog()
+	client.BackgroundEventCtx = lines.WithContext(context.Background())
 	// The library is about to repeat a message of ours: the other side asked for it.
 	client.PreRetryCallback = func(_ *events.Receipt, id types.MessageID, _ int, _ *waE2E.Message) bool {
 		s.ofOurs("repeat_started", id, "retry_request")
@@ -206,6 +211,7 @@ func downloadable(msg *waE2E.Message) (whatsmeow.DownloadableMessage, bool) {
 func (p *phone) Connect(ctx context.Context) error {
 	var codes <-chan whatsmeow.QRChannelItem
 	if p.client.Store.ID == nil {
+		p.linking.Store(true)
 		var err error
 		if codes, err = p.codes(ctx); err != nil {
 			return err
@@ -246,12 +252,17 @@ func (p *phone) Own() []string { return ownIDs(p.client.Store) }
 
 func (p *phone) NewID() string { return p.client.GenerateMessageID() }
 
+// counted gives a context of the program the logger whose lines are counted.
+func (p *phone) counted(ctx context.Context) context.Context {
+	return zerolog.Ctx(p.client.BackgroundEventCtx).WithContext(ctx)
+}
+
 func (p *phone) Send(ctx context.Context, to, id, text string) (time.Time, error) {
 	jid, err := types.ParseJID(to)
 	if err != nil {
 		return time.Time{}, err
 	}
-	resp, err := p.deliver(ctx, jid, &waE2E.Message{Conversation: proto.String(text)},
+	resp, err := p.deliver(p.counted(ctx), jid, &waE2E.Message{Conversation: proto.String(text)},
 		whatsmeow.SendRequestExtra{ID: id})
 	return resp.Timestamp, err
 }
@@ -270,6 +281,7 @@ func (p *phone) SendFile(ctx context.Context, to, id string, file trial) (time.T
 	if file.Type == "image/jpeg" {
 		kind = whatsmeow.MediaImage
 	}
+	ctx = p.counted(ctx)
 	up, err := p.upload(ctx, file.Data, kind)
 	if err != nil {
 		return time.Time{}, errUpload
@@ -292,7 +304,7 @@ func (p *phone) Linked() bool { return p.client.Store.ID != nil }
 // When the logout fails, the session stays, so that you can try again.
 func (p *phone) Unlink(ctx context.Context) error {
 	p.halt()
-	if err := p.logout(ctx); err != nil {
+	if err := p.logout(p.counted(ctx)); err != nil {
 		return err
 	}
 	p.db.Close()
