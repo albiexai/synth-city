@@ -1,5 +1,6 @@
 import { useObservation } from "../reads";
 import { RelativeTime } from "./RelativeTime";
+import type { HostProblem } from "./overview/HostProblemCard";
 
 // #941: stuck states and silent background failures the factory found in itself. Read-only and public-safe;
 // it shows only while a finding is open, so a healthy factory adds nothing to the page.
@@ -17,6 +18,7 @@ export interface OperationsFindingsResponse {
   health: string;
   reasons: string[];
   open_findings: number | null;
+  host_problem?: HostProblem | null;
   findings: OperationsFinding[];
 }
 
@@ -37,9 +39,10 @@ const REASON_WORDS: Record<string, string> = {
   findings_unreadable: "The findings could not be read",
 };
 
-export function OperationsFindings() {
+export function OperationsFindings({ hideHost = false }: { hideHost?: boolean }) {
   const state = useObservation<OperationsFindingsResponse>("health/findings");
-  const open = (state.data?.findings ?? []).filter((finding) => finding.status === "open");
+  const open = (state.data?.findings ?? []).filter((finding) => finding.status === "open" &&
+    (!hideHost || !["host_critical", "host_warning"].includes(finding.kind)));
   if (open.length === 0) return null;
   return (
     <section
