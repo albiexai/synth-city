@@ -9,6 +9,7 @@ const guideSidebar = [
       { text: 'Installation', link: '/guide/installation' },
       { text: 'Remote Access', link: '/guide/remote-access' },
       { text: 'Installation health', link: '/guide/installation-health' },
+      { text: 'Host monitoring', link: '/guide/host-monitoring' },
       { text: 'Quick Start', link: '/guide/quick-start' },
       { text: 'Configure the factory', link: '/guide/configure-the-factory' },
     ],

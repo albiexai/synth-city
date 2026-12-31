@@ -173,8 +173,10 @@ Read the notice that you got: [Message states](/features/supervisor-chat#message
 
 ### Dispatch will not launch new work because of low memory
 
-- **Cause:** Host available memory dropped below `GITHUB_MIN_AVAILABLE_MEMORY_MB` (default `3000` MiB).
-- **Fix:** Free host memory (stop idle panes or services) or tune `GITHUB_MIN_AVAILABLE_MEMORY_MB` in `backend/.env` for your host size.
+- **Cause:** Host available memory is below the memory limit: **Free memory critical (MiB)** on **Host limits**, else `GITHUB_MIN_AVAILABLE_MEMORY_MB` (default `3000` MiB).
+- **Fix:** Free host memory (stop idle panes or services), or change the limit for your host size. An admin can also [start new work anyway](/guide/host-monitoring#start-new-work-anyway).
+
+A disk can also hold new work. See [Host monitoring](/guide/host-monitoring#levels-and-limits).
 
 ### A dispatch workspace stays leased (`stuck workspace`)
 
