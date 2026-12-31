@@ -772,6 +772,7 @@ class AgentTeamSummaryResponse(FactoryModel):
     supervisor_observation: SupervisorObservation | None = None
     waiting_input: list[TeamWaitingInput] | None = None
     maintainer_attention: list[MaintainerAttention] = Field(default_factory=list, exclude_if=lambda value: not value)
+    maintainer_attention_next: str | None = Field(default=None, exclude_if=lambda value: value is None)
     checked_at: Timestamp
     valid_until: Timestamp
     coverage_complete: bool

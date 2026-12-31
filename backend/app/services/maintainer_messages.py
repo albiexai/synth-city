@@ -97,17 +97,21 @@ async def unread_count(db: AsyncSession, team_id: int, actor_id: int) -> int:
     )) or 0
 
 
-async def director_attention(db: AsyncSession, team_id: int, *, now: datetime) -> list[dict[str, str]]:
+async def director_attention(
+    db: AsyncSession, team_id: int, *, now: datetime, after: int = 0,
+) -> tuple[list[dict[str, str]], str | None]:
     message = MaintainerMessage
-    urgent = await db.scalars(select(message.id).where(
-        message.preset_id == team_id, message.direction == "to_maintainer", message.urgent.is_(True),
+    urgent = (await db.scalars(select(message.id).where(
+        message.id > after, message.preset_id == team_id,
+        message.direction == "to_maintainer", message.urgent.is_(True),
         message.read_at.is_(None), _not_withdrawn(), message.created_at <= now - timedelta(minutes=30),
-    ).order_by(message.id).limit(PAGE))
+    ).order_by(message.id).limit(PAGE + 1))).all()
     limited = await db.scalars(select(message.direction).where(
         message.preset_id == team_id, message.rate_limited_until > now,
     ).distinct().order_by(message.direction))
-    return ([{"kind": "urgent", "key": str(key)} for key in urgent]
-            + [{"kind": "rate_limit", "key": direction} for direction in limited])
+    notices = ([{"kind": "urgent", "key": str(key)} for key in urgent[:PAGE]]
+               + [{"kind": "rate_limit", "key": direction} for direction in limited])
+    return notices, str(urgent[PAGE - 1]) if len(urgent) > PAGE else None
 
 
 async def _mark(db: AsyncSession, message_id: int, *own) -> None:

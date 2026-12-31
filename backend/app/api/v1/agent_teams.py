@@ -2719,12 +2719,13 @@ async def get_team_summary(
     scope_id: int | None = Query(None, ge=1),
     provider: str | None = Query(None, min_length=1, max_length=64),
     work_item_id: int | None = Query(None, ge=1),
+    maintainer_after: int | None = Query(None, ge=1, le=2**63 - 1),
     force: bool = False,
     db: AsyncSession = Depends(get_db),
     visibility: tuple = Depends(factory_read_visibility),
 ):
     response.headers["Cache-Control"] = "no-store"
-    if work_item_id is not None and (scope_id is not None or provider is not None):
+    if work_item_id is not None and (scope_id is not None or provider is not None or maintainer_after is not None):
         raise HTTPException(status_code=422, detail="invalid_filter")
     # Optional Needs-you filters (#1141) use the same checks as the factory filters.
     if provider is not None and provider not in {p.id for p in get_providers()}:
@@ -2750,8 +2751,11 @@ async def get_team_summary(
         from app.services.supervisor_ownership import is_active_team_director
 
         if identity.role == "admin" or await is_active_team_director(db, preset_id, identity.user_id):
-            notices = await director_attention(db, preset_id, now=datetime.utcnow())
-            result = result.model_copy(update={"maintainer_attention": [MaintainerAttention(**row) for row in notices]})
+            notices, next_cursor = await director_attention(db, preset_id, now=datetime.utcnow(), after=maintainer_after or 0)
+            result = result.model_copy(update={
+                "maintainer_attention": [MaintainerAttention(**row) for row in notices],
+                "maintainer_attention_next": next_cursor,
+            })
     return result
 
 

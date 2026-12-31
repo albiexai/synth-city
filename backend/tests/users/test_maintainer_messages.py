@@ -139,7 +139,9 @@ async def test_director_attention_tracks_unread_urgent_messages_and_refused_send
 
     async def notices(at, team=11):
         async with store() as db:
-            return await messages.director_attention(db, team, now=at)
+            rows, cursor = await messages.director_attention(db, team, now=at)
+            assert cursor is None
+            return rows
 
     assert await notices(now) == []
     refused = await send(client, OTHER, PANE, key="over-limit")
@@ -166,6 +168,30 @@ async def test_only_directors_and_admins_see_maintainer_attention(client, store)
     for headers in (member, PANE):
         reply = await client.get(path, headers=headers)
         assert reply.status_code == 403 or (reply.status_code == 200 and "maintainer_attention" not in reply.json())
+
+
+async def test_director_can_page_all_overdue_messages_for_the_selected_team(client, store):
+    age = timedelta(minutes=31)
+    await add(store, *(row("to_maintainer", id=n, age=age, urgent=True) for n in range(1, 52)),
+              row("to_maintainer", id=52, team=12, age=age, urgent=True))
+    director_id, _, director = await issue_session(store, "paging-director")
+    await add(store, TeamDirector(preset_id=11, user_id=director_id))
+    path = f"{settings.api_v1_prefix}/agent-teams/presets/11/summary"
+
+    async def page(path, **params):
+        reply = await client.get(path, headers=director, params=params)
+        assert reply.status_code == 200, reply.text
+        data = reply.json()
+        assert all(notice.keys() == {"kind", "key"} for notice in data.get("maintainer_attention", []))
+        return [notice["key"] for notice in data.get("maintainer_attention", [])], data.get("maintainer_attention_next")
+
+    first, cursor = await page(path)
+    assert first == [str(n) for n in range(1, 51)] and cursor == "50"
+    assert (await client.post(f"{ONE}/50/read", headers=KEY)).status_code == 204
+    assert await page(path, maintainer_after=cursor) == (["51"], None)
+    assert await page(path.replace("/11/", "/12/"), maintainer_after=cursor) == ([], None)
+    assert (await client.post(f"{ONE}/51/read", headers=KEY)).status_code == 204
+    assert await page(path, maintainer_after=cursor) == ([], None)
 
 
 @pytest.mark.parametrize("method, path, headers, body, expected", [

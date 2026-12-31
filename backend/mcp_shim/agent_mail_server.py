@@ -213,6 +213,7 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
             headers.setdefault("Authorization", f"Bearer {actor_token}")
         kwargs["headers"] = headers
     error_result = kwargs.pop("error_result", _http_error_result)
+    accept_no_content = kwargs.pop("accept_no_content", False)
     budget = kwargs.pop("total_timeout", None)
     deadline = getattr(_request_budget, "deadline", None)
     if deadline is not None:
@@ -231,7 +232,7 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
         response.raise_for_status()
         _state["offline_until"] = 0.0
         _state["last_error"] = None
-        data = None if response.status_code == 204 else response.json()
+        data = None if accept_no_content and response.status_code == 204 else response.json()
         if actor_token:
             data = _redact_actor_credential(data, actor_token)
         return {"ok": True, "data": data}
@@ -301,7 +302,7 @@ def synth_city_read_maintainer_messages(team_id: int) -> dict:
 def synth_city_mark_maintainer_message_read(team_id: int, message_id: int) -> dict:
     """Mark a maintainer message as read for a team you supervise."""
     return _actor_request("POST", f"/maintainer-messages/{message_id}/read",
-                          external_supervisor=True, params={"team_id": team_id})
+                          external_supervisor=True, accept_no_content=True, params={"team_id": team_id})
 
 
 @mcp.tool()

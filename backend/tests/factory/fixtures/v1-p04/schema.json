@@ -2222,6 +2222,18 @@
           "title": "Maintainer Attention",
           "type": "array"
         },
+        "maintainer_attention_next": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Maintainer Attention Next"
+        },
         "next_actor_coverage_complete": {
           "title": "Next Actor Coverage Complete",
           "type": "boolean"
