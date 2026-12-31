@@ -72,17 +72,17 @@ async def credit_open_end_times(db, began: datetime, newest: datetime, lost: tim
     """Only deadlines that were live and provably established in the relevant interval receive credit."""
     from app.services.github_dispatch_service import HANDOFF_QUEUE_TTL
 
+    def addition(end: datetime, window: timedelta) -> timedelta:
+        # A deadline created during a proven hold gets only the portion since it was set.
+        return min(lost, newest + window - end) if during_hold else lost
+
     item, revision = GithubWorkItem, GithubAttemptScopeRevision
     lifetime = timedelta(seconds=settings.github_continuation_proposal_expiry_seconds)
-    for model, column, window, conditions in (
-        (item, item.handoff_expires_at, HANDOFF_QUEUE_TTL, (item.handoff_state == "queued",)),
-        (revision, revision.expires_at, lifetime, (revision.status.in_(("proposed", "approved")),
-                                               revision.acknowledged_at.is_(None))),
-    ):
-        for row in await db.scalars(select(model).where(*conditions, column > began,
-                 column <= newest + window).order_by(model.id).with_for_update()):
-            end = getattr(row, column.key)
-            # A deadline created during a proven hold gets only the portion since it was set.
-            addition = min(lost, newest + window - end) if during_hold else lost
-            setattr(row, column.key, end + addition)
+    for queued in await db.scalars(select(item).where(item.handoff_state == "queued", item.handoff_expires_at > began,
+            item.handoff_expires_at <= newest + HANDOFF_QUEUE_TTL).order_by(item.id).with_for_update()):
+        queued.handoff_expires_at += addition(queued.handoff_expires_at, HANDOFF_QUEUE_TTL)
+    for waiting in await db.scalars(select(revision).where(revision.status.in_(("proposed", "approved")),
+            revision.acknowledged_at.is_(None), revision.expires_at > began,
+            revision.expires_at <= newest + lifetime).order_by(revision.id).with_for_update()):
+        waiting.expires_at += addition(waiting.expires_at, lifetime)
     await db.flush()
