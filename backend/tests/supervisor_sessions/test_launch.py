@@ -1093,7 +1093,7 @@ async def test_unknown_choices_get_a_fixed_answer_without_the_input(env, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("held", [None, ("8:1", "free_space"), ("memory", "memory"), "restoring"])
+@pytest.mark.parametrize("held", [None, ("8:1", "free_space"), ("memory", "memory"), "restoring", "restoring, memory"])
 async def test_a_hold_of_the_host_warns_and_does_not_stop_a_launch(env, monkeypatch, held):
     """#3705. The Director learns the kind of the problem, never a folder or a number, and can go on."""
     from app.services import host_levels
@@ -1101,7 +1101,8 @@ async def test_a_hold_of_the_host_warns_and_does_not_stop_a_launch(env, monkeypa
     levels = host_levels.HostLevels(None)
     monkeypatch.setattr("app.services.github_dispatch_service.host_levels", levels)
     monkeypatch.setattr(levels, "holds", lambda: host_levels.Holds(
-        held == "restoring", frozenset({held} if isinstance(held, tuple) else ())))
+        "restoring" in (held or ""), frozenset({("memory", "memory")} if held == "restoring, memory" else
+                                               {held} if isinstance(held, tuple) else ())))
     async with env.sessions() as db:
         warning = (await service.launch_options(db, env.principal, 1, "codex-cli")).host_warning
     assert warning == {
@@ -1110,5 +1111,6 @@ async def test_a_hold_of_the_host_warns_and_does_not_stop_a_launch(env, monkeypa
                                " New work waits until this ends. You can start anyway.",
         ("memory", "memory"): "The host is low on memory. New work waits until this ends. You can start anyway.",
         "restoring": "The factory still reads the host after its start. New work waits until this ends. You can start anyway.",
+        "restoring, memory": "The host is low on memory. New work waits until this ends. You can start anyway.",
     }[held]
     assert (await _launch(env)).state == "running"

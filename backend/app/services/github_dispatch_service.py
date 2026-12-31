@@ -1603,7 +1603,7 @@ class GithubDispatchService:
             return None
         if holds.restoring and not holds.held:
             why = "The factory still reads the host after its start."
-        elif reason == "queued_low_disk":
+        elif holds.held - {MEMORY_KEY}:  # the reason of the dispatcher is the disk also while the holds are restored
             why = "A disk of the host is low on space, filling fast, or read-only."
         else:
             why = "The host is low on memory."
