@@ -14,7 +14,6 @@ from pathlib import Path
 from time import monotonic
 
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
 
 from app.database import AsyncSessionLocal
 from app.models.database import GithubWorkspace
@@ -25,6 +24,7 @@ from app.services.host_reader_process import DiskReading, Space
 logger = logging.getLogger(__name__)
 
 FIRST_SECONDS = 5.0  # a start that stops at once must not leave a cancelled query
+QUERY_SECONDS = 5.0  # for the workspaces; then the round goes on with the last known folders
 INTERVAL_SECONDS = 60.0
 ANSWER_SECONDS = 45.0  # more than all time limits of one round together
 STALE_SECONDS = 150.0
@@ -49,18 +49,36 @@ class HostReader:
         self._latest: tuple[DiskReading, ...] | None = None
         self._read_at = 0.0
         self._workspaces: list[str] = []
+        self._query: asyncio.Task[list[str]] | None = None
         self.on_readings: Callable[[tuple[DiskReading, ...]], None] | None = None  # called after each round
 
     def readings(self) -> tuple[DiskReading, ...] | None:
         """One entry for each disk and for each unknown folder, or None when nothing is known."""
         return self._latest if monotonic() - self._read_at < STALE_SECONDS else None
 
-    async def _read(self) -> None:
+    async def _ask_database(self) -> list[str]:
+        async with self._sessions() as db:
+            return list(await db.scalars(select(GithubWorkspace.path).distinct()))
+
+    async def _update_workspaces(self) -> None:
+        """Take the workspaces from the database, or keep the last known ones.
+
+        A query without an answer is not cancelled: its end can wait for the same database. Only one query waits.
+        """
+        if self._query is None:
+            self._query = asyncio.create_task(self._ask_database())
+        if not (await asyncio.wait({self._query}, timeout=QUERY_SECONDS))[0]:
+            logger.warning("Host reader: workspaces unavailable: no answer")
+            return
+        query, self._query = self._query, None
         try:
-            async with self._sessions() as db:
-                self._workspaces = list(await db.scalars(select(GithubWorkspace.path).distinct()))
-        except SQLAlchemyError as error:  # a full disk can stop the database: read the last known folders
+            self._workspaces = query.result()
+        # All errors: a full disk can stop the database, and the errors of its driver come without a wrapper.
+        except Exception as error:  # noqa: BLE001  (the disks must still be read)
             logger.warning("Host reader: workspaces unavailable: %s", type(error).__name__)
+
+    async def _read(self) -> None:
+        await self._update_workspaces()
         asked_at = monotonic()
         async with asyncio.timeout(ANSWER_SECONDS):
             self._process.stdin.write(json.dumps(self._workspaces).encode() + b"\n")
@@ -112,6 +130,10 @@ class HostReader:
             with suppress(asyncio.CancelledError):
                 await task
             self._latest = None
+            if self._query is not None:
+                self._query.cancel()
+                await asyncio.wait({self._query}, timeout=END_SECONDS)  # its end can wait for the database
+                self._query = None
             if self._process is not None:
                 self._process.stdin.close()  # this ends it
                 try:
