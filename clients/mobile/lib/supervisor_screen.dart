@@ -191,6 +191,8 @@ Stream<TerminalWatchEvent> keepWatching(
             desk._set(_Step.typing);
           case SupervisorStayedUp():
             failures = 0;
+          case SupervisorSize(:final cols, :final rows):
+            out.add(TerminalSize(cols, rows));
           case SupervisorOutput(:final text):
             out.add(TerminalOutput(text));
           case SupervisorNotice(
@@ -241,6 +243,8 @@ Stream<TerminalWatchEvent> keepWatching(
             break; // A watch never asks for the pane.
           case SupervisorStayedUp():
             failures = 0;
+          case SupervisorSize(:final cols, :final rows):
+            out.add(TerminalSize(cols, rows));
           case SupervisorOutput(:final text):
             out.add(TerminalOutput(text));
           case SupervisorNotice(kind: SupervisorNoticeKind.mode):

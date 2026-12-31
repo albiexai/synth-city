@@ -3,6 +3,9 @@ part of 'factory_client.dart';
 // The controller queues at most this much output for one viewer.
 const _maxSupervisorFrame = 256 * 1024;
 
+// The largest side of a pane that the app takes, as in the terminal client.
+const _maxPaneSide = 500;
+
 sealed class SupervisorTerminalEvent {
   const SupervisorTerminalEvent();
 }
@@ -19,6 +22,12 @@ final class SupervisorGranted extends SupervisorTerminalEvent {
 /// A frame arrived a full silent period after the attach. This comes once.
 final class SupervisorStayedUp extends SupervisorTerminalEvent {
   const SupervisorStayedUp();
+}
+
+/// The size of the pane. It comes before each picture of the screen.
+final class SupervisorSize extends SupervisorTerminalEvent {
+  const SupervisorSize(this.cols, this.rows);
+  final int cols, rows;
 }
 
 final class SupervisorOutput extends SupervisorTerminalEvent {
@@ -225,6 +234,16 @@ final class _SupervisorConnection with WidgetsBindingObserver {
       if (type == 'ping') {
         // Without an answer the controller closes the socket after 60 seconds.
         socket.add('{"type":"pong"}');
+        return;
+      }
+      // Any other size keeps the last one.
+      if (value
+          case {'type': 'size', 'cols': final int cols, 'rows': final int rows}
+          when cols > 0 &&
+              cols <= _maxPaneSide &&
+              rows > 0 &&
+              rows <= _maxPaneSide) {
+        events.add(SupervisorSize(cols, rows));
         return;
       }
       final kind = _supervisorNotices[type];

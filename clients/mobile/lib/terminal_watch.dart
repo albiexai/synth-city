@@ -13,6 +13,12 @@ final class TerminalReconnecting extends TerminalWatchEvent {
   const TerminalReconnecting();
 }
 
+/// The grid of the pane. The output after it was drawn for this size.
+final class TerminalSize extends TerminalWatchEvent {
+  const TerminalSize(this.cols, this.rows);
+  final int cols, rows;
+}
+
 final class TerminalOutput extends TerminalWatchEvent {
   const TerminalOutput(this.text);
   final String text;

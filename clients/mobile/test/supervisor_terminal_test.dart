@@ -170,6 +170,41 @@ void main() {
     expect(answers, ['{"type":"pong"}']);
   });
 
+  test(
+    'gives each pane size before its screen, never a senseless one',
+    () async {
+      controller.serve = (socket) async {
+        socket.listen((_) {});
+        for (final size in [
+          {'cols': 100, 'rows': 30},
+          {'cols': 0, 'rows': 30},
+          {'cols': 100, 'rows': 501},
+          {'cols': '100', 'rows': 30},
+          {'cols': 80.5, 'rows': 24},
+          {'rows': 24},
+          {'cols': 500, 'rows': 1},
+        ]) {
+          socket.add(jsonEncode({'type': 'size', ...size}));
+          socket.add(utf8.encode('x'));
+        }
+        await socket.close(1000);
+      };
+
+      final events = await watch().toList();
+
+      expect(
+        [
+          for (final event in events)
+            if (event case SupervisorSize(:final cols, :final rows))
+              '${cols}x$rows'
+            else if (event case SupervisorOutput(:final text))
+              text,
+        ],
+        ['100x30', 'x', 'x', 'x', 'x', 'x', 'x', '500x1', 'x'],
+      );
+    },
+  );
+
   test('never sends a binary frame in watch', () async {
     final sent = Completer<List<Object?>>();
     controller.serve = (socket) async {

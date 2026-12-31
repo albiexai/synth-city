@@ -96,7 +96,7 @@ class _TerminalScreenState extends State<TerminalScreen>
   String? _message;
   String? _notice;
   bool _over = false; // Reconnect cannot help.
-  xterm.Terminal? _terminal;
+  _WatchTerminal? _terminal;
   StreamSubscription<TerminalWatchEvent>? _feed;
   ModalRoute<dynamic>? _route;
   bool _started = false;
@@ -236,6 +236,8 @@ class _TerminalScreenState extends State<TerminalScreen>
                 _hasWatched = true;
                 _status = _Status.live;
               });
+            case TerminalSize(:final cols, :final rows):
+              setState(() => _terminal?.takePaneSize(cols, rows));
             case TerminalOutput(:final text):
               try {
                 _terminal?.write(text);
@@ -499,9 +501,10 @@ class _ImmersiveBarsState extends State<_ImmersiveBars> {
   Widget build(BuildContext context) => const SizedBox.shrink();
 }
 
-// The relay attaches tmux with an unsized PTY and this viewer sends no resize
-// frames. tmux and xterm therefore start at 80×24. Scale the rendered grid,
-// never its row/column counts, when the phone or the reader changes zoom.
+// This viewer sends no resize frames. The grid is 80×24, the size of the
+// relay's unsized PTY, until the controller gives the size of the Supervisor's
+// pane. Scale the rendered grid, never its row/column counts, when the phone or
+// the reader changes zoom.
 class _WatchViewport extends StatelessWidget {
   const _WatchViewport({required this.view, required this.zoom});
   final double zoom;
@@ -556,6 +559,8 @@ class _WatchTerminal extends xterm.Terminal {
         maxLines: 1000,
         inputHandler: null,
         mouseHandler: null,
+        // A new size never wraps a row that the pane did not wrap.
+        reflowEnabled: false,
         // TerminalView otherwise installs an OS clipboard writer.
         onClipboardStore: (_, _) {},
         clipboardDecoder: (_, _) => null,
@@ -567,6 +572,9 @@ class _WatchTerminal extends xterm.Terminal {
   // the phone's layout owns the relay geometry.
   @override
   void resize(int width, int height, [int? pixelWidth, int? pixelHeight]) {}
+
+  /// Only the controller's size message changes the grid.
+  void takePaneSize(int cols, int rows) => super.resize(cols, rows);
 
   // Display link text, not an actionable or retained OSC 8 URI.
   @override

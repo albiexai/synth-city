@@ -98,6 +98,18 @@ const _dropped = SupervisorEnded(1001, 'disconnect');
 String _text(WidgetTester tester) =>
     tester.widget<xterm.TerminalView>(_view).terminal.buffer.getText();
 
+xterm.Terminal _model(WidgetTester tester) =>
+    tester.widget<xterm.TerminalView>(_view).terminal;
+
+/// A pane as the controller sends it: its size, then a cleared screen with a
+/// full-width rule and the cursor after the prompt on the line above the last.
+List<SupervisorTerminalEvent> _pane(int cols, int rows) => [
+  SupervisorSize(cols, rows),
+  SupervisorOutput(
+    '\x1b[0m\x1b[H\x1b[2J${'=' * cols}\x1b[${rows - 1};1H> \x1b[${rows - 1};3H',
+  ),
+];
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(loadSdkFonts);
@@ -358,6 +370,59 @@ void main() {
     expect(waiting.open, hasLength(1));
   });
 
+  for (final window in const [Size(390, 844), Size(1280, 800)]) {
+    testWidgets('typed text stands on the input line, ${window.width} wide', (
+      tester,
+    ) async {
+      final feeds = await _watch(tester);
+      tester.view.physicalSize = window;
+      await _send(tester, feeds, [_attached]);
+      for (final (cols, rows) in const [(80, 24), (132, 43), (60, 20)]) {
+        await _send(tester, feeds, [
+          ..._pane(cols, rows),
+          const SupervisorOutput('typed'),
+        ]);
+        final model = _model(tester);
+        String line(int row) =>
+            model.buffer.lines[model.buffer.scrollBack + row].getText();
+        expect((model.viewWidth, model.viewHeight), (cols, rows));
+        expect(line(rows - 2), '> typed');
+        // The pane's widest row stays one row, inside the window.
+        expect(line(0), '=' * cols);
+        expect(line(1), isEmpty);
+        expect(
+          tester.getTopRight(_view).dx - tester.getTopLeft(_view).dx,
+          closeTo(window.width, 0.01),
+        );
+      }
+    });
+  }
+
+  testWidgets('keeps 80 by 24 without a size, and wraps no earlier row', (
+    tester,
+  ) async {
+    final feeds = await _watch(tester);
+    await _send(tester, feeds, [_attached, _output]);
+    final first = _model(tester);
+    expect((first.viewWidth, first.viewHeight), (80, 24));
+
+    final row = 'a' * 100;
+    await _send(tester, feeds, [
+      const SupervisorSize(100, 5),
+      SupervisorOutput('\x1b[H\x1b[2J$row${'\r\n' * 8}'),
+    ]);
+    final lines = first.buffer.lines.length;
+    await _send(tester, feeds, [const SupervisorSize(40, 5)]);
+    expect(first.buffer.lines.length, lines);
+
+    // A new connection has no size until the controller sends one.
+    await _send(tester, feeds, [_dropped]);
+    await tester.pump(const Duration(seconds: 1));
+    await _send(tester, feeds, [_attached]);
+    final next = _model(tester);
+    expect((next.viewWidth, next.viewHeight), (80, 24));
+  });
+
   _controlTests();
   _typingTests();
   _actionTests();
@@ -377,6 +442,30 @@ void main() {
         await expectLater(
           find.byType(MaterialApp),
           matchesGoldenFile('goldens/watch_${mode.name}$suffix.png'),
+        );
+      });
+    }
+  }
+
+  for (final mode in Brightness.values) {
+    for (final scale in [1.0, 2.0]) {
+      testWidgets('wide pane golden, ${scale}x text in ${mode.name}', (
+        tester,
+      ) async {
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final feeds = await _watch(tester, mode: mode);
+        await _send(tester, feeds, [
+          _attached,
+          ..._pane(120, 36),
+          const SupervisorOutput('typed text on the input line'),
+        ]);
+        await tester.pumpAndSettle();
+
+        final suffix = scale == 1.0 ? '' : '_200pct';
+        await expectLater(
+          find.byType(MaterialApp),
+          matchesGoldenFile('goldens/supervisor_pane_${mode.name}$suffix.png'),
         );
       });
     }
@@ -596,6 +685,11 @@ void _typingTests() {
     expect(find.text('Typing'), findsOneWidget);
     await _tap(tester, find.text('Enter'));
     expect(screen.sent, [SupervisorKey.enter.bytes]);
+
+    // The typing connection gets the pane size too.
+    await _send(tester, screen.type, _pane(100, 30));
+    final model = _model(tester);
+    expect((model.viewWidth, model.viewHeight), (100, 30));
   });
 
   testWidgets('a notice about output keeps the unsent text', (tester) async {
