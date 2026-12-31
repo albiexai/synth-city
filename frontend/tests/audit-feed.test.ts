@@ -46,6 +46,15 @@ describe("buildFeed rows", () => { // invariant
     expect(rows[0].team).toMatchObject({ name: "Release crew", deleted: false, href: "/teams/1" });
   });
 
+  it("says that an admin let new work start despite a problem of the host, and when that ended", () => {
+    const factory = { team_preset_id: null, team_context_key: null, scope_id: null, item_id: null, context_snapshot: {} };
+    const { rows } = buildFeed(["host_hold_exception_started", "host_hold_exception_ended", "host_hold_exception_ended_on_start"]
+      .map((kind, index) => event(kind, index, factory)), CTX);
+    expect(rows.map((row) => `${row.action} ${row.subject?.text}`)).toEqual([
+      "let new work start despite a problem of the host",
+      "ended the exception for a problem of the host", "ended the exception for a problem of the host"]);
+  });
+
   it("never shows a kind code, a member id or a slot name credited to the operator", () => {
     const unknown = buildFeed([event("brand_new_kind", 5)], CTX).rows;
     expect(unknown[0].action).toBe("did something that Synth City does not describe on");

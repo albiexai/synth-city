@@ -3911,3 +3911,24 @@ async def _check_readiness_confirms_antigravity_identity_by_its_registered_execu
     readiness = await client.get(f"/api/v1/agent-teams/github-scopes/{scope.id}/activation-readiness")
     codes = {blocker["code"] for blocker in readiness.json()["blockers"]}
     assert ("owner_binding_native_identity" not in codes) is confirmed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planned,launched", [("queued_low_disk", None), (None, "queued_low_memory"), ("queued_low_disk",) * 2])
+async def test_a_hold_of_the_host_warns_in_the_plan_and_the_launch_goes_on(client, db, tmp_path, monkeypatch, planned, launched):
+    """#3705. The warning is not a part of the plan hash: a hold that comes or goes refuses no confirmed launch."""
+    from app.services.github_dispatch_service import github_dispatch_service
+
+    preset = await agent_team_service.create_preset(db, AgentTeamPresetCreate(name="Held team", slots=[
+        AgentTeamSlotCreate(display_name="Worker", provider="codex-cli", repo_path=str(tmp_path))]))
+    await direct(db, preset.id)
+    spawned = []
+    monkeypatch.setattr("app.services.agent_team_service.spawn_session", lambda *_args, **_kwargs: spawned.append(1) or {
+        "session_name": "held", "tmux_target": "held:0.0", "pane_pid": 2**30})
+    url = f"/api/v1/agent-teams/presets/{preset.id}"
+    monkeypatch.setattr(github_dispatch_service, "_host_wait_reason", lambda **_: planned)
+    plan = (await client.post(f"{url}/plan-launch", json={})).json()
+    assert (plan["host_warning"] is not None) is (planned is not None) and plan["can_launch"]
+    monkeypatch.setattr(github_dispatch_service, "_host_wait_reason", lambda **_: launched)
+    reply = await client.post(f"{url}/launch", json={"confirm_plan_hash": plan["plan_hash"]})
+    assert reply.status_code == 200 and spawned == [1]

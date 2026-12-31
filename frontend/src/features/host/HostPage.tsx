@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { CircleCheck, CircleHelp, OctagonAlert, TriangleAlert } from 'lucide-react'
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { usePermissions } from '@/features/auth/usePermissions'
 import { DiskHistory, Spark, type Limits } from './FreeSpaceChart'
-import { amount, GIB, hostView, readHostReport, type Disk, type HostReport, type Tone } from './hostReport'
+import { amount, clockTime, endException, GIB, hostView, readHostReport, startException, type Disk, type HostReport, type Problem, type Tone } from './hostReport'
 import { readHostSettings, type HostSettings } from './hostSettings'
 
 const REFRESH_MS = 60_000
@@ -85,6 +87,7 @@ function HostReportView() {
       : <p role="status">Reading the host…</p>)}
     {view && <>
       <State {...view.state} />
+      <Problems problems={view.problems} report={read.report} reload={reload} />
       <section className="space-y-2" aria-labelledby="host-disks">
         <div className="flex flex-wrap items-baseline gap-x-3"><h2 id="host-disks" className="font-semibold">Disk space</h2>
           {settings && <span className="text-xs text-muted-foreground">Dashed line: warning limit. Dotted line: critical limit</span>}
@@ -106,6 +109,38 @@ function State({ tone, title, lines }: { tone: Tone; title: string; lines: strin
     <div className="min-w-0 space-y-1 break-words"><p className="text-lg font-semibold leading-tight">{title}</p>
       {lines.map(line => <p key={line} className="text-sm">{line}</p>)}</div>
   </Card>
+}
+
+/** "Start new work anyway", one for each problem (#3705). The server decides again: this read can be a minute old. */
+function Problems({ problems, report, reload }: { problems: Problem[]; report: HostReport | null; reload: () => void }) {
+  const [error, setError] = useState<string | null>(null)
+  // The report that an action was based on: until the next one arrives, the page does not know the result.
+  const [used, setUsed] = useState<HostReport | null>(null)
+  const act = async (action: () => Promise<unknown>) => {
+    setUsed(report); setError(null)
+    await action().catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'The answer is not known.'))
+    reload()
+  }
+  const button = { variant: 'outline', className: 'min-h-11 md:min-h-9', disabled: used === report } as const
+  return <>
+    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    {problems.length > 0 && <Card role="group" aria-label="Problems that hold new work" className="divide-y">
+      {problems.map(({ source, reason, sentence, exception }) => <div key={`${source} ${reason}`} className="flex flex-wrap items-center justify-between gap-3 p-4">
+        <div className="min-w-0 break-words text-sm"><p className="font-semibold">{sentence}</p>
+          <p className="text-muted-foreground">{exception ? `New work starts anyway until ${clockTime(exception.until)}, or until this problem ends.` : 'New work waits.'}</p></div>
+        {exception ? <Button {...button} aria-label={`End now: ${sentence}`} onClick={() => void act(() => endException(exception.id))}>End now</Button>
+          : <AlertDialog>
+            <AlertDialogTrigger asChild><Button {...button} aria-label={`Start new work anyway: ${sentence}`}>Start new work anyway</Button></AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader><AlertDialogTitle>Start new work anyway?</AlertDialogTitle>
+                <AlertDialogDescription className="break-words">{sentence}. New work starts despite this problem until it ends, for 4 hours at most. You can end this earlier. Other problems still hold new work. The audit log keeps your name.</AlertDialogDescription></AlertDialogHeader>
+              <AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogAction onClick={() => void act(() => startException(source, reason))}>Start new work</AlertDialogAction></AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>}
+      </div>)}
+    </Card>}
+  </>
 }
 
 function DiskRow({ disk, limits, now, step, binned, open, toggle }: {

@@ -122,6 +122,20 @@ it('shows Launch when you have no Supervisor, and builds the request from the di
   expect(calls.some((call) => call.path.startsWith('providers/') && call.path.endsWith('/launch-options'))).toBe(false)
 })
 
+it.each([undefined, null, 'The host is low on memory. New work waits until this ends. You can start anyway.'])(
+  'shows a warning of the host in the dialog, and launches in each case: %s', async (warning) => {
+    serve({ rows: [] }, (call) => call.path === 'supervisor-sessions/launch-options'
+      ? json({ default_model: null, default_effort: null, team_models: [], host_warning: warning }) : undefined)
+    const actor = userEvent.setup()
+    const onSubmit = vi.fn(async () => null)
+    render(<LaunchDialog teams={TEAMS} loading={false} busy={false} onSubmit={onSubmit} onClose={() => undefined} />)
+    const dialog = screen.getByRole('dialog')
+    await within(dialog).findByRole('option', { name: 'Harness default' })
+    expect(within(dialog).queryByText(/New work waits/)?.textContent).toBe(warning ?? undefined)
+    await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+  })
+
 it('keeps the selected team and harness model options when an earlier read finishes late', async () => {
   let release: (response: Response) => void = () => undefined
   serve({ rows: [] }, (call) => call.path === 'supervisor-sessions/launch-options' && new URLSearchParams(call.query).get('preset_id') === '7'
@@ -230,7 +244,7 @@ it.each(STATES)('renders the %s state with its text and controls', async (_name,
 
 it('shows the own Supervisor first and lets the user switch to a watch-only terminal', async () => {
   serve({ rows: [
-    session({ id: 9, owner_user_id: 2, preset_id: 11, provider: 'codex-cli', my_role: 'watch' }),
+    session({ id: 9, owner_user_id: 2, preset_id: 11, provider: 'codex-cli', my_role: 'watch', serves: [11] }),
     session({ id: 4, state: 'stopped' }),
     session({ id: 6 }),
   ] })

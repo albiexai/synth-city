@@ -516,8 +516,14 @@ void main() {
   testWidgets('a chosen mode stays when the harness changes', (tester) async {
     final factory = _Factory();
     await _show(tester, factory);
+    final answers = find.textContaining(
+      'Chat messages wait too. Each chat answer needs a permission there. '
+      'What your own settings already allow',
+    );
     await _tap(tester, find.text('Ask in the terminal'));
+    expect(answers, findsOneWidget); // Claude Code
     await _choose(tester, 'Harness', 'Codex CLI');
+    expect(answers, findsOneWidget);
     await _tap(tester, _launch);
     expect(factory.posts.single['provider'], 'codex-cli');
     expect(factory.posts.single['permission_mode'], 'ask');

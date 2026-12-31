@@ -154,6 +154,7 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
             {refusal.detail && <p>{refusal.detail}</p>}
           </div>
         )}
+        {options?.host_warning && <p role="status" className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-sm text-amber-800 dark:text-amber-300">{options.host_warning}</p>}
         <DialogFooter>
           <Button type="button" variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
           <Button type="button" disabled={busy || !ready} onClick={() => void submit()}><Play className="mr-2 size-4" />Launch</Button>

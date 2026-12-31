@@ -2,17 +2,18 @@
 import asyncio
 import sqlite3
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.base import stop_broken_connections_at_once
-from app.models.database import HostHold, HostLevel, HostReading
-from app.services import host_disks, host_levels, host_reader
+from app.models.database import FactoryAuditEvent, HostHold, HostHoldException, HostLevel, HostReading
+from app.services import factory_audit_service as audit, host_disks, host_levels, host_reader
 from app.services.host_disks import Disk, FolderDisk
 from app.services.host_reader_process import DiskReading, Space
 from tests.test_host_monitoring_storage import NOW, monitoring_db  # noqa: F401 - the fixture
@@ -595,3 +596,181 @@ async def test_the_windows_drive_has_its_own_hold_setting_and_unknown_answer(wat
     for _ in range(7):  # another Linux disk took the place of the first: its level ends, the silent drive keeps its own
         watch.read(silent, disk(device="8:2"))
     assert watch.holds().held == {("windows:D", "free_space")}
+
+
+SPACE, OTHER = ("8:1", "free_space"), ("8:2", "free_space")
+HOURS = 3600
+
+
+async def allowed(_db):
+    """The route checks who asks. These tests are about what happens then."""
+
+
+async def grant(levels, sessions, key=SPACE, check=allowed):
+    async with sessions() as db:
+        return await levels.start_exception(db, key, audit.derive_actor(actor_kind="operator"), check)
+
+
+async def exception_events(sessions):
+    async with sessions() as db:
+        assert len(list(await db.scalars(select(HostHoldException)))) <= 1
+        return [(event.event_kind.removeprefix("host_hold_exception_"), event.sanitized_reason, event.actor_kind)
+                for event in await db.scalars(select(FactoryAuditEvent).order_by(FactoryAuditEvent.id))]
+
+
+@pytest.fixture
+def excepted(clock, monitoring_db):  # noqa: F811
+    """A disk that holds new work, and the database of its exception."""
+    _, sessions, _ = monitoring_db
+    levels = recorded_levels(sessions, [])
+
+    def read(*rows, seconds=60):
+        clock.seconds += seconds
+        levels.observe(rows)
+
+    levels.read = read
+    read(disk(**CRITICAL), disk("8:2", "/tmp", **CRITICAL))
+    return levels, sessions
+
+
+@pytest.mark.parametrize("end", ["4 hours", "wall clock", "steady clock", "problem", "admin"])
+async def test_an_exception_ends_and_work_waits_again(excepted, clock, monkeypatch, end):
+    """#3705. Each end counts at once, and the audit log has one entry for it."""
+    levels, sessions = excepted
+    granted = await grant(levels, sessions)
+    assert levels.holds() == (False, {OTHER}) and levels.levels()[SPACE].level == "critical"
+    for row in (disk(**CRITICAL), unknown()):  # neither a repeated nor an unknown reading ends it
+        levels.read(row, disk("8:2", "/tmp", **CRITICAL))
+        assert set(levels.exceptions()) == {SPACE}
+    if end != "problem":
+        clock.seconds = 60 + 4 * HOURS - 1
+        assert set(levels.exceptions()) == {SPACE}
+
+    reason, actor = "expired", "system"
+    if end == "4 hours":
+        clock.seconds += 1
+    elif end == "wall clock":  # the host slept: only the wall clock went on
+        monkeypatch.setattr(host_levels, "_now", lambda: NOW + timedelta(hours=5))
+    elif end == "steady clock":  # someone set the wall clock back
+        monkeypatch.setattr(host_levels, "_now", lambda: NOW - timedelta(days=1))
+        clock.seconds += 1
+    elif end == "problem":
+        reason = "problem_ended"
+        for _ in range(6):
+            levels.read(disk(), disk("8:2", "/tmp", **CRITICAL))
+    else:
+        reason, actor = "ended_by_admin", "operator"
+        assert levels.end_exception(granted.id, audit.derive_actor(actor_kind="operator"))
+        assert not levels.end_exception(granted.id, audit.derive_actor(actor_kind="operator"))
+    assert not levels.exceptions()
+    if end == "problem":
+        assert levels.holds().held == {OTHER}
+        levels.read(disk(**CRITICAL), disk("8:2", "/tmp", **CRITICAL))  # the same condition again is a new problem
+    assert levels.holds().held == {SPACE, OTHER}
+
+    levels.observe(())  # also a failed round notes the end
+    await levels.store_ended_exceptions()
+    await levels.store_ended_exceptions()
+    assert await exception_events(sessions) == [("started", None, "operator"), ("ended", reason, actor)]
+
+
+async def test_an_exception_is_only_for_a_problem_that_holds_and_never_longer(excepted, clock):
+    """#3705. A refused request changes nothing, so nobody extends an exception."""
+    levels, sessions = excepted
+    first = await grant(levels, sessions)
+    clock.seconds += HOURS
+    for key, code in ((SPACE, "exception_running"), (("8:1", "read_only"), "no_hold"), (("8:9", "free_space"), "no_hold")):
+        with pytest.raises(host_levels.ExceptionRefused, match=code):
+            await grant(levels, sessions, key)
+    levels._restoring = True
+    with pytest.raises(host_levels.ExceptionRefused, match="restoring"):
+        await grant(levels, sessions, OTHER)
+    levels._restoring = False
+    assert levels.exceptions() == {SPACE: first}
+    assert await exception_events(sessions) == [("started", None, "operator")]
+
+
+async def test_two_requests_at_once_start_one_exception(excepted):
+    levels, sessions = excepted
+    both = await asyncio.gather(*(grant(levels, sessions) for _ in range(2)), return_exceptions=True)
+    assert sorted(type(one).__name__ for one in both) == ["ExceptionRefused", "HoldException"]
+    assert await exception_events(sessions) == [("started", None, "operator")]
+
+
+async def test_a_problem_that_ends_during_the_store_starts_no_exception(excepted):
+    levels, sessions = excepted
+
+    async def ends_meanwhile(_db):
+        original, levels._levels = levels._levels, {OTHER: levels._levels[OTHER]}
+        assert original.keys() == {SPACE, OTHER}
+
+    with pytest.raises(host_levels.ExceptionRefused, match="no_hold"):
+        await grant(levels, sessions, check=ends_meanwhile)
+    levels.read(disk(**CRITICAL), disk("8:2", "/tmp", **CRITICAL))
+
+    async with sessions() as db:
+        commit, commits = db.commit, []
+
+        async def commit_and_end():
+            await commit()
+            commits.append(1)
+            if len(commits) == 2:  # stored: now the same condition starts again as a new problem
+                levels._levels[SPACE] = host_levels.Level("critical", NOW, host_levels.uuid4(), NOW)
+
+        db.commit = commit_and_end
+        with pytest.raises(host_levels.ExceptionRefused, match="no_hold"):
+            await levels.start_exception(db, SPACE, audit.derive_actor(actor_kind="operator"), allowed)
+    assert levels.holds().held == {SPACE, OTHER}
+    await levels.store_ended_exceptions()
+    assert await exception_events(sessions) == [
+        ("started", None, "operator"), ("ended", "problem_ended", "system")]
+
+
+async def test_a_database_that_refuses_starts_no_exception_and_delays_no_end(excepted, monkeypatch):
+    """#3705. The start is stored before it counts. The end counts first, and its row and entry follow."""
+    levels, sessions = excepted
+    record = audit.record_event
+
+    async def refuse(*_, **__):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(audit, "record_event", refuse)
+    with pytest.raises(OSError):
+        await grant(levels, sessions)
+    assert not levels.exceptions() and levels.holds().held == {SPACE, OTHER}
+    monkeypatch.setattr(audit, "record_event", record)
+
+    monkeypatch.setattr(host_levels, "RETRY_SECONDS", 0.05)
+    async with asyncio.timeout(30), levels.running(Reader(0, disk(**CRITICAL))):  # with the real writer
+        granted = await grant(levels, sessions)
+        monkeypatch.setattr(audit, "record_event", refuse)
+        levels.end_exception(granted.id, audit.derive_actor(actor_kind="operator"))
+        await levels.store_ended_exceptions()
+        assert levels.holds().held == {SPACE}
+        assert await exception_events(sessions) == [("started", None, "operator")]
+        monkeypatch.setattr(audit, "record_event", record)
+        while len(await exception_events(sessions)) < 2:
+            await asyncio.sleep(0.02)
+    assert await exception_events(sessions) == [("started", None, "operator"), ("ended", "ended_by_admin", "operator")]
+
+
+async def test_no_exception_after_a_start_with_a_restored_backup(excepted, clock, tmp_path):
+    levels, sessions = excepted
+    await grant(levels, sessions)
+    await levels.store()
+    async with sessions() as db:  # the hold stays stored, whatever the exception says
+        assert {(row.disk_key, row.reason) for row in await db.scalars(select(HostHold))} == {SPACE, OTHER}
+        source = db.get_bind().url.database
+    backup = tmp_path / "backup.db"
+    with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(backup)) as copy:
+        original.backup(copy)
+    clock.seconds += 60
+    engine = create_async_engine(f"sqlite+aiosqlite:///{backup}")
+    try:
+        restored = async_sessionmaker(engine, expire_on_commit=False)
+        second = recorded_levels(restored, [])
+        await second.restore()
+        assert second.holds().held == {SPACE, OTHER} and not second.exceptions()
+        assert await exception_events(restored) == [("started", None, "operator"), ("ended_on_start", None, "system")]
+    finally:
+        await engine.dispose()

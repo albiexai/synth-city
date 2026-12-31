@@ -17,10 +17,11 @@ from typing import NamedTuple
 from uuid import UUID, uuid4
 
 from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import AsyncSessionLocal
-from app.models.database import HostHold, HostLevel, HostReading
-from app.services import host_settings
+from app.models.database import HostHold, HostHoldException, HostLevel, HostReading
+from app.services import factory_audit_service as audit, host_settings
 from app.services.host_sign_of_life import progress as loop_progress
 from app.services.host_growth import GrowthHistory, GrowthLimits
 from app.services.host_memory import MEMORY_KEY, MEMORY_KEYS, SWAP_KEY, MemoryCondition, MemoryHold, MemoryReading, read_memory
@@ -40,6 +41,7 @@ QUEUE_SECONDS = 600.0  # rounds that are not stored yet are kept and tried again
 RETRY_SECONDS = 60.0  # waiting rounds are tried again at least this often, also when the reader gives no round
 STOP_SECONDS = 5.0  # the longest time of a stop: the reader's end, the restore and the last attempt to store
 RESTORE_LIMIT_SECONDS = 300.0  # then the restore of the stored levels is given up
+EXCEPTION_SECONDS = 4 * 3600  # an admin can start new work despite one problem for this long at most (#3705)
 _RANK = {None: 0, "warning": 1, "critical": 2}
 
 
@@ -71,6 +73,20 @@ def _may_hold(policy, disk: str, reason: str) -> bool:
 class Holds(NamedTuple):
     restoring: bool  # the kept holds are not restored yet: that is not "no hold"
     held: frozenset[tuple[str, str]]  # the sources and conditions whose holds count now
+
+
+class ExceptionRefused(Exception):
+    """An exception that cannot start: the message is the code of the reason."""
+
+
+@dataclass(frozen=True)
+class HoldException:
+    """New work starts despite this one problem. A problem that ends and comes back is another one."""
+    id: UUID
+    granted_at: datetime
+    expires_at: datetime
+    problem: UUID | datetime  # the start of the level, or of the memory hold
+    clock: float  # the steady clock at the start: nobody can set it, and it stands still while the host sleeps
 
 
 @dataclass
@@ -109,6 +125,9 @@ class HostLevels:
         # The time, readings, levels and immediate memory hold of each round not yet stored.
         self._rounds: deque[tuple[float, list[dict], dict, MemoryHold | None]] = deque()
         self._untold: deque[dict] = deque()
+        self._exceptions: dict[tuple[str, str], HoldException] = {}
+        self._ended: list[tuple[HoldException, tuple[str, str], str, dict]] = []  # still to be stored: reason, actor
+        self._exception_writes = asyncio.Lock()
         self._round: float | None = None
         self._restoring = self._given_up = False  # `running` restores; `restoring` lasts until then
         self._stopping = False
@@ -125,7 +144,108 @@ class HostLevels:
                 and level.level == "critical" and level.read_at and _may_hold(policy, *key)}
         if self._memory.hold and policy.hold_memory:
             held.add(MEMORY_KEY)
-        return Holds(self._restoring, frozenset(held))
+        return Holds(self._restoring, frozenset(held - self.exceptions().keys()))
+
+    def _problem(self, key: tuple[str, str]) -> UUID | datetime | None:
+        """What tells this problem from an earlier one with the same key. None: there is no problem that can hold."""
+        if key == MEMORY_KEY:
+            return self._memory.hold and self._memory.hold.started_at
+        level = self._levels.get(key)
+        return level.start_id if level and level.level == "critical" else None
+
+    def _why_ended(self, key: tuple[str, str], granted: HoldException) -> str | None:
+        if self._problem(key) != granted.problem:
+            return "problem_ended"
+        if _now() >= granted.expires_at or monotonic() - granted.clock >= EXCEPTION_SECONDS:
+            return "expired"
+        return None
+
+    def exceptions(self) -> dict[tuple[str, str], HoldException]:
+        """The exceptions that count now. An ended one is gone here at once, before its end is stored."""
+        return {key: granted for key, granted in self._exceptions.items() if not self._why_ended(key, granted)}
+
+    def _note_ended_exceptions(self) -> None:
+        for key, granted in list(self._exceptions.items()):
+            if reason := self._why_ended(key, granted):
+                self._end(key, reason, audit.derive_actor(actor_kind="system"))
+
+    def _end(self, key: tuple[str, str], reason: str, actor: dict) -> None:
+        self._ended.append((self._exceptions.pop(key), key, reason, actor))
+        self._new.set()
+
+    def end_exception(self, exception_id: UUID, actor: dict) -> bool:
+        """The problem holds new work again at once. False: no such exception runs."""
+        key = next((key for key, granted in self.exceptions().items() if granted.id == exception_id), None)
+        if key is not None:
+            self._end(key, "ended_by_admin", actor)
+        return key is not None
+
+    async def start_exception(self, db: AsyncSession, key: tuple[str, str], actor: dict,
+                              authorize: Callable[[AsyncSession], Awaitable[None]]) -> HoldException:
+        """Let new work start despite one problem that holds it now. It counts only after it is stored.
+
+        `authorize` checks the caller again, inside the transaction that stores the exception.
+        """
+        await db.commit()  # the transaction of the request does not stay open while this waits
+        async with self._exception_writes:
+            await authorize(db)
+            self._note_ended_exceptions()
+            if self._restoring:
+                raise ExceptionRefused("restoring")
+            if key in self._exceptions:
+                raise ExceptionRefused("exception_running")
+            if key not in self.holds().held:
+                raise ExceptionRefused("no_hold")
+            now, ended = _now(), self._ended.copy()
+            granted = HoldException(uuid4(), now, now + timedelta(seconds=EXCEPTION_SECONDS), self._problem(key), monotonic())
+            try:
+                await self._store_ended(db, ended)
+                factory_id = await read_factory_instance_id(db)
+                await db.execute(delete(HostHoldException).where(  # left by a start that could not read the database
+                    HostHoldException.factory_id == factory_id, HostHoldException.disk_key == key[0],
+                    HostHoldException.reason == key[1]))
+                db.add(HostHoldException(id=granted.id, factory_id=factory_id, disk_key=key[0], reason=key[1],
+                                         granted_at=granted.granted_at, expires_at=granted.expires_at))
+                await audit.record_event(
+                    db, event_kind="host_hold_exception_started", source=__name__, occurred_at=now, actor=actor,
+                    action_outcome="accepted", correlation_id=str(granted.id), after_values={"host_condition": key[1]})
+                await db.commit()
+            except BaseException:  # nobody knows whether it was stored: then its row must go
+                self._ended.append((granted, key, "not_started", audit.derive_actor(actor_kind="system")))
+                raise
+            del self._ended[:len(ended)]
+            self._exceptions[key] = granted
+            self._note_ended_exceptions()  # the problem can have ended during the store
+            if key not in self._exceptions:
+                raise ExceptionRefused("no_hold")
+            return granted
+
+    @staticmethod
+    async def _store_ended(db: AsyncSession, ended: list) -> None:
+        """Delete the rows of ended exceptions. The entry goes with the row, so a repeated write adds no second one."""
+        for granted, key, reason, actor in ended:
+            row = await db.execute(delete(HostHoldException).where(HostHoldException.id == granted.id))
+            if row.rowcount:
+                await audit.record_event(
+                    db, event_kind="host_hold_exception_ended", source=__name__, occurred_at=_now(), actor=actor,
+                    action_outcome="applied", correlation_id=str(granted.id), sanitized_reason=reason,
+                    before_values={"host_condition": key[1]})
+
+    async def store_ended_exceptions(self) -> None:
+        """What the database refuses stays, and the writer of the levels tries it again."""
+        async with self._exception_writes:
+            ended = self._ended.copy()
+            if not ended:
+                return
+            try:
+                async with self._sessions() as db:
+                    await self._store_ended(db, ended)
+                    await db.commit()
+            except Exception as error:  # noqa: BLE001  (a full disk can stop the database)
+                stop_if_cancelled()
+                logger.warning("Host levels: the end of an exception is not stored: %s", type(error).__name__)
+            else:
+                del self._ended[:len(ended)]
 
     def observe(self, readings: tuple[DiskReading, ...]) -> None:
         """Take one round of the reader, empty when it failed. An unknown reading starts no level and ends none."""
@@ -240,6 +360,7 @@ class HostLevels:
             _, _, levels, memory_hold = self._rounds.popleft()
             if not self._rounds:  # the newest levels and holds stay, without their old readings
                 self._rounds.append((clock, [], levels, memory_hold))
+        self._note_ended_exceptions()
         self._new.set()
 
     def _change(self, key: tuple[str, str], found: str | None, now: datetime, clock: float) -> None:
@@ -389,6 +510,8 @@ class HostLevels:
             self._new.clear()
             if not ended.is_set():
                 await self.store()
+                self._note_ended_exceptions()
+                await self.store_ended_exceptions()
                 loop_progress.completed("host-levels")
 
     @asynccontextmanager
@@ -398,6 +521,8 @@ class HostLevels:
         self._restoring, self._given_up, self._stopping, self._early = True, False, False, []
         self._growth.clear()
         self._memory = MemoryCondition()
+        self._exceptions.clear()  # the restore ends the stored ones
+        self._ended.clear()
         reader.on_readings = self.observe
         restore = asyncio.create_task(self._restore_at_start(_now()))
         limit = asyncio.get_running_loop().call_later(RESTORE_LIMIT_SECONDS, self._give_up, restore)
@@ -442,6 +567,7 @@ class HostLevels:
         self._new.set()
         await asyncio.wait({writer})
         await self.store()
+        await self.store_ended_exceptions()
 
     async def _restore_at_start(self, started: datetime) -> None:
         problem = "no answer"  # after a success, `restore` has ended `restoring` already

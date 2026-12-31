@@ -1,4 +1,4 @@
-import { apiFetch } from '@/lib/api'
+import { apiClient, apiFetch } from '@/lib/api'
 import { parseServerTime } from '@/lib/serverTime'
 
 type Space = { free_bytes: number; total_bytes: number; free_files: number | null; total_files: number | null; read_only: boolean }
@@ -9,11 +9,13 @@ type Sample = { observed_at: string; values: (Space & { main?: boolean; folders?
 type Stored = Sample & { source_key: string; kind: string; latest?: Sample }
 type Current = { source_key: string | null; main: boolean; folders: Folder[]; values: Space | null }
 type Level = { source_key: string; reason: string; level: string; started_at: string }
+type Excepted = { id: string; source_key: string; reason: string; expires_at: string }
 export type HostReport = {
   readings: Stored[]
   current_readings: Current[] | null
   current_levels: Level[]
-  current_holds: { restoring: boolean; held: [source: string, reason: string][] }
+  /** `excepted`: an admin lets new work start despite these problems (#3705). An older factory does not send it. */
+  current_holds: { restoring: boolean; held: [source: string, reason: string][]; excepted?: Excepted[] }
   /** Both only in a bounded report (#3687). */
   step_seconds?: number
   left_out?: Record<string, number>
@@ -27,6 +29,8 @@ export type Disk = {
   series: Point[]; trend: string; lastHour: string | null; day: string | null
   heldSince: number | null; held: string; lastKnown: string | null
 }
+/** A problem that holds new work, or that would without its exception. */
+export type Problem = { source: string; reason: string; sentence: string; exception: { id: string; until: number } | null }
 export type HostState = { tone: Tone; title: string; lines: string[] }
 
 /** The reader reads every minute. After this time a value is old (host_reader.STALE_SECONDS). */
@@ -48,6 +52,10 @@ export async function readHostReport(signal: AbortSignal) {
   const sent = Date.parse(response.headers.get('date') ?? '')
   return { report: await response.json() as HostReport, serverAt: Number.isNaN(sent) ? null : sent }
 }
+
+export const startException = (source: string, reason: string) =>
+  apiClient('health/host/exceptions', { method: 'POST', body: JSON.stringify({ source_key: source, reason }) })
+export const endException = (id: string) => apiClient(`health/host/exceptions/${id}`, { method: 'DELETE' })
 
 /** The newest sample of one series, oldest first: the latest one of a bounded report, else the last point. */
 function latestOf(series: Stored[]): Sample | undefined {
@@ -156,6 +164,20 @@ function holdState(report: HostReport, disks: Disk[]): HostState {
   }
 }
 
+function exceptedState(report: HostReport, disks: Disk[], excepted: Excepted[]): HostState {
+  const found = excepted.map(item => problem(disks, item.source_key, item.reason, critical))
+  return { tone: 'warning', title: found.length === 1 ? capital(found[0].sentence) : `The host has ${found.length} problems`,
+    lines: [...found.map(item => item.detail), 'An admin lets new work start anyway.', report.current_readings ? '' : 'The last reading is old.'].filter(Boolean) }
+}
+
+function problemsOf(report: HostReport, disks: Disk[]): Problem[] {
+  const { restoring, held, excepted = [] } = report.current_holds
+  const view = (source: string, reason: string, exception: Problem['exception']) =>
+    ({ source, reason, sentence: capital(problem(disks, source, reason, critical).sentence), exception })
+  return restoring ? [] : [...held.map(([source, reason]) => view(source, reason, null)),
+    ...excepted.map(item => view(item.source_key, item.reason, { id: item.id, until: when(item.expires_at) }))]
+}
+
 function age(ms: number) {
   const minutes = Math.max(1, Math.round(ms / 60_000))
   return minutes < 120 ? `${minutes} minute${minutes === 1 ? '' : 's'}` : `${Math.round(minutes / 60)} hours`
@@ -168,7 +190,7 @@ const leftOut = (report: HostReport) => ['series', 'current_readings', 'current_
 
 /** The first lines of the page. Only a complete, current report without a level says "healthy". */
 function hostState(report: HostReport, disks: Disk[], now: number | null): HostState {
-  const { restoring, held } = report.current_holds
+  const { restoring, held, excepted = [] } = report.current_holds
   const times = report.readings.filter(reading => reading.kind === 'disk').map(reading => when((reading.latest ?? reading).observed_at))
   const newest = times.length ? Math.max(...times) : null
   const unreadable = report.current_readings ? disks.filter(disk => !disk.space) : []
@@ -181,6 +203,10 @@ function hostState(report: HostReport, disks: Disk[], now: number | null): HostS
   if (held.length) {
     const state = holdState(report, disks)
     if (!report.current_readings) state.lines.push('The last reading is old.')
+    return { ...state, lines: [...state.lines, ...unread] }
+  }
+  if (excepted.length) {
+    const state = exceptedState(report, disks, excepted)
     return { ...state, lines: [...state.lines, ...unread] }
   }
   if (!report.current_readings) {
@@ -216,7 +242,8 @@ function hostState(report: HostReport, disks: Disk[], now: number | null): HostS
 /** What is known of the read behind a view. `elapsed`: the time since it was asked for. */
 export type Read = { serverAt: number | null; readAt: number; elapsed: number; failed: boolean }
 
-export function hostView(report: HostReport, { serverAt, readAt, elapsed, failed }: Read): { state: HostState; disks: Disk[] } {
+/** `problems`: only a current read offers them, because each one has an action. */
+export function hostView(report: HostReport, { serverAt, readAt, elapsed, failed }: Read): { state: HostState; disks: Disk[]; problems: Problem[] } {
   const aged = elapsed > STALE_MS
   const disks = diskViews(report, failed || aged || !report.current_readings)
   if (!failed && !aged) {
@@ -227,11 +254,11 @@ export function hostView(report: HostReport, { serverAt, readAt, elapsed, failed
     }
     // A hold or a level does not take away that a part of the host is not shown.
     if (leftOut(report) && !state.lines.includes(LEFT_OUT)) state.lines.push(LEFT_OUT)
-    return { state, disks }
+    return { state, disks, problems: problemsOf(report, disks) }
   }
   const lines = [failed ? 'The host report could not be read.' : 'Select Reload to read the host again.',
     `The values below are from ${clockTime(serverAt ?? readAt)}.`]
   if (report.current_holds.held.length) lines.push('At that time, new work was on hold.')
   if (leftOut(report)) lines.push(LEFT_OUT)
-  return { disks, state: { tone: 'unknown', title: failed ? 'The state of the host is not known' : 'This page is out of date', lines } }
+  return { disks, problems: [], state: { tone: 'unknown', title: failed ? 'The state of the host is not known' : 'This page is out of date', lines } }
 }

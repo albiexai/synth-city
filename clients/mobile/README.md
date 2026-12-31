@@ -163,6 +163,8 @@ On Overview, **Work** names the campaign when exactly one campaign is active or 
 
 With no live campaign or several live campaigns, Overview explains why it shows all-time counts. If the app cannot verify the campaign or its counts, it shows **Campaign work counts unknown**. You can still select all-time counts.
 
+For an admin, Overview shows **Host**: each host problem or **Host healthy**, the last time away, and the teams that still need a start. The app reads the report at most once a minute. An old, partial or failed report never shows as healthy. Members see no host details and ask for none. A factory older than 4.8 has no report, and the app says so.
+
 For active campaigns, Overview and team detail show **N of M done** from the team summary. Issues **closed without delivery** are reported separately and do not count toward M. An unknown scope is never zero; neither an unknown nor a zero denominator produces a progress bar. Tap an unambiguous Overview campaign card to open that specific campaign’s tracked Work. If the team summary cannot be matched to one campaign, the dashboard does not offer a link based on a guess.
 
 Work defaults to **This campaign** when the selected team has an active campaign. With **All teams**, the same default applies only when there is a single live campaign. Choose **All time** to widen the list. The count names its scope; older controllers that ignore the campaign filter show **all time** without a scope control.

@@ -1,6 +1,7 @@
 """Operations findings: stuck states and silent background failures the factory found in itself (#941)."""
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel
@@ -11,14 +12,17 @@ from app.api.v1.deps import require_operator, require_route_authority
 from app.database import get_db
 from app.models.database import HostGap, HostGapTeam, HostHold, HostHoldException, HostLevel, HostReading
 from app.models.schemas import GithubRateLimitStatus
-from app.services import host_settings, host_sign_of_life
-from app.services.host_levels import host_levels
+from app.services import factory_audit_service as audit, host_settings, host_sign_of_life
+from app.services.host_levels import ExceptionRefused, host_levels
 from app.services.host_monitoring_storage import (REPORT_GAP_TEAMS, REPORT_GAPS, REPORT_ROWS, REPORT_SERIES,
                                                   REPORT_STEP_SECONDS, report_readings, take_folders)
 from app.services.host_reader import STALE_SECONDS, host_reader
+from app.services.host_time_away import teams_in_use
 from app.services.instance_identity import read_factory_instance_id
 from app.services.memory_diagnostics import read_diagnostic_samples
 from app.services.operations_health_service import operations_health_service
+from app.services.supervisor_sessions.service import is_admin_without_phone
+from app.services.team_directors_service import serialize_policy_write
 
 # Under /health on purpose: it is the detail behind the health fields, and the factory pages keep "operations" out
 # of the paths they read.
@@ -130,6 +134,56 @@ async def test_sign_of_life(response: Response):
     return {"ok": await host_sign_of_life.call(host_settings.sign_of_life_url())}
 
 
+class HostExceptionRequest(BaseModel):
+    source_key: str
+    reason: str
+
+
+_EXCEPTION_REFUSALS = {
+    "restoring": "The factory still reads the host after its start. Try again in a minute.",
+    "exception_running": "New work already starts despite this problem.",
+    "no_hold": "This problem does not hold new work now.",
+}
+_NOT_AN_ADMIN_NOW = "Only a signed-in admin can do this. A phone or a key cannot."
+
+
+async def _require_admin_now(db: AsyncSession, principal) -> None:
+    """A person who is an admin at this moment and does not use a phone. The locks last until the commit."""
+    allowed = principal.credential == "session"
+    if allowed:
+        await serialize_policy_write(db)
+        allowed = await is_admin_without_phone(db, principal)
+    if not allowed:
+        raise HTTPException(403, detail={"code": "admin_required", "message": _NOT_AN_ADMIN_NOW})
+
+
+@router.post("/host/exceptions", status_code=201)
+async def start_host_exception(body: HostExceptionRequest, response: Response, db: AsyncSession = Depends(get_db),
+                               principal=Depends(require_route_authority)):
+    """Let new work start despite one problem: until it ends, for 4 hours at most (#3705)."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        granted = await host_levels.start_exception(
+            db, (body.source_key, body.reason), audit.derive_actor(actor_kind="operator"),
+            lambda session: _require_admin_now(session, principal))
+    except ExceptionRefused as error:
+        raise HTTPException(409, detail=_EXCEPTION_REFUSALS[str(error)], headers={"Cache-Control": "no-store"}) from error
+    return {"id": granted.id, "source_key": body.source_key, "reason": body.reason, "expires_at": granted.expires_at}
+
+
+@router.delete("/host/exceptions/{exception_id}", status_code=204)
+async def end_host_exception(exception_id: UUID, db: AsyncSession = Depends(get_db),
+                             principal=Depends(require_route_authority)):
+    await db.commit()  # the check starts a transaction of its own, with a write first
+    await _require_admin_now(db, principal)
+    # The problem holds work again from here on, also when the database refuses the rest.
+    ended = host_levels.end_exception(exception_id, audit.derive_actor(actor_kind="operator"))
+    await db.commit()
+    await host_levels.store_ended_exceptions()
+    if not ended:
+        raise HTTPException(404, detail="This exception does not run any more.", headers={"Cache-Control": "no-store"})
+
+
 @router.get("/host")
 async def get_host_report(response: Response, db: AsyncSession = Depends(get_db), summary: bool = False):
     response.headers["Cache-Control"] = "no-store"
@@ -162,7 +216,10 @@ async def get_host_report(response: Response, db: AsyncSession = Depends(get_db)
     teams = await db.execute(select(ranked.c.gap_id, ranked.c.preset_id, ranked.c.started_at, ranked.c.reminder)
                              .where(ranked.c.position <= REPORT_ROWS)
                              .order_by(ranked.c.gap_id.desc(), ranked.c.preset_id).limit(REPORT_GAP_TEAMS))
-    report["gap_teams"] = list(teams.mappings())
+    rows = teams.mappings().all()
+    in_use = await teams_in_use(db, {row["preset_id"] for row in rows if row["started_at"] is None})
+    report["gap_teams"] = [dict(row) | {"needs_start": row["started_at"] is None and row["preset_id"] in in_use}
+                           for row in rows]
     left_out["gap_teams"] = await db.scalar(select(func.count()).select_from(HostGapTeam).join(HostGap)
                                             .where(HostGap.factory_id == factory_id)) - len(report["gap_teams"])
     return _current_host_report(report, current, left_out)
@@ -212,7 +269,10 @@ def _current_host_report(report: dict, current, left_out: dict) -> dict:
                  "error": None if row.space else "cannot be read"})
     current_holds = host_levels.holds()
     held = sorted(current_holds.held)
-    report["current_holds"] = {"restoring": current_holds.restoring, "held": held[:REPORT_ROWS]}
+    report["current_holds"] = {
+        "restoring": current_holds.restoring, "held": held[:REPORT_ROWS],
+        "excepted": [{"id": granted.id, "source_key": key[0], "reason": key[1], "expires_at": granted.expires_at}
+                     for key, granted in sorted(host_levels.exceptions().items())]}
     report["left_out"] = left_out | {
         "current_folders": folders_left_out, "current_readings": max(0, len(disks or ()) - REPORT_SERIES),
         "current_levels": len(levels) - len(report["current_levels"]),

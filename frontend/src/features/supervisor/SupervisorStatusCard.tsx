@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { Play, RotateCcw, Square } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
-import { hasEnded, lookOf, modeLabel, modeOf, providerLabel, type RestartMode, type SupervisorSession } from './types'
+import { hasEnded, lookOf, modeLabel, modeOf, providerLabel, servingFact, type RestartMode, type SupervisorSession } from './types'
 
 
 const TONES = {
@@ -42,8 +42,8 @@ export interface StatusActions {
 }
 
 /** The status of one Supervisor: its badge, its facts and, for its owner, the lifecycle controls. */
-export function SupervisorStatusCard({ session, teamName, waiting, name, mine, busy, actions, notice, stoppedBy }: {
-  session: SupervisorSession; teamName: string | null; waiting: boolean; name: string; mine: boolean; busy: boolean
+export function SupervisorStatusCard({ session, teamNames, waiting, name, mine, busy, actions, notice, stoppedBy }: {
+  session: SupervisorSession; teamNames: ReadonlyMap<number, string>; waiting: boolean; name: string; mine: boolean; busy: boolean
   actions?: StatusActions
   notice?: ReactNode
   /** The admin who stopped it, if the page knows the name. */
@@ -66,13 +66,14 @@ export function SupervisorStatusCard({ session, teamName, waiting, name, mine, b
         : !session.can_restart ? button('Launch with other settings', <Play className="mr-2 size-4" />, actions.launchOther, true)
           : session.state === 'stopped' ? <>{button('Resume', <RotateCcw className="mr-2 size-4" />, () => actions.restart('resume'), true)}{startFresh}</>
             : <>{button('Restart', <RotateCcw className="mr-2 size-4" />, () => actions.restart(session.can_resume ? 'resume' : 'plain'), true)}{session.can_resume && startFresh}</>
+  const teamFact = servingFact(session, teamNames)
   const facts: [string, ReactNode][] = [
     ['Harness', providerLabel(session.provider)],
     ['Model', session.model ?? 'Harness default'],
     ['When it needs permission', modeLabel(modeOf(session))],
     [session.state === 'failed' ? 'Tried' : 'Started', when(session.started_at ?? session.created_at)],
     ['Owner', owner ? 'You' : 'Another user'],
-    ['Serves', teamName ? <span className="rounded-md border bg-muted/60 px-2 text-sm">{teamName}</span> : 'A team'],
+    [teamFact.label, <span className="rounded-md border bg-muted/60 px-2 text-sm">{teamFact.value}</span>],
   ]
   return (
     <section aria-label={`Supervisor status: ${name}`} className="space-y-3 rounded-lg border bg-card p-4 md:p-5">

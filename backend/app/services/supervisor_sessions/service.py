@@ -36,6 +36,7 @@ from app.services.agent_config_client import (
 )
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.factory_supervisor import sync_factory_supervisor
+from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_workspace_service import GithubWorkspaceError, github_workspace_service
 from app.services.principal import Principal
 from app.services.providers.base import SpawnCommandOptions, UnattendedLaunch
@@ -111,6 +112,7 @@ class SupervisorLaunchOptions(BaseModel):
     team_models: list[SupervisorModelOption]
     permission_modes: list[str]
     efforts: list[str]
+    host_warning: str | None = None  # new work waits because of the host; the start can go on
 
 
 class SupervisorRestart(BaseModel):
@@ -346,6 +348,7 @@ async def launch_options(
         team_models=models,
         permission_modes=listed_permission_modes(settings.supervisor_permission_modes),
         efforts=list(PROVIDER_REASONING_EFFORTS[provider]),
+        host_warning=github_dispatch_service.host_warning(),
     )
 
 
@@ -653,7 +656,7 @@ async def _proven_ends(db: AsyncSession, user_id: int, probe: PaneProbe) -> set[
     return await asyncio.to_thread(prove)
 
 
-async def _may_stop_as_admin(db: AsyncSession, principal: Principal) -> bool:
+async def is_admin_without_phone(db: AsyncSession, principal: Principal) -> bool:
     """An active admin with a live sign-in that is not a phone: a phone's consent covers only its user's own Supervisor.
 
     The caller holds the policy lock, and may have waited for it. The row locks keep a sign-out and a change of the
@@ -680,7 +683,7 @@ async def _owned_session(
     if record is None:
         raise SupervisorSessionError("supervisor_session_missing", 404)
     if not emergency and record.owner_user_id != principal.user_id:
-        if not (to_stop and await _may_stop_as_admin(db, principal)):
+        if not (to_stop and await is_admin_without_phone(db, principal)):
             raise SupervisorSessionError("supervisor_session_not_owner", 403)
     return record
 
