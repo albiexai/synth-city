@@ -183,10 +183,8 @@ function hostState(report: HostReport, disks: Disk[], now: number): HostState {
   }
   const memory = report.readings.filter(reading => reading.kind === 'memory')
     .sort((a, b) => when(a.observed_at) - when(b.observed_at)).at(-1)
-  if (!memory || newest === null || newest - when(memory.observed_at) >= STALE_MS) {
-    return { tone: 'ok', title: 'The disks are healthy', lines: ['No disk holds new work. This page does not show memory yet.'] }
-  }
-  if (!memory.values) {
+  if (!memory) return { tone: 'ok', title: 'The disks are healthy', lines: ['No disk holds new work. The report has no memory reading.'] }
+  if (!memory.values || newest === null || newest - when(memory.observed_at) >= STALE_MS) {
     return { tone: 'unknown', title: 'The memory cannot be read', lines: ['Unknown never counts as healthy.'] }
   }
   return { tone: 'ok', title: 'The host is healthy', lines: ['Nothing holds new work.'] }

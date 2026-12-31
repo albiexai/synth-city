@@ -55,10 +55,12 @@ describe('Host page', () => {
   const unreadable = { ...tmp, key: null, unknown: true }
   it.each([
     ['healthy disks without a memory reading', report([root]),
-      ['The disks are healthy', 'No disk holds new work.', 'does not show memory'], { 'Main disk': 'OK' }],
+      ['The disks are healthy', 'No disk holds new work.', 'no memory reading'], { 'Main disk': 'OK' }],
     ['healthy host with a memory reading', report([root], { readings: [stored(root, 0), memory] }),
       ['The host is healthy', 'Nothing holds new work.'], { 'Main disk': 'OK' }],
     ['memory that cannot be read now', report([root], { readings: [stored(root, 0), { ...memory, observed_at: ago(1 / 60) }, { ...memory, values: null }] }),
+      ['The memory cannot be read'], { 'Main disk': 'OK' }],
+    ['memory that was last read long ago', report([root], { readings: [stored(root, 0), { ...memory, observed_at: ago(5 / 60) }] }),
       ['The memory cannot be read'], { 'Main disk': 'OK' }],
     ['one hold', report([root, full], { current_holds: { restoring: false, held: [['8:2', 'free_space']] },
       current_levels: [level(full, 'free_space', 'critical')] }),
