@@ -26,7 +26,8 @@ from app.models.database import (
 from app.services import github_head_acceptance_service as acceptance
 from app.services.github_approval_service import github_approval_service
 from app.services.github_check_observation import GithubCheckObservationError
-from app.services.github_rate_limit_service import github_rate_limit_service
+from app.services.github_client import GithubClientResponseError
+from app.services.github_rate_limit_service import GithubRateLimited, github_rate_limit_service
 from app.services.github_verification_service import github_verification_service as service
 from tests.agent_teams.test_github_verification_service import (  # noqa: F401  (fixtures and helpers shared)
     _HoldClient, _implementation_revision, _item, _owner, _scope, _database, db,
@@ -360,36 +361,92 @@ async def test_a_head_that_moves_during_the_check_read_stops_the_promotion(db):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_failed_github_read_changes_nothing_and_logs_nothing(db, caplog):
+@pytest.mark.parametrize("failure", ["transport", "malformed", "limited", "unclassifiable"])
+async def test_a_failed_github_read_changes_nothing_and_logs_nothing(db, caplog, failure):
     case = await settled_case(db)
-
-    async def failing(owner, repo, number):
-        raise httpx.ConnectError("down")
-
-    case.client.get_pull = failing
+    case.client.get_pull = unread_pull(failure)
     before = (case.item.dispatch_status, case.item.status_note, case.item.last_verified_sha)
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
-        await case.tick()
+        await failed_read_tick(case, failure)
     assert (case.item.dispatch_status, case.item.status_note, case.item.last_verified_sha) == before
     assert [r for r in caplog.records if r.name == LOGGER and r.levelno >= logging.INFO] == []
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_failed_read_replaces_only_the_draft_text_once_and_the_next_read_restores_it(db):
+@pytest.mark.parametrize("failure", ["transport", "malformed", "limited", "unclassifiable", "limited_on_refresh"])
+async def test_a_failed_read_replaces_only_the_draft_text_once_and_the_next_read_restores_it(db, failure):
     """#3649: the status text does not say "is draft" for a PR that could not be read."""
     case = await settled_case(db, draft=True)
     await case.tick()
     assert case.item.status_note == "PR #5 is draft. The owner must mark it ready."
-    read, case.client.get_pull = case.client.get_pull, AsyncMock(side_effect=httpx.ConnectError("down"))
-    await case.tick()
+    read = case.client.get_pull
+    if failure == "limited_on_refresh":
+        failure = "limited"
+        case.client.get_pull = AsyncMock(side_effect=[case.client.pull, unread_pull(failure).side_effect] * 2)
+    else:
+        case.client.get_pull = unread_pull(failure)
+    await failed_read_tick(case, failure)
     assert "draft" not in case.item.status_note and "a GitHub read failed" in case.item.status_note
     noted_at = case.item.updated_at
-    await case.tick()
+    await failed_read_tick(case, failure)
     assert case.item.updated_at == noted_at and case.item.dispatch_status == "verifying"
     case.client.get_pull = read
     await case.tick()
     assert case.item.status_note == "PR #5 is draft. The owner must mark it ready."
+
+
+def unread_pull(failure):
+    if failure == "unclassifiable":
+        return AsyncMock(return_value={"state": "unknown", "draft": True})
+    errors = {"transport": httpx.ConnectError("down"), "malformed": GithubClientResponseError("invalid response"),
+              "limited": GithubRateLimited(datetime.utcnow() + timedelta(minutes=5),
+                                           httpx.Request("GET", "https://api.github.com/"))}
+    return AsyncMock(side_effect=errors[failure])
+
+
+async def failed_read_tick(case, failure, *, ordinary=False):
+    if failure == "limited" or (ordinary and failure == "malformed"):
+        with pytest.raises(GithubRateLimited if failure == "limited" else GithubClientResponseError):
+            await case.tick()
+        await case.db.refresh(case.item)
+        await case.db.refresh(case.revision)
+    else:
+        await case.tick()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["ready_for_review", "awaiting_human_review"])
+@pytest.mark.parametrize("failure", ["limited", "malformed", "transport"])
+async def test_a_failed_ordinary_review_read_clears_the_draft_claim(db, status, failure):
+    case = await settled_case(db, draft=True)
+    await case.tick()
+    case.item.dispatch_status = status
+    await db.commit()
+    read = case.client.get_pull
+    case.client.get_pull = unread_pull(failure)
+    await failed_read_tick(case, failure, ordinary=True)
+    assert "is draft" not in case.item.status_note and case.client.merge_calls == 0
+    case.client.get_pull = read
+    await case.tick()
+    assert case.item.status_note == "PR #5 is draft. The owner must mark it ready."
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["transport", "malformed", "limited", "unclassifiable"])
+async def test_a_failed_active_revision_merge_observation_clears_the_draft_claim(db, failure):
+    case = await settled_case(db, draft=True)
+    case.revision.status = "active"
+    case.item.dispatch_status = "dispatched"
+    case.item.status_note = "PR #5 is draft. The owner must mark it ready. An advisory."
+    await db.commit()
+    case.client.get_pull = unread_pull(failure)
+    await case.tick()
+    assert case.item.dispatch_status == "dispatched" and case.revision.status == "active"
+    assert "a GitHub read failed" in case.item.status_note and "is draft" not in case.item.status_note
+    assert case.item.status_note.endswith(" An advisory.") and case.client.merge_calls == 0
 
 
 @pytest.mark.invariant
