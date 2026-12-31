@@ -2764,20 +2764,26 @@ async def test_conversation_tables_and_chat_revision_reach_an_older_database():
 
 
 @pytest.mark.asyncio
-async def test_supervisor_sessions_from_an_older_database_get_the_permission_mode():
-    """#2726: the column is added, a session that was there has no mode, and a second start changes nothing."""
+@pytest.mark.parametrize("column", ["permission_mode", "stopped_by_admin_id"])
+async def test_supervisor_sessions_from_an_older_database_get_the_column(column):
+    """#2726, #3564: it is added, a session that was there has no value, and a second start changes nothing."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with engine.connect() as conn:
             await conn.run_sync(Base.metadata.create_all)
-            await conn.execute(text("ALTER TABLE supervisor_sessions DROP COLUMN permission_mode"))
+            # Not DROP COLUMN: SQLite refuses it for a column with a foreign key.
+            ddl = await conn.scalar(text("SELECT sql FROM sqlite_master WHERE name = 'supervisor_sessions'"))
+            older = re.sub(rf"\n\s*({column} |FOREIGN KEY\({column}\))[^\n]*", "", ddl)
+            await conn.execute(text("DROP TABLE supervisor_sessions"))
+            await conn.execute(text(re.sub(r",\s*\)$", "\n)", older)))
+            assert column not in {row[1] for row in await conn.execute(text("PRAGMA table_info(supervisor_sessions)"))}
             await conn.execute(text(
                 "INSERT INTO supervisor_sessions (id, actor_id, owner_user_id, preset_id, scope_id, provider, state, "
                 "launch_mode, created_at) VALUES (4, 1, 1, 1, 1, 'codex_cli', 'running', 'plain', CURRENT_TIMESTAMP)"
             ))
             for _ in range(2):
                 await _run_sqlite_compat_migrations(conn)
-            assert (await conn.execute(text("SELECT id, permission_mode FROM supervisor_sessions"))).all() == [(4, None)]
+            assert (await conn.execute(text(f"SELECT id, {column} FROM supervisor_sessions"))).all() == [(4, None)]
     finally:
         await engine.dispose()
 

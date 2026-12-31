@@ -692,3 +692,12 @@ it('reads the sessions every 5 seconds while visible, and not while the tab is h
   await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
   expect(reads()).toBe(2)
 })
+
+it.each([
+  [{ can_restart: true }, [{ id: 4, display_name: 'Kai Chen' }], 'Kai Chen, an admin, stopped this Supervisor. Resume it, or start a fresh conversation.'],
+  [{ can_restart: false }, [], 'An admin stopped this Supervisor. Its recorded settings can no longer be used; launch again.'],
+] as const)('tells the owner which admin stopped it (%o)', async (over, users, sentence) => {
+  serve({ rows: [session({ state: 'stopped', stopped_by_admin_id: 4, ...over })] }, (call) => call.path === 'users' ? json(users) : undefined)
+  show()
+  expect(await screen.findByText(sentence)).toBeInTheDocument()
+})

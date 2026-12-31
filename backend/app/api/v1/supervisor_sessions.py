@@ -37,6 +37,7 @@ from app.services.bridge_terminal_tokens import (
 )
 from app.services.cc_bridge.pty_relay import parse_control_message
 from app.services.principal import Principal
+from app.services.supervisor_ownership import teams_acting
 from app.services.supervisor_sessions import pane_hub, service, writer
 from app.services.supervisor_sessions.charter import CHAT_REVISION
 from app.services.supervisor_sessions.pane_input import InputBatch, InputItem
@@ -79,6 +80,8 @@ class SupervisorSessionView(BaseModel):
     started_at: datetime | None
     ended_at: datetime | None
     end_reason: str | None
+    # The admin who stopped another person's Supervisor. The user directory has the name.
+    stopped_by_admin_id: int | None
     # It was started with the current chat rules. Without them, chat needs a fresh start.
     chat_ready: bool = Field(validation_alias=AliasChoices("chat_ready", "chat_revision"))
 
@@ -99,6 +102,8 @@ class SupervisorSessionRead(SupervisorSessionView):
     # Hints for the owner: a restart, or a resume, looks possible. The restart checks everything again.
     can_restart: bool = False
     can_resume: bool = False
+    # The teams that a running Supervisor acts for now. Empty: it runs, but it serves no team.
+    serves: list[int] | None = None
 
 
 class SupervisorInputWait(BaseModel):
@@ -147,7 +152,10 @@ async def _visible_sessions(request: Request, db: AsyncSession, query) -> list[t
     sessions = list((await db.scalars(query)).all())
     roles = await visible_roles(db, principal.user_id, principal.role, sessions)
     hints = await service.restart_hints(db, principal.user_id, sessions)
-    return [(session, {"my_role": roles[session.id], "can_restart": can_restart, "can_resume": can_resume})
+    serves = {session.id: await teams_acting(db, session.actor_id)
+              for session in sessions if session.id in roles and session.state == "running"}
+    return [(session, {"my_role": roles[session.id], "can_restart": can_restart, "can_resume": can_resume,
+                       "serves": sorted(teams) if (teams := serves.get(session.id)) is not None else None})
             for session in sessions if session.id in roles
             for can_restart, can_resume in [hints.get(session.id, (False, False))]]
 

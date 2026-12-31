@@ -69,7 +69,7 @@ Select **Sign out** in the header to clear the tab and revoke the session on the
 
 ## Roles and the first admin
 
-- **Admin.** Manages factory settings and users, can add Directors to any team, and has interactive terminal authority. An admin using a personal session needs a Director assignment to edit or operate a specific team or remove one of its Directors. An admin can add themselves as a Director.
+- **Admin.** Manages factory settings and users, can add Directors to any team, can stop any Supervisor, and has interactive terminal authority. An admin using a personal session needs a Director assignment to edit or operate a specific team or remove one of its Directors. An admin can add themselves as a Director.
 - **Member.** Can view factory work and create a team. The creator becomes its first Director. On another team's page a member can view the team and its work, with the team actions unavailable.
 - **Team Director.** A user assigned to a specific team. They can operate that team and add or remove its Directors. The assignment applies to that team only.
 
@@ -108,7 +108,9 @@ When a control is read-only, look for the reason near the control. If a role or 
 
 As a team Director, use this panel to review and change the team’s assignments. If you have **Remove yourself** on your own row, read the confirmation before removing your assignment. When you are the sole Director, add another person first.
 
-**A Supervisor keeps running when its owner is removed as a Director.** It no longer acts for that team, and its waiting chat messages are cancelled. Its owner can still type into its terminal, and the web app gives an admin no button to stop it. Ask the owner to open the Supervisor page and select **Stop** before you remove them as a Director. If you remove the person from the factory, the factory tries to stop their Supervisor. If it cannot verify the terminal’s identity, it marks the session as lost and reports the problem.
+**A Supervisor keeps running when its owner is removed as a Director.** It no longer acts for that team, and its waiting chat messages are cancelled. Its owner can still type into its terminal. If the Supervisor then serves no team, the removal dialog says so. An admin, or a person who removes themselves, can choose **Remove and stop the Supervisor** there. A Director without the admin role gets the information only: ask the owner or an admin to stop it. If you remove the person from the factory, the factory tries to stop their Supervisor. If it cannot verify the terminal’s identity, it marks the session as lost and reports the problem.
+
+**An admin can stop any Supervisor.** On the Supervisor page, select **Stop** next to it under **Every Supervisor**, and confirm. Use your own sign-in in the web app. The terminal client and the Android app have no control for it, and the factory refuses it from a phone session. Only the owner can start it again and type to it. The owner's Supervisor page shows which admin stopped it, the chat that the owner chose for messages from the Supervisor gets a notice, and the audit trail records an admin's stop with the admin's name.
 
 ![Directors panel showing the current assignments and the controls for managing them](/images/users-and-team-directors/team-directors.png)
 

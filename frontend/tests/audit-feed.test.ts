@@ -73,6 +73,23 @@ describe("buildFeed rows", () => { // invariant
     expect(rows.map((row) => [row.actor, row.count])).toEqual([["Director (local sign-in)", 1], ["Director", 2]]);
   });
 
+  it("names the admin who stopped another person's Supervisor", () => {
+    const stop = (kind: string, user: number, reason = "admin_stop") => event(kind, user, {
+      actor_kind: "operator", actor_reference: `user:${user}`, item_id: null, sanitized_reason: reason,
+      context_snapshot: { team_display_name: "Release crew", repo_owner: "adrirubio", repo_name: "claude-deck" },
+    });
+    const { rows } = buildFeed([
+      stop("supervisor_session.stop_requested", 4), stop("supervisor_session.stop", 4), stop("supervisor_session.stop", 5),
+      stop("supervisor_session.stop", 6, "owner_stop"),
+    ], { ...CTX, users: { 4: "Kai Chen" } });
+    expect(rows.map((row) => [row.actor, row.action, row.subject?.text])).toEqual([
+      ["Kai Chen (admin)", "asked to stop another person's Supervisor of", "team Release crew"],
+      ["Kai Chen (admin)", "stopped another person's Supervisor of", "team Release crew"],
+      ["An admin", "stopped another person's Supervisor of", "team Release crew"],
+      ["Director", "did something that Synth City does not describe on", "repository adrirubio/claude-deck"],
+    ]);
+  });
+
   it("shows a refused request with its plain reason", () => {
     const { rows } = buildFeed([event("continuation_request", 5, {
       action_outcome: "rejected", sanitized_reason: "allowed_paths_invalid", actor_kind: "member", actor_reference: "member:2",

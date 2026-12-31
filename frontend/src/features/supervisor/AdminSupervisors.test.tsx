@@ -26,8 +26,9 @@ const session: SupervisorSession = {
 const users = [{ id: 1, display_name: 'Mina Patel' }, { id: 2, display_name: 'Kai Chen' }]
 const unowned = { id: 34, display_name: 'Release helper', last_used_at: null }
 
-function show(refusal?: string) {
+function show(refusal?: string, stop?: { status: number; body: unknown; then?: SupervisorSession['state'] }) {
   let assigned = false
+  let state = session.state
   const calls: { path: string; method: string; body: RequestInit['body'] }[] = []
   vi.stubGlobal('fetch', vi.fn(async (resource: string, options?: RequestInit) => {
     const url = new URL(resource, 'http://localhost')
@@ -35,10 +36,14 @@ function show(refusal?: string) {
     const method = options?.method ?? 'GET'
     calls.push({ path, method, body: options?.body })
     if (path === 'supervisor-sessions') return Response.json([
-      session,
+      { ...session, state },
       { ...session, id: 22, preset_id: 6, owner_user_id: 2, my_role: 'type' },
       { ...session, id: 23, preset_id: 7, state: 'stopped' },
     ])
+    if (path === 'supervisor-sessions/21/stop' && stop) {
+      state = stop.then ?? state
+      return Response.json(stop.body, { status: stop.status })
+    }
     if (path.startsWith('supervisor-sessions/')) return Response.json({ ...session, waiting_input: null })
     if (path === 'users') return Response.json(users)
     if (path === 'agent-teams/presets') return Response.json({ presets: [
@@ -70,6 +75,28 @@ it('shows every running Supervisor with its owner and opens only a watch ticket 
   await user.click(within(admin).getByRole('button', { name: 'Watch Clients Supervisor' }))
   expect(openFixtureTerminal).toHaveBeenLastCalledWith(22, 'watch')
   expect(await screen.findByRole('region', { name: 'Supervisor terminal' })).toHaveTextContent('Watch only')
+})
+
+it.each([
+  ['stops at once', { status: 200, body: { ...session, state: 'stopped' }, then: 'stopped' }, null, null],
+  ['is still stopping', { status: 200, body: { ...session, state: 'stopping' }, then: 'stopping' }, 'Stopping', null],
+  ['is refused', { status: 409, body: { detail: 'supervisor_identity_unproven' } }, 'Running', 'The factory could not confirm this Supervisor'],
+] as const)("asks before an admin stops another person's Supervisor, which %s", async (_, answer, badge, refusal) => {
+  const { user, calls } = show(undefined, answer)
+  const admin = await screen.findByRole('region', { name: 'Every Supervisor' })
+  await within(admin).findByText(/Mina Patel/)
+  expect(within(admin).queryByRole('button', { name: /Stop Clients Supervisor/ })).toBeNull() // the admin's own
+  await user.click(within(admin).getByRole('button', { name: 'Stop Release Supervisor of Mina Patel' }))
+  const posts = () => calls.filter(({ method }) => method === 'POST').map(({ path }) => path)
+  const dialog = screen.getByRole('alertdialog', { name: 'Stop the Supervisor of Mina Patel?' })
+  expect(dialog).toHaveTextContent('Only Mina Patel can start it again')
+  expect(posts()).toEqual([])
+  await user.click(within(dialog).getByRole('button', { name: 'Stop Supervisor' }))
+  await waitFor(() => expect(posts()).toEqual(['supervisor-sessions/21/stop']))
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+  if (badge) expect(within(within(admin).getByText('Release Supervisor').closest('li')!).getByText(badge)).toBeInTheDocument()
+  else await waitFor(() => expect(within(admin).queryByText('Release Supervisor')).toBeNull())
+  if (refusal) expect(await screen.findByText(refusal)).toBeInTheDocument()
 })
 
 it('assigns the selected owner using the S1a route and rereads the inventory', async () => {
