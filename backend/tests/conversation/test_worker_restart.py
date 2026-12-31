@@ -4,7 +4,7 @@ import logging
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import select
@@ -313,6 +313,10 @@ async def test_chat_starts_before_the_socket(sessions, monkeypatch, test_instanc
                       "revocation_sweep", "campaign_finish_poller"):
         monkeypatch.setattr(main, component, lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(main, "campaign_reading_job", SimpleNamespace(poller=nullcontext))
+    for component in ("host_levels", "time_away"):
+        monkeypatch.setattr(main, component, SimpleNamespace(running=nullcontext))
+    # The real reader of the host asks tmux for the agents when it knows their user, so it must not start here (#3744).
+    monkeypatch.setattr(main.host_reader, "running", Mock(side_effect=AssertionError("The real host reader started")))
     for name in ("github_dispatch_scheduler", "test_instance_campaign_poller"):
         monkeypatch.setattr(main, name, SimpleNamespace(start=AsyncMock(), shutdown=AsyncMock()))
     monkeypatch.setattr(main, "init_db", AsyncMock())
