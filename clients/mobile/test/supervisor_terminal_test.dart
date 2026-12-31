@@ -298,7 +298,7 @@ void main() {
       [
         for (final n in [1, 2])
           (
-            '/api/v1/supervisor-sessions/7/terminal?purpose=watch',
+            '/api/v1/supervisor-sessions/7/terminal?purpose=watch&sizes=1',
             'deck-terminal.ticket-$n',
           ),
       ],
@@ -597,8 +597,8 @@ void main() {
       'purpose=type',
     ]);
     expect(controller.upgrades.map((r) => r.uri.query), [
-      'purpose=watch',
-      'purpose=type',
+      'purpose=watch&sizes=1',
+      'purpose=type&sizes=1',
     ]);
     expect(
       controller.upgrades.last.headers.value('sec-websocket-protocol'),

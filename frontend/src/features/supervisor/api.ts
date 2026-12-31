@@ -63,7 +63,8 @@ export async function assignSupervisorOwner(actorId: number, userId: number): Pr
   })
 }
 
+/** `sizes=1`: this page follows the size of the pane (#3563). */
 export function supervisorTerminalUrl(id: number, purpose: SupervisorTerminalPurpose = 'watch'): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${protocol}//${window.location.host}/api/v1/${buildEndpoint(`${ROOT}/${id}/terminal`, { purpose })}`
+  return `${protocol}//${window.location.host}/api/v1/${buildEndpoint(`${ROOT}/${id}/terminal`, { purpose, sizes: '1' })}`
 }

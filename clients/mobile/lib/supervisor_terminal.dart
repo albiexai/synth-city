@@ -145,7 +145,8 @@ final class _SupervisorConnection with WidgetsBindingObserver {
   Future<void> _attach(Uri base, String protocol) async {
     final uri = base.replace(
       path: '$_supervisorPath/$id/terminal',
-      queryParameters: {'purpose': purpose.name},
+      // sizes: this app follows the size of the pane (#3563).
+      queryParameters: {'purpose': purpose.name, 'sizes': '1'},
     );
     final upgrade = _upgrade = _UpgradeClient(uri);
     final socket =
