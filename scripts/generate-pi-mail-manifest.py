@@ -2,6 +2,7 @@ import argparse
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 
 
@@ -10,6 +11,9 @@ def main() -> None:
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    backend = str(root / "backend")
+    if backend not in sys.path:
+        sys.path.insert(0, backend)
     spec = importlib.util.spec_from_file_location("synth_city_pi_manifest", root / "backend/mcp_shim/agent_mail_server.py")
     shim = importlib.util.module_from_spec(spec)
     previous = os.environ.get("SYNTH_CITY_PROVIDER")
