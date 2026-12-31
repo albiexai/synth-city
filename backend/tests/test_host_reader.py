@@ -1,0 +1,356 @@
+"""The separate process that reads the disks (#3441). Disks, mount tables and the agents' view are fakes."""
+import asyncio
+import gc
+import os
+import subprocess
+import sys
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from app.services import host_disks, host_reader, host_reader_process
+from app.services.host_disks import Folder, Mount
+
+BACKEND = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def disks(tmp_path, monkeypatch):
+    """Folders on "/" and on fake disks below `base`. A disk in `hangs` answers after its event is set."""
+    base = tmp_path.resolve()
+    fake = SimpleNamespace(base=base, mounts=[Mount(1, 1, "8:1", "/", "/", "ext4")], folders=[], hangs={}, asked=[],
+                           values={}, step="statvfs")
+
+    def disk(name):
+        (base / name).mkdir()
+        fake.mounts.append(Mount(len(fake.mounts) + 1, 1, f"0:{len(fake.mounts)}", "/", str(base / name), "ext4"))
+        return base / name
+
+    def folder(path, role="added"):
+        path.mkdir(exist_ok=True)
+        fake.folders.append(Folder(role, path))
+        return path
+
+    def hang(step, real):
+        def call(path, *args, **options):
+            for name, event in fake.hangs.items():
+                if step == fake.step and Path(path).is_relative_to(base / name):
+                    fake.asked.append(str(path))
+                    event.wait(30)
+            return real(path, *args, **options)
+        return call
+
+    def statvfs(path):
+        return SimpleNamespace(**{"f_bavail": 5, "f_blocks": 10, "f_frsize": 4096, "f_favail": 3, "f_files": 9,
+                                  "f_flag": 0} | fake.values.get(Path(path).name, {}))
+
+    def read():
+        return {str(entry.path.relative_to(base)): (entry.reason, row.space)
+                for row in fake.reader.read([]) for entry in row.disk.folders}
+
+    monkeypatch.setattr(host_reader_process, "READ_SECONDS", 1.0)
+    monkeypatch.setattr(host_reader_process, "load_layout", lambda: None)
+    monkeypatch.setattr(host_disks, "agent_account", lambda *_: "agent")
+    monkeypatch.setattr(host_disks, "watched_folders", lambda *_, **__: list(fake.folders))
+    monkeypatch.setattr(host_disks, "read_mounts", lambda _: list(fake.mounts))
+    monkeypatch.setattr(host_disks, "agent_views", lambda _: [list(fake.mounts)])
+    monkeypatch.setattr(os, "lstat", hang("lstat", os.lstat))
+    monkeypatch.setattr(os, "statvfs", hang("statvfs", statvfs))
+    fake.disk, fake.folder, fake.read, fake.reader = disk, folder, read, host_reader_process.Reader()
+    gc.disable()  # a collection can take longer than a reading may
+    yield fake
+    gc.enable()
+    for event in fake.hangs.values():
+        event.set()
+
+
+def until(condition, seconds=15):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize("step", ["lstat", "statvfs"])
+def test_a_disk_that_hangs_blocks_only_its_own_reading(disks, step):
+    bad = disks.disk("bad")
+    (disks.base / "link").symlink_to(bad / "one")
+    disks.folders.append(Folder("added", disks.base / "link"))  # on the good disk, but it leads to the bad one
+    disks.folder(bad / "one"), disks.folder(bad / "two"), disks.folder(disks.base / "good")
+    disks.step, disks.hangs["bad"] = step, threading.Event()
+    before = threading.active_count()
+
+    for free in (5, 4, 3):
+        disks.values["good"] = {"f_bavail": free}
+        found = disks.read()
+        assert found.pop("good") == (None, (free * 4096, 40960, 3, 9, False))
+        assert set(found.values()) == {("no_answer", None)}
+        until(lambda: threading.active_count() == before + 1)
+        assert len(disks.asked) == 1
+
+    disks.hangs.pop("bad").set()
+    until(lambda: threading.active_count() == before)
+    assert {reason for reason, _ in disks.read().values()} == {None}
+
+
+def test_a_hanging_disk_does_not_stop_the_disks_mounted_below_it(disks):
+    healthy = disks.disk("healthy")
+    disks.folder(disks.base / "data", "data"), disks.folder(healthy), disks.folder(healthy / "sub")
+    (healthy / "link").symlink_to(healthy / "sub")
+    disks.folders += [Folder("added", healthy / "link"), Folder("added", healthy / ".." / "healthy")]
+    assert disks.read()["data"][0] is None
+    disks.hangs["data"] = threading.Event()
+
+    for free in (5, 4, 3):
+        disks.values |= {"healthy": {"f_bavail": free}, "sub": {"f_bavail": free}}
+        found = disks.read()
+        assert found["data"] == ("no_answer", None)
+        assert [found[name][1].free_bytes for name in ("healthy", "healthy/sub")] == [free * 4096] * 2
+        assert found["healthy/../healthy"] == ("no_answer", None)  # the mount table does not prove a way with ".."
+    assert len(disks.asked) == 1
+
+
+def test_the_number_of_waiting_reads_has_a_limit(disks):
+    for number in range(host_reader_process.MAX_WAITING + 3):
+        disks.hangs[f"bad{number}"] = threading.Event()
+        disks.folder(disks.disk(f"bad{number}"))
+
+    for _ in range(2):
+        assert set(disks.read().values()) == {("no_answer", None)}
+        assert len(disks.asked) == host_reader_process.MAX_WAITING
+
+
+@pytest.mark.parametrize("module, step, reason", [
+    (host_reader_process, "load_layout", None), (host_disks, "agent_views", "agents_view_unknown")])
+def test_a_support_step_that_hangs_is_not_started_again(disks, monkeypatch, module, step, reason):
+    disks.folder(disks.base / "good")
+    assert disks.read()["good"][0] is None
+    calls, event = [], disks.hangs.setdefault(step, threading.Event())
+    monkeypatch.setattr(host_reader_process, "AGENTS_SECONDS", 1.0)
+    monkeypatch.setattr(module, step, lambda *_: calls.append(1) or event.wait(30) and None)
+
+    assert [disks.read()["good"][0] for _ in range(2)] == [reason] * 2  # the last known folders stay
+    assert len(calls) == 1
+
+
+def test_only_proven_values_are_given(disks, monkeypatch):
+    twice, moved, door = disks.disk("twice"), disks.disk("moved"), disks.disk("door")
+    (door / "link").symlink_to(disks.base / "behind")
+    disks.folder(disks.base / "behind"), disks.folders.append(Folder("added", door / "link"))
+    disks.folders.pop(0)
+    disks.folder(twice), disks.folder(disks.base / "data", "data"), disks.folder(moved)
+    disks.mounts[1] = disks.mounts[1]._replace(device="8:1")  # the main disk, mounted again and read-only
+    disks.folder(disks.disk("no_files")), disks.folder(disks.disk("no_size")), disks.folder(disks.disk("error"))
+    disks.values |= {"twice": {"f_flag": os.ST_RDONLY}, "no_files": {"f_files": 0, "f_favail": 0},
+                     "no_size": {"f_blocks": 0, "f_bavail": 0}}
+    answer = os.statvfs
+
+    def statvfs(path):
+        if Path(path).name == "error":
+            raise PermissionError
+        if Path(path).name == "moved":
+            disks.mounts = [mount for mount in disks.mounts if mount.point not in (str(moved), str(door))]
+        return answer(path)
+
+    monkeypatch.setattr(os, "statvfs", statvfs)
+
+    assert disks.read() == {
+        "twice": (None, (20480, 40960, 3, 9, True)), "data": (None, (20480, 40960, 3, 9, True)),
+        "no_files": (None, (20480, 40960, None, None, False)), "no_size": ("cannot_read", None),
+        "error": ("cannot_read", None), "moved": ("mount_changed", None),
+        "behind": ("mount_changed", None)}  # the link to it was on a mount that is gone
+
+
+# The real process, with a fake disk that hangs at `hangs`. In its first life it can fail as `failure` says.
+CHILD = """
+import os, sys, time
+from pathlib import Path
+backend, base, failure = sys.argv[1:]
+os.chdir(base)
+sys.path.insert(0, backend)
+from app.services import host_disks, host_reader_process as child
+from app.services.host_disks import Folder, Mount
+mounts = [Mount(1, 1, "8:1", "/", "/", "ext4"), Mount(2, 1, "0:9", "/", base + "/hangs", "ext4")]
+host_disks.read_mounts = lambda process: mounts
+host_disks.agent_views = lambda user: [mounts]
+host_disks.agent_account = lambda *_: "agent"
+host_disks.watched_folders = lambda found, workspaces, **_: [Folder("added", Path(path)) for path in workspaces]
+child.load_layout, child.READ_SECONDS, real = lambda: None, 1.0, os.statvfs
+def statvfs(path):
+    if path.name == "hangs":
+        Path(base, "hanging").touch()
+        time.sleep(600)
+    return real(path)
+os.statvfs = statvfs
+if failure == "layout":
+    child.load_layout = lambda: time.sleep(600)
+elif failure and not Path(base, "failed").exists():
+    Path(base, "failed").touch()
+    sys.stdin.readline()
+    if failure == "wrong":
+        print("[1]", flush=True)
+    time.sleep(600)
+child.main()
+"""
+
+
+@pytest.fixture
+def controller(tmp_path, monkeypatch):
+    """The controller's side with a real process, and the workspaces `good` and `hangs`."""
+    base = tmp_path.resolve()
+    paths = [str(base / name) for name in ("good", "hangs")]
+    for path in paths:
+        os.mkdir(path)
+
+    async def scalars(_):
+        return paths
+
+    @asynccontextmanager
+    async def sessions():
+        yield SimpleNamespace(scalars=scalars)
+
+    for name, seconds in {"FIRST": 0, "INTERVAL": 0.2, "RETRY": 0.1}.items():
+        monkeypatch.setattr(host_reader, f"{name}_SECONDS", seconds)
+    return lambda failure="": host_reader.HostReader(
+        sessions, [sys.executable, "-c", CHILD, str(BACKEND), str(base), failure])
+
+
+async def values(reader):
+    async with asyncio.timeout(30):
+        while (found := reader.readings()) is None:
+            await asyncio.sleep(0.01)
+    return {row.disk.folders[0].path.name: row.space for row in found}
+
+
+@pytest.mark.asyncio
+async def test_the_controller_keeps_working_while_a_disk_hangs(controller, tmp_path, monkeypatch):
+    reader, turns = controller(), []
+
+    async def tick():
+        while True:
+            turns.append(await asyncio.sleep(0.01))
+
+    ticks = asyncio.create_task(tick())
+    async with reader.running():
+        found, real = await values(reader), os.statvfs(tmp_path)
+        assert len(turns) > 20  # the first round waits a second for the disk, and the loop turned all the time
+        assert found["hangs"] is None
+        assert found["good"].total_bytes == real.f_blocks * real.f_frsize
+        process, first = reader._process, reader._read_at
+        async with asyncio.timeout(30):
+            while reader._read_at == first:
+                await asyncio.sleep(0.01)
+        assert reader._process is process
+        monkeypatch.setattr(host_reader, "STALE_SECONDS", 0)
+        assert reader.readings() is None
+    ticks.cancel()
+
+    assert process.returncode == 0  # ended by itself, not killed
+    assert reader.readings() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["killed", "silent", "wrong"])
+async def test_a_process_that_fails_is_replaced(controller, monkeypatch, failure):
+    if failure == "silent":
+        monkeypatch.setattr(host_reader, "ANSWER_SECONDS", 4)
+    reader = controller("" if failure == "killed" else failure)
+    async with reader.running():
+        async with asyncio.timeout(30):
+            while reader._process is None:
+                await asyncio.sleep(0.01)
+            first = reader._process
+            if failure == "killed":
+                await values(reader)
+                first.kill()
+            while reader._process is first:
+                assert failure == "killed" or reader.readings() is None
+                await asyncio.sleep(0.01)
+        assert reader.readings() is None
+        assert first.returncode is not None
+        assert (await values(reader))["good"] is not None
+
+
+@pytest.mark.asyncio
+async def test_a_new_process_that_finds_no_folders_knows_nothing(controller):
+    reader = controller("layout")
+    async with reader.running():
+        async with asyncio.timeout(30):
+            while not reader._read_at:
+                await asyncio.sleep(0.01)
+        assert reader.readings() is None
+
+
+@pytest.mark.asyncio
+async def test_a_round_starts_a_minute_after_the_start_of_the_last_one(controller, monkeypatch):
+    clock, reads, starts, waits = SimpleNamespace(now=0.0), [35, 5, 130], [], []
+
+    async def readline():
+        clock.now += reads[len(starts) - 1]
+        return b"[]"
+
+    async def wait_for(ended, seconds):
+        ended.close()
+        waits.append(seconds)
+        if len(waits) == len(reads):
+            await asyncio.Event().wait()
+        clock.now += seconds
+        raise TimeoutError
+
+    reader = controller()
+    stream = SimpleNamespace(write=lambda _: starts.append(clock.now), drain=lambda: asyncio.sleep(0), readline=readline)
+    reader._process = SimpleNamespace(stdin=stream, stdout=stream, wait=lambda: asyncio.sleep(0))
+    monkeypatch.setattr(host_reader, "INTERVAL_SECONDS", 60)
+    monkeypatch.setattr(host_reader, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    rounds = asyncio.create_task(reader._run())
+    async with asyncio.timeout(10):
+        while len(waits) < len(reads):
+            await asyncio.sleep(0.01)
+    rounds.cancel()
+
+    assert (starts, waits) == ([0, 60, 120], [25, 55, 50])
+
+
+@pytest.mark.asyncio
+async def test_no_second_process_starts_while_the_old_one_cannot_end(controller, monkeypatch):
+    started, gone = [], asyncio.Event()
+
+    async def start(*_, **__):
+        stream = SimpleNamespace(write=lambda _: None, drain=lambda: asyncio.sleep(0), close=lambda: None,
+                                 readline=lambda: asyncio.sleep(0, b""))
+        started.append(SimpleNamespace(stdin=stream, stdout=stream, kill=lambda: None, wait=gone.wait))
+        return started[-1]
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    monkeypatch.setattr(host_reader, "RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(host_reader, "END_SECONDS", 0.01)
+    async with controller().running():
+        await asyncio.sleep(0.3)
+        assert len(started) == 1
+        gone.set()
+        async with asyncio.timeout(10):
+            while len(started) < 2:
+                await asyncio.sleep(0.01)
+        gone.clear()  # and the shutdown does not wait for it for ever
+
+
+def test_the_process_ends_when_the_controller_is_killed(tmp_path):
+    base = tmp_path.resolve()
+    (base / "hangs").mkdir()
+    parent = ("import subprocess, sys, time\nchild = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE)\n"
+              "child.stdin.write(sys.argv[1].encode())\nchild.stdin.flush()\ntime.sleep(600)")
+    controller = subprocess.Popen(
+        [sys.executable, "-c", parent, f'["{base}/hangs"]\n', sys.executable, "-c",
+         CHILD.replace("READ_SECONDS, real = lambda: None, 1.0", "READ_SECONDS, real = lambda: None, 60.0"),
+         str(BACKEND), str(base), ""], stdout=subprocess.PIPE)
+    try:
+        until((base / "hanging").exists)
+    finally:
+        controller.kill()
+    # The reader has the same output pipe, so this returns when both have ended.
+    assert controller.communicate(timeout=10) == (b"", None)

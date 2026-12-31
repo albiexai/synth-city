@@ -28,6 +28,7 @@ from app.services.github_rate_limit_history import GithubRateLimitHistory
 from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.host_response_times import TimeRequests, response_times
 from app.services.installation.runner import installation_runner_lifespan
+from app.services.host_reader import host_reader
 from app.services.memory_diagnostics import memory_diagnostics
 from app.services.campaign_finish_service import poller as campaign_finish_poller
 from app.services.campaign_reading_job import campaign_reading_job
@@ -119,6 +120,7 @@ async def lifespan(app: FastAPI):
             await cleanup.enter_async_context(response_times.running())
             # Not in a test instance: it stores its readings offline, from its seed (#2848).
             await cleanup.enter_async_context(campaign_reading_job.poller())
+            await cleanup.enter_async_context(host_reader.running())
         await cleanup.enter_async_context(campaign_finish_poller())
         yield
 

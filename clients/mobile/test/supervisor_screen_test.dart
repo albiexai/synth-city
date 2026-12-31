@@ -16,6 +16,7 @@ import 'package:xterm2/xterm.dart' as xterm;
 import 'golden_fonts.dart';
 
 const _privacy = MethodChannel('synth_mobile/privacy');
+const _display = MethodChannel('synth_mobile/terminal_display');
 final _view = find.byType(xterm.TerminalView);
 const _pipeClosed = SupervisorNotice(
   SupervisorNoticeKind.outputUnavailable,
@@ -63,6 +64,9 @@ Future<_Feeds> _watch(
   final messenger = tester.binding.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(_privacy, (_) async => true);
   addTearDown(() => messenger.setMockMethodCallHandler(_privacy, null));
+  // In landscape the screen asks Android to hide its bars.
+  messenger.setMockMethodCallHandler(_display, (_) async => null);
+  addTearDown(() => messenger.setMockMethodCallHandler(_display, null));
   final watched = feeds ?? _Feeds();
   await tester.pumpWidget(
     MaterialApp(
@@ -109,6 +113,31 @@ List<SupervisorTerminalEvent> _pane(int cols, int rows) => [
     '\x1b[0m\x1b[H\x1b[2J${'=' * cols}\x1b[${rows - 1};1H> \x1b[${rows - 1};3H',
   ),
 ];
+
+/// The cursor's whole row is inside the terminal's box.
+void _expectCursorInView(WidgetTester tester) {
+  final terminal = tester.state<xterm.TerminalViewState>(_view).renderTerminal;
+  final box = tester.getRect(_view);
+  final top = terminal.localToGlobal(terminal.cursorOffset).dy;
+  final bottom = terminal
+      .localToGlobal(
+        terminal.cursorOffset + Offset(0, terminal.cursorSize.height),
+      )
+      .dy;
+  expect(top, greaterThanOrEqualTo(box.top - 0.5));
+  expect(bottom, lessThanOrEqualTo(box.bottom + 0.5));
+}
+
+/// The first and the last row of the buffer that the box shows.
+(int, int) _rowsInView(WidgetTester tester) {
+  final terminal = tester.state<xterm.TerminalViewState>(_view).renderTerminal;
+  final box = tester.getRect(_view);
+  int row(Offset at) => terminal.getCellOffset(terminal.globalToLocal(at)).y;
+  return (
+    row(box.topLeft + const Offset(1, 12)),
+    row(box.bottomLeft + const Offset(1, -12)),
+  );
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -517,7 +546,10 @@ void main() {
 void _unused(SupervisorSession session) {}
 
 /// The controls alone. Returns what they send.
-Future<List<List<int>>> _controls(WidgetTester tester) async {
+Future<List<List<int>>> _controls(
+  WidgetTester tester, [
+  List<String>? notes,
+]) async {
   final sent = <List<int>>[];
   await tester.pumpWidget(
     MaterialApp(
@@ -527,6 +559,7 @@ Future<List<List<int>>> _controls(WidgetTester tester) async {
             sent.add(bytes);
             return true;
           },
+          onNote: notes?.add,
         ),
       ),
     ),
@@ -562,11 +595,11 @@ void _controlTests() {
     tester,
   ) async {
     final sent = await _controls(tester);
-    await _tap(tester, find.byTooltip('Send text'));
+    await _tap(tester, find.text('Type'));
     expect(sent, isEmpty);
 
     await tester.enterText(_field, 'ls\t-a');
-    await _tap(tester, find.byTooltip('Send text'));
+    await _tap(tester, find.text('Type'));
     expect(sent, [typedBytes('ls-a')]);
     expect(tester.widget<TextField>(_field).controller!.text, isEmpty);
 
@@ -580,6 +613,30 @@ void _controlTests() {
       typedBytes('pwd'),
       for (final key in SupervisorKey.values.reversed) key.bytes,
     ]);
+  });
+
+  testWidgets('one frame presses Enter, only after the whole text', (
+    tester,
+  ) async {
+    final notes = <String>[];
+    final sent = await _controls(tester, notes);
+    final enter = find.text('Type and press Enter');
+
+    await _tap(tester, enter);
+    expect(sent, isEmpty);
+    await tester.enterText(_field, 'ls -a é 🎉');
+    await _tap(tester, enter);
+    expect(sent.single, [...typedBytes('ls -a é 🎉'), 0x0d]);
+    expect(notes, isEmpty);
+
+    // A control, a no-break space, a joined emoji and a very new one.
+    for (final text in ['a\tb', 'a\u00a0b', '👨\u200d👩', 'a \u{1FA77}']) {
+      await tester.enterText(_field, text);
+      await _tap(tester, enter);
+      expect(sent.last, typedBytes(text), reason: text);
+    }
+    expect(notes, hasLength(4));
+    expect(notes.first, startsWith('Typed without Enter.'));
   });
 
   testWidgets('the text field learns and keeps nothing', (tester) async {
@@ -599,7 +656,7 @@ void _controlTests() {
     await _tap(tester, find.text('Esc'));
     await tester.enterText(_field, 'q');
     await _tap(tester, find.text('Enter'));
-    await _tap(tester, find.byTooltip('Send text'));
+    await _tap(tester, find.text('Type'));
     await tester.testTextInput.receiveAction(TextInputAction.send);
     expect(sent, [SupervisorKey.escape.bytes]);
     await tester.pump(const Duration(milliseconds: 150));
@@ -747,6 +804,82 @@ void _typingTests() {
       expect(find.textContaining('Unsent text'), findsNothing);
       expect(tester.widget<TextField>(_field).controller!.text, isEmpty);
       expect(screen.sent, isEmpty);
+    });
+  }
+
+  testWidgets('no Enter follows a refused or lost frame', (tester) async {
+    final screen = _Typing();
+    await screen.open(tester);
+    await screen.grant(tester);
+
+    await tester.enterText(_field, 'go');
+    await _tap(tester, find.text('Type and press Enter'));
+    for (final kind in const [
+      SupervisorNoticeKind.paneBusy,
+      SupervisorNoticeKind.inputLimited,
+      SupervisorNoticeKind.writerLost,
+    ]) {
+      await _send(tester, screen.type, [SupervisorNotice(kind)]);
+      await tester.pump(const Duration(seconds: 2));
+    }
+
+    expect(screen.sent, [
+      [...typedBytes('go'), 0x0d],
+    ]);
+    expect(find.text('Type and press Enter'), findsNothing);
+  });
+
+  for (final (window, keyboard) in const [
+    (Size(390, 844), 300.0),
+    (Size(844, 390), 200.0),
+  ]) {
+    testWidgets('the cursor row stays in view, ${window.width} wide', (
+      tester,
+    ) async {
+      final screen = _Typing();
+      await screen.open(tester);
+      await screen.grant(tester);
+      tester.view.physicalSize = window;
+      await _send(tester, screen.type, [
+        const SupervisorSize(80, 24),
+        SupervisorOutput('${'history\r\n' * 60}\x1b[H\x1b[2J\x1b[23;1H> typed'),
+      ]);
+      _expectCursorInView(tester);
+
+      tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+      await tester.pumpAndSettle();
+      _expectCursorInView(tester);
+      // Low and wide with the keyboard: the output gets the room of the bar.
+      expect(
+        find.byType(AppBar),
+        window.width > window.height ? findsNothing : findsOneWidget,
+      );
+
+      await _send(tester, screen.type, [_pipeClosed]);
+      expect(find.text(_unavailable), findsOneWidget);
+      _expectCursorInView(tester);
+
+      // A cursor high above empty rows.
+      await _send(tester, screen.type, const [
+        SupervisorOutput('\x1b[H\x1b[2J> top'),
+      ]);
+      _expectCursorInView(tester);
+
+      // The reader reaches the history and the pane's last row.
+      final model = _model(tester);
+      await tester.drag(_view, const Offset(0, 3000));
+      await tester.pumpAndSettle();
+      expect(_rowsInView(tester).$1, 0);
+      await tester.drag(_view, const Offset(0, -3000));
+      await tester.pumpAndSettle();
+      expect(_rowsInView(tester).$2, model.buffer.lines.length - 1);
+
+      // Input returns the view to the cursor, also from the history.
+      await tester.drag(_view, const Offset(0, 3000));
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('Enter'));
+      await tester.pumpAndSettle();
+      _expectCursorInView(tester);
     });
   }
 
@@ -1002,6 +1135,28 @@ void _typingTests() {
           matchesGoldenFile('goldens/typing_${mode.name}$suffix.png'),
         );
       });
+
+      testWidgets('landscape typing golden, ${scale}x text in ${mode.name}', (
+        tester,
+      ) async {
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final screen = _Typing();
+        await screen.open(tester, mode: mode);
+        await screen.grant(tester);
+        tester.view.physicalSize = const Size(844, 390);
+        // The empty lower part is where the keyboard stands.
+        tester.view.viewInsets = const FakeViewPadding(bottom: 180);
+        await _send(tester, screen.type, _pane(80, 24));
+        await tester.pumpAndSettle();
+        _expectCursorInView(tester);
+
+        final suffix = scale == 1.0 ? '' : '_200pct';
+        await expectLater(
+          find.byType(MaterialApp),
+          matchesGoldenFile('goldens/typing_landscape_${mode.name}$suffix.png'),
+        );
+      });
     }
   }
 }
@@ -1095,6 +1250,7 @@ class _Owned implements FactoryTransport {
 }
 
 const _stop = 'Stop Supervisor', _restart = 'Restart Supervisor';
+const _startAgain = 'Start again';
 
 Future<void> _choose(WidgetTester tester, String action, String answer) async {
   await _tap(tester, find.text(action));
@@ -1176,18 +1332,21 @@ void _actionTests() {
     expect(find.text('Your Supervisor stopped.'), findsOneWidget);
   });
 
-  testWidgets('restart resumes or starts fresh', (tester) async {
+  testWidgets('a stopped Supervisor starts again, resumed or fresh', (
+    tester,
+  ) async {
     final owned = _Owned()..row['state'] = 'stopped';
     await owned.show(tester);
     expect(find.text(_stop), findsNothing);
+    expect(find.text(_restart), findsNothing);
 
-    await _choose(tester, _restart, 'Cancel');
+    await _choose(tester, _startAgain, 'Cancel');
     expect(owned.posts, isEmpty);
-    await _choose(tester, _restart, 'Resume the last conversation');
-    await _choose(tester, _restart, 'Start fresh');
+    await _choose(tester, _startAgain, 'Resume the last conversation');
+    await _choose(tester, _startAgain, 'Start fresh');
 
     expect(owned.posts, ['restart resume', 'restart plain']);
-    expect(find.text('Your Supervisor restarted.'), findsOneWidget);
+    expect(find.text('Your Supervisor started again.'), findsOneWidget);
   });
 
   testWidgets('resume is hidden when it is not possible', (tester) async {

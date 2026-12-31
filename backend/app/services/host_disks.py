@@ -1,7 +1,7 @@
 """Find the disks that hold the watched folders (#3440). It never guesses: what it cannot prove is unknown.
 
 The process that reads the disks (#3441) calls this. Only `locate` touches a folder, one at a time, so that the
-caller can put a time limit on each.
+caller can put a time limit on each. It names each disk before it touches it, so that the caller can stop it there.
 """
 import errno
 import os
@@ -10,7 +10,7 @@ import re
 import stat
 import subprocess
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -62,29 +62,33 @@ def _database_file(database_url: str) -> Path | None:
     return path.absolute() if path is not None else None
 
 
+def _declared(found: LayoutResult, field: str):
+    """A field of the layout, or None: a value that stands in for an unreadable one would be a guess."""
+    broken = {error.partition(":")[0] for error in found.errors}
+    return None if broken & {"layout", field} else getattr(found.layout, field)
+
+
+def agent_account(found: LayoutResult, harness_user: str | None) -> str | None:
+    return harness_user or _declared(found, "agent_user")
+
+
 def watched_folders(found: LayoutResult, *, database_url: str, harness_user: str | None = None,
                     workspaces: Iterable[str] = (), added: Iterable[str] = ()) -> list[Folder]:
     """The folders to watch. `workspaces` are the registered ones, `added` those of an admin."""
     layout = found.layout
-    broken = {error.partition(":")[0] for error in found.errors}
-
-    def declared(field: str, value):
-        # A value that stands in for an unreadable one would be a guess.
-        return None if broken & {"layout", field} else value
-
     try:
-        agent = harness_user or declared("agent_user", layout.agent_user)
+        agent = agent_account(found, harness_user)
         agent_home = Path(pwd.getpwnam(agent).pw_dir) if agent else None
     except KeyError:
         agent_home = None
     # Nothing in a quick start without a layout file has to make the work root.
     unused = found.source == "derived" and layout.mode == "quick_start"
     return [
-        Folder("data", declared("state_dir", layout.state_dir)),
+        Folder("data", _declared(found, "state_dir")),
         Folder("database", _database_file(database_url)),
         # backup_service.get_backup_storage_dir makes this folder, so it is not called here.
         Folder("backups", Path.home() / ".albiex-synth-city" / "backups", optional=True),
-        Folder("work_root", declared("work_root", layout.work_root), optional=unused),
+        Folder("work_root", _declared(found, "work_root"), optional=unused),
         Folder("agent_home", agent_home),
         *(Folder("workspace", Path(path)) for path in workspaces),
         *(Folder("system", Path(path)) for path in SYSTEM_FOLDERS),
@@ -169,15 +173,29 @@ def _place(mounts: list[Mount], path: str) -> tuple[str, str] | None:
     return held.device, os.path.normpath(os.path.join(held.root, os.path.relpath(path, held.point)))
 
 
-def _resolve(path: Path) -> tuple[str, list[str]]:
-    """The real path, and the place of each symlink on the way to it."""
+def _proven(own: list[Mount] | None, parts: Sequence[str]) -> int:
+    """How many of these steps from "/" lead to a mount point.
+
+    The kernel writes its real path into the mount table. So none of them is a link, and a hung disk above the mount
+    does not have to be asked.
+    """
+    held = _mount_of(own, os.path.join("/", *parts)) if own is not None and ".." not in parts else None
+    return len(Path(held.point).parts) - 1 if held is not None else 0
+
+
+def _resolve(path: Path, own: list[Mount] | None, touch: Callable[[str], None]) -> tuple[str, list[str]]:
+    """The real path, and the place of each symlink on the way to it. It calls `touch` before it asks for a step."""
     current, pending, links = "/", deque(path.absolute().parts[1:]), []
     while pending:
+        if current == "/" and (known := _proven(own, pending)):
+            current = os.path.join("/", *(pending.popleft() for _ in range(known)))
+            continue
         part = pending.popleft()
         if part == "..":
             current = os.path.dirname(current)
             continue
         step = os.path.join(current, part)
+        touch(step)
         if not stat.S_ISLNK(os.lstat(step).st_mode):
             current = step
             continue
@@ -191,15 +209,24 @@ def _resolve(path: Path) -> tuple[str, list[str]]:
     return current, links
 
 
-def locate(folder: Folder, own: list[Mount] | None, views: list[list[Mount]] | None) -> FolderDisk | None:
-    """The disk of one folder; None for an optional folder that does not exist. A hung disk blocks this call."""
+def locate(folder: Folder, own: list[Mount] | None, views: list[list[Mount]] | None,
+           ask: Callable[[str | None], None] = lambda device: None) -> FolderDisk | None:
+    """The disk of one folder; None for an optional folder that does not exist. A hung disk blocks this call.
+
+    `ask` gets the device before each step that touches it. It can wait, or raise to end the search.
+    """
+    def touch(step: str) -> None:
+        held = _mount_of(own, step) if own is not None else None
+        ask(held.device if held is not None else None)
+
     def unknown(reason: str) -> FolderDisk:
         return FolderDisk(folder.role, folder.path, None, None, reason)
 
     if folder.path is None:
         return unknown("no_path")
     try:
-        path, links = _resolve(folder.path)
+        path, links = _resolve(folder.path, own, touch)
+        touch(path)
         mode = os.stat(folder.path).st_mode  # the kernel also refuses what the walk lets through, as ".." after a file
     except FileNotFoundError:
         return None if folder.optional else unknown("not_visible")

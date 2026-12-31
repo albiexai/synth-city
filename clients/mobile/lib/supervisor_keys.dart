@@ -26,6 +26,14 @@ final _controls = RegExp(r'[\x00-\x1f\x7f-\x9f]');
 List<int> typedBytes(String text) =>
     utf8.encode(text.replaceAll(_controls, ''));
 
+// The controller drops a character that Python calls "not printable": a control
+// or format character, and every space but U+0020. It can also drop an emoji
+// that is newer than its Unicode tables.
+final _notWhole = RegExp(
+  r'(?! )[\p{C}\p{Z}\u{1F6DC}\u{1FA70}-\u{1FAFF}]',
+  unicode: true,
+);
+
 // The controller reads a lone Esc only when nothing follows it for 50 ms.
 const _afterEscape = Duration(milliseconds: 150);
 
@@ -38,6 +46,7 @@ class SupervisorControls extends StatelessWidget {
     this.onType,
     this.onSignIn,
     this.onSend,
+    this.onNote,
     this.onStop,
   });
 
@@ -45,6 +54,9 @@ class SupervisorControls extends StatelessWidget {
   final VoidCallback? onType;
   final VoidCallback? onSignIn;
   final bool Function(List<int> bytes)? onSend;
+
+  /// Says why input went to the pane in another way than asked.
+  final ValueChanged<String>? onNote;
   final VoidCallback? onStop;
 
   @override
@@ -72,7 +84,7 @@ class SupervisorControls extends StatelessWidget {
               icon: const Icon(Icons.login),
               label: const Text('Sign in again to control it'),
             ),
-          if (onSend case final send?) _TypingBar(send),
+          if (onSend case final send?) _TypingBar(send, onNote),
           if (onStop case final stop?)
             TextButton(onPressed: stop, child: const Text('Stop typing')),
         ],
@@ -84,8 +96,9 @@ class SupervisorControls extends StatelessWidget {
 /// The keys and the unsent text. The text lives only here: it goes with this
 /// widget when typing ends.
 class _TypingBar extends StatefulWidget {
-  const _TypingBar(this.send);
+  const _TypingBar(this.send, this.note);
   final bool Function(List<int> bytes) send;
+  final ValueChanged<String>? note;
 
   @override
   State<_TypingBar> createState() => _TypingBarState();
@@ -102,11 +115,19 @@ class _TypingBarState extends State<_TypingBar> {
     });
   }
 
-  void _sendText() {
+  void _sendText({bool enter = false}) {
     final bytes = typedBytes(_text.text);
     if (_pause != null || bytes.isEmpty) return;
-    widget.send(bytes);
+    final whole = !_notWhole.hasMatch(_text.text);
+    // One frame: the controller takes or drops it as a whole, so Enter never
+    // arrives without the text.
+    final sent = widget.send([...bytes, if (enter && whole) 0x0d]);
     _text.clear();
+    if (sent && enter && !whole) {
+      widget.note?.call(
+        'Typed without Enter. The controller can drop a character of this text.',
+      );
+    }
   }
 
   @override
@@ -133,25 +154,58 @@ class _TypingBarState extends State<_TypingBar> {
           ],
         ),
         const SizedBox(height: 8),
-        // Nothing learns, corrects or restores what is typed here.
-        TextField(
-          controller: _text,
-          autocorrect: false,
-          autofillHints: null, // No autofill service reads or fills this field.
-          enableSuggestions: false,
-          enableIMEPersonalizedLearning: false,
-          textInputAction: TextInputAction.send,
-          // Unlike onSubmitted, this keeps the keyboard open.
-          onEditingComplete: _sendText,
-          decoration: InputDecoration(
-            labelText: 'Text to send',
-            border: const OutlineInputBorder(),
-            suffixIcon: IconButton(
-              tooltip: 'Send text',
-              onPressed: ready ? _sendText : null,
-              icon: const Icon(Icons.send),
-            ),
-          ),
+        LayoutBuilder(
+          builder: (context, box) {
+            // Nothing learns, corrects or restores what is typed here.
+            final field = TextField(
+              controller: _text,
+              autocorrect: false,
+              autofillHints: null, // No autofill service reads or fills it.
+              enableSuggestions: false,
+              enableIMEPersonalizedLearning: false,
+              // The keyboard's own key never presses Enter in the pane.
+              textInputAction: TextInputAction.done,
+              // Unlike onSubmitted, this keeps the keyboard open.
+              onEditingComplete: _sendText,
+              // The buttons below come into view with the field.
+              scrollPadding: const EdgeInsets.fromLTRB(20, 20, 20, 72),
+              decoration: const InputDecoration(
+                labelText: 'Text to send',
+                border: OutlineInputBorder(),
+              ),
+            );
+            final actions = [
+              OutlinedButton(
+                onPressed: ready ? _sendText : null,
+                child: const Text('Type'),
+              ),
+              FilledButton(
+                onPressed: ready ? () => _sendText(enter: true) : null,
+                child: const Text('Type and press Enter'),
+              ),
+            ];
+            // A wide screen is a low one: the buttons stand beside the field.
+            if (box.maxWidth >= 600) {
+              return Row(
+                spacing: 8,
+                children: [
+                  Expanded(child: field),
+                  ...actions,
+                ],
+              );
+            }
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                field,
+                Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 8,
+                  children: actions,
+                ),
+              ],
+            );
+          },
         ),
       ],
     );
