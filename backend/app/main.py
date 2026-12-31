@@ -26,6 +26,7 @@ from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_offline import warn_ignored_github_api_base
 from app.services.github_rate_limit_history import GithubRateLimitHistory
 from app.services.github_rate_limit_service import github_rate_limit_service
+from app.services.host_response_times import TimeRequests, response_times
 from app.services.installation.runner import installation_runner_lifespan
 from app.services.memory_diagnostics import memory_diagnostics
 from app.services.campaign_finish_service import poller as campaign_finish_poller
@@ -115,6 +116,7 @@ async def lifespan(app: FastAPI):
             cleanup_orphaned_relays()
             await cleanup.enter_async_context(installation_runner_lifespan())
             await cleanup.enter_async_context(revocation_sweep())
+            await cleanup.enter_async_context(response_times.running())
             # Not in a test instance: it stores its readings offline, from its seed (#2848).
             await cleanup.enter_async_context(campaign_reading_job.poller())
         await cleanup.enter_async_context(campaign_finish_poller())
@@ -142,8 +144,10 @@ app.add_middleware(
     allow_headers=settings.cors_headers,
 )
 app.add_middleware(MobileSessionAuthority, api_prefix=settings.api_v1_prefix)
-# Added last, so it also sees the refusals of the other two.
+# Added after the other two, so it also sees their refusals.
 app.add_middleware(AuthNoStore, api_prefix=settings.api_v1_prefix)
+# Added last: the time of a request includes the other middleware.
+app.add_middleware(TimeRequests, times=response_times)
 
 # Include API routers
 app.include_router(api_v1_router, prefix=settings.api_v1_prefix,
