@@ -184,8 +184,9 @@ async def send_if_alive(get_url: Callable[[], str | None], observed: LoopProgres
 
 
 async def run(get_url: Callable[[], str | None], observed: LoopProgress,
-              dispatch_ready: Callable[[], bool], clock: Callable[[], float] = monotonic) -> None:
-    due = clock() + SIGN_SECONDS
+              dispatch_ready: Callable[[], bool], clock: Callable[[], float] = monotonic,
+              first_after: float = SIGN_SECONDS) -> None:
+    due = clock() + first_after
     while True:
         await asyncio.sleep(max(0, due - clock()))
         await send_if_alive(get_url, observed, dispatch_ready)
@@ -197,11 +198,17 @@ async def run(get_url: Callable[[], str | None], observed: LoopProgress,
 
 @asynccontextmanager
 async def running(get_url: Callable[[], str | None], dispatch_ready: Callable[[], bool]):
-    task = asyncio.create_task(run(get_url, progress, dispatch_ready), name="host-sign-of-life")
+    task = None
+    def begin():
+        nonlocal task
+        task = asyncio.create_task(run(get_url, progress, dispatch_ready, first_after=0), name="host-sign-of-life")
+    timer = asyncio.get_running_loop().call_later(SIGN_SECONDS, begin)
     try:
         yield
     finally:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+        timer.cancel()
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
         progress.configure({})

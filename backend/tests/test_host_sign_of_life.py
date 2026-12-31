@@ -1,5 +1,8 @@
 """No real network calls or callback secrets are used in these tests."""
 import asyncio
+from collections import deque
+from contextlib import asynccontextmanager, nullcontext
+from types import SimpleNamespace
 from ipaddress import ip_address
 from unittest.mock import AsyncMock, Mock
 
@@ -7,6 +10,7 @@ import pytest
 import pytest_asyncio
 
 from app.services import host_sign_of_life as sign
+from tests.test_test_instance import startup_calls  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 URL = "https://monitor.example:8443/synthetic-token?test=1"
@@ -131,7 +135,8 @@ async def test_sign_requires_real_completed_rounds_and_off_loop_is_exempt(monkey
     assert send.await_count == 2
 
 
-async def test_periodic_sign_waits_five_minutes_between_attempts(monkeypatch):
+@pytest.mark.parametrize("first_after, expected_sleeps", [(300, [300, 300, 300]), (0, [0, 300, 300])])
+async def test_periodic_sign_waits_five_minutes_between_attempts(monkeypatch, first_after, expected_sleeps):
     progress = sign.LoopProgress()
     progress.configure({"idle-round": 60})
     progress.completed("idle-round")
@@ -148,8 +153,8 @@ async def test_periodic_sign_waits_five_minutes_between_attempts(monkeypatch):
     monkeypatch.setattr(sign, "call", send)
     monkeypatch.setattr(sign.asyncio, "sleep", sleep)
     with pytest.raises(asyncio.CancelledError):
-        await sign.run(lambda: URL, progress, lambda: True, clock=lambda: now[0])
-    assert sleeps == [300, 300, 300]
+        await sign.run(lambda: URL, progress, lambda: True, clock=lambda: now[0], first_after=first_after)
+    assert sleeps == expected_sleeps
     assert send.await_count == 2
 
 
@@ -255,7 +260,7 @@ async def test_sensitive_host_routes_strip_query_from_access_log():
 
     for route in ("/health/host/settings", "/health/host/sign-of-life/test"):
         path = settings.api_v1_prefix + route
-        record = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, "%s %s %s %s %s",
+        record = logging.LogRecord("uvicorn.access", logging.INFO, "synthetic.py", 1, "%s %s %s %s %s",
                                    ("client", "POST", path + "?url=" + URL, "1.1", 200), None)
         assert CallbackAccessLogFilter().filter(record)
         assert record.args[2] == path and URL not in record.getMessage()
@@ -304,6 +309,109 @@ async def test_level_writer_marks_only_after_real_store_round(monkeypatch):
     monkeypatch.setattr(levels, "store", store)
     levels._new.set()
     task = asyncio.create_task(levels._write(ended))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        assert not fake.ready()
+        finish.set()
+        await asyncio.wait_for(task, 1)
+        assert fake.ready()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_running_waits_on_timer_without_an_extra_shutdown_turn(monkeypatch):
+    loop = asyncio.get_running_loop()
+    delayed = []
+    original = loop.call_later
+
+    def schedule(delay, callback, *args, **kwargs):
+        delayed.append(delay)
+        return original(delay, callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_later", schedule)
+    other_turn = asyncio.Event()
+    loop.call_soon(other_turn.set)
+    async with sign.running(lambda: None, lambda: True):
+        pass
+    assert delayed == [300]
+    assert not other_turn.is_set()
+
+
+@pytest.mark.parametrize("test_instance", [False, True])
+async def test_lifespan_starts_sign_with_exact_core_rounds(monkeypatch, startup_calls, test_instance):
+    from app import main
+    from app.config import settings
+
+    fake = sign.LoopProgress()
+    monkeypatch.setattr(sign, "progress", fake)
+    monkeypatch.setattr(settings, "test_instance", test_instance)
+    monkeypatch.setattr(main, "reconcile_supervisor_sessions", lambda *_: nullcontext())
+    monkeypatch.setattr(main, "conversation_lifespan", lambda *_: nullcontext())
+    monkeypatch.setattr(main, "installation_runner_lifespan", nullcontext)
+    monkeypatch.setattr(main, "revocation_sweep", nullcontext)
+    monkeypatch.setattr(main.response_times, "running", nullcontext)
+    monkeypatch.setattr(main, "campaign_finish_poller", nullcontext)
+    monkeypatch.setattr(main.github_dispatch_scheduler, "_rounds", {})
+    started = []
+
+    @asynccontextmanager
+    async def running(get_url, repo_ready):
+        started.append((set(fake._limits), repo_ready()))
+        assert not fake.ready()  # starting tasks itself is no completion evidence
+        yield
+
+    monkeypatch.setattr(sign, "running", running)
+    expected = {"dispatch-watch", "time-away", "host-reader", "host-levels", "supervisor-reconcile",
+                "installation", "revocation", "response-delay", "response-minute", "response-writer",
+                "campaign-reading", "campaign-finish"}
+    async with main.lifespan(main.app):
+        assert started == ([] if test_instance else [(expected, True)])
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_host_memory_expectation_is_registered_only_by_enabled_sampler(monkeypatch, enabled):
+    from app.services import host_levels
+
+    fake = sign.LoopProgress()
+    fake.configure({"host-reader": 180})
+    monkeypatch.setattr(host_levels, "loop_progress", fake)
+    levels = host_levels.HostLevels(None, memory_reader=(lambda: None) if enabled else None)
+
+    async def restore(*args):
+        levels._restoring = False
+        levels._settled.set()
+        levels._first.set()
+
+    monkeypatch.setattr(levels, "_restore_at_start", restore)
+    monkeypatch.setattr(levels, "store", AsyncMock())
+    monkeypatch.setattr(levels, "observe_memory", lambda reading: None)
+    reader = SimpleNamespace(on_readings=None, running=lambda **kwargs: nullcontext())
+    async with levels.running(reader):
+        assert ("host-memory" in fake._limits) is enabled
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_response_writer_marks_after_store_not_while_stalled(monkeypatch, fails):
+    from app.services import host_response_times
+
+    fake = sign.LoopProgress()
+    fake.configure({"response-minute": 180, "response-writer": 180})
+    fake.completed("response-minute")
+    monkeypatch.setattr(host_response_times, "loop_progress", fake)
+    times = host_response_times.ResponseTimes(None)
+    started, finish, ended, ready = (asyncio.Event() for _ in range(4))
+
+    async def store(*args):
+        started.set()
+        await finish.wait()
+        ended.set()
+        if fails:
+            raise OSError("synthetic store failure")
+
+    monkeypatch.setattr(times, "store", store)
+    ready.set()
+    task = asyncio.create_task(times._write(ended, ready, deque([(None, None)])))
     try:
         await asyncio.wait_for(started.wait(), 1)
         assert not fake.ready()

@@ -124,6 +124,7 @@ class ResponseTimes:
                     await self.store(*waiting.popleft())
                 except Exception:
                     logger.exception("response_times_not_stored")
+                loop_progress.completed("response-writer")
 
     @asynccontextmanager
     async def running(self):

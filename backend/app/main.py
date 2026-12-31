@@ -111,8 +111,8 @@ async def lifespan(app: FastAPI):
                 "dispatch-watch": max(180, 3 * settings.github_dispatch_interval_seconds),
                 "time-away": 90, "host-reader": 180, "host-levels": 180,
                 "supervisor-reconcile": 90, "installation": settings.installation_check_interval_seconds + 120,
-                "revocation": 60, "response-delay": 60, "response-minute": 180,
-                "campaign-reading": 180, "campaign-finish": 60, "conversation": 60,
+                "revocation": 60, "response-delay": 60, "response-minute": 180, "response-writer": 180,
+                "campaign-reading": 180, "campaign-finish": 60,
             })
             cleanup.callback(host_sign_of_life.progress.configure, {})
             await cleanup.enter_async_context(time_away.running())  # first: the timers of the scheduler need it
