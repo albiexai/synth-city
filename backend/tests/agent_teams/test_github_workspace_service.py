@@ -34,6 +34,7 @@ from app.services.github_workspace_service import (
     GithubWorkspaceService,
     WorktreeConfigSnapshot,
 )
+from tests.test_host_time_away import asleep
 
 
 @asynccontextmanager
@@ -1566,6 +1567,26 @@ async def test_reclaim_releases_dead_silent_clean_lease(tmp_path_factory):
                 count = await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope)
 
                 assert count == 1
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", [True, False], ids=["stored gap", "gap not noticed yet"])
+@pytest.mark.parametrize(("silent", "contact", "released"), [
+    (14, None, 0), (20, 14, 0), (20, None, 1), (20, 19.5, 1),
+], ids=["leased 1 h before", "contact 1 h before", "leased 7 h before", "contact 6.5 h before"])
+async def test_a_lease_does_not_grow_old_during_a_gap(
+    db, tmp_path, dead_owner, monkeypatch, record, silent, contact, released,
+):
+    """The factory slept for 13 hours. Only the other hours count against the limit of 6."""
+    scope, _, item = await _context(db, tmp_path / "repo")
+    item.dispatch_status = "escalated"
+    now = datetime.utcnow()
+    db.add(_stale_lease(scope, tmp_path, item, leased_at=now - timedelta(hours=silent),
+                        lease_last_owner_contact_at=contact and now - timedelta(hours=contact)))
+    await db.commit()
+    await asleep(db.bind, monkeypatch, record=record)
+    assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == released
 
 
 @pytest.mark.invariant

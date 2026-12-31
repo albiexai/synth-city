@@ -23,6 +23,7 @@ from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
     FactoryAuditEvent,
+    GithubAttemptScopeRevision,
     GithubWorkItem,
     GithubWorkspace,
     MailAgentSession,
@@ -43,6 +44,10 @@ from app.services.github_workspace_service import (
 )
 from app.utils import peer_process
 from tests import auth_clients
+from tests.agent_mail.test_api import (  # noqa: F401  (client and db are fixtures)
+    _continuation_approval_fixture, _continuation_request_body, _stub_continuation_github, client, db,
+)
+from tests.test_host_time_away import asleep
 
 DEFAULT_TOKEN = "default-owner-token"
 
@@ -2145,3 +2150,36 @@ async def test_pr_status_payload_authorities_cannot_be_mixed(
     )
 
     assert response.status_code == 400
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", [True, False], ids=["stored gap", "gap not noticed yet"])
+@pytest.mark.parametrize(("left", "status"), [(1800, 200), (-1, 409)], ids=["open", "ended before"])
+async def test_an_approved_continuation_outlives_a_gap(client, db, monkeypatch, record, left, status):
+    """The decision before a gap of 13 hours, the acknowledgement by Mail after it (#3450)."""
+    item, _scope, members, tokens, _workspace = await _continuation_approval_fixture(db)
+    _stub_continuation_github(monkeypatch)
+    proposed = (await client.post(
+        f"/api/v1/agent-teams/github-work-items/{item.id}/continuation-requests",
+        headers={"X-Synth-City-Session-Token": tokens[1]}, json=_continuation_request_body(item))).json()
+    decided = await client.post(
+        "/api/v1/agent-mail/continuation-decisions", headers={"X-Synth-City-Session-Token": tokens[0]},
+        json={"approval_request_id": proposed["approval"]["id"], "work_item_id": item.id,
+              "dispatch_nonce": item.dispatch_nonce, "decision": "approved", "reason": "Approved before the gap"})
+    assert decided.status_code == 200
+    revision = await db.get(GithubAttemptScopeRevision, proposed["revision"]["id"])
+    revision.expires_at = datetime.utcnow() - timedelta(hours=13) + timedelta(seconds=left)
+    await db.commit()
+    await asleep(db.bind, monkeypatch, record=record)
+    await db.refresh(revision)
+
+    assert await agent_mail_service._has_pending_continuation_ack(
+        db, members[1].id, datetime.utcnow()) is (status == 200)
+    acknowledged = await client.post(
+        f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions/{revision.revision}/ack",
+        headers={"X-Synth-City-Session-Token": tokens[1]},
+        json={"dispatch_nonce": item.dispatch_nonce, "lease_token": "lease-secret"})
+    assert acknowledged.status_code == status, acknowledged.text
+    await db.refresh(revision)
+    assert revision.status == ("active" if status == 200 else "approved")

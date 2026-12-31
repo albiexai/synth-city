@@ -1442,6 +1442,27 @@ async def test_continuation_decision_cannot_approve_expired_revision(
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_a_decision_keeps_the_time_of_a_gap_that_is_stored_during_it(client, db, monkeypatch):
+    item, _scope, members, tokens, _workspace = await _continuation_approval_fixture(db)
+    _stub_continuation_github(monkeypatch)
+    proposed = (await client.post(
+        f"/api/v1/agent-teams/github-work-items/{item.id}/continuation-requests",
+        headers={"X-Synth-City-Session-Token": tokens[1]}, json=_continuation_request_body(item))).json()
+    revision = await db.get(GithubAttemptScopeRevision, proposed["revision"]["id"])
+    later = revision.expires_at + timedelta(hours=13)
+    await db.execute(update(GithubAttemptScopeRevision).where(GithubAttemptScopeRevision.id == revision.id)
+                     .values(expires_at=later).execution_options(synchronize_session=False))
+    await db.commit()
+    assert revision.expires_at < later  # the decision has read it before the gap was stored
+    await github_approval_service.decide_continuation(
+        db, item, authenticated_leader_member_id=members[0].id, decision="approved", reason="Approved",
+        request_id=proposed["approval"]["id"])
+    await db.refresh(revision)
+    assert (revision.status, revision.expires_at) == ("approved", later)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_continuation_requester_cancels_without_operator_impersonation(
     client, db, monkeypatch
 ):

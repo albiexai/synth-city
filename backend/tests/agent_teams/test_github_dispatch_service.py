@@ -60,6 +60,7 @@ from app.services.github_approval_service import github_approval_service
 from app.utils.peer_process import read_proc_stat
 from tests.agent_teams.ready_round import claim_start, dispatch_ready
 from tests.agent_teams.test_github_verification_service import _database
+from tests.test_host_time_away import asleep
 
 
 @pytest_asyncio.fixture
@@ -8530,6 +8531,25 @@ async def _check_inactive_handoff_source_releases_reservation(db, source_status,
     await db.commit()
 
     assert not await github_dispatch_service.slot_is_busy(db, target.id)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", [True, False], ids=["stored gap", "gap not noticed yet"])
+async def test_a_queued_handoff_outlives_a_gap(db, monkeypatch, record):
+    _, (owner, target), scope = await _team(db)
+    slept = datetime.utcnow() - timedelta(hours=13)
+    queued = GithubWorkItem(scope_id=scope.id, issue_number=9023, issue_title="Handoff", issue_url="u",
+        github_updated_at=slept, dispatch_status="dispatched", owner_slot_id=owner.id,
+        handoff_state="queued", handoff_target_slot_id=target.id, handoff_expires_at=slept + timedelta(minutes=10))
+    db.add(queued)
+    await db.commit()
+    await asleep(db.bind, monkeypatch, record=record)
+    await db.refresh(queued)
+    assert await github_dispatch_service.slot_is_busy(db, target.id)
+    monkeypatch.setattr(agent_mail_service, "send_direct_message", AsyncMock())
+    await dispatch_ready(db, scope, [owner, target])
+    assert (queued.handoff_state, queued.handoff_target_slot_id) == ("pending", target.id)
 
 
 @pytest.mark.invariant
