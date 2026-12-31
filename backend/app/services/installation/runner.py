@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 
 from app.config import settings
 from app.database import AsyncSessionLocal
+from app.services.host_sign_of_life import progress as loop_progress
 from app.services.installation import engine
 from app.services.installation.engine import CheckContext, CheckResult, run_checks
 from app.services.installation.layout import LayoutResult, _layout_path, load_layout
@@ -87,6 +88,7 @@ class InstallationRunner:
     async def run(self) -> None:
         while True:
             await self.refresh()
+            loop_progress.completed("installation")
             await asyncio.sleep(settings.installation_check_interval_seconds)
 
 

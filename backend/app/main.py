@@ -19,6 +19,7 @@ from app.api.v1.read_authority import (
 from app.api.v1.router import router as api_v1_router
 from app.config import RETIRED_SETTINGS, settings, slack_set_up
 from app.database import AsyncSessionLocal, engine, init_db
+from app.services import host_settings, host_sign_of_life
 from app.services.access_revocation import revocation_sweep
 from app.services.supervisor_sessions.reconcile import reconcile_supervisor_sessions
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
@@ -49,7 +50,8 @@ class CallbackAccessLogFilter(logging.Filter):
         args = record.args
         if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
             path, _, _ = args[2].partition("?")
-            if path == "/auth/callback":
+            if path in {"/auth/callback", f"{settings.api_v1_prefix}/health/host/settings",
+                        f"{settings.api_v1_prefix}/health/host/sign-of-life/test"}:
                 record.args = (*args[:2], path, *args[3:])
         return True
 
@@ -104,6 +106,15 @@ async def lifespan(app: FastAPI):
             logger.warning("Test instance: dispatch scheduler and relay cleanup are off")
             await test_instance_campaign_poller.start()
         else:
+            # Expected rounds are registered before their tasks start. A failed start cannot look alive.
+            host_sign_of_life.progress.configure({
+                "dispatch-watch": max(180, 3 * github_dispatch_scheduler.interval_seconds),
+                "time-away": 90, "host-reader": 180, "host-levels": 180,
+                "supervisor-reconcile": 90, "installation": settings.installation_check_interval_seconds + 120,
+                "revocation": 60, "response-delay": 60, "response-minute": 180,
+                "campaign-reading": 180, "campaign-finish": 60, "conversation": 60,
+            })
+            cleanup.callback(host_sign_of_life.progress.configure, {})
             await cleanup.enter_async_context(time_away.running())  # first: the timers of the scheduler need it
             await cleanup.enter_async_context(reconcile_supervisor_sessions(AsyncSessionLocal))
             slack = SlackChannel(SlackClient(
@@ -126,6 +137,9 @@ async def lifespan(app: FastAPI):
             # Not in a test instance: it stores its readings offline, from its seed (#2848).
             await cleanup.enter_async_context(campaign_reading_job.poller())
         await cleanup.enter_async_context(campaign_finish_poller())
+        if not settings.test_instance:
+            await cleanup.enter_async_context(host_sign_of_life.running(
+                host_settings.sign_of_life_url, github_dispatch_scheduler.rounds_current))
         yield
 
 

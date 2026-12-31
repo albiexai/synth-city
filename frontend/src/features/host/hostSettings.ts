@@ -18,11 +18,11 @@ const holdKeys = Object.keys(holdFields) as HoldKey[]
 export type Limits = Record<NumberKey, number> & Record<HoldKey, boolean>
 export type HostSettings = Limits & {
   default_limits: Limits; added_folders: string[]; policy_revision: string
-  stored_policy_in_use: boolean; repair_guidance: string | null
+  stored_policy_in_use: boolean; repair_guidance: string | null; sign_of_life_configured: boolean
   automatic_folders: { role: string; path: string | null }[] | null
 }
 export type Draft = { numbers: Record<NumberKey, string>; holds: Record<HoldKey, boolean>; folders: string[] }
-type Patch = Partial<Limits & { added_folders: string[] }>
+type Patch = Partial<Limits & { added_folders: string[]; sign_of_life_url: string | null }>
 
 export function draftFrom(limits: Limits, folders: string[]): Draft {
   return {
@@ -56,4 +56,8 @@ export function readHostSettings(signal: AbortSignal) {
 }
 export function writeHostSettings(patch: Patch, revision: string) {
   return apiClient<HostSettings>('health/host/settings', { method: 'PATCH', headers: { 'If-Match': revision }, body: JSON.stringify(patch) })
+}
+
+export function testSignOfLife() {
+  return apiClient<{ ok: boolean }>('health/host/sign-of-life/test', { method: 'POST', cache: 'no-store' })
 }

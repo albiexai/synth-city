@@ -3,7 +3,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { usePermissions } from '@/features/auth/usePermissions'
 import { ApiHttpError } from '@/lib/api'
-import { changedSettings, draftFrom, holdFields, numberFields, readHostSettings, writeHostSettings,
+import { changedSettings, draftFrom, holdFields, numberFields, readHostSettings, testSignOfLife, writeHostSettings,
   type Draft, type HoldKey, type HostSettings, type NumberKey } from './hostSettings'
 
 type Row = { name: string; warning?: NumberKey; critical?: NumberKey; hold?: HoldKey; detail?: string }
@@ -31,6 +31,8 @@ function HostSettingsForm() {
   const [snapshot, setSnapshot] = useState<HostSettings | null>(null)
   const [draft, setDraft] = useState<Draft | null>(null)
   const [folder, setFolder] = useState('')
+  const [signAddress, setSignAddress] = useState('')
+  const [clearSign, setClearSign] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [invalid, setInvalid] = useState<NumberKey[]>([])
   const [notice, setNotice] = useState<string | null>(null)
@@ -41,6 +43,8 @@ function HostSettingsForm() {
   function accept(value: HostSettings) {
     setSnapshot(value)
     setDraft(draftFrom(value, value.added_folders))
+    setSignAddress('')
+    setClearSign(false)
   }
   useEffect(() => {
     const controller = new AbortController()
@@ -58,6 +62,8 @@ function HostSettingsForm() {
     setNotice(null)
     setInvalid([])
     setFolder('')
+    setSignAddress('')
+    setClearSign(false)
     setRead(value => value + 1)
   }
   if (!snapshot || !draft) return <div className="p-4 space-y-3"><h1 className="text-xl font-semibold">Host limits</h1>
@@ -98,6 +104,8 @@ function HostSettingsForm() {
       setError(result.error)
       return
     }
+    if (clearSign) result.patch.sign_of_life_url = null
+    else if (signAddress) result.patch.sign_of_life_url = signAddress
     if (!Object.keys(result.patch).length) {
       setNotice('No changes to save.')
       setError(null)
@@ -111,7 +119,18 @@ function HostSettingsForm() {
       setNotice('Settings saved.')
     } catch (error) {
       setStale(error instanceof ApiHttpError && error.status === 409)
-      setError(message(error))
+      setError('sign_of_life_url' in result.patch && !(error instanceof ApiHttpError && error.status === 409)
+        ? 'Host settings could not be saved. Check the HTTPS address and try again.' : message(error))
+    } finally { setBusy(false) }
+  }
+  async function testSign() {
+    setBusy(true)
+    setError(null)
+    setNotice(null)
+    try {
+      setNotice((await testSignOfLife()).ok ? 'Test succeeded.' : 'Test failed.')
+    } catch {
+      setNotice('Test failed.')
     } finally { setBusy(false) }
   }
   function limit(key?: NumberKey) {
@@ -152,6 +171,26 @@ function HostSettingsForm() {
           <label className="block space-y-1">Also watch this folder<Input value={folder} placeholder="/data/builds" onChange={event => setFolder(event.target.value)} /></label>
           <p className="text-muted-foreground">Up to 10 folders. The Host page shows the free space of their disk.</p>
           <Button type="button" variant="outline" disabled={!folder.trim() || draft.folders.length >= 10} onClick={addFolder}>Add folder</Button>
+        </div>
+      </section>
+      <section className="space-y-3 rounded-lg border p-4">
+        <h2 className="font-semibold">Sign of life</h2>
+        <p className="text-sm text-muted-foreground">Calls your monitoring service every five minutes while the controller's loops turn.</p>
+        <p className="text-sm">{clearSign ? 'The saved address will be cleared when you save.' : policy.sign_of_life_configured ? 'Address configured.' : 'No address configured.'}</p>
+        <label className="block space-y-1">Secret HTTPS address
+          <Input type="password" autoComplete="new-password" value={signAddress} onChange={event => {
+            setSignAddress(event.target.value)
+            setClearSign(false)
+            setNotice(null)
+          }} />
+        </label>
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant="outline" disabled={!policy.sign_of_life_configured || !!signAddress || clearSign || stale} onClick={testSign}>Test saved address</Button>
+          <Button type="button" variant="outline" disabled={!policy.sign_of_life_configured || clearSign || stale} onClick={() => {
+            setClearSign(true)
+            setSignAddress('')
+            setNotice(null)
+          }}>Clear saved address</Button>
         </div>
       </section>
       {error && <p id="host-settings-error" role="alert" className="rounded border border-destructive p-3 text-sm text-destructive">{error}</p>}

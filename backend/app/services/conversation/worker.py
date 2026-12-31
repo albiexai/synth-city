@@ -20,6 +20,7 @@ from app.models.database import (
 )
 from app.services import factory_audit_service as audit
 from app.services import maintainer_messages
+from app.services.host_sign_of_life import progress as loop_progress
 from app.services.conversation import channels, claims, images, retention, signals
 from app.services.conversation.authority import resolve_link
 from app.services.conversation.channels import ChannelAdapter
@@ -374,6 +375,7 @@ class ConversationWorker:
                 await to_the_end(self.sweep())
             except Exception as error:
                 logger.error("The chat worker could not sweep (%s)", type(error).__name__)
+            loop_progress.completed("conversation")
 
     async def _delete_old(self) -> None:
         now = self._clock()
