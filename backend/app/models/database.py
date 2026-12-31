@@ -1808,6 +1808,8 @@ class GithubAttemptScopeRevision(Base):
     amendment_base_paths: Mapped[list] = mapped_column(JSON, default=list, server_default="[]", nullable=False)
     amendment_added_paths: Mapped[list] = mapped_column(JSON, default=list, server_default="[]", nullable=False)
     previous_scope_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    previous_initial_ack_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    initial_ack_restored: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     phase: Mapped[str] = mapped_column(String, nullable=False)
     execution_target: Mapped[str] = mapped_column(String, nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)

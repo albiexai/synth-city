@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import os
 import re
 from datetime import datetime
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import event, select, text
+from sqlalchemy import event, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
@@ -26,6 +28,49 @@ from app.models.database import (
 from app.services.campaign_ask_service import _requests
 
 pytestmark = pytest.mark.invariant
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", ["sqlite", "postgresql"])
+async def test_amendment_ack_metadata_is_additive_on_startup(tmp_path, monkeypatch, dialect):
+    from app import database
+    from app.config import settings
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'old-approval.db'}"
+    schema = None
+    if dialect == "postgresql":
+        url = os.environ.get("SYNTH_CITY_TEST_POSTGRES_URL", "")
+        if not url:
+            pytest.skip("Set SYNTH_CITY_TEST_POSTGRES_URL to a disposable database")
+        pytest.importorskip("asyncpg")
+        schema = f"amendment_ack_{uuid4().hex}"
+    engine = create_async_engine(url, connect_args={"server_settings": {"search_path": schema}} if schema else {})
+    monkeypatch.setattr(database, "engine", engine)
+    monkeypatch.setattr(settings, "database_url", url)
+    monkeypatch.setattr(settings, "test_instance", True)
+    table = "github_attempt_scope_revisions"
+    fields = {"previous_initial_ack_at", "initial_ack_restored"}
+
+    def columns(conn):
+        return {column["name"]: column["nullable"] for column in inspect(conn).get_columns(table)}
+
+    try:
+        async with engine.begin() as conn:
+            if schema:
+                await conn.execute(text(f"CREATE SCHEMA {schema}"))
+            await conn.run_sync(Base.metadata.create_all)
+            for name in sorted(fields & (await conn.run_sync(columns)).keys()):
+                await conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {name}"))
+        for _startup in range(2):
+            await database.init_db()
+            async with engine.connect() as conn:
+                columns_after_start = await conn.run_sync(columns)
+                assert {name: columns_after_start.get(name) for name in fields} == dict.fromkeys(fields, True)
+    finally:
+        if schema:
+            async with engine.begin() as conn:
+                await conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

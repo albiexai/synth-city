@@ -1444,8 +1444,8 @@ class GithubVerificationService:
     async def _stopping_amendment(db: AsyncSession, item: GithubWorkItem) -> RowMapping | None:
         """The last scope amendment of the attempt while it stops the item, or ``None`` (#3426).
 
-        An amendment request clears the owner's acknowledgement. The item stays stopped until the owner acknowledges
-        an approved revision. A continuation that came later and is the active revision has replaced the amendment.
+        An amendment clears the acknowledgement until a revision is acknowledged or a proven first-plan acknowledgement
+        is restored. A later acknowledged active continuation replaces the amendment.
         """
         if item.ack_received_at is not None:
             return None
@@ -3555,9 +3555,14 @@ class GithubVerificationService:
             initial_context = {name: getattr(item, name) for name in (
                 *_MERGE_FENCE_ITEM, "ack_received_at", "handoff_state",
             )}
+            restored_ack = []
+            if item.ack_approval_round != item.approval_round_count:
+                restored_ack = await github_approval_service.first_plan_ack_restoration_conditions(db, item, scope)
+                if restored_ack is None:
+                    return
             item_current = exists(select(GithubWorkItem.id).where(*(
                 _same_value(getattr(GithubWorkItem, name), value) for name, value in initial_context.items()
-            )))
+            ), *restored_ack))
             scope_current = exists(select(TeamGithubScope.id).where(
                 TeamGithubScope.id == scope.id,
                 TeamGithubScope.enabled.is_(True),
@@ -4166,6 +4171,7 @@ class GithubVerificationService:
         fresh = (await db.execute(select(
             GithubWorkItem.ack_enforcement_epoch, GithubWorkItem.ack_approval_round,
             GithubWorkItem.approval_round_count, GithubWorkItem.ack_approver_member_id,
+            GithubWorkItem.active_scope_revision,
             GithubWorkItem.owner_slot_id, GithubWorkItem.pr_number, GithubWorkItem.dispatch_nonce,
             GithubWorkItem.scope_id).where(GithubWorkItem.id == item.id))).one_or_none()
         if fresh is None:
@@ -4176,7 +4182,12 @@ class GithubVerificationService:
         if fresh.ack_enforcement_epoch != 1:
             return "approval was not recorded under enforced identity"
         if fresh.ack_approval_round != fresh.approval_round_count:
-            return "approval is missing or belongs to a stale round"
+            if (fresh.active_scope_revision != 0
+                    or not await github_approval_service.restored_first_plan_ack_matches(db, item, scope)):
+                return "approval is missing or belongs to a stale round"
+            if (item.pr_number, item.dispatch_nonce, item.scope_id, item.approval_round_count) != (
+                    fresh.pr_number, fresh.dispatch_nonce, fresh.scope_id, fresh.approval_round_count):
+                return "the pull request or attempt changed during verification"
         leader_slot_id = (await db.execute(select(AgentTeamPreset.leader_slot_id)
             .where(AgentTeamPreset.id == scope.preset_id))).scalar_one_or_none()
         leader_slot = (
