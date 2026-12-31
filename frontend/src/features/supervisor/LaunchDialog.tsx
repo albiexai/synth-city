@@ -27,7 +27,8 @@ function defaultModelLabel(options: SupervisorLaunchOptions | null, failed: bool
  * launch went through, or the fixed text of the refusal, which shows here.
  */
 export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose }: {
-  teams: { id: number; name: string }[]
+  /** `takenBy`: another Supervisor has the team, so the factory would refuse a launch for it. */
+  teams: { id: number; name: string; takenBy?: string }[]
   initial?: Pick<SupervisorLaunchRequest, 'preset_id' | 'scope_id' | 'provider' | 'model' | 'permission_mode'>
   /** The teams read has not answered yet. */
   loading: boolean
@@ -37,8 +38,9 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
 }) {
   const [chosenTeam, setChosenTeam] = useState<number | null>(initial?.preset_id ?? null)
   // The teams can arrive after the dialog opens or change while it is open. The team in use is the chosen one while it
-  // is still listed, and the first listed one otherwise.
-  const presetId = teams.find((team) => team.id === chosenTeam)?.id ?? teams[0]?.id ?? null
+  // is still listed and free, and the first free one otherwise.
+  const free = teams.filter((team) => team.takenBy === undefined)
+  const presetId = free.find((team) => team.id === chosenTeam)?.id ?? free[0]?.id ?? null
   const [scopeId, setScopeId] = useState<number | null>(initial?.scope_id ?? null)
   const [provider, setProvider] = useState<SupervisorProvider>(() => initial && PROVIDERS.includes(initial.provider) ? initial.provider : 'claude-code')
   const [selectedModel, setSelectedModel] = useState<{ endpoint: string | null; value: string; prefilled?: boolean } | null>(() =>
@@ -87,9 +89,11 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
           <div className="space-y-3 text-sm font-medium">
             <label className="block">Team
               <select className={FIELD} value={presetId ?? ''} onChange={(event) => { setChosenTeam(Number(event.target.value)); setScopeId(null); setSelectedModel(null) }}>
-                {teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
+                {free.length === 0 && <option value="">No free team</option>}
+                {teams.map((team) => <option key={team.id} value={team.id} disabled={team.takenBy !== undefined}>{team.takenBy === undefined ? team.name : `${team.name} (taken: ${team.takenBy})`}</option>)}
               </select>
             </label>
+            {free.length === 0 && <p role="status" className="text-xs font-normal text-muted-foreground">Each of your teams has another Supervisor. A Director changes that on the team page.</p>}
             <label className="block">Repository
               <select className={FIELD} value={chosenScope?.id ?? ''} disabled={repositories.length === 0} onChange={(event) => setScopeId(Number(event.target.value))}>
                 {repositories.length === 0 && <option value="">{scopes.data ? 'This team has no repository' : 'Reading the repositories…'}</option>}

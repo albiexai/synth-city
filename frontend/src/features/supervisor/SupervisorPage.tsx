@@ -16,8 +16,9 @@ import { LaunchDialog } from './LaunchDialog'
 import { FreshStart } from './LinkChatDialog'
 import { StateBadge, SupervisorStatusCard } from './SupervisorStatusCard'
 import { SupervisorTerminal } from './SupervisorTerminal'
+import { TeamSupervisors } from './TeamSupervisors'
 import { UnownedSupervisors } from './UnownedSupervisors'
-import { hasEnded, modeOf, providerLabel, type ChatLink, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail } from './types'
+import { hasEnded, modeOf, providerLabel, type ChatLink, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail, type TeamSupervisors as TeamSupervisorRead } from './types'
 import { useSupervisorSessions } from './useSupervisorSessions'
 
 const LEDE = 'Your Supervisor works on the teams you direct. Watch it, type to it when it needs you, and stop or restart it here.'
@@ -49,6 +50,7 @@ export function SupervisorPage() {
   const watched = visible.find((row) => row.id === watchId && row.state === 'running')
   const watchedDetail = useObservation<SupervisorSessionDetail>(session && watched ? `supervisor-sessions/${watched.id}` : null)
   const presets = useObservation<AgentTeamPresetListResponse>(session ? 'agent-teams/presets' : null)
+  const bound = useObservation<TeamSupervisorRead>(session ? 'supervisor-sessions/teams' : null)
   // An owner reads the names only to see which admin stopped their Supervisor.
   const users = useObservation<FactoryUser[]>(isAdmin || own?.stopped_by_admin_id != null ? 'users' : null, false)
   // The chats need the person's own id: an admin's list also has the chats of others.
@@ -66,7 +68,11 @@ export function SupervisorPage() {
 
   const teamNames = useMemo(() => new Map((presets.data?.presets ?? []).map((team) => [team.id, team.name])), [presets.data])
   const ownerNames = useMemo(() => new Map((users.data ?? []).map((user) => [user.id, user.display_name || user.github_login])), [users.data])
+  // Undefined while unknown: not yet read, or not an answer of this read.
+  const boundRows = bound.data?.teams
+  const takenBy = new Map((boundRows ?? []).filter((row) => row.taken).map((row) => [row.preset_id, row.supervisor_name]))
   const directed = (presets.data?.presets ?? []).filter((team) => permissions.canAct('team_director', team.id))
+    .map(({ id, name }) => ({ id, name, takenBy: takenBy.get(id) }))
 
   async function guarded<T>(work: () => Promise<T>): Promise<T | undefined> {
     if (inFlight.current) return undefined
@@ -141,6 +147,8 @@ export function SupervisorPage() {
 
   const ownerOf = (row: SupervisorSession) => ownerNames.get(row.owner_user_id) ?? 'its owner'
   const nameOf = (row: SupervisorSession) => `${teamNames.get(row.preset_id) ?? 'Team'} Supervisor`
+  // "Yet" only when the read says that no team has a Supervisor: a failed read proves nothing.
+  const none = boundRows?.length === 0 ? 'You have no Supervisor yet' : 'You have no managed Supervisor'
   return (
     <section className="space-y-4">
       <header className="space-y-1">
@@ -157,9 +165,10 @@ export function SupervisorPage() {
       )} />}
       {error !== null && <Refusal text={supervisorErrorText(error)} />}
       {isAdmin && users.error && <Refusal text={supervisorErrorText(users.error)} />}
-      {!loaded ? <p className="text-muted-foreground">Reading your Supervisor…</p> : own === null ? (
-        <section aria-label="No Supervisor yet" className="flex flex-col items-start gap-3 rounded-lg border bg-card p-6">
-          <h2 className="text-lg font-semibold">You have no Supervisor yet</h2>
+      {bound.error && <Refusal text={supervisorErrorText(bound.error)} />}
+      {!loaded || (own === null && bound.data === null && bound.error === null) ? <p className="text-muted-foreground">Reading your Supervisor…</p> : own === null ? (
+        <section aria-label={none} className="flex flex-col items-start gap-3 rounded-lg border bg-card p-6">
+          <h2 className="text-lg font-semibold">{none}</h2>
           <p className="max-w-prose text-muted-foreground">
             A Supervisor checks your teams, answers their Mail and asks you when a decision is yours. It runs on this factory with the harness and model you choose, and it stays yours until you stop it.
           </p>
@@ -181,6 +190,7 @@ export function SupervisorPage() {
       {own?.can_restart && !resumeRefused && hasEnded(own) && (
         <Button type="button" variant="outline" disabled={busy} onClick={openOtherSettings}>Launch with other settings</Button>
       )}
+      {bound.data && boundRows && <TeamSupervisors read={bound.data} />}
       {loaded && me && <ChatLinks userId={me.user_id} isAdmin={isAdmin} ownerNames={ownerNames} freshStartActor={freshStartActor} askingActors={askingActors} busy={busy} onStartFresh={startFresh} />}
       {(isAdmin || visible.length > 0) && (
         <section aria-label={isAdmin ? 'Every Supervisor' : 'Supervisors you can watch'} className="rounded-lg border bg-card">

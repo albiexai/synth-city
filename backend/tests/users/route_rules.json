@@ -413,6 +413,7 @@
   "GET /api/v1/supervisor-sessions": "read=user",
   "POST /api/v1/supervisor-sessions": "any_user",
   "GET /api/v1/supervisor-sessions/launch-options": "read=user",
+  "GET /api/v1/supervisor-sessions/teams": "read=user",
   "GET /api/v1/supervisor-sessions/{session_id}": "read=user",
   "GET /api/v1/supervisor-sessions/{session_id}/attachments": "read=user",
   "POST /api/v1/supervisor-sessions/{session_id}/attachments": "any_user",

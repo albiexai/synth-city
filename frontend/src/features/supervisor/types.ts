@@ -108,3 +108,18 @@ export function lookOf(session: SupervisorSession, waiting: boolean): Look {
     default: return { label: 'Unknown state', tone: 'mute' }
   }
 }
+
+/** One row of `GET /supervisor-sessions/teams`: the Supervisor of one team, as far as every signed-in person reads it. */
+export interface TeamSupervisor {
+  preset_id: number
+  team_name: string
+  supervisor_name: string
+  is_default: boolean
+  external: boolean
+  status: 'healthy' | 'late' | 'absent'
+  checked_at: string | null
+  next_check_at: string | null
+  /** A launch by this person for this team is refused: another Supervisor has it. */
+  taken: boolean
+}
+export interface TeamSupervisors { checked_at: string; teams: TeamSupervisor[] }

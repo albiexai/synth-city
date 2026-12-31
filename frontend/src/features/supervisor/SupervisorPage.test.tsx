@@ -8,7 +8,7 @@ import { DOC_PATHS, docsUrl } from '@/lib/constants'
 import { SUPERVISOR_ERRORS } from './errors'
 import { LaunchDialog } from './LaunchDialog'
 import { SupervisorPage } from './SupervisorPage'
-import type { SupervisorLaunchRequest, SupervisorSession, SupervisorSessionDetail } from './types'
+import type { SupervisorLaunchRequest, SupervisorSession, SupervisorSessionDetail, TeamSupervisor } from './types'
 
 const auth = vi.hoisted(() => ({
   mode: 'session' as Permissions['mode'], role: 'member' as Permissions['role'], canAct: (() => true) as Permissions['canAct'], whyNot: () => null, refresh: async () => undefined,
@@ -38,7 +38,7 @@ const json = (body: unknown, status = 200) => Response.json(body, { status })
 const refuse = (code: string, status = 409) => json({ detail: code }, status)
 
 /** The fake server. `rows` and `detail` can change between reads, as the factory's state does. */
-function serve(world: { rows: SupervisorSession[]; waiting?: boolean; modes?: string[] }, handler: (call: Call) => Response | Promise<Response> | undefined = () => undefined) {
+function serve(world: { rows: SupervisorSession[]; waiting?: boolean; modes?: string[]; teams?: TeamSupervisor[] }, handler: (call: Call) => Response | Promise<Response> | undefined = () => undefined) {
   const calls: Call[] = []
   vi.stubGlobal('fetch', vi.fn(async (resource: string, options?: RequestInit) => {
     const url = new URL(resource, 'http://localhost')
@@ -57,6 +57,7 @@ function serve(world: { rows: SupervisorSession[]; waiting?: boolean; modes?: st
       return json(detail)
     }
     if (call.path === 'agent-teams/presets') return json({ presets: TEAMS })
+    if (call.path === 'supervisor-sessions/teams') return json({ checked_at: '2026-12-16T08:10:00Z', teams: world.teams ?? [] })
     const scopes = /^agent-teams\/presets\/(\d+)\/github-scopes$/.exec(call.path)
     if (scopes) return json({ scopes: SCOPES[Number(scopes[1])] })
     if (call.path === 'supervisor-sessions/launch-options') {
@@ -74,6 +75,12 @@ function serve(world: { rows: SupervisorSession[]; waiting?: boolean; modes?: st
   return calls
 }
 const writes = (calls: Call[]) => calls.filter((call) => call.method !== 'GET')
+
+const bound = (preset_id: number, supervisor_name: string, over: Partial<TeamSupervisor> = {}): TeamSupervisor => ({
+  preset_id, team_name: TEAMS.find((team) => team.id === preset_id)!.name, supervisor_name, is_default: false, external: true,
+  status: 'healthy', checked_at: '2026-12-16T08:00:00Z', next_check_at: '2026-12-16T08:30:00Z', taken: false, ...over,
+})
+const OUTSIDE = 'runs outside the factory, so there is no terminal, no chat, and no start or stop here'
 
 function show() {
   const actor = userEvent.setup()
@@ -94,7 +101,8 @@ it('shows Launch when you have no Supervisor, and builds the request from the di
   const calls = serve(world, (call) => call.method === 'POST' ? json(session()) : undefined)
   const actor = show()
 
-  await actor.click(await screen.findByRole('button', { name: 'Launch' }))
+  expect(await screen.findByRole('heading', { name: 'You have no Supervisor yet' })).toBeInTheDocument()
+  await actor.click(screen.getByRole('button', { name: 'Launch' }))
   const dialog = await screen.findByRole('dialog', { name: 'Launch your Supervisor' })
   await actor.selectOptions(within(dialog).getByLabelText('Team'), 'Docs team')
   await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('31'))
@@ -581,6 +589,63 @@ it.each(REFUSED_LAUNCHES)('shows %s inside the dialog and leaves it open', async
   await actor.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
 
   expect(await within(screen.getByRole('dialog')).findByRole('alert')).toHaveTextContent(text)
+})
+
+it('shows the external and default Supervisors of the teams, each with its check-in state', async () => {
+  serve({ rows: [], teams: [
+    bound(7, 'Night watch', { status: 'late', next_check_at: '2026-12-16T08:05:00Z' }),
+    bound(11, 'Fallback', { is_default: true }),
+  ] })
+  show()
+
+  const section = await screen.findByRole('region', { name: 'External and default Supervisors' })
+  const [late, fallback] = within(section).getAllByRole('listitem')
+  expect(late).toHaveTextContent('Night watch')
+  expect(late).toHaveTextContent('External Supervisor')
+  expect(late).toHaveTextContent('Latecheck-in overdue by 5 min')
+  expect(late).toHaveTextContent(`Last check-in: ${new Date('2026-12-16T08:00:00Z').toLocaleString()}`)
+  expect(within(late).getByRole('link', { name: 'Core team' })).toHaveAttribute('href', '/teams/7')
+  expect(fallback).toHaveTextContent('Default Supervisor, external')
+  expect(fallback).toHaveTextContent('Healthychecked 10 min ago')
+  expect(section).toHaveTextContent(OUTSIDE)
+  expect(screen.getByRole('heading', { name: 'You have no managed Supervisor' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Launch' })).toBeEnabled()
+})
+
+it.each([
+  ['your own and an external one', [session()], bound(11, 'Night watch'), 'External Supervisor', true],
+  ['a default one that the factory runs', [], bound(11, 'Fallback', { is_default: true, external: false }), 'Default Supervisor', false],
+])('names the kind of each Supervisor: %s', async (_name, rows, row, kind, outside) => {
+  serve({ rows, teams: [bound(7, 'Own', { external: false }), row] })
+  show()
+
+  const section = await screen.findByRole('region', { name: 'External and default Supervisors' })
+  expect(within(section).getAllByRole('listitem')).toHaveLength(1)
+  expect(section).toHaveTextContent(kind)
+  expect(section.textContent!.includes(OUTSIDE)).toBe(outside)
+})
+
+it('does not say that you have no Supervisor yet when the teams read fails', async () => {
+  serve({ rows: [] }, (call) => call.path === 'supervisor-sessions/teams' ? json({ detail: 'later' }, 500) : undefined)
+  show()
+
+  expect(await screen.findByRole('heading', { name: 'You have no managed Supervisor' })).toBeInTheDocument()
+  expect(screen.getByRole('alert')).toBeInTheDocument()
+  expect(screen.queryByRole('region', { name: 'External and default Supervisors' })).toBeNull()
+})
+
+it('shows a team with another Supervisor as taken and starts on a free one', async () => {
+  const calls = serve({ rows: [], teams: [bound(7, 'Night watch', { taken: true })] }, (call) => call.method === 'POST' ? json(session()) : undefined)
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Launch' }))
+  const dialog = await screen.findByRole('dialog')
+
+  expect(await within(dialog).findByRole('option', { name: 'Core team (taken: Night watch)' })).toBeDisabled()
+  expect(within(dialog).getByLabelText('Team')).toHaveValue('11')
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('31'))
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(writes(calls)[0]?.body).toMatchObject({ preset_id: 11, scope_id: 31 }))
 })
 
 it('offers only the teams you direct, and says so when there is none', async () => {

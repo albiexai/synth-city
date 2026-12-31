@@ -131,6 +131,7 @@ async def test_every_supervisor_session_route_is_401_without_a_credential(sessio
     sessions, one = f"{API}/supervisor-sessions", f"{API}/supervisor-sessions/{{session_id}}"
     routes = {
         ("GET", sessions), ("POST", sessions), ("GET", f"{sessions}/launch-options"), ("GET", one),
+        ("GET", f"{sessions}/teams"),
         ("POST", f"{one}/stop"), ("POST", f"{one}/restart"), ("GET", f"{one}/terminal-ticket"),
         ("GET", f"{one}/attachments"), ("POST", f"{one}/attachments"),
         ("DELETE", f"{one}/attachments/{{attachment_id}}"), ("POST", f"{one}/attachments/{{attachment_id}}/paste"),

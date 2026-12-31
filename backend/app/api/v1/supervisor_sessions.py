@@ -41,6 +41,7 @@ from app.services.supervisor_ownership import teams_acting
 from app.services.supervisor_sessions import pane_hub, service, writer
 from app.services.supervisor_sessions.charter import CHAT_REVISION
 from app.services.supervisor_sessions.pane_input import InputBatch, InputItem
+from app.services.supervisor_sessions.team_supervisors import TeamSupervisors, read_team_supervisors
 from app.services.supervisor_sessions.terminal_authority import supervisor_terminal_role, visible_roles
 from app.services.team_directors_service import serialize_policy_write
 
@@ -179,6 +180,15 @@ async def get_launch_options(
         return await service.launch_options(db, principal, preset_id, provider)
     except service.SupervisorSessionError as exc:
         raise HTTPException(exc.status, detail=exc.code) from exc
+
+
+@router.get("/teams", response_model=TeamSupervisors)
+async def list_team_supervisors(request: Request, db: AsyncSession = Depends(get_db)):
+    try:
+        principal = service.require_user(read_identity(request))
+    except service.SupervisorSessionError as exc:
+        raise HTTPException(exc.status, detail=exc.code) from exc
+    return await read_team_supervisors(db, principal.user_id)
 
 
 @router.get("/{session_id}", response_model=SupervisorSessionDetail)
