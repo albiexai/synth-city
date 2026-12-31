@@ -11,7 +11,7 @@
 //	go run . -dry -state DIR -send 3 -kill before-send # also: after-send, in-handler
 //	go run . -dry -state DIR -files               # a picture, a PDF and the text files
 //	go run . -dry -state DIR -send 3 -lose-answer 1
-//	go run . -dry -state DIR -own -own-store -send 3
+//	go run . -dry -state DIR -own -own-store -send 3 # also -kill before-commit
 //	go run . -new-test-folder -state DIR          # before -event-buffer
 //
 // Run it again with the same -state folder after a kill. It sends each
@@ -544,6 +544,7 @@ func (s *spike) forgetPeer() error {
 type fake struct {
 	spike *spike
 	sent  []string
+	phone *phone // only with a buffer: its session file, see dry.go
 }
 
 // toSelf fills in what a message of the own account to itself carries.
@@ -557,6 +558,8 @@ func (f *fake) toSelf(m incoming) incoming {
 func (f *fake) Connect(context.Context) error {
 	if !f.spike.own {
 		f.deliver(incoming{ID: "dry-hello", Chat: fakeOwner, Kind: "text", Text: "spike-0"})
+	} else if f.phone != nil { // the same message on each run, for the kill points
+		f.deliver(f.toSelf(incoming{ID: "dry-phone", Chat: fakeSelf, Kind: "text", Text: "spike-0"}))
 	}
 	return nil
 }
@@ -581,8 +584,12 @@ func (f *fake) Send(_ context.Context, to, id, text string) (time.Time, error) {
 // run shows a lost answer with a buffer: without one, a second delivery cannot be decrypted
 // and does not reach the program.
 func (f *fake) deliver(m incoming) {
-	if !f.spike.message(m) {
-		f.spike.message(m)
+	take := f.spike.message
+	if f.phone != nil {
+		take = f.buffered
+	}
+	if !take(m) {
+		take(m)
 	}
 }
 
@@ -632,7 +639,7 @@ func run(ctx context.Context, args []string) error {
 	count := flags.Int("send", 0, "send this many numbered messages")
 	twice := flags.Bool("twice", false, "send one message twice with one id")
 	every := flags.Duration("every", 2*time.Second, "pause between sends")
-	kill := flags.String("kill", "", "SIGKILL this program at: before-send, after-send or in-handler")
+	kill := flags.String("kill", "", "SIGKILL this program at: before-send, after-send, in-handler, before-commit, after-commit or before-clear")
 	ownStore := flags.Bool("own-store", false, "with -own: the buffer with our own store, which keeps only a message to yourself until the handler succeeds")
 	newTest := flags.Bool("new-test-folder", false, "mark a new -state folder for a test account, then stop; -event-buffer needs it")
 	buffer := flags.Bool("event-buffer", false, "EXPERIMENT, test accounts and numbered messages only: the session file holds message text until the handler succeeds")
@@ -647,11 +654,14 @@ func run(ctx context.Context, args []string) error {
 	if *newTest {
 		return makeTestFolder(*dir)
 	}
-	if !slices.Contains([]string{"", "before-send", "after-send", "in-handler"}, *kill) {
+	if !slices.Contains([]string{"", "before-send", "after-send", "in-handler"}, *kill) && !slices.Contains(commitPoints, *kill) {
 		return errors.New("unknown kill point")
 	}
 	if *ownStore && !*own {
 		return errors.New("-own-store needs -own")
+	}
+	if slices.Contains(commitPoints, *kill) && !*buffer && !*ownStore {
+		return errors.New("this kill point needs a buffer: -event-buffer or -own-store")
 	}
 	if *buffer && *own {
 		return errors.New("-event-buffer is for test accounts only, not for an owner's own number")
@@ -707,7 +717,14 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	if *dry {
-		s.lib = &fake{spike: s}
+		f := &fake{spike: s}
+		if *buffer || *ownStore {
+			if f.phone, err = dryPhone(ctx, s, *buffer); err != nil {
+				return err
+			}
+			defer f.phone.Close()
+		}
+		s.lib = f
 	} else if s.lib, err = openReal(ctx, s, *buffer); err != nil {
 		return err
 	}

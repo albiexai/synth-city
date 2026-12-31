@@ -1,4 +1,5 @@
-// The stores of a run. In the mode for an own number, contact names, chat settings and the message keys of other chats are not stored. With
+// The stores of a run, and the kill points around the library's buffer. In the mode for an own
+// number, contact names, chat settings and the message keys of other chats are not stored. With
 // -own-store, the buffer keeps only a message of the own account to itself.
 package main
 
@@ -59,6 +60,9 @@ func buffered(plaintext []byte) incoming {
 // sets its own stores again when it saves a new device.
 func (s *spike) stores(device *store.Device) {
 	wrap := func(device *store.Device) {
+		if slices.Contains(commitPoints, s.killAt) {
+			device.EventBuffer = &killBuffer{EventBuffer: device.EventBuffer, reach: s.reach}
+		}
 		if !s.own {
 			return
 		}
@@ -190,4 +194,45 @@ func (b ownBuffer) PutBufferedEvent(ctx context.Context, hash [32]byte, plaintex
 		return nil
 	}
 	return b.EventBuffer.PutBufferedEvent(ctx, hash, plaintext, at)
+}
+
+var commitPoints = []string{"before-commit", "after-commit", "before-clear"}
+
+type commitKey struct{}
+
+// killBuffer reaches the kill points around the buffer, for a numbered message that gets a row.
+type killBuffer struct {
+	store.EventBuffer
+	reach    func(string)
+	numbered sync.Map // the hashes of the rows of this run
+}
+
+func (k *killBuffer) DoDecryptionTxn(ctx context.Context, fn func(context.Context) error) error {
+	hit := new(bool)
+	err := k.EventBuffer.DoDecryptionTxn(ctx, func(ctx context.Context) error {
+		err := fn(context.WithValue(ctx, commitKey{}, hit))
+		if err == nil && *hit {
+			k.reach("before-commit")
+		}
+		return err
+	})
+	if err == nil && *hit {
+		k.reach("after-commit")
+	}
+	return err
+}
+
+func (k *killBuffer) PutBufferedEvent(ctx context.Context, hash [32]byte, plaintext []byte, at time.Time) error {
+	if hit, ok := ctx.Value(commitKey{}).(*bool); ok && numbered.MatchString(buffered(plaintext).Text) {
+		*hit = true
+		k.numbered.Store(hash, true)
+	}
+	return k.EventBuffer.PutBufferedEvent(ctx, hash, plaintext, at)
+}
+
+func (k *killBuffer) ClearBufferedEventPlaintext(ctx context.Context, hash [32]byte) error {
+	if _, ok := k.numbered.Load(hash); ok {
+		k.reach("before-clear")
+	}
+	return k.EventBuffer.ClearBufferedEventPlaintext(ctx, hash)
 }
