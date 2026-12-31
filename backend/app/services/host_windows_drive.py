@@ -17,20 +17,19 @@ ANSWER_SECONDS = 10.0
 
 
 def drive_mounts(mounts: list[Mount]) -> dict[str, list[Mount]]:
-    """The mounts of each Windows drive that a path reaches, by letter: one of the whole drive comes first.
-
-    A mount that another one covers does not count. A drive without a mount of the whole drive is left out.
-    """
-    seen, whole = {}, {}
+    """Every mount of each Windows drive that a path reaches, by letter. A covered mount does not count."""
+    found = {}
     for mount in mounts:
         drive = re.match(r"([A-Za-z]):", mount.source)
-        if not drive or mount.filesystem not in ("9p", "drvfs", "virtiofs") or _mount_of(mounts, mount.point) != mount:
-            continue
-        letter = drive[1].upper()
-        seen.setdefault(letter, []).append(mount)
-        if re.fullmatch(r"[A-Za-z]:\\?", mount.source) and mount.root == "/":
-            whole.setdefault(letter, mount)
-    return {letter: [first, *(other for other in seen[letter] if other != first)] for letter, first in whole.items()}
+        if drive and mount.filesystem in ("9p", "drvfs", "virtiofs") and _mount_of(mounts, mount.point) == mount:
+            found.setdefault(drive[1].upper(), []).append(mount)
+    return found
+
+
+def whole_drive(mounted: list[Mount]) -> Mount | None:
+    """The mount of the whole drive among its mounts. A folder of a drive does not stand for the drive."""
+    return next((mount for mount in mounted
+                 if re.fullmatch(r"[A-Za-z]:\\?", mount.source) and mount.root == "/"), None)
 
 
 def _answer(run: Callable, *command: str) -> str | None:
@@ -53,8 +52,8 @@ def _program(mounts: list[Mount]) -> str | None:
     """reg.exe of the PATH, else of drive C. No other drive is searched: its files must not be run."""
     if found := shutil.which("reg.exe"):
         return found
-    system = drive_mounts(mounts).get("C")
-    return str(Path(system[0].point, "Windows", "System32", "reg.exe")) if system else None
+    system = whole_drive(drive_mounts(mounts).get("C", []))
+    return str(Path(system.point, "Windows", "System32", "reg.exe")) if system else None
 
 
 def ask_windows(mounts: list[Mount], run: Callable = subprocess.run) -> str | None:

@@ -159,8 +159,9 @@ class Reader:
                 # A short limit: the controller ends a process that takes too long for one round.
                 self._start(READ_SECONDS, ask_windows, "windows")()
             letter = windows_drive or self._drive
-            if mounted := host_windows_drive.drive_mounts(own or []).get(letter):
-                drive, aliases = mounted[0], {mount.device for mount in mounted}
+            mounted = host_windows_drive.drive_mounts(own or []).get(letter, [])
+            aliases = {mount.device for mount in mounted}  # known also when the drive itself is not visible
+            if drive := host_windows_drive.whole_drive(mounted):
                 folders = [*folders, Folder("windows_drive", Path(drive.point))]
             else:
                 reason = "not_visible" if letter else "windows_no_answer"

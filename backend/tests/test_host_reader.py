@@ -14,6 +14,7 @@ import pytest
 
 from app.services import host_disks, host_reader, host_reader_process, host_windows_drive
 from app.services.host_disks import Folder, Mount
+from app.services.host_levels import levels_of
 
 BACKEND = Path(__file__).resolve().parents[1]
 
@@ -462,6 +463,11 @@ DRIVE_ROW = ("windows:D", ["windows_drive", "workspace"], None, None)
     (True, None, "D", "folder", [DRIVE_ROW]),
     # Another filesystem covers the drive: its space is not that of the drive.
     (True, None, "D", "covered", [("0:60", ["workspace"], None, 0), (None, ["windows_drive"], "not_visible", None)]),
+    # A folder of the drive stays part of it when the drive itself is covered or not mounted.
+    (True, "D", None, "covered_folder", [("0:60", ["workspace"], None, 0), ("windows:D", ["workspace"], None, None),
+                                         (None, ["windows_drive"], "not_visible", None)]),
+    (True, "D", None, "no_drive_folder", [("8:1", ["workspace"], None, 0), ("windows:D", ["workspace"], None, None),
+                                          (None, ["windows_drive"], "not_visible", None)]),
     (True, "E", "D", None, [("0:50", ["workspace"], None, 0), (None, ["windows_drive"], "not_visible", None)]),
     (True, None, None, None, [("0:50", ["workspace"], None, 0), (None, ["windows_drive"], "windows_no_answer", None)]),
     (False, None, "D", None, [("0:50", ["workspace"], None, 0)]),  # normal Linux has no row
@@ -479,6 +485,13 @@ def test_only_wsl_has_a_row_for_the_windows_drive(disks, monkeypatch, wsl, chose
         disks.folder(other / "more", "workspace")
     elif extra == "covered":
         disks.mounts.append(Mount(10, 9, "0:60", "/", str(drive), "tmpfs", "tmpfs"))
+    elif extra in ("covered_folder", "no_drive_folder"):
+        if extra == "no_drive_folder":
+            disks.mounts.pop()
+        else:
+            disks.mounts.append(Mount(11, 9, "0:60", "/", str(drive), "tmpfs", "tmpfs"))
+        disks.mounts.append(Mount(10, 1, "0:51", "/", str(other), "9p", "D:\\wsl"))
+        disks.folder(other / "more", "workspace")
     # A drive mount makes its counts of files up: none free must not count.
     disks.values |= {name: {"f_favail": 0} for name in ("d", "other", "work", "more")}
     monkeypatch.setattr(host_reader_process, "load_layout", lambda: SimpleNamespace(layout=SimpleNamespace(wsl=wsl)))
@@ -488,6 +501,8 @@ def test_only_wsl_has_a_row_for_the_windows_drive(disks, monkeypatch, wsl, chose
 
     assert [(row.disk.device, sorted({folder.role for folder in row.disk.folders}), row.disk.folders[0].reason,
              row.space and row.space.free_files) for row in read] == rows
+    # No level of the drive comes from its counts of files, so hold_windows alone decides its holds.
+    assert not any(levels_of(row.space) for row in read if str(row.disk.device).startswith("windows:"))
 
 
 def test_a_windows_that_does_not_answer_does_not_hold_the_round(disks, monkeypatch):
