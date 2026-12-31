@@ -11,7 +11,9 @@ import pytest
 import pytest_asyncio
 
 from app.services import host_sign_of_life as sign
+from tests.auth_clients import admin, gated_app
 from tests.test_test_instance import startup_calls  # noqa: F401
+from tests.users.test_users_api import user_store  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 URL = "https://monitor.example:8443/synthetic-token?test=1"
@@ -548,3 +550,41 @@ async def test_core_loop_marks_each_round_only_after_its_work(monkeypatch, case,
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_the_admin_report_says_when_a_sign_got_through_to_the_present_address(user_store, monkeypatch):  # noqa: F811
+    from app.services import host_settings
+
+    monkeypatch.setattr(host_settings, "_overrides", {})
+    monkeypatch.setattr(sign, "_sent", None)
+    monkeypatch.setattr(sign, "call", AsyncMock(return_value=True))
+    loops = SimpleNamespace(ready=lambda: True)
+    first, second = "https://monitor.example/synthetic-secret", "https://other.example/synthetic-secret"
+    with gated_app(user_store) as app:
+        async with user_store() as db, admin(app, db) as operator:
+            async def use(address):
+                saved = await operator.patch("/api/v1/health/host/settings", json={"sign_of_life_url": address})
+                assert saved.status_code == 200
+
+            async def report():
+                reply = await operator.get("/api/v1/health/host")
+                assert reply.status_code == 200 and "synthetic-secret" not in reply.text
+                return reply.json()["sign_of_life"]
+
+            async def send():
+                await sign.send_if_alive(host_settings.sign_of_life_url, loops, lambda: True)
+
+            assert await report() == {"set": False, "sent_at": None}
+            await use(first)
+            assert await report() == {"set": True, "sent_at": None}
+            await send()
+            sent_at = (await report())["sent_at"]
+            assert sent_at
+            sign.call.return_value = False
+            await send()
+            assert (await report())["sent_at"] == sent_at  # a failed call keeps the last one that got through
+            await use(second)
+            assert await report() == {"set": True, "sent_at": None}
+            await use(first)
+            assert (await report())["sent_at"] is None  # a change of the address clears it for good

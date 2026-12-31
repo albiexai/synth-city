@@ -1,23 +1,18 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { CircleCheck, CircleHelp, OctagonAlert, TriangleAlert } from 'lucide-react'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
   AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { fetchAgentTeamPresets } from '@/features/agent-teams/api'
 import { usePermissions } from '@/features/auth/usePermissions'
 import { DiskHistory, Spark, type Limits } from './FreeSpaceChart'
-import { amount, clockTime, endException, GIB, hostView, readHostReport, startException, type Disk, type HostReport, type Problem, type Tone } from './hostReport'
+import { amount, clockTime, endException, GIB, hostView, readHostReport, STALE_MS, startException, type Disk, type HostReport, type HostState, type Problem } from './hostReport'
+import { HostSections } from './HostSections'
+import { tones, waitingTeams, withOutage } from './hostSections'
 import { readHostSettings, type HostSettings } from './hostSettings'
 
 const REFRESH_MS = 60_000
-const tones = {
-  ok: { Icon: CircleCheck, icon: 'text-success', card: '' },
-  warning: { Icon: TriangleAlert, icon: 'text-warning', card: 'border-warning' },
-  critical: { Icon: OctagonAlert, icon: 'text-destructive', card: 'border-2 border-destructive' },
-  unknown: { Icon: CircleHelp, icon: 'text-muted-foreground', card: '' },
-} satisfies Record<Tone, object>
-
 export function HostPage() {
   const { role, rolePending } = usePermissions()
   if (rolePending) return <p role="status" className="p-4">Checking access…</p>
@@ -73,6 +68,16 @@ function HostReportView() {
   const now = read.serverAt === null ? clock.wall : read.serverAt + elapsed
   const step = (read.report?.step_seconds ?? 60) * 1000
   const seconds = Math.round(elapsed / 1000)
+  const old = read.failed || elapsed > STALE_MS
+  // The names are read only when a team waits after a restart. Without them the number of the team stands.
+  const [names, setNames] = useState(new Map<number, string>())
+  const waiting = Boolean(read.report && waitingTeams(read.report))
+  useEffect(() => {
+    if (!waiting) return
+    let gone = false
+    void fetchAgentTeamPresets().then(({ presets }) => { if (!gone) setNames(new Map(presets.map(preset => [preset.id, preset.name]))) }).catch(() => {})
+    return () => { gone = true }
+  }, [waiting])
   return <div className="max-w-6xl space-y-5">
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div><h1 className="text-2xl font-semibold">Host</h1>
@@ -86,7 +91,7 @@ function HostReportView() {
     {!view && (read.failed ? <p role="alert">The host report could not be read. The state of the host is not known.</p>
       : <p role="status">Reading the host…</p>)}
     {view && <>
-      <State {...view.state} />
+      <State {...old || !read.report ? view.state : withOutage(view.state, read.report, names)} />
       <Problems problems={view.problems} report={read.report} reload={reload} />
       <section className="space-y-2" aria-labelledby="host-disks">
         <div className="flex flex-wrap items-baseline gap-x-3"><h2 id="host-disks" className="font-semibold">Disk space</h2>
@@ -98,16 +103,18 @@ function HostReportView() {
             open={open === disk.key} toggle={() => setOpen(value => value === disk.key ? null : disk.key)} />)}
         </Card>
       </section>
+      {read.report && <HostSections report={read.report} at={{ old, now: read.serverAt === null ? null : now }} clock={now} step={step} />}
     </>}
   </div>
 }
 
-function State({ tone, title, lines }: { tone: Tone; title: string; lines: string[] }) {
+function State({ tone, title, lines, teams }: HostState) {
   const { Icon, icon, card } = tones[tone]
   return <Card data-testid="host-state" role={tone === 'critical' ? 'alert' : 'status'} className={`flex gap-3 p-4 ${card}`}>
     <Icon aria-hidden="true" className={`mt-0.5 h-6 w-6 shrink-0 ${icon}`} />
     <div className="min-w-0 space-y-1 break-words"><p className="text-lg font-semibold leading-tight">{title}</p>
-      {lines.map(line => <p key={line} className="text-sm">{line}</p>)}</div>
+      {lines.map(line => <p key={line} className="text-sm">{line}</p>)}
+      {teams?.map(team => <p key={team.id} className="text-sm"><Link to={`/teams/${team.id}`} className="underline">Open the team {team.name} to start it</Link></p>)}</div>
   </Card>
 }
 

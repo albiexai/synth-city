@@ -48,6 +48,7 @@ let skew = 0, dated: boolean | string = true
 let delay = 0
 const serve = (body: () => unknown) => fixtureFetch(path => {
   if (path === 'health/host/settings') return jsonResponse(limits)
+  if (path === 'agent-teams/presets') return jsonResponse({ presets: [{ id: 7, name: 'Product' }] })
   expect(path).toBe('health/host')
   const value = body()
   if (value instanceof Response) return value
@@ -282,5 +283,150 @@ describe('Host page', () => {
     await pass(0)
     expect(band()).toHaveTextContent('The disks are healthy')
     expect(screen.getByText('Held new work').parentElement).toHaveTextContent('Not now')
+  })
+})
+
+describe('Host page, memory, response, time away and sign of life', () => {
+  const row = (name: string) => screen.getByRole('group', { name })
+  const section = (name: string) => screen.getByRole('region', { name })
+  const point = (kind: string, values: object | null, minutes = 0, key = kind) =>
+    ({ source_key: key, kind, observed_at: ago(minutes / 60), values })
+  const gib = (free: number, total: number) => ({ free_bytes: free * GIB, total_bytes: total * GIB })
+  const memoryRows = [point('memory', gib(9.9, 15)), point('swap', gib(2.1, 4)), point('shm', gib(2.8, 7.7))]
+  const answers = (p95: number | null, minutes = 0) =>
+    point('response', { requests: 40, max_minute_p95_ms: p95, max_ms: 2000, loop_delay_max_ms: 50 }, minutes)
+  const mail = (calls: number, timeouts: number, minutes: number) =>
+    point('mail_call_counts', { calls, timeouts }, minutes, 'agent-mail')
+  const gap = (id: number, kind: string, endedHoursAgo: number, minutes: number) =>
+    ({ id, kind, started_at: ago(endedHoursAgo + minutes / 60), ended_at: ago(endedHoursAgo) })
+  const show = async (extra: Record<string, unknown>) => {
+    serve(() => report([root], extra))
+    open()
+    await pass(0)
+  }
+
+  it.each([
+    ['low memory that holds, high swap use and files in memory', { readings: [stored(root, 0), ...memoryRows],
+      current_levels: [{ source_key: 'swap', reason: 'swap', level: 'warning', started_at: ago(1) }],
+      current_holds: { restoring: false, held: [['memory', 'memory']] } },
+    { Memory: ['9.9 GiB free of 15 GiB', 'Critical'], Swap: ['2.1 GiB free of 4 GiB', 'Warning'],
+      'Files in memory': ['2.8 GiB free of 7.7 GiB', '4.9 GiB of files use memory', 'OK'] }],
+    ['memory that cannot be read, and no swap', { readings: [stored(root, 0), point('memory', null)] },
+      { Memory: ['Cannot be read', 'Unknown'] }],
+    ['the latest sample, beside the worst one of its half hour', { readings: [stored(root, 0),
+      { ...point('memory', gib(1, 15), 20), latest: { observed_at: ago(0), values: gib(9, 15) } }] },
+    { Memory: ['9 GiB free of 15 GiB', 'OK'] }],
+    ['memory that was last read long ago', { readings: [stored(root, 0), point('memory', gib(9, 15), 5)] },
+      { Memory: ['Out of date'] }],
+    ['an exception before the level is confirmed', { readings: [stored(root, 0), point('memory', gib(2, 15))],
+      current_holds: { restoring: false, held: [], excepted: [{ id: 'one', source_key: 'memory', reason: 'memory', expires_at: ago(-4) }] } },
+    { Memory: ['Warning', 'an admin made an exception'] }],
+    ['an exception with a confirmed level', { readings: [stored(root, 0), point('memory', gib(2, 15))],
+      current_levels: [{ source_key: 'memory', reason: 'memory', level: 'critical', started_at: ago(1) }],
+      current_holds: { restoring: false, held: [], excepted: [{ id: 'one', source_key: 'memory', reason: 'memory', expires_at: ago(-4) }] } },
+    { Memory: ['Critical', 'an admin made an exception'] }],
+  ])('shows memory: %s', async (_case, extra, rows: Record<string, string[]>) => {
+    await show(extra)
+
+    for (const [name, texts] of Object.entries(rows)) for (const text of texts) expect(row(name)).toHaveTextContent(text)
+    expect(screen.queryByRole('group', { name: 'Swap' }) !== null).toBe('Swap' in rows)
+  })
+
+  it.each([
+    ['an unknown total', [point('memory', { free_bytes: 8 * GIB, total_bytes: null })], 'Memory', '8 GiB free, total not known', 'The memory is not fully known'],
+    ['swap that cannot be read', [point('memory', gib(9, 15)), point('swap', null)], 'Swap', 'Cannot be read', 'The swap cannot be read'],
+    ['a memory time ahead of the server', [point('memory', gib(9, 15), -30)], 'Memory', 'Unknown', 'The memory cannot be read'],
+  ])('never calls a host healthy with %s', async (_case, readings, name, text, title) => {
+    await show({ readings: [stored(root, 0), ...readings] })
+
+    expect(row(name)).toHaveTextContent(text)
+    expect(row(name)).toHaveTextContent('Unknown')
+    expect(band()).toHaveTextContent(title)
+    expect(band()).not.toHaveTextContent(/is healthy|are healthy/)
+  })
+
+  it('shows the response values as recorded only, with a chart and a table', async () => {
+    await show({ readings: [stored(root, 0), answers(1800, 90), answers(800), mail(400, 40, 90), mail(500, 1, 30), mail(260, 2, 1)] })
+
+    expect(row('Answer time')).toHaveTextContent('0.8 s')
+    expect(row('Answer time')).toHaveTextContent('Highest minute of the last half hour')
+    expect(row('Delay inside the controller')).toHaveTextContent('0.05 s')
+    expect(row('Agent calls that timed out')).toHaveTextContent('0.4%')
+    expect(row('Agent calls that timed out')).toHaveTextContent('3 of 760 in the last two half hours')
+    for (const name of ['Answer time', 'Delay inside the controller']) expect(row(name)).toHaveTextContent('Recorded')
+
+    fireEvent.click(within(row('Answer time')).getByRole('button', { name: 'Details: Answer time' }))
+    expect(screen.getByRole('img', { name: 'Answer time, last 48 hours, large' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Show as table' }))
+    expect(screen.getByRole('table', { name: 'Answer time' })).toHaveTextContent('0.8 s')
+  })
+
+  it('says that no response value is recorded yet', async () => {
+    await show({})
+
+    for (const name of ['Answer time', 'Delay inside the controller', 'Agent calls that timed out']) {
+      expect(row(name)).toHaveTextContent('Not recorded yet')
+    }
+  })
+
+  const restart = { gaps: [gap(3, 'sleep', 1, 3), gap(2, 'computer', 2, 788), gap(1, 'controller', 31 * 24, 60)],
+    gap_teams: [{ gap_id: 2, preset_id: 7, needs_start: true, reminder: null }] }
+
+  it('says after a restart of the computer which team is not started, and lists the time away', async () => {
+    await show({ ...restart, readings: [stored(root, 0), memory] })
+
+    expect(band()).toHaveTextContent('The factory was away for 13 hours')
+    expect(band()).toHaveTextContent('The computer restarted.')
+    expect(band()).toHaveTextContent('The team Product is not started yet.')
+    expect(within(band()).getByRole('link', { name: 'Open the team Product to start it' })).toHaveAttribute('href', '/teams/7')
+    expect(within(section('Time away')).getAllByRole('listitem')).toHaveLength(1)
+    expect(section('Time away')).toHaveTextContent('13 h 8 min')
+    expect(section('Time away')).toHaveTextContent('the computer restarted')
+  })
+
+  it.each([
+    ['no listed team needs a start', { left_out: { waiting_teams: 1 } }, 'The page does not show all teams after the restart'],
+    ['a listed team needs a start too', { ...restart, left_out: { waiting_teams: 1 } }, 'The factory was away for 13 hours'],
+  ])('claims no healthy state when the report leaves out a team that waits and %s', async (_case, extra, title) => {
+    await show({ ...extra, readings: [stored(root, 0), memory] })
+
+    expect(band()).toHaveTextContent(title)
+    expect(band()).toHaveTextContent('The report does not show all teams that wait after the restart.')
+    expect(band()).not.toHaveTextContent('healthy')
+    expect(within(band()).queryAllByRole('link')).toHaveLength('gaps' in extra ? 1 : 0)
+  })
+
+  it('keeps a hold in the first place after an outage', async () => {
+    await show({ ...restart, current_holds: { restoring: false, held: [['memory', 'memory']] } })
+
+    expect(band()).toHaveTextContent('New work is on hold: memory is low')
+    expect(band()).toHaveTextContent('The team Product is not started yet.')
+  })
+
+  it.each([
+    ['a factory that does not say', undefined, ['Not known']],
+    ['no address', { set: false, sent_at: null }, ['Not set up', 'Set up the sign of life']],
+    ['nothing sent yet', { set: true, sent_at: null }, ['Not sent yet']],
+    ['a sign two minutes ago', { set: true, sent_at: ago(2 / 60) }, ['Sent 2 minutes ago']],
+    ['no sign for twenty minutes', { set: true, sent_at: ago(20 / 60) }, ['Not sent for 20 minutes']],
+    ['a time ahead of the server', { set: true, sent_at: ago(-0.5) }, ['Not known', 'ahead of the server clock']],
+  ])('tells the state of the sign of life: %s', async (_case, state, texts: string[]) => {
+    await show({ sign_of_life: state })
+
+    for (const text of texts) expect(section('Sign of life')).toHaveTextContent(text)
+  })
+
+  it.each([{ set: true, sent_at: ago(1 / 60) }, { set: false, sent_at: null }])('shows no new section as current when the page is old: %o', async (sign) => {
+    const replies = [report([root], { step_seconds: 1800, readings: [stored(root, 0), ...memoryRows, answers(800), mail(10, 0, 1)],
+      sign_of_life: sign })]
+    serve(() => replies.shift() ?? jsonResponse({ detail: 'later' }, 500))
+    open()
+    await pass(0)
+    await pass(60_000)
+
+    for (const name of ['Memory', 'Swap', 'Files in memory', 'Answer time', 'Delay inside the controller', 'Agent calls that timed out']) {
+      expect(row(name)).toHaveTextContent('Out of date')
+    }
+    expect(section('Sign of life')).toHaveTextContent('Out of date')
   })
 })

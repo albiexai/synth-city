@@ -48,3 +48,33 @@ test('the Host page shows a hold and opens a disk with the keyboard on a phone @
     await expect(page.getByRole('alert')).toContainText('New work is on hold')
   }
 })
+
+// #3723: memory, response, time away and the sign of life, with the states of the mockup.
+for (const [width, theme] of [[390, 'light'], [390, 'dark'], [1280, 'light'], [1280, 'dark']] as const) {
+  test(`the Host page shows the other sections after an outage at ${width} px, ${theme} @active`, async ({ page }) => {
+    const at = (hours: number) => new Date(Date.now() - hours * 3600_000).toISOString().slice(0, -1)
+    const reading = (kind: string, hours: number, values: object) => ({ source_key: kind, kind, observed_at: at(hours), values })
+    await page.route('**/api/v1/health/host', route => route.fulfill({ headers: { date: new Date().toUTCString() }, json: {
+      step_seconds: 1800, current_readings: [], current_levels: [], current_holds: { restoring: false, held: [] },
+      readings: [24, 1, 0].flatMap(hours => [reading('memory', hours, { free_bytes: 9 * GIB, total_bytes: 15 * GIB }),
+        reading('response', hours, { requests: 4, max_minute_p95_ms: 800, max_ms: 900, loop_delay_max_ms: 50 })]),
+      gaps: [{ id: 1, kind: 'computer', started_at: at(15), ended_at: at(2) }],
+      gap_teams: [{ gap_id: 1, preset_id: 1, needs_start: true, reminder: null }],
+      sign_of_life: { set: false, sent_at: null },
+    } }))
+    await page.setViewportSize({ width, height: 844 })
+    await page.addInitScript(value => localStorage.setItem('theme', value), theme)
+    await page.goto('/host')
+    await expect(page.getByTestId('host-state')).toContainText('The factory was away for 13 hours')
+    await expect(page.getByRole('region', { name: 'Time away' }).getByRole('listitem')).toContainText('the computer restarted')
+    await expect(page.getByRole('region', { name: 'Sign of life' })).toContainText('Not set up')
+    const details = page.getByRole('button', { name: 'Details: Memory' })
+    await details.press('Enter')
+    await expect(details).toHaveAttribute('aria-expanded', 'true')
+    await page.getByRole('button', { name: 'Show as table' }).press('Enter')
+    await expect(page.getByRole('table', { name: 'Memory' })).toContainText('9 GiB')
+    const widths = await page.evaluate(() => ({ document: document.documentElement.scrollWidth, viewport: document.documentElement.clientWidth }))
+    expect(widths.document).toBeLessThanOrEqual(widths.viewport)
+    await page.waitForLoadState('networkidle')
+  })
+}

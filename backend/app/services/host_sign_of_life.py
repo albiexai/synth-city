@@ -6,6 +6,7 @@ import socket
 import ssl
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timezone
 from ipaddress import ip_address, ip_network, IPv4Address, IPv6Address
 from time import monotonic
 from urllib.parse import SplitResult, urlsplit
@@ -170,6 +171,19 @@ class LoopProgress:
 
 
 progress = LoopProgress()
+# The last periodic sign that got through, with its address. Only in memory: the address is a secret.
+_sent: tuple[str, datetime] | None = None
+
+
+def forget_sent() -> None:
+    """The address changed: a sign to the old one says nothing about the new one."""
+    global _sent
+    _sent = None
+
+
+def state(value: str | None) -> dict:
+    """For the admin report: if an address is set, and when a sign last got through to it. Never the address."""
+    return {"set": value is not None, "sent_at": _sent[1] if _sent and _sent[0] == value else None}
 
 
 async def send_if_alive(get_url: Callable[[], str | None], observed: LoopProgress,
@@ -177,10 +191,14 @@ async def send_if_alive(get_url: Callable[[], str | None], observed: LoopProgres
     def alive() -> bool:
         return observed.ready() and dispatch_ready()
 
-    if alive():
-        value = get_url()
-        return await call(value, can_send=lambda: alive() and get_url() == value)
-    return False
+    global _sent
+    if not alive():
+        return False
+    value = get_url()
+    sent = await call(value, can_send=lambda: alive() and get_url() == value)
+    if sent and get_url() == value:
+        _sent = (value, datetime.now(timezone.utc))
+    return sent
 
 
 async def run(get_url: Callable[[], str | None], observed: LoopProgress,

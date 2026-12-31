@@ -4,9 +4,12 @@ import { parseServerTime } from '@/lib/serverTime'
 type Space = { free_bytes: number; total_bytes: number; free_files: number | null; total_files: number | null; read_only: boolean }
 type Folder = [role: string, path: string | null]
 type Sample = { observed_at: string; values: (Space & { main?: boolean; folders?: Folder[] }) | null }
+/** `needs_start` is the rule of the server: the team is not started after the restart, and is in use (#3454). */
+type Gap = { id: number; kind: string; started_at: string; ended_at: string }
+type GapTeam = { gap_id: number; preset_id: number; needs_start?: boolean; reminder: string | null }
 /** `latest`: in a bounded report (#3687) `values` is the worst sample of a half hour, and the newest point of a
  * series has the latest one beside it. */
-type Stored = Sample & { source_key: string; kind: string; latest?: Sample }
+export type Stored = Sample & { source_key: string; kind: string; latest?: Sample }
 type Current = { source_key: string | null; main: boolean; folders: Folder[]; values: Space | null }
 type Level = { source_key: string; reason: string; level: string; started_at: string }
 type Excepted = { id: string; source_key: string; reason: string; expires_at: string }
@@ -19,10 +22,14 @@ export type HostReport = {
   /** Both only in a bounded report (#3687). */
   step_seconds?: number
   left_out?: Record<string, number>
+  gaps?: Gap[]
+  gap_teams?: GapTeam[]
+  /** Only if an address is set, and when a sign last got through to it (#3723). */
+  sign_of_life?: { set: boolean; sent_at: string | null }
 }
 
 export type Tone = 'ok' | 'warning' | 'critical' | 'unknown'
-export type Point = { at: number; free: number | null }
+export type Point = { at: number; value: number | null }
 export type Disk = {
   key: string; name: string; phrase: string; folders: string; space: Space | null
   chip: { tone: Tone; text: string }
@@ -31,18 +38,21 @@ export type Disk = {
 }
 /** A problem that holds new work, or that would without its exception. */
 export type Problem = { source: string; reason: string; sentence: string; exception: { id: string; until: number } | null }
-export type HostState = { tone: Tone; title: string; lines: string[] }
+export type HostState = { tone: Tone; title: string; lines: string[]; teams?: { id: number; name: string }[] }
 
 /** The reader reads every minute. After this time a value is old (host_reader.STALE_SECONDS). */
 export const STALE_MS = 150_000
+/** A time of the server can be ahead of its own `Date` header by that header's precision, not by more. */
+export const AHEAD_MS = 2000
 const HOUR = 3600_000
 export const GIB = 1024 ** 3
 export const amount = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: value >= 10 ? 0 : 1 })
 export const clockTime = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+export const moment = (at: number) => `${new Date(at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}, ${clockTime(at)}`
 /** A folder without a known path is told by its role. */
 const folderText = ([role, path]: Folder) => path ?? role.replace(/_/g, ' ')
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
-const when = (value: string) => parseServerTime(value).getTime()
+export const when = (value: string) => parseServerTime(value).getTime()
 
 /** `serverAt`: when the server sent the answer, by its own clock; null when the answer does not say. */
 export async function readHostReport(signal: AbortSignal) {
@@ -58,7 +68,7 @@ export const startException = (source: string, reason: string) =>
 export const endException = (id: string) => apiClient(`health/host/exceptions/${id}`, { method: 'DELETE' })
 
 /** The newest sample of one series, oldest first: the latest one of a bounded report, else the last point. */
-function latestOf(series: Stored[]): Sample | undefined {
+export function latestOf(series: Stored[]): Sample | undefined {
   return series.find(point => point.latest)?.latest ?? series.at(-1)
 }
 
@@ -72,13 +82,13 @@ function names(key: string, main: boolean, folders: Folder[]) {
 
 /** The change of the used space over the last `span`, or over the recorded time when that is shorter. */
 function change(series: Point[], total: number, span: number) {
-  const known = series.filter((point): point is { at: number; free: number } => point.free !== null)
+  const known = series.filter((point): point is { at: number; value: number } => point.value !== null)
   const last = known.at(-1)
   if (!last || !total) return null
   const first = [...known].reverse().find(point => point.at <= last.at - span) ?? known[0]
   const hours = Math.round((last.at - first.at) / HOUR)
   if (hours < 1) return null
-  const used = (first.free - last.free) / GIB
+  const used = (first.value - last.value) / GIB
   return { hours, text: `${used < 0 ? '−' : '+'}${amount(Math.abs(used))} GiB` }
 }
 
@@ -99,7 +109,7 @@ function diskViews(report: HostReport, old: boolean): Disk[] {
     })
   const views = rows.map((row): Disk => {
     const history = stored.get(row.key) ?? []
-    const series = history.map(reading => ({ at: when(reading.observed_at), free: reading.values?.free_bytes ?? null }))
+    const series = history.map(reading => ({ at: when(reading.observed_at), value: reading.values?.free_bytes ?? null }))
     const levels = report.current_levels.filter(level => level.source_key === row.key)
     const since = levels.find(level => report.current_holds.held.some(([source, reason]) => source === row.key && reason === level.reason))?.started_at
     const chip: Disk['chip'] = old ? { tone: 'unknown', text: 'Out of date' }
@@ -178,7 +188,7 @@ function problemsOf(report: HostReport, disks: Disk[]): Problem[] {
     ...excepted.map(item => view(item.source_key, item.reason, { id: item.id, until: when(item.expires_at) }))]
 }
 
-function age(ms: number) {
+export function age(ms: number) {
   const minutes = Math.max(1, Math.round(ms / 60_000))
   return minutes < 120 ? `${minutes} minute${minutes === 1 ? '' : 's'}` : `${Math.round(minutes / 60)} hours`
 }
@@ -233,9 +243,13 @@ function hostState(report: HostReport, disks: Disk[], now: number | null): HostS
     .sort((a, b) => when(a.observed_at) - when(b.observed_at)))
   if (!memory) return { tone: 'ok', title: 'The disks are healthy', lines: ['No disk holds new work. The report has no memory reading.'] }
   // Against the server clock: two old times can agree with each other.
-  if (!memory.values || (now !== null && now - when(memory.observed_at) >= STALE_MS)) {
-    return { tone: 'unknown', title: 'The memory cannot be read', lines: ['Unknown never counts as healthy.'] }
-  }
+  const since = now === null ? 0 : now - when(memory.observed_at)
+  const swap = latestOf(report.readings.filter(reading => reading.kind === 'swap'))
+  const unsure = !memory.values || since >= STALE_MS || since < -AHEAD_MS ? 'The memory cannot be read'
+    : memory.values.free_bytes == null ? 'The memory cannot be read'
+      : memory.values.total_bytes == null ? 'The memory is not fully known'
+        : swap && !swap.values ? 'The swap cannot be read' : null
+  if (unsure) return { tone: 'unknown', title: unsure, lines: ['Unknown never counts as healthy.'] }
   return { tone: 'ok', title: 'The host is healthy', lines: ['Nothing holds new work.'] }
 }
 

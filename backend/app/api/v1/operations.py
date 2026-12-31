@@ -111,7 +111,10 @@ async def update_host_settings(request: Request, response: Response, db: AsyncSe
     except ValueError:
         raise HTTPException(422, detail="invalid host settings", headers={"Cache-Control": "no-store"}) from None
     try:
+        address = host_settings.sign_of_life_url()
         await host_settings.change(db, patch, expected_revision=if_match)
+        if host_settings.sign_of_life_url() != address:
+            host_sign_of_life.forget_sent()
         return _host_settings_response(response)
     except host_settings.PolicyChanged as error:
         raise HTTPException(409, detail=str(error), headers={"Cache-Control": "no-store"}) from error
@@ -223,6 +226,13 @@ async def get_host_report(response: Response, db: AsyncSession = Depends(get_db)
                            for row in rows]
     stored_teams = select(func.count()).select_from(HostGapTeam).join(HostGap).where(HostGap.factory_id == factory_id)
     left_out["gap_teams"] = max(0, await db.scalar(stored_teams) - len(report["gap_teams"]))
+    # A team that waits after the newest restart of the computer must not hide behind a limit (#3723).
+    restart = await db.scalar(select(func.max(HostGap.id)).where(HostGap.factory_id == factory_id, HostGap.kind == "computer"))
+    unstarted = set(await db.scalars(select(HostGapTeam.preset_id)
+                                     .where(HostGapTeam.gap_id == restart, HostGapTeam.started_at.is_(None))))
+    hidden = unstarted - {row["preset_id"] for row in rows if row["gap_id"] == restart}
+    left_out["waiting_teams"] = len(await teams_in_use(db, hidden)) if hidden else 0
+    report["sign_of_life"] = host_sign_of_life.state(host_settings.sign_of_life_url())
     return _current_host_report(report, current, left_out)
 
 
