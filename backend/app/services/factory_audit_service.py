@@ -60,7 +60,7 @@ SAFE_VALUE_FIELDS = {
     "github_owner_idle_timeout_seconds", "github_nudge_grace_seconds",
     "wake_followup_enabled", "wake_followup_delay_seconds",
     "origin_kind", "previous_scope_revision", "review_id", "reviewer_member_id",
-    "head_sha", "verdict", "outcome", "rounds", "additional_rounds", "follow_up_issue",
+    "head_sha", "verdict", "outcome", "rounds", "additional_rounds", "stop_head_sha",
     "target_milestone", "superseding_pr_number", "merge_commit_sha", "parent_check",
     # #945: a campaign change stores the milestone title and only the number of planned decisions.
     "backlog_milestone", "planned_decisions_count",

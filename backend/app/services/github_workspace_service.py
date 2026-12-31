@@ -53,7 +53,6 @@ def retained_review_stop():
     return and_(
         GithubWorkItem.dispatch_status == "escalated",
         GithubWorkItem.escalation_reason.is_not_distinct_from("review_rounds_exhausted"),
-        GithubWorkItem.attention_disposition["kind"].as_string().is_distinct_from("split"),
     )
 
 logger = logging.getLogger(__name__)

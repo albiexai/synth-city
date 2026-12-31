@@ -6,14 +6,14 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from mcp_shim.work_remaining_protocol import public_generation
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import literal, select, update
 
 from app.models.database import (
     AgentTeamPreset, GithubHeadReview, GithubMaintenanceEvent, GithubRequiredCheckWatch,
     GithubRevisionReview, GithubWorkItem, GithubWorkspace, TeamGithubScope,
 )
-from app.models.schemas import MailMessageCreate, SplitWorkItemRequest
+from app.models.schemas import MailMessageCreate
 from app.services import factory_audit_service as audit
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
 from app.services.github_client import github_client
@@ -23,7 +23,6 @@ from app.services.maintenance_operations import digest
 logger = logging.getLogger(__name__)
 REVIEW_LIMIT = "review_rounds_exhausted"
 _REVIEW_STATES = {"dispatched", "verifying", "ready_for_review", "awaiting_human_review", "escalated"}
-_SECURITY_CAUSE = "unsafe change (security, data loss)"
 
 
 class ReviewRoundDecision(BaseModel):
@@ -33,22 +32,8 @@ class ReviewRoundDecision(BaseModel):
     expected_dispatch_generation: str = Field(pattern=r"^[0-9a-f]{64}$")
     expected_head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     reason: str = Field(min_length=1, max_length=240)
-    outcome: Literal["allow_more", "accept_with_follow_up", "split"]
-    additional_rounds: int | None = Field(default=None, ge=1)
-    follow_up_issue: int | None = Field(default=None, gt=0)
-    part_issue_numbers: list[int] | None = Field(default=None, min_length=2, max_length=32)
-
-    @model_validator(mode="after")
-    def check_outcome(self):
-        supplied = (self.additional_rounds, self.follow_up_issue, self.part_issue_numbers)
-        selected = {"allow_more": 0, "accept_with_follow_up": 1, "split": 2}[self.outcome]
-        if supplied[selected] is None or sum(value is not None for value in supplied) != 1:
-            raise ValueError("Supply the additional rounds, follow-up issue or split parts for the selected decision.")
-        if self.part_issue_numbers is not None and (
-                any(number <= 0 for number in self.part_issue_numbers)
-                or len(set(self.part_issue_numbers)) != len(self.part_issue_numbers)):
-            raise ValueError("Supply distinct positive split issue numbers.")
-        return self
+    outcome: Literal["allow_more"]
+    additional_rounds: int = Field(ge=1)
 
 
 def _generation(item):
@@ -65,19 +50,19 @@ def round_evidence(item):
     return _state(item).get("evidence") if item.escalation_reason == REVIEW_LIMIT else None
 
 
-def _columns(model, source, kind):
+def _columns(model, source):
     return (
         literal(source).label("source"), model.id.label("id"), model.head_sha, model.verdict, model.status,
-        model.summary, model.evidence_url, model.cause, model.created_at, model.reviewer_member_id, kind.label("kind"),
+        model.summary, model.evidence_url, model.cause, model.created_at,
     )
 
 
 async def _reviews(db, item):
-    head = select(*_columns(GithubHeadReview, "head", GithubHeadReview.review_kind)).where(
+    head = select(*_columns(GithubHeadReview, "head")).where(
         GithubHeadReview.work_item_id == item.id, GithubHeadReview.dispatch_nonce == item.dispatch_nonce,
         GithubHeadReview.pr_number == item.pr_number,
     )
-    revision = select(*_columns(GithubRevisionReview, "revision", literal("general"))).join(
+    revision = select(*_columns(GithubRevisionReview, "revision")).join(
         GithubRequiredCheckWatch, GithubRequiredCheckWatch.id == GithubRevisionReview.watch_id,
     ).where(
         GithubRevisionReview.work_item_id == item.id, GithubRevisionReview.dispatch_nonce == item.dispatch_nonce,
@@ -86,14 +71,10 @@ async def _reviews(db, item):
     return (await db.execute(head.union_all(revision).order_by("created_at", "source", "id"))).mappings().all()
 
 
-def _security(review):
-    return review["kind"] == "security" or (review["cause"] or "").casefold() == _SECURITY_CAUSE
-
-
 def _rounds(reviews, scope, item):
     groups = {}
     for review in reviews:
-        if review["verdict"] != "changes_required":
+        if review["verdict"] != "changes_required" or review["status"] == "withdrawn":
             continue
         finding_scope = {"acceptance not met": "acceptance", "code added in review": "review_added_code"}.get(
             (review["cause"] or "").casefold(), "unclassified",
@@ -103,11 +84,9 @@ def _rounds(reviews, scope, item):
                if re.fullmatch(r"pullrequestreview-[0-9]+", fragment) else None)
         findings = groups.setdefault(review["head_sha"], {})
         summary = audit.sanitize_text(review["summary"])
-        findings[(review["evidence_url"], finding_scope, _security(review), summary)] = {
-            "summary": summary,
-            "url": url,
-            "scope": finding_scope,
-            "security": _security(review),
+        cause = audit.sanitize_text(review["cause"]) if review["cause"] is not None else None
+        findings[(review["evidence_url"], cause, summary)] = {
+            "summary": summary, "url": url, "scope": finding_scope, "cause": cause,
         }
     return [{"head_sha": head, "findings": list(findings.values())} for head, findings in groups.items()]
 
@@ -134,9 +113,7 @@ async def _notify(db, item, scope, evidence, *, stopped):
     if stopped:
         body += (
             "\n\nWork is stopped; the branch, PR and any existing workspace lease are retained. The Leader should bring "
-            "the recorded evidence to the authorized operator for a decision. The choices are to allow "
-            "a stated number of further rounds, accept with a linked follow-up issue, split the item, or end it. "
-            "An unresolved security finding cannot be accepted with a follow-up."
+            "the recorded evidence to the authorized operator for a decision to allow further rounds or end the item."
         )
         growth = evidence["growth_changed_lines"]
         body += f"\n\nChange in PR size since the first review: {growth if growth is not None else 'unknown'} lines."
@@ -144,9 +121,9 @@ async def _notify(db, item, scope, evidence, *, stopped):
             body += f"\n\nHead `{round_['head_sha']}`"
             for finding in round_["findings"]:
                 label = finding["scope"].replace("_", " ")
-                security = ", security" if finding["security"] else ""
+                cause = finding["cause"] or "cause unspecified"
                 link = f" [Source review]({finding['url']})" if finding["url"] else ""
-                body += f"\n- {label}{security}: {finding['summary']}{link}"
+                body += f"\n- {label} ({cause}): {finding['summary']}{link}"
     notices = []
     for recipient in sorted(recipients):
         sent = await agent_mail_service.send_message(db, MailMessageCreate(
@@ -190,7 +167,7 @@ async def record_review(db, item, scope, fact, pull, *, source):
     """Run after the verdict INSERT under the review writer's current attempt lock."""
     limit = await db.scalar(select(TeamGithubScope.max_review_rounds).where(TeamGithubScope.id == scope.id))
     await db.refresh(item, attribute_names=(
-        "dispatch_status", "escalation_reason", "review_round_state", "recovery_escalated_at", "attention_disposition",
+        "dispatch_status", "escalation_reason", "review_round_state", "recovery_escalated_at",
     ))
     stopped = item.escalation_reason == REVIEW_LIMIT
     state = _state(item)
@@ -230,14 +207,12 @@ async def record_review(db, item, scope, fact, pull, *, source):
     }
     distinct = all(
         (row["source"], row["id"]) == (source, fact.id) or row["verdict"] != "changes_required"
-        or row["head_sha"] != fact.head_sha for row in reviews
+        or row["status"] == "withdrawn" or row["head_sha"] != fact.head_sha for row in reviews
     )
     if stopped:
         changed = state["evidence"] != evidence
         item.review_round_state = {**state, "evidence": evidence}
-        if changed and (item.attention_disposition or {}).get("kind") != "split":
-            return await _notify(db, item, scope, evidence, stopped=True)
-        return []
+        return await _notify(db, item, scope, evidence, stopped=True) if changed else []
     if distinct and count > limit:
         from app.services.github_dispatch_service import github_dispatch_service
 
@@ -246,7 +221,7 @@ async def record_review(db, item, scope, fact, pull, *, source):
                  "resume_reason": item.escalation_reason, "resume_escalated_at": (
                      item.recovery_escalated_at.isoformat() if item.recovery_escalated_at else None)}
         github_dispatch_service._apply_escalation(
-            item, REVIEW_LIMIT, f"Review round limit exceeded ({count} distinct heads, allowance {limit}). Decision needed.",
+            item, "review_rounds_exhausted", f"Review round limit exceeded ({count} distinct heads, allowance {limit}). Decision needed.",
             preserve_existing_reason=False,
         )
         item.review_round_state = state
@@ -269,20 +244,16 @@ async def _read_decision_head(scope, item, expected_head, token):
         raise ValueError("review_round_context_changed")
 
 
-async def _unresolved_security(db, scope, item, head):
-    from app.services.github_head_acceptance_service import current_reviewer
+async def decision_notice(db, item, operation_id, body, evidence):
+    """Persist one decision Mail in the same transaction as the decision."""
+    from app.services.agent_mail_service import agent_mail_service
 
-    reviews = await _reviews(db, item)
-    latest_negative = max((row["created_at"] for row in reviews
-                           if row["verdict"] == "changes_required" and _security(row)), default=None)
-    if latest_negative is None:
-        return False
-    for row in reviews:
-        if (row["head_sha"] == head and row["kind"] == "security" and row["status"] == "active"
-                and row["verdict"] == "accepted" and row["created_at"] > latest_negative
-                and await current_reviewer(db, scope, item, row["reviewer_member_id"]) is not None):
-            return False
-    return True
+    sent = await agent_mail_service.send_message(db, MailMessageCreate(
+        kind="broadcast", audience_type="work_item", audience_id=str(item.id),
+        subject=f"Review round decision for issue #{item.issue_number}", body_markdown=body,
+        payload={"kind": "review_round_decision", "work_item_id": item.id, **evidence},
+    ), commit=False, auto_nudge=False, delivery_key=f"review-round-decision:{item.id}:{operation_id}")
+    return [(member_id, sent.id) for member_id in await agent_mail_service.recipient_ids_for_message(db, sent.id)]
 
 
 async def decide(db, item, scope, request, *, actor):
@@ -301,23 +272,11 @@ async def decide(db, item, scope, request, *, actor):
         return {"status": "already_decided", "outcome": request.outcome}
     current = _state(item)
     if (item.dispatch_status != "escalated" or item.escalation_reason != REVIEW_LIMIT
-            or _generation(item) != request.expected_dispatch_generation
-            or current.get("stop_head") != request.expected_head_sha
-            or (item.attention_disposition or {}).get("kind") == "split"):
+            or _generation(item) != request.expected_dispatch_generation or not current.get("stop_head")):
         raise ValueError("review_round_context_changed")
 
     token = await github_approval_service.github_read_token(scope)
     await _read_decision_head(scope, item, request.expected_head_sha, token)
-    references = (request.part_issue_numbers if request.outcome == "split" else
-                  [request.follow_up_issue] if request.outcome == "accept_with_follow_up" else [])
-    for number in references:
-        if number == item.issue_number:
-            raise ValueError("review_round_follow_up_must_differ")
-        issue = await github_client.get_issue(scope.repo_owner, scope.repo_name, number, token=token)
-        if (not isinstance(issue, dict) or issue.get("number") != number
-                or issue.get("state") != "open" or "pull_request" in issue):
-            raise ValueError("review_round_follow_up_not_open")
-
     claim = await db.execute(update(GithubWorkItem).where(
         GithubWorkItem.id == item.id, GithubWorkItem.scope_id == scope.id,
         GithubWorkItem.dispatch_status == "escalated", GithubWorkItem.escalation_reason == REVIEW_LIMIT,
@@ -329,36 +288,34 @@ async def decide(db, item, scope, request, *, actor):
         return {"status": "already_decided", "outcome": request.outcome}
     await db.refresh(item)
     state = _state(item)
-    if (claim.rowcount != 1 or state.get("stop_head") != request.expected_head_sha
+    if (claim.rowcount != 1 or state.get("stop_head") != current.get("stop_head")
             or state.get("evidence") != current.get("evidence")
-            or (item.attention_disposition or {}).get("kind") == "split"
             or state.get("lease") != await _lease_identity(db, item)):
         raise ValueError("review_round_context_changed")
     await _assert_not_paused(db, item.id)
     await _read_decision_head(scope, item, request.expected_head_sha, token)
-    if request.outcome == "accept_with_follow_up" and await _unresolved_security(
-        db, scope, item, request.expected_head_sha,
-    ):
-        raise ValueError("review_round_security_finding_unresolved")
+    from app.services.github_dispatch_service import ESCALATION_REASONS, github_dispatch_service
 
-    count = state["evidence"]["round_count"]
-    if request.outcome == "allow_more":
-        state["extended_limit"] = count + request.additional_rounds
-        item.status_note = f"An operator allowed {request.additional_rounds} more review rounds. Existing approval gates apply."
-    elif request.outcome == "accept_with_follow_up":
-        item.status_note = f"An operator accepted the review disposition with follow-up #{request.follow_up_issue}. Review and merge gates apply."
+    count = len(_rounds(await _reviews(db, item), scope, item))
+    stop_head = state["stop_head"]
+    resume_status, reason = state["resume_status"], state["resume_reason"]
+    if (resume_status not in _REVIEW_STATES
+            or resume_status == "escalated" and reason not in ESCALATION_REASONS
+            or resume_status != "escalated" and reason is not None):
+        raise ValueError("review_round_context_changed")
+    state["extended_limit"] = count + request.additional_rounds
+    item.status_note = f"An operator allowed {request.additional_rounds} more review rounds. Existing approval gates apply."
+    if resume_status == "escalated":
+        github_dispatch_service._apply_escalation(item, reason, item.status_note, preserve_existing_reason=False)
     else:
-        item.status_note = "An operator split the review-stopped item."
-
-    if request.outcome != "split":
-        item.dispatch_status = state["resume_status"]
-        item.escalation_reason = state["resume_reason"]
-        item.recovery_escalated_at = (
-            datetime.fromisoformat(state["resume_escalated_at"]) if state["resume_escalated_at"] else None
-        )
-        item.review_round_state = {key: value for key, value in state.items() if key not in {
-            "stop_head", "evidence", "lease", "resume_status", "resume_reason", "resume_escalated_at",
-        }}
+        item.dispatch_status = resume_status
+        item.escalation_reason = None
+    item.recovery_escalated_at = (
+        datetime.fromisoformat(state["resume_escalated_at"]) if state["resume_escalated_at"] else None
+    )
+    item.review_round_state = {key: value for key, value in state.items() if key not in {
+        "stop_head", "evidence", "lease", "resume_status", "resume_reason", "resume_escalated_at",
+    }}
     item.updated_at = datetime.utcnow()
     db.add(GithubMaintenanceEvent(operation_id=operation_id, work_item_id=item.id,
                                   outcome=request.outcome, request_sha256=fingerprint))
@@ -366,17 +323,18 @@ async def decide(db, item, scope, request, *, actor):
         db, event_kind="review_round_decision", source="github_review_round_service.decide",
         occurred_at=item.updated_at, actor=actor, scope_id=scope.id, item_id=item.id,
         action_outcome="applied", operation_id=operation_id, sanitized_reason=audit.sanitize_reason(request.reason),
-        after_values={"head_sha": request.expected_head_sha, "rounds": count, "outcome": request.outcome,
-                      "additional_rounds": request.additional_rounds, "follow_up_issue": request.follow_up_issue},
+        after_values={"head_sha": request.expected_head_sha, "stop_head_sha": stop_head,
+                      "rounds": count, "outcome": request.outcome, "additional_rounds": request.additional_rounds},
     )
     await _assert_not_paused(db, item.id)
-    if request.outcome == "split":
-        from app.services.github_work_item_disposition_service import record_disposition
-
-        await db.flush()  # The split disposition and decision ledger commit together.
-        await record_disposition(db, scope_id=scope.id, work_item_id=item.id, actor=actor,
-            request=SplitWorkItemRequest(kind="split", part_issue_numbers=request.part_issue_numbers,
-                                         reason=request.reason), review_limit_split=True)
-    else:
-        await db.commit()
+    body = item.status_note
+    if request.additional_rounds == 1:
+        body += " The review round limit is one round away."
+    notices = await decision_notice(db, item, operation_id, body, {
+        "head_sha": request.expected_head_sha, "stop_head_sha": stop_head,
+        "round_count": count, "limit": state["extended_limit"],
+    })
+    await _assert_not_paused(db, item.id)
+    await db.commit()
+    await wake_review_notices(db, notices)
     return {"status": "decided", "outcome": request.outcome}

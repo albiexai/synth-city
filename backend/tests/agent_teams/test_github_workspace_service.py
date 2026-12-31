@@ -2300,7 +2300,7 @@ async def test_git_timeout_diagnostic_redacts_the_workspace_lease(monkeypatch):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_review_round_stop_retains_lease_until_a_split_decision(db, tmp_path):
+async def test_review_round_stop_retains_lease_until_resolved(db, tmp_path):
     scope, slot, item = await _context(db, tmp_path / "repo")
     item.dispatch_status = "escalated"
     item.escalation_reason = "review_rounds_exhausted"
@@ -2319,7 +2319,7 @@ async def test_review_round_stop_retains_lease_until_a_split_decision(db, tmp_pa
     await db.refresh(item)
     await db.refresh(workspace)
     assert workspace.leased_item_id == item_id
-    item.attention_disposition = {"kind": "split", "part_issue_numbers": [2, 3]}
+    item.escalation_reason = "plan_blocked"
     await db.commit()
     assert await service.release_by_owner(db, item_id, **arguments) is True
     await db.refresh(workspace)

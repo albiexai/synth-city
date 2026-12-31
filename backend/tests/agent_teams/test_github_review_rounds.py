@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, MailMessage
-from app.services.github_approval_service import GithubApprovalError, github_approval_service
+from app.services.github_approval_service import github_approval_service
 from app.services.github_client import github_client
 from app.services.github_head_acceptance_service import gate_note
 from app.services.github_review_round_service import REVIEW_LIMIT, ReviewRoundDecision, decide, round_evidence
@@ -60,6 +60,8 @@ async def test_exact_head_round_warning_and_stop_keep_retry_and_branch(db, monke
     assert len(evidence["rounds"][0]["findings"]) == 2
     assert evidence["rounds"][0]["findings"][0]["scope"] == "acceptance"
     assert evidence["rounds"][-1]["findings"][0]["scope"] == "review_added_code"
+    assert evidence["rounds"][-1]["findings"][0]["cause"] == "code added in review"
+    assert "security" not in evidence["rounds"][-1]["findings"][0]
     assert evidence["growth_changed_lines"] == 22
     notices = (await db.scalars(select(MailMessage).where(
         MailMessage.recipient_member_id == leader.id,
@@ -97,6 +99,9 @@ async def test_additional_rounds_record_actor_reason_and_do_not_replay(db, monke
     assert event.actor_kind == "operator"
     assert event.sanitized_reason == decision.reason
     assert event.after_values["additional_rounds"] == 1
+    notices = (await db.scalars(select(MailMessage).where(
+        MailMessage.payload["kind"].as_string() == "review_round_decision"))).all()
+    assert len(notices) == 1 and "one round away" in notices[0].body_markdown
 
     case.move_head(HEAD_C)
     await case.record(HEAD_C, "changes_required")
@@ -106,29 +111,6 @@ async def test_additional_rounds_record_actor_reason_and_do_not_replay(db, monke
     await case.record(next_head, "changes_required")
     assert case.item.escalation_reason == REVIEW_LIMIT
     assert round_evidence(case.item)["round_count"] == 4
-
-
-@pytest.mark.asyncio
-async def test_follow_up_cannot_waive_the_security_finding(db, monkeypatch):
-    case = await review_case(db, monkeypatch, 1)
-    await case.record(HEAD_A, "changes_required", review_kind="security")
-    case.move_head(HEAD_B)
-    await case.record(HEAD_B, "changes_required", evidence_url=PR_LINK + "78")
-    await case.record(HEAD_B, "accepted")
-    monkeypatch.setattr(github_client, "get_issue", AsyncMock(return_value={"number": 123, "state": "open"}))
-    decision = ReviewRoundDecision(
-        operation_id="accept-follow-up", expected_dispatch_generation=public_generation(case.item.id, case.item.dispatch_nonce),
-        expected_head_sha=HEAD_B, outcome="accept_with_follow_up", follow_up_issue=123, reason="Track later cleanup",
-    )
-    with pytest.raises(ValueError, match="review_round_security_finding_unresolved"):
-        await decide(db, case.item, case.scope, decision, actor=ACTOR)
-    await db.rollback()
-    await db.refresh(case.item)
-    await db.refresh(case.scope)
-    await db.refresh(case.verifier)
-    await case.record(HEAD_B, "accepted", review_kind="security", evidence_url=PR_LINK + "79")
-    assert case.item.escalation_reason == REVIEW_LIMIT
-    assert (await decide(db, case.item, case.scope, decision, actor=ACTOR))["outcome"] == "accept_with_follow_up"
 
 
 @pytest.mark.asyncio
@@ -142,7 +124,7 @@ async def test_unset_scope_keeps_existing_review_loop(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_head_changed_after_review_stop_refuses_decision(db, monkeypatch):
+async def test_head_changed_after_review_stop_requires_current_head(db, monkeypatch):
     case = await review_case(db, monkeypatch, 1)
     await case.record(HEAD_A, "changes_required")
     case.move_head(HEAD_B)
@@ -154,36 +136,11 @@ async def test_head_changed_after_review_stop_refuses_decision(db, monkeypatch):
     case.move_head(HEAD_C)
     with pytest.raises(ValueError, match="review_round_context_changed"):
         await decide(db, case.item, case.scope, request, actor=ACTOR)
-    with pytest.raises(GithubApprovalError, match=REVIEW_LIMIT):
-        await case.record(HEAD_C, "changes_required")
-
-
-@pytest.mark.asyncio
-async def test_split_decision_records_parts_with_a_retained_lease(db, monkeypatch):
-    from datetime import datetime
-    from app.models.database import GithubWorkspace, GithubWorkItem
-    from app.services.github_workspace_service import retained_review_stop
-
-    case = await review_case(db, monkeypatch, 1)
-    workspace = GithubWorkspace(scope_id=case.scope.id, path="/tmp/review-stop", leased_item_id=case.item.id,
-                                leased_at=datetime.utcnow(), lease_token="held-test-lease")
-    db.add(workspace)
-    await db.commit()
-    await case.record(HEAD_A, "changes_required")
-    case.move_head(HEAD_B)
-    await case.record(HEAD_B, "changes_required")
-    assert await db.scalar(select(GithubWorkItem.id).where(retained_review_stop())) == case.item.id
-    monkeypatch.setattr(github_client, "get_issue", AsyncMock(
-        side_effect=lambda owner, repo, number, **_: {"number": number, "state": "open"}))
-    request = ReviewRoundDecision(
-        operation_id="split-review", expected_dispatch_generation=public_generation(case.item.id, case.item.dispatch_nonce),
-        expected_head_sha=HEAD_B, outcome="split", part_issue_numbers=[123, 124], reason="Separate the two review topics",
-    )
-    assert (await decide(db, case.item, case.scope, request, actor=ACTOR))["outcome"] == "split"
-    assert case.item.attention_disposition["part_issue_numbers"] == [123, 124]
-    assert case.item.escalation_reason == REVIEW_LIMIT
-    assert await db.scalar(select(GithubWorkItem.id).where(retained_review_stop())) is None
-    assert workspace.leased_item_id == case.item.id
+    current = request.model_copy(update={"expected_head_sha": HEAD_C})
+    assert (await decide(db, case.item, case.scope, current, actor=ACTOR))["status"] == "decided"
+    event = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "review_round_decision"))
+    assert event.after_values["stop_head_sha"] == HEAD_B and event.after_values["head_sha"] == HEAD_C
+    assert await gate_note(db, case.scope, case.item, HEAD_C) is not None
 
 
 @pytest.mark.asyncio
@@ -198,16 +155,20 @@ async def test_end_review_stop_requires_current_head_and_records_terminal_outcom
         operation_id="end-review", expected_dispatch_generation=public_generation(case.item.id, case.item.dispatch_nonce),
         expected_scope_revision=0, expected_head_sha=HEAD_B, outcome="ended", reason="End the reviewed attempt",
     )
+    case.move_head(HEAD_C)
     with pytest.raises(ValueError, match="review_round_context_changed"):
-        await end_stopped_item(db, case.item, case.scope,
-                               request.model_copy(update={"expected_head_sha": HEAD_A}), actor=ACTOR)
+        await end_stopped_item(db, case.item, case.scope, request, actor=ACTOR)
+    request = request.model_copy(update={"expected_head_sha": HEAD_C})
     result = await end_stopped_item(db, case.item, case.scope, request, actor=ACTOR)
     assert result["status"] == "ended"
     assert case.item.dispatch_status == "cancelled"
     event = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "stopped_work_item_ended"))
-    assert event.after_values["head_sha"] == HEAD_B
+    assert event.after_values["head_sha"] == HEAD_C and event.after_values["stop_head_sha"] == HEAD_B
     assert event.after_values["outcome"] == "ended"
     assert (await end_stopped_item(db, case.item, case.scope, request, actor=ACTOR))["status"] == "already_ended"
+    notices = (await db.scalars(select(MailMessage).where(
+        MailMessage.payload["kind"].as_string() == "review_round_decision"))).all()
+    assert len(notices) == 1
 
 
 @pytest.mark.asyncio
@@ -222,7 +183,7 @@ async def test_stale_second_decision_does_not_extend_the_round_budget(db, monkey
         case.move_head(HEAD_B)
         await case.record(HEAD_B, "changes_required")
         decision = ReviewRoundDecision(
-            operation_id="first-split-decision",
+            operation_id="first-round-decision",
             expected_dispatch_generation=public_generation(case.item.id, case.item.dispatch_nonce),
             expected_head_sha=HEAD_B, outcome="allow_more", additional_rounds=1, reason="One more round",
         )
@@ -239,7 +200,8 @@ async def test_stale_second_decision_does_not_extend_the_round_budget(db, monkey
 
 
 @pytest.mark.asyncio
-async def test_standalone_and_submitted_revision_verdict_share_one_round(db, monkeypatch, tmp_path):
+@pytest.mark.parametrize("withdrawn_only", [False, True])
+async def test_standalone_and_submitted_revision_verdict_share_one_round(db, monkeypatch, tmp_path, withdrawn_only):
     from app.services.github_head_acceptance_service import record_head_review
     from tests.agent_teams.test_scope_amendments import _make_healthy_attempt, _make_submitted_attempt, record_changes
 
@@ -250,13 +212,17 @@ async def test_standalone_and_submitted_revision_verdict_share_one_round(db, mon
     attempt.scope.max_review_rounds = 1
     (await db.get(AgentTeamSlot, attempt.reviewer.team_slot_id)).role = "verifier"
     await db.commit()
-    await record_changes(db, attempt)
-    await record_head_review(
-        db, attempt.item, dispatch_nonce=attempt.item.dispatch_nonce, head_sha=attempt.head,
-        reviewer_member_id=attempt.reviewer.id, verdict="changes_required", summary="Same reviewed head",
-        evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-124",
-    )
+    revision_review = await record_changes(db, attempt)
+    if not withdrawn_only:
+        await record_head_review(
+            db, attempt.item, dispatch_nonce=attempt.item.dispatch_nonce, head_sha=attempt.head,
+            reviewer_member_id=attempt.reviewer.id, verdict="changes_required", summary="Same reviewed head",
+            evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-124",
+        )
     assert attempt.item.dispatch_status == "verifying"
+    if withdrawn_only:
+        revision_review.status = "withdrawn"
+        await db.commit()
     next_head = "a" * 40 if attempt.head != "a" * 40 else "b" * 40
     attempt.pull["head"]["sha"] = next_head
     await record_head_review(
@@ -264,6 +230,14 @@ async def test_standalone_and_submitted_revision_verdict_share_one_round(db, mon
         reviewer_member_id=attempt.reviewer.id, verdict="changes_required", summary="Another distinct head",
         evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-125",
     )
+    if withdrawn_only:
+        assert attempt.item.dispatch_status == "verifying"
+        attempt.pull["head"]["sha"] = "c" * 40
+        await record_head_review(
+            db, attempt.item, dispatch_nonce=attempt.item.dispatch_nonce, head_sha="c" * 40,
+            reviewer_member_id=attempt.reviewer.id, verdict="changes_required", summary="Second distinct live head",
+            evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-126",
+        )
     assert round_evidence(attempt.item)["round_count"] == 2
     assert attempt.item.escalation_reason == REVIEW_LIMIT
     assert attempt.workspace.leased_item_id == attempt.item.id

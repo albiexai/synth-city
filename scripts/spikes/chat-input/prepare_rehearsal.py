@@ -84,7 +84,7 @@ RULES = (
          f"dispatch_status NOT IN {FINISHED}"),
     Rule("github_work_items", {"issue_url": "'https://github.com/' || :repository || '/issues/' || issue_number"}
          | _empty("retry_requested_at attention_disposition design_reference dependency_hold initial_paths_readiness "
-                  "summary_comment_id summary_publish_claim_at")),
+                  "summary_comment_id summary_publish_claim_at review_round_state")),
 
     # 2. No old credential works, and no old request is open.
     Rule("user_sessions", _once("revoked_at")),
@@ -222,7 +222,7 @@ github_merge_attempt_coverage:7fe4ca1f github_merge_attempts:02ece83a github_mil
 github_owner_followups:c575493c github_owner_observation_pauses:db4c09c3 github_plan_refusals:26cac1c5
 github_rate_limit_history_coverage:7fe4ca1f github_rate_limit_history_gaps:8f2cafc1 github_rate_limit_windows:e9bc0bde
 github_repository_names:9196134a github_required_check_recipients:cce689af github_required_check_watches:ef5681b9
-github_revision_reviews:e9345029 github_team_progress:f2e382df github_work_items:76775b79
+github_revision_reviews:e9345029 github_team_progress:f2e382df github_work_items:7531f2f3
 github_work_progress_snapshots:1bcd65e8 github_workspaces:46e6b8e7
 host_monitoring_exceptions:61d43a62 host_monitoring_gaps:2b91e80c host_monitoring_holds:3545461f
 host_monitoring_levels:9193dfea host_monitoring_mail_count_watermarks:92ee1f71 host_monitoring_readings:7e2c867b
@@ -232,7 +232,7 @@ maintainer_messages:ff09a3ac mail_receipts:0052b2c8 mail_team_members:87cf42c4 m
 marketplaces:832724d7 mcp_server_cache:18e4cf3b operations_findings:9a75c335 projects:d308ad0a session_cache:24689f36
 signin_attempts:de2eb1e3 slot_change_coverage:7fe4ca1f supervisor_report_grants:bd236dad
 supervisor_run_events:55f24e65 supervisor_sessions:211a25c3 supervisor_writer_reservations:d5eaabd1
-team_directors:b7513dcf team_github_scopes:f372b702 upgrade_reference_stamps:46310c8e usage_cache:88ddc10c
+team_directors:b7513dcf team_github_scopes:2e8e38cb upgrade_reference_stamps:46310c8e usage_cache:88ddc10c
 user_sessions:902d4f31
 """.split())
 

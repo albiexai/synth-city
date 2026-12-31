@@ -142,15 +142,17 @@ async def end_stopped_item(
             return
         from app.services.github_review_round_service import REVIEW_LIMIT, _read_decision_head, _state
 
-        if item.escalation_reason != REVIEW_LIMIT or _state(item).get("stop_head") != request.expected_head_sha:
+        stop_head = _state(item).get("stop_head")
+        if item.escalation_reason != REVIEW_LIMIT or not stop_head:
             raise ValueError("review_round_context_changed")
         try:
             token = await github_approval_service.github_read_token(scope)
             await _read_decision_head(scope, item, request.expected_head_sha, token)
         except (GithubApprovalError, GithubAppAuthError, GithubClientResponseError, httpx.HTTPError):
             raise ValueError("review_round_context_changed") from None
+        return stop_head
 
-    await verify_review_end()
+    stop_head = await verify_review_end()
     identity_fields = (
         "scope_id", "dispatch_nonce", "dispatch_status", "escalation_reason", "launch_id", "owner_slot_id",
         "handoff_state", "handoff_target_slot_id", "approval_round_count", "active_scope_revision",
@@ -164,7 +166,7 @@ async def end_stopped_item(
     conditions = [GithubWorkItem.id == item_id, *(
         getattr(GithubWorkItem, field) == getattr(item, field) for field in identity_fields), *only_if]
     if request.outcome == "ended":
-        conditions.append(GithubWorkItem.review_round_state["stop_head"].as_string() == request.expected_head_sha)
+        conditions.append(GithubWorkItem.review_round_state["stop_head"].as_string() == stop_head)
     workspace = await github_workspace_service.get_leased_workspace(db, item_id)
     if unstarted and workspace is not None:
         raise ValueError("item_not_stopped")
@@ -176,21 +178,23 @@ async def end_stopped_item(
         evidence = await _delivery_evidence(scope, item, request.superseding_pr_number)
         destination = f"Superseded by PR #{request.superseding_pr_number}"
     else:
-        evidence = {"head_sha": request.expected_head_sha}
+        evidence = {"head_sha": request.expected_head_sha, "stop_head_sha": stop_head}
         destination = "Ended at the review-round limit"
     if workspace is not None and await github_workspace_service.delegated_release_blocker(scope, workspace, item):
         raise ValueError("workspace_not_clean")
 
     applied = False
+    notices = []
 
     async def settle():
-        nonlocal applied
+        nonlocal applied, notices
         await _assert_not_paused(db, item_id)
         if before_commit is not None:
             await before_commit()
         if applied:
             return
-        await verify_review_end()
+        if await verify_review_end() != stop_head:
+            raise ValueError("review_round_context_changed")
         now = datetime.utcnow()
         claim = await db.execute(update(GithubWorkItem).where(*conditions,
             ~exists().where(GithubWorkspace.leased_item_id == item_id))
@@ -225,6 +229,9 @@ async def end_stopped_item(
             operation_id=operation_id, sanitized_reason=reason,
             before_values={"dispatch_status": original_status},
             after_values={"dispatch_status": "cancelled", "outcome": request.outcome, **evidence})
+        if request.outcome == "ended":
+            from app.services.github_review_round_service import decision_notice
+            notices = await decision_notice(db, item, operation_id, destination + ".", evidence)
         await _assert_not_paused(db, item_id)
         applied = True
 
@@ -244,4 +251,7 @@ async def end_stopped_item(
             if await replayed():
                 return {"status": "already_ended", **response}
             raise ValueError("end_stopped_item_context_changed")
+    if notices:
+        from app.services.github_review_round_service import wake_review_notices
+        await wake_review_notices(db, notices)
     return {"status": "ended", "workspace_released": workspace is not None, **response}

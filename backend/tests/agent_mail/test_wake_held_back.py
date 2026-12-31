@@ -335,6 +335,7 @@ WAKES = {  # each call and the message that it names; a wake with "bypass" has n
     "services/github_approval_service.py": ["bypass", "bypass", "bypass"],
     "services/github_coordination_service.py": ["[message.id]"],
     "services/github_dispatch_service.py": ["bypass", "bypass", "[message.id]", "[message.id]"],
+    "services/github_review_round_service.py": ["[message_id]"],
     "services/github_verification_service.py": ["[wake[1]]"],
 }
 

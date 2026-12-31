@@ -1643,8 +1643,7 @@ async def report_dispatch_status(
                 403, "not_owner_slot", "only the owner slot may release its workspace")
         if report.lease_token is None:
             await refuse_release(400, "lease_token_required", "lease_token required")
-        if item.escalation_reason == "review_rounds_exhausted" and (
-                item.attention_disposition or {}).get("kind") != "split":
+        if item.escalation_reason == "review_rounds_exhausted":
             await refuse_release(409, "review_rounds_exhausted", "The review stop retains the workspace until a decision.")
         if item.dispatch_status not in _RELEASABLE_STATUSES:
             await refuse_release(
