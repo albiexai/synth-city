@@ -232,7 +232,7 @@ mail_agent_sessions:84bf99f2 mail_external_actors:4007a76e mail_messages:e09c600
 maintainer_messages:ff09a3ac mail_receipts:0052b2c8 mail_team_members:87cf42c4 mail_wake_attempts:655a71ce managed_supervisor_runs:1d38442c
 marketplaces:832724d7 mcp_server_cache:18e4cf3b operations_findings:9a75c335 projects:d308ad0a session_cache:24689f36
 signin_attempts:de2eb1e3 slot_change_coverage:7fe4ca1f supervisor_report_grants:bd236dad
-supervisor_run_events:55f24e65 supervisor_sessions:211a25c3 supervisor_writer_reservations:d5eaabd1
+supervisor_run_events:55f24e65 supervisor_sessions:220a4611 supervisor_writer_reservations:d5eaabd1
 team_directors:b7513dcf team_github_scopes:67f0b87a upgrade_reference_stamps:46310c8e usage_cache:88ddc10c
 user_sessions:902d4f31
 """.split())

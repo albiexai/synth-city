@@ -122,6 +122,47 @@ test('@active a stopped Supervisor can launch with another compatible model', as
   await expect(dialog).toHaveCount(0)
 })
 
+test.describe('as an admin', () => {
+  test.use({ person: 'admin' })
+
+  test('@active the removal of a Director offers an admin to stop their Supervisor, and the dialog fits', async ({ page }) => {
+    let serves = [5]
+    await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
+      user_id: 1, github_login: 'fixture-admin', display_name: 'Fixture Admin', role: 'admin',
+      is_bootstrap: false, credential: 'session', directed_preset_ids: [5],
+    } }))
+    await page.route('**/api/v1/users', (route) => route.fulfill({ json: [
+      { id: 1, display_name: 'Fixture Admin' }, { id: 2, display_name: 'Mina Patel' },
+    ] }))
+    await page.route('**/api/v1/agent-teams/presets/5/directors**', (route) => {
+      if (route.request().method() === 'DELETE') { serves = []; return route.fulfill({ status: 204 }) }
+      return route.fulfill({ json: { created_by_user_id: 1, directors: [1, ...(serves.length ? [2] : [])].map((id) => ({
+        user_id: id, display_name: id === 1 ? 'Fixture Admin' : 'Mina Patel', added_at: '2026-12-01T10:00:00Z', added_by_user_id: 1,
+      })) } })
+    })
+    await page.route('**/api/v1/supervisor-sessions', (route) => route.fulfill({ json: [
+      { id: 21, actor_id: 3, owner_user_id: 2, preset_id: 5, state: 'running', my_role: 'watch', serves },
+    ] }))
+    await page.route('**/api/v1/supervisor-sessions/21/stop', (route) => route.fulfill({ json: { id: 21, state: 'stopped' } }))
+
+    await page.goto('/teams/5#directors')
+    await page.getByRole('button', { name: 'Remove Mina Patel as a Director' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Remove Mina Patel as a Director?' })
+    await expect(dialog.getByText(/After the removal it serves no team, but it keeps running/)).toBeVisible()
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 844 })
+      const edge = (await dialog.boundingBox())!
+      for (const button of await dialog.getByRole('button').all()) {
+        await expect(button).toBeInViewport({ ratio: 1 })
+        const box = (await button.boundingBox())!
+        expect(box.x >= edge.x && box.x + box.width <= edge.x + edge.width, `inside the dialog at ${width}px`).toBe(true)
+      }
+    }
+    await dialog.getByRole('button', { name: 'Remove and stop the Supervisor' }).click()
+    await expect(page.getByRole('dialog', { name: 'Mina Patel is removed as a Director' }).getByText('The Supervisor is stopped.')).toBeVisible()
+  })
+})
+
 test.describe('with the instance itself', () => {
   test.use({ viewport: { width: 1280, height: 900 }, person: 'admin' })
   test.skip(process.env.E2E_NO_TMUX === '1', 'E2E_NO_TMUX=1: the instance has no tmux server')
