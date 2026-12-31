@@ -111,6 +111,8 @@ describe('Host page', () => {
       current_levels: [level(full, 'free_space', 'critical')] }), ['New work is on hold'], {}, { dated: false }],
     ['a slow answer: the time that it took counts', report([root], { readings: [stored(root, 130 / 3600), { ...memory, observed_at: ago(130 / 3600) }] }),
       ['The memory cannot be read'], {}, { delay: 30_000 }],
+    ['a slow bounded report: the latest memory sample ages on the way', withMemory(binned(20, 130 / 60)),
+      ['The memory cannot be read'], {}, { delay: 30_000 }],
     ['one hold', report([root, full], { current_holds: { restoring: false, held: [['8:2', 'free_space']] },
       current_levels: [level(full, 'free_space', 'critical')] }),
     ['New work is on hold: the disk for temporary files is almost full', '0.9 GiB free of 39 GiB', '/var/tmp',
