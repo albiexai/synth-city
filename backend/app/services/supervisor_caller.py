@@ -12,6 +12,7 @@ from starlette.requests import HTTPConnection
 
 from app.config import settings
 from app.models.database import FactoryUser, MailExternalActor, SupervisorSession
+from app.services.maintainer_caller import maintainer_header_gate
 from app.services.user_sessions import USER_SESSION_HEADER
 
 SESSION_HEADER = "X-Synth-City-Supervisor-Session"
@@ -64,11 +65,12 @@ def supervisor_route_key(request: Request) -> tuple[str, str]:
 
 
 async def supervisor_header_gate(connection: HTTPConnection) -> None:
-    """Restrict the pane credential before any route-specific authority runs."""
+    """Restrict the maintainer's token and the pane credential before any route-specific authority runs."""
     from app.api.v1.read_authority import (
         _AGENT_BRIDGE_TICKET_PATH, _EXTERNAL_ACTOR_READS, _MOUNTED_SHIM_TARGETS, SUPERVISOR_READS,
     )
 
+    maintainer_header_gate(connection)
     if SESSION_HEADER not in connection.headers:
         return
     if not isinstance(connection, Request):

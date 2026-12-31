@@ -413,6 +413,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     # factory
     ("POST", "/factory/setup-preflight"): Authority("admin"),
     ("PUT", "/factory/supervisor"): Authority("admin", reason="Bind the factory Supervisor, the admin's own delegate."),
+    ("POST", "/factory/maintainer"): Authority("admin", reason="An admin decides who the factory's maintainer is."),
+    ("POST", "/factory/maintainer/{maintainer_id}/renew"): Authority("admin", reason="Renew the maintainer's token."),
+    ("POST", "/factory/maintainer/{maintainer_id}/end"): Authority("admin", reason="End the factory's maintainer."),
     ("POST", "/factory/review-acceptances"): Authority(
         "admin", reason="The work item is supplied in the body and has no route target.",
     ),
