@@ -64,7 +64,10 @@ ALIVE = {
     "conversation_images": {"state": ("waiting", "failed")},
     "mail_messages": {"request_status": ("pending", "superseded")},
     "github_approval_requests": {"status": ("pending", "superseded")},
-    "github_attempt_scope_revisions": {"status": ("active", "cancelled")},
+    "github_attempt_scope_revisions": {
+        "status": ("active", "cancelled"), "previous_initial_ack_at": (NOW, None),
+        "initial_ack_restored": (1, None),
+    },
     "github_head_reviews": {"status": ("active", "superseded")},
     "github_revision_reviews": {"status": ("active", GONE)},  # with the watch that it belongs to
     "github_required_check_watches": {"completion_kind": (None, GONE)},

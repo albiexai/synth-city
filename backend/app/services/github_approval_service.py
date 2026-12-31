@@ -842,7 +842,9 @@ class GithubApprovalService:
         revision = GithubAttemptScopeRevision(work_item_id=item.id, dispatch_nonce=item.dispatch_nonce,
             revision=number, owner_slot_id=owner.team_slot_id, owner_member_id=owner.id,
             origin_kind="scope_amendment", amendment_base_paths=base_paths, amendment_added_paths=added,
-            previous_scope_revision=item.active_scope_revision, phase="implementation",
+            previous_scope_revision=item.active_scope_revision,
+            previous_initial_ack_at=item.ack_received_at if item.active_scope_revision == 0 else None,
+            phase="implementation",
             execution_target=payload["execution_target"], summary=payload["summary"], allowed_paths=paths,
             allowed_actions=actions, allowed_commands=commands, prohibited_actions=prohibitions,
             tool_fallbacks=fallbacks, baseline_head_sha=head, baseline_tree_sha=tree,
@@ -953,9 +955,101 @@ class GithubApprovalService:
             "origin_kind", "phase", "execution_target", "summary", "allowed_paths", "allowed_actions",
             "allowed_commands", "prohibited_actions", "tool_fallbacks", "baseline_head_sha", "baseline_tree_sha",
             "amendment_base_paths", "amendment_added_paths", "previous_scope_revision",
+            "previous_initial_ack_at", "initial_ack_restored",
             "expected_workspace_id", "expected_lease_token_hash", "max_failed_heads", "approval_request_id",
             "failed_head_count", "last_failed_head_sha",
             "status", "expires_at")]
+
+    async def first_plan_ack_restoration_conditions(self, db, item, scope, *, restoring_request_id=None):
+        """Bind the older acknowledgement to the final amendment and the live first-plan authority."""
+        try:
+            context, owner, leader, workspace = await self.healthy_scope_context(db, item, scope)
+        except GithubApprovalError:
+            return None
+        if (item.active_scope_revision != 0 or item.ack_enforcement_epoch != 1
+                or item.ack_approval_round is None or item.ack_approval_round >= item.approval_round_count
+                or item.ack_approver_member_id != leader.id or item.ack_evidence_message_id is None):
+            return None
+        candidates = (await db.execute(select(GithubApprovalRequest, GithubAttemptScopeRevision)
+            .join(GithubAttemptScopeRevision, GithubAttemptScopeRevision.id == GithubApprovalRequest.scope_revision_id)
+            .where(GithubApprovalRequest.work_item_id == item.id,
+                GithubApprovalRequest.request_kind == "continuation",
+                GithubApprovalRequest.approval_round == item.approval_round_count,
+                GithubApprovalRequest.dispatch_nonce == item.dispatch_nonce,
+                GithubApprovalRequest.owner_member_id == owner.id,
+                GithubApprovalRequest.leader_member_id == leader.id)
+            .limit(2).execution_options(populate_existing=True))).all()
+        if len(candidates) != 1:
+            return None
+        approval, revision = candidates[0]
+        terminal = {"rejected": ("rejected",), "superseded": ("superseded",), "expired": ("expired", "approved")}
+        if (revision.origin_kind != "scope_amendment" or revision.previous_scope_revision != 0
+                or revision.work_item_id != item.id or revision.dispatch_nonce != item.dispatch_nonce
+                or revision.approval_request_id != approval.id or revision.owner_slot_id != owner.team_slot_id
+                or revision.owner_member_id != owner.id or revision.acknowledged_at is not None
+                or approval.status not in terminal.get(revision.status, ())
+                or revision.expected_workspace_id != workspace.id
+                or not self.lease_token_matches(workspace.lease_token, revision.expected_lease_token_hash)
+                or revision.previous_initial_ack_at is None or revision.previous_initial_ack_at > revision.created_at):
+            return None
+        if restoring_request_id is None:
+            if revision.initial_ack_restored is not True or item.ack_received_at != revision.previous_initial_ack_at:
+                return None
+        elif approval.id != restoring_request_id or item.ack_received_at is not None:
+            return None
+        initial = await db.scalar(select(GithubApprovalRequest).where(
+            GithubApprovalRequest.work_item_id == item.id, GithubApprovalRequest.dispatch_nonce == item.dispatch_nonce,
+            GithubApprovalRequest.request_kind == "initial_plan",
+        ).order_by(GithubApprovalRequest.approval_round.desc(), GithubApprovalRequest.id.desc()).limit(1)
+            .execution_options(populate_existing=True))
+        if (initial is None or initial.status != "approved" or initial.approval_round != item.ack_approval_round
+                or initial.owner_member_id != owner.id or initial.leader_member_id != leader.id
+                or initial.request_message_id is None or initial.decision_message_id != item.ack_evidence_message_id
+                or initial.decided_at is None or revision.previous_initial_ack_at < initial.decided_at):
+            return None
+        root = await db.get(MailMessage, initial.request_message_id, populate_existing=True)
+        answer = await db.get(MailMessage, initial.decision_message_id, populate_existing=True)
+        if (root is None or not self.matches_linked_request_message(
+                initial, root, delivery_key=f"github-approval:{initial.id}:request")
+                or answer is None or answer.kind != "answer" or answer.decision != "approved"
+                or answer.sender_member_id != leader.id or answer.approval_round != initial.approval_round
+                or answer.thread_root_id != root.id or answer.delivery_key != f"github-approval:{initial.id}:decision"
+                or not isinstance(answer.payload, dict) or answer.payload.get("approval_request_id") != initial.id):
+            return None
+        return [
+            *self.healthy_scope_conditions(context),
+            exists(select(GithubAttemptScopeRevision.id).where(
+                *self.amendment_revision_conditions(revision), GithubAttemptScopeRevision.acknowledged_at.is_(None))),
+            exists(select(GithubApprovalRequest.id).where(
+                GithubApprovalRequest.id == approval.id, GithubApprovalRequest.status == approval.status,
+                GithubApprovalRequest.scope_revision_id == revision.id)),
+            exists(select(GithubApprovalRequest.id).where(
+                GithubApprovalRequest.id == initial.id, GithubApprovalRequest.status == "approved",
+                GithubApprovalRequest.owner_member_id == owner.id, GithubApprovalRequest.leader_member_id == leader.id,
+                GithubApprovalRequest.decision_message_id == answer.id,
+                GithubApprovalRequest.request_fingerprint == initial.request_fingerprint)),
+        ]
+
+    async def restored_first_plan_ack_matches(self, db, item, scope) -> bool:
+        conditions = await self.first_plan_ack_restoration_conditions(db, item, scope)
+        return bool(conditions and await db.scalar(select(GithubWorkItem.id).where(*conditions)))
+
+    async def _restore_first_plan_ack(self, db, request, revision) -> bool:
+        """Record the restoration and terminal amendment outcome in the caller's transaction."""
+        if revision.origin_kind != "scope_amendment" or revision.previous_scope_revision != 0:
+            return False
+        await db.flush()
+        item = await db.get(GithubWorkItem, request.work_item_id, populate_existing=True)
+        scope = await db.get(TeamGithubScope, item.scope_id) if item else None
+        conditions = (await self.first_plan_ack_restoration_conditions(db, item, scope, restoring_request_id=request.id)
+                      if scope is not None else None)
+        restored = False
+        if conditions:
+            result = await db.execute(update(GithubWorkItem).where(*conditions)
+                .values(ack_received_at=revision.previous_initial_ack_at).execution_options(synchronize_session=False))
+            restored = result.rowcount == 1
+        revision.initial_ack_restored = restored
+        return restored
 
     async def decide_scope_amendment(self, db, item, request, revision, *, leader_id, decision, reason, actor):
         self.verify_amendment_binding(request, revision)
@@ -1009,6 +1103,8 @@ class GithubApprovalService:
         await decision_waits.record_wait_ended(
             db, [request.id], outcome=decision, answered_by_member_id=leader_id, ended_at=now,
             source="github_approval_service.decide_scope_amendment")
+        if decision == "rejected" and await self._restore_first_plan_ack(db, request, revision):
+            context["ack_received_at"] = revision.previous_initial_ack_at
         await self.claim_healthy_scope_context(db, context)
         if revision.expires_at is not None and revision.expires_at <= datetime.utcnow():
             await db.rollback()
@@ -1513,6 +1609,13 @@ class GithubApprovalService:
             "work_item_id": request.work_item_id,
         }
 
+    @staticmethod
+    def continuation_decision_body(request, revision) -> str:
+        if request.status == "rejected" and revision.initial_ack_restored is not None:
+            outcome = "Your first plan is valid again." if revision.initial_ack_restored else "A new amendment is necessary."
+            return f"{request.reason}\n\n{outcome}"
+        return request.reason
+
     @classmethod
     def matches_linked_continuation_decision_message(
         cls,
@@ -1528,7 +1631,7 @@ class GithubApprovalService:
             and message.sender_member_id == request.leader_member_id
             and message.delivery_key == delivery_key
             and message.decision == request.status
-            and message.body_markdown == request.reason
+            and message.body_markdown == cls.continuation_decision_body(request, revision)
             and message.payload == cls.continuation_decision_payload(request, revision)
         )
 
@@ -1751,6 +1854,7 @@ class GithubApprovalService:
                 ).scalar_one_or_none()
             if root is not None:
                 root.request_status = "superseded"
+            await self._restore_first_plan_ack(db, request, revision)
             await db.commit()
             return "expired_pending"
         if (
@@ -1759,6 +1863,7 @@ class GithubApprovalService:
             and revision.acknowledged_at is None
         ):
             revision.status = "expired"
+            await self._restore_first_plan_ack(db, request, revision)
             await db.commit()
             return "expired_approved"
         return None
@@ -1811,7 +1916,7 @@ class GithubApprovalService:
                 kind="answer",
                 sender_member_id=request.leader_member_id,
                 thread_root_id=request.request_message_id,
-                body_markdown=request.reason,
+                body_markdown=self.continuation_decision_body(request, revision),
                 payload=self.continuation_decision_payload(request, revision),
                 decision=request.status,
             ),
@@ -3978,6 +4083,8 @@ class GithubApprovalService:
                 operation_id=operation_id,
                 correlation_id=operation_id,
             )
+        if revision is not None:
+            await self._restore_first_plan_ack(db, request, revision)
         await db.commit()
         await db.refresh(request)
         return request, True

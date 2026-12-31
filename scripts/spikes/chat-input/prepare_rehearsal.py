@@ -110,6 +110,7 @@ RULES = (
     Rule("github_attempt_scope_revisions",
          {"status": "'cancelled'", "cancelled_at": ":now", "cancellation_reason": "'rehearsal'"},
          f"status NOT IN {ENDED_REVISIONS}"),
+    Rule("github_attempt_scope_revisions", _empty("previous_initial_ack_at initial_ack_restored")),
     Rule("github_head_reviews", {"status": "'superseded'", "ended_at": ":now"}, "status = 'active'"),
     Rule("github_revision_reviews", {"status": "'superseded'", "ended_at": ":now"}, "status = 'active'"),
     Rule("github_required_check_watches", None, "completion_kind IS NULL"),
@@ -212,7 +213,7 @@ conversation_confirmations:60a80505 conversation_images:314bbe1f conversation_li
 conversation_messages:813620b2 conversation_parts:f682a7c9
 dependency_display_decisions:8673ad0f factory_audit_events:453e120d factory_context_keys:98964c0f
 factory_instance:f6a87c4e factory_maintainers:ad60bde4 factory_result_cursors:fcd35727 factory_supervisor_binding:092f6f7b factory_users:e044a5b8
-github_accepted_source_imports:7f8b5aa9 github_approval_requests:73926a74 github_attempt_scope_revisions:b9925e82
+github_accepted_source_imports:7f8b5aa9 github_approval_requests:73926a74 github_attempt_scope_revisions:218729db
 github_backlog_coordination:ec202514 github_check_run_history:d6f590db github_check_run_history_coverage:7fe4ca1f
 github_commit_status_history:762572a3 github_delivery_policy_events:cce1c8d9 github_head_reviews:1d8fb3f5
 github_issue_closures:459b522a github_issue_links:fa99080f github_maintenance_events:24c656fa
