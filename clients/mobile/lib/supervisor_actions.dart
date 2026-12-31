@@ -91,10 +91,14 @@ class _SupervisorActionsState extends State<SupervisorActions> {
 
   Future<void> _restart() async {
     final session = widget.session;
-    final resume = await _ask('Restart your Supervisor?', {
-      if (session.canResume) 'Resume the last conversation': true,
-      'Start fresh': false,
-    });
+    final stopped = session.state == SupervisorState.stopped;
+    final resume = await _ask(
+      stopped ? 'Start your Supervisor again?' : 'Restart your Supervisor?',
+      {
+        if (session.canResume) 'Resume the last conversation': true,
+        'Start fresh': false,
+      },
+    );
     if (resume == null) return;
     await _run(
       session,
@@ -103,7 +107,7 @@ class _SupervisorActionsState extends State<SupervisorActions> {
         session,
         resume: resume,
       ),
-      'Your Supervisor restarted.',
+      stopped ? 'Your Supervisor started again.' : 'Your Supervisor restarted.',
     );
   }
 
@@ -206,7 +210,11 @@ class _SupervisorActionsState extends State<SupervisorActions> {
           TextButton.icon(
             onPressed: enabled ? _restart : null,
             icon: const Icon(Icons.restart_alt),
-            label: const Text('Restart Supervisor'),
+            label: Text(
+              widget.session.state == SupervisorState.stopped
+                  ? 'Start again'
+                  : 'Restart Supervisor',
+            ),
           ),
         if (_busy) const Text('Asking the controller…'),
         if (_message case final message?)
