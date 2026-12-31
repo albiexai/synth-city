@@ -122,6 +122,7 @@ async def test_lifespan_starts_revocation_sweep_only_on_normal_controller(monkey
     monkeypatch.setattr(main, "stop_live_snapshot_reads", AsyncMock())
     monkeypatch.setattr(main, "installation_runner_lifespan", local_component)
     monkeypatch.setattr(main, "campaign_finish_poller", local_component)
+    monkeypatch.setattr(main, "host_levels", SimpleNamespace(running=local_component))  # reads no real disk
     monkeypatch.setattr(main, "revocation_sweep", local_component if skip_sweep else observe_sweep)
     monkeypatch.setattr(main.agent_bridge_attachment_service, "cleanup_expired", AsyncMock())
     monkeypatch.setattr(main, "github_dispatch_scheduler", SimpleNamespace(start=AsyncMock(), shutdown=AsyncMock()))

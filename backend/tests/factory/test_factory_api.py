@@ -447,6 +447,20 @@ async def test_work_projects_scope_workspace_wait_in_list_and_detail(
 
 
 @pytest.mark.invariant
+async def test_work_says_that_another_factory_has_a_ready_label_on_the_issue(factory_client, factory_store):
+    item_id = factory_store.ids.by_status["pending"]
+    async with factory_store.maker() as db:
+        (await db.get(GithubWorkItem, item_id)).pending_reason = "other_factory_label"
+        await db.commit()
+
+    detail = await get_ok(factory_client, f"work-items/{item_id}")
+
+    assert detail["work_item"]["waiting"] == {
+        "actor": "human", "reason_code": "other_factory_label", "name": None,
+        "summary": "This issue also has the ready label of another factory. Remove one of the two."}
+
+
+@pytest.mark.invariant
 async def test_work_detail_only_projects_current_first_plan_comparison(factory_client, factory_store, expire_shared_reads):
     item_id = factory_store.ids.by_status["verifying"]
     head, base = "a" * 40, "b" * 40

@@ -28,6 +28,7 @@ from app.services.github_rate_limit_history import GithubRateLimitHistory
 from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.host_response_times import TimeRequests, response_times
 from app.services.installation.runner import installation_runner_lifespan
+from app.services.host_levels import host_levels
 from app.services.host_reader import host_reader
 from app.services.host_time_away import time_away
 from app.services.memory_diagnostics import memory_diagnostics
@@ -110,6 +111,8 @@ async def lifespan(app: FastAPI):
             await cleanup.enter_async_context(conversation_lifespan(AsyncSessionLocal, {"slack": slack} if slack else {}))
             if slack:
                 await cleanup.enter_async_context(slack.running(AsyncSessionLocal))
+            # The host is read once before the scheduler can start new work.
+            await cleanup.enter_async_context(host_levels.running(host_reader))
             try:
                 await github_dispatch_scheduler.start()
             except Exception:
@@ -122,7 +125,6 @@ async def lifespan(app: FastAPI):
             await cleanup.enter_async_context(response_times.running())
             # Not in a test instance: it stores its readings offline, from its seed (#2848).
             await cleanup.enter_async_context(campaign_reading_job.poller())
-            await cleanup.enter_async_context(host_reader.running())
         await cleanup.enter_async_context(campaign_finish_poller())
         yield
 

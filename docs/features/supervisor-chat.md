@@ -22,6 +22,8 @@ A delivered message cannot be taken back. Editing or deleting a message that sti
 
 **After an interruption, an old message is not carried out.** When the connection to Slack is lost for a moment, or the controller stops, you could have changed your message without a sign to the factory. So a message that still waits, or that Slack sends again later, is not delivered. You get a notice when Slack is connected again.
 
+**You learn which messages never arrived.** After a longer interruption, Slack no longer sends them. About 10 minutes after the new connection, the factory looks for your messages that it does not have. One notice in each chat says how many there are and from when. The factory does not deliver them.
+
 ## The size of the terminal
 
 While you type in the web app, the terminal takes the size of your browser window: from 80 columns and 24 rows to 200 columns and 60 rows. It keeps that size when you stop. The Android app and the terminal client show the same size and do not change it.
@@ -151,7 +153,9 @@ A link connects one chat to one Supervisor. It does not expire, and **signing ou
 - When the team's repository is inside a hidden folder (a name that starts with a dot), the Supervisor can send images, but no PDF or text files. Keep the repository in a folder that is not hidden.
 - A yes is refused after a lost connection or a restart of the controller since the request. A yes that the Supervisor has not claimed before a restart ends too. Answer the next request.
 - A message that you send in the first 10 seconds after a connection to Slack begins is not delivered, because the clocks of Slack and the factory can differ. You get the notice that the factory was not connected.
-- Slack can lose an event without a sign. If you get no answer and no notice, look at the terminal before you send the message again. This can also happen to a message that you sent while the factory was off for a longer time.
+- Slack can lose an event without a sign. If you get no answer and no notice, look at the terminal before you send the message again.
+- The search for messages that never arrived runs only after a new connection. It does not look more than 24 hours back, in a thread that began before that time, or past 500 messages and 20 threads of a chat. A chat that Slack refuses is not searched. After a restore of the database, the notice can also count messages that did arrive.
+- With **Delayed Events** on in your Slack app, Slack can send a message hours later. The factory does not deliver it.
 - A forwarded message that Slack does not mark looks typed.
 - If you remove a chat in the last moment of a delivery, that message still arrives.
 - A prompt that appears right after the last screen check could receive the text.

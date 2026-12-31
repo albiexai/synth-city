@@ -1159,9 +1159,13 @@ class GithubApprovalService:
                 await self._restore_earlier_ack(db, request, revision)
             await db.commit()
 
-    async def restored_ack_matches(self, db, item, scope) -> bool:
-        conditions, _reason = await self.earlier_ack_conditions(db, item, scope)
-        return bool(conditions and await db.scalar(select(GithubWorkItem.id).where(*conditions)))
+    async def restored_ack_failure(self, db, item, scope) -> str | None:
+        conditions, reason = await self.earlier_ack_conditions(db, item, scope)
+        if not conditions:
+            return reason or "the earlier approval could not be verified"
+        if not await db.scalar(select(GithubWorkItem.id).where(*conditions)):
+            return "the earlier approval proof changed during verification"
+        return None
 
     async def _restore_earlier_ack(self, db, request, revision) -> bool:
         """Record the restoration and terminal amendment outcome in the caller's transaction."""
@@ -1179,6 +1183,9 @@ class GithubApprovalService:
             if item.pr_number is not None:  # the poll wrote that the amendment stops the item; that is over
                 note = (f"Scope amendment revision {revision.revision} ended without an acknowledgement. The earlier "
                         f"approval is valid again. PR #{item.pr_number} is read at the next poll.")
+            elif (item.status_note or "").startswith("Work is stopped: scope amendment revision "):
+                note = (f"Scope amendment revision {revision.revision} ended without an acknowledgement. "
+                        "The earlier approval is valid again.")
             result = await db.execute(update(GithubWorkItem).where(*conditions).values(
                 ack_received_at=revision.previous_initial_ack_at, status_note=note, updated_at=datetime.utcnow(),
             ).execution_options(synchronize_session=False))
@@ -2257,10 +2264,15 @@ class GithubApprovalService:
         leader_nudge_cooldown: timedelta,
         owner_ack_nudge_cooldown: timedelta,
     ) -> str:
+        from app.services.host_time_away import time_away
+
         await db.refresh(item)
         await db.refresh(request)
         await db.refresh(revision)
+        preset_id = await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == item.scope_id))
         if request.status == "pending":
+            if preset_id is not None and time_away.timers_wait(preset_id):
+                return "wait_after_outage"
             expired = await self.expire_continuation_if_needed(
                 db,
                 request,
@@ -2304,6 +2316,9 @@ class GithubApprovalService:
             raise
         if request.status == "rejected":
             return "rejection_delivered"
+        # The decision Mail above can have waited through a gap of its own.
+        if preset_id is not None and time_away.timers_wait(preset_id):
+            return "wait_after_outage"
         expired = await self.expire_continuation_if_needed(
             db,
             request,

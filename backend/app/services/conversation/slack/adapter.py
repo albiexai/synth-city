@@ -19,6 +19,7 @@ from app.services.conversation import channels
 from app.services.conversation.channels import NotShown, Prepared, Refused, Retry, Sent, Unclear
 from app.services.conversation.file_types import FileKind
 from app.services.conversation.limits import CLOCK_AHEAD_ACCEPTED
+from app.services.conversation.missed import MissedSearch
 from app.services.conversation.slack import events
 from app.services.conversation.slack.client import (
     _NOT_ACCEPTED, _UNCLEAR, TOKEN_REFUSED, SlackClient, SlackError, SlackIdentity,
@@ -120,6 +121,15 @@ class SlackChannel:
             return NotShown("account_not_proved", again=self.socket.account_key in (None, link.account_key))
         return await self._client.react(link.chat_key, external_message_id, on=on)
 
+    async def history(self, link: ConversationLink, **window) -> tuple[list, str] | Retry | Refused:
+        """One page of the chat's messages without their content, or why it cannot be read now."""
+        if obstacle := await self._obstacle(link):
+            return obstacle
+        try:
+            return await self._client.history(link.chat_key, **window)
+        except SlackError as error:
+            return Retry(error.after_seconds) if error.code in _NOT_ACCEPTED | _UNCLEAR else Refused(error.code)
+
     async def load(
         self, link: ConversationLink, file_id: str, write: Callable[[AsyncIterable[bytes], FileKind], Awaitable[None]],
     ) -> Retry | Refused | None:
@@ -149,9 +159,11 @@ class SlackChannel:
     @asynccontextmanager
     async def running(self, sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[None]:
         """Receive events. Start it after ``recover``, and stop it before the worker and the sender."""
-        task = asyncio.create_task(self._run(sessions))
+        tasks = {asyncio.create_task(self._run(sessions)),
+                 asyncio.create_task(MissedSearch(sessions, self, clock=self._clock).run())}
         try:
             yield
         finally:
-            task.cancel()
-            await asyncio.wait({task}, timeout=_STOP_LIMIT)
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait(tasks, timeout=_STOP_LIMIT)

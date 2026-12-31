@@ -12,6 +12,8 @@ describe("waitingSentence", () => {
     expect(waitingSentence(waiting("unknown", "B4"))).not.toMatch(/unknown/i);
     // The dependency is known: its text says what the item waits for.
     expect(waitingSentence({ ...waiting("unknown"), reason_code: "dependency_hold" })).toBe("The summary.");
+    // The reason is a whole sentence with what to do.
+    expect(waitingSentence({ ...waiting("human"), reason_code: "other_factory_label" })).toBe("The summary.");
   });
 
   it.each([

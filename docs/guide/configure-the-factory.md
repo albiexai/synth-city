@@ -271,6 +271,7 @@ A repository scope is one team's watch on one GitHub repository. Add it on the [
 | `repo_path` | Required<br>Example: `/home/agentuser/work/main-clone` | An existing main clone (the primary checkout). The dispatch workspaces are created beside it. |
 | `base_ref` | Default: `origin/HEAD`<br>Example: `origin/release/v1.0` | What each item branches from, and where its PR goes. |
 | `dispatch_label` | Default: `albiex-synth-city-ready`<br>Example: `my-project-ready` | The ready label. |
+| `other_ready_labels` | Default: none<br>Example: `["other-project-ready"]` | Ready labels of other factories, up to five, never the own one. An issue that also has one of them waits until a person removes one of the two labels. Set it by API in both factories. |
 | `design_label` | Default: `albiex-synth-city-design`<br>Example: `my-project-design` | The design label. |
 | `review_hold_label` | Default: none<br>Example: `my-project-review-hold` | Blocks automatic merge while it is on the PR or the issue. |
 | `merge_policy` | Default: `human`<br>Example: `auto` | `human`: PRs wait for a person. `auto`: the backend merges when the required checks are green, a verifier accepted the exact head and no hold label is on. |
