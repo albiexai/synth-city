@@ -5,6 +5,7 @@ The hub is the real one. Its terminal is a fake pane that shows the captured scr
 import asyncio
 from datetime import datetime, timedelta
 import logging
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -17,8 +18,10 @@ from app.models.database import (
 from app.services.conversation import prompt_watch, signals, worker
 from app.services.conversation.outbound import enqueue
 from app.services.supervisor_sessions import pane_hub
+from app.services.supervisor_sessions.chat_screen import read_chat_screen
 from tests.conversation.test_worker import Barrier, desk as desk, running
 from tests.supervisor_sessions.test_chat_delivery import PERMISSION, layout as layout
+from tests.supervisor_sessions.test_chat_screen import above_line
 from tests.supervisor_sessions.test_pane_tmux import FakePane
 
 pytestmark = pytest.mark.asyncio
@@ -110,6 +113,21 @@ async def test_one_notice_after_thirty_seconds(owner, provider, prompt):
         notice = await db.scalar(select(ConversationMessage).where(ConversationMessage.kind == "notice"))
         assert (notice.body, notice.link_id, notice.speaker, notice.state) == (NOTICE, 1, "factory", "queued")
         assert await db.scalar(select(func.count()).where(ConversationPart.message_id == notice.id)) == 1
+
+
+@pytest.mark.parametrize(("provider", "sentence"), [
+    ("claude-code", "● Do you want to proceed?"), ("codex-cli", "• Would you like to run the following command?")])
+@pytest.mark.parametrize("name", [IDLE, "working-120x40"])
+@pytest.mark.parametrize("quoted", [False, True])
+async def test_list_in_the_own_text_of_the_supervisor_is_no_prompt(owner, provider, sentence, name, quoted):
+    """Also not below the sentence of a real prompt. The delivery takes it for one, which only makes it wait."""
+    owner.terminal.provider = provider
+    await owner.desk.change(SupervisorSession, provider=provider)
+    owner.terminal.screen = above_line(
+        provider, name, [sentence if quoted else sentence[:2] + "Merge now?", "  1. Yes, merge now", "  2. No", ""])
+    assert read_chat_screen(provider, owner.terminal.screen).kind == "prompt"
+    await owner.looks(60)
+    assert await owner.notices() == []
 
 
 @pytest.mark.parametrize("kind", ["progress", "final", "confirmation_request"])
@@ -205,38 +223,27 @@ async def test_thirty_seconds_start_again(owner, gap):
                          ids=["copy-mode", "narrow", "unknown", "ended"])
 async def test_screen_that_proves_nothing(owner, change):
     """It gives no notice, starts the 30 seconds again, and does not make the open question a new one."""
-    pane = owner.terminal.pane
-
-    def hide():
-        for name, value in change.items():
-            setattr(owner.terminal, name, value)
-
-    def back():
-        owner.terminal.pane, owner.terminal.width = pane, "120"
-
+    terminal, usual = vars(owner.terminal), {"pane": owner.terminal.pane, "width": "120"}
     await owner.looks(27, show=PERMISSION)
-    hide()
+    terminal.update(change)
     await owner.looks(60)
     assert await owner.notices() == []
-    back()
+    terminal.update(usual)
     await owner.looks(30, show=PERMISSION)
     assert await owner.notices() == []
     await owner.watch.look()
     assert await owner.notices() == [1]
-    hide()
+    terminal.update(change)
     await owner.looks(30)
-    back()
+    terminal.update(usual)
     await owner.looks(900, show=PERMISSION)
     assert await owner.notices() == [1]
 
 
 async def test_terminal_that_cannot_be_opened_is_not_logged(owner, monkeypatch, caplog):
-    def gone(_):
-        raise pane_hub.PaneGone("gone")
-
     await owner.looks(30, show=PERMISSION)
     with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
-        patch.setattr(owner.watch, "_hub", gone)
+        patch.setattr(owner.watch, "_hub", Mock(side_effect=pane_hub.PaneGone("gone")))
         await owner.looks(9)
     assert caplog.records == [] and await owner.notices() == []
 
@@ -292,12 +299,9 @@ async def test_a_look_only_reads_and_holds_no_connection(owner):
 
 
 async def test_a_failure_is_logged_without_text_and_tried_again(owner, monkeypatch, caplog):
-    async def fails(*_, **__):
-        raise RuntimeError("a secret text")
-
     await owner.looks(30, show=PERMISSION)
     with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
-        patch.setattr(prompt_watch, "enqueue", fails)
+        patch.setattr(prompt_watch, "enqueue", AsyncMock(side_effect=RuntimeError("a secret text")))
         await owner.watch.look()
     assert "RuntimeError" in caplog.text and "secret" not in caplog.text
     await owner.looks(36)

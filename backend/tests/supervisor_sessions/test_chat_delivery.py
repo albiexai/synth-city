@@ -212,7 +212,9 @@ async def test_each_prompt_kind_gets_nothing(chat, provider, name):
 @pytest.mark.parametrize(("provider", "name", "is_open"), [
     *((*prompt, None if "recap_notice" in prompt[1] else True) for prompt in PROMPTS),
     *((provider, name, is_open) for provider in ("claude-code", "codex-cli") for name, is_open in (
-        ("idle-120x40", False), ("working-120x40", False), ("unsent_text-120x40", False), ("exited-120x40", None)))])
+        ("idle-120x40", False), ("working-120x40", False), ("unsent_text-120x40", False), ("exited-120x40", None))),
+    # A real prompt above text that waits in the line, and a menu without a known sentence.
+    ("claude-code", "tool_permission-one_line-header-pasted", True), ("claude-code", "idle-slash-plain-after", None)])
 async def test_look_for_prompt_only_reads(chat, provider, name, is_open):
     """Codex works on below its recap banner, so that one is no question to the owner (#3566)."""
     chat.terminal.show(name)
