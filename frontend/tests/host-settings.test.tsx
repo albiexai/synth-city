@@ -15,7 +15,7 @@ const limits = {
 }
 const policy = { ...limits, free_warning_gib: 30, hold_memory: false, default_limits: limits,
   added_folders: ['/data/builds'], automatic_folders: [{ role: 'data', path: '/factory/data' }],
-  policy_revision: '"first"', stored_policy_in_use: true, repair_guidance: null }
+  policy_revision: '"first"', stored_policy_in_use: true, repair_guidance: null, sign_of_life_configured: false }
 const endpoint = 'health/host/settings'
 const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 const field = (name: string) => screen.getByRole('spinbutton', { name })
@@ -54,7 +54,7 @@ describe('Host limits', () => {
     await screen.findByText('/factory/data')
     expect(field('Free space warning (GiB)')).toHaveValue(30)
     expect(screen.queryByRole('checkbox', { name: 'Windows drive: hold new work at critical' })).toBeNull()
-    expect(screen.queryByText(/Sign of life/)).toBeNull()
+    expect(screen.getByText('Sign of life')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Use the default limits' }))
     expect(field('Free space warning (GiB)')).toHaveValue(20)
     expect(screen.getByRole('checkbox', { name: 'Free memory: hold new work at critical' })).toBeChecked()
@@ -104,4 +104,45 @@ describe('Host limits', () => {
     await waitFor(() => expect(field('Free memory critical (MiB)')).toHaveValue(5000))
     expect(field('Free space warning (GiB)')).toHaveValue(30)
   })
+})
+
+it('saves a write-only sign-of-life address, tests the saved setting and clears it', async () => {
+  const writes: unknown[] = []
+  const synthetic = 'https://monitor.example/synthetic-token'
+  let configured = false
+  fixtureFetch((path, _query, options) => {
+    if (path === 'health/host/sign-of-life/test') return jsonResponse({ ok: true })
+    expect(path).toBe(endpoint)
+    if (options?.method === 'PATCH') {
+      const patch = JSON.parse(String(options.body))
+      writes.push(patch)
+      configured = Boolean(patch.sign_of_life_url)
+    }
+    return jsonResponse({ ...policy, sign_of_life_configured: configured })
+  })
+  renderRoute(<HostSettingsPage />, '/host/settings', '/host/settings')
+  const address = await screen.findByLabelText('Secret HTTPS address')
+  expect(address).toHaveAttribute('type', 'password')
+  fireEvent.change(address, { target: { value: synthetic } })
+  expect(screen.getByRole('button', { name: 'Test saved address' })).toBeDisabled()
+  save()
+  await screen.findByText('Settings saved.')
+  expect(writes).toEqual([{ sign_of_life_url: synthetic }])
+  expect(address).toHaveValue('')
+  fireEvent.click(screen.getByRole('button', { name: 'Test saved address' }))
+  expect(await screen.findByText('Test succeeded.')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Clear saved address' }))
+  save()
+  await waitFor(() => expect(writes).toEqual([{ sign_of_life_url: synthetic }, { sign_of_life_url: null }]))
+})
+
+it('uses a fixed error if a secret address save is refused', async () => {
+  const synthetic = 'https://monitor.example/synthetic-token'
+  fixtureFetch((_path, _query, options) => options?.method === 'PATCH'
+    ? jsonResponse({ detail: synthetic }, 422) : jsonResponse(policy))
+  renderRoute(<HostSettingsPage />, '/host/settings', '/host/settings')
+  fireEvent.change(await screen.findByLabelText('Secret HTTPS address'), { target: { value: synthetic } })
+  save()
+  expect(await screen.findByRole('alert')).toHaveTextContent('Host settings could not be saved.')
+  expect(screen.getByRole('alert')).not.toHaveTextContent(synthetic)
 })

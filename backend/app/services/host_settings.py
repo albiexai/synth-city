@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import HostPolicy, Settings, settings
 from app.models.database import HostPolicyOverride
 from app.services import factory_audit_service as audit
+from app.services.host_sign_of_life import parse_url
 from app.services.instance_identity import read_factory_instance_id
 
 _overrides: dict = {}
@@ -29,8 +30,22 @@ class PolicyChanged(ValueError):
     pass
 
 
+def _policy_values(overrides: dict) -> dict:
+    return {key: value for key, value in overrides.items() if key != "sign_of_life_url"}
+
+
+def sign_of_life_url() -> str | None:
+    return _overrides.get("sign_of_life_url")
+
+
+def _validated_policy(values: dict) -> HostPolicy:
+    if values.get("sign_of_life_url") is not None:
+        parse_url(values["sign_of_life_url"])
+    return HostPolicy.model_validate(settings.host_monitoring.model_dump() | _policy_values(values))
+
+
 def _effective(config: Settings, overrides: dict) -> HostPolicy:
-    policy = config.host_monitoring.model_copy(update=overrides)
+    policy = config.host_monitoring.model_copy(update=_policy_values(overrides))
     if policy.memory_min_mb is None:
         policy = policy.model_copy(update={"memory_min_mb": config.github_min_available_memory_mb})
     return policy
@@ -49,6 +64,7 @@ def _revision(policy: HostPolicy, overrides: dict | None) -> str:
 def describe() -> dict:
     policy = current()
     return policy.model_dump() | {
+        "sign_of_life_configured": sign_of_life_url() is not None,
         "default_limits": _effective(settings, {}).model_dump(exclude={"added_folders"}),
         "policy_revision": _revision(policy, _overrides if _stored_policy_in_use else None),
         "stored_policy_in_use": _stored_policy_in_use,
@@ -61,7 +77,7 @@ def _valid_overrides(values: object) -> dict | None:
     if not isinstance(values, dict):
         return None
     try:
-        HostPolicy.model_validate(settings.host_monitoring.model_dump() | values)
+        _validated_policy(values)
     except ValueError:
         return None
     return values.copy()
@@ -120,18 +136,21 @@ async def change(db: AsyncSession, patch: dict, *, expected_revision: str | None
         before = before or {}
         values = before | patch
         try:
-            policy = HostPolicy.model_validate(settings.host_monitoring.model_dump() | values)
+            policy = _validated_policy(values)
             if "memory_min_mb" in patch and patch["memory_min_mb"] is None:
                 raise ValueError("memory limit is required")
-        except ValueError as error:
+        except ValueError:
             message = "cannot be read" if "added_folders" in patch else "invalid host settings"
-            raise InvalidPolicy(message) from error
+            raise InvalidPolicy(message) from None
         if "added_folders" in patch:
             await _check_folders(policy.added_folders)
-        old = settings.host_monitoring.model_copy(update=before)
+        old = settings.host_monitoring.model_copy(update=_policy_values(before))
         changes = [("stored_policy_in_use", False, True)] if repairing else []
         for name in patch:
             if name in before and before[name] == values[name]:
+                continue
+            if name == "sign_of_life_url":
+                changes.append((name, before.get(name) is not None, values.get(name) is not None))
                 continue
             previous, updated = getattr(old, name), getattr(policy, name)
             if name == "memory_min_mb" and previous is None:

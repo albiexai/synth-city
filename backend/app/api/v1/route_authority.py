@@ -79,6 +79,7 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("POST", "/auth/local/complete"): Authority("open", reason="Redeem a one-time code, only on a local request."),
 
     ("PATCH", "/health/host/settings"): Authority("admin", reason="Change the factory host monitoring policy."),
+    ("POST", "/health/host/sign-of-life/test"): Authority("admin", reason="Test the configured sign of life address."),
 
     # users
     ("POST", "/users"): Authority("admin", reason="Factory user management."),
