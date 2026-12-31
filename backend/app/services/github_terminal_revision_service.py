@@ -258,7 +258,7 @@ async def _review_context(db, item, *, revision_number, dispatch_nonce, head_sha
         raise GithubApprovalError('current_independent_reviewer_required', status_code=403)
     context['reviewer_binding'] = (reviewer.id, reviewer.team_slot_id)
     context['review_watch'] = _values(watch)
-    await _read_review_head(scope, context, head_sha)
+    context['review_pull'] = await _read_review_head(scope, context, head_sha)
     await _claim_review_context(db, context)
     return context, revision, watch, leader
 
@@ -274,6 +274,7 @@ async def _read_review_head(scope, context, head_sha):
             or (head.get('repo') or {}).get('full_name') != f"{scope.repo_owner}/{scope.repo_name}"
             or not approval.base_ref_matches(base.get('ref'), context['dispatch_base_ref'])):
         raise GithubApprovalError('revision_review_head_changed')
+    return pull
 
 
 def _review_approval_exists(context):
@@ -355,6 +356,8 @@ async def record_revision_review(db, item, *, revision_number, dispatch_nonce, h
     from app.services.github_review_causes import (
         attach_review_corrections, snapshot_review_causes, validate_review_cause_request,
     )
+    from app.services.github_review_round_service import record_review, wake_review_notices
+
     if verdict not in {'changes_required', 'accepted'} or not summary.strip():
         raise GithubApprovalError('structured_review_required', status_code=400)
     validate_review_cause_request(verdict, cause, corrections)
@@ -396,7 +399,15 @@ async def record_revision_review(db, item, *, revision_number, dispatch_nonce, h
     await db.flush()
     await _review_audit(db, item, revision, fact, 'recorded', actor, reviewer_member_id)
     await _claim_review_context(db, context)
+    try:
+        notices = await record_review(db, item, scope, fact, context['review_pull'], source="revision")
+    except GithubApprovalError:
+        await db.rollback()
+        raise
     await db.commit()
+    await wake_review_notices(db, notices)
+    if notices:
+        await db.refresh(fact)
     return fact
 
 

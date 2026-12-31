@@ -158,6 +158,7 @@
   "GET /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/accepted-source-imports": "read=admin",
   "POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/accepted-source-imports": "admin targets=preset:preset_id,work_item:item_id",
   "POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/end-stopped": "team_director targets=preset:preset_id,work_item:item_id allow_admin_without_directorship",
+  "POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/review-round-decision": "team_director targets=preset:preset_id,work_item:item_id allow_admin_without_directorship",
   "POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/finalize-merged": "admin targets=preset:preset_id,work_item:item_id",
   "POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/integration-outcome": "admin targets=preset:preset_id,work_item:item_id",
   "POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/merge-accepted-delivery": "admin targets=preset:preset_id,work_item:item_id",

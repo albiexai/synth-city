@@ -1313,6 +1313,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(
             text("ALTER TABLE team_github_scopes ADD COLUMN max_verification_retries INTEGER DEFAULT 2 NOT NULL")
         )
+    if scope_columns and "max_review_rounds" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN max_review_rounds INTEGER"))
     if scope_columns and "max_auto_merges_per_day" not in scope_columns:
         await conn.execute(
             text("ALTER TABLE team_github_scopes ADD COLUMN max_auto_merges_per_day INTEGER DEFAULT 5 NOT NULL")
@@ -1412,6 +1414,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
 
     result = await conn.execute(text("PRAGMA table_info(github_work_items)"))
     work_item_columns = {row[1] for row in result.fetchall()}
+    if work_item_columns and "review_round_state" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN review_round_state JSON"))
     if work_item_columns and "dispatch_priority" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN dispatch_priority INTEGER"))
     if work_item_columns and "issue_difficulty" not in work_item_columns:
@@ -1839,6 +1843,12 @@ async def init_db() -> None:
                 ))
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS recovery_escalated_at TIMESTAMP"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE team_github_scopes ADD COLUMN IF NOT EXISTS max_review_rounds INTEGER"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS review_round_state JSON"
                 ))
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS first_brief_at TIMESTAMP, "

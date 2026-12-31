@@ -2176,6 +2176,7 @@ DEFAULT_REVIEW_CAUSES = (
     "wrong result or data",
     "unsafe change (security, data loss)",
     "regression from a later commit",
+    "code added in review",
     "plan or scope incomplete",
     "claim the code does not support",
     "other",
@@ -3220,6 +3221,7 @@ class TeamGithubScopeCreate(BaseModel):
     max_approval_rounds: _PositiveScopeCount = 3
     max_concurrent_dispatched: _PositiveScopeCount = 3
     max_verification_retries: _NonnegativeScopeCount = 2
+    max_review_rounds: _PositiveScopeCount | None = 4
     max_auto_merges_per_day: _NonnegativeScopeCount = 5
     max_item_effort_minutes: _ScopeEffortMinutes = 120
     merge_check_wait_minutes: _ScopeMergeWaitMinutes = DEFAULT_MERGE_CHECK_WAIT_MINUTES
@@ -3254,6 +3256,7 @@ class TeamGithubScopeUpdate(BaseModel):
     max_approval_rounds: _PositiveScopeCount | None = None
     max_concurrent_dispatched: _PositiveScopeCount | None = None
     max_verification_retries: _NonnegativeScopeCount | None = None
+    max_review_rounds: _PositiveScopeCount | None = None
     max_auto_merges_per_day: _NonnegativeScopeCount | None = None
     max_item_effort_minutes: _ScopeEffortMinutes | None = None
     merge_check_wait_minutes: _ScopeMergeWaitMinutes | None = None
@@ -3340,6 +3343,7 @@ class TeamGithubScopeResponse(TeamGithubScopeSafetyBounds):
     max_approval_rounds: int
     max_concurrent_dispatched: int
     max_verification_retries: int
+    max_review_rounds: int | None = None
     max_auto_merges_per_day: int
     max_item_effort_minutes: int = 120
     merge_check_wait_minutes: int = DEFAULT_MERGE_CHECK_WAIT_MINUTES
@@ -3626,6 +3630,7 @@ class GithubWorkItemResponse(BaseModel):
     dispatch_head_ref: Optional[str] = None
     pr_number: Optional[int] = None
     retry_count: int
+    review_rounds: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
     last_verified_sha: Optional[str] = None
     retry_requested_at: Optional[datetime] = None
     escalation_reason: Optional[str] = None
