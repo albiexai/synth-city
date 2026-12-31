@@ -75,7 +75,8 @@ You see a state through its notice and through the Supervisor's answer. In Slack
 | It no longer serves a team, or lost a team | Link the chat again, or send again |
 | The Supervisor runs outside the factory | Chat cannot reach it |
 | This message was sent before this chat was linked to its present Supervisor. Nothing was delivered. Send it again if it is for this Supervisor. | Send it again if it is for the Supervisor that the chat is linked to now |
-| Only typed text, images, PDF and plain text files work | Send one of these [types](#images-and-files). A log with colours can be the cause, because Slack may not call it a text: save it without colours and send it again. Other files, voice messages, reactions and forwarded messages are not delivered |
+| Only typed text, images, PDF and plain text files work | Send one of these [types](#images-and-files). Slack may reject a log with colours. Save it without colours and send it again |
+| Forwarded messages are not delivered | Send the message as new text |
 | Your message has more than 5 files | Send it again with fewer |
 | The limit of files in 24 hours is reached | Send the message without files, or later |
 | A file could not be loaded | Send the message again |

@@ -221,6 +221,25 @@ it('watches with a type ticket and only forwards input after writer acknowledgem
   expect(screen.getByRole('button', { name: /^Watch$/ })).toHaveAttribute('aria-pressed', 'true')
 })
 
+it('explains why Type is unavailable while another terminal holds the writer', async () => {
+  render(<SupervisorTerminal session={session} waiting={false} />)
+  const socket = await socketAt()
+  const button = screen.getByRole('button', { name: /^Type$/ })
+  expect(button).toBeEnabled()
+
+  act(() => socket.receive({ type: 'writer_status', busy: true }))
+  expect(button).toBeDisabled()
+  expect(screen.getByRole('status')).toHaveTextContent('Someone else is typing')
+  fireEvent.click(button)
+  expect(socket.send).not.toHaveBeenCalled()
+
+  act(() => socket.receive({ type: 'writer_status', busy: false }))
+  expect(button).toBeEnabled()
+  expect(screen.queryByText('Someone else is typing')).not.toBeInTheDocument()
+  fireEvent.click(button)
+  expect(socket.send).toHaveBeenLastCalledWith('{"type":"mode","readOnly":false}')
+})
+
 it('says when live output is unavailable and reconnects on request', async () => {
   render(<SupervisorTerminal session={session} waiting={false} />)
   const socket = await socketAt()

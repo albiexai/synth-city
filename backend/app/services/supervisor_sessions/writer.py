@@ -143,6 +143,15 @@ async def is_live(db: AsyncSession, reservation_id: int, *, holder_ref: str, now
     )) is not None
 
 
+async def other_terminal_is_typing(db: AsyncSession, *, session_id: int, holder_ref: str, now: datetime) -> bool:
+    """An advisory read for the Type button. It grants no writer reservation."""
+    return await db.scalar(select(Reservation.id).where(
+        Reservation.supervisor_session_id == session_id, Reservation.holder_kind == "terminal",
+        Reservation.holder_ref != holder_ref, Reservation.released_at.is_(None),
+        Reservation.heartbeat_at >= _expired_before(now),
+    )) is not None
+
+
 async def hold(db: AsyncSession, reservation_id: int, *, holder_ref: str, now: datetime) -> bool:
     """Renew the reservation in one statement. False when it was released, expired or taken over."""
     result = await db.execute(

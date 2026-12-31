@@ -17,7 +17,7 @@ from app.services.conversation import limits, signals
 from app.services.conversation.images import images_available, images_in_a_day
 from app.services.conversation.links import is_code_text, redeem_code, users_supervisors
 from app.services.conversation.notices import notify
-from app.services.conversation.outbound import lock_transaction
+from app.services.conversation.outbound import enqueue, lock_transaction
 from app.services.conversation.states import move
 from app.services.conversation.store import add_message, guarded_write
 
@@ -158,11 +158,11 @@ async def _store(
 
 
 async def _refusal(db: AsyncSession, link: ConversationLink, event: InboundEvent, now: datetime) -> str | None:
+    if event.forwarded:
+        return "forwarded"
     with_images = IMAGES_ON and event.content_kind == "file" and bool(event.images)
     if not with_images and (event.content_kind != "text" or not (event.text or "").strip()):
         return "not_text"
-    if event.forwarded:
-        return "forwarded"
     if with_images and not images_available(db.get_bind().engine.url):
         return "files_unavailable"
     if with_images and len(event.images) > limits.IMAGES_PER_MESSAGE:
@@ -196,7 +196,10 @@ async def _receive(db: AsyncSession, given: InboundEvent, now: datetime) -> tupl
         return "repeated", None
     link = await _link_of_sender(db, event)
     if is_code_text(event.text or ""):
-        if await _redeem(db, given, now) is not None:  # its row keeps the channel's time, for _sent_before_link
+        if linked := await _redeem(db, given, now):  # its row keeps the channel's time, for _sent_before_link
+            if linked.channel == "slack":
+                await enqueue(db, linked, kind="notice", body="Synth City: This chat is linked to your Supervisor.",
+                              now=now)
             return "linked", None
         if not await _works(db, link):
             return "ignored", None
@@ -209,7 +212,7 @@ async def _receive(db: AsyncSession, given: InboundEvent, now: datetime) -> tupl
         await notify(db, message, "before_link", now=now)
     elif reason := await _refusal(db, link, event, now):
         message = await _store(db, link, event, state="failed", reason=reason, now=now)
-        await notify(db, message, "not_text" if reason == "forwarded" else reason, now=now)
+        await notify(db, message, reason, now=now)
     elif _too_old(event, now):
         await notify(db, await _store(db, link, event, state="expired", now=now), "expired", now=now)
     elif event.sent_again:

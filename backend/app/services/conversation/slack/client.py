@@ -45,6 +45,8 @@ _KNOWN = TOKEN_REFUSED | _NOT_ACCEPTED | _UNCLEAR | {
 }
 _FILES = "https://files.slack.com/"  # With the slash, nothing can follow the name of the host.
 _FILE_ID = re.compile(r"[A-Z0-9]{1,40}")
+# Only the factory's exact date syntax can be restored after escaping a notice.
+_NOTICE_DATE = re.compile(r"&lt;(!date\^-?[0-9]{1,14}\^\{time\}\|(?:[01][0-9]|2[0-3]):[0-5][0-9] UTC)&gt;")
 _T = TypeVar("_T")
 
 
@@ -164,14 +166,18 @@ class SlackClient:
             raise SlackError("foreign_socket_address")
         return address
 
-    async def post_message(self, channel: str, text: str, *, part_key: str) -> Sent | Retry | Unclear | Refused:
-        """Send the text as it is: no markup, no mention, no preview of a link."""
+    async def post_message(self, channel: str, text: str, *, part_key: str,
+                           notice: bool = False) -> Sent | Retry | Unclear | Refused:
+        """Allow a localized date in a factory notice. Ordinary chat text stays literal."""
         metadata = {"event_type": PART_EVENT, "event_payload": {"part_key": part_key}}
         plain = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        dates = 0
+        if notice:
+            plain, dates = _NOTICE_DATE.subn(r"<\1>", plain)
         try:
             body = await self._call(
                 "chat.postMessage", self._bot_token, channel=channel, text=plain, metadata=json.dumps(metadata),
-                mrkdwn="false", unfurl_links="false", unfurl_media="false")
+                mrkdwn="true" if dates else "false", unfurl_links="false", unfurl_media="false")
         except SlackError as error:
             return _meaning(error)
         sent_at = _time_of(body.get("ts"))

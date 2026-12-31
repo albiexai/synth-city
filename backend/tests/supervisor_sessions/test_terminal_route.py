@@ -170,7 +170,14 @@ async def test_busy_owner_tab_and_emergency_takeover(env, terminal_client):
         assert mode(first, False) == {"type": "mode", "readOnly": False}
         with connect(client, issue(client, owner, "type"), "type") as second:
             second.receive_bytes()
+            assert second.receive_json() == {"type": "writer_status", "busy": True}
             assert mode(second, False) == {"type": "writer_busy", "holder": "the owner's terminal"}
+            assert mode(first, True) == {"type": "mode", "readOnly": True}
+            second_subscriber = next(subscriber for subscriber in hub.watchers.values() if subscriber is not first_subscriber)
+            client.portal.call(second_subscriber.offer, {"type": "ping"})
+            assert second.receive_json() == {"type": "ping"}
+            assert second.receive_json() == {"type": "writer_status", "busy": False}
+        assert mode(first, False) == {"type": "mode", "readOnly": False}
         with connect(client, issue(client, emergency, "type"), "type") as operator:
             operator.receive_bytes()
             assert mode(operator, False) == {"type": "mode", "readOnly": False}
