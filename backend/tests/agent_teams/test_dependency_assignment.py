@@ -4,6 +4,7 @@ Each change happens after the claim and before the Mail, in a whole round of the
 Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated, disposable database to run the same tests on PostgreSQL.
 """
 import asyncio
+from contextlib import suppress
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -527,27 +528,75 @@ async def test_recovery_keeps_live_start(team, start, monkeypatch, cancelled):
     if cancelled:
         entered, finish = Event(), Event()
 
-        def worker():
+        def worker(*_args):
             entered.set()
             assert finish.wait(15)
 
-        monkeypatch.setattr(github_workspace_service, "reset_workspace", lambda *_: asyncio.to_thread(worker))
+        monkeypatch.setattr(github_workspace_service, "_group_access_helper", worker)
+        monkeypatch.setattr(github_workspace_service, "reset_workspace",
+                            lambda _db, scope, workspace: github_workspace_service._restore_group_access(workspace, scope, (1, 1)))
+        monkeypatch.setattr(github_workspace_service, "_group_access_workers", {})
         running = asyncio.create_task(start())
         try:
             assert await asyncio.to_thread(entered.wait, 5)
-            for _ in range(2):
-                running.cancel()
-                await asyncio.sleep(0)
+            running.cancel()
+            done, _ = await asyncio.wait({running}, timeout=3)
+            assert running in done
+            with pytest.raises(asyncio.CancelledError):
+                running.result()
+            work = next(iter(github_workspace_service._group_access_workers.values()))
             await another_round()
-            assert not running.done()
+            assert not work.done()
         finally:
             finish.set()
-            with pytest.raises(asyncio.CancelledError):
+            with suppress(asyncio.CancelledError):
                 await running
+            await asyncio.gather(*github_workspace_service._group_access_workers.values(), return_exceptions=True)
         found = await start()
         assert (found.rows[1].dispatch_status, found.briefs, await lease(team)) == ("pending", [], (None, None))
     found = await start(None if cancelled else another_round)
     assert (found.rows[1].dispatch_status, found.briefs, found.launches) == ("dispatched", [1], 1)
+
+
+async def test_hung_acquisition_ends_round_and_quarantines_claim(team, start, monkeypatch):
+    from app.services import github_dispatch_scheduler as scheduler_module, github_dispatch_service as dispatch_module
+    from app.services.operations_health_service import operations_health_service
+    from tests.agent_teams.test_dispatch_round_limit import _ends, _scheduler
+
+    team.github.listed = {1: []}
+    gate = asyncio.Event()
+    reset = github_workspace_service.reset_workspace
+
+    async def hang(*_args):
+        for _ in range(2):  # the scheduler must send cancellation through the acquisition again
+            with suppress(asyncio.CancelledError):
+                await gate.wait()
+        await gate.wait()
+
+    monkeypatch.setattr(github_workspace_service, "reset_workspace", hang)
+    monkeypatch.setattr(scheduler_module, "AsyncSessionLocal", team.store)
+    monkeypatch.setattr(scheduler_module, "ROUND_LIMIT_SECONDS", 2)
+    monkeypatch.setattr(scheduler_module, "CANCEL_AGAIN_SECONDS", 0.1)
+    monkeypatch.setattr(operations_health_service, "record_poll_success", AsyncMock())
+    scheduler = _scheduler(monkeypatch, [lambda _db: start()] * 2)
+    try:
+        with pytest.raises(TimeoutError):
+            await _ends(scheduler._run_within_limit("Acme", "App"), seconds=6)
+    finally:
+        gate.set()
+    row, acquired = (await team.seen())[1], await lease(team)
+    assert row.dispatch_status == "dispatched" and row.first_brief_at is None and acquired.leased_item_id == row.id
+    monkeypatch.setattr(github_workspace_service, "reset_workspace", reset)
+    monkeypatch.setattr(scheduler_module, "ROUND_LIMIT_SECONDS", 30)
+    await _ends(scheduler._run_within_limit("Acme", "App"))
+    row = (await team.seen())[1]
+    assert (row.dispatch_status, row.first_brief_at, await lease(team)) == ("dispatched", None, acquired)
+    clock = dispatch_module.monotonic
+    monkeypatch.setattr(dispatch_module, "monotonic", lambda: clock() + 4 * 3600 + 1)
+    found = await start()
+    assert (found.rows[1].dispatch_status, found.briefs, await lease(team)) == ("pending", [], (None, None))
+    found = await start()
+    assert (found.briefs, found.launches) == ([1], 1)
 
 
 @pytest.mark.parametrize("change", ["lease", "brief", "unknown", "hold"])

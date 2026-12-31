@@ -9055,14 +9055,14 @@ async def _check_handoff_withdrawal_refuses_changed_or_expired_queue(wal_dispatc
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_committed_start_without_launch_cannot_be_started_again(db, monkeypatch):
+async def test_committed_start_without_brief_is_released_before_later_start(db, monkeypatch):
     _, slots, scope = await _team(db)
     item = GithubWorkItem(scope_id=scope.id, issue_number=9030, issue_title="Interrupted start", issue_url="u",
         github_updated_at=datetime.utcnow(), dispatch_status="pending")
     db.add(item); await db.commit()
     assert await claim_start(db, scope, item,
         owner_slot_id=slots[1].id, routing_method="label", require_autonomy=False)
-    reset, launcher = AsyncMock(), AsyncMock()
+    reset, launcher = AsyncMock(), AsyncMock(return_value=SimpleNamespace(launch_id=None, items=[]))
     monkeypatch.setattr(github_workspace_service, "reset_workspace", reset)
     maker = async_sessionmaker(db.bind, expire_on_commit=False)
     async with maker() as restarted:
@@ -9071,9 +9071,14 @@ async def test_committed_start_without_launch_cannot_be_started_again(db, monkey
         await dispatch_ready(restarted, refreshed_scope, refreshed_slots,
             launcher=launcher, labels={9030: ["area:backend"]})
         persisted = await restarted.get(GithubWorkItem, item.id)
-        assert persisted.dispatch_status == "dispatched" and persisted.dispatch_nonce is None
-        assert persisted.dispatched_at is not None
-    assert reset.await_count == launcher.await_count == 0
+        assert (persisted.dispatch_status, persisted.dispatch_nonce, persisted.owner_slot_id, persisted.dispatched_at) == (
+            "pending", None, None, None)
+        assert reset.await_count == launcher.await_count == 0
+        await dispatch_ready(restarted, refreshed_scope, refreshed_slots,
+            launcher=launcher, labels={9030: ["area:backend"]})
+        await restarted.refresh(persisted)
+        assert persisted.dispatch_status == "dispatched" and persisted.first_brief_at is not None
+    assert reset.await_count == launcher.await_count == 1
 
 
 @pytest_asyncio.fixture

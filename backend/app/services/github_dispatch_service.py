@@ -133,24 +133,9 @@ _LOCAL_CLAIMS: dict[tuple[int, int], tuple[datetime, int, str]] = {}
 _UNKNOWN_START_EFFECTS: dict[int, float] = {}
 
 
-async def _acquire_for_start(db, scope, item) -> GithubWorkspace | None:
-    """The reset's worker thread can outlive cancellation of its awaiting task."""
-    item_id = item.id
-    work = asyncio.create_task(github_workspace_service.acquire(db, scope, item))
-    try:
-        return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        while not work.done():
-            try:
-                await asyncio.wait({work})
-            except asyncio.CancelledError:
-                continue  # the scheduler cancels a late round again until it ends
-        if work.cancelled():
-            _UNKNOWN_START_EFFECTS[item_id] = monotonic() + _START_RECOVERY_GRACE.total_seconds()
-            logger.warning("unbriefed_claim_retained item_id=%s reason=acquisition_cancelled", item_id)
-        else:
-            work.exception()  # retrieve any error before propagating the round's cancellation
-        raise
+def _quarantine_start_effects(item_id: int) -> None:
+    _UNKNOWN_START_EFFECTS.setdefault(item_id, monotonic() + _START_RECOVERY_GRACE.total_seconds())
+    logger.warning("unbriefed_claim_retained item_id=%s reason=acquisition_cancelled_or_changed", item_id)
 
 
 @contextmanager
@@ -1762,7 +1747,7 @@ class GithubDispatchService:
                 del _UNKNOWN_START_EFFECTS[item_id]
         for item in rows:
             with _exclusive_start(item.id) as exclusive:
-                if not exclusive or hold_code() or item.id in _UNKNOWN_START_EFFECTS:
+                if not exclusive or hold_code():
                     continue
                 item_id = item.id
                 try:
@@ -1780,6 +1765,13 @@ class GithubDispatchService:
                     if workspace is not None:
                         await db.refresh(workspace)
                     reservation = reservation_of(item, workspace)
+                    helper = github_workspace_service.group_access_state(item_id, reservation.acquisition)
+                    if helper == "live":
+                        continue
+                    if helper == "unknown":
+                        _quarantine_start_effects(item_id)
+                    if item_id in _UNKNOWN_START_EFFECTS:
+                        continue
                     evidence = next(((row, facts) for row, facts in await read_start_evidence(db)
                                      if row.id == item_id), None)
                     fences = (
@@ -2143,7 +2135,13 @@ class GithubDispatchService:
                     busy_slots.add(owner_slot_id)
                 continue
             start_identity = _item_identity(item)
-            workspace = await _acquire_for_start(db, scope, item)
+            item_id = item.id
+            try:
+                workspace = await github_workspace_service.acquire(db, scope, item)
+            except asyncio.CancelledError:
+                if github_workspace_service.group_access_state(item_id) in ("absent", "unknown"):
+                    _quarantine_start_effects(item_id)
+                raise
             if workspace is None:
                 from app.services.github_workspace_readiness import explain_workspace_wait
 

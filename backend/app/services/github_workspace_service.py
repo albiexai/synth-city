@@ -138,6 +138,40 @@ class GithubWorkspaceService:
         self._runner = runner or self._run_git
         self._group_access_helper = group_access_helper or restore_dispatch_group_access_via_helper
         self._config_locks: dict[int, asyncio.Lock] = {}
+        self._group_access_workers: dict[tuple, asyncio.Task] = {}
+
+    def group_access_state(self, item_id: int, acquisition: tuple | None | object = _UNSET) -> str:
+        """Keep live helper effects, and collect settled evidence for exactly the observed lease."""
+        workers = [(key, task) for key, task in self._group_access_workers.items() if key[0] == item_id]
+        if not workers:
+            return "absent"
+        if any(not task.done() for _, task in workers):
+            return "live"
+        unknown = (len(workers) != 1 or any(task.cancelled() for _, task in workers)
+                   or acquisition is not _UNSET and workers[0][0][1:] != acquisition)
+        if unknown or acquisition is not _UNSET:
+            for key, _ in workers:
+                del self._group_access_workers[key]
+        return "unknown" if unknown else "complete"
+
+    async def _restore_group_access(self, workspace: GithubWorkspace, scope: TeamGithubScope, identity: tuple) -> None:
+        args = (workspace.path, scope.repo_path, identity)
+        if workspace.leased_item_id is None:
+            await asyncio.to_thread(self._group_access_helper, *args)
+            return
+        key = (workspace.leased_item_id, workspace.id, workspace.leased_at, workspace.lease_token)
+        worker = asyncio.create_task(asyncio.to_thread(self._group_access_helper, *args))
+        self._group_access_workers[key] = worker
+        worker.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+        cancelled = False
+        try:
+            await asyncio.shield(worker)  # only this worker, which owns no database session, may outlive the round
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            if not cancelled:
+                self._group_access_workers.pop(key, None)
 
     def config_lock(self, workspace_id: int) -> asyncio.Lock:
         return self._config_locks.setdefault(workspace_id, asyncio.Lock())
@@ -1430,8 +1464,7 @@ class GithubWorkspaceService:
         if applies:
             try:
                 info = os.lstat(workspace.path)
-                await asyncio.to_thread(self._group_access_helper, workspace.path, scope.repo_path,
-                                        (info.st_dev, info.st_ino))
+                await self._restore_group_access(workspace, scope, (info.st_dev, info.st_ino))
             except (AgentConfigError, OSError) as exc:
                 restore_error = getattr(exc, "code", "agent_config_refused")
         commands = [
