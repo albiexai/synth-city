@@ -55,7 +55,7 @@ def startup_calls(monkeypatch):
             calls.append(f"{name}_stop")
 
     monkeypatch.setattr(main, "campaign_reading_job", SimpleNamespace(poller=reading_poller), raising=False)
-    monkeypatch.setattr(main, "host_reader", SimpleNamespace(running=lambda: reading_poller("host")))
+    monkeypatch.setattr(main, "host_levels", SimpleNamespace(running=lambda _reader: reading_poller("host")))
     monkeypatch.setattr(main, "init_db", no_db)
     monkeypatch.setattr(main.agent_bridge_attachment_service, "cleanup_expired", no_cleanup_expired)
     monkeypatch.setattr(main.github_dispatch_scheduler, "start", scheduler_start)
@@ -91,7 +91,8 @@ async def test_normal_instance_keeps_scheduler_and_relay_cleanup(monkeypatch, st
         pass
 
     assert startup_calls == [
-        "init_db", "scheduler_start", "relay_cleanup", "reading_start", "host_start", "host_stop", "reading_stop",
+        # The host is read before the scheduler can start new work.
+        "init_db", "host_start", "scheduler_start", "relay_cleanup", "reading_start", "reading_stop", "host_stop",
         "scheduler_shutdown", "close_all_relays",
     ]
 
@@ -146,9 +147,9 @@ async def test_lifespan_cleans_up_on_failure(monkeypatch, startup_calls, test_in
                 raise RuntimeError("fixture running")
 
     reading = not test_instance and failure != "startup"
-    started = ["campaign_start"] if test_instance else ["scheduler_start", "relay_cleanup"]
-    started += ["reading_start", "host_start"] if reading else []
-    stopped = (["host_stop", "reading_stop"] if reading else []) + (["campaign_shutdown"] if test_instance else []) + [
+    started = ["campaign_start"] if test_instance else ["host_start", "scheduler_start", "relay_cleanup"]
+    started += ["reading_start"] if reading else []
+    stopped = (["reading_stop"] if reading else []) + (["campaign_shutdown"] if test_instance else ["host_stop"]) + [
         "scheduler_shutdown", "close_all_relays", "history_close", "engine_dispose",
     ]
     assert startup_calls == ["init_db", *started, *stopped]

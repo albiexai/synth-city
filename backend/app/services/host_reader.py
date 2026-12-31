@@ -8,7 +8,7 @@ import asyncio
 import json
 import logging
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from time import monotonic
@@ -49,6 +49,7 @@ class HostReader:
         self._latest: tuple[DiskReading, ...] | None = None
         self._read_at = 0.0
         self._workspaces: list[str] = []
+        self.on_readings: Callable[[tuple[DiskReading, ...]], None] | None = None  # called after each round
 
     def readings(self) -> tuple[DiskReading, ...] | None:
         """One entry for each disk and for each unknown folder, or None when nothing is known."""
@@ -69,9 +70,11 @@ class HostReader:
         self._latest, self._read_at = _decode(line) or None, asked_at
         if self._latest is None:
             logger.warning("Host reader process: no watched folder found. The disks are unknown.")
+        elif self.on_readings:
+            self.on_readings(self._latest)
 
-    async def _run(self) -> None:
-        await asyncio.sleep(FIRST_SECONDS)
+    async def _run(self, first_after: float | None = None) -> None:
+        await asyncio.sleep(FIRST_SECONDS if first_after is None else first_after)
         while True:
             began = monotonic()
             try:
@@ -100,8 +103,8 @@ class HostReader:
             await asyncio.sleep(RETRY_SECONDS)
 
     @asynccontextmanager
-    async def running(self):
-        task = asyncio.create_task(self._run(), name="host-reader")
+    async def running(self, first_after: float | None = None):
+        task = asyncio.create_task(self._run(first_after), name="host-reader")
         try:
             yield
         finally:
