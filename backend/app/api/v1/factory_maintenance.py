@@ -99,7 +99,7 @@ async def check_recovery_caller(
 
 
 def _settlement_authority(db, http_request, preset_id, scope):
-    """Check the caller's authority again inside the transaction that ends an item."""
+    """Check the caller's authority again inside the transaction that writes a decision or ends an item."""
     principal = route_principal(http_request)
     authorized = False
 
@@ -144,8 +144,8 @@ async def review_round_decision(preset_id: int, item_id: int, request: ReviewRou
                                 http_request: Request, response: Response, db: AsyncSession = Depends(get_db),
                                 write_context: dict | None = Depends(operator_write_context)):
     response.headers["Cache-Control"] = "no-store"
-    await serialize_policy_write(db)
     item, scope = await context(db, preset_id, item_id)
+    # A caller without authority starts no GitHub read. No policy lock here: the decision takes it after the reads.
     await check_recovery_caller(
         db, http_request, route_principal(http_request), preset_id, allow_admin_without_directorship=True,
     )

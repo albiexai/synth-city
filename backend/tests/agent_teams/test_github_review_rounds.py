@@ -8,22 +8,25 @@ from unittest.mock import AsyncMock
 from fastapi import HTTPException
 from pydantic import ValidationError
 import pytest
-from sqlalchemy import event, select, update
+from sqlalchemy import delete, event, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
 from app.models.database import (
+    GithubWorkItem,
     AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubHeadReview, GithubMaintenanceEvent, GithubWorkspace,
-    MailMessage, MailTeamMember,
+    MailMessage, MailTeamMember, TeamDirector, TeamGithubScope,
 )
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
 from app.services.github_client import GithubClientResponseError, github_client
+from app.services import github_end_stopped_item_service as end_service
 from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
-from app.services.github_head_acceptance_service import gate_note
+from app.services.github_head_acceptance_service import gate_note, record_head_review
 from app.services.github_review_round_service import REVIEW_LIMIT, ReviewRoundDecision, decide, round_evidence
 from app.services.github_workspace_service import github_workspace_service
+from app.services.team_directors_service import serialize_policy_write
 from mcp_shim.work_remaining_protocol import public_generation
 from tests.agent_teams.test_head_acceptance import HEAD_A, HEAD_B, make_case, slot_member
 from tests.agent_teams.test_end_stopped_work_item import _git_base, _team_director
@@ -374,7 +377,7 @@ async def test_standalone_and_submitted_revision_verdict_share_one_round(db, mon
 SECURITY = "unsafe change (security, data loss)"
 
 
-async def stopped_case(db, monkeypatch, *, causes=None, first=None, **stop):
+async def stopped_case(db, monkeypatch, *, causes=None, first=None, worktree=None, **stop):
     """A review stop at HEAD_B. Issues 41 to 43 are open, issue 44 is closed, 45 is a pull request."""
     case = await review_case(db, monkeypatch, 1)
     case.scope.review_causes = causes
@@ -386,6 +389,10 @@ async def stopped_case(db, monkeypatch, *, causes=None, first=None, **stop):
         return {"number": number, "state": "open" if number < 44 else "closed"} if number < 46 else None
 
     monkeypatch.setattr(github_client, "get_issue", get_issue)
+    if worktree is not None:  # leased before the stop, so the stop records this lease
+        db.add(GithubWorkspace(scope_id=case.scope.id, kind="worktree", path=str(worktree), lease_token="test-lease",
+                               leased_item_id=case.item.id, leased_at=datetime.utcnow()))
+        await db.commit()
     await case.record(HEAD_A, "changes_required", **(first or {"cause": causes[-1] if causes else "other"}))
     case.move_head(HEAD_B)
     await case.record(HEAD_B, "changes_required", evidence_url=PR_LINK + "79",
@@ -694,6 +701,8 @@ async def test_two_splits_at_once_end_the_item_one_time_and_block_no_other_write
             await asyncio.sleep(0.5)  # the second request arrives now and reaches the same lock
             return {}
 
+        # The second request waits on the workspace lock, which binds it to this test's loop: use a fresh table.
+        monkeypatch.setattr(github_workspace_service, "_config_locks", {})
         monkeypatch.setattr(github_workspace_service, "snapshot_worktree_config", snapshot)
         for name in ("delegated_release_blocker", "revoke_push_token", "remove_managed_worktree_config"):
             monkeypatch.setattr(github_workspace_service, name, AsyncMock(return_value=None))
@@ -729,3 +738,159 @@ async def test_two_splits_at_once_end_the_item_one_time_and_block_no_other_write
         events = (await db.scalars(select(FactoryAuditEvent.id).where(
             FactoryAuditEvent.event_kind == "stopped_work_item_ended"))).all()
         assert len(events) == 1
+
+
+async def stopped_route_case(db, monkeypatch, tmp_path):
+    """A stopped item with a leased worktree, and a second reviewer for a verdict that arrives later."""
+    case = await stopped_case(db, monkeypatch, worktree=tmp_path / "tree")
+    _, second = await slot_member(db, case.scope, role="verifier", name="V2")
+    monkeypatch.setattr(github_workspace_service, "snapshot_worktree_config", AsyncMock(return_value={}))
+    for name in ("delegated_release_blocker", "revoke_push_token", "remove_managed_worktree_config"):
+        monkeypatch.setattr(github_workspace_service, name, AsyncMock(return_value=None))
+    return case, second
+
+
+def while_github_answers(monkeypatch, case, happens):
+    """Run ``happens(read)`` inside each GitHub read of the request. Reads made by ``happens`` do not run it."""
+    busy, reads = [False], []
+    get_issue = github_client.get_issue
+
+    def hook(name, answer):
+        async def read(*args, **kwargs):
+            value = await answer(*args, **kwargs)
+            if not busy[0]:
+                busy[0] = True
+                reads.append(name)
+                await happens(name)
+                busy[0] = False
+            return value
+        return read
+
+    async def token(_scope):
+        return None
+
+    async def pull(*args, **kwargs):
+        return {**case.client.pull, "head": dict(case.client.pull["head"])}
+
+    monkeypatch.setattr(github_approval_service, "github_read_token", hook("token", token))
+    monkeypatch.setattr(github_client, "get_pull", hook("pull", pull))
+    monkeypatch.setattr(github_client, "get_issue", hook("issue", get_issue))
+    return reads
+
+
+async def send(db, case, outcome):
+    """One decision through its route. "end_stopped" is the plain end action."""
+    url = f"/api/v1/agent-teams/presets/{case.scope.preset_id}/work-items/{case.item.id}"
+    if outcome == "end_stopped":
+        url += "/end-stopped"
+        body = {"operation_id": "plain-end", "outcome": "ended", "expected_head_sha": HEAD_B, "reason": "Ended",
+                "expected_dispatch_generation": public_generation(case.item.id, case.item.dispatch_nonce),
+                "expected_scope_revision": case.item.active_scope_revision}
+    else:
+        url += "/review-round-decision"
+        value = {"additional_rounds": 1} if outcome == "allow_more" else {}
+        body = decision(case, outcome, **value).model_dump(mode="json", exclude_none=True)
+    async with _team_director(db, case.scope.preset_id) as director:
+        return await director.post(url, json=body)
+
+
+OUTCOMES = ["allow_more", "accept_with_follow_up", "split", "end_stopped"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", OUTCOMES)
+async def test_a_slow_github_read_blocks_no_other_writer(monkeypatch, tmp_path, outcome):
+    async with file_database(tmp_path / "factory.db") as db:
+        case, _ = await stopped_route_case(db, monkeypatch, tmp_path)
+        other = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'factory.db'}", connect_args={"timeout": 0.2})
+
+        async def write(_read):  # fails with "database is locked" while the request holds the writer lock
+            async with async_sessionmaker(other)() as session:
+                await serialize_policy_write(session)
+                await session.commit()
+
+        reads = while_github_answers(monkeypatch, case, write)
+        response = await send(db, case, outcome)
+        await other.dispose()
+
+        assert response.status_code == 200, response.text
+        assert reads.count("pull") == (2 if outcome == "split" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", OUTCOMES)
+@pytest.mark.parametrize("change", ["role", "finding", "lease", "pause"])
+async def test_a_change_during_the_github_reads_refuses_the_decision(monkeypatch, tmp_path, outcome, change):
+    async with file_database(tmp_path / "factory.db") as db:
+        case, second = await stopped_route_case(db, monkeypatch, tmp_path)
+        item_id, done = case.item.id, []
+
+        async def happen(read):
+            if done or read != "pull":
+                return
+            done.append(read)
+            if change == "pause":
+                monkeypatch.setattr(end_service, "hold_code", lambda: "operator_hold")
+                return
+            async with async_sessionmaker(db.bind, expire_on_commit=False)() as other:
+                if change == "role":
+                    await other.execute(delete(TeamDirector))
+                elif change == "lease":
+                    await other.execute(update(GithubWorkspace).values(leased_at=datetime.utcnow()))
+                else:
+                    await record_head_review(
+                        other, await other.get(GithubWorkItem, item_id), dispatch_nonce=case.item.dispatch_nonce,
+                        head_sha=HEAD_B, reviewer_member_id=second.id, verdict="changes_required", cause=SECURITY,
+                        summary="Found during the reads", evidence_url=PR_LINK + "90")
+                await other.commit()
+
+        while_github_answers(monkeypatch, case, happen)
+        response = await send(db, case, outcome)
+
+        assert done and response.status_code == (403 if change == "role" else 409), response.text
+        async with async_sessionmaker(db.bind)() as other:
+            assert (await other.get(GithubWorkItem, item_id)).dispatch_status == "escalated"
+            assert await other.scalar(select(GithubMaintenanceEvent)) is None
+            assert await other.scalar(select(GithubWorkspace.leased_item_id)) == item_id
+
+
+@pytest.mark.asyncio
+async def test_a_head_that_moves_after_the_read_does_not_stop_the_plain_end(monkeypatch, tmp_path):
+    async with file_database(tmp_path / "factory.db") as db:
+        case, _ = await stopped_route_case(db, monkeypatch, tmp_path)
+
+        async def move(read):
+            if read == "pull":
+                case.client.pull["head"] = dict(case.client.pull["head"], sha=HEAD_C)
+
+        while_github_answers(monkeypatch, case, move)
+        response = await send(db, case, "end_stopped")
+
+        assert response.status_code == 200, response.text
+        ended = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "stopped_work_item_ended"))
+        assert ended.after_values["head_sha"] == HEAD_B  # the head that was read
+        await case.tick()
+        assert case.item.dispatch_status == "cancelled" and case.client.merge_calls == 0
+        assert await gate_note(db, case.scope, case.item, HEAD_C) is not None  # no acceptance of the new head
+
+
+
+@pytest.mark.asyncio
+async def test_the_same_decision_sent_again_during_the_reads_is_one_decision(monkeypatch, tmp_path):
+    async with file_database(tmp_path / "factory.db") as db:
+        case, _ = await stopped_route_case(db, monkeypatch, tmp_path)
+        item_id, scope_id, again = case.item.id, case.scope.id, []
+
+        async def send_again(read):
+            if read == "pull":
+                async with async_sessionmaker(db.bind, expire_on_commit=False)() as other:
+                    again.append(await decide(
+                        other, await other.get(GithubWorkItem, item_id), await other.get(TeamGithubScope, scope_id),
+                        decision(case, "allow_more", additional_rounds=1), actor=ACTOR))
+
+        while_github_answers(monkeypatch, case, send_again)
+        response = await send(db, case, "allow_more")
+
+        assert [row["status"] for row in again] == ["decided"]
+        assert response.json()["status"] == "already_decided", response.text
+        assert len((await db.scalars(select(GithubMaintenanceEvent))).all()) == 1

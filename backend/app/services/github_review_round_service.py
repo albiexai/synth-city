@@ -360,16 +360,15 @@ async def _security_acceptance(db, scope, item, reviews, head):
     raise GithubApprovalError("review_round_security_finding_unresolved")
 
 
-async def _split(db, item, scope, request, *, actor, token, operation_id, fingerprint, before_commit):
+async def _split(db, item, scope, request, *, actor, token, lease, operation_id, fingerprint, before_commit):
     """Record the parts and end the item with the existing end action, in that action's transaction."""
     from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
 
-    # End the caller's transaction and its policy lock here. The release takes the workspace lock first and the
-    # policy lock in its settlement; the other order can make two requests wait for each other. Nothing is written
-    # yet, and the settlement checks the authority, the pause, the item and the head again.
-    await db.commit()
     parts = sorted(request.part_issue_numbers)
     await _require_open_issues(scope, item, parts, token)
+    # The end action inspects the lease from here on and compares it under its lock.
+    if await _lease_identity(db, item) != lease:
+        raise ValueError("review_round_context_changed")
     listed = ", ".join(f"#{number}" for number in parts)
 
     async def record(now, stop_head):
@@ -396,9 +395,10 @@ async def _split(db, item, scope, request, *, actor, token, operation_id, finger
 
 
 async def decide(db, item, scope, request, *, actor, before_commit=None):
-    """Resolve the decision under the attempt lock after reading current GitHub evidence.
+    """Read current GitHub evidence, then resolve the decision under the attempt lock.
 
-    ``before_commit`` is the caller's authority check for a split, which ends the item.
+    No transaction is open while GitHub is read, so the reads block no other writer. The write transaction
+    checks the stored facts again. ``before_commit`` is the caller's authority check inside that transaction.
     """
     await _assert_not_paused(db, item.id)
     operation_id = f"review_round:{request.operation_id}"
@@ -418,14 +418,18 @@ async def decide(db, item, scope, request, *, actor, before_commit=None):
     if (item.dispatch_status != "escalated" or item.escalation_reason != REVIEW_LIMIT
             or _generation(item) != request.expected_dispatch_generation or not current.get("stop_head")):
         raise ValueError("review_round_context_changed")
+    lease = await _lease_identity(db, item)
+    await db.commit()
 
     token = await github_approval_service.github_read_token(scope)
     await _read_decision_head(scope, item, request.expected_head_sha, token)
     if request.outcome == "split":
-        return await _split(db, item, scope, request, actor=actor, token=token, operation_id=operation_id,
-                            fingerprint=fingerprint, before_commit=before_commit)
+        return await _split(db, item, scope, request, actor=actor, token=token, lease=lease,
+                            operation_id=operation_id, fingerprint=fingerprint, before_commit=before_commit)
     if request.outcome == "accept_with_follow_up":
         await _require_open_issues(scope, item, [request.follow_up_issue], token)
+    if before_commit is not None:
+        await before_commit()
     claim = await db.execute(update(GithubWorkItem).where(
         GithubWorkItem.id == item.id, GithubWorkItem.scope_id == scope.id,
         GithubWorkItem.dispatch_status == "escalated", GithubWorkItem.escalation_reason == REVIEW_LIMIT,
@@ -442,7 +446,6 @@ async def decide(db, item, scope, request, *, actor, before_commit=None):
             or state.get("lease") != await _lease_identity(db, item)):
         raise ValueError("review_round_context_changed")
     await _assert_not_paused(db, item.id)
-    await _read_decision_head(scope, item, request.expected_head_sha, token)
     from app.services.github_dispatch_service import ESCALATION_REASONS, github_dispatch_service
 
     reviews = await _reviews(db, item)
