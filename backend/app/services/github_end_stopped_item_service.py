@@ -150,6 +150,7 @@ async def end_stopped_item(
         stop_head = _state(item).get("stop_head")
         if item.escalation_reason != REVIEW_LIMIT or not stop_head:
             raise ValueError("review_round_context_changed")
+        await db.commit()  # GitHub is read with no open transaction, so the read blocks no other writer
         try:
             token = await github_approval_service.github_read_token(scope)
             await _read_decision_head(scope, item, request.expected_head_sha, token)
@@ -157,6 +158,11 @@ async def end_stopped_item(
             raise ValueError("review_round_context_changed") from None
         return stop_head
 
+    # What the write transaction must still find: this lease and, for a review stop, this stop state.
+    workspace = await github_workspace_service.get_leased_workspace(db, item_id)
+    if unstarted and workspace is not None:
+        raise ValueError("item_not_stopped")
+    stopped_state = item.review_round_state
     stop_head = await verify_review_end()
     identity_fields = (
         "scope_id", "dispatch_nonce", "dispatch_status", "escalation_reason", "launch_id", "owner_slot_id",
@@ -172,9 +178,6 @@ async def end_stopped_item(
         getattr(GithubWorkItem, field) == getattr(item, field) for field in identity_fields), *only_if]
     if request.outcome == "ended":
         conditions.append(GithubWorkItem.review_round_state["stop_head"].as_string() == stop_head)
-    workspace = await github_workspace_service.get_leased_workspace(db, item_id)
-    if unstarted and workspace is not None:
-        raise ValueError("item_not_stopped")
     reason = audit.sanitize_reason(request.reason)
     if request.outcome == "deferred":
         evidence = {"target_milestone": request.target_milestone}
@@ -198,8 +201,6 @@ async def end_stopped_item(
             await before_commit()
         if applied:
             return
-        if await verify_review_end() != stop_head:
-            raise ValueError("review_round_context_changed")
         now = datetime.utcnow()
         claim = await db.execute(update(GithubWorkItem).where(*conditions,
             ~exists().where(GithubWorkspace.leased_item_id == item_id))
@@ -210,6 +211,11 @@ async def end_stopped_item(
             .execution_options(synchronize_session="fetch"))
         if claim.rowcount != 1:
             raise ValueError("end_stopped_item_context_changed")
+        # A verdict recorded after the read changes this state. The head is not read again: an ended item
+        # cannot merge.
+        if request.outcome == "ended" and await db.scalar(select(GithubWorkItem.review_round_state).where(
+                GithubWorkItem.id == item_id)) != stopped_state:
+            raise ValueError("review_round_context_changed")
         # The release calls this under the acquisition lock. A previous owner write may have
         # finished while it was waiting, so confirm again before revoking access or editing config.
         if workspace is not None and await github_workspace_service.delegated_release_blocker(scope, workspace, item):
