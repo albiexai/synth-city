@@ -277,13 +277,22 @@ async def test_the_start_waits_for_the_first_reading(monitoring_db):  # noqa: F8
             assert levels.holds() == {("8:1", "free_space")}
 
 
-async def test_a_reading_that_does_not_come_does_not_stop_the_start(monitoring_db, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("kept", [False, True], ids=["nothing-kept", "kept-hold"])
+async def test_a_reading_that_does_not_come_does_not_stop_the_start(
+        clock, monitoring_db, monkeypatch, kept):  # noqa: F811
     _, session, _ = monitoring_db
     monkeypatch.setattr(host_levels, "FIRST_READ_SECONDS", 0.2)
+    if kept:
+        before = recorded_levels(session, [])
+        await before.restore()
+        before.observe((disk(**CRITICAL),))
+        await before.store()
+        clock.seconds += 600
     levels = recorded_levels(session, [])
     async with asyncio.timeout(10):
-        async with levels.running(Reader()):
-            assert levels.levels() == {} and levels.holds() == set()
+        async with levels.running(Reader()):  # without a reading: nothing new, and a kept hold stays
+            assert levels.holds() == ({("8:1", "free_space")} if kept else set())
+            assert len(levels.levels()) == kept
 
 
 ONE_ROUND = """
