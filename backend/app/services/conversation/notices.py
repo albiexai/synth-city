@@ -122,6 +122,21 @@ def _text(reason: str, expires_at: datetime | None, detail: str | None, *, chann
     return "Synth City: " + _TEXTS[reason].format(time=deadline, detail=words)
 
 
+def missed_notice(count: int, first: datetime, last: datetime, *, at_least: bool) -> str:
+    """For Slack: how many messages never arrived, and from when. Nothing of them, and they are not delivered."""
+    def moment(at: datetime) -> str:
+        utc = at.replace(tzinfo=UTC)
+        return f"<!date^{int(utc.timestamp())}^{{date_short}} {{time}}|{utc:%Y-%m-%d %H:%M} UTC>"
+
+    if count == 1 and not at_least:
+        told, it = f"1 message from you did not arrive, sent {moment(first)}", "it"
+    else:
+        told = f"{'At least ' if at_least else ''}{count} messages from you did not arrive, sent from " \
+               f"{moment(first)} to {moment(last)}"
+        it = "them"
+    return f"Synth City: {told}. The factory does not deliver {it} later. Send {it} again if you still need {it}."
+
+
 async def notify(
     db: AsyncSession, message: ConversationMessage, reason: str, *, now: datetime, detail: str | None = None,
     link: ConversationLink | None = None,

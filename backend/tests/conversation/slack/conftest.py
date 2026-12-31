@@ -129,8 +129,15 @@ class Chats:
         self.slack, self.now, self.bots, self.posts = slack, now, {"D1": "B1", "D2": "B1", **bots}, []
         self.lose_answers, self.posted = False, asyncio.Queue()
         self.eyes: set[tuple[str, str]] = set()  # the chats and messages that have them now
+        self.page = None  # fewer messages in a page of the history than a caller asks for
         slack.answers |= {"chat.postMessage": self._post, "conversations.history": self._history,
-                          "reactions.add": self.add, "reactions.remove": self.remove}
+                          "conversations.replies": self._replies, "reactions.add": self.add,
+                          "reactions.remove": self.remove}
+
+    def write(self, channel: str, at: datetime, user: str = "U1", **extra) -> str:
+        """A message in the chat that did not come as an event."""
+        self.posts.append({"channel": channel, "user": user, "text": "synthetic private words", "ts": ts(at), **extra})
+        return ts(at)
 
     def _is_in(self, form):
         return self.bots.get(form["channel"]) == self.slack.answers["auth.test"]["bot_id"]
@@ -158,11 +165,23 @@ class Chats:
         change((form["channel"], form["timestamp"]))
         return {"ok": False, "error": done} if is_done else {"ok": True}
 
-    def _history(self, form):
+    def _page(self, form, keep):
+        """The newest first, as Slack. The times are compared as text: all have the same length."""
         if not self._is_in(form):
             return {"ok": False, "error": "channel_not_found"}
-        return {"ok": True, "messages": [
-            post for post in self.posts if post["channel"] == form["channel"] and post["ts"] >= form.get("oldest", "")]}
+        found = sorted((post for post in self.posts if post["channel"] == form["channel"] and keep(post)
+                        and form.get("oldest", "") <= post["ts"] <= form.get("latest", "9")),
+                       key=lambda post: post["ts"], reverse=True)
+        start = int(form.get("cursor") or 0)
+        end = start + min(int(form.get("limit", 100)), self.page or 100)
+        return {"ok": True, "messages": found[start:end],
+                "response_metadata": {"next_cursor": str(end) if end < len(found) else ""}}
+
+    def _history(self, form):
+        return self._page(form, lambda post: post.get("thread_ts") in (None, post["ts"]))
+
+    def _replies(self, form):
+        return self._page(form, lambda post: form["ts"] in (post["ts"], post.get("thread_ts")))
 
     @property
     def signs(self) -> list[tuple[str, str]]:

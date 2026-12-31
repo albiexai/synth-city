@@ -2,7 +2,7 @@
 
 Each call is one transaction under the policy lock. The channel confirms receipt only after the call has returned.
 """
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
@@ -14,9 +14,10 @@ from sqlalchemy.orm import aliased
 
 from app.models.database import ConversationConfirmation, ConversationImage, ConversationLink, ConversationMessage
 from app.services.conversation import limits, signals
+from app.services.conversation.authority import resolve_link
 from app.services.conversation.images import images_available, images_in_a_day
 from app.services.conversation.links import is_code_text, redeem_code, users_supervisors
-from app.services.conversation.notices import notify
+from app.services.conversation.notices import missed_notice, notify
 from app.services.conversation.outbound import enqueue, lock_transaction
 from app.services.conversation.states import move
 from app.services.conversation.store import add_message, guarded_write
@@ -232,6 +233,36 @@ async def receive(db: AsyncSession, event: InboundEvent, *, now: datetime) -> In
         if event.images:
             signals.wake_loader()
     return result
+
+
+async def record_missed(
+    db: AsyncSession, link_id: int, found: Sequence[tuple[str, datetime]], *, at_least: bool,
+    proved: Callable[[ConversationLink], bool], now: datetime,
+) -> int:
+    """Of the messages that the channel has, store those that never came, and tell the owner once. Then commit.
+
+    All are stored with the notice, or none. A stored one is never delivered: a late event finds its row.
+    """
+    async with _transaction(db):
+        if isinstance(await resolve_link(db, link_id, now=now), str):
+            return 0
+        link = await db.get_one(ConversationLink, link_id, populate_existing=True)
+        if not proved(link):
+            return 0
+        missed = []
+        for message_id, sent_at in found:  # oldest first
+            event = InboundEvent(
+                channel=link.channel, account_key=link.account_key, chat_key=link.chat_key,
+                sender_key=link.sender_key, sender_alt_key=link.sender_alt_key, external_message_id=message_id,
+                sent_at=sent_at, content_kind="other", entry_method="unknown", text=None)
+            if await _known(db, event) is None and not await _sent_before_link(db, link, sent_at):
+                # As any message, it can take a "yes" back.
+                await _store(db, link, event, state="failed", reason="not_connected", now=now)
+                missed.append(sent_at)
+        if missed:
+            body = missed_notice(len(missed), missed[0], missed[-1], at_least=at_least)
+            await enqueue(db, link, kind="notice", body=body, now=now)
+    return len(missed)
 
 
 async def _change(db: AsyncSession, given: InboundEvent, change: Change, now: datetime) -> int | None:
