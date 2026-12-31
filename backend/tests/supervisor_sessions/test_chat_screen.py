@@ -8,7 +8,7 @@ import pytest
 
 from app.services import unsent_prompt_service
 from app.services.supervisor_sessions.chat_screen import (
-    MEASURED_VERSIONS, box_holds, read_chat_screen, sent_after_enter,
+    MAX_SCREEN_CHARS, MEASURED_VERSIONS, box_holds, read_chat_screen, sent_after_enter,
 )
 
 ROOT = Path(__file__).parents[1] / "fixtures" / "chat_screens"
@@ -67,6 +67,39 @@ def above_line(provider: str, name: str, added: list[str]) -> str:
     return "\n".join(lines[:top] + ["\x1b[0m" + added[0], *added[1:]] + lines[top:])
 
 
+def with_art(shown: str, more: str = "") -> str:
+    """200 by 60: the input line of a capture below 56 rows of blocks. Each cell has two colours of its own (#3673)."""
+    lines = shown.rstrip("\n").split("\n")
+    foot = lines[rules(lines)[0]:]
+    art = ["".join(f"\x1b[38;2;{100 + row};{100 + column % 150};200m\x1b[48;2;200;{100 + row};{100 + column % 150}m{more}▀"
+                   for column in range(200)) + "\x1b[0m" for row in range(60 - len(foot))]
+    return "\n".join(art + foot)
+
+
+@BOTH
+@pytest.mark.parametrize(("more", "least"), [("", 400_000), ("\x1b[1;2;3;4;5;9m" * 3 + "\x1b[29m", 933_925)],
+                         ids=["two colours", "the largest that was measured"])
+def test_large_colourful_screen_is_read(provider, more, least):
+    """With other styles in each cell, tmux gave 933,925 bytes at 200 by 60 (#3673)."""
+    shown = with_art(screen(provider, "idle-200x50"), more)
+    assert least <= len(shown) <= MAX_SCREEN_CHARS
+    assert read_chat_screen(provider, shown).kind == "empty_input"
+    lines = shown.split("\n")
+    top = rules(lines)[0]
+    asked = "\n".join([*lines[:top], " esc to cancel", *lines[top:]])
+    assert read_chat_screen(provider, asked).kind == "prompt"
+
+
+@BOTH
+def test_screen_above_the_limit_is_unknown(provider):
+    shown = screen(provider, "idle-200x50")
+    # Spaces at the end of a row change no cell, so only the length differs.
+    longest = shown.replace("\n", " " * (MAX_SCREEN_CHARS - len(shown)) + "\n", 1)
+    assert len(longest) == MAX_SCREEN_CHARS
+    assert read_chat_screen(provider, longest).kind == "empty_input"
+    assert read_chat_screen(provider, longest + " ").kind == "unknown"
+
+
 @pytest.mark.parametrize(("provider", "name"), CAPTURES)
 def test_every_capture(provider, name):
     entry, shown = CAPTURES[provider, name], screen(provider, name)
@@ -88,7 +121,7 @@ def test_unknown_screen_is_never_empty(provider):
     variants = {
         "nothing": "",
         "other program": "user@host:~$ ",
-        "too long": screen(provider, "idle-80x24") + " " * 70000,
+        "too long": screen(provider, "idle-80x24") + " " * MAX_SCREEN_CHARS,
         "other glyph": "\n".join(lines).replace(GLYPH[provider][0], ">"),
         "narrower than any measured terminal": "\n".join(lines).replace("─" * 80, "─" * 79),
         "rules of different length": "\n".join(lines[:top] + [lines[top] + "─"] + lines[top + 1:]),
