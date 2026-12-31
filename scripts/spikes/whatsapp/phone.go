@@ -16,9 +16,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mdp/qrterminal/v3"
+	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -41,11 +43,22 @@ type phone struct {
 
 	// The calls that reach WhatsApp. Tests replace them.
 	dial    func() error
+	hangUp  func()
 	codes   func(context.Context) (<-chan whatsmeow.QRChannelItem, error)
 	deliver func(context.Context, types.JID, *waE2E.Message, ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
 	logout  func(context.Context) error
 	upload  func(context.Context, []byte, whatsmeow.MediaType) (whatsmeow.UploadResponse, error)
 	fetch   func(context.Context, whatsmeow.DownloadableMessage, whatsmeow.File) error
+
+	// The reconnect of link.go.
+	lost    chan bool   // true: dial at once
+	linking atomic.Bool // a new link, whose restart has no wait
+	final   atomic.Bool
+	upSince atomic.Int64
+	stop    context.CancelFunc
+	now     func() time.Time
+	after   func(time.Duration) <-chan time.Time // the wait before an attempt
+	expire  func(time.Duration) <-chan time.Time // the sign-in limit
 }
 
 // openReal opens the real library. It does not connect: run does that after the
@@ -67,7 +80,7 @@ func openPhone(ctx context.Context, s *spike, eventBuffer bool) (*phone, error) 
 	if err != nil {
 		return nil, err
 	}
-	box := sqlstore.NewWithDB(db, "sqlite3", nil)
+	box := sqlstore.NewWithDB(db, "sqlite3", sourceLog{s})
 	if err := box.Upgrade(ctx); err != nil {
 		return nil, err
 	}
@@ -76,20 +89,32 @@ func openPhone(ctx context.Context, s *spike, eventBuffer bool) (*phone, error) 
 		return nil, err
 	}
 	s.stores(device)
-	client := whatsmeow.NewClient(device, sourceLog{&s.direct})
+	client := whatsmeow.NewClient(device, sourceLog{s})
+	productSettings(client)
+	useSignalLog(s)
+	lines := s.contextLog()
+	client.BackgroundEventCtx = lines.WithContext(context.Background())
+	// The library is about to repeat a message of ours: the other side asked for it.
+	client.PreRetryCallback = func(_ *events.Receipt, id types.MessageID, _ int, _ *waE2E.Message) bool {
+		s.ofOurs("repeat_started", id, "retry_request")
+		return true
+	}
 	client.SynchronousAck = true            // the receipt waits for the handler
 	client.ManualHistorySyncDownload = true // no history download
 	client.EnableDecryptedEventBuffer = eventBuffer || s.ownStore
 	// 32 bytes more than the limit: a file on the server has padding and a check value.
-	client.SetMediaHTTPClient(mediaClient(s.maxDownload+32, http.DefaultTransport.(*http.Transport).Clone()))
+	client.SetMediaHTTPClient(mediaClient(s.maxDownload+32,
+		halfway{http.DefaultTransport.(*http.Transport).Clone(), func() { s.reach("during-upload") }}))
 	p := &phone{spike: s, client: client, db: db, up: make(chan struct{}), wait: 2 * time.Minute, show: os.Stdout,
 		dial: client.Connect, codes: client.GetQRChannel, deliver: client.SendMessage, logout: client.Logout,
-		upload: client.Upload, fetch: client.DownloadToFile}
+		upload: client.Upload, fetch: client.DownloadToFile, hangUp: client.Disconnect,
+		lost: make(chan bool, 1), now: time.Now, after: time.After, expire: time.After}
 	client.AddEventHandlerWithSuccessStatus(p.handle)
 	return p, nil
 }
 
 func (p *phone) handle(evt any) bool {
+	p.link(evt)
 	switch e := evt.(type) {
 	case *events.Message:
 		m := convert(e)
@@ -116,13 +141,8 @@ func (p *phone) handle(evt any) bool {
 			log.Print("chosen chat not removed: ", scrub(err.Error()))
 		}
 	case *events.Receipt:
-		for _, id := range e.MessageIDs {
-			p.spike.mu.Lock()
-			_, ours := p.spike.ours[id]
-			p.spike.mu.Unlock()
-			if ours {
-				p.spike.note("receipt", id, cmp.Or(string(e.Type), "delivered"))
-			}
+		for _, id := range e.MessageIDs { // "retry": the other side asks for the message again
+			p.spike.ofOurs("receipt", id, cmp.Or(string(e.Type), "delivered"))
 		}
 	default: // every other event: the name of its type only
 		if _, ok := evt.(*events.Connected); ok {
@@ -191,6 +211,7 @@ func downloadable(msg *waE2E.Message) (whatsmeow.DownloadableMessage, bool) {
 func (p *phone) Connect(ctx context.Context) error {
 	var codes <-chan whatsmeow.QRChannelItem
 	if p.client.Store.ID == nil {
+		p.linking.Store(true)
 		var err error
 		if codes, err = p.codes(ctx); err != nil {
 			return err
@@ -211,6 +232,12 @@ func (p *phone) Connect(ctx context.Context) error {
 			}
 		}
 	}
+	// After the link: a restart that the library asked for during it waits in p.lost.
+	if p.stop == nil {
+		var keep context.Context
+		keep, p.stop = context.WithCancel(ctx)
+		go p.reconnect(keep)
+	}
 	select {
 	case <-p.up:
 		return nil
@@ -225,12 +252,17 @@ func (p *phone) Own() []string { return ownIDs(p.client.Store) }
 
 func (p *phone) NewID() string { return p.client.GenerateMessageID() }
 
+// counted gives a context of the program the logger whose lines are counted.
+func (p *phone) counted(ctx context.Context) context.Context {
+	return zerolog.Ctx(p.client.BackgroundEventCtx).WithContext(ctx)
+}
+
 func (p *phone) Send(ctx context.Context, to, id, text string) (time.Time, error) {
 	jid, err := types.ParseJID(to)
 	if err != nil {
 		return time.Time{}, err
 	}
-	resp, err := p.deliver(ctx, jid, &waE2E.Message{Conversation: proto.String(text)},
+	resp, err := p.deliver(p.counted(ctx), jid, &waE2E.Message{Conversation: proto.String(text)},
 		whatsmeow.SendRequestExtra{ID: id})
 	return resp.Timestamp, err
 }
@@ -249,6 +281,7 @@ func (p *phone) SendFile(ctx context.Context, to, id string, file trial) (time.T
 	if file.Type == "image/jpeg" {
 		kind = whatsmeow.MediaImage
 	}
+	ctx = p.counted(ctx)
 	up, err := p.upload(ctx, file.Data, kind)
 	if err != nil {
 		return time.Time{}, errUpload
@@ -270,7 +303,8 @@ func (p *phone) Linked() bool { return p.client.Store.ID != nil }
 // Unlink logs the device out, then deletes the session. The results stay.
 // When the logout fails, the session stays, so that you can try again.
 func (p *phone) Unlink(ctx context.Context) error {
-	if err := p.logout(ctx); err != nil {
+	p.halt()
+	if err := p.logout(p.counted(ctx)); err != nil {
 		return err
 	}
 	p.db.Close()
@@ -282,7 +316,15 @@ func (p *phone) Unlink(ctx context.Context) error {
 	return nil
 }
 
+// halt ends the reconnect.
+func (p *phone) halt() {
+	if p.stop != nil {
+		p.stop()
+	}
+}
+
 func (p *phone) Close() error {
+	p.halt()
 	p.client.Disconnect()
 	return p.db.Close()
 }

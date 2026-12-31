@@ -736,7 +736,8 @@ def _changed(value, column=None):
     """A different value of the same kind, for any revision column (a null takes its column type)."""
     if value is None and column is not None:
         kind = column.type.python_type
-        return {datetime: SETTLED_AT, int: 7, str: "changed", dict: {"changed": True}, list: ["changed"]}[kind]
+        return {bool: True, datetime: SETTLED_AT, int: 7, str: "changed",
+                dict: {"changed": True}, list: ["changed"]}[kind]
     if isinstance(value, bool):
         return not value
     if isinstance(value, int):

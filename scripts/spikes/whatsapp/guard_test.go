@@ -80,6 +80,7 @@ func TestEventBufferNeedsATestFolder(t *testing.T) {
 	refused("a second mark", dir, "new or empty", "-new-test-folder")
 	refused("an own number", dir, "for test accounts only", "-own", "-event-buffer")
 	refused("an own store without -own", t.TempDir(), "needs -own", "-own-store")
+	refused("a kill point without a buffer", t.TempDir(), "needs a buffer", "-kill", "after-commit")
 	if err := run(context.Background(), []string{"-dry", "-state", dir, "-event-buffer", "-send", "1", "-every", "0"}); err != nil {
 		t.Fatal(err)
 	}

@@ -18,7 +18,12 @@ The commands without `-dry` connect to WhatsApp. Run them only for the trial.
     go run . -dry -state /tmp/spike-dry -send 3 -every 0
     go run . -dry -state /tmp/spike-dry -send 3 -every 0 -lose-answer 1
     go run . -dry -state /tmp/spike-dry -files -every 0 -download-after 1s
+    go run . -dry -state /tmp/spike-dry -send 1 -every 0 -kill before-store
+    go run . -dry -state /tmp/spike-dry -files -every 0 -kill during-upload
     go run . -dry -state /tmp/spike-dry-own -own -own-store -send 3 -every 0
+    go run . -dry -state /tmp/spike-dry-own -own -own-store -send 1 -every 0 -kill before-clear
+
+With a buffer option, the dry run uses a session file in that folder. A stand-in replaces the decryption, so it proves nothing about a real message.
 
 ## Message shapes and the receiver (#3554)
 
@@ -34,6 +39,25 @@ The receiver stands where the factory will stand. It stores and syncs the id and
 | Lost answer | Needs a buffer: use the commands in "The buffer" below. Send a numbered message, stop, run again without `-lose-answer 1`, and read `receiver`. If it arrives again, it is `refused_repeat`. |
 
 Without a buffer a second delivery cannot be decrypted and does not reach the program. Then `answer_lost` is its only record, and `received.jsonl` has it once.
+
+## Kills, reconnect, warnings and repeats (#3599)
+
+The library does not reconnect by itself and keeps no store of sent messages, as in the product. The program reconnects with the product's waits (1 second to 5 minutes), and records each attempt as `reconnect`. Only the restart that ends a new link has no wait.
+
+| Step | Command or action | What to read |
+|---|---|---|
+| Kill before the store | `go run . -kill before-store` Send a numbered message. Run again without `-kill`. | Whether it arrives again. `received.jsonl` shows if the receiver has it. Without a buffer the same delivery cannot be decrypted again. |
+| Kill during an upload | `go run . -files -kill during-upload`, then `go run .` | The file goes again with the same id. Record how many the phone shows. |
+| Cut a send | Cut the network during `go run . -send 50`. | `send_interrupted`, then `sent`: the library repeated it by itself. `library_gave_up`: it did not. |
+| Asked again | Send with `go run . -files`, stop the program, start it again. Record what the phone does. | `receipt` with `retry` and the file kind: the other side asks again. `repeat_started`: the library had a copy and begins to repeat. After a restart it has none. |
+
+- A request and `repeat_started` are not delivery. Only a later `receipt` with `delivered` or `read` shows delivery.
+- After a repeated request, record on the phone if the file arrives, and only once. The program cannot make a phone ask.
+- At `during-upload`, half of the body was handed to the network layer. What the server got is not known.
+- `library.json` counts the library's warnings and errors by their fixed format, without arguments.
+- In an `-own` run, `another chat,` marks a line written while a message of another chat is handled, from its decryption on. Other lines, also from background work, have no mark.
+- The library has two more loggers, and both are counted. Its second logger is counted by its fixed message. The Signal library's lines are counted as `signal` with the file and line, never the message.
+- `error: Failed to clear buffered event plaintext` means that message text stays in the session file.
 
 ## Files and downloads (#3600)
 
@@ -106,6 +130,16 @@ The library's buffer needs a folder that was marked before anything else was in 
 Use it only with numbered messages. For an own number, use `-own -own-store` and the folder of that number instead. In a second run of each, replace `-lose-answer 1` with `-kill in-handler`, and run again without it.
 
 The mark does not prove that the account is a test account. The person who runs the trial is responsible for that. The program refuses `-event-buffer` with `-own`, and in a folder without the mark.
+
+### Kill points
+
+Each needs a buffer and fires at a numbered message that gets a row. Run the same command again without `-kill`. A message of protocol 3 reaches none of them.
+
+| Option | The kill comes | After the restart, look for |
+|---|---|---|
+| `-kill before-commit` | before the decryption is committed | whether it arrives again and is `stored` |
+| `-kill after-commit` | after the commit, before the receiver | `stored` |
+| `-kill before-clear` | after the receiver, before the buffer is emptied | `refused_repeat` |
 
 ## Own number: what is accepted and stored
 

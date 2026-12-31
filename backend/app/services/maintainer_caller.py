@@ -3,9 +3,14 @@
 from fastapi import HTTPException, Request, WebSocketException
 from starlette.requests import HTTPConnection
 
+from app.config import settings
+
 MAINTAINER_TOKEN_HEADER = "X-Synth-City-Maintainer-Token"
-# (method, path with its prefix). Empty until the message routes arrive (#3229).
-MAINTAINER_ROUTES: frozenset[tuple[str, str]] = frozenset()
+# (method, path with its prefix)
+MAINTAINER_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    (method, settings.api_v1_prefix + "/maintainer/messages" + path)
+    for method, path in (("GET", ""), ("POST", ""), ("POST", "/{message_id}/read"))
+)
 
 
 def maintainer_header_gate(connection: HTTPConnection) -> None:

@@ -93,6 +93,7 @@ RULES = (
     # The actor stays, so that its owner can start a Supervisor again. No digest looks like this.
     Rule("mail_external_actors", {"token_hash": "'ended:' || id", "browser_session_id": "NULL"}),
     Rule("factory_maintainers", _once("ended_at")),
+    Rule("maintainer_messages"),
     Rule("mail_agent_sessions", _once("closed_at") | {"wake_enabled": "0", "mailbox_status": "'offline'"}
          | _empty("capability_token_hash cwd tmux_target pane_id pid bound_pane_pid bound_pane_proc_start")),
     Rule("conversation_links", {"removed_at": ":now", "removed_reason": "'rehearsal'"}, "removed_at IS NULL"),
@@ -110,6 +111,7 @@ RULES = (
     Rule("github_attempt_scope_revisions",
          {"status": "'cancelled'", "cancelled_at": ":now", "cancellation_reason": "'rehearsal'"},
          f"status NOT IN {ENDED_REVISIONS}"),
+    Rule("github_attempt_scope_revisions", _empty("previous_initial_ack_at initial_ack_restored")),
     Rule("github_head_reviews", {"status": "'superseded'", "ended_at": ":now"}, "status = 'active'"),
     Rule("github_revision_reviews", {"status": "'superseded'", "ended_at": ":now"}, "status = 'active'"),
     Rule("github_required_check_watches", None, "completion_kind IS NULL"),
@@ -212,7 +214,7 @@ conversation_confirmations:60a80505 conversation_images:314bbe1f conversation_li
 conversation_messages:813620b2 conversation_parts:f682a7c9
 dependency_display_decisions:8673ad0f factory_audit_events:453e120d factory_context_keys:98964c0f
 factory_instance:f6a87c4e factory_maintainers:ad60bde4 factory_result_cursors:fcd35727 factory_supervisor_binding:092f6f7b factory_users:e044a5b8
-github_accepted_source_imports:7f8b5aa9 github_approval_requests:73926a74 github_attempt_scope_revisions:b9925e82
+github_accepted_source_imports:7f8b5aa9 github_approval_requests:73926a74 github_attempt_scope_revisions:218729db
 github_backlog_coordination:ec202514 github_check_run_history:d6f590db github_check_run_history_coverage:7fe4ca1f
 github_commit_status_history:762572a3 github_delivery_policy_events:cce1c8d9 github_head_reviews:1d8fb3f5
 github_issue_closures:459b522a github_issue_links:fa99080f github_maintenance_events:24c656fa
@@ -223,10 +225,10 @@ github_repository_names:9196134a github_required_check_recipients:cce689af githu
 github_revision_reviews:e9345029 github_team_progress:f2e382df github_work_items:76775b79
 github_work_progress_snapshots:1bcd65e8 github_workspaces:46e6b8e7
 host_monitoring_exceptions:61d43a62 host_monitoring_gaps:2b91e80c host_monitoring_holds:3545461f
-host_monitoring_levels:51e27464 host_monitoring_mail_count_watermarks:92ee1f71 host_monitoring_readings:7e2c867b
+host_monitoring_levels:9193dfea host_monitoring_mail_count_watermarks:92ee1f71 host_monitoring_readings:7e2c867b
 installation_acknowledgements:599c74e9
 mail_agent_sessions:84bf99f2 mail_external_actors:4007a76e mail_messages:e09c6006 mail_pane_lifecycles:8fae72c2
-mail_receipts:0052b2c8 mail_team_members:87cf42c4 mail_wake_attempts:655a71ce managed_supervisor_runs:1d38442c
+maintainer_messages:4acf0280 mail_receipts:0052b2c8 mail_team_members:87cf42c4 mail_wake_attempts:655a71ce managed_supervisor_runs:1d38442c
 marketplaces:832724d7 mcp_server_cache:18e4cf3b operations_findings:9a75c335 projects:d308ad0a session_cache:24689f36
 signin_attempts:de2eb1e3 slot_change_coverage:7fe4ca1f supervisor_report_grants:bd236dad
 supervisor_run_events:55f24e65 supervisor_sessions:211a25c3 supervisor_writer_reservations:d5eaabd1

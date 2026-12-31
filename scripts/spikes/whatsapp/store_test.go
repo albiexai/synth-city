@@ -20,14 +20,14 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
 	waBinary "go.mau.fi/whatsmeow/binary"
-	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waMsgApplication"
 	"go.mau.fi/whatsmeow/proto/waMsgTransport"
 	"go.mau.fi/whatsmeow/proto/waServerSync"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
-	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -87,10 +87,10 @@ func writes(t *testing.T, db *sql.DB) (all []string) {
 
 // adapter opens the real adapter on a folder. A new folder gets a fake link, saved as the
 // pairing saves it: the stores of the run must be in place right after that.
-func adapter(t *testing.T, dir string, own, ownStore bool) *phone {
+func adapter(t *testing.T, dir string, own, ownStore bool, killAt string) *phone {
 	t.Helper()
 	s, _ := start(t, dir, own)
-	s.ownStore = ownStore
+	s.ownStore, s.killAt = ownStore, killAt
 	p, err := openPhone(context.Background(), s, false)
 	if err != nil {
 		t.Fatal(err)
@@ -104,14 +104,6 @@ func adapter(t *testing.T, dir string, own, ownStore bool) *phone {
 		}
 	}
 	return p
-}
-
-// fakeLink gives a device a fake identity, as a link would, and saves it.
-func fakeLink(ctx context.Context, device *store.Device, id, lid types.JID) error {
-	device.ID, device.LID = &id, lid
-	device.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{0}, AccountSignature: make([]byte, 64),
-		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
-	return device.Save(ctx)
 }
 
 // sender is another fake device, which encrypts with the library's own code.
@@ -182,7 +174,8 @@ func encrypted3(t *testing.T, p *phone, id string, from types.JID, to string) *w
 }
 
 func receive(p *phone, n *waBinary.Node) {
-	p.client.DangerousInternals().HandleEncryptedMessage(context.Background(), n)
+	// The library handles a stanza with this context.
+	p.client.DangerousInternals().HandleEncryptedMessage(p.client.BackgroundEventCtx, n)
 }
 
 func deviceSent(to types.JID, inner *waE2E.Message) *waE2E.Message {
@@ -192,7 +185,7 @@ func deviceSent(to types.JID, inner *waE2E.Message) *waE2E.Message {
 func text(s string) *waE2E.Message { return &waE2E.Message{Conversation: &s} }
 
 // overtaken writes the line of another delivery after each line of this one, as the library
-// can when one message takes more than 50 seconds.
+// can when one message takes more than 5 minutes, or after a reconnect.
 type overtaken struct{ waLog.Logger }
 
 func (o overtaken) Debugf(format string, args ...any) {
@@ -205,7 +198,7 @@ func (o overtaken) Debugf(format string, args ...any) {
 // Guard: the own store and the filter decide the same for each form of a message, and only a
 // message of the own account to itself gets a row. Forms that no phone sends are made here.
 func TestOwnStoreAndFilterAgree(t *testing.T) {
-	p := adapter(t, t.TempDir(), true, true)
+	p := adapter(t, t.TempDir(), true, true, "")
 	group := types.NewJID("123", types.GroupServer)
 	setting := &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{Type: waE2E.ProtocolMessage_EPHEMERAL_SETTING.Enum()}}
 	inGroup := encrypted(t, p, "group", them, deviceSent(ownPhone, text("x")))
@@ -283,14 +276,32 @@ func synced(p *phone, chat types.JID) {
 	}
 }
 
+// batch hands the adapter the message keys of three chats at once, as a history sync does.
+func batch(p *phone) {
+	var all []*waHistorySync.Conversation
+	for _, chat := range []types.JID{ownPhone, them, types.NewJID("123", types.GroupServer)} {
+		all = append(all, &waHistorySync.Conversation{ID: new(chat.String()), Messages: []*waHistorySync.HistorySyncMsg{{Message: &waWeb.WebMessageInfo{
+			Key: &waCommon.MessageKey{FromMe: new(true), ID: new("batch")}, MessageSecret: make([]byte, 32)}}}})
+	}
+	p.client.DangerousInternals().StoreHistoricalMessageSecrets(context.Background(), all)
+}
+
 // Guard: in the mode for an own number no name, setting, key of another chat or text of
 // another person is written at any time: link, traffic, restart and unlink.
 func TestOwnModeWritesOnlyOwnContent(t *testing.T) {
 	// The record sees names and settings where they are stored: a run for a test number.
-	control := adapter(t, t.TempDir(), false, false)
+	control := adapter(t, t.TempDir(), false, false, "")
 	synced(control, them)
 	if got := writes(t, control.db); len(got) < 2 {
 		t.Fatalf("the record misses writes: %v", got)
+	}
+	// Keys that arrive in a batch: a test number keeps all three, an own number one.
+	for own, want := range map[bool]int{false: 3, true: 1} {
+		p := adapter(t, t.TempDir(), own, false, "")
+		batch(p)
+		if got := writes(t, p.db); len(got) != want || !slices.Contains(got, "key "+fakeSelf) {
+			t.Errorf("a batch of keys, own %v: writes %v", own, got)
+		}
 	}
 	withKey := func(m *waE2E.Message) *waE2E.Message {
 		m.MessageContextInfo = &waE2E.MessageContextInfo{MessageSecret: make([]byte, 32)}
@@ -304,14 +315,14 @@ func TestOwnModeWritesOnlyOwnContent(t *testing.T) {
 			receive(p, encrypted(t, p, "them"+id, them, withKey(deviceSent(ownPhone, text("MARKER")))))
 			receive(p, encrypted(t, p, "own"+id, ownPhone, withKey(deviceSent(ownPhone, text("mine")))))
 		}
-		p := adapter(t, dir, true, ownStore)
+		p := adapter(t, dir, true, ownStore, "")
 		traffic(p, "1")
 		if err := p.client.Store.Save(context.Background()); err != nil { // as for a new push name
 			t.Fatal(err)
 		}
 		traffic(p, "2")
 		p.db.Close()
-		p = adapter(t, dir, true, ownStore)
+		p = adapter(t, dir, true, ownStore, "")
 		traffic(p, "3")
 		var seen []string
 		p.logout = func(ctx context.Context) error {
@@ -335,7 +346,7 @@ func TestOwnModeWritesOnlyOwnContent(t *testing.T) {
 // With the buffer off nothing sees the destination of protocol 3: the reason it is count only.
 // A message that cannot be read is count only too.
 func TestOwnModeOnlyCountsWhatHasNoProof(t *testing.T) {
-	p := adapter(t, t.TempDir(), true, false)
+	p := adapter(t, t.TempDir(), true, false, "")
 	broken := encrypted(t, p, "BROKEN", them, text("x"))
 	broken.GetChildren()[0].Content.([]byte)[20] ^= 1
 	receive(p, broken)

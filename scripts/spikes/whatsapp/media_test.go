@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"image/jpeg"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -173,4 +175,53 @@ func TestNoDownloadStartsWhileTheProgramCloses(t *testing.T) {
 	if got := results(t, s); fetched || strings.Count(got, `"event":"download"`) != 1 {
 		t.Errorf("fetched %v:\n%s", fetched, got)
 	}
+}
+
+type sink struct{ read *int }
+
+func (s sink) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		data, err := io.ReadAll(r.Body)
+		*s.read = len(data)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+}
+
+// The kill during an upload comes when half of the body was handed on, and only for an upload.
+func TestTheUploadKillPointIsReachedHalfway(t *testing.T) {
+	for method, want := range map[string][]int{http.MethodPost: {50}, http.MethodGet: nil} {
+		var read int
+		var reached []int
+		body := &counted{Reader: strings.NewReader(strings.Repeat("x", 100))}
+		h := halfway{sink{&read}, func() {
+			if len(reached) == 0 {
+				reached = append(reached, body.n)
+			}
+		}}
+		r, err := http.NewRequest(method, "http://upload.invalid/x", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.ContentLength = 100
+		if _, err := h.RoundTrip(r); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(reached, want) || read != 100 {
+			t.Errorf("%s: reached after %v bytes, want %v; %d handed on", method, reached, want, read)
+		}
+	}
+}
+
+type counted struct {
+	io.Reader
+	n int
+}
+
+func (c *counted) Read(p []byte) (int, error) {
+	n, err := c.Reader.Read(p)
+	c.n += n
+	return n, err
 }

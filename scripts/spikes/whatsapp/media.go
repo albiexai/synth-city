@@ -71,6 +71,38 @@ func blankPDF() []byte {
 	return out.Bytes()
 }
 
+// halfway reaches a kill point when half of an upload was handed to the network layer. That
+// the half left this machine is not known.
+type halfway struct {
+	base  http.RoundTripper
+	reach func()
+}
+
+func (h halfway) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPost && r.Body != nil && r.ContentLength > 1 {
+		r = r.Clone(r.Context())
+		r.Body = &half{r.Body, r.ContentLength / 2, h.reach}
+	}
+	return h.base.RoundTrip(r)
+}
+
+type half struct {
+	io.ReadCloser
+	left  int64
+	reach func()
+}
+
+func (b *half) Read(p []byte) (int, error) {
+	if b.left <= 0 {
+		b.reach()
+	} else if int64(len(p)) > b.left {
+		p = p[:b.left]
+	}
+	n, err := b.ReadCloser.Read(p)
+	b.left -= int64(n)
+	return n, err
+}
+
 var errTooLarge = errors.New("the file is above the size limit")
 
 // mediaClient is the library's client for files. It follows no redirect and reads no download

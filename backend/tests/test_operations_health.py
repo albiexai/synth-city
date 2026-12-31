@@ -9,12 +9,13 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from uuid import UUID
 
 import httpx
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from sqlalchemy import func, select, update
+from sqlalchemy import event, func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models.database  # noqa: F401
@@ -26,7 +27,7 @@ from app.database import Base
 from app.main import health as root_health
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubRequiredCheckWatch, GithubWorkItem, MailAgentSession, MailMessage,
-    GithubWorkspace, MailReceipt, MailTeamMember, OperationsFinding, TeamGithubScope,
+    GithubWorkspace, HostLevel, MailReceipt, MailTeamMember, OperationsFinding, TeamGithubScope,
 )
 from app.services import github_dispatch_scheduler as scheduler_module
 from app.services import operations_health_service as ops_module
@@ -41,9 +42,10 @@ from app.services.github_workspace_service import GithubWorkspaceResetError, git
 from app.services.operations_health_service import (
     ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, ITEM_SKIPPED, MISSING_ADMISSION_POLLS, PLAN_ACK_MINUTES,
     POLL_ROLLED_BACK, SKIPPED_POLLS, VERIFYING_AFTER_MERGE,
-    VERIFYING_AFTER_MERGE_MINUTES, OperationsHealthService,
+    VERIFYING_AFTER_MERGE_MINUTES, HostStart, OperationsHealthService,
 )
 from tests.agent_teams.ready_round import ReadyClient
+from tests.auth_clients import gated_app, member
 
 
 @pytest_asyncio.fixture
@@ -1068,6 +1070,8 @@ SUPERVISOR_SEES = {
     "dependency_base_mismatch": True,
     "dependency_links_unreadable": True,
     "dispatch_round_overdue": True,
+    "host_critical": True,
+    "host_warning": True,
     "installation_check_failed": False,
     "item_skipped": True,
     "plan_unacknowledged": True,
@@ -1092,6 +1096,194 @@ def test_each_finding_kind_has_a_decision_about_its_supervisor_notice():
     payload = _row().payload
     assert {kind: is_supervisor_message(_row(payload={**payload, "kind": kind}))
             for kind in SUPERVISOR_SEES} == SUPERVISOR_SEES
+
+
+# ---- the levels of the host (#3439) ----
+
+def _level(level="warning", start=1):
+    return HostStart(UUID(int=start), level, datetime(2026, 12, 31, 2, 0, 5, 678))
+
+
+async def _teams(ops, *supervisors):
+    async with ops.maker() as db:
+        teams = [AgentTeamPreset(name=f"T{number}", created_by="t", supervisor_actor_id=supervisor)
+                 for number, supervisor in enumerate(supervisors)]
+        db.add_all(teams)
+        await db.commit()
+        return [str(team.id) for team in teams]
+
+
+def _failing_commits(ops, monkeypatch, failing):
+    """Every commit of the service fails while ``failing`` is not empty."""
+    maker = ops.service._session
+
+    def session():
+        opened = maker()
+        commit = opened.commit
+
+        async def checked():
+            if failing:
+                raise _Boom("commit")
+            await commit()
+
+        opened.commit = checked
+        return opened
+
+    monkeypatch.setattr(ops.service, "_session", session)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_host_level_sends_one_message_for_each_team_with_a_supervisor(ops):
+    first, second, third, _without = await _teams(ops, 6, 6, 7, None)
+
+    for _ in range(3):
+        await ops.service.record_host_levels([_level("critical")])
+
+    finding, = await _findings(ops)  # and none about the team without a Supervisor
+    assert (finding.kind, finding.status, finding.occurrences) == ("host_critical", "open", 3)
+    assert finding.notified_at is not None
+    notices = await _notices(ops)
+    assert [(row.audience_id, row.payload["supervisor_actor_id"]) for row in notices] == [
+        (first, 6), (second, 6), (third, 7)]
+    assert len({row.delivery_key for row in notices}) == 3
+    async with ops.maker() as db:
+        for actor, teams in ((6, {first, second}), (7, {third})):
+            seen = await supervisor_inbox(db, SimpleNamespace(id=actor))
+            assert {row.audience_id for row in seen} == teams and len(seen) == len(teams)
+    health = await ops.service.health()  # without a layout file
+    assert (health["health"], health["reasons"]) == ("degraded", ["host_critical"])
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_each_start_of_a_host_level_is_told_once(ops):
+    """All starts have the same clock time. Only their IDs differ."""
+    await _teams(ops, 6)
+    rounds = [
+        ([_level()], 1), ([_level()], 1),  # it goes on
+        ([_level("critical", 2)], 2), ([], 2),
+        ([_level(start=3)], 3),  # it ended and starts again, and the clock shows the old time
+        ([_level(start=3), _level(start=4)], 4), ([_level(start=4)], 4),  # two in one reading, one ends
+        ([_level(start=4), _level("critical", 4)], 5),  # the level counts, also with one ID
+        ([_level(start=4), _level("critical", 4), _level("normal", 5)], 5),
+    ]
+    for levels, messages in rounds:
+        await ops.service.record_host_levels(levels)
+        assert len({row.delivery_key for row in await _notices(ops)}) == messages
+        assert {(row.kind, row.subject) for row in await _findings(ops, status="open")} == {
+            (f"host_{row.level}", f"host:{row.start_id}") for row in levels if row.level != "normal"}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_new_controller_during_a_host_level_sends_nothing_again(ops):
+    await _teams(ops, 6)
+    async with ops.maker() as db:
+        db.add_all([HostLevel(factory_id=UUID(int=7), source_key=source, reason="free_space", level="critical",
+                              started_at=datetime(2026, 12, 31, 2)) for source in ("one", "two")])
+        await db.commit()
+
+    async def stored():
+        async with ops.maker() as db:
+            return [HostStart(row.start_id, row.level, row.started_at) for row in await db.scalars(select(HostLevel))]
+
+    await ops.service.record_host_levels(await stored())
+    restarted = OperationsHealthService()
+    restarted._session = ops.maker
+
+    await restarted.record_host_levels(await stored())
+    await restarted.record_host_levels([])  # a caller that did not know the levels yet
+    await restarted.record_host_levels(await stored())
+
+    assert len(await _notices(ops)) == 2
+    assert [row.status for row in await _findings(ops)] == ["resolved", "resolved", "open", "open"]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong", [
+    HostLevel(), *(_level(start=8)._replace(**{field: value}) for field, value in [
+        ("start_id", None), ("start_id", "wrong-4711"), ("started_at", None),
+        ("level", None), ("level", "unknown"), ("level", "critcal-4711")])])
+@pytest.mark.parametrize("end", [[], [_level("normal", 8)]])
+async def test_a_wrong_host_level_does_not_reach_the_caller(ops, wrong, end, caplog, monkeypatch):
+    await _teams(ops, 6)
+    failing = []
+    _failing_commits(ops, monkeypatch, failing)
+    await ops.service.record_host_levels([_level("critical", 8)])
+    failing.append(True)
+    await ops.service.record_host_levels([_level("critical", 8), _level(start=9)])  # 9 waits for the database
+    failing.clear()
+    caplog.clear()
+
+    for levels in ([wrong], [_level(start=10), wrong]):
+        await ops.service.record_host_levels(levels)
+        assert [(row.kind, row.status) for row in await _findings(ops)] == [("host_critical", "open")]
+        assert (await ops.service.health())["health"] == "degraded" and len(await _notices(ops)) == 1
+    assert caplog.text.count("operations detection failed (levels of the host)") == 2
+    assert "4711" not in caplog.text and "unknown'" not in caplog.text
+
+    await ops.service.record_host_levels([_level("critical", 8)])  # 9 is told now, 10 was never accepted
+    assert [(row.kind, row.status) for row in await _findings(ops)] == [
+        ("host_critical", "open"), ("host_warning", "resolved")]
+    assert len(await _notices(ops)) == 2
+    await ops.service.record_host_levels(end)
+    assert (await ops.service.health())["health"] == "ok" and len(await _notices(ops)) == 2
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["message", "commit"])
+@pytest.mark.parametrize("ended", [False, True])
+async def test_a_host_message_that_could_not_be_stored_is_sent_later(ops, monkeypatch, boundary, ended):
+    await _teams(ops, 6, 7)
+    failing = [True]
+    if boundary == "commit":
+        _failing_commits(ops, monkeypatch, failing)
+    else:
+        def second_message(_mapper, _connection, row):
+            if failing and row.audience_id == "2":
+                raise _Boom("message")
+
+        event.listen(MailMessage, "before_insert", second_message)
+    try:
+        await ops.service.record_host_levels([_level("critical")])
+        present = [] if ended else [_level("critical")]
+        await ops.service.record_host_levels(present)
+        assert await _findings(ops) == [] and await _notices(ops) == []  # nothing half stored
+
+        failing.clear()
+        await ops.service.record_host_levels(present)
+        await ops.service.record_host_levels(present)
+    finally:
+        if boundary == "message":
+            event.remove(MailMessage, "before_insert", second_message)
+
+    finding, = await _findings(ops)
+    assert finding.status == ("resolved" if ended else "open")
+    notices = await _notices(ops)
+    assert [row.audience_id for row in notices] == ["1", "2"]
+    assert all("2026-12-31 02:00 UTC" in row.body_markdown for row in notices)
+    assert all(("has ended" in row.body_markdown) is ended for row in notices)
+    assert all(("stays open" in row.body_markdown) is not ended for row in notices)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_member_sees_no_folder_and_no_number_of_a_host_level(ops):
+    await _teams(ops, 6)
+    await ops_module.operations_health_service.record_host_levels([_level("critical")])
+
+    with gated_app(ops.maker) as app:
+        async with ops.maker() as db, member(app, db) as caller:
+            for path in ("/api/v1/health/findings", "/api/v1/agent-mail/messages", "/api/v1/health"):
+                answer = await caller.get(path)
+                assert answer.status_code == 200 and "host_critical" in answer.text
+            finding, = (await caller.get("/api/v1/health/findings")).json()["findings"]
+            assert finding["subject"] == f"host:{UUID(int=1)}"
+            assert finding["detail"] == ("The computer of the factory has a problem at the level critical since "
+                                         "2026-12-31 02:00 UTC. An admin must look at it.")
 
 
 # ---- atomicity and isolation ----

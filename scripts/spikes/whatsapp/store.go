@@ -1,4 +1,5 @@
-// The stores of a run. In the mode for an own number, contact names, chat settings and the message keys of other chats are not stored. With
+// The stores of a run, and the kill points around the library's buffer. In the mode for an own
+// number, contact names, chat settings and the message keys of other chats are not stored. With
 // -own-store, the buffer keeps only a message of the own account to itself.
 package main
 
@@ -14,7 +15,6 @@ import (
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -59,6 +59,9 @@ func buffered(plaintext []byte) incoming {
 // sets its own stores again when it saves a new device.
 func (s *spike) stores(device *store.Device) {
 	wrap := func(device *store.Device) {
+		if slices.Contains(commitPoints, s.killAt) {
+			device.EventBuffer = &killBuffer{EventBuffer: device.EventBuffer, reach: s.reach}
+		}
 		if !s.own {
 			return
 		}
@@ -111,26 +114,30 @@ func (o ownSecrets) PutMessageSecrets(ctx context.Context, all []store.MessageSe
 	return o.MsgSecretStore.PutMessageSecrets(ctx, kept)
 }
 
-// sourceLog writes nothing. Before each decryption the library names the source in a debug
-// line, and only there can the own store learn that a message came in a group. The library
-// then decrypts and stores on the same goroutine, so the note is kept for that goroutine.
-type sourceLog struct{ direct *sync.Map }
+// sourceLog is the library's log. It writes none of its text. Before each decryption the
+// library names the source in a debug line, and only there can the own store learn that a
+// message came in a group. The library then decrypts and stores on the same goroutine, so the
+// note is kept for that goroutine. Warnings, errors and repeats are in library.go.
+type sourceLog struct{ s *spike }
 
 func (l sourceLog) Debugf(format string, args ...any) {
 	if format == "Decrypting message from %s" && len(args) == 1 {
 		source, _ := args[0].(string) // "chat", or "sender in chat"
 		chat := source[strings.LastIndex(source, " ")+1:]
 		if strings.HasSuffix(chat, "@"+types.DefaultUserServer) || strings.HasSuffix(chat, "@"+types.HiddenUserServer) {
-			l.direct.Store(goroutine(), true)
+			l.s.direct.Store(goroutine(), true)
 		} else {
-			l.direct.Delete(goroutine())
+			l.s.direct.Delete(goroutine())
 		}
+		if l.s.own && !slices.Contains(l.s.lib.Own(), bare(chat)) {
+			l.s.others.Store(goroutine(), true)
+		} else {
+			l.s.others.Delete(goroutine())
+		}
+		return
 	}
+	l.s.interrupted(format, args)
 }
-func (sourceLog) Infof(string, ...any)      {}
-func (sourceLog) Warnf(string, ...any)      {}
-func (sourceLog) Errorf(string, ...any)     {}
-func (l sourceLog) Sub(string) waLog.Logger { return waLog.Noop }
 
 // goroutine is the number of this goroutine, from the first line of its stack.
 func goroutine() string {
@@ -190,4 +197,45 @@ func (b ownBuffer) PutBufferedEvent(ctx context.Context, hash [32]byte, plaintex
 		return nil
 	}
 	return b.EventBuffer.PutBufferedEvent(ctx, hash, plaintext, at)
+}
+
+var commitPoints = []string{"before-commit", "after-commit", "before-clear"}
+
+type commitKey struct{}
+
+// killBuffer reaches the kill points around the buffer, for a numbered message that gets a row.
+type killBuffer struct {
+	store.EventBuffer
+	reach    func(string)
+	numbered sync.Map // the hashes of the rows of this run
+}
+
+func (k *killBuffer) DoDecryptionTxn(ctx context.Context, fn func(context.Context) error) error {
+	hit := new(bool)
+	err := k.EventBuffer.DoDecryptionTxn(ctx, func(ctx context.Context) error {
+		err := fn(context.WithValue(ctx, commitKey{}, hit))
+		if err == nil && *hit {
+			k.reach("before-commit")
+		}
+		return err
+	})
+	if err == nil && *hit {
+		k.reach("after-commit")
+	}
+	return err
+}
+
+func (k *killBuffer) PutBufferedEvent(ctx context.Context, hash [32]byte, plaintext []byte, at time.Time) error {
+	if hit, ok := ctx.Value(commitKey{}).(*bool); ok && numbered.MatchString(buffered(plaintext).Text) {
+		*hit = true
+		k.numbered.Store(hash, true)
+	}
+	return k.EventBuffer.PutBufferedEvent(ctx, hash, plaintext, at)
+}
+
+func (k *killBuffer) ClearBufferedEventPlaintext(ctx context.Context, hash [32]byte) error {
+	if _, ok := k.numbered.Load(hash); ok {
+		k.reach("before-clear")
+	}
+	return k.EventBuffer.ClearBufferedEventPlaintext(ctx, hash)
 }

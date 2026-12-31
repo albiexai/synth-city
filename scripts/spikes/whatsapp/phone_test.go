@@ -78,6 +78,9 @@ func TestPhoneConnectWaitsForTheConnectedEvent(t *testing.T) {
 	if err := p.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if !p.linking.Load() {
+		t.Error("a new link: its restart would have a wait")
+	}
 	p.handle(&events.Connected{}) // a reconnect sends it again
 	if p.show.(*bytes.Buffer).Len() == 0 || strings.Contains(results(t, p.spike), "fake-qr") {
 		t.Error("the QR code was not shown, or it was recorded")

@@ -18,7 +18,7 @@ from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubWorkItem, MailAgentSession, TeamGithubScope,
     GithubWorkspace, MailMessage,
 )
-from app.models.schemas import MailApprovalRequestCreate, MailMessageCreate
+from app.models.schemas import MailApprovalRequestCreate, MailDecisionRequest, MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
 from app.services.github_app_auth_service import GithubAppMintError, github_app_auth_service
@@ -2350,6 +2350,9 @@ async def _assert_verification_does_not_advance_a_stopped_amendment_round(db, he
         await github_approval_service.decide_continuation(db, a.item,
             authenticated_leader_member_id=a.leader.id, decision=decision, reason='Stopped round',
             request_id=request.id)
+        if decision == 'rejected':
+            notice, _ = await github_approval_service.ensure_continuation_decision_message(db, a.item, request, revision)
+            assert "A new amendment is necessary." in notice.body_markdown
     client = _Client(pull=a.pull, check_runs=[{'name': 'backend', 'status': 'completed', 'conclusion': 'success'}])
     await github_verification_service.process_scope(db, a.scope, client=client)
     await db.refresh(a.item)
@@ -2371,6 +2374,131 @@ async def _prepare_open_pull(db, a, monkeypatch):
     a.item.dispatch_base_ref = "release/v4.1"
     a.scope.merge_policy = "auto"
     await db.commit()
+
+
+async def _first_plan_amendment(db, a):
+    session = await db.scalar(select(MailAgentSession).where(MailAgentSession.member_id == a.leader.id))
+    await agent_mail.decide_work_item(MailDecisionRequest(
+        work_item_id=a.item.id, dispatch_nonce=a.item.dispatch_nonce, approval_request_id=a.approval.id,
+        decision="approved", reason=a.approval.reason,
+    ), session, db)
+    assert (await github_dispatch_service.record_ack_received(db, a.item, a.scope)).ok
+    revision, request, _ = await github_approval_service.create_scope_amendment_request(
+        db, a.item, a.scope, **amendment(a))
+    await github_approval_service.ensure_continuation_request_message(db, a.item, request, revision)
+    return revision, request
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_file", [False, True])
+async def test_rejection_restores_the_original_first_plan_merge_scope(db, healthy_attempt, monkeypatch, extra_file):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=extra_file)
+    revision, request = await _first_plan_amendment(db, a)
+    assert a.item.ack_received_at is None
+    await github_approval_service.decide_continuation(
+        db, a.item, authenticated_leader_member_id=a.leader.id,
+        decision="rejected", reason="Keep the first plan", request_id=request.id)
+    receipt, _ = await github_approval_service.ensure_continuation_decision_message(db, a.item, request, revision)
+    await db.refresh(a.item)
+    assert "Your first plan is valid again" in receipt.body_markdown
+    assert a.item.ack_received_at == revision.previous_initial_ack_at
+    assert a.item.ack_approval_round == a.approval.approval_round < a.item.approval_round_count
+
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    if extra_file:
+        assert a.item.status_note == "initial_paths_out_of_scope: 'src/added.py'"
+        assert client.merge_calls == 0
+    else:
+        assert a.item.dispatch_status == "merged"
+        assert client.merge_head_shas == [a.head]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["cancelled", "expired_pending", "expired_approved"])
+async def test_an_unactivated_amendment_can_end_without_losing_the_first_plan(db, healthy_attempt, ending):
+    a = healthy_attempt
+    revision, request = await _first_plan_amendment(db, a)
+    if ending == "cancelled":
+        await github_approval_service.cancel(db, request, requester_member_id=a.owner.id)
+    else:
+        if ending == "expired_approved":
+            await github_approval_service.decide_continuation(
+                db, a.item, authenticated_leader_member_id=a.leader.id,
+                decision="approved", reason="Await owner", request_id=request.id)
+        assert await github_approval_service.expire_continuation_if_needed(
+            db, request, revision, now=revision.expires_at) == ending
+    await db.refresh(a.item)
+    assert a.item.ack_received_at is not None
+    assert a.item.active_scope_revision == 0
+    assert await github_verification_service._approval_gate_reason(db, a.scope, a.item) is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", ["owner", "leader", "dispatch", "lease"])
+async def test_amendment_expiry_cannot_restore_an_ack_for_a_changed_binding(db, healthy_attempt, binding):
+    a = healthy_attempt
+    revision, request = await _first_plan_amendment(db, a)
+    if binding in {"owner", "leader"}:
+        slot, _, _ = await new_amendment_owner(db, a)
+        if binding == "owner":
+            a.item.owner_slot_id = slot.id
+        else:
+            a.preset.leader_slot_id = slot.id
+    elif binding == "dispatch":
+        a.item.dispatch_nonce = "later-fixture-dispatch"
+    else:
+        a.workspace.leased_item_id = a.workspace.lease_token = None
+    await db.commit()
+
+    assert await github_approval_service.expire_continuation_if_needed(
+        db, request, revision, now=revision.expires_at) == "expired_pending"
+    await db.refresh(a.item)
+    assert a.item.ack_received_at is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release_at", ["before_merge", "last_path_read"])
+async def test_the_merge_gate_rechecks_a_restored_acknowledgements_lease(
+    db, healthy_attempt, monkeypatch, release_at,
+):
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch)
+    _, request = await _first_plan_amendment(db, a)
+    await github_approval_service.decide_continuation(
+        db, a.item, authenticated_leader_member_id=a.leader.id,
+        decision="rejected", reason="Keep original", request_id=request.id)
+    assert await github_verification_service._approval_gate_reason(db, a.scope, a.item) is None
+
+    async def release():
+        a.workspace.leased_item_id = a.workspace.lease_token = None
+        await db.commit()
+
+    reads = 0
+    initial_paths = github_verification_service._initial_merge_paths
+
+    async def release_after_final_read(*args):
+        nonlocal reads
+        paths = await initial_paths(*args)
+        reads += 1
+        if reads == 2:
+            await release()
+        return paths
+
+    if release_at == "before_merge":
+        await release()
+    else:
+        monkeypatch.setattr(github_verification_service, "_initial_merge_paths", release_after_final_read)
+    await github_verification_service.process_scope(db, a.scope, client=client)
+    assert client.merge_calls == 0
+    if release_at == "before_merge":
+        assert "stale round" in a.item.status_note
+    else:
+        assert reads == 2 and a.workspace.leased_item_id is None
 
 
 async def _continue_after_a_rejected_amendment(db, a, monkeypatch, phase="implementation"):

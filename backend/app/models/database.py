@@ -1146,6 +1146,27 @@ Index(
 )
 
 
+class MaintainerMessage(Base):
+    """A message between a maintainer and the Supervisor of a team (v4.8). v4.7 does not know this table."""
+
+    __tablename__ = "maintainer_messages"
+    __table_args__ = (
+        UniqueConstraint("maintainer_id", "preset_id", "direction", "idempotency_key"),
+        Index("ix_maintainer_messages_recent", "preset_id", "direction", "created_at"),
+        {"sqlite_autoincrement": True},  # no number twice, or a late "read" would reach a newer message
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # The database deletes them with the team, also when v4.7 deletes it.
+    preset_id: Mapped[int] = mapped_column(ForeignKey("agent_team_presets.id", ondelete="CASCADE"), nullable=False)
+    maintainer_id: Mapped[int] = mapped_column(ForeignKey("factory_maintainers.id"), nullable=False)
+    direction: Mapped[str] = mapped_column(String, nullable=False)  # to_supervisor, to_maintainer
+    text: Mapped[str] = mapped_column(Text, nullable=False)  # as it was sent, without the factory's first line
+    idempotency_key: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
 class FactoryInstance(Base):
     """Persist the UUID used to recognize this factory across controller restarts."""
 
@@ -1180,7 +1201,10 @@ class HostMailCountWatermark(Base):
 
 
 class HostLevel(Base):
-    """Current level and its start time for one condition on one source."""
+    """Current level and its start time for one condition on one source.
+
+    Each start of a level has its own random ``start_id``. Members can see it, so it must not tell the source.
+    """
 
     __tablename__ = "host_monitoring_levels"
 
@@ -1189,6 +1213,7 @@ class HostLevel(Base):
     reason: Mapped[str] = mapped_column(String, primary_key=True)
     level: Mapped[str] = mapped_column(String, nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    start_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True, default=uuid4)
 
 
 class HostHold(Base):
@@ -1797,6 +1822,8 @@ class GithubAttemptScopeRevision(Base):
     amendment_base_paths: Mapped[list] = mapped_column(JSON, default=list, server_default="[]", nullable=False)
     amendment_added_paths: Mapped[list] = mapped_column(JSON, default=list, server_default="[]", nullable=False)
     previous_scope_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    previous_initial_ack_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    initial_ack_restored: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     phase: Mapped[str] = mapped_column(String, nullable=False)
     execution_target: Mapped[str] = mapped_column(String, nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
