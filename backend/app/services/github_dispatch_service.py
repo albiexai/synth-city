@@ -3887,8 +3887,8 @@ class GithubDispatchService:
                 detail += ". The handoff is queued and will be offered again after the hold."
             await db.commit()
         except Exception as error:
-            logger.warning("Handoff of work item %s: not queued after the hold refused it: %s", item_id, type(error).__name__)
             await recover_session(db, error, discard=True)
+            logger.warning("Handoff of work item %s: not queued after the hold refused it: %s", item_id, type(error).__name__)
             return "The host holds new work"
         return detail
 
@@ -3913,8 +3913,8 @@ class GithubDispatchService:
             )
             await db.commit()
         except Exception as error:
-            logger.warning("Workspace %s: the push revocation could not be kept: %s", workspace_id, type(error).__name__)
             await recover_session(db, error, discard=True)
+            logger.warning("Workspace %s: the push revocation could not be kept: %s", workspace_id, type(error).__name__)
 
     @staticmethod
     async def _items_in_turn(db: AsyncSession, *filters: ColumnElement[bool]) -> AsyncIterator[GithubWorkItem]:

@@ -4236,6 +4236,19 @@ async def test_a_refused_handoff_is_queued_only_while_the_queue_can_offer_it(off
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_a_refused_handoff_that_cannot_be_queued_stays_offered(offered, monkeypatch, caplog):
+    """#3713. The write fails: nothing of it stays, the hold is still the answer, and it promises no new offer."""
+    failed = OperationalError("insert", {}, Exception("disk full"))
+    monkeypatch.setattr(github_dispatch_service, "_record_handoff_reassignment", AsyncMock(side_effect=failed))
+    offered.held = True
+    with pytest.raises(ResumeAttemptError, match="^The host holds new work$") as refused:
+        await offered.accept()
+    assert refused.value.block_code == "queued_low_disk" and "not queued after the hold" in caplog.text
+    assert offered.state() == ("pending", *offered.ids) and offered.item.handoff_expires_at is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_handoff_cas_loss_does_not_revoke_the_current_lease(db, monkeypatch):
     _, slots, scope = await _team(db)
     old_owner, target = slots[:2]
