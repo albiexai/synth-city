@@ -31,6 +31,7 @@ from app.services.github_work_item_projection import _work_item_response
 from app.utils import peer_process
 from app.database import Base, configure_sqlite_connection
 from tests.agent_mail.test_api import _dispatch_approval_fixture
+from tests.test_host_time_away import asleep, start_without_database
 from tests.agent_teams.test_github_verification_service import (
     _Client, _HoldClient, _implementation_revision, _item, _owner, _scope,
 )
@@ -3032,6 +3033,72 @@ async def test_the_poll_ends_an_expired_amendment_of_a_healthy_item(db, healthy_
         again, _request, created = await github_approval_service.create_scope_amendment_request(
             db, a.item, a.scope, **amendment(a, [*revision.allowed_paths, "src/later.py"]))
         assert created and again.status == "proposed"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", [True, False], ids=["stored gap", "gap not noticed yet"])
+@pytest.mark.parametrize("decided", ["before", "after"])
+async def test_an_amendment_outlives_a_gap_and_a_poll(db, healthy_attempt, monkeypatch, record, decided):
+    a = healthy_attempt
+    client, (revision, request) = await _on_a_base(db, a, monkeypatch, "active")
+
+    async def decide():
+        await github_approval_service.decide_continuation(db, a.item, authenticated_leader_member_id=a.leader.id,
+            decision="approved", reason=f"Approved {decided} the gap", request_id=request.id)
+        await github_approval_service.ensure_continuation_decision_message(db, a.item, request, revision)
+        await github_approval_service.deliver_approved_continuation(db, a.item, request, revision)
+
+    if decided == "before":
+        await decide()
+    revision.expires_at = datetime.utcnow() - timedelta(hours=12, minutes=30)
+    await db.commit()
+    await asleep(db.bind, monkeypatch, record=record)
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    if decided == "after":
+        await decide()
+    assert revision.status == "approved" and await github_dispatch_service.activate_continuation_revision(
+        db, a.item, a.scope, revision, authenticated_owner_member_id=a.owner.id,
+        authenticated_owner_slot_id=a.owner.team_slot_id, dispatch_nonce=a.item.dispatch_nonce,
+        lease_token=a.workspace.lease_token)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("db", ["concurrent"], indirect=True)
+async def test_a_gap_that_is_stored_while_a_request_expires_keeps_it_open(db, healthy_attempt, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from app.models.database import GithubAttemptScopeRevision
+
+    a = healthy_attempt
+    _client, (revision, request) = await _on_a_base(db, a, monkeypatch, "active")
+    revision.expires_at = datetime.utcnow() - timedelta(minutes=1)
+    await db.commit()
+    later = revision.expires_at + timedelta(hours=13)
+    async with AsyncSession(db.bind) as other:
+        await other.execute(update(GithubAttemptScopeRevision).where(GithubAttemptScopeRevision.id == revision.id)
+                            .values(expires_at=later))
+        await other.commit()
+    assert revision.expires_at < datetime.utcnow()  # read before the gap was stored
+    assert await github_approval_service.expire_continuation_if_needed(db, request, revision) is None
+    await db.commit()
+    await db.refresh(revision)
+    assert (revision.status, revision.expires_at) == ("proposed", later)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_nothing_expires_before_the_controller_knows_its_time_away(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client, (revision, _request) = await _on_a_base(db, a, monkeypatch, "active")
+    revision.expires_at = datetime.utcnow() - timedelta(hours=1)
+    await db.commit()
+
+    await start_without_database(monkeypatch)
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert revision.status == "proposed"
 
 
 async def _temporary_stop(db, a, monkeypatch, stop):

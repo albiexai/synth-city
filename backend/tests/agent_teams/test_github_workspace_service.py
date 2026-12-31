@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models.database  # noqa: F401
@@ -21,6 +21,7 @@ from app.models.database import (
     AgentTeamSlot,
     GithubWorkItem,
     GithubWorkspace,
+    HostGap,
     TeamGithubScope,
 )
 from app.services.github_rate_limit_service import github_rate_limit_service
@@ -34,6 +35,7 @@ from app.services.github_workspace_service import (
     GithubWorkspaceService,
     WorktreeConfigSnapshot,
 )
+from tests.test_host_time_away import asleep, start_without_database, stores_fail
 
 
 @asynccontextmanager
@@ -1566,6 +1568,53 @@ async def test_reclaim_releases_dead_silent_clean_lease(tmp_path_factory):
                 count = await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope)
 
                 assert count == 1
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", [True, False], ids=["stored gap", "gap not noticed yet"])
+@pytest.mark.parametrize(("silent", "contact", "released"), [
+    (14, None, 0), (20, 14, 0), (20, None, 1), (20, 19.5, 1),
+], ids=["leased 1 h before", "contact 1 h before", "leased 7 h before", "contact 6.5 h before"])
+async def test_a_lease_does_not_grow_old_during_a_gap(
+    db, tmp_path, dead_owner, monkeypatch, record, silent, contact, released,
+):
+    """The factory slept for 13 hours. Only the other hours count against the limit of 6."""
+    scope, _, item = await _context(db, tmp_path / "repo")
+    item.dispatch_status = "escalated"
+    now = datetime.utcnow()
+    db.add(_stale_lease(scope, tmp_path, item, leased_at=now - timedelta(hours=silent),
+                        lease_last_owner_contact_at=contact and now - timedelta(hours=contact)))
+    await db.commit()
+    await start_without_database(monkeypatch)
+    assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 0
+    await asleep(db.bind, monkeypatch, record=record)
+    if not record:
+        with monkeypatch.context() as patch:
+            stores_fail(patch)
+            assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 0
+    # This pass stores the gap first when it must. So the first pass that can release does it.
+    assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == released
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", ["not proven", "from before the column"])
+async def test_a_gap_without_a_proven_start_gives_a_lease_no_time(db, tmp_path, dead_owner, monkeypatch, start):
+    scope, _, item = await _context(db, tmp_path / "repo")
+    item.dispatch_status = "escalated"
+    now, silent = datetime.utcnow(), 7 if start == "not proven" else 14
+    db.add(_stale_lease(scope, tmp_path, item, leased_at=now - timedelta(hours=silent)))
+    await db.commit()
+    if start == "not proven":  # a controller without the boot ID ran, then 13 hours of sleep, the lease and 7 hours
+        await asleep(db.bind, monkeypatch, record=False, awake=7, blind=True)
+    else:
+        await asleep(db.bind, monkeypatch)
+        assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 0
+        await db.execute(update(HostGap).values(start_proven=None))
+        await db.commit()
+    assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 1
+    assert await db.scalar(select(HostGap.start_proven)) is (False if start == "not proven" else None)
 
 
 @pytest.mark.invariant

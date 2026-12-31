@@ -5,20 +5,22 @@ import logging
 import os
 import shutil
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import event, select, text, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, Base, GithubWorkItem, HostGap, HostGapTeam, HostReading, MailAgentSession,
-    MailExternalActor, MailMessage, MailTeamMember, TeamGithubScope,
+    AgentTeamPreset, AgentTeamSlot, Base, FactoryInstance, GithubAttemptScopeRevision, GithubWorkItem, HostGap,
+    HostGapTeam, HostReading, MailAgentSession, MailExternalActor, MailMessage, MailTeamMember, TeamGithubScope,
 )
-from app.services import host_time_away as module
+from app.services import end_times, host_time_away as module
 from app.services.agent_team_supervisor_service import is_supervisor_message, supervisor_inbox
 from app.services.host_monitoring_storage import prune_host_readings
 from app.services.host_time_away import Clocks, TimeAway
@@ -142,6 +144,55 @@ async def run(session, host):
     for _ in range(2):
         await controller.check()
     return controller
+
+
+def stores_fail(patch):
+    patch.setattr(TimeAway, "_follow_teams", lambda *_: (_ for _ in ()).throw(RuntimeError("stopped")))
+
+
+async def asleep(engine, monkeypatch, *, hours=13, record=True, set_back=timedelta(), awake=0,
+                 blind=False):
+    """The factory slept and wakes now. The services read the real clock, so the start of the test is in the past.
+
+    The controller is the one that the services ask. ``record`` is None when its store failed, and False when it has
+    not noticed the gap. The wall clock can be ``set_back`` at the wake,
+    and the factory can be ``awake`` for some hours since. ``blind``: until now a controller ran without the boot ID."""
+    session = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+    async with session.begin() as db:
+        if await db.get(FactoryInstance, 1) is None:
+            db.add(FactoryInstance(id=1, instance_id=uuid4()))
+    host = Host()
+    host.now = host.now._replace(wall=datetime.utcnow() - timedelta(hours=hours + awake) + set_back)
+    controller = await run(session, host)
+    if blind:
+        monkeypatch.setattr(module, "BOOT_ID", Path("/dev/null"))  # it holds no ID
+        host.unread, controller = True, TimeAway(session, host)
+        for _ in range(2):
+            await controller.check()
+    host.sleep(hours * HOUR)
+    host.now = host.now._replace(wall=host.now.wall - set_back)
+    with monkeypatch.context() as patch:
+        if record is None:
+            stores_fail(patch)
+        for _ in range(1 + awake * 60):
+            if record is not False:
+                await controller.check()
+            host.run(60 if awake else 0)
+    if blind:
+        host.unread, controller = False, TimeAway(session, host)
+        await controller.check()
+    monkeypatch.setattr(end_times, "reader", controller)
+    return controller, host
+
+
+async def start_without_database(monkeypatch):
+    """The first check of the controller found no database, so the time away is not known yet."""
+    def broken():
+        raise OSError("disk full")
+
+    controller = TimeAway(broken, Host())
+    await controller.check()
+    monkeypatch.setattr(end_times, "reader", controller)
 
 
 async def started(session):
@@ -807,3 +858,165 @@ async def test_the_mark_of_a_missing_boot_id_goes_with_the_first_check_that_has_
     assert [(gap.kind, gap.ended_at - gap.started_at) for gap in await rows(session, HostGap)] == [
         ("controller", timedelta(seconds=300))]
     assert len(await rows(session, MailMessage)) == 1
+
+
+async def add_end_times(session, now):
+    """Open work of a team at ``now``: each row is named after what a gap that begins now must do with it."""
+    team = await add_team(session, work="dispatched")
+    revisions = {  # name: status, seconds left, acknowledged
+        "proposed": ("proposed", 1800, False), "approved": ("approved", 3600, False),
+        "ended": ("proposed", -1, False), "ended, still approved": ("approved", -1, False),
+        "in doubt": ("approved", 45, False),  # the clocks are noted every 30 seconds, so it can have ended before
+        "acknowledged": ("active", 1800, True), "rejected": ("rejected", 1800, False)}
+    handoffs = {"queued": ("queued", 600), "queue ended": ("queued", -1), "pending": ("pending", None)}
+    async with session.begin() as db:
+        item = await db.scalar(select(GithubWorkItem))
+        for number, (name, (status, left, acknowledged)) in enumerate(revisions.items(), 1):
+            db.add(revision_row(item, number, name, status=status, expires_at=now + timedelta(seconds=left),
+                                acknowledged_at=now if acknowledged else None))
+        for number, (name, (state, left)) in enumerate(handoffs.items(), 2):
+            db.add(GithubWorkItem(
+                scope_id=item.scope_id, issue_number=number, issue_title=name, issue_url="u", github_updated_at=now,
+                dispatch_status="dispatched", owner_slot_id=team.builder, handoff_state=state,
+                handoff_target_slot_id=team.leader,
+                handoff_expires_at=None if left is None else now + timedelta(seconds=left)))
+    return item
+
+
+def revision_row(item, number, name, **fields):
+    return GithubAttemptScopeRevision(**{
+        "work_item_id": item.id, "dispatch_nonce": "n", "revision": number, "owner_slot_id": item.owner_slot_id,
+        "owner_member_id": 1, "phase": "implementation", "execution_target": "workspace", "summary": name,
+        "allowed_paths": [], "allowed_actions": [], "allowed_commands": [], "prohibited_actions": [],
+        "tool_fallbacks": {}, "baseline_head_sha": "a", "baseline_tree_sha": "b", "originating_escalation_reason": "",
+        "expected_workspace_id": 1, "expected_lease_token_hash": "h", "max_failed_heads": 1, **fields})
+
+
+async def end_times_of(session):
+    return {row.summary: row.expires_at for row in await rows(session, GithubAttemptScopeRevision)} | {
+        row.issue_title: row.handoff_expires_at for row in await rows(session, GithubWorkItem)}
+
+
+@pytest.mark.parametrize(("outage", "new_controller", "reason"), OUTAGES.values(), ids=OUTAGES)
+async def test_open_end_times_get_the_time_of_the_gap_once(away_db, host, monkeypatch, outage, new_controller, reason):
+    session, _ = away_db
+    controller = await run(session, host)
+    await add_end_times(session, host.now.wall)
+    before = await end_times_of(session)
+    outage(host)
+    if new_controller:
+        controller = TimeAway(session, host)
+    with monkeypatch.context() as patch:  # the controller ends in the middle: after the change, before the commit
+        stores_fail(patch)
+        await controller.check()
+    assert await end_times_of(session) == before
+    for _ in range(2):
+        await TimeAway(session, host).check()
+    [gap] = await rows(session, HostGap)
+    assert gap.start_proven is True
+    assert await end_times_of(session) == before | {
+        name: before[name] + timedelta(hours=13) for name in ("proposed", "approved", "queued")}
+    assert (gap.kind, gap.ended_at - gap.started_at) == (reason, timedelta(hours=13))
+
+
+@pytest.mark.parametrize(("sleep", "clock", "longer"), [
+    (HOUR, 0, {"proposed", "approved", "queued"}),
+    (HOUR, -HOUR, {"proposed", "queued"}), (180, -600, {"proposed", "queued"})],  # "approved" can be a new one then
+    ids=["clock right", "clock an hour back", "clock back by more than the sleep"])
+async def test_an_end_time_that_is_set_after_the_wake_gets_nothing(away_db, host, sleep, clock, longer):
+    session, _ = away_db
+    controller = await run(session, host)
+    item = await add_end_times(session, host.now.wall)
+    host.sleep(sleep)
+    host.set_clock(clock)
+    async with session.begin() as db:  # the reader has not noticed the sleep yet
+        db.add(revision_row(item, 20, "new", status="proposed", expires_at=host.now.wall + timedelta(hours=1)))
+        db.add(GithubWorkItem(
+            scope_id=item.scope_id, issue_number=20, issue_title="new queue", issue_url="u",
+            github_updated_at=host.now.wall, dispatch_status="dispatched", handoff_state="queued",
+            handoff_expires_at=host.now.wall + timedelta(minutes=30)))
+    before = await end_times_of(session)
+    host.run(20)
+    await controller.check()
+    after = await end_times_of(session)
+    assert {name for name in after if after[name] != before[name]} == longer
+
+
+@pytest.mark.parametrize("kind", ["sleep", "computer"])
+async def test_a_gap_with_an_unknown_start_opens_nothing_again(away_db, host, monkeypatch, kind):
+    """A controller ran without the boot ID. The next one knows how long the outage was, and not when it began."""
+    session, _ = away_db
+    await run(session, host)
+    host.unread = True
+    blind = TimeAway(session, host)
+    for _ in range(2):
+        await blind.check()
+    if kind == "sleep":
+        host.sleep(13 * HOUR)
+    item = await add_end_times(session, host.now.wall)  # after the sleep, or before the restart
+    host.run(2 * HOUR)  # each of them ends now
+    async with session.begin() as db:  # this one is still open at the next start
+        db.add(revision_row(item, 20, "new", status="approved", expires_at=host.now.wall + timedelta(minutes=30)))
+    before, host.unread = await end_times_of(session), False
+    if kind == "computer":
+        host.restart(10 * HOUR)
+    controller = TimeAway(session, host)
+    with monkeypatch.context() as patch:
+        stores_fail(patch)
+        await controller.check()
+    assert not await rows(session, HostGap)
+    assert controller.gap_waits()
+    await controller.check()
+    assert [gap.kind for gap in await rows(session, HostGap)] == [kind]
+    assert await end_times_of(session) == before
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["not noticed yet", "not stored"])
+async def test_nothing_past_its_end_is_decided_while_a_gap_waits(away_db, host, monkeypatch, fails):
+    session, _ = away_db
+    controller = await run(session, host)
+    monkeypatch.setattr(end_times, "reader", controller)
+    host.sleep(13 * HOUR)
+    if fails:
+        stores_fail(monkeypatch)
+        for _ in range(60):  # longer than each other wait after a gap
+            await controller.check()
+            host.run(30)
+        assert not await end_times.all_stored()
+    now = host.now.wall
+    assert not end_times.ended(now + timedelta(seconds=1), now) and not end_times.ended(None, now)
+    with pytest.raises(HTTPException) as refused:
+        end_times.ended(now, now)
+    assert (refused.value.status_code, refused.value.detail, refused.value.headers) == (
+        503, "database_busy", {"Retry-After": "1"})
+    monkeypatch.undo()
+    monkeypatch.setattr(end_times, "reader", controller)
+    assert await end_times.all_stored()
+    assert end_times.ended(now, now) and len(await rows(session, HostGap)) == 1
+
+
+async def test_checks_at_the_same_time_store_one_gap(away_db, host, monkeypatch):
+    session, _ = away_db
+    await add_team(session, 6)
+    await run(session, host)
+    async with TimeAway(session, host).running():
+        host.sleep(13 * HOUR)
+        assert await asyncio.gather(*(end_times.all_stored() for _ in range(3))) == [True] * 3
+        host.sleep(13 * HOUR)
+        monkeypatch.setattr(end_times, "STORE_SECONDS", 0.05)
+        async with end_times.reader._lock:  # the store cannot go on, and the pass does not wait for it
+            assert not await end_times.all_stored()
+    assert not end_times.gap_waits()
+    assert len(await rows(session, HostGap)) == len(await rows(session, MailMessage)) == 2
+
+
+async def test_no_gap_waits_without_the_boot_id(away_db, host):
+    session, _ = away_db
+    await run(session, host)
+    host.unread = True
+    controller = TimeAway(session, host)
+    await controller.check()
+    host.sleep(13 * HOUR)
+    for _ in range(2):
+        assert not controller.gap_waits()
+        await controller.check()

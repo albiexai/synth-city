@@ -21,11 +21,13 @@ from uuid import UUID
 
 from sqlalchemy import LargeBinary, cast, func, select, update
 
+from app.config import settings
 from app.database import AsyncSessionLocal
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, GithubWorkItem, HostGap, HostGapTeam, HostReading, MailAgentSession, MailMessage,
-    MailTeamMember, TeamGithubScope,
+    AgentTeamPreset, AgentTeamSlot, GithubAttemptScopeRevision, GithubWorkItem, HostGap, HostGapTeam, HostReading,
+    MailAgentSession, MailMessage, MailTeamMember, TeamGithubScope,
 )
+from app.services import end_times
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import _LIVE_ATTEMPT_STATUSES
 from app.services.host_monitoring_storage import CLOCKS_KIND
@@ -40,6 +42,7 @@ RECORD_SECONDS = 120  # a normal restart of the controller is shorter
 TELL_SECONDS = 300
 REMIND_SECONDS = 24 * 3600
 TIMER_GRACE_SECONDS = 15 * 60
+DOUBT_SECONDS = 2 * INTERVAL_SECONDS  # a gap begins and ends that close to a check, at most
 SUBJECT = "Time away"
 _WORDS = {"computer": "The computer of the factory restarted.", "sleep": "The computer of the factory slept.",
           "controller": "The controller of the factory did not run."}
@@ -57,6 +60,7 @@ class Gap(NamedTuple):
     before: Clocks
     after: Clocks
     seconds: float
+    start_proven: bool = True
 
     @property
     def told(self) -> bool:
@@ -77,7 +81,8 @@ def find_gap(before: Clocks, after: Clocks, unknown: bool = False) -> Gap | None
     """``unknown``: a controller ran between the two for an unknown time. Then only sleep and a restart are proven."""
     if before.boot_id != after.boot_id:
         # The two boots share only the wall clock. The factory was at least away until this boot.
-        return Gap("computer", before, after, max((after.wall - before.wall).total_seconds(), after.boot))
+        return Gap("computer", before, after, max((after.wall - before.wall).total_seconds(), after.boot),
+                   not unknown)
     away = after.boot - before.boot
     jump = (after.wall - before.wall).total_seconds() - away
     if jump >= TELL_SECONDS:
@@ -87,7 +92,7 @@ def find_gap(before: Clocks, after: Clocks, unknown: bool = False) -> Gap | None
         away = slept
     if away < RECORD_SECONDS:
         return None
-    return Gap("sleep" if slept * 2 >= away else "controller", before, after, away)
+    return Gap("sleep" if slept * 2 >= away else "controller", before, after, away, not unknown)
 
 
 def _note_columns(dialect: str) -> list:
@@ -123,6 +128,7 @@ class TimeAway:
         self._marked = False  # the stored note has the mark "unknown"
         self._earlier = 0.0  # The counter of elapsed seconds is this plus the seconds since the boot.
         self._unstored: list[Gap] = []
+        self._lock = asyncio.Lock()
         self._timer_until = 0.0
         self._team_timer_until: dict[int, float] = {}
         self._waiting_teams: set[int] = set()
@@ -169,8 +175,19 @@ class TimeAway:
         return set(await db.scalars(select(HostGapTeam.preset_id).join(HostGap, HostGap.id == HostGapTeam.gap_id)
                       .where(HostGap.factory_id == factory_id, HostGapTeam.started_at.is_(None)).distinct()))
 
+    def gap_waits(self) -> bool:
+        """A gap is seen or possible and not stored yet. Never without a boot ID, because then none can be stored."""
+        clocks, last = self._clocks(), self._last
+        if last is None or (last.boot_id or clocks.boot_id) is None:
+            return False
+        return self._first is not None or bool(self._unstored) or clocks.boot - last.boot >= RECORD_SECONDS
+
     async def check(self) -> None:
         """Note the clocks and store each gap once. A failure is logged, and the next check stores what is missing."""
+        async with self._lock:  # a pass can ask for a check while the reader makes one
+            await self._check()
+
+    async def _check(self) -> None:
         now = self._clocks()
         if self._last is None:
             self._first = now
@@ -265,9 +282,10 @@ class TimeAway:
     async def _record(self, db, factory_id: UUID, gap: Gap) -> None:
         row = HostGap(factory_id=factory_id, kind=gap.reason, ended_at=gap.after.wall,
                       started_at=gap.after.wall - timedelta(seconds=gap.seconds), boot_id=self._last.boot_id,
-                      previous_boot_id=gap.before.boot_id or self._last.boot_id)
+                      previous_boot_id=gap.before.boot_id or self._last.boot_id, start_proven=gap.start_proven)
         db.add(row)
         await db.flush()
+        await self._add_to_end_times(db, gap)
         *_, inbox, sessions = self._found
         for team in (await db.scalars(select(AgentTeamPreset).order_by(AgentTeamPreset.id))).all():
             if gap.reason == "computer":  # sleep and a stop of the controller end no agent
@@ -278,6 +296,31 @@ class TimeAway:
             if gap.told:
                 self._tell(db, "host_time_away", row, team)
         await db.flush()  # _follow_teams must see this restart: an answer from before it does not count
+
+    @staticmethod
+    async def _add_to_end_times(db, gap: Gap) -> None:
+        """Open end times get the gap in the transaction that stores it, so only once. In doubt they get nothing:
+        when one can have ended before the gap, or can have been set after it, while nobody had noticed the gap."""
+        from app.services.github_dispatch_service import HANDOFF_QUEUE_TTL
+
+        if not gap.start_proven:
+            return
+        lost = timedelta(seconds=gap.seconds)
+        doubt = timedelta(seconds=DOUBT_SECONDS)
+        began = max(gap.before.wall, gap.after.wall - lost) + doubt
+        newest = min(gap.before.wall, gap.after.wall - doubt)  # the wall clock can have gone back at the wake
+        item, revision = GithubWorkItem, GithubAttemptScopeRevision
+        for queued in await db.scalars(select(item).where(
+                item.handoff_state == "queued", item.handoff_expires_at > began,
+                item.handoff_expires_at <= newest + HANDOFF_QUEUE_TTL).order_by(item.id).with_for_update()):
+            queued.handoff_expires_at += lost
+        lifetime = timedelta(seconds=settings.github_continuation_proposal_expiry_seconds)
+        for waiting in await db.scalars(select(revision).where(
+                revision.status.in_(("proposed", "approved")), revision.acknowledged_at.is_(None),
+                revision.expires_at > began, revision.expires_at <= newest + lifetime,
+        ).order_by(revision.id).with_for_update()):
+            waiting.expires_at += lost
+        await db.flush()
 
     async def _follow_teams(self, db, factory_id: UUID, now: Clocks) -> tuple[set[int], set[int]]:
         """Note which teams are started after a restart of the computer. After 24 hours, remind once of the others."""
@@ -360,6 +403,7 @@ class TimeAway:
 
     @asynccontextmanager
     async def running(self):
+        end_times.reader = self
         await self.check()  # before anything that uses the gap starts
         ended = asyncio.Event()
         task = asyncio.create_task(self._run(ended), name="host-time-away")
@@ -368,6 +412,8 @@ class TimeAway:
         finally:
             ended.set()
             await asyncio.wait([task])  # not cancelled, so a write in progress ends
+            async with self._lock:  # a check that a pass asked for ends too
+                end_times.reader = None
 
 
 time_away = TimeAway(AsyncSessionLocal)

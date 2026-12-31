@@ -32,7 +32,7 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.models.schemas import CONTINUABLE_ESCALATIONS, ROLE_TRIM, MailMessageCreate, TeamGithubScopeSafetyBounds
-from app.services import companion_paths, request_preflight
+from app.services import companion_paths, end_times, request_preflight
 from app.services.initial_path_wait import InitialPathReason
 from app.services import decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
@@ -1117,6 +1117,9 @@ class GithubApprovalService:
         temporary stop, for example a HOLD, is tried again with the full proof. A rejection is not tried again: it was
         decided in a healthy context, so a part that did not fit was not temporary.
         """
+        now = datetime.utcnow()
+        if not await end_times.all_stored():
+            return
         row, newer = GithubAttemptScopeRevision, aliased(GithubAttemptScopeRevision)
         found = (await db.execute(select(GithubWorkItem.id, row.id, row.approval_request_id).join(row, and_(
             row.work_item_id == GithubWorkItem.id, row.dispatch_nonce == GithubWorkItem.dispatch_nonce)).where(
@@ -1125,7 +1128,7 @@ class GithubApprovalService:
             row.acknowledged_at.is_(None), row.approval_request_id.is_not(None),
             ~exists(select(newer.id).where(newer.work_item_id == row.work_item_id,
                 newer.dispatch_nonce == row.dispatch_nonce, newer.revision > row.revision)),
-            or_(and_(row.status.in_(("proposed", "approved")), row.expires_at <= datetime.utcnow()),
+            or_(and_(row.status.in_(("proposed", "approved")), row.expires_at <= now),
                 and_(row.status.in_(("expired", "superseded")), row.initial_ack_restored.is_not(True),
                      row.previous_initial_ack_at.is_not(None))),
             *item_filters))).all()
@@ -1205,7 +1208,7 @@ class GithubApprovalService:
         if (request.owner_member_id != owner.id or request.approval_round != item.approval_round_count
                 or item.active_scope_revision != revision.previous_scope_revision
                 or revision.status != "proposed" or request.status != "pending"
-                or revision.expires_at is not None and revision.expires_at <= datetime.utcnow()
+                or end_times.ended(revision.expires_at, datetime.utcnow())
                 or revision.expected_workspace_id != workspace.id
                 or not self.lease_token_matches(workspace.lease_token, revision.expected_lease_token_hash)):
             raise GithubApprovalError("stale_amendment_context")
@@ -1221,7 +1224,7 @@ class GithubApprovalService:
         if decision == "approved":
             await self.validate_amendment_budget(db, item, scope, revision)
         now = datetime.utcnow()
-        if revision.expires_at is not None and revision.expires_at <= now:
+        if end_times.ended(revision.expires_at, datetime.utcnow()):
             raise GithubApprovalError("continuation_request_expired")
         request_result = await db.execute(update(GithubApprovalRequest).where(
             GithubApprovalRequest.id == request.id, GithubApprovalRequest.status == "pending",
@@ -1248,7 +1251,7 @@ class GithubApprovalService:
         if decision == "rejected" and await self._restore_earlier_ack(db, request, revision):
             context["ack_received_at"] = revision.previous_initial_ack_at
         await self.claim_healthy_scope_context(db, context)
-        if revision.expires_at is not None and revision.expires_at <= datetime.utcnow():
+        if end_times.ended(revision.expires_at, datetime.utcnow()):
             await db.rollback()
             raise GithubApprovalError("continuation_request_expired")
         await db.commit()
@@ -1976,10 +1979,21 @@ class GithubApprovalService:
         *,
         now: datetime | None = None,
     ) -> str | None:
-        current = now or datetime.utcnow()
-        if revision.expires_at is None or revision.expires_at > current:
+        undecided = request.status == "pending" and revision.status == "proposed"
+        if not undecided and not (request.status == revision.status == "approved" and revision.acknowledged_at is None):
             return None
-        if request.status == "pending" and revision.status == "proposed":
+        current = now or datetime.utcnow()
+        if not end_times.ended(revision.expires_at, current):
+            return None
+        # The time of a gap can have been added since the row was read. So the database compares once more, and holds
+        # the row until the commit.
+        ended = await db.execute(update(GithubAttemptScopeRevision).where(
+            GithubAttemptScopeRevision.id == revision.id, GithubAttemptScopeRevision.expires_at <= current,
+        ).values(expires_at=GithubAttemptScopeRevision.expires_at).execution_options(synchronize_session=False))
+        if ended.rowcount != 1:
+            await db.refresh(revision, ["expires_at"])
+            return None
+        if undecided:
             request.status = "expired"
             revision.status = "expired"
             await decision_waits.record_wait_ended(
@@ -2002,16 +2016,10 @@ class GithubApprovalService:
             await self._restore_earlier_ack(db, request, revision)
             await db.commit()
             return "expired_pending"
-        if (
-            request.status == "approved"
-            and revision.status == "approved"
-            and revision.acknowledged_at is None
-        ):
-            revision.status = "expired"
-            await self._restore_earlier_ack(db, request, revision)
-            await db.commit()
-            return "expired_approved"
-        return None
+        revision.status = "expired"
+        await self._restore_earlier_ack(db, request, revision)
+        await db.commit()
+        return "expired_approved"
 
     async def ensure_continuation_decision_message(
         self,
@@ -2266,6 +2274,8 @@ class GithubApprovalService:
     ) -> str:
         from app.services.host_time_away import time_away
 
+        if not await end_times.all_stored():
+            return "wait_after_outage"
         await db.refresh(item)
         await db.refresh(request)
         await db.refresh(revision)
@@ -2366,7 +2376,7 @@ class GithubApprovalService:
             raise GithubApprovalError("approval_revision_link_mismatch")
         if revision.approval_request_id != request.id or revision.status != "approved":
             raise GithubApprovalError("continuation_not_approved")
-        if revision.expires_at is not None and revision.expires_at <= datetime.utcnow():
+        if end_times.ended(revision.expires_at, datetime.utcnow()):
             raise GithubApprovalError("continuation_request_expired")
         owner, _leader = await self._current_participants(db, item)
         if (
@@ -3160,7 +3170,7 @@ class GithubApprovalService:
         if revision.status != "proposed":
             raise GithubApprovalError("request_not_pending")
         now = datetime.utcnow()
-        if revision.expires_at is not None and revision.expires_at <= now:
+        if end_times.ended(revision.expires_at, datetime.utcnow()):
             raise GithubApprovalError("continuation_request_expired")
         policy_conditions = []
         if decision == "approved":
@@ -3281,7 +3291,7 @@ class GithubApprovalService:
                     None
                     if decision == "approved"
                     and revision.recovery_checkpoint_stage == "decision_open"
-                    else revision.expires_at
+                    else GithubAttemptScopeRevision.expires_at  # a gap can have been added since it was read
                 ),
             )
             .execution_options(synchronize_session=False)

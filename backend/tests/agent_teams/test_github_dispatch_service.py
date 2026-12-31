@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -60,6 +61,7 @@ from app.services.github_approval_service import github_approval_service
 from app.utils.peer_process import read_proc_stat
 from tests.agent_teams.ready_round import claim_start, dispatch_ready
 from tests.agent_teams.test_github_verification_service import _database
+from tests.test_host_time_away import asleep, start_without_database
 
 
 async def _timer_clock(db):
@@ -69,6 +71,7 @@ async def _timer_clock(db):
     await install_factory_instance(await db.connection())
     await db.commit()
     host = Host()
+    host.now = host.now._replace(wall=datetime.utcnow())  # the services compare with the real time
     controller = await run(async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False), host)
     return host, controller
 
@@ -8732,6 +8735,43 @@ async def _check_inactive_handoff_source_releases_reservation(db, source_status,
     await db.commit()
 
     assert not await github_dispatch_service.slot_is_busy(db, target.id)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", [True, False], ids=["stored gap", "gap not noticed yet"])
+async def test_a_queued_handoff_outlives_a_gap(db, monkeypatch, record):
+    _, (owner, target), scope = await _team(db)
+    slept = datetime.utcnow() - timedelta(hours=13)
+    queued = GithubWorkItem(scope_id=scope.id, issue_number=9023, issue_title="Handoff", issue_url="u",
+        github_updated_at=slept, dispatch_status="dispatched", owner_slot_id=owner.id,
+        handoff_state="queued", handoff_target_slot_id=target.id, handoff_expires_at=slept + timedelta(minutes=10))
+    db.add(queued)
+    await db.commit()
+    monkeypatch.setattr(agent_mail_service, "send_direct_message", AsyncMock())
+    await start_without_database(monkeypatch)
+    await dispatch_ready(db, scope, [owner, target])
+    assert queued.handoff_state == "queued"
+    await asleep(db.bind, monkeypatch, record=record)
+    await db.refresh(queued)
+    assert await github_dispatch_service.slot_is_busy(db, target.id)
+    if not record:  # the same request again: past its plain end, and the gap can still move that end
+        other = GithubWorkItem(scope_id=scope.id, issue_number=9024, issue_title="Other work", issue_url="u",
+            github_updated_at=slept, dispatch_status="dispatched", owner_slot_id=target.id)
+        db.add(other)
+        await db.commit()
+        with pytest.raises(HTTPException) as refused:
+            await github_dispatch_service.initiate_handoff(
+                db, queued, scope, initiating_slot_id=owner.id, target_slot_id=target.id)
+        assert (refused.value.status_code, refused.value.detail) == (503, "database_busy")
+        await db.rollback()
+        for row in (queued, scope, owner, target, other):
+            await db.refresh(row)
+        assert queued.handoff_state == "queued" and queued.handoff_expires_at < datetime.utcnow()
+        await db.delete(other)
+        await db.commit()
+    await dispatch_ready(db, scope, [owner, target])
+    assert (queued.handoff_state, queued.handoff_target_slot_id) == ("pending", target.id)
 
 
 @pytest.mark.invariant

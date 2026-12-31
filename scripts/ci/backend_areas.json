@@ -60,6 +60,7 @@
     "backend/app/services/agent_team_service.py": "imported by tests/upgrade",
     "backend/app/services/backup_service.py": "imported by tests/upgrade",
     "backend/app/services/cc_bridge/pty_relay.py": "imported by tests/upgrade",
+    "backend/app/services/end_times.py": "imported by tests/upgrade",
     "backend/app/services/external_agent_mail_service.py": "imported by tests/upgrade",
     "backend/app/services/github_approval_service.py": "imported by tests/upgrade",
     "backend/app/services/github_workspace_service.py": "imported by tests/upgrade",

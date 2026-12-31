@@ -37,6 +37,7 @@ pytestmark = pytest.mark.invariant
     ("maintainer_messages", {"urgent": False, "rate_limited_until": True}),
     ("team_github_scopes", {"max_review_rounds": True}),
     ("github_work_items", {"review_round_state": True}),
+    ("host_monitoring_gaps", {"start_proven": True}),
 ])
 async def test_additive_metadata_is_added_on_startup(tmp_path, monkeypatch, dialect, table, fields):
     from app import database

@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
+from app.services import end_times
 from app.services.agent_bridge.discovery import discover_agent_sessions
 from app.services.agent_config_client import (
     AgentConfigError, prepare_dispatch_git_trust_via_helper, restore_dispatch_group_access_via_helper,
@@ -1348,9 +1349,10 @@ class GithubWorkspaceService:
             await db.commit()
 
     async def reclaim_stale(self, db: AsyncSession, scope: TeamGithubScope) -> int:
-        threshold = datetime.utcnow() - timedelta(
-            seconds=settings.github_stale_lease_backstop_seconds
-        )
+        limit = timedelta(seconds=settings.github_stale_lease_backstop_seconds)
+        now = datetime.utcnow()  # first, so each gap before this moment is stored when the gaps are read
+        if not await end_times.all_stored():
+            return 0
         leased = (
             await db.execute(
                 select(GithubWorkspace, GithubWorkItem)
@@ -1364,17 +1366,15 @@ class GithubWorkspaceService:
             )
         ).all()
         released = 0
+        leased_since = [workspace.leased_at for workspace, _ in leased if workspace.leased_at is not None]
+        gaps = await end_times.stored_gaps(db, min(leased_since)) if leased_since else []
         for workspace, item in leased:
-            if workspace.kind == "primary":
+            if workspace.kind == "primary" or workspace.leased_at is None:
                 continue
-            if workspace.leased_at is None or workspace.leased_at > threshold:
+            sign = max(workspace.leased_at, workspace.lease_last_owner_contact_at or workspace.leased_at)
+            if now - sign - end_times.lost_since(gaps, sign) < limit:
                 continue
             if self._owner_process_is_alive(workspace):
-                continue
-            if (
-                workspace.lease_last_owner_contact_at is not None
-                and workspace.lease_last_owner_contact_at > threshold
-            ):
                 continue
             if not await self._worktree_is_quiescent(scope, workspace):
                 continue
