@@ -129,7 +129,8 @@ func (t *Terminal) relay(reader cancelreader.CancelReader, stream Stream, size f
 			done <- fn()
 		}()
 	}
-	start(func() error { return copyOutput(t.out, stream) })
+	view := newPaneView(t.out, stream)
+	start(func() error { return copyOutput(view, stream) })
 	start(func() error {
 		return copyInput(reader, t.interactive, func(b []byte) error {
 			write.Lock()
@@ -148,6 +149,9 @@ func (t *Terminal) relay(reader cancelreader.CancelReader, stream Stream, size f
 				write.Lock()
 				err = stream.Resize(rows, cols)
 				write.Unlock()
+				if err == nil {
+					err = view.window(cols, rows)
+				}
 				if err != nil {
 					return err
 				}
@@ -170,7 +174,7 @@ func (t *Terminal) relay(reader cancelreader.CancelReader, stream Stream, size f
 	reader.Cancel() // Never leave a reader behind to steal keys from the resumed TUI.
 	closeErr := stream.Close()
 	workers.Wait()
-	return errors.Join(err, closeErr)
+	return errors.Join(err, closeErr, view.close())
 }
 
 const detach = 0x1d // Ctrl-]

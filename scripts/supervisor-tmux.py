@@ -75,7 +75,7 @@ def main(argv):
     if wrapper["caller_socket"](args) is not None:
         return refuse("refusing an overridden Supervisor socket")
     commands = wrapper["command_names"](args)
-    if any(name.startswith("kill-ser") for name in commands):  # tmux accepts a short form that is clear
+    if wrapper["contains_kill_server"](commands):
         return refuse("refusing kill-server against the Supervisor server")
     tmux = shutil.which("tmux")
     if tmux is None:
