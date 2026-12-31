@@ -109,6 +109,7 @@ async def _pane_is_bound_to_its_slot(db: AsyncSession, session: MailAgentSession
 async def mail_session(
     x_synth_city_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,
 ) -> MailAgentSession:
     """Resolve the calling session from its capability token."""
     if not x_synth_city_session_token:
@@ -119,6 +120,8 @@ async def mail_session(
         require_current_mail_session(session)
         if not await _pane_is_bound_to_its_slot(db, session):
             raise HTTPException(status_code=401, detail="session_token_stale")
+        if request is not None and session.source == "mcp":
+            request.state.mail_count_client = True
         return session
     raise HTTPException(status_code=401, detail="session_token_invalid")
 
@@ -135,11 +138,14 @@ async def require_mail_session(
 async def close_mail_session(
     x_synth_city_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,
 ) -> MailAgentSession:
     if not x_synth_city_session_token:
         raise HTTPException(status_code=401, detail="session_token_required")
     session = await _session_for_capability(db, x_synth_city_session_token)
     if session is not None:
+        if request is not None and session.source == "mcp":
+            request.state.mail_count_client = True
         return session
     raise HTTPException(status_code=401, detail="session_token_invalid")
 

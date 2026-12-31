@@ -1190,6 +1190,16 @@ class HostReading(Base):
     values: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
 
 
+class HostMailCountWatermark(Base):
+    """Last committed Mail count report for one stream, independent of reading retention."""
+
+    __tablename__ = "host_monitoring_mail_count_watermarks"
+
+    factory_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    stream: Mapped[str] = mapped_column(String(32), primary_key=True)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class HostLevel(Base):
     """Current level and its start time for one condition on one source.
 

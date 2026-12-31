@@ -17,6 +17,11 @@ from urllib.parse import quote
 import httpx
 from mcp.server.fastmcp import FastMCP
 
+if __name__ == "__main__" and not __package__:
+    from mail_call_counts import ACK_HEADER, REPORT_HEADER, MailCallCounts
+else:
+    from mcp_shim.mail_call_counts import ACK_HEADER, REPORT_HEADER, MailCallCounts
+
 DECK_URL = os.environ.get("SYNTH_CITY_URL", "http://127.0.0.1:8000").rstrip("/")
 # Managed runs use the existing actor identity with a report-only grant. Never register a slot session.
 _MANAGED_RUN = os.environ.get("SYNTH_CITY_SUPERVISOR_RUN_ID")
@@ -64,6 +69,7 @@ _register_lock = threading.Lock()
 _heartbeat_stop = threading.Event()
 _heartbeat_thread: threading.Thread | None = None
 _request_budget = threading.local()
+_mail_call_counts = MailCallCounts()
 
 _state: dict[str, Any] = {
     "member_id": None,
@@ -214,6 +220,12 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
         budget = min(budget, remaining) if budget is not None else remaining
     if budget is not None and budget <= 0:
         return {"ok": False, "error": {"code": "mail_startup_expired"}}
+    count_call = not actor_mode and not _UPGRADE_PROBE
+    registering = api_prefix == "agent-mail" and normalized_path == "/agent/register"
+    report = _mail_call_counts.report() if count_call and (session_token or registering) else None
+    if report is not None:
+        kwargs["headers"] = {**(kwargs.get("headers") or {}), REPORT_HEADER: report.encode()}
+    timed_out = False
     try:
         timeout = kwargs.pop("timeout", DECK_HTTP_TIMEOUT)
         if actor_mode and budget is None:
@@ -223,6 +235,8 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
             if budget is not None else httpx.request(method, url, timeout=timeout, **kwargs)
         )
         response.raise_for_status()
+        if report is not None:
+            _mail_call_counts.acknowledge(report, response.headers.get(ACK_HEADER))
         _state["offline_until"] = 0.0
         _state["last_error"] = None
         data = response.json()
@@ -235,6 +249,7 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
         result = error_result(exc)
         return _redact_actor_credential(result, actor_token) if actor_token else result
     except (httpx.HTTPError, TimeoutError) as exc:
+        timed_out = isinstance(exc, (httpx.TimeoutException, TimeoutError))
         message = str(exc)
         if actor_token:
             message = _redact_actor_credential(message, actor_token)
@@ -245,6 +260,9 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
             result["outcome"] = "unknown"
             result["suggestion"] = "Do not repeat this mutation blindly; reconcile its outcome first."
         return result
+    finally:
+        if count_call:
+            _mail_call_counts.record(timed_out)
 
 
 def _request(method: str, path: str, **kwargs) -> dict:

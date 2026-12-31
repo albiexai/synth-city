@@ -1171,7 +1171,7 @@ async def register_agent(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        return await _register_agent(
+        result = await _register_agent(
             http_request, request, x_synth_city_session_token, x_synth_city_proposed_session_token, db)
     except HTTPException as exc:
         if exc.detail in {"token_required_for_rebind", "session_token_invalid", "session_token_stale"}:
@@ -1179,6 +1179,9 @@ async def register_agent(
                 db, request.session_key, resolve_request_pane(http_request),
                 proposed=x_synth_city_proposed_session_token is not None)
         raise
+    if result.session.source == "mcp":
+        http_request.state.mail_count_client = True
+    return result
 
 
 async def _register_agent(
