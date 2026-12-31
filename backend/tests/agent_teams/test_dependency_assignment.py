@@ -4,6 +4,8 @@ Each change happens after the claim and before the Mail, in a whole round of the
 Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated, disposable database to run the same tests on PostgreSQL.
 """
 import asyncio
+from contextlib import suppress
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -463,6 +465,178 @@ async def test_host_hold_survives_failed_queue_write(team, host_watch, monkeypat
     assert row.dispatch_status == "pending" and row.first_brief_at is None
     assert team.stages == STAGES
     assert await lease(team) == (None, None)
+
+
+@pytest.mark.parametrize("reason", ["disk", "disabled_builder"])
+@pytest.mark.parametrize("failures", [1, 3])
+async def test_abandoned_claim_is_released_before_it_starts(team, start, host_watch, monkeypatch, reason, failures):
+    from sqlalchemy.exc import OperationalError
+
+    team.github.listed = {1: []}
+    revoke = github_workspace_service.revoke_push_token
+    failed = 0
+
+    async def fail_release(*args, **kwargs):
+        nonlocal failed
+        if failed < failures:
+            failed += 1
+            raise OperationalError("UPDATE", {}, Exception("synthetic database write failure"))
+        return await revoke(*args, **kwargs)
+
+    async def refuse(*_args, **_kwargs):
+        if reason == "disk":
+            host_watch.read(disk(**CRITICAL))
+        else:
+            await team.change(AgentTeamSlot, team.ids.builder, enabled=False)
+
+    monkeypatch.setattr(github_workspace_service, "revoke_push_token", fail_release)
+    found = await start(refuse)
+    item = found.rows[1]
+    acquired = await lease(team)
+    assert (item.dispatch_status, item.first_brief_at, found.briefs, found.launches) == ("dispatched", None, [], 0)
+    assert acquired.leased_item_id == item.id and acquired.lease_token
+    for _ in range(6):
+        host_watch.read(disk())
+    await team.change(AgentTeamSlot, team.ids.builder, enabled=True)
+    for _ in range(failures - 1):
+        found = await start()
+        assert (found.rows[1].dispatch_status, found.briefs, found.launches, await lease(team)) == (
+            "dispatched", [], 0, acquired)
+    found = await start()
+    assert (failed, found.rows[1].dispatch_status, found.rows[1].owner_slot_id, found.briefs, found.launches) == (
+        failures, "pending", None, [], 0)
+    assert await lease(team) == (None, None)
+    found = await start()
+    assert (found.rows[1].dispatch_status, found.briefs, found.launches) == ("dispatched", [1], 1)
+    found = await start()
+    assert (found.briefs, found.launches) == ([1], 0)
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_recovery_keeps_live_start(team, start, monkeypatch, cancelled):
+    team.github.listed = {1: []}
+
+    async def another_round(*_args, **_kwargs):
+        acquired = await lease(team)
+        async with team.store() as db:
+            scope = await db.get(TeamGithubScope, team.ids.scope)
+            assert await github_dispatch_service._recover_unbriefed_claims(db, scope) == []
+        row = (await team.seen())[1]
+        assert (row.dispatch_status, row.first_brief_at, acquired.leased_item_id, await lease(team)) == (
+            "dispatched", None, row.id, acquired)
+
+    if cancelled:
+        entered, finish = Event(), Event()
+
+        def worker(*_args):
+            entered.set()
+            assert finish.wait(15)
+
+        monkeypatch.setattr(github_workspace_service, "_group_access_helper", worker)
+        monkeypatch.setattr(github_workspace_service, "reset_workspace",
+                            lambda _db, scope, workspace: github_workspace_service._restore_group_access(workspace, scope, (1, 1)))
+        monkeypatch.setattr(github_workspace_service, "_group_access_workers", {})
+        running = asyncio.create_task(start())
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            running.cancel()
+            done, _ = await asyncio.wait({running}, timeout=3)
+            assert running in done
+            with pytest.raises(asyncio.CancelledError):
+                running.result()
+            work = next(iter(github_workspace_service._group_access_workers.values()))
+            await another_round()
+            assert not work.done()
+        finally:
+            finish.set()
+            with suppress(asyncio.CancelledError):
+                await running
+            await asyncio.gather(*github_workspace_service._group_access_workers.values(), return_exceptions=True)
+        found = await start()
+        assert (found.rows[1].dispatch_status, found.briefs, await lease(team)) == ("pending", [], (None, None))
+    found = await start(None if cancelled else another_round)
+    assert (found.rows[1].dispatch_status, found.briefs, found.launches) == ("dispatched", [1], 1)
+
+
+async def test_hung_acquisition_ends_round_and_quarantines_claim(team, start, monkeypatch):
+    from app.services import github_dispatch_scheduler as scheduler_module, github_dispatch_service as dispatch_module
+    from app.services.operations_health_service import operations_health_service
+    from tests.agent_teams.test_dispatch_round_limit import _ends, _scheduler
+
+    team.github.listed = {1: []}
+    gate = asyncio.Event()
+    reset = github_workspace_service.reset_workspace
+
+    async def hang(*_args):
+        for _ in range(2):  # the scheduler must send cancellation through the acquisition again
+            with suppress(asyncio.CancelledError):
+                await gate.wait()
+        await gate.wait()
+
+    monkeypatch.setattr(github_workspace_service, "reset_workspace", hang)
+    monkeypatch.setattr(scheduler_module, "AsyncSessionLocal", team.store)
+    monkeypatch.setattr(scheduler_module, "ROUND_LIMIT_SECONDS", 2)
+    monkeypatch.setattr(scheduler_module, "CANCEL_AGAIN_SECONDS", 0.1)
+    monkeypatch.setattr(operations_health_service, "record_poll_success", AsyncMock())
+    scheduler = _scheduler(monkeypatch, [lambda _db: start()] * 2)
+    try:
+        with pytest.raises(TimeoutError):
+            await _ends(scheduler._run_within_limit("Acme", "App"), seconds=6)
+    finally:
+        gate.set()
+    row, acquired = (await team.seen())[1], await lease(team)
+    assert row.dispatch_status == "dispatched" and row.first_brief_at is None and acquired.leased_item_id == row.id
+    monkeypatch.setattr(github_workspace_service, "reset_workspace", reset)
+    monkeypatch.setattr(scheduler_module, "ROUND_LIMIT_SECONDS", 30)
+    await _ends(scheduler._run_within_limit("Acme", "App"))
+    row = (await team.seen())[1]
+    assert (row.dispatch_status, row.first_brief_at, await lease(team)) == ("dispatched", None, acquired)
+    clock = dispatch_module.monotonic
+    monkeypatch.setattr(dispatch_module, "monotonic", lambda: clock() + 4 * 3600 + 1)
+    found = await start()
+    assert (found.rows[1].dispatch_status, found.briefs, await lease(team)) == ("pending", [], (None, None))
+    found = await start()
+    assert (found.briefs, found.launches) == ([1], 1)
+
+
+@pytest.mark.parametrize("change", ["lease", "brief", "unknown", "hold"])
+async def test_recovery_leaves_changed_or_unknown_claim(team, start, monkeypatch, change):
+    from sqlalchemy.exc import OperationalError
+    from app.services import start_evidence
+
+    team.github.listed = {1: []}
+    revoke = github_workspace_service.revoke_push_token
+    monkeypatch.setattr(github_workspace_service, "revoke_push_token", AsyncMock(
+        side_effect=OperationalError("UPDATE", {}, Exception("synthetic database write failure"))))
+    found = await start(setting(team, AgentTeamSlot, team.ids.builder, enabled=False))
+    item = found.rows[1]
+    acquired = await lease(team)
+    assert (item.dispatch_status, item.first_brief_at, found.briefs) == ("dispatched", None, [])
+    monkeypatch.setattr(github_workspace_service, "revoke_push_token", revoke)
+    held = False
+    if change == "hold":
+        monkeypatch.setattr(github_coordination_service, "hold_code", lambda: "operator_hold" if held else None)
+
+    read = start_evidence.read_start_evidence
+
+    async def read_then_change(db):
+        nonlocal held
+        evidence = await read(db)
+        await db.commit()
+        if change == "lease":
+            await team.change(GithubWorkspace, team.ids.workspace, lease_token="replacement")
+        elif change == "brief":
+            await team.change(GithubWorkItem, item.id, first_brief_at=JANUARY)
+        elif change == "unknown":
+            await team.change(GithubWorkItem, item.id, unstarted_attempt=None)
+        else:
+            held = True
+        return evidence
+
+    monkeypatch.setattr(start_evidence, "read_start_evidence", read_then_change)
+    found = await start()
+    assert (found.rows[1].dispatch_status, found.briefs, found.launches) == ("dispatched", [], 0)
+    assert await lease(team) == (acquired.leased_item_id, "replacement" if change == "lease" else acquired.lease_token)
 
 
 async def test_host_hold_after_commit_does_not_repeat_or_release_brief(team, start, host_watch, monkeypatch):
