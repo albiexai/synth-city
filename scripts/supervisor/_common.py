@@ -94,8 +94,8 @@ def _is_loopback(host):
         return False
 
 
-def read_token_file(path):
-    """The token inside a regular file that only its owner can access. A link is refused."""
+def read_token_file(path, exact=False):
+    """The token inside a regular file that only its owner can access, or with ``exact`` of mode 600. No link."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as error:
@@ -104,7 +104,7 @@ def read_token_file(path):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ConfigError("the token file is not a regular file")
-        if info.st_mode & 0o077 or info.st_uid != os.geteuid():
+        if (stat.S_IMODE(info.st_mode) != 0o600 if exact else info.st_mode & 0o077) or info.st_uid != os.geteuid():
             raise ConfigError("the token file mode must be 600 and the file must belong to you")
     except BaseException:
         os.close(fd)
@@ -135,15 +135,15 @@ def supervisor_session(env):
     return value if re.fullmatch(r"[1-9][0-9]{0,18}", value) else None
 
 
-def _body(answer, started):
+def _body(answer, started, limit=None):
     """The whole body, within the limits of size and total time. It can arrive in any number of parts."""
     chunks, size = [], 0
     while chunk := answer.read1(8192):
         size += len(chunk)
         if size > MAX_BYTES:
             raise StepError(f"the answer is larger than {MAX_BYTES} bytes")
-        if time.monotonic() - started > TIMEOUT_SECONDS:
-            raise StepError(f"the answer took longer than {TIMEOUT_SECONDS} seconds")
+        if time.monotonic() - started > (limit or TIMEOUT_SECONDS):
+            raise StepError(f"the answer took longer than {limit or TIMEOUT_SECONDS} seconds")
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -163,9 +163,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Client:
-    """Read-only GET client. It follows no redirect, ignores proxy settings and bounds time and size.
+    """A client for GET, and for the POST of the maintainer command. It follows no redirect, ignores proxy settings and bounds time and size.
 
-    Each wait for data stops after TIMEOUT_SECONDS. The body is also checked against the same limit in total, but only
+    Each wait for data stops after TIMEOUT_SECONDS, or after the ``timeout`` of a question that the server holds open. The body is also checked against the same limit in total, but only
     between reads. A body with a Content-Length gives one wait per read, so it can run over by at most one wait. A
     chunked body can do several waits inside one read, so it has no tighter bound than the per-wait one. The status
     line and the headers are bounded per wait only: the standard library accepts up to 100 header lines.
@@ -176,13 +176,26 @@ class Client:
         self._redact = redact
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
-    def get(self, path, headers=None, params=None):
+    def get(self, path, headers=None, params=None, timeout=None):
         url = self.base_url + path + ("?" + urllib.parse.urlencode(params) if params else "")
-        request = urllib.request.Request(url, headers=headers or {}, method="GET")
+        return self._ask(urllib.request.Request(url, headers=headers or {}, method="GET"), timeout)
+
+    def post(self, path, headers, expected, payload=None):
+        """``expected`` is the one status that confirms it. With any other success the result is unknown."""
+        body = b"" if payload is None else json.dumps(payload).encode()
+        headers = {**headers, "Content-Type": "application/json"}
+        return self._ask(urllib.request.Request(self.base_url + path, data=body, headers=headers, method="POST"),
+                         expected=expected)
+
+    def _ask(self, request, timeout=None, expected=None):
         started = time.monotonic()
         try:
-            with self._opener.open(request, timeout=TIMEOUT_SECONDS) as answer:
-                body = _body(answer, started)
+            with self._opener.open(request, timeout=timeout or TIMEOUT_SECONDS) as answer:
+                if expected not in (None, answer.status):
+                    raise StepError(f"unexpected HTTP {answer.status}")
+                body = _body(answer, started, timeout)
+                if expected == 204:
+                    return None
         except urllib.error.HTTPError as error:
             raise StepError(f"HTTP {error.code}", error.code, _reason(error, started)) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError) as error:

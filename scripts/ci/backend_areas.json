@@ -229,6 +229,7 @@
     "tests/test_frontend_toolchain_floor.py": "resolves a path in CHANGELOG.md, README.md, docs, frontend, scripts, the repository root",
     "tests/test_isolated_runtime_kit.py": "resolves a path in scripts, the repository root",
     "tests/test_known_flakes.py": "resolves a path in .github, scripts, the repository root",
+    "tests/test_maintainer_command.py": "resolves a path in scripts, the repository root",
     "tests/test_muse_discovery_probe.py": "resolves a path in scripts, the repository root",
     "tests/test_no_old_mode.py": "resolves a path in frontend",
     "tests/test_old_name_guard.py": "resolves a path in .github, .gitignore, scripts, the repository root",

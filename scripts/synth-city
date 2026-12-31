@@ -31,11 +31,17 @@ case "${1:-}" in
     export PYTHONPATH="$ROOT/backend"
     exec "$ROOT/backend/venv/bin/python" -P -m app.cli.upgrade_check "$@"
     ;;
+  maintainer)
+    shift
+    # A token file can be a path in the caller's folder, so stay there. -I keeps that folder off the import path.
+    exec "$ROOT/backend/venv/bin/python" -IB "$ROOT/scripts/supervisor/maintainer.py" "$@"
+    ;;
   -h|--help)
     printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' \
       '       synth-city sign-in [--port N | --end-all]' \
       '       synth-city agent-mail apply <harness> --url URL' \
       '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]' \
+      '       synth-city maintainer wait|send --factory NAME ADDRESS TOKEN_FILE ...' \
       '       synth-city dependencies before-upgrade [--json]' \
       '       synth-city dependencies before-downgrade [--withdraw] [--json]'
     ;;
@@ -44,6 +50,7 @@ case "${1:-}" in
       '       synth-city sign-in [--port N | --end-all]' \
       '       synth-city agent-mail apply <harness> --url URL' \
       '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]' \
+      '       synth-city maintainer wait|send --factory NAME ADDRESS TOKEN_FILE ...' \
       '       synth-city dependencies before-upgrade [--json]' \
       '       synth-city dependencies before-downgrade [--withdraw] [--json]' >&2
     exit 3
