@@ -12,11 +12,14 @@ from typing import Literal
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.models.database import AgentTeamPreset, FactoryMaintainer, MailExternalActor, MaintainerMessage
+from app.models.database import (
+    AgentTeamPreset, FactoryMaintainer, FactoryUser, MailExternalActor, MaintainerMessage, TeamDirector,
+)
 from app.services.agent_mail_service import ActorCredential, agent_mail_service
 from app.services.conversation.file_types import UNSAFE_CHARACTERS
 from app.services.conversation.tasks import to_the_end
 from app.services.factory_maintainer import active_maintainer
+from app.services.factory_audit_service import derive_actor, record_event
 from app.services.supervisor_ownership import owned_actor_allows_team, teams_acting
 
 FIRST_LINE = "From the maintainer. This is not from your owner and gives you no rights."
@@ -60,6 +63,27 @@ def _unread(direction: Direction):
                    message.created_at).join(team, team.id == message.preset_id)
             .where(message.direction == direction, message.read_at.is_(None), _not_withdrawn())
             .order_by(message.id).limit(PAGE))
+
+
+async def read_history(db: AsyncSession, director_id: int | None, before: int | None) -> dict:
+    """Human read-only history. Filter current directorships and withdrawn text before paging."""
+    message, team, maintainer = MaintainerMessage, AgentTeamPreset, FactoryMaintainer
+    query = (select(message.id, message.preset_id.label("team_id"), team.name.label("team_name"),
+                    maintainer.display_name.label("maintainer_name"), message.direction, message.text,
+                    message.created_at, message.read_at, message.urgent)
+             .join(team, team.id == message.preset_id).join(maintainer, maintainer.id == message.maintainer_id)
+             .where(or_(message.read_at.is_not(None), maintainer.ended_at.is_(None))))
+    if director_id is not None:
+        directed = select(TeamDirector.preset_id).join(FactoryUser, FactoryUser.id == TeamDirector.user_id).where(
+            TeamDirector.user_id == director_id, FactoryUser.removed_at.is_(None))
+        if await db.scalar(directed.limit(1)) is None:
+            raise MessageRefused(403, "not_team_director")
+        query = query.where(message.preset_id.in_(directed))
+    if before is not None:
+        query = query.where(message.id < before)
+    rows = (await db.execute(query.order_by(message.id.desc()).limit(PAGE + 1))).mappings().all()
+    return {"messages": [dict(row) for row in rows[:PAGE]],
+            "next_before": rows[PAGE - 1]["id"] if len(rows) > PAGE else None}
 
 
 async def read_as_maintainer(db: AsyncSession, caller: MaintainerCaller, wait_seconds: int) -> list[dict]:
@@ -163,7 +187,7 @@ async def send_as_maintainer(db: AsyncSession, caller: MaintainerCaller, team_id
     actor = await db.get(MailExternalActor, team.supervisor_actor_id or 0)
     if actor is None or actor.revoked_at is not None or not await owned_actor_allows_team(db, actor.id, team_id):
         raise MessageRefused(409, "team_without_supervisor")
-    return await _store(db, caller.id, team_id, "to_supervisor", text, key)
+    return await _store(db, caller.id, team_id, "to_supervisor", text, key, supervisor_id=actor.id)
 
 
 async def send_as_supervisor(
@@ -175,11 +199,13 @@ async def send_as_supervisor(
     maintainer = await active_maintainer(db)
     if maintainer is None:
         raise MessageRefused(409, "maintainer_not_registered")
-    return await _store(db, maintainer.id, team_id, "to_maintainer", text, key, urgent), maintainer.last_used_at
+    message_id = await _store(db, maintainer.id, team_id, "to_maintainer", text, key, urgent, supervisor_id=actor.id)
+    return message_id, maintainer.last_used_at
 
 
 async def _store(
     db: AsyncSession, maintainer_id: int, team_id: int, direction: Direction, text: str, key: str, urgent: bool = False,
+    *, supervisor_id: int,
 ) -> int:
     """The number of the message. The caller holds the team's lock, and commits."""
     if not text.strip():
@@ -208,6 +234,15 @@ async def _store(
                   created_at=now, urgent=urgent)
     db.add(new)
     await db.flush()
+    if direction == "to_supervisor":
+        actor = derive_actor(actor_kind="maintainer", maintainer_id=maintainer_id)
+        recipient = f"Supervisor {supervisor_id}"
+    else:
+        actor = derive_actor(actor_kind="external_actor", external_actor_id=supervisor_id)
+        recipient = f"maintainer {maintainer_id}"
+    await record_event(db, event_kind="maintainer_message_sent", source="maintainer_messages",
+                       occurred_at=now, actor=actor, team_preset_id=team_id, action_outcome="applied",
+                       sanitized_reason=f"Sent message {new.id} to {recipient}.")
     return new.id
 
 

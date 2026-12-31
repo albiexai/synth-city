@@ -75,6 +75,7 @@ interface KindLabel {
 }
 
 const KIND_LABELS: Record<string, KindLabel> = {
+  maintainer_message_sent: { action: "sent a maintainer message for" },
   policy_change: { action: "changed the settings of" },
   scope_policy_change: { action: "changed the settings of" },
   team_delete: { action: "deleted" },
@@ -172,6 +173,8 @@ function isNotification(event: AuditEventRead): boolean {
 
 /** The plain name of the actor. Never a role code. */
 export function actorName(event: AuditEventRead, members: Record<number, string>): string {
+  if (event.actor_kind === "maintainer") return "Maintainer";
+  if (event.event_kind === "maintainer_message_sent" && event.actor_kind === "external_actor") return "Supervisor";
   if (event.actor_kind === "operator") {
     return event.actor_credential === "local_signin" ? "Director (local sign-in)" : "Director";
   }

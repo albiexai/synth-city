@@ -111,6 +111,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
     "user": (
         "/agent-bridge/sessions",
         "/agent-bridge/sessions/{target}/preview",
+        "/agent-mail/maintainer-messages",
         "/agent-teams/campaigns/{campaign_id}/asks",
         "/agent-teams/campaigns/{campaign_id}/pace-summary",
         "/agent-teams/github-recovery-gate/active",

@@ -37,7 +37,7 @@ The words that the Synth City pages use, in alphabetical order. Each term links 
 | **Layout file** | A `layout.toml` file that declares the installation mode (Quick start or Dedicated), its OS users and its folders. Without one, Synth City derives a Quick start layout, and the installation checks do not affect health. | [Installation health](/guide/installation-health#installation-layout-and-modes) |
 | **Lease** | The exclusive right of a work item to a workspace folder. | [Work](/features/work) |
 | **Leader** | The agent that approves plans, routes reviews and coordinates a team. A team names its Leader slot explicitly. | [Teams](/features/agent-teams) |
-| **Maintainer** | A person or an agent session that upgrades, repairs and releases the factory. It can also be a team's external Supervisor. | [Factory Operating Model](/guide/operating-model#why-the-supervisor-runs-outside-the-controller) |
+| **Maintainer** | A person or an agent session that upgrades, repairs and releases the factory. It can also be a team's external Supervisor. | [Maintainer guide](/guide/maintainer-guide), [Factory Operating Model](/guide/operating-model#why-the-supervisor-runs-outside-the-controller) |
 | **Managed Supervisor** | A Supervisor that the factory starts and stops. | [Security](/guide/security#managed-supervisors-and-phone-sessions) |
 | **Member** | The agent in a slot. The slot is the seat, and the member is the agent in it. | [Teams](/features/agent-teams) |
 | **Member (factory role)** | A factory user role. A member can view factory work and create a team, and becomes the first Director of a team they create. It is not a team member agent. | [Users and team Directors](/guide/users-and-team-directors#roles-and-the-first-admin) |
