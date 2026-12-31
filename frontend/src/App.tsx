@@ -30,6 +30,7 @@ import { AuthCallbackPage } from './features/auth/AuthCallbackPage'
 import { useAuthState, useSessionGate, useSharedSessionPending } from './features/auth/useSession'
 import { PermissionsProvider } from './features/auth/usePermissions'
 import { UsersPage } from './features/users/UsersPage'
+import { HostPage } from './features/host/HostPage'
 import { HostSettingsPage } from './features/host/HostSettingsPage'
 
 function HarnessSummaryAlias() { const { providerId } = useParams(); const { search, hash } = useLocation(); return <Navigate replace to={`/harnesses/${encodeURIComponent(providerId ?? '')}${search}${hash}`} /> }
@@ -74,6 +75,7 @@ function App() {
                   <Route path="audit" element={<AuditMetricsPage />} />
                 </Route>
                 <Route path="installation" element={<InstallationPage />} />
+                <Route path="host" element={<HostPage />} />
                 <Route path="host/settings" element={<HostSettingsPage />} />
                 <Route path="supervisor" element={<SupervisorPage />} />
                 <Route path="users" element={<UsersPage />} />

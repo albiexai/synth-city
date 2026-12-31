@@ -1,4 +1,4 @@
-import { LayoutDashboard, ClipboardList, FolderGit2, Users, UsersRound, MonitorPlay, Bot, Settings, Mail, ScrollText, ShieldCheck, type LucideIcon } from 'lucide-react'
+import { LayoutDashboard, ClipboardList, FolderGit2, Users, UsersRound, MonitorPlay, Bot, Settings, Mail, ScrollText, ShieldCheck, Server, type LucideIcon } from 'lucide-react'
 import { PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 import { cn } from '@/lib/utils'
 import type { AgentTeamPreset } from '@/types/agentTeams'
@@ -43,6 +43,7 @@ export const navTable: NavEntry[] = [
   { label: 'Insights', href: '/insights', icon: ScrollText, children: 'insights' },
   // H8: admins only. While the role is unknown, it shows like other pages.
   { label: 'Installation', href: '/installation', icon: ShieldCheck, visible: (viewer) => viewer.role !== 'member' },
+  { label: 'Host', href: '/host', icon: Server, visible: (viewer) => viewer.role === 'admin' },
   { label: 'Users', href: '/users', icon: Users, visible: (viewer) => viewer.role === 'admin' },
   { label: 'Add repository', href: '/repositories/new', icon: FolderGit2, switcherOnly: true },
   { label: 'Host limits', href: '/host/settings', icon: Settings, switcherOnly: true, visible: (viewer) => viewer.role === 'admin' },
