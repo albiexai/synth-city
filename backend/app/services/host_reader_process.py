@@ -139,7 +139,7 @@ class Reader:
                 space = _space(found.path)
             except OSError:
                 return found._replace(device=None, filesystem=None, reason="cannot_read"), None
-            if drive is not None and found.device == drive.device:
+            if found.device in aliases:
                 # One row for the drive, under a name that a restart keeps. Its counts of files are made up.
                 found = found._replace(device=f"windows:{letter}")
                 space = space._replace(free_files=None, total_files=None)
@@ -150,6 +150,7 @@ class Reader:
         views = self._start(AGENTS_SECONDS, lambda: host_disks.agent_views(agent), "agents")() if agent else None
         own = mounts()
         letter = drive = unseen = None
+        aliases: set[str] = set()  # the devices of every mount of the drive
         if wsl:
             if not windows_drive and not self._drive:
                 def ask_windows() -> None:  # an answer after the limit counts from the next round
@@ -158,8 +159,8 @@ class Reader:
                 # A short limit: the controller ends a process that takes too long for one round.
                 self._start(READ_SECONDS, ask_windows, "windows")()
             letter = windows_drive or self._drive
-            drive = host_windows_drive.drive_mounts(own or []).get(letter)
-            if drive is not None:
+            if mounted := host_windows_drive.drive_mounts(own or []).get(letter):
+                drive, aliases = mounted[0], {mount.device for mount in mounted}
                 folders = [*folders, Folder("windows_drive", Path(drive.point))]
             else:
                 reason = "not_visible" if letter else "windows_no_answer"

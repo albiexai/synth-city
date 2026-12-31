@@ -10,20 +10,27 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
-from app.services.host_disks import Mount
+from app.services.host_disks import Mount, _mount_of
 
 _KEY = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss"  # where WSL registers its distributions
 ANSWER_SECONDS = 10.0
 
 
-def drive_mounts(mounts: list[Mount]) -> dict[str, Mount]:
-    """The Windows drives that this process can see, by letter. A folder of a drive does not count."""
-    found = {}
+def drive_mounts(mounts: list[Mount]) -> dict[str, list[Mount]]:
+    """The mounts of each Windows drive that a path reaches, by letter: one of the whole drive comes first.
+
+    A mount that another one covers does not count. A drive without a mount of the whole drive is left out.
+    """
+    seen, whole = {}, {}
     for mount in mounts:
-        drive = re.fullmatch(r"([A-Za-z]):\\?", mount.source)
-        if drive and mount.filesystem in ("9p", "drvfs", "virtiofs") and mount.root == "/":
-            found[drive[1].upper()] = mount
-    return found
+        drive = re.match(r"([A-Za-z]):", mount.source)
+        if not drive or mount.filesystem not in ("9p", "drvfs", "virtiofs") or _mount_of(mounts, mount.point) != mount:
+            continue
+        letter = drive[1].upper()
+        seen.setdefault(letter, []).append(mount)
+        if re.fullmatch(r"[A-Za-z]:\\?", mount.source) and mount.root == "/":
+            whole.setdefault(letter, mount)
+    return {letter: [first, *(other for other in seen[letter] if other != first)] for letter, first in whole.items()}
 
 
 def _answer(run: Callable, *command: str) -> str | None:
@@ -47,7 +54,7 @@ def _program(mounts: list[Mount]) -> str | None:
     if found := shutil.which("reg.exe"):
         return found
     system = drive_mounts(mounts).get("C")
-    return system and str(Path(system.point, "Windows", "System32", "reg.exe"))
+    return str(Path(system[0].point, "Windows", "System32", "reg.exe")) if system else None
 
 
 def ask_windows(mounts: list[Mount], run: Callable = subprocess.run) -> str | None:

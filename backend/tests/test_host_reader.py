@@ -452,24 +452,41 @@ async def test_added_folders_reach_reader(controller, tmp_path, monkeypatch):
         assert any(folder.path == extra for row in reader.readings() for folder in row.disk.folders)
 
 
-@pytest.mark.parametrize(("wsl", "chosen", "answer", "rows"), [
-    (True, None, "D", [("windows:D", ["windows_drive", "workspace"], None, None)]),
-    (True, "D", None, [("windows:D", ["windows_drive", "workspace"], None, None)]),  # the admin's letter
-    (True, "E", "D", [("0:50", ["workspace"], None, 3), (None, ["windows_drive"], "not_visible", None)]),
-    (True, None, None, [("0:50", ["workspace"], None, 3), (None, ["windows_drive"], "windows_no_answer", None)]),
-    (False, None, "D", [("0:50", ["workspace"], None, 3)]),  # normal Linux has no row
+DRIVE_ROW = ("windows:D", ["windows_drive", "workspace"], None, None)
+
+
+@pytest.mark.parametrize(("wsl", "chosen", "answer", "extra", "rows"), [
+    (True, None, "D", None, [DRIVE_ROW]),
+    (True, "D", None, None, [DRIVE_ROW]),  # the admin's letter
+    (True, None, "D", "second", [DRIVE_ROW]),  # every mount of the drive, also of a folder of it
+    (True, None, "D", "folder", [DRIVE_ROW]),
+    # Another filesystem covers the drive: its space is not that of the drive.
+    (True, None, "D", "covered", [("0:60", ["workspace"], None, 0), (None, ["windows_drive"], "not_visible", None)]),
+    (True, "E", "D", None, [("0:50", ["workspace"], None, 0), (None, ["windows_drive"], "not_visible", None)]),
+    (True, None, None, None, [("0:50", ["workspace"], None, 0), (None, ["windows_drive"], "windows_no_answer", None)]),
+    (False, None, "D", None, [("0:50", ["workspace"], None, 0)]),  # normal Linux has no row
 ])
-def test_only_wsl_has_a_row_for_the_windows_drive(disks, monkeypatch, wsl, chosen, answer, rows):
-    drive = disks.base / "d"
+def test_only_wsl_has_a_row_for_the_windows_drive(disks, monkeypatch, wsl, chosen, answer, extra, rows):
+    drive, other = disks.base / "d", disks.base / "other"
     drive.mkdir()
+    other.mkdir()
     disks.mounts.append(Mount(9, 1, "0:50", "/", str(drive), "9p", "D:\\"))
     disks.folder(drive / "work", "workspace")
+    if extra == "second":  # the workspace is on a mount that is not the one of the row
+        disks.mounts.append(Mount(10, 1, "0:51", "/", str(other), "9p", "D:\\"))
+    elif extra == "folder":
+        disks.mounts.insert(1, Mount(10, 1, "0:51", "/", str(other), "9p", "D:\\wsl"))
+        disks.folder(other / "more", "workspace")
+    elif extra == "covered":
+        disks.mounts.append(Mount(10, 9, "0:60", "/", str(drive), "tmpfs", "tmpfs"))
+    # A drive mount makes its counts of files up: none free must not count.
+    disks.values |= {name: {"f_favail": 0} for name in ("d", "other", "work", "more")}
     monkeypatch.setattr(host_reader_process, "load_layout", lambda: SimpleNamespace(layout=SimpleNamespace(wsl=wsl)))
     monkeypatch.setattr(host_windows_drive, "ask_windows", lambda mounts: answer)
 
     read = disks.reader.read([], windows_drive=chosen)
 
-    assert [(row.disk.device, sorted(folder.role for folder in row.disk.folders), row.disk.folders[0].reason,
+    assert [(row.disk.device, sorted({folder.role for folder in row.disk.folders}), row.disk.folders[0].reason,
              row.space and row.space.free_files) for row in read] == rows
 
 
@@ -490,4 +507,3 @@ def test_a_windows_that_does_not_answer_does_not_hold_the_round(disks, monkeypat
     assert reasons == ["windows_no_answer"] and seconds < 2 * host_reader_process.READ_SECONDS + 1
     answer.set()
     until(lambda: disks.reader.read([])[0].disk.device == "windows:D")
-

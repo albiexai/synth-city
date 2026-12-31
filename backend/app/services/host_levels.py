@@ -146,7 +146,8 @@ class HostLevels:
             seen, here = found.get(disk, {}).get(reason), folders.get(disk)
             before = self._levels.get(key)
             # A Windows drive that does not answer (#3447) says nothing about a Linux disk.
-            silent = unknown if disk.startswith("windows:") else unknown - {("windows_drive", None)}
+            silent = unknown if disk.startswith("windows:") else frozenset(
+                folder for folder in unknown if folder[0] != "windows_drive")
             hidden = before is not None and before.may_be_hidden(reason, here, silent)
             if before is not None and _RANK[seen] < _RANK[before.level] and hidden:
                 before.better_since = None

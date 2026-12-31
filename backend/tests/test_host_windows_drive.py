@@ -47,3 +47,5 @@ def test_windows_names_the_drive_of_the_linux_disk_or_nothing(monkeypatch, named
 
     assert host_windows_drive.ask_windows(MOUNTS, run) == letter
     assert set(host_windows_drive.drive_mounts(MOUNTS)) == {"C", "D"}  # a folder of a drive is not a drive
+    covered = [*MOUNTS, Mount(5, 2, "0:5", "/", "/mnt/c", "tmpfs", "tmpfs")]  # no program from a hidden drive
+    assert host_windows_drive.ask_windows(covered, run) is None
