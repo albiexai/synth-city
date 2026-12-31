@@ -20,7 +20,8 @@ CLOCKS_KIND = "clocks"  # the last note of the clocks (#3448): one row, needed a
 REPORT_STEP_SECONDS = 1800  # one point for each disk or other source and half hour
 REPORT_POINTS = 97  # 48 hours of half hours, with a part of one at each end
 REPORT_SERIES = 32
-REPORT_ROWS = 200  # also the folders of one list
+REPORT_ROWS = 200  # also the folders of one list, and the teams of one gap
+REPORT_GAPS, REPORT_GAP_TEAMS = 50, 500
 _SUM, _MAX = (func.sum, "as_integer"), (func.max, "as_float")
 _MERGED = {  # kind: the fields of one point, as (name in the report, stored name, (function, type))
     "response": (("requests", "requests", _SUM), ("max_minute_p95_ms", "p95_ms", _MAX),
@@ -75,9 +76,8 @@ def take_folders(folders: list, room: int) -> tuple[list, int, int]:
 async def report_readings(db: AsyncSession, factory_id: UUID, *, now: datetime,
                           main_disk: str | None) -> tuple[list[dict], dict]:
     """The points of the last 48 hours and what they leave out, with one statement.
-
-    A disk shows its least free sample of each half hour, and on its newest point also its latest sample with
-    the folders. Response times show the highest values of the minutes, counts show sums.
+    A point is the worst sample of its half hour: the least free space or the highest pressure. The newest point
+    also has the latest sample. Response times show the highest values of the minutes, counts show sums.
     """
     shown = (HostReading.factory_id == factory_id, HostReading.kind != CLOCKS_KIND,
              HostReading.observed_at >= _utc_for_storage(now) - READING_RETENTION)
@@ -95,11 +95,12 @@ async def report_readings(db: AsyncSession, factory_id: UUID, *, now: datetime,
 
     half_hour = cast(func.extract("epoch", HostReading.observed_at), BigInteger) // REPORT_STEP_SECONDS
     step = {"partition_by": (HostReading.source_key, HostReading.kind, half_hour)}
-    free = case((HostReading.kind == "disk", HostReading.values["free_bytes"].as_float()))
+    worst = func.coalesce(HostReading.values["free_bytes"].as_float(),
+                          -HostReading.values[("some", "avg60")].as_float())  # the lowest is the worst
     ranked = (select(
         HostReading.id, chosen,
         # A sample that could not be read never hides one with values.
-        func.row_number().over(**step, order_by=(free.is_(None), free, HostReading.id.desc())).label("pick"),
+        func.row_number().over(**step, order_by=(worst.is_(None), worst, HostReading.id.desc())).label("pick"),
         func.count().over(**step).label("samples"), func.max(HostReading.id).over(**step).label("step_end"),
         # CASE: only the rows of the kind of a field are parsed for it.
         *(merge(case((HostReading.kind == kind, getattr(HostReading.values[stored], kind_of)()))).over(**step).label(name)
@@ -114,14 +115,14 @@ async def report_readings(db: AsyncSession, factory_id: UUID, *, now: datetime,
         select(points, HostReading.observed_at, HostReading.values,
                newest.observed_at.label("latest_at"), newest.values.label("latest_values"))
         .join(HostReading, HostReading.id == points.c.id)
-        .outerjoin(newest, and_(newest.id == points.c.newest_id, points.c.age == 1, points.c.kind == "disk"))
+        .outerjoin(newest, and_(newest.id == points.c.newest_id, points.c.age == 1, points.c.kind.not_in(tuple(_MERGED))))
         .where(points.c.age <= REPORT_POINTS).order_by(HostReading.observed_at, HostReading.id))).mappings().all()
 
     latest, room, folders_left_out = {}, REPORT_ROWS, 0
     for row in sorted((row for row in rows if row["latest_at"]), key=lambda row: (row["priority"], -row["newest_id"])):
         values = row["latest_values"]
-        if values:
-            folders, room, more = take_folders(values.get("folders", []), room)
+        if values and "folders" in values:
+            folders, room, more = take_folders(values["folders"], room)
             values, folders_left_out = values | {"folders": folders}, folders_left_out + more
         latest[row["source_key"]] = {"observed_at": row["latest_at"], "values": values}
 
@@ -134,11 +135,10 @@ async def report_readings(db: AsyncSession, factory_id: UUID, *, now: datetime,
             values = {name: value for name, value in values.items() if name != "folders"}
         point = {"source_key": row["source_key"], "kind": row["kind"], "observed_at": row["observed_at"],
                  "values": values, "samples": row["samples"]}
-        if row["kind"] == "disk":
-            if values is None:
-                point["error"] = "cannot be read"
-            if row["latest_at"]:
-                point["latest"] = latest[row["source_key"]]
+        if values is None:
+            point["error"] = "cannot be read"
+        if row["latest_at"]:
+            point["latest"] = latest[row["source_key"]]
         readings.append(point)
     all_series, all_rows = (rows[0]["all_series"], int(rows[0]["all_rows"])) if rows else (0, 0)
     return readings, {"readings": all_rows - len(readings), "series": max(0, all_series - REPORT_SERIES),

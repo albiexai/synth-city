@@ -192,6 +192,10 @@ async def test_host_report_of_48_hours_is_small_and_keeps_newest_and_extreme_val
                 if disk == 1 and 300 <= minute < 390 or disk == 3 and minute % 10 == 5:
                     values = None
                 rows.append(at | {"source_key": f"disk{disk}", "kind": "disk", "values": values})
+            rows.extend(at | {"source_key": kind, "kind": kind, "values": {
+                "free_bytes": 1 if minute == 400 else 50 + minute}} for kind in ("memory", "swap", "shm"))
+            rows.append(at | {"source_key": "pressure:io", "kind": "pressure",
+                              "values": {"some": {"avg60": 90.0 if minute == 500 else 1.0}}})
             rows.append(at | {"source_key": "controller", "kind": "response", "values": {
                 "requests": 1, "p95_ms": 9000.0 if minute == 200 else 10.0, "max_ms": 20.0, "loop_delay_max_ms": None}})
             rows.append(at | {"source_key": "agent-mail", "kind": "mail_call_counts",
@@ -199,17 +203,21 @@ async def test_host_report_of_48_hours_is_small_and_keeps_newest_and_extreme_val
         await db.execute(insert(HostReading), rows)
     body = await _report(user_store)
     points = body["readings"]
-    assert body["step_seconds"] == 1800 and len(points) <= 7 * 97
+    assert body["step_seconds"] == 1800 and len(points) <= 11 * 97
     assert max(Counter((point["source_key"], point["kind"]) for point in points).values()) <= 97
     assert body["left_out"]["readings"] == len(rows) - len(points)
     assert body["left_out"]["series"] == body["left_out"]["folders"] == 0
-    series = {key: [point for point in points if point["source_key"] == key]
-              for key in ["controller", "agent-mail"] + [f"disk{disk}" for disk in range(5)]}
+    series = {key: [p for p in points if p["source_key"] == key] for key in {row["source_key"] for row in rows}}
     for disk in range(5):
         [latest] = [point["latest"] for point in series[f"disk{disk}"] if "latest" in point]
         assert latest["values"]["free_bytes"] == 10**10 + 2879
         assert latest["values"]["folders"] == [["workspace", f"/w/{disk}/{folder}"] for folder in range(8)]
     assert min(point["values"]["free_bytes"] for point in series["disk0"]) == 1
+    for kind in ("memory", "swap", "shm"):
+        assert min(point["values"]["free_bytes"] for point in series[kind]) == 1
+        [latest] = [point["latest"] for point in series[kind] if "latest" in point]
+        assert latest["values"] == {"free_bytes": 50 + 2879}
+    assert max(point["values"]["some"]["avg60"] for point in series["pressure:io"]) == 90.0
     unreadable = [point for point in series["disk1"] if point["values"] is None]
     assert 2 <= len(unreadable) <= 3 and all(point["error"] == "cannot be read" for point in unreadable)
     assert all(point["values"] for point in series["disk3"])  # one failed reading does not hide the others

@@ -13,15 +13,12 @@ from app.models.database import HostGap, HostGapTeam, HostHold, HostHoldExceptio
 from app.models.schemas import GithubRateLimitStatus
 from app.services import host_settings
 from app.services.host_levels import host_levels
-from app.services.host_monitoring_storage import (REPORT_ROWS, REPORT_SERIES, REPORT_STEP_SECONDS, report_readings,
-                                                  take_folders)
+from app.services.host_monitoring_storage import (REPORT_GAP_TEAMS, REPORT_GAPS, REPORT_ROWS, REPORT_SERIES,
+                                                  REPORT_STEP_SECONDS, report_readings, take_folders)
 from app.services.host_reader import host_reader
 from app.services.instance_identity import read_factory_instance_id
 from app.services.memory_diagnostics import read_diagnostic_samples
 from app.services.operations_health_service import operations_health_service
-
-REPORT_GAPS = 50
-REPORT_GAP_TEAMS = 500  # at most REPORT_ROWS of them for one gap
 
 # Under /health on purpose: it is the detail behind the health fields, and the factory pages keep "operations" out
 # of the paths they read.
