@@ -61,7 +61,7 @@ void main() {
     row['item']['issue_title'] = 'Release checklist';
     row['display_state'] = {'kind': 'waiting'};
     row['category'] = 'waiting';
-    row['waiting'] = {'summary': 'Review the release notes.'};
+    row['waiting'] = {'summary': 'The host is low on memory. New work waits.'};
     row['owner'] = null;
     list.addAll({'items': [row], 'total': 1, 'has_more': false, 'next_cursor': null});
     await mount(t, (_) => ok(list));
@@ -74,11 +74,11 @@ void main() {
       labels,
       matches(RegExp(
         'Repository: fixture/paused.*Open issue #132 on GitHub.*Release checklist'
-        '.*State: Waiting.*Review the release notes\\..*Owner: Not reported',
+        '.*State: Waiting.*The host is low on memory\\. New work waits\\..*Owner: Not reported',
         dotAll: true,
       )),
     );
-    expect(find.text('Review the release notes.'), findsOneWidget);
+    expect(find.text('The host is low on memory. New work waits.'), findsOneWidget);
     expect(t.takeException(), isNull);
   });
 

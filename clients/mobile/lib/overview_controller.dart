@@ -48,6 +48,50 @@ class OverviewController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The host, for an admin only. [hostRead] is the time of the last good read.
+  bool get hostShown => _host != null || _hostFailed;
+  HostStatus? _host;
+  HostStatus? get host => _host;
+  DateTime? _hostRead;
+  DateTime? get hostRead => _hostRead;
+  bool _hostFailed = false;
+  bool get hostFailed => _hostFailed;
+  DateTime? _hostTried;
+
+  /// The user asked: the next refresh reads the host again.
+  void readHostAgain() => _hostTried = null;
+
+  void _clearHost() {
+    _host = null;
+    _hostRead = null;
+    _hostFailed = false;
+    _hostTried = null;
+  }
+
+  // One read a minute. An unbounded report is read only when the user asks.
+  Future<void> _readHost(int generation) async {
+    if (!_client.isAdmin(_origin)) return _clearHost();
+    final now = _clock();
+    if (_hostTried case final tried?
+        when now.difference(tried) < const Duration(minutes: 1) || _host?.bounded == false) {
+      return;
+    }
+    _hostTried = now;
+    try {
+      final value = await _client.hostStatus(_origin);
+      if (generation != _generation) return;
+      _host = value;
+      _hostRead = now; // the time of the request: the answer can be slow
+      _hostFailed = false;
+    } on SignInRequired {
+      rethrow;
+    } on ReadForbidden {
+      if (generation == _generation) _clearHost(); // not an admin any more
+    } on FactoryReadException {
+      if (generation == _generation) _hostFailed = true;
+    }
+  }
+
   bool _nameRequested = false;
   Overview? _observation;
   Overview? get observation => _observation;
@@ -125,6 +169,7 @@ class OverviewController extends ChangeNotifier {
     _observation = null;
     _lastRead = null;
     _clearHeadlines();
+    _clearHost();
     _status = OverviewStatus.signInRequired;
     notifyListeners();
   }
@@ -146,6 +191,7 @@ class OverviewController extends ChangeNotifier {
     _observation = null;
     _lastRead = null;
     _clearHeadlines();
+    _clearHost();
     _busy = false;
     _status = OverviewStatus.loading;
     notifyListeners(); // The newly visible origin owns its initial read.
@@ -356,6 +402,7 @@ class OverviewController extends ChangeNotifier {
           _setWorkScope(OverviewWorkScope.unknown);
         }
       }
+      if (generation == _generation) await _readHost(generation);
     } on SignInRequired {
       _requireSignIn(generation);
     } on ReadForbidden catch (error) {
@@ -363,6 +410,7 @@ class OverviewController extends ChangeNotifier {
       _observation = null;
       _lastRead = null;
       _clearHeadlines();
+      _clearHost();
       _refusal = error;
       _status = OverviewStatus.forbidden;
     } on FactoryReadException {

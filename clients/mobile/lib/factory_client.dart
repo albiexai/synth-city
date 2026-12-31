@@ -11,6 +11,7 @@ import 'controller_version.dart';
 
 part 'attention_models.dart';
 part 'campaign_models.dart';
+part 'host_status.dart';
 part 'retrospective_models.dart';
 part 'supervisor_control.dart';
 part 'supervisor_session.dart';
@@ -79,11 +80,14 @@ abstract interface class FactoryTransport {
 }
 
 final class FactoryResponse {
-  const FactoryResponse(this.statusCode, this.body, {this.retryAfter});
+  const FactoryResponse(this.statusCode, this.body, {this.retryAfter, this.date});
 
   final int statusCode;
   final List<int> body;
   final String? retryAfter;
+
+  /// The time of the controller, from the Date header.
+  final DateTime? date;
 
   Duration retryDelay(DateTime now) =>
       _retryDeadline(retryAfter, now.toUtc()).difference(now);
@@ -392,6 +396,38 @@ final class FactoryClient {
     return _expect<List<Object?>>(
       me['directed_preset_ids'],
     ).map(_positiveId).toSet();
+  }
+
+  Future<HostStatus> hostStatus(Uri origin) async {
+    final FactoryResponse response;
+    try {
+      response = await _request(origin, '/api/v1/health/host');
+    } on ReadForbidden {
+      _admins.remove(origin.origin); // no more reads until [authMe] names an admin again
+      rethrow;
+    }
+    if (response.statusCode == HttpStatus.notFound) {
+      return const HostStatus._(supported: false);
+    }
+    final HostStatus Function(List<String>) status;
+    final List<int> waiting;
+    try {
+      (status, waiting) = HostStatus._decode(_decodeJson(response), response.date);
+    } on FormatException {
+      throw const FactoryReadException();
+    } on TypeError {
+      throw const FactoryReadException();
+    }
+    if (waiting.isEmpty) return status(const []);
+    var names = const <int, String>{};
+    try {
+      names = {for (final team in await teams(origin)) team.id: team.name};
+    } on SignInRequired {
+      rethrow;
+    } on FactoryReadException {
+      // A team without a readable name shows its number.
+    }
+    return status([for (final id in waiting) names[id] ?? 'Team #$id']);
   }
 
   Future<List<TeamRepository>> teamRepositories(Uri origin, int presetId) async =>
@@ -740,6 +776,12 @@ final class FactoryClient {
 
   // Verify a candidate in isolation. It is not yet a credential for normal
   // reads and cannot survive process death before identity confirmation.
+  // Kept from [authMe]: the app reads it each time it takes a session.
+  final _admins = <String>{};
+
+  /// Only an admin may read the host report. The app asks for no one else.
+  bool isAdmin(Uri origin) => _admins.contains(origin.origin);
+
   Future<({String? instanceId, String? name, ControllerVersion version, bool? supervisorControl})> authMe(
     PhoneSession candidate,
   ) async {
@@ -750,6 +792,9 @@ final class FactoryClient {
     final id = identity['instance_id'];
     final name = identity['factory_name'];
     final control = identity['supervisor_control'];
+    identity['role'] == 'admin'
+        ? _admins.add(candidate.origin.origin)
+        : _admins.remove(candidate.origin.origin);
     return (
       instanceId: parseInstanceId(id),
       supervisorControl: control is bool ? control : null,
@@ -943,7 +988,7 @@ final class _IoTransport implements FactoryTransport {
       final change = post != null && supervisor;
       if (status == HttpStatus.ok || (change && status == HttpStatus.created)) {
         final body = await _body(response, _maxResponseBytes).timeout(remaining);
-        return FactoryResponse(status, body);
+        return FactoryResponse(status, body, date: response.headers.date);
       }
       final limited = status == HttpStatus.tooManyRequests;
       final retry = limited ? response.headers[HttpHeaders.retryAfterHeader] : null;

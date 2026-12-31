@@ -16,6 +16,7 @@ from app.services.host_levels import host_levels
 from app.services.host_monitoring_storage import (REPORT_GAP_TEAMS, REPORT_GAPS, REPORT_ROWS, REPORT_SERIES,
                                                   REPORT_STEP_SECONDS, report_readings, take_folders)
 from app.services.host_reader import STALE_SECONDS, host_reader
+from app.services.host_time_away import teams_in_use
 from app.services.instance_identity import read_factory_instance_id
 from app.services.memory_diagnostics import read_diagnostic_samples
 from app.services.operations_health_service import operations_health_service
@@ -162,7 +163,10 @@ async def get_host_report(response: Response, db: AsyncSession = Depends(get_db)
     teams = await db.execute(select(ranked.c.gap_id, ranked.c.preset_id, ranked.c.started_at, ranked.c.reminder)
                              .where(ranked.c.position <= REPORT_ROWS)
                              .order_by(ranked.c.gap_id.desc(), ranked.c.preset_id).limit(REPORT_GAP_TEAMS))
-    report["gap_teams"] = list(teams.mappings())
+    rows = teams.mappings().all()
+    in_use = await teams_in_use(db, {row["preset_id"] for row in rows if row["started_at"] is None})
+    report["gap_teams"] = [dict(row) | {"needs_start": row["started_at"] is None and row["preset_id"] in in_use}
+                           for row in rows]
     left_out["gap_teams"] = await db.scalar(select(func.count()).select_from(HostGapTeam).join(HostGap)
                                             .where(HostGap.factory_id == factory_id)) - len(report["gap_teams"])
     return _current_host_report(report, current, left_out)
