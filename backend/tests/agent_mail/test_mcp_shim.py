@@ -7,6 +7,86 @@ from types import SimpleNamespace
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def isolate_mail_call_counts(monkeypatch):
+    from mcp_shim import agent_mail_server as shim
+
+    monkeypatch.setattr(shim, "_mail_call_counts", shim.MailCallCounts())
+    monkeypatch.setitem(shim._state, "offline_until", 0.0)
+    monkeypatch.setitem(shim._state, "last_error", None)
+
+
+@pytest.mark.invariant
+def test_mail_counts_resend_a_lost_report_and_count_only_transport_attempts(monkeypatch):
+    import mcp_shim.agent_mail_server as shim
+
+    sent = []
+
+    def request(method, url, **kwargs):
+        report = kwargs.get("headers", {}).get("X-Synth-City-Mail-Counts")
+        sent.append(report)
+        if len(sent) <= 2:
+            raise shim.httpx.ReadTimeout("fixture response lost")
+        fields = report.split(",") if report else []
+        ack = {"X-Synth-City-Mail-Counts-Ack": ":".join(fields[1:3])} if fields else {}
+        return shim.httpx.Response(200, json={}, headers=ack, request=shim.httpx.Request(method, url))
+
+    monkeypatch.setitem(shim._state, "capability_token", "fixture-mail-token")
+    monkeypatch.setitem(shim._state, "offline_until", 0.0)
+    monkeypatch.setattr(shim.httpx, "request", request)
+    assert not shim._request("GET", "/agent/inbox")["ok"]
+    assert not shim._request("GET", "/agent/inbox")["ok"]
+    assert len(sent) == 1
+    monkeypatch.setitem(shim._state, "offline_until", 0.0)
+    assert not shim._request("GET", "/agent/inbox")["ok"]
+    monkeypatch.setitem(shim._state, "offline_until", 0.0)
+    assert shim._request("GET", "/agent/inbox")["ok"]
+    assert shim._request("GET", "/agent/inbox")["ok"]
+    assert sent[0] is None
+    assert sent[1] == sent[2]
+    assert sent[1].split(",")[2:] == ["1", "1", "1"]
+    assert sent[3].split(",")[2:] == ["2", "2", "1"]
+
+
+@pytest.mark.invariant
+def test_mail_calls_keep_working_against_a_controller_without_acknowledgements(monkeypatch):
+    import mcp_shim.agent_mail_server as shim
+
+    sent = []
+
+    def request(method, url, **kwargs):
+        sent.append(kwargs.get("headers", {}).get("X-Synth-City-Mail-Counts"))
+        return shim.httpx.Response(200, json={"unchanged": True}, request=shim.httpx.Request(method, url))
+
+    monkeypatch.setitem(shim._state, "capability_token", "fixture-mail-token")
+    monkeypatch.setitem(shim._state, "offline_until", 0.0)
+    monkeypatch.setattr(shim.httpx, "request", request)
+    for _ in range(3):
+        assert shim._request("GET", "/agent/inbox") == {"ok": True, "data": {"unchanged": True}}
+    assert sent[0] is None
+    assert sent[1] and sent[2] == sent[1]
+
+
+@pytest.mark.invariant
+def test_mail_count_late_acknowledgement_cannot_erase_a_new_report():
+    from mcp_shim.mail_call_counts import MailCallCounts
+
+    counts = MailCallCounts()
+    counts.record(True)
+    first = counts.report()
+    counts.acknowledge(first, first.key)
+    counts.record(False)
+    second = counts.report()
+    counts.acknowledge(first, first.key)
+    assert counts.report() == second
+
+    restarted = MailCallCounts()
+    restarted.record(False)
+    new = restarted.report()
+    assert new.stream != first.stream
+    assert (new.sequence, new.calls, new.timeouts) == (1, 1, 0)
+
+
 @pytest.mark.invariant
 def test_work_item_context_reads_the_leader_release_lease_on_request(monkeypatch):
     import mcp_shim.agent_mail_server as shim
