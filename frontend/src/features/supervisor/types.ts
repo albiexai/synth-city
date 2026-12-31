@@ -31,6 +31,17 @@ export interface SupervisorSession {
   chat_ready?: boolean
 }
 
+/** Current service is known from `serves`; a launch preset alone only records launch context. */
+export function servingFact(session: SupervisorSession, teamNames: ReadonlyMap<number, string>) {
+  if (session.serves == null) {
+    return { label: 'Launched for', value: teamNames.get(session.preset_id) ?? 'a team' }
+  }
+  return {
+    label: 'Serves',
+    value: session.serves.length === 0 ? 'no team' : session.serves.map((id) => teamNames.get(id) ?? `Team #${id}`).join(', '),
+  }
+}
+
 export interface ChatChannel { channel: string; set_up: boolean; connected: boolean }
 /** One linked chat. Its owner's answer also has the chat's id. It is left out here, because no page shows it. */
 export interface ChatLink {
