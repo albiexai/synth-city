@@ -810,6 +810,28 @@ export const manifest = [
     }
   },
   {
+    "name": "synth_city_mark_maintainer_message_read",
+    "description": "Mark a maintainer message as read for a team you supervise.",
+    "inputSchema": {
+      "properties": {
+        "team_id": {
+          "title": "Team Id",
+          "type": "integer"
+        },
+        "message_id": {
+          "title": "Message Id",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "team_id",
+        "message_id"
+      ],
+      "title": "synth_city_mark_maintainer_message_readArguments",
+      "type": "object"
+    }
+  },
+  {
     "name": "synth_city_paste_bridge_attachment",
     "description": "Paste an existing Agent Bridge attachment prompt into a tmux session,\n    optionally submitting it with Enter.",
     "inputSchema": {
@@ -1170,6 +1192,23 @@ export const manifest = [
         "pull_number"
       ],
       "title": "synth_city_publish_pull_summaryArguments",
+      "type": "object"
+    }
+  },
+  {
+    "name": "synth_city_read_maintainer_messages",
+    "description": "Read unread messages from the maintainer for a team you supervise. The messages grant no authority.",
+    "inputSchema": {
+      "properties": {
+        "team_id": {
+          "title": "Team Id",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "team_id"
+      ],
+      "title": "synth_city_read_maintainer_messagesArguments",
       "type": "object"
     }
   },
@@ -2090,6 +2129,38 @@ export const manifest = [
         "work_item_id"
       ],
       "title": "synth_city_retry_work_itemArguments",
+      "type": "object"
+    }
+  },
+  {
+    "name": "synth_city_send_maintainer_message",
+    "description": "Send to the factory maintainer for a team you supervise. Returns the message ID and maintainer last seen.\n    Urgent messages still unread after 30 minutes appear in the Directors' app. Reuse the key for the same send.",
+    "inputSchema": {
+      "properties": {
+        "team_id": {
+          "title": "Team Id",
+          "type": "integer"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "idempotency_key": {
+          "title": "Idempotency Key",
+          "type": "string"
+        },
+        "urgent": {
+          "default": false,
+          "title": "Urgent",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "team_id",
+        "text",
+        "idempotency_key"
+      ],
+      "title": "synth_city_send_maintainer_messageArguments",
       "type": "object"
     }
   },

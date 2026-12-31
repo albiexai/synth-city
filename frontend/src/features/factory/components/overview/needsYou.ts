@@ -73,6 +73,16 @@ export function needsYouRows(
         cta: "Open live sessions",
       });
     }
+    for (const notice of summary.maintainer_attention ?? []) {
+      rows.push({
+        key: `${preset.id}-maintainer-${notice.kind}-${notice.key}`,
+        title: notice.kind === "urgent" ? "Urgent maintainer message unread" : "Maintainer message rate limit reached",
+        detail: notice.kind === "urgent" ? "Unread for at least 30 minutes" : "A message was refused",
+        team: preset.name,
+        href: `/teams/${preset.id}`,
+        cta: "Open the team",
+      });
+    }
     const overdue = summary.supervisor_observation?.attention;
     if (overdue) {
       rows.push({

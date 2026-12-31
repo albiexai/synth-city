@@ -75,13 +75,39 @@ async def read_as_maintainer(db: AsyncSession, caller: MaintainerCaller, wait_se
         await _pause(min(_LOOK_SECONDS, left))
 
 
-async def read_as_supervisor(db: AsyncSession, actor: MailExternalActor) -> list[dict]:
-    query = _unread("to_supervisor").where(AgentTeamPreset.supervisor_actor_id == actor.id)
+async def read_as_supervisor(db: AsyncSession, actor: MailExternalActor, team_id: int | None = None) -> list[dict]:
+    bound = select(AgentTeamPreset.id).where(AgentTeamPreset.supervisor_actor_id == actor.id)
     acting = await teams_acting(db, actor.id)
     if acting is not None:
-        query = query.where(AgentTeamPreset.id.in_(acting))
+        bound = bound.where(AgentTeamPreset.id.in_(acting))
+    if team_id is not None:
+        bound = bound.where(AgentTeamPreset.id == team_id)
+        if await db.scalar(bound) is None:
+            raise MessageRefused(403, "supervisor_team_not_acting")
+    query = _unread("to_supervisor").where(MaintainerMessage.preset_id.in_(bound))
     # The first line comes with the text, so no reader of this answer can leave it out.
     return [dict(row, text=f"{FIRST_LINE}\n{row['text']}") for row in (await db.execute(query)).mappings()]
+
+
+async def unread_count(db: AsyncSession, team_id: int, actor_id: int) -> int:
+    message = MaintainerMessage
+    return await db.scalar(select(func.count(message.id)).join(AgentTeamPreset).where(
+        message.preset_id == team_id, AgentTeamPreset.supervisor_actor_id == actor_id,
+        message.direction == "to_supervisor", message.read_at.is_(None), _not_withdrawn(),
+    )) or 0
+
+
+async def director_attention(db: AsyncSession, team_id: int, *, now: datetime) -> list[dict[str, str]]:
+    message = MaintainerMessage
+    urgent = await db.scalars(select(message.id).where(
+        message.preset_id == team_id, message.direction == "to_maintainer", message.urgent.is_(True),
+        message.read_at.is_(None), _not_withdrawn(), message.created_at <= now - timedelta(minutes=30),
+    ).order_by(message.id).limit(PAGE))
+    limited = await db.scalars(select(message.direction).where(
+        message.preset_id == team_id, message.rate_limited_until > now,
+    ).distinct().order_by(message.direction))
+    return ([{"kind": "urgent", "key": str(key)} for key in urgent]
+            + [{"kind": "rate_limit", "key": direction} for direction in limited])
 
 
 async def _mark(db: AsyncSession, message_id: int, *own) -> None:
@@ -98,9 +124,16 @@ async def mark_as_maintainer(db: AsyncSession, caller: MaintainerCaller, message
                 MaintainerMessage.maintainer_id == caller.id)
 
 
-async def mark_as_supervisor(db: AsyncSession, actor: MailExternalActor, message_id: int) -> None:
+async def mark_as_supervisor(
+    db: AsyncSession, actor: MailExternalActor, message_id: int, team_id: int | None = None,
+) -> None:
+    teams = await _locked_teams(db, actor)
+    if team_id is not None:
+        if team_id not in teams:
+            raise MessageRefused(403, "supervisor_team_not_acting")
+        teams = {team_id}
     await _mark(db, message_id, MaintainerMessage.direction == "to_supervisor",
-                MaintainerMessage.preset_id.in_(await _locked_teams(db, actor)))
+                MaintainerMessage.preset_id.in_(teams))
 
 
 async def _locked_teams(db: AsyncSession, actor: MailExternalActor) -> set[int]:
@@ -129,18 +162,20 @@ async def send_as_maintainer(db: AsyncSession, caller: MaintainerCaller, team_id
     return await _store(db, caller.id, team_id, "to_supervisor", text, key)
 
 
-async def send_as_supervisor(db: AsyncSession, actor: MailExternalActor, team_id: int, text: str, key: str) -> int:
+async def send_as_supervisor(
+    db: AsyncSession, actor: MailExternalActor, team_id: int, text: str, key: str, urgent: bool = False,
+) -> tuple[int, datetime | None]:
     if team_id not in await _locked_teams(db, actor):
         raise MessageRefused(403, "supervisor_team_not_acting")
     await _lock_team(db, team_id)
     maintainer = await active_maintainer(db)
     if maintainer is None:
         raise MessageRefused(409, "maintainer_not_registered")
-    return await _store(db, maintainer.id, team_id, "to_maintainer", text, key)
+    return await _store(db, maintainer.id, team_id, "to_maintainer", text, key, urgent), maintainer.last_used_at
 
 
 async def _store(
-    db: AsyncSession, maintainer_id: int, team_id: int, direction: Direction, text: str, key: str,
+    db: AsyncSession, maintainer_id: int, team_id: int, direction: Direction, text: str, key: str, urgent: bool = False,
 ) -> int:
     """The number of the message. The caller holds the team's lock, and commits."""
     if not text.strip():
@@ -155,16 +190,18 @@ async def _store(
     stored = await db.scalar(select(message).where(
         *same, message.maintainer_id == maintainer_id, message.idempotency_key == key))
     if stored is not None:
-        if stored.text != text:
+        if stored.text != text or stored.urgent != urgent:
             raise MessageRefused(409, "maintainer_message_key_reused")
         return stored.id
-    recent = (await db.scalars(select(message.created_at).where(*same, message.created_at > now - timedelta(hours=1))
-                               .order_by(message.created_at.desc()).limit(PER_HOUR))).all()
+    recent = (await db.execute(select(message.id, message.created_at)
+        .where(*same, message.created_at > now - timedelta(hours=1))
+        .order_by(message.created_at.desc(), message.id.desc()).limit(PER_HOUR))).all()
     if len(recent) == PER_HOUR:
-        free = recent[-1] + timedelta(hours=1) - now
-        raise MessageRefused(429, "maintainer_message_limit", retry_after=int(free.total_seconds()) + 1)
+        free_at = recent[-1].created_at + timedelta(hours=1)
+        await db.execute(update(message).where(message.id == recent[0].id).values(rate_limited_until=free_at))
+        raise MessageRefused(429, "maintainer_message_limit", retry_after=int((free_at - now).total_seconds()) + 1)
     new = message(preset_id=team_id, maintainer_id=maintainer_id, direction=direction, text=text, idempotency_key=key,
-                  created_at=now)
+                  created_at=now, urgent=urgent)
     db.add(new)
     await db.flush()
     return new.id

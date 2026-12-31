@@ -318,6 +318,7 @@ export interface TeamSummaryCoverageReason {
 
 // GET agent-teams/presets/{id}/summary. A display-only read: it grants no action.
 export interface AgentTeamSummary {
+  maintainer_attention?: { kind: 'urgent' | 'rate_limit'; key: string }[]
   preset_id: number
   description: string | null
   parent_issue_url: string | null

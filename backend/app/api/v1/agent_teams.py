@@ -40,7 +40,7 @@ from app.api.v1.read_authority import (
 )
 from app.config import settings
 from app.database import get_db
-from app.models.factory_schemas import AgentTeamSummaryResponse, GithubWorkItemListResponse, ListedGithubWorkItem
+from app.models.factory_schemas import AgentTeamSummaryResponse, GithubWorkItemListResponse, ListedGithubWorkItem, MaintainerAttention
 from app.services.agent_team_summary_service import TeamSummaryBusy, agent_team_summary_service
 from app.services.github_effort_limit_service import effort_limit_service
 from app.services.principal import Principal
@@ -2744,6 +2744,14 @@ async def get_team_summary(
     if result is None:
         detail = "resource_not_found" if work_item_id is not None else "preset_not_found"
         raise HTTPException(status_code=404, detail=detail)
+    identity = read_identity(request)
+    if work_item_id is None and isinstance(identity, Principal) and identity.credential == "session":
+        from app.services.maintainer_messages import director_attention
+        from app.services.supervisor_ownership import is_active_team_director
+
+        if identity.role == "admin" or await is_active_team_director(db, preset_id, identity.user_id):
+            notices = await director_attention(db, preset_id, now=datetime.utcnow())
+            result = result.model_copy(update={"maintainer_attention": [MaintainerAttention(**row) for row in notices]})
     return result
 
 

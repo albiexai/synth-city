@@ -1165,6 +1165,8 @@ class MaintainerMessage(Base):
     idempotency_key: Mapped[str] = mapped_column(String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     read_at: Mapped[datetime | None] = mapped_column(DateTime)
+    urgent: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    rate_limited_until: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class FactoryInstance(Base):

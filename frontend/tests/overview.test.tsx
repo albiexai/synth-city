@@ -71,6 +71,19 @@ async function open(path = '/') {
 }
 
 describe('Needs you', () => { // invariant
+  it('shows one Director row for each maintainer message alert', async () => {
+    serve({
+      presets: [preset(1, 'Team A', true)],
+      summaries: { 1: summary({ maintainer_attention: [
+        { kind: 'urgent', key: '17' }, { kind: 'rate_limit', key: 'to_maintainer' },
+      ] }) },
+      overview: overviewWith({}),
+    })
+    await open()
+    expect(screen.getAllByText('Urgent maintainer message unread')).toHaveLength(1)
+    expect(screen.getAllByText('Maintainer message rate limit reached')).toHaveLength(1)
+  })
+
   it('lists each Director action that a summary reports, with a link to its item', async () => {
     serve({
       presets: [preset(1, 'Release crew', true)],

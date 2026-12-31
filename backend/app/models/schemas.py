@@ -2022,6 +2022,10 @@ class SupervisorReportObservation(SupervisorObservation):
     run_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+class SupervisorCheckinObservation(SupervisorReportObservation):
+    maintainer_unread_count: int = Field(ge=0)
+
+
 class SupervisorBindingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     actor_id: int | None = Field(..., gt=0)

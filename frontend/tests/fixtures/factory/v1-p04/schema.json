@@ -671,6 +671,29 @@
           "title": "DependencyProblem",
           "type": "object"
         },
+        "MaintainerAttention": {
+          "additionalProperties": false,
+          "properties": {
+            "key": {
+              "title": "Key",
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "urgent",
+                "rate_limit"
+              ],
+              "title": "Kind",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ],
+          "title": "MaintainerAttention",
+          "type": "object"
+        },
         "ReminderAttention": {
           "additionalProperties": false,
           "properties": {
@@ -2190,6 +2213,13 @@
             "$ref": "#/$defs/TeamSummaryHumanAction"
           },
           "title": "Human Actions",
+          "type": "array"
+        },
+        "maintainer_attention": {
+          "items": {
+            "$ref": "#/$defs/MaintainerAttention"
+          },
+          "title": "Maintainer Attention",
           "type": "array"
         },
         "next_actor_coverage_complete": {
