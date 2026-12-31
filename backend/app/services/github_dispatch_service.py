@@ -684,8 +684,8 @@ class GithubDispatchService:
         await db.refresh(revision)
         return True
 
-    async def _continuation_ack(self, db, item, scope, revision, now) -> tuple[tuple, dict]:
-        """What the owner's acknowledgement of an implementation continuation records on a stopped item (#3426).
+    async def _continuation_ack(self, db, item, scope, revision) -> tuple[tuple, GithubApprovalRequest | None]:
+        """The approval that the owner's acknowledgement of a continuation records on a stopped item (#3426).
 
         A scope amendment clears the item's acknowledgement and starts a new approval round. An approved continuation
         that replaces it carries the current Leader's approval of that round, so the item records it, as an amendment
@@ -698,11 +698,11 @@ class GithubDispatchService:
         """
         if (revision.phase != "implementation" or item.ack_received_at is not None
                 or item.ack_enforcement_epoch != 1):
-            return (), {}
+            return (), None
         _owner, leader = await agent_mail_service._dispatch_participants(db, item)
         request = await db.get(GithubApprovalRequest, revision.approval_request_id, populate_existing=True)
         if leader is None or request is None or request.decision_message_id is None:
-            return (), {}
+            return (), None
         approved = (
             GithubApprovalRequest.id == request.id, GithubApprovalRequest.status == "approved",
             GithubApprovalRequest.request_kind == "continuation",
@@ -717,13 +717,11 @@ class GithubDispatchService:
                 AgentTeamPreset.id == scope.preset_id, AgentTeamPreset.leader_slot_id == leader.team_slot_id)),
         )
         if await db.scalar(select(GithubApprovalRequest.id).where(*approved)) is None:
-            return (), {}
+            return (), None
         guards = (GithubWorkItem.ack_received_at.is_(None), GithubWorkItem.ack_enforcement_epoch == 1,
                   GithubWorkItem.approval_round_count == request.approval_round,
                   exists(select(GithubApprovalRequest.id).where(*approved)))
-        return guards, dict(
-            ack_received_at=now, ack_approver_member_id=leader.id, ack_approval_round=request.approval_round,
-            ack_evidence_message_id=request.decision_message_id)
+        return guards, request
 
     async def activate_continuation_revision(
         self,
@@ -841,7 +839,7 @@ class GithubDispatchService:
         if confirmed_pull.get("state") != "open" or confirmed_head_sha != snapshot.sha:
             raise ValueError("continuation_head_changed")
 
-        ack_guards, ack_values = await self._continuation_ack(db, item, scope, revision, now)
+        ack_guards, ack = await self._continuation_ack(db, item, scope, revision)
         item_result = await db.execute(
             update(GithubWorkItem)
             .where(
@@ -870,7 +868,10 @@ class GithubDispatchService:
                     f"{revision.summary}"
                 ),
                 updated_at=now,
-                **ack_values,
+                ack_received_at=now if ack else GithubWorkItem.ack_received_at,
+                ack_approver_member_id=ack.leader_member_id if ack else GithubWorkItem.ack_approver_member_id,
+                ack_approval_round=ack.approval_round if ack else GithubWorkItem.ack_approval_round,
+                ack_evidence_message_id=ack.decision_message_id if ack else GithubWorkItem.ack_evidence_message_id,
             )
             .execution_options(synchronize_session=False)
         )

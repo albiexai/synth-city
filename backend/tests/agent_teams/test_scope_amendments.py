@@ -2510,19 +2510,18 @@ async def test_only_the_current_leaders_approval_of_this_round_is_recorded(db, h
         for key, value in change.items():
             setattr(row, key, value)
         await db.commit()
-        _guards, values = await github_dispatch_service._continuation_ack(
-            db, a.item, a.scope, revision, datetime.utcnow())
+        _guards, recorded_approval = await github_dispatch_service._continuation_ack(db, a.item, a.scope, revision)
         for key, value in before.items():
             setattr(row, key, value)
         await db.commit()
-        return values
+        return recorded_approval
 
-    assert (await recorded())["ack_approval_round"] == approval.approval_round == 2
-    assert await recorded(a.item, approval_round_count=3) == {}
-    assert await recorded(a.item, ack_enforcement_epoch=None) == {}
-    assert await recorded(approval, status="rejected") == {}
-    assert await recorded(approval, leader_member_id=a.owner.id) == {}
-    assert await recorded(a.preset, leader_slot_id=a.owner.team_slot_id) == {}
+    assert (await recorded()).id == approval.id and approval.approval_round == 2
+    assert await recorded(a.item, approval_round_count=3) is None
+    assert await recorded(a.item, ack_enforcement_epoch=None) is None
+    assert await recorded(approval, status="rejected") is None
+    assert await recorded(approval, leader_member_id=a.owner.id) is None
+    assert await recorded(a.preset, leader_slot_id=a.owner.team_slot_id) is None
 
 
 @pytest.mark.invariant
