@@ -154,6 +154,25 @@ async def test_memory_gap_and_restore_keep_hold_without_old_pending_dwell(clock,
     assert after_gap.holds().held == {MEMORY} and after_gap.levels()[MEMORY].start_id == established
 
 
+async def test_memory_and_swap_recovery_require_continuous_better_readings(clock, monkeypatch):
+    watch = host_levels.HostLevels(None)
+    monkeypatch.setattr(host_settings, "_overrides", {"memory_min_mb": 3000, "swap_warning_percent": 80})
+    for _ in range(11):
+        watch.observe_memory(reading(swap_total=100, swap_free=19))
+        clock.seconds += 60
+    original = {key: level.start_id for key, level in watch.levels().items()}
+    assert set(original) == {MEMORY, SWAP}
+    watch.observe_memory(reading(free=3000, swap_total=100, swap_free=20))
+    clock.seconds += 301
+    for _ in range(5):
+        watch.observe_memory(reading(free=3000, swap_total=100, swap_free=20))
+        assert watch.holds().held == {MEMORY}
+        assert {key: level.start_id for key, level in watch.levels().items()} == original
+        clock.seconds += 60
+    watch.observe_memory(reading(free=3000, swap_total=100, swap_free=20))
+    assert not watch.holds().held and not watch.levels()
+
+
 async def test_established_memory_level_survives_restart_with_hold_disabled(clock, monitoring_db, monkeypatch):
     _, sessions, _ = monitoring_db
     monkeypatch.setattr(host_settings, "_overrides", {"memory_min_mb": 3000, "hold_memory": False})
@@ -217,6 +236,8 @@ async def test_dispatch_memory_gate_preserves_reason_and_immediate_raw_fallback(
     monkeypatch.setattr(host_settings, "_overrides", {"memory_min_mb": 3000})
     monkeypatch.setattr(dispatch_module, "host_levels", watch)
     service = dispatch_module.github_dispatch_service
+    observed = []
+    monkeypatch.setattr(dispatch_module.end_times, "observe_host_hold", observed.append)
     monkeypatch.setattr(service, "_available_memory_mb", lambda: None)
     assert service._host_wait_reason() is None
     watch.observe_memory(reading())
@@ -226,6 +247,8 @@ async def test_dispatch_memory_gate_preserves_reason_and_immediate_raw_fallback(
     monkeypatch.setattr(dispatch_module, "host_levels", host_levels.HostLevels(None))
     monkeypatch.setattr(service, "_available_memory_mb", lambda: 2999)
     assert service._host_wait_reason() == "queued_low_memory"
+    assert service._host_wait_reason(observe=False) == "queued_low_memory"
+    assert observed == [False, True, True, True]
 
 
 async def test_running_samples_memory_independently_of_disk_rounds(clock, monitoring_db):

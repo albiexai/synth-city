@@ -194,7 +194,12 @@ class HostLevels:
 
     def _apply_memory(self, reading: MemoryReading, now: datetime, clock: float) -> None:
         policy = host_settings.current()
-        low = self._memory.observe(reading.free_bytes, policy.memory_min_mb, now, clock, BETTER_SECONDS)
+        low, gap, limit_changed = self._memory.observe(
+            reading.free_bytes, policy.memory_min_mb, now, clock, BETTER_SECONDS)
+        if (gap or limit_changed) and MEMORY_KEY in self._levels:
+            self._levels[MEMORY_KEY].better_since = None
+        if gap and SWAP_KEY in self._levels:
+            self._levels[SWAP_KEY].better_since = None
         if low is not None:
             before = self._levels.get(MEMORY_KEY)
             remains = before is not None and before.level == "critical"

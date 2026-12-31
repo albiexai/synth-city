@@ -88,13 +88,15 @@ class MemoryCondition:
         self._limit: int | None = None
 
     def observe(self, free: int | None, limit: int, now: datetime, clock: float,
-                better_seconds: int) -> bool | None:
-        if self._limit != limit or (self._clock is not None and not 0 < clock - self._clock <= STALE_SECONDS):
+                better_seconds: int) -> tuple[bool | None, bool, bool]:
+        gap = self._clock is None or not 0 < clock - self._clock <= STALE_SECONDS
+        limit_changed = self._limit != limit
+        if gap or limit_changed:
             self.low_since = self.better_since = None
         self._limit, self._clock = limit, clock
         if free is None:
             self.low_since = self.better_since = None
-            return None
+            return None, gap, limit_changed
         low = free // MIB < limit
         if low:
             self.hold = MemoryHold(self.hold.started_at if self.hold else now, now)
@@ -108,7 +110,7 @@ class MemoryCondition:
                     self.better_since = clock
                 self.hold = (None if clock - self.better_since >= better_seconds
                              else MemoryHold(self.hold.started_at, now))
-        return low
+        return low, gap, limit_changed
 
     def critical(self, clock: float) -> bool:
         return self.low_since is not None and clock - self.low_since >= CRITICAL_SECONDS

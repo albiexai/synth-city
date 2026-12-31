@@ -79,6 +79,7 @@ from app.services.github_workspace_service import (
     github_workspace_service,
 )
 from app.services.host_levels import host_levels
+from app.services.host_memory import MEMORY_KEY
 from app.utils.json_columns import same_value
 
 if TYPE_CHECKING:
@@ -1580,9 +1581,10 @@ class GithubDispatchService:
         available = self._available_memory_mb()
         policy = host_settings.current()
         reason = None
-        if holds.restoring or holds.held:
+        if holds.restoring or holds.held - {MEMORY_KEY}:
             reason = "queued_low_disk"
-        elif policy.hold_memory and available is not None and available < policy.memory_min_mb:
+        elif policy.hold_memory and (MEMORY_KEY in holds.held or
+                                    (available is not None and available < policy.memory_min_mb)):
             reason = "queued_low_memory"
         if observe:
             end_times.observe_host_hold(reason is not None)
