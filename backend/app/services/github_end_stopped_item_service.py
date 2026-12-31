@@ -100,11 +100,12 @@ async def end_pending_requests(db, item_id: int, *, now: datetime) -> None:
 
 async def end_stopped_item(
     db, item, scope, request, *, actor, before_commit=None, allow_unstarted=False, observed_github_updated_at=None,
-    only_if=(),
+    only_if=(), split=None,
 ):
     """Record the disposition and clear the same inspected acquisition in one transaction.
 
-    ``only_if``: more conditions of the write.
+    ``only_if``: more conditions of the write. ``split``: the destination text, the part issues and the writer of
+    the split record, for an "ended" outcome of a review stop.
     """
     item_id, scope_id = item.id, item.scope_id
     operation_id = f"end_stopped_item:{request.operation_id}"
@@ -112,6 +113,8 @@ async def end_stopped_item(
     fields = request.model_dump(mode="json")
     if request.outcome != "ended":
         fields.pop("expected_head_sha")
+    if split is not None:
+        fields["part_issue_numbers"] = split[1]
     request_sha = digest([item_id, scope_id, item.created_at.isoformat(), fields])
 
     async def replayed():
@@ -181,7 +184,7 @@ async def end_stopped_item(
         destination = f"Superseded by PR #{request.superseding_pr_number}"
     else:
         evidence = {"head_sha": request.expected_head_sha, "stop_head_sha": stop_head}
-        destination = "Ended at the review-round limit"
+        destination = "Ended at the review-round limit" if split is None else split[0]
     if workspace is not None and await github_workspace_service.delegated_release_blocker(scope, workspace, item):
         raise ValueError("workspace_not_clean")
 
@@ -231,6 +234,8 @@ async def end_stopped_item(
             operation_id=operation_id, sanitized_reason=reason,
             before_values={"dispatch_status": original_status},
             after_values={"dispatch_status": "cancelled", "outcome": request.outcome, **evidence})
+        if split is not None:
+            await split[2](now, stop_head)
         if request.outcome == "ended":
             from app.services.github_review_round_service import decision_notice
             notices = await decision_notice(db, item, operation_id, destination + ".", evidence)
