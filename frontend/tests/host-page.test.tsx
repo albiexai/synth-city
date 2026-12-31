@@ -116,7 +116,7 @@ describe('Host page', () => {
   })
 
   it('opens the 48 hours of one disk as a chart and as a table', async () => {
-    serve(() => report([root], { readings: [stored(root, 30, 630), stored(root, 24, 621), stored(root, 1, 612.3), stored(root, 0)] }))
+    serve(() => report([root], { step_seconds: 1800, readings: [stored(root, 30, 630), stored(root, 24, 621), stored(root, 1, 612.3), stored(root, 0)] }))
     open()
     await pass(0)
     expect(within(disk('Main disk')).getByText('Used space: +9 GiB in 24 h')).toBeInTheDocument()
@@ -124,6 +124,7 @@ describe('Host page', () => {
     expect(details).toHaveAttribute('aria-expanded', 'false')
     fireEvent.click(details)
     expect(details).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('heading', { name: /worst value of each half hour/ })).toBeInTheDocument()
     expect(screen.getByRole('img', { name: 'Free space of Main disk, last 48 hours' })).toBeInTheDocument()
     expect(screen.getByText('Files that can still be made').parentElement).toHaveTextContent('5 million')
     fireEvent.click(screen.getByRole('button', { name: 'Show as table' }))

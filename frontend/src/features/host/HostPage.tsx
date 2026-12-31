@@ -81,10 +81,11 @@ function HostReportView() {
       <State {...view.state} />
       <section className="space-y-2" aria-labelledby="host-disks">
         <div className="flex flex-wrap items-baseline gap-x-3"><h2 id="host-disks" className="font-semibold">Disk space</h2>
-          {settings && <span className="text-xs text-muted-foreground">Dashed line: warning limit. Dotted line: critical limit</span>}</div>
+          {settings && <span className="text-xs text-muted-foreground">Dashed line: warning limit. Dotted line: critical limit</span>}
+          {bounded && <span className="text-xs text-muted-foreground">Lines show the worst value of each half hour.</span>}</div>
         <Card className="divide-y">
           {view.disks.length === 0 && <p className="p-4 text-sm text-muted-foreground">No disk has been read yet.</p>}
-          {view.disks.map(disk => <DiskRow key={disk.key} disk={disk} limits={limitsOf(settings, disk)} now={now} step={step}
+          {view.disks.map(disk => <DiskRow key={disk.key} disk={disk} limits={limitsOf(settings, disk)} now={now} step={step} binned={bounded}
             open={open === disk.key} toggle={() => setOpen(value => value === disk.key ? null : disk.key)} />)}
         </Card>
       </section>
@@ -101,7 +102,9 @@ function State({ tone, title, lines }: { tone: Tone; title: string; lines: strin
   </Card>
 }
 
-function DiskRow({ disk, limits, now, step, open, toggle }: { disk: Disk; limits: Limits; now: number; step: number; open: boolean; toggle: () => void }) {
+function DiskRow({ disk, limits, now, step, binned, open, toggle }: {
+  disk: Disk; limits: Limits; now: number; step: number; binned: boolean; open: boolean; toggle: () => void
+}) {
   const { Icon, icon } = tones[disk.chip.tone]
   return <div role="group" aria-label={disk.name} className="space-y-3 p-4">
     <div className="grid grid-cols-[1fr_auto] items-center gap-x-4 gap-y-1 md:grid-cols-[minmax(140px,1.1fr)_minmax(180px,1.25fr)_230px_130px_80px]">
@@ -118,6 +121,6 @@ function DiskRow({ disk, limits, now, step, open, toggle }: { disk: Disk; limits
       </div>
       <Button variant="link" className="h-auto min-h-11 justify-start p-0 md:min-h-9" aria-label={`Details: ${disk.name}`} aria-expanded={open} onClick={toggle}>Details</Button>
     </div>
-    {open && <DiskHistory disk={disk} limits={limits} now={now} step={step} />}
+    {open && <DiskHistory disk={disk} limits={limits} now={now} step={step} binned={binned} />}
   </div>
 }

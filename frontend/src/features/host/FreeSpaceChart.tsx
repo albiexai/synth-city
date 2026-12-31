@@ -55,7 +55,7 @@ export function Spark(props: { disk: Disk; limits: Limits; now: number; step: nu
   return <Plot {...props} />
 }
 
-export function DiskHistory({ disk, limits, now, step }: { disk: Disk; limits: Limits; now: number; step: number }) {
+export function DiskHistory({ disk, limits, now, step, binned }: { disk: Disk; limits: Limits; now: number; step: number; binned: boolean }) {
   const [table, setTable] = useState(false)
   const at = (hours: number) => {
     const time = now - hours * 3600_000
@@ -71,7 +71,7 @@ export function DiskHistory({ disk, limits, now, step }: { disk: Disk; limits: L
     ['Held new work', disk.heldSince === null ? 'Not now' : `Since ${clockTime(disk.heldSince)}`],
   ]
   return <div className="space-y-3 border-t border-dashed pt-3">
-    <h3 className="text-sm font-semibold">Free space, last 48 hours (GiB)</h3>
+    <h3 className="text-sm font-semibold">Free space, last 48 hours (GiB){binned && ': worst value of each half hour'}</h3>
     <Plot disk={disk} limits={limits} now={now} step={step} big />
     <p className="ml-10 flex justify-between text-xs text-muted-foreground" aria-hidden="true"><span>48 h ago</span><span>24 h ago</span><span>now</span></p>
     {limits && <p className="text-xs text-muted-foreground">Dashed: warning {amount(limits.warning / GIB)} GiB. Dotted: critical {amount(limits.critical / GIB)} GiB.</p>}
