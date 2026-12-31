@@ -1,0 +1,160 @@
+import { act, fireEvent, screen, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { HostPage } from '@/features/host/HostPage'
+import { flattenNav } from '@/components/layout/navTable'
+import { fixtureFetch, jsonResponse, renderRoute } from './helpers/factory'
+
+const auth = vi.hoisted(() => ({ role: 'admin' as 'admin' | 'member' | null, rolePending: false }))
+vi.mock('@/features/auth/usePermissions', () => ({ usePermissions: () => auth }))
+
+const GIB = 1024 ** 3
+const NOW = new Date('2027-03-02T12:00:00Z').getTime()
+/** A server time, which carries no zone, some hours before now. */
+const ago = (hours: number) => new Date(NOW - hours * 3600_000).toISOString().slice(0, -1)
+
+type Disk = { key: string | null; main?: boolean; folders?: string[][]; free?: number; total?: number; readOnly?: boolean; unknown?: boolean }
+const root: Disk = { key: '8:1', main: true, folders: [['data', '/factory/data']], free: 612, total: 1007 }
+const tmp: Disk = { key: '8:2', folders: [['system', '/var/tmp']], free: 31, total: 39 }
+const windows: Disk = { key: 'windows:C', folders: [['windows_drive', 'C:']], free: 3.8, total: 951 }
+const space = (disk: Disk, free = disk.free!) => disk.unknown ? null : {
+  free_bytes: free * GIB, total_bytes: disk.total! * GIB, free_files: 5_000_000, total_files: 6_000_000,
+  read_only: disk.readOnly ?? false,
+}
+const current = (disk: Disk) => ({ source_key: disk.key, main: disk.main ?? false, folders: disk.folders,
+  values: space(disk), error: disk.unknown ? 'cannot be read' : null })
+const stored = (disk: Disk, hours: number, free?: number) => ({
+  source_key: disk.key ?? `folder:${disk.folders![0][1]}`, kind: 'disk', observed_at: ago(hours),
+  values: disk.unknown ? null : { ...space(disk, free)!, main: disk.main ?? false, folders: disk.folders },
+})
+const level = (disk: Disk, reason: string, severity: string) =>
+  ({ source_key: disk.key, reason, level: severity, started_at: ago(0.5) })
+const report = (disks: Disk[], extra: Record<string, unknown> = {}) => ({
+  readings: disks.map(disk => stored(disk, 0)), current_readings: disks.map(current), current_levels: [],
+  current_holds: { restoring: false, held: [] }, levels: [], holds: [], exceptions: [], gaps: [], gap_teams: [],
+  ...extra,
+})
+const memory = { source_key: 'memory', kind: 'memory', observed_at: ago(0), values: { free_bytes: 9 * GIB, total_bytes: 15 * GIB } }
+const limits = { free_warning_gib: 20, free_critical_gib: 5, free_warning_percent: 10, free_critical_percent: 3 }
+
+const serve = (body: () => unknown) => fixtureFetch(path => {
+  if (path === 'health/host/settings') return jsonResponse(limits)
+  expect(path).toBe('health/host')
+  const value = body()
+  return value instanceof Response ? value : jsonResponse(value)
+})
+const open = () => renderRoute(<HostPage />, '/host', '/host')
+const band = () => screen.getByTestId('host-state')
+const disk = (name: string) => screen.getByRole('group', { name })
+const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
+
+beforeEach(() => { auth.role = 'admin'; auth.rolePending = false; vi.useFakeTimers({ now: NOW }) })
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
+
+describe('Host page', () => {
+  const full = { ...tmp, free: 0.9 }
+  const unreadable = { ...tmp, key: null, unknown: true }
+  it.each([
+    ['healthy disks without a memory reading', report([root]),
+      ['The disks are healthy', 'No disk holds new work.', 'does not show memory'], { 'Main disk': 'OK' }],
+    ['healthy host with a memory reading', report([root], { readings: [stored(root, 0), memory] }),
+      ['The host is healthy', 'Nothing holds new work.'], { 'Main disk': 'OK' }],
+    ['memory that cannot be read now', report([root], { readings: [stored(root, 0), { ...memory, observed_at: ago(1 / 60) }, { ...memory, values: null }] }),
+      ['The memory cannot be read'], { 'Main disk': 'OK' }],
+    ['one hold', report([root, full], { current_holds: { restoring: false, held: [['8:2', 'free_space']] },
+      current_levels: [level(full, 'free_space', 'critical')] }),
+    ['New work is on hold: the disk for temporary files is almost full', '0.9 GiB free of 39 GiB', '/var/tmp',
+      'Work that is already running continues.'], { 'Temporary files': 'Critical', 'Main disk': 'OK' }],
+    ['two holds, one of them the Windows drive', report([root, { ...tmp, readOnly: true }, windows], {
+      current_holds: { restoring: false, held: [['windows:C', 'free_space'], ['8:2', 'read_only']] },
+      current_levels: [level(windows, 'free_space', 'critical'), level(tmp, 'read_only', 'critical')] }),
+    ['New work is on hold for 2 reasons', 'The Windows drive is almost full', 'The disk for temporary files is read-only'],
+    { 'Windows drive': 'Critical', 'Temporary files': 'Critical' }],
+    ['memory hold', report([root], { current_holds: { restoring: false, held: [['memory', 'memory']] } }),
+      ['New work is on hold: memory is low'], { 'Main disk': 'OK' }],
+    ['fast growth', report([root], { current_levels: [level(root, 'growth', 'warning')] }),
+      ['The main disk fills unusually fast', 'New work continues.'], { 'Main disk': 'Warning' }],
+    ['a critical level that holds nothing', report([windows], { current_levels: [level(windows, 'free_space', 'critical')] }),
+      ['The Windows drive is almost full', 'does not hold new work'], { 'Windows drive': 'Critical' }],
+    ['after a start', report([root], { current_holds: { restoring: true, held: [] } }),
+      ['The factory reads the host after a start', 'New work waits until then.'], { 'Main disk': 'OK' }],
+    ['an unreadable disk', report([root, unreadable]),
+      ['One disk cannot be read', 'Unknown never counts as healthy.'], { 'Temporary files': 'Cannot be read' }],
+    ['old readings', report([root], { current_readings: null, readings: [stored(root, 7 / 60)] }),
+      ['The state of the host is not known', 'The last reading is 7 minutes old.'], { 'Main disk': 'Out of date' }],
+    ['no reading yet', report([], { current_readings: null }),
+      ['The factory has not read the host yet'], {}],
+    ['a report that left disks out', report([root], { left_out: { readings: 40, series: 2 } }),
+      ['The page does not show the whole host'], { 'Main disk': 'OK' }],
+  ] as [string, unknown, string[], Record<string, string>][])('states %s', async (_, body, texts, chips) => {
+    serve(() => body)
+    open()
+    await pass(0)
+    for (const text of texts) expect(band()).toHaveTextContent(text)
+    if (!texts[0].endsWith('healthy')) expect(band()).not.toHaveTextContent(/is healthy|are healthy/)
+    for (const [name, chip] of Object.entries(chips)) expect(within(disk(name)).getByTestId('host-chip')).toHaveTextContent(chip)
+  })
+
+  it('refuses members and unresolved identities before it reads the host', async () => {
+    const { requests } = serve(() => report([root]))
+    auth.role = 'member'
+    const view = open()
+    await pass(0)
+    expect(screen.getByRole('alert')).toHaveTextContent('Only an admin')
+    expect(requests).toEqual([])
+    expect(flattenNav({ role: 'member' }).some(link => link.href === '/host')).toBe(false)
+    expect(flattenNav({ role: 'admin' }).some(link => link.href === '/host')).toBe(true)
+    view.unmount()
+    auth.role = null; auth.rolePending = true
+    open()
+    await pass(0)
+    expect(requests).toEqual([])
+  })
+
+  it('opens the 48 hours of one disk as a chart and as a table', async () => {
+    serve(() => report([root], { readings: [stored(root, 30, 630), stored(root, 24, 621), stored(root, 1, 612.3), stored(root, 0)] }))
+    open()
+    await pass(0)
+    expect(within(disk('Main disk')).getByText('Used space: +9 GiB in 24 h')).toBeInTheDocument()
+    const details = screen.getByRole('button', { name: 'Details: Main disk' })
+    expect(details).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(details)
+    expect(details).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('img', { name: 'Free space of Main disk, last 48 hours' })).toBeInTheDocument()
+    expect(screen.getByText('Files that can still be made').parentElement).toHaveTextContent('5 million')
+    fireEvent.click(screen.getByRole('button', { name: 'Show as table' }))
+    const rows = within(screen.getByRole('table')).getAllByRole('row').map(row => row.textContent)
+    expect(rows).toHaveLength(12)
+    expect(rows[1]).toContain('No reading')  // 48 hours ago: before the first reading
+    expect(rows.filter(row => row?.includes('621 GiB'))).toHaveLength(1)
+    expect(rows[11]).toContain('612 GiB')
+  })
+
+  it('reads again only a bounded report, and never shows an old or failed read as healthy', async () => {
+    let body: unknown = report([root])
+    const { requests } = serve(() => body)
+    const reads = () => requests.filter(request => request.path === 'health/host').length
+    const view = open()
+    await pass(0)
+    await pass(170_000)
+    expect(reads()).toBe(1)  // the report without bounds is large: only the Reload button reads it again
+    expect(band()).toHaveTextContent('This page is out of date')
+    view.unmount()
+
+    body = report([root], { step_seconds: 1800 })
+    open()
+    await pass(0)
+    expect(band()).toHaveTextContent('The disks are healthy')
+    await pass(61_000)
+    expect(reads()).toBe(3)
+    body = jsonResponse({ detail: 'database is not available' }, 503)
+    await pass(60_000)
+    expect(band()).toHaveTextContent('The host report could not be read')
+    expect(band()).not.toHaveTextContent('healthy')
+    expect(disk('Main disk')).toBeInTheDocument()  // the old values stay, marked as old
+    expect(within(disk('Main disk')).getByTestId('host-chip')).toHaveTextContent('Out of date')
+    body = report([root], { step_seconds: 1800 })
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    await pass(0)
+    expect(band()).toHaveTextContent('The disks are healthy')
+  })
+})
