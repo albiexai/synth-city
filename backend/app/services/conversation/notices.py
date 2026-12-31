@@ -10,6 +10,8 @@ from app.services.conversation import limits
 from app.services.conversation.outbound import enqueue, lock_transaction
 from app.services.supervisor_sessions.chat_screen import MIN_WIDTH
 
+# For a message that the Supervisor has. ``prompt_watch`` finds it again by this text.
+PERMISSION_NOTICE = "Synth City: Your Supervisor asks for a permission in its terminal. Open it to answer."
 _WAITS = " Your message waits until {time}."
 _ADMIN_STOP = "An admin stopped your Supervisor. The Supervisor page shows who."
 _CANCELLED = "You {did} the message before it was delivered, so it was cancelled."

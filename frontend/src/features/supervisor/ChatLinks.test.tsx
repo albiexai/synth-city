@@ -17,6 +17,7 @@ const CODE = 'link-7QK4M2XR'
 const WATCHED = 'Admins, and Directors of every team this Supervisor serves, can watch its terminal. Your conversation is visible there.'
 const SHARED_FILES = 'Every agent on this factory’s shared system account, including other people’s Supervisors, can open this chat’s files.'
 const STAYS = 'This link does not expire. Signing out everywhere does not remove it.'
+const ASKS = 'Each chat answer needs a permission in the Supervisor’s terminal, unless your own settings already allow it.'
 const FRESH = 'Chat needs a fresh start. This Supervisor was started before chat was available, or continues an old conversation.'
 
 const session = (over: Partial<SupervisorSession> = {}): SupervisorSession => ({
@@ -104,6 +105,28 @@ it('asks which Supervisor only when there are two', async () => {
   await askForCode(actor, dialog)
   expect(await within(dialog).findByText(CODE)).toBeInTheDocument()
   expect(writes().at(-1)?.body).toEqual({ channel: 'slack', actor_id: 12 })
+})
+
+it.each([
+  ['the mode Ask in the terminal', { permission_mode: 'ask' }, true], ['a session without a recorded mode', {}, true],
+  ['another mode', { permission_mode: 'unattended' }, false], ['a Supervisor that has ended', { permission_mode: 'ask', state: 'stopped' }, false],
+  ['the Supervisor of another person', { permission_mode: 'ask', owner_user_id: 2 }, false],
+] as const)('says that each answer needs a permission: %s', async (_, over, says) => {
+  auth.role = 'admin'  // An admin's list has every Supervisor.
+  const { actor } = show({ rows: [session({ ...over })] })
+  const dialog = await openDialog(actor)
+  expect(dialog.textContent?.includes(ASKS)).toBe(says)
+})
+
+it('says it for the chosen Supervisor only', async () => {
+  const { actor } = show({ rows: [session({ permission_mode: 'unattended' }), session({ id: 6, actor_id: 12, permission_mode: 'ask' })] }, twoSupervisors)
+  const dialog = await openDialog(actor)
+  expect(dialog).toHaveTextContent(ASKS)  // Nobody has chosen yet, and one of them asks.
+  await askForCode(actor, dialog)
+  await within(dialog).findByLabelText('Supervisor')
+  expect(dialog).not.toHaveTextContent(ASKS)
+  await actor.selectOptions(within(dialog).getByLabelText('Supervisor'), 'Serves Docs, Web')
+  expect(dialog).toHaveTextContent(ASKS)
 })
 
 it('shows a new code after expiry', async () => {

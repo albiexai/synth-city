@@ -10,11 +10,12 @@ import { LinkChatDialog } from './LinkChatDialog'
 import { channelLabel, type ChatChannel, type ChatLink } from './types'
 
 /** The chats of the signed-in person. An admin also sees that other users have chats, and can remove them. */
-export function ChatLinks({ userId, isAdmin, ownerNames, freshStartActor, busy, onStartFresh }: {
+export function ChatLinks({ userId, isAdmin, ownerNames, freshStartActor, askingActors, busy, onStartFresh }: {
   userId: number
   isAdmin: boolean
   ownerNames: Map<number, string | null>
   freshStartActor: number | null
+  askingActors: number[]
   busy: boolean
   onStartFresh: () => Promise<ErrorText | null>
 }) {
@@ -76,7 +77,7 @@ export function ChatLinks({ userId, isAdmin, ownerNames, freshStartActor, busy, 
       <h2 className="px-4 py-3 text-base font-semibold">Chats of other users</h2>
       {rowsOf(others, false)}
     </section>}
-    {linking !== null && <LinkChatDialog channels={setUp} initialChannel={linking} userId={userId} freshStartActor={freshStartActor} busy={busy}
+    {linking !== null && <LinkChatDialog channels={setUp} initialChannel={linking} userId={userId} freshStartActor={freshStartActor} askingActors={askingActors} busy={busy}
       onStartFresh={onStartFresh} onLinked={onLinked} onClose={() => setLinking(null)} />}
     <AlertDialog open={removing !== null} onOpenChange={(open) => { if (!open) setRemoving(null) }}>
       <AlertDialogContent>

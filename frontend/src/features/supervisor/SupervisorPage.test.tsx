@@ -462,7 +462,7 @@ it('says for Claude Code that the mode is not a security barrier', async () => {
   expect(await dialog.findByRole('radio', { name: 'Work without asking' })).toHaveAccessibleDescription(
     'It can use Mail, git, GitHub and its own checkout. Read-only commands also run. Everything else is refused, without a question. It does not load your own Claude settings, plugins or skills. This is not a security barrier: an allowed git or gh command can start other programs.')
   expect(dialog.getByRole('radio', { name: 'Ask in the terminal' })).toHaveAccessibleDescription(
-    'It stops at each prompt until you answer. Chat messages wait too. What your own settings already allow, and reads in its checkout, run without a prompt.')
+    'It stops at each prompt until you answer. Chat messages wait too. Each chat answer needs a permission there. What your own settings already allow, and reads in its checkout, run without a prompt.')
 })
 
 it('says for Codex that it cannot commit', async () => {
@@ -471,7 +471,7 @@ it('says for Codex that it cannot commit', async () => {
   await waitFor(() => expect(dialog.getByRole('radio', { name: 'Work without asking' })).toHaveAccessibleDescription(
     'It can use Mail, GitHub and its own checkout, and it can reach the network. It cannot commit, stage changes or create a branch; it hands code changes to a builder.'))
   expect(dialog.getByRole('radio', { name: 'Ask in the terminal' })).toHaveAccessibleDescription(
-    'It stops at each prompt until you answer. Chat messages wait too. What your own settings already allow, and commands that only read, run without a prompt.')
+    'It stops at each prompt until you answer. Chat messages wait too. Each chat answer needs a permission there. What your own settings already allow, and commands that only read, run without a prompt.')
   expect(dialog.getByRole('radio', { name: 'Full access' })).toHaveAccessibleDescription('Nothing is refused.')
 })
 

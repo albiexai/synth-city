@@ -60,7 +60,7 @@ var permissionModes = map[string]struct {
 }
 
 const (
-	askLimits = "It stops at each prompt until you answer. Chat messages wait too. What your own settings already allow, and "
+	askLimits = "It stops at each prompt until you answer. Chat messages wait too. Each chat answer needs a permission there. What your own settings already allow, and "
 	limitsURL = "https://albiex.org/docs/guide/supervisor-guide"
 )
 

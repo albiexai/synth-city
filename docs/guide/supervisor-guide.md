@@ -73,7 +73,7 @@ In **Ask in the terminal**, the factory starts the harness so that it asks you, 
 
 The factory sets the sandbox of Codex CLI in **Ask in the terminal** and in **Work without asking**. In both, your command rules (`.rules`) and the managed requirements of your organisation still apply. A named permission profile of your own does not apply, and neither do the files that it denies: Codex can read them without a question.
 
-In this mode, chat messages wait while the Supervisor is at a prompt, so you must open the terminal to answer.
+In this mode, each chat answer needs a permission in the terminal, unless your own settings already allow it. Chat messages wait while the Supervisor is at a prompt, so you must open the terminal to answer. The chat [tells you](/features/supervisor-chat#how-it-works) when the Supervisor has your message and waits at a prompt.
 
 With **Claude Code** in **Work without asking**, a sign-in or model provider that is set up only in your own `settings.json` does not work. Set it in the factory's platform options, or use **Ask in the terminal**.
 
