@@ -108,13 +108,17 @@ func TestKillPointsNeedANumberedMessage(t *testing.T) {
 // The dry run takes each buffer option through each kill point and the restart.
 func TestDryRunCoversTheBufferOptions(t *testing.T) {
 	for _, options := range [][]string{{"-own", "-own-store"}, {"-event-buffer"}} {
-		for _, point := range commitPoints {
+		for _, point := range append([]string{"before-store"}, commitPoints...) {
 			dir := t.TempDir()
 			if options[0] == "-event-buffer" {
 				marked(t, dir)
 			}
 			args := append([]string{"-dry", "-state", dir, "-send", "1", "-every", "0"}, options...)
 			killed(t, "SPIKE_ARGS="+strings.Join(append(args, "-kill", point), "\n"))
+			// The receiver has the message only when the kill came after it took it.
+			if stored := files(t, dir)[filepath.Join(dir, receiverFile)] != ""; stored != (point == "before-clear") {
+				t.Errorf("%v %s: the receiver has it: %v", options, point, stored)
+			}
 			if err := run(context.Background(), args); err != nil {
 				t.Fatal(err)
 			}
@@ -129,5 +133,24 @@ func TestDryRunCoversTheBufferOptions(t *testing.T) {
 				t.Errorf("%v %s: want %s after the restart:\n%s", options, point, want, got)
 			}
 		}
+	}
+}
+
+// A kill during an upload: the next run sends the same file again with the same id.
+func TestKillDuringAnUpload(t *testing.T) {
+	dir := t.TempDir()
+	args := []string{"-dry", "-state", dir, "-files", "-every", "0"}
+	killed(t, "SPIKE_ARGS="+strings.Join(append(args, "-kill", "during-upload"), "\n"))
+	before := files(t, dir)[filepath.Join(dir, resultFile)]
+	_, sending, found := strings.Cut(before, `"event":"sending","id":"`)
+	id, _, _ := strings.Cut(sending, `"`)
+	if !found || strings.Contains(before, `"event":"sent"`) {
+		t.Fatalf("after the kill:\n%s", before)
+	}
+	if err := run(context.Background(), []string{"-dry", "-state", dir}); err != nil {
+		t.Fatal(err)
+	}
+	if got := files(t, dir)[filepath.Join(dir, resultFile)]; !strings.Contains(got, `"event":"sent","id":"`+id+`"`) {
+		t.Errorf("after the restart:\n%s", got)
 	}
 }

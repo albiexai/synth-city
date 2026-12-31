@@ -18,6 +18,8 @@ The commands without `-dry` connect to WhatsApp. Run them only for the trial.
     go run . -dry -state /tmp/spike-dry -send 3 -every 0
     go run . -dry -state /tmp/spike-dry -send 3 -every 0 -lose-answer 1
     go run . -dry -state /tmp/spike-dry -files -every 0 -download-after 1s
+    go run . -dry -state /tmp/spike-dry -send 1 -every 0 -kill before-store
+    go run . -dry -state /tmp/spike-dry -files -every 0 -kill during-upload
     go run . -dry -state /tmp/spike-dry-own -own -own-store -send 3 -every 0
     go run . -dry -state /tmp/spike-dry-own -own -own-store -send 1 -every 0 -kill before-clear
 
@@ -37,6 +39,24 @@ The receiver stands where the factory will stand. It stores and syncs the id and
 | Lost answer | Needs a buffer: use the commands in "The buffer" below. Send a numbered message, stop, run again without `-lose-answer 1`, and read `receiver`. If it arrives again, it is `refused_repeat`. |
 
 Without a buffer a second delivery cannot be decrypted and does not reach the program. Then `answer_lost` is its only record, and `received.jsonl` has it once.
+
+## Kills, reconnect, warnings and repeats (#3599)
+
+The library does not reconnect by itself and keeps no store of sent messages, as in the product. The program reconnects with the product's waits (1 second to 5 minutes), and records each attempt as `reconnect`.
+
+| Step | Command or action | What to read |
+|---|---|---|
+| Kill before the store | `go run . -kill before-store` Send a numbered message. Run again without `-kill`. | Whether it arrives again. `received.jsonl` shows if the receiver has it. Without a buffer the same delivery cannot be decrypted again. |
+| Kill during an upload | `go run . -files -kill during-upload`, then `go run .` | The file goes again with the same id. Record how many the phone shows. |
+| Cut a send | Cut the network during `go run . -send 50`. | `send_interrupted`, then `sent`: the library repeated it by itself. `library_gave_up`: it did not. |
+| Asked again | Send with `go run . -files`, stop the program, start it again. Record what the phone does. | `receipt` with `retry` and the file kind: the other side asks again. `repeat_started`: the library had a copy and begins to repeat. After a restart it has none. |
+
+- A request and `repeat_started` are not delivery. Only a later `receipt` with `delivered` or `read` shows delivery.
+- After a repeated request, record on the phone if the file arrives, and only once. The program cannot make a phone ask.
+- At `during-upload`, half of the body was handed to the network layer. What the server got is not known.
+- `library.json` counts the library's warnings and errors by their fixed format, without arguments.
+- In an `-own` run, `another chat,` marks a line written while a message of another chat is handled, from its decryption on. Other lines, also from background work, have no mark.
+- Lines that the library writes through its second logger, in the buffer code, are not counted.
 
 ## Files and downloads (#3600)
 
