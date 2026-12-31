@@ -168,6 +168,13 @@ def isolate_bridge_tmux(monkeypatch, isolated_settings):
 
 
 @pytest.fixture(autouse=True)
+def isolated_claim_start_flag(monkeypatch):
+    # #3647: a worker start that fails leaves this true, and then no later test can claim a "yes".
+    from app.services.conversation import claims
+    monkeypatch.setattr(claims, "_old_requests_left", False)
+
+
+@pytest.fixture(autouse=True)
 def isolated_github_rate_limit_state(monkeypatch):
     # The rate-limit service is process-wide; a 403 recorded by one test must not pause /health in the next.
     from app.services.github_rate_limit_service import github_rate_limit_service
