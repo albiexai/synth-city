@@ -5,7 +5,9 @@ signals every ``tmux attach-session`` on the host), and never contacts GitHub.
 These tests replace the cleanup with a recorder: they never run the real one.
 """
 
+import asyncio
 from contextlib import asynccontextmanager, nullcontext
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -17,6 +19,7 @@ from app.config import Settings, settings
 from app.services import github_app_auth_service, github_client
 from app.services.cc_bridge import pty_relay
 from app.services.github_offline import OFFLINE_MESSAGE, OfflineGithubTransport, github_http_client
+from app.services.installation.runner import installation_runner
 from app.services.operations_health_service import operations_health_service
 
 
@@ -57,6 +60,8 @@ def startup_calls(monkeypatch):
     monkeypatch.setattr(main, "campaign_reading_job", SimpleNamespace(poller=reading_poller), raising=False)
     monkeypatch.setattr(main, "host_levels", SimpleNamespace(running=lambda _reader: reading_poller("host")))
     monkeypatch.setattr(main, "time_away", SimpleNamespace(running=lambda: reading_poller("away")))
+    # The real installation checks can ask for the host's tmux before the test ends (#3732).
+    monkeypatch.setattr(main, "installation_runner_lifespan", nullcontext)
     monkeypatch.setattr(main, "init_db", no_db)
     monkeypatch.setattr(main.agent_bridge_attachment_service, "cleanup_expired", no_cleanup_expired)
     monkeypatch.setattr(main.github_dispatch_scheduler, "start", scheduler_start)
@@ -87,10 +92,13 @@ async def test_normal_instance_keeps_scheduler_and_relay_cleanup(monkeypatch, st
     monkeypatch.setattr(settings, "test_instance", False)
     monkeypatch.setattr(settings, "test_instance_root", "/tmp/synthetic-instance" if identity else "")
     monkeypatch.setattr(settings, "test_instance_token", "synthetic-test-token" if identity else "")
+    checks = AsyncMock()
+    monkeypatch.setattr(installation_runner, "refresh", checks)
 
     async with main.lifespan(main.app):
-        pass
+        await asyncio.sleep(0)  # A real runner would start its checks in this turn (#3732).
 
+    checks.assert_not_called()
     assert startup_calls == [
         # The host is read before the scheduler can start new work.
         "init_db", "away_start", "host_start", "scheduler_start", "relay_cleanup", "reading_start", "reading_stop",

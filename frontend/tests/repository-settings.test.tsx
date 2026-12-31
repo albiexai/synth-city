@@ -150,11 +150,13 @@ describe('RepositorySettings', () => {
     await user.click(screen.getByRole('button', { name: EDIT }))
     fireEvent.change(screen.getByLabelText('Build command hint'), { target: { value: '' } })
     fireEvent.change(screen.getByLabelText('Max approval rounds'), { target: { value: '4' } })
+    fireEvent.change(screen.getByLabelText('Ready labels of other factories'), { target: { value: ' lane-b-ready \n\nOther ready\n' } })
     await user.click(screen.getByRole('button', { name: 'Save repo' }))
 
     await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, {
       build_command_hint: null,
       max_approval_rounds: 4,
+      other_ready_labels: ['lane-b-ready', 'Other ready'],
     }, { kind: 'key', token: 'test-token' }))
   })
 
@@ -176,9 +178,10 @@ describe('RepositorySettings', () => {
   it("does not request credentials or PATCH when changes are absent or normalize to the saved scope", async () => {
     clearOperatorToken()
     const user = userEvent.setup()
-    const props = settingsProps({ scope: { ...scope, max_approval_rounds: 1 } })
+    const props = settingsProps({ scope: { ...scope, max_approval_rounds: 1, other_ready_labels: ['lane-b-ready'] } })
     render(<RepositorySettings {...props} />)
     await user.click(screen.getByRole('button', { name: EDIT }))
+    fireEvent.change(screen.getByLabelText('Ready labels of other factories'), { target: { value: ' lane-b-ready \n\n' } })
     await user.click(screen.getByRole('button', { name: 'Save repo' }))
     expect(updateTeamGithubScope).not.toHaveBeenCalled()
     expect(screen.queryByRole('dialog', { name: 'Director key' })).not.toBeInTheDocument()

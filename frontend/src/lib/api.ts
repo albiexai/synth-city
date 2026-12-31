@@ -148,6 +148,7 @@ const operatorErrorMessages: Record<string, string> = {
   operator_token_required: 'Enter the Director key to continue.',
   operator_token_invalid: 'The Director key was rejected. Clear it and enter a valid key.',
   operator_token_unconfigured: 'The Director key is not configured on the backend.',
+  own_ready_label_is_not_of_another_factory: 'Your own ready label is not a label of another factory.',
   signin_required: 'Sign in to continue.',
   signin_not_configured: 'Sign-in is unavailable on this factory.',
   signin_misconfigured: 'GitHub sign-in is misconfigured on this factory.',
