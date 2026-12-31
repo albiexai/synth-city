@@ -21,6 +21,7 @@ KIND = "response"
 INTERVAL_SECONDS = 60.0
 TICK_SECONDS = 0.1
 SAMPLES = 10_000  # request times kept for the p95 of one minute; the count and the maximum are exact
+WAITING_MINUTES = 5  # ended minutes that can wait for a slow write; then the oldest is dropped
 
 
 def _ms(seconds: float | None) -> float | None:
@@ -52,14 +53,13 @@ class ResponseTimes:
         self._start_minute()
         return values
 
-    async def store(self, *, now: datetime | None = None) -> None:
-        values, now = self.take(), now or datetime.now(timezone.utc)
+    async def store(self, values: dict, observed_at: datetime) -> None:
         async with self._sessions() as db:
             factory_id = await read_factory_instance_id(db)
             await db.commit()  # SQLite does not wait for a busy database when a transaction reads and then writes
-            await prune_host_readings(db, factory_id, now=now)
+            await prune_host_readings(db, factory_id, now=observed_at)
             db.add(HostReading(factory_id=factory_id, source_key=SOURCE_KEY, kind=KIND,
-                               observed_at=now.replace(tzinfo=None), values=values))
+                               observed_at=observed_at.replace(tzinfo=None), values=values))
             await db.commit()
 
     async def _watch_loop(self) -> None:
@@ -70,30 +70,48 @@ class ResponseTimes:
             await asyncio.sleep(TICK_SECONDS)
             self._delay = max(self._delay, loop.time() - due)
 
-    async def _store_each_minute(self, ended: asyncio.Event) -> None:
+    async def _end_each_minute(self, ended: asyncio.Event, ready: asyncio.Event, waiting: deque) -> None:
+        """Each minute ends at its own time, however long a write takes."""
+        loop = asyncio.get_running_loop()
+        due = loop.time() + INTERVAL_SECONDS
         while True:
             try:
-                await asyncio.wait_for(ended.wait(), INTERVAL_SECONDS)
+                await asyncio.wait_for(ended.wait(), due - loop.time())
                 return  # the part of a minute is not stored
             except TimeoutError:
                 pass
-            try:
-                await self.store()
-            except Exception:
-                logger.exception("response_times_not_stored")
+            if len(waiting) == waiting.maxlen:
+                logger.warning("response_times_minute_dropped")
+            waiting.append((self.take(), datetime.now(timezone.utc)))
+            ready.set()
+            while due <= loop.time():  # a blocked loop gives one row, not one for each minute it missed
+                due += INTERVAL_SECONDS
+
+    async def _write(self, ended: asyncio.Event, ready: asyncio.Event, waiting: deque) -> None:
+        """One write at a time. A stop ends the write in progress and starts no other."""
+        while not ended.is_set():
+            await ready.wait()
+            ready.clear()
+            while waiting and not ended.is_set():
+                try:
+                    await self.store(*waiting.popleft())
+                except Exception:
+                    logger.exception("response_times_not_stored")
 
     @asynccontextmanager
     async def running(self):
-        ended = asyncio.Event()
+        ended, ready, waiting = asyncio.Event(), asyncio.Event(), deque(maxlen=WAITING_MINUTES)
         self._start_minute()
         watch = asyncio.create_task(self._watch_loop())
-        writer = asyncio.create_task(self._store_each_minute(ended))
+        tasks = [watch, asyncio.create_task(self._end_each_minute(ended, ready, waiting)),
+                 asyncio.create_task(self._write(ended, ready, waiting))]
         try:
             yield
         finally:
             ended.set()
+            ready.set()
             watch.cancel()
-            await asyncio.wait([watch, writer])  # wait() cancels neither task, so a write in progress ends
+            await asyncio.wait(tasks)  # wait() cancels no task, so a write in progress ends
 
 
 class TimeRequests:
