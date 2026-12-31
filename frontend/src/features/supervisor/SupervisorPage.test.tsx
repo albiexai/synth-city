@@ -622,7 +622,7 @@ it('shows the external and default Supervisors of the teams, each with its check
   expect(fallback).toHaveTextContent('Default Supervisor, external')
   expect(fallback).toHaveTextContent('Healthychecked 10 min ago')
   expect(section).toHaveTextContent(OUTSIDE)
-  expect(screen.getByRole('heading', { name: 'You have no managed Supervisor' })).toBeInTheDocument()
+  expect(await screen.findByRole('heading', { name: 'You have no managed Supervisor' })).toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Launch' })).toBeEnabled()
 })
 

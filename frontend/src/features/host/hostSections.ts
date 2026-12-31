@@ -1,6 +1,6 @@
 import { CircleCheck, CircleDot, CircleHelp, OctagonAlert, TriangleAlert } from 'lucide-react'
 import type { Chart } from './FreeSpaceChart'
-import { age, amount, clockTime, GIB, latestOf, moment, STALE_MS, when, type HostReport, type HostState, type Stored, type Tone } from './hostReport'
+import { age, AHEAD_MS, amount, clockTime, GIB, latestOf, moment, STALE_MS, when, type HostReport, type HostState, type Stored, type Tone } from './hostReport'
 
 export const tones = {
   ok: { Icon: CircleCheck, icon: 'text-success', card: '' },
@@ -32,7 +32,7 @@ const chartOf = (name: string, series: Chart['series'], per: number, format: Cha
   ({ series, per, format, suffix, labels: [`${name}, last 48 hours`, `${name}, last 48 hours, large`] })
 /** Null when the age cannot be judged, else the chip that an old value gets. */
 const aged = (observed: string, { old, now }: At): Chip | null =>
-  old ? OUT_OF_DATE : now === null ? UNKNOWN : now - when(observed) >= STALE_MS ? OUT_OF_DATE : null
+  old ? OUT_OF_DATE : now === null || when(observed) - now > AHEAD_MS ? UNKNOWN : now - when(observed) >= STALE_MS ? OUT_OF_DATE : null
 
 function memoryRow(report: HostReport, at: At, kind: string, name: string, what: string): Row {
   const series = seriesOf(report, kind)
@@ -43,15 +43,20 @@ function memoryRow(report: HostReport, at: At, kind: string, name: string, what:
     : (report.current_readings ?? []).filter(row => row.folders.some(([, path]) => path === '/dev/shm')).map(row => row.source_key)
   const levels = report.current_levels.filter(level => sources.includes(level.source_key)).map(level => level.level)
   const unsure = report.current_holds.restoring || ['current_levels', 'current_holds'].some(list => (report.left_out?.[list] ?? 0) > 0)
+  // An exception is not a hold and not a level: the problem stays, and new work starts despite it.
+  const excepted = (report.current_holds.excepted ?? []).some(exception => sources.includes(exception.source_key))
+  const free = values?.free_bytes ?? null, total = values?.total_bytes ?? null
   const chip: Chip = (sample && aged(sample.observed_at, at))
     ?? (levels.includes('critical') || report.current_holds.held.some(([source]) => sources.includes(source)) ? { tone: 'critical', text: 'Critical' }
-      : !values ? UNKNOWN
-        : levels.length ? { tone: 'warning', text: 'Warning' } : unsure ? UNKNOWN : { tone: 'ok', text: 'OK' })
+      : levels.length || excepted ? { tone: 'warning', text: 'Warning' }
+        : free === null || total === null || unsure ? UNKNOWN : { tone: 'ok', text: 'OK' })
   const gib = (bytes: number) => `${amount(bytes / GIB)} GiB`
   return {
     name, what, chip, column: 'Free',
-    value: values ? `${gib(values.free_bytes!)} free of ${gib(values.total_bytes!)}` : sample ? 'Cannot be read' : 'Not recorded yet',
-    note: kind === 'shm' && values ? `${gib(values.total_bytes! - values.free_bytes!)} of files use memory` : '',
+    value: free === null ? sample ? 'Cannot be read' : 'Not recorded yet'
+      : total === null ? `${gib(free)} free, total not known` : `${gib(free)} free of ${gib(total)}`,
+    note: [kind === 'shm' && free !== null && total !== null ? `${gib(total - free)} of files use memory` : '',
+      excepted ? 'New work starts despite this problem: an admin made an exception.' : ''].filter(Boolean).join('. '),
     chart: chartOf(name, lineOf(series, value => value.free_bytes), GIB, gib, ' free'),
   }
 }
@@ -88,14 +93,15 @@ function callRow(report: HostReport, { old, now }: At): Row {
   const name = 'Agent calls that timed out'
   const series = seriesOf(report, 'mail_call_counts')
   const half = (time: number) => Math.floor(time / 1800_000)
+  const ahead = now !== null && series.some(reading => when(reading.observed_at) - now > AHEAD_MS)
   const recent = now === null ? [] : series.filter(reading => half(when(reading.observed_at)) >= half(now) - 1)
   const sum = (field: string) => recent.reduce((total, reading) => total + (numbers(reading.values)?.[field] ?? 0), 0)
   const calls = sum('calls'), timeouts = sum('timeouts')
   return {
     name, what: 'Of the calls of the agents to the Mail server', column: 'Timed out',
-    value: !series.length ? 'Not recorded yet' : now === null ? 'Not known' : calls ? percent(timeouts / calls * 100) : 'No calls reported',
-    note: calls ? `${amount(timeouts)} of ${amount(calls)} in the last two half hours` : '',
-    chip: old && series.length ? OUT_OF_DATE : calls ? { tone: 'recorded', text: 'Recorded' } : UNKNOWN,
+    value: !series.length ? 'Not recorded yet' : now === null || ahead ? 'Not known' : calls ? percent(timeouts / calls * 100) : 'No calls reported',
+    note: calls && !ahead ? `${amount(timeouts)} of ${amount(calls)} in the last two half hours` : '',
+    chip: old && series.length ? OUT_OF_DATE : calls && !ahead ? { tone: 'recorded', text: 'Recorded' } : UNKNOWN,
     chart: chartOf(name, lineOf(series, values => values.calls ? values.timeouts! / values.calls * 100 : null), 1, percent),
   }
 }
@@ -133,15 +139,21 @@ export function waitingTeams(report: HostReport) {
 /** A hold or a problem keeps the first place. Without one, a team that waits is a warning, never "healthy". */
 export function withOutage(state: HostState, report: HostReport, names: Map<number, string>): HostState {
   const waiting = waitingTeams(report)
-  if (!waiting) return state
+  const hidden = (report.left_out?.waiting_teams ?? 0) > 0
+    ? ['The report does not show all teams that wait after the restart.'] : []
+  if (!waiting) {
+    if (!hidden.length) return state
+    return state.tone === 'ok' ? { tone: 'unknown', title: 'The page does not show all teams after the restart', lines: hidden }
+      : { ...state, lines: [...state.lines, ...hidden] }
+  }
   const teams = waiting.rows.map(row => ({ id: row.preset_id, name: names.get(row.preset_id) ?? `${row.preset_id}` }))
   const one = teams.length === 1
   const notStarted = `The team${one ? '' : 's'} ${teams.map(team => team.name).join(', ')} ${one ? 'is' : 'are'} not started yet.`
-  if (state.tone !== 'ok') return { ...state, lines: [...state.lines, notStarted], teams }
+  if (state.tone !== 'ok') return { ...state, lines: [...state.lines, notStarted, ...hidden], teams }
   const from = when(waiting.restart.started_at), to = when(waiting.restart.ended_at)
   return {
     tone: 'warning', title: `The factory was away for ${age(to - from)}`, teams,
-    lines: [`From ${moment(from)} to ${moment(to)}. The computer restarted.`, notStarted,
+    lines: [`From ${moment(from)} to ${moment(to)}. The computer restarted.`, notStarted, ...hidden,
       `Until 15 minutes after ${one ? 'its' : 'their'} start, no issue of ${one ? 'this team' : 'these teams'} is stopped for waiting too long.`,
       ...waiting.rows.some(row => row.reminder === null)
         ? ['After 24 hours without a start, the factory tells the Supervisor of the team, if it has one. The issues still wait.'] : []],
@@ -153,20 +165,25 @@ export function signOfLife(report: HostReport, { old, now }: At): { chip: Chip; 
   const sign = report.sign_of_life
   const every = 'Every 5 minutes to the address that you set. That service tells you when the sign stops.'
   if (!sign) return { chip: { tone: 'unknown', text: 'Not known' }, text: 'This factory does not say.', setUp: true }
+  const sent = sign.sent_at === null ? null : when(sign.sent_at)
+  // An old page knows nothing of now, also not that no address is set.
+  if (old) {
+    return { chip: OUT_OF_DATE, setUp: true,
+      text: !sign.set ? 'At the last read, no address was set.'
+        : sent === null ? 'At the last read, no sign had got through.' : `At the last read, the last sign got through at ${clockTime(sent)}.` }
+  }
   if (!sign.set) {
     return { chip: { tone: 'unknown', text: 'Not set up' }, setUp: false,
       text: 'A computer that is gone cannot report itself. A free monitoring service can tell you when the sign of life stops.' }
-  }
-  const sent = sign.sent_at === null ? null : when(sign.sent_at)
-  if (old) {
-    return { chip: OUT_OF_DATE, setUp: true,
-      text: sent === null ? 'At the last read, no sign had got through.' : `At the last read, the last sign got through at ${clockTime(sent)}.` }
   }
   if (sent === null) {
     return { chip: { tone: 'unknown', text: 'Not sent yet' }, setUp: true,
       text: 'No sign has got through since the factory started, or since the address changed.' }
   }
   if (now === null) return { chip: UNKNOWN, text: every, setUp: true }
+  if (sent - now > AHEAD_MS) {
+    return { chip: { tone: 'unknown', text: 'Not known' }, setUp: true, text: 'The time of the last sign is ahead of the server clock.' }
+  }
   return { setUp: true, text: every, chip: now - sent > 600_000
     ? { tone: 'warning', text: `Not sent for ${age(now - sent)}` } : { tone: 'ok', text: `Sent ${age(now - sent)} ago` } }
 }

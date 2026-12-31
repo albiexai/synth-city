@@ -292,7 +292,27 @@ async def test_host_report_caps_every_list_and_counts_what_it_leaves_out(user_st
     assert body["left_out"] == {
         "readings": 14, "series": 10, "folders": 50, "current_readings": 3, "current_folders": 120,
         "current_levels": 5, "current_holds": 5, "levels": 5, "holds": 5, "exceptions": 5, "gaps": 10,
-        "gap_teams": 103}
+        "gap_teams": 103, "waiting_teams": 0}  # no restart of the computer among these gaps
+
+
+async def test_the_report_counts_the_teams_that_wait_after_a_restart_and_that_it_leaves_out(user_store, monkeypatch):
+    from app.api.v1 import operations
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with user_store.begin() as db:
+        own = {"factory_id": await read_factory_instance_id(db)}
+        shown, hidden, idle = (AgentTeamPreset(name=name, autonomy_enabled=name != "idle")
+                               for name in ("shown", "hidden", "idle"))
+        gap = HostGap(**own, kind="computer", started_at=now, ended_at=now)
+        db.add_all([shown, hidden, idle, gap])
+        await db.flush()
+        db.add_all(HostGapTeam(gap_id=gap.id, preset_id=team.id, elapsed=1.0, seen={}) for team in (shown, hidden, idle))
+    monkeypatch.setattr(operations, "REPORT_ROWS", 1)
+
+    body = await _report(user_store)
+
+    assert [row["preset_id"] for row in body["gap_teams"]] == [shown.id]
+    assert body["left_out"]["waiting_teams"] == 1  # the idle team needs no start
 
 
 async def test_an_entry_that_ends_before_its_count_leaves_nothing_out(user_store):

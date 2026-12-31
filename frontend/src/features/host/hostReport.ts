@@ -42,6 +42,8 @@ export type HostState = { tone: Tone; title: string; lines: string[]; teams?: { 
 
 /** The reader reads every minute. After this time a value is old (host_reader.STALE_SECONDS). */
 export const STALE_MS = 150_000
+/** A time of the server can be ahead of its own `Date` header by that header's precision, not by more. */
+export const AHEAD_MS = 2000
 const HOUR = 3600_000
 export const GIB = 1024 ** 3
 export const amount = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: value >= 10 ? 0 : 1 })
@@ -241,9 +243,13 @@ function hostState(report: HostReport, disks: Disk[], now: number | null): HostS
     .sort((a, b) => when(a.observed_at) - when(b.observed_at)))
   if (!memory) return { tone: 'ok', title: 'The disks are healthy', lines: ['No disk holds new work. The report has no memory reading.'] }
   // Against the server clock: two old times can agree with each other.
-  if (!memory.values || (now !== null && now - when(memory.observed_at) >= STALE_MS)) {
-    return { tone: 'unknown', title: 'The memory cannot be read', lines: ['Unknown never counts as healthy.'] }
-  }
+  const since = now === null ? 0 : now - when(memory.observed_at)
+  const swap = latestOf(report.readings.filter(reading => reading.kind === 'swap'))
+  const unsure = !memory.values || since >= STALE_MS || since < -AHEAD_MS ? 'The memory cannot be read'
+    : memory.values.free_bytes == null ? 'The memory cannot be read'
+      : memory.values.total_bytes == null ? 'The memory is not fully known'
+        : swap && !swap.values ? 'The swap cannot be read' : null
+  if (unsure) return { tone: 'unknown', title: unsure, lines: ['Unknown never counts as healthy.'] }
   return { tone: 'ok', title: 'The host is healthy', lines: ['Nothing holds new work.'] }
 }
 

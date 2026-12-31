@@ -318,11 +318,31 @@ describe('Host page, memory, response, time away and sign of life', () => {
     { Memory: ['9 GiB free of 15 GiB', 'OK'] }],
     ['memory that was last read long ago', { readings: [stored(root, 0), point('memory', gib(9, 15), 5)] },
       { Memory: ['Out of date'] }],
+    ['an exception before the level is confirmed', { readings: [stored(root, 0), point('memory', gib(2, 15))],
+      current_holds: { restoring: false, held: [], excepted: [{ id: 'one', source_key: 'memory', reason: 'memory', expires_at: ago(-4) }] } },
+    { Memory: ['Warning', 'an admin made an exception'] }],
+    ['an exception with a confirmed level', { readings: [stored(root, 0), point('memory', gib(2, 15))],
+      current_levels: [{ source_key: 'memory', reason: 'memory', level: 'critical', started_at: ago(1) }],
+      current_holds: { restoring: false, held: [], excepted: [{ id: 'one', source_key: 'memory', reason: 'memory', expires_at: ago(-4) }] } },
+    { Memory: ['Critical', 'an admin made an exception'] }],
   ])('shows memory: %s', async (_case, extra, rows: Record<string, string[]>) => {
     await show(extra)
 
     for (const [name, texts] of Object.entries(rows)) for (const text of texts) expect(row(name)).toHaveTextContent(text)
     expect(screen.queryByRole('group', { name: 'Swap' }) !== null).toBe('Swap' in rows)
+  })
+
+  it.each([
+    ['an unknown total', [point('memory', { free_bytes: 8 * GIB, total_bytes: null })], 'Memory', '8 GiB free, total not known', 'The memory is not fully known'],
+    ['swap that cannot be read', [point('memory', gib(9, 15)), point('swap', null)], 'Swap', 'Cannot be read', 'The swap cannot be read'],
+    ['a memory time ahead of the server', [point('memory', gib(9, 15), -30)], 'Memory', 'Unknown', 'The memory cannot be read'],
+  ])('never calls a host healthy with %s', async (_case, readings, name, text, title) => {
+    await show({ readings: [stored(root, 0), ...readings] })
+
+    expect(row(name)).toHaveTextContent(text)
+    expect(row(name)).toHaveTextContent('Unknown')
+    expect(band()).toHaveTextContent(title)
+    expect(band()).not.toHaveTextContent(/is healthy|are healthy/)
   })
 
   it('shows the response values as recorded only, with a chart and a table', async () => {
@@ -364,6 +384,18 @@ describe('Host page, memory, response, time away and sign of life', () => {
     expect(section('Time away')).toHaveTextContent('the computer restarted')
   })
 
+  it.each([
+    ['no listed team needs a start', { left_out: { waiting_teams: 1 } }, 'The page does not show all teams after the restart'],
+    ['a listed team needs a start too', { ...restart, left_out: { waiting_teams: 1 } }, 'The factory was away for 13 hours'],
+  ])('claims no healthy state when the report leaves out a team that waits and %s', async (_case, extra, title) => {
+    await show({ ...extra, readings: [stored(root, 0), memory] })
+
+    expect(band()).toHaveTextContent(title)
+    expect(band()).toHaveTextContent('The report does not show all teams that wait after the restart.')
+    expect(band()).not.toHaveTextContent('healthy')
+    expect(within(band()).queryAllByRole('link')).toHaveLength('gaps' in extra ? 1 : 0)
+  })
+
   it('keeps a hold in the first place after an outage', async () => {
     await show({ ...restart, current_holds: { restoring: false, held: [['memory', 'memory']] } })
 
@@ -377,15 +409,16 @@ describe('Host page, memory, response, time away and sign of life', () => {
     ['nothing sent yet', { set: true, sent_at: null }, ['Not sent yet']],
     ['a sign two minutes ago', { set: true, sent_at: ago(2 / 60) }, ['Sent 2 minutes ago']],
     ['no sign for twenty minutes', { set: true, sent_at: ago(20 / 60) }, ['Not sent for 20 minutes']],
+    ['a time ahead of the server', { set: true, sent_at: ago(-0.5) }, ['Not known', 'ahead of the server clock']],
   ])('tells the state of the sign of life: %s', async (_case, state, texts: string[]) => {
     await show({ sign_of_life: state })
 
     for (const text of texts) expect(section('Sign of life')).toHaveTextContent(text)
   })
 
-  it('shows no new section as current when the page is old', async () => {
+  it.each([{ set: true, sent_at: ago(1 / 60) }, { set: false, sent_at: null }])('shows no new section as current when the page is old: %o', async (sign) => {
     const replies = [report([root], { step_seconds: 1800, readings: [stored(root, 0), ...memoryRows, answers(800), mail(10, 0, 1)],
-      sign_of_life: { set: true, sent_at: ago(1 / 60) } })]
+      sign_of_life: sign })]
     serve(() => replies.shift() ?? jsonResponse({ detail: 'later' }, 500))
     open()
     await pass(0)
