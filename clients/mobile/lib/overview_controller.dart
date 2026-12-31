@@ -68,8 +68,7 @@ class OverviewController extends ChangeNotifier {
     _hostTried = null;
   }
 
-  // The controller reads the host once a minute. An unbounded report is read
-  // only when the user asks.
+  // One read a minute. An unbounded report is read only when the user asks.
   Future<void> _readHost(int generation) async {
     if (!_client.isAdmin(_origin)) return _clearHost();
     final now = _clock();
@@ -82,7 +81,7 @@ class OverviewController extends ChangeNotifier {
       final value = await _client.hostStatus(_origin);
       if (generation != _generation) return;
       _host = value;
-      _hostRead = _clock();
+      _hostRead = now; // the time of the request: the answer can be slow
       _hostFailed = false;
     } on SignInRequired {
       rethrow;

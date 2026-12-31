@@ -105,13 +105,15 @@ void main() {
     const partial = 'The report left some disks, folders, levels or teams out.';
     expect((await _status(hostReply(hostReport(_now), _now))).problems, isEmpty);
     final old = _now.subtract(hostStaleAfter);
+    // A history point that the controller does not mark as the latest, with a later time.
+    final history = {'source_key': 'memory', 'kind': 'memory', 'observed_at': hostTime(_now), 'values': {'free_bytes': 1}};
     for (final (report, date, line) in <(Map<String, Object?>, DateTime?, String)>[
       (hostReport(_now, {'current_readings': null}), _now, unknown),
       (hostReport(_now), null, unknown),
       (hostReport(_now)..remove('step_seconds'), _now, unknown),
       (hostReport(old), _now, memory),
-      (hostReport(_now, {'readings': <Object?>[]}), _now, memory),
-      (hostReport(_now, {'readings': [hostPoint(_now, 'memory', 'memory', null)]}), _now, memory),
+      (hostReport(_now, {'readings': [history]}), _now, memory), // nothing is marked
+      (hostReport(_now, {'readings': [history, hostPoint(old, 'memory', 'memory', null)]}), _now, memory),
       for (final key in ['series', 'current_readings', 'current_folders', 'current_levels', 'gap_teams'])
         (hostReport(_now, {'left_out': {key: 1}}), _now, partial),
     ]) {
@@ -198,12 +200,12 @@ void main() {
     await shows(t, 'The host state could not be read.');
     expect(find.text('Host healthy'), findsNothing);
 
-    // Without a new read, the last one gets old.
-    wire.host = hostReply(hostReport(_now), _now);
+    // Without a new read, a sample that was 100 s old on arrival gets old too.
+    wire.host = hostReply(hostReport(_now.subtract(const Duration(seconds: 100))), _now);
     controller.readHostAgain();
     await refresh(Duration.zero);
-    now = now.add(const Duration(minutes: 3));
-    await t.pump(const Duration(minutes: 3));
+    now = now.add(const Duration(minutes: 1));
+    await t.pump(const Duration(minutes: 1));
     await shows(t, 'The state of the host is not known');
     expect(find.text('Host healthy'), findsNothing);
   });

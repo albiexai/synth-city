@@ -363,7 +363,6 @@ final class FactoryClient {
   }
 
   Future<void> signOut(PhoneSession session) async {
-    _admins.remove(session.origin.origin);
     await _request(
       session.origin, AuthPost.signOut.path,
       route: AuthPost.signOut, post: const {}, candidate: session,
@@ -410,7 +409,7 @@ final class FactoryClient {
     if (response.statusCode == HttpStatus.notFound) {
       return const HostStatus._(supported: false);
     }
-    final HostStatus status;
+    final HostStatus Function(List<String>) status;
     final List<int> waiting;
     try {
       (status, waiting) = HostStatus._decode(_decodeJson(response), response.date);
@@ -419,7 +418,7 @@ final class FactoryClient {
     } on TypeError {
       throw const FactoryReadException();
     }
-    if (waiting.isEmpty) return status;
+    if (waiting.isEmpty) return status(const []);
     var names = const <int, String>{};
     try {
       names = {for (final team in await teams(origin)) team.id: team.name};
@@ -428,7 +427,7 @@ final class FactoryClient {
     } on FactoryReadException {
       // A team without a readable name shows its number.
     }
-    return status._withTeams([for (final id in waiting) names[id] ?? 'Team #$id']);
+    return status([for (final id in waiting) names[id] ?? 'Team #$id']);
   }
 
   Future<List<TeamRepository>> teamRepositories(Uri origin, int presetId) async =>

@@ -1,7 +1,5 @@
 part of 'factory_client.dart';
 
-// The admin host report (#3454), in the words of the web Host page (#3455).
-
 /// A value this old says nothing about the host now (host_reader.STALE_SECONDS).
 const hostStaleAfter = Duration(seconds: 150);
 
@@ -31,6 +29,7 @@ final class HostStatus {
     this.problems = const [],
     this.away,
     this.notStarted = const [],
+    this.sampleAge = Duration.zero,
   });
 
   /// A controller older than 4.8 has no report.
@@ -46,7 +45,11 @@ final class HostStatus {
   /// Teams of the newest computer restart that still need a start.
   final List<String> notStarted;
 
-  static (HostStatus, List<int>) _decode(_Json data, DateTime? serverTime) {
+  /// The age of the memory sample when the report arrived. It counts on.
+  final Duration sampleAge;
+
+  /// The report, and the teams whose names [notStarted] takes.
+  static (HostStatus Function(List<String>), List<int>) _decode(_Json data, DateTime? serverTime) {
     final bounded = data['step_seconds'] != null;
     DateTime time(Object? value) => _parseInstant(value, allowNaiveUtc: true);
     List<_Json> rows(Object? value) =>
@@ -114,9 +117,11 @@ final class HostStatus {
     }
 
     final memory = readings.where((p) => p['kind'] == 'memory').toList();
-    final sample = memory.map(latest).nonNulls.firstOrNull ?? memory.lastOrNull;
+    // A bounded report marks the latest sample: a history point can have a later time.
+    final sample = memory.map(latest).nonNulls.firstOrNull ?? (bounded ? null : memory.lastOrNull);
+    final age = sample == null ? null : serverTime?.difference(time(sample['observed_at']));
     final memoryRead = sample != null && sample['values'] != null &&
-        (serverTime == null || serverTime.difference(time(sample['observed_at'])) < hostStaleAfter);
+        (age == null || age < hostStaleAfter);
     final leftOut = bounded ? _expect<_Json>(data['left_out']) : const <String, Object?>{};
     final problems = [
       if (_expect<bool>(holds['restoring']))
@@ -142,9 +147,11 @@ final class HostStatus {
           _positiveId(row['preset_id']),
     ];
     return (
-      HostStatus._(
+      (notStarted) => HostStatus._(
+        notStarted: notStarted,
         bounded: bounded,
         problems: problems,
+        sampleAge: memoryRead ? age ?? Duration.zero : Duration.zero,
         away: gap == null
             ? null
             : (
@@ -156,8 +163,4 @@ final class HostStatus {
       waiting,
     );
   }
-
-  HostStatus _withTeams(List<String> names) => HostStatus._(
-    bounded: bounded, problems: problems, away: away, notStarted: names,
-  );
 }

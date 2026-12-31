@@ -288,7 +288,8 @@ class _HostSection extends StatelessWidget {
     builder: (context, now) {
       final host = controller.host;
       final read = controller.hostRead;
-      final old = read != null && now.difference(read) >= hostStaleAfter;
+      final old = read != null &&
+          now.difference(read) + (host?.sampleAge ?? Duration.zero) >= hostStaleAfter;
       final current = !controller.hostFailed && !old;
       final lines = [
         if (controller.hostFailed) 'The host state could not be read.',
