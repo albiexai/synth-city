@@ -233,6 +233,14 @@ A controller older than 4.5 has no Overview route. The screen then says `Overvie
 - `Ctrl-]` detaches from a live terminal and returns to the agent list.
 - Settings labeled **At launch** describe that pane's launch options; **Slot config** shows the current team slot configuration. Neither confirms in-session changes, and unreported subscription plans are not inferred.
 
+### Supervisor terminal (`S`, then `w` or `t`)
+
+- **Size.** The terminal keeps the size of the Supervisor's pane, not the size of your window. It never changes the pane.
+- **Small window.** You see the part of the pane around the cursor. Make the window larger to see more. Rows never wrap.
+- **Limits.** Your terminal keeps no scrollback of this view. Mouse reports, the window title, clipboard writes and extended keyboard modes of the pane do not reach your terminal.
+- **Older controllers.** A controller that does not tell the size, such as v4.6, works as before: the output goes to your window as it is.
+- `Ctrl-]` returns to the Supervisor screen.
+
 ## Security and credentials
 
 - **Sign-in session:** A v4.7 controller requires sign-in. Authenticated controller HTTP requests carry your session in `X-Synth-City-User-Session`, and the Director key is ignored. Public reads before sign-in, such as `GET /api/v1/auth/status`, carry no credential. See [Sign in](#sign-in).
@@ -240,4 +248,4 @@ A controller older than 4.5 has no Overview route. The screen then says `Overvie
 - **HTTPS or loopback guard:** `synth` refuses to send `SYNTH_CITY_OPERATOR_TOKEN` over plain HTTP to any non-loopback host (`operator credentials require HTTPS or a loopback controller`). Use HTTPS or an SSH loopback tunnel (`ssh -L 8000:127.0.0.1:8000 ...` with `--server-name`).
 - **Legacy agent terminals:** For interactive attachment to an agent terminal (`m`, then `w`), the credential (your session, or `SYNTH_CITY_OPERATOR_TOKEN` with a v4.6 controller that has sign-in off) is sent only to `GET /api/v1/agent-bridge/token`; the WebSocket uses the single-use `Sec-WebSocket-Protocol: deck-terminal.{token}` grant. Watching and typing into an owned Supervisor (`S`) use the dedicated Supervisor terminal instead.
 - **GitHub issue credentials:** Reading private GitHub issues and pull request files (`i`, `D`) calls `api.github.com` directly using your local `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token --hostname github.com`. Those credentials are never sent to the Synth City controller, and the controller's Director key is never sent to GitHub.
-- **Transport hardening:** `synth` does not follow HTTP redirects, caps Factory controller responses at 8 MiB (GitHub API responses at 1 MiB), and neutralizes untrusted terminal control and bidi sequences before rendering TUI views, GitHub issues, and pane previews (live attached terminals stream raw PTY output and reset terminal modes on detach).
+- **Transport hardening:** `synth` does not follow HTTP redirects, caps Factory controller responses at 8 MiB (GitHub API responses at 1 MiB), and neutralizes untrusted terminal control and bidi sequences before rendering TUI views, GitHub issues, and pane previews (live agent terminals, and a Supervisor terminal with no pane size, stream raw PTY output; all reset terminal modes on detach).

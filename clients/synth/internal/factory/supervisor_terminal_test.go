@@ -134,6 +134,50 @@ func TestSupervisorTerminalControlFramesStayOffTheScreen(t *testing.T) {
 	}
 }
 
+// The size of the pane comes before its picture. A v4.6 factory sends none, and a size that
+// makes no sense changes nothing.
+func TestSupervisorTerminalPaneSize(t *testing.T) {
+	steps := []struct {
+		frame      string // empty: no size frame
+		cols, rows int
+	}{
+		{``, 0, 0},
+		{`{"type":"size","cols":0,"rows":24}`, 0, 0},
+		{`{"type":"size","cols":80,"rows":24}`, 80, 24},
+		{`{"type":"size","cols":100}`, 80, 24},
+		{`{"type":"size","cols":"100","rows":30}`, 80, 24},
+		{`{"type":"size","cols":100.5,"rows":30}`, 80, 24},
+		{`{"type":"size","cols":100,"rows":-1}`, 80, 24},
+		{`{"type":"size","cols":501,"rows":30}`, 80, 24},
+		{`{"type":"size","cols":100,"rows":501}`, 80, 24},
+		{`{"type":"size","cols":100,"rows":30}`, 100, 30},
+		{`{"type":"size","cols":500,"rows":500}`, 500, 500},
+	}
+	c := supervisorTerminal(t, "watch", func(ws *websocket.Conn) {
+		for _, step := range steps {
+			if step.frame != "" {
+				websocket.Message.Send(ws, step.frame)
+			}
+			websocket.Message.Send(ws, []byte("screen"))
+		}
+		receive(ws, time.Second)
+	})
+	s, err := c.OpenSupervisorTerminal(t.Context(), 7, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	sized := s.(interface{ PaneSize() (int, int) })
+	for _, step := range steps {
+		if out, err := s.ReadOutput(); err != nil || string(out) != "screen" {
+			t.Fatalf("output after %q: %q, %v", step.frame, out, err)
+		}
+		if cols, rows := sized.PaneSize(); cols != step.cols || rows != step.rows {
+			t.Errorf("after %q the pane is %dx%d, want %dx%d", step.frame, cols, rows, step.cols, step.rows)
+		}
+	}
+}
+
 func TestSupervisorTerminalEndings(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
