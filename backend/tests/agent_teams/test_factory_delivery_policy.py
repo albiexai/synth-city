@@ -191,6 +191,7 @@ async def native_fixture(db, monkeypatch, tmp_path):
     now = datetime.utcnow()
     scope, item = await scope_and_item(db, dispatch_nonce="active", active_scope_revision=2,
                                        dispatch_status="dispatched", retry_count=3,
+                                       first_brief_at=now - timedelta(days=1),
                                        pr_number=5,
                                        continuation_activated_at=now - timedelta(minutes=2))
     slot = AgentTeamSlot(preset_id=scope.preset_id, position=0, display_name="Owner",
