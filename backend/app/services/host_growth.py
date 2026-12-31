@@ -82,9 +82,12 @@ class GrowthHistory:
             samples = {}
             seen = set()
             for _, device, values in round_rows:
-                if device in seen:  # an equal-time duplicate is a known break for this device
-                    self._samples.pop(device, None)
-                    self._critical_since.pop(device, None)
+                if device in seen:
+                    # Multiple rounds at one timestamp: earlier disks may be absent from the last round.
+                    # Keep only the distinguishable suffix, as fresh samples without earlier proof.
+                    self.clear()
+                    samples.clear()
+                    seen.clear()
                 seen.add(device)
                 if isinstance(values, dict):
                     samples[device] = Sample(at, values.get("free_bytes"), values.get("total_bytes"))

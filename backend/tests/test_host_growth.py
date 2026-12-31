@@ -230,36 +230,51 @@ async def test_growth_uses_configured_critical_limit_and_hold_switch(watch, monk
     assert watch.holds().held == {GROWTH}
 
 
-async def test_growth_repeated_timestamp_breaks_live_and_restored_proof(clock, monkeypatch, monitoring_db):
+@pytest.mark.parametrize(("kept", "omitted"), [("8:1", "8:2"), ("8:2", "8:1")])
+async def test_growth_repeated_timestamp_breaks_live_and_restored_proof(clock, monkeypatch, monitoring_db, kept, omitted):
     _, sessions, factory_id = monitoring_db
+    kept_key, omitted_key = (kept, "growth"), (omitted, "growth")
+
+    def both(free):
+        return disk(kept, free=free * GIB), disk(omitted, "/tmp", free=free * GIB)
+
     async with sessions.begin() as db:
         for minute in range(60):
             at = NOW - timedelta(minutes=60 - minute)
-            for row in (disk(free=200 * GIB), disk("8:2", "/tmp", free=200 * GIB)):
+            for row in both(200):
                 db.add(HostReading(factory_id=factory_id, **host_levels.HostLevels._reading(row, at)))
     live = recorded_levels(sessions, [])
     await live.restore(NOW - timedelta(minutes=1))
-    live.observe((disk(free=200 * GIB), disk("8:2", "/tmp", free=200 * GIB)))
+    live.observe(both(200))
+    assert all(len(live._growth._samples[device]) == 61 for device in (kept, omitted))
     await live.store()
     clock.seconds += 60
     monkeypatch.setattr(host_levels, "_now", lambda: NOW + timedelta(seconds=clock.seconds - 60))
-    live.observe((disk(free=200 * GIB),))  # equal wall timestamp to the last live round
+    live.observe((disk(kept, free=200 * GIB),))  # equal wall time but the other disk is absent
     await live.store()
     resumed = recorded_levels(sessions, [])
     await resumed.restore(NOW)
-    assert len(live._growth._samples["8:1"]) == len(resumed._growth._samples["8:1"]) == 1
-    assert len(resumed._growth._samples["8:2"]) == 61  # distinct disks in the valid round survive
     for _ in range(59):
         clock.seconds += 60
         for watcher in (live, resumed):
-            watcher.observe((disk(free=30 * GIB),))
-            assert growth(watcher) is None and not watcher.holds().held
-    for minute in range(11):
+            watcher.observe(both(30))
+            assert all(growth(watcher, device) is None for device in (kept, omitted))
+            assert not watcher.holds().held
+    clock.seconds += 60
+    for watcher in (live, resumed):
+        watcher.observe(both(10))
+        assert growth(watcher, kept) == "warning" and growth(watcher, omitted) is None
+        assert not watcher.holds().held
+    for minute in range(1, 11):
         clock.seconds += 60
         for watcher in (live, resumed):
-            watcher.observe((disk(free=10 * GIB),))
-            assert growth(watcher) == ("critical" if minute == 10 else "warning")
-            assert watcher.holds().held == ({GROWTH} if minute == 10 else set())
+            watcher.observe(both(10))
+            assert growth(watcher, omitted) == "warning"
+            assert watcher.holds().held == ({kept_key} if minute == 10 else set())
+    clock.seconds += 60
+    for watcher in (live, resumed):
+        watcher.observe(both(10))
+        assert watcher.holds().held == {kept_key, omitted_key}
 
 
 async def test_growth_first_hour_uses_elapsed_time_after_wall_advance(watch, clock, monkeypatch):
