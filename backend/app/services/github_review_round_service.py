@@ -360,7 +360,8 @@ async def _security_acceptance(db, scope, item, reviews, head):
     raise GithubApprovalError("review_round_security_finding_unresolved")
 
 
-async def _split(db, item, scope, request, *, actor, token, lease, operation_id, fingerprint, before_commit):
+async def _split(db, item, scope, request, *, actor, token, lease, operation_id, fingerprint, before_commit,
+                 replayed):
     """Record the parts and end the item with the existing end action, in that action's transaction."""
     from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
 
@@ -368,7 +369,13 @@ async def _split(db, item, scope, request, *, actor, token, lease, operation_id,
     await _require_open_issues(scope, item, parts, token)
     # The end action inspects the lease from here on and compares it under its lock.
     if await _lease_identity(db, item) != lease:
-        raise ValueError("review_round_context_changed")
+        # The same split can have ended the item and released the lease during the reads.
+        if not await replayed():
+            raise ValueError("review_round_context_changed")
+        await _assert_not_paused(db, item.id)
+        if before_commit is not None:
+            await before_commit()
+        return {"status": "already_decided", "outcome": request.outcome}
     listed = ", ".join(f"#{number}" for number in parts)
 
     async def record(now, stop_head):
@@ -425,7 +432,8 @@ async def decide(db, item, scope, request, *, actor, before_commit=None):
     await _read_decision_head(scope, item, request.expected_head_sha, token)
     if request.outcome == "split":
         return await _split(db, item, scope, request, actor=actor, token=token, lease=lease,
-                            operation_id=operation_id, fingerprint=fingerprint, before_commit=before_commit)
+                            operation_id=operation_id, fingerprint=fingerprint, before_commit=before_commit,
+                            replayed=replayed)
     if request.outcome == "accept_with_follow_up":
         await _require_open_issues(scope, item, [request.follow_up_issue], token)
     if before_commit is not None:

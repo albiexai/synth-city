@@ -45,6 +45,7 @@ export const navTable: NavEntry[] = [
   { label: 'Installation', href: '/installation', icon: ShieldCheck, visible: (viewer) => viewer.role !== 'member' },
   { label: 'Users', href: '/users', icon: Users, visible: (viewer) => viewer.role === 'admin' },
   { label: 'Add repository', href: '/repositories/new', icon: FolderGit2, switcherOnly: true },
+  { label: 'Host limits', href: '/host/settings', icon: Settings, switcherOnly: true, visible: (viewer) => viewer.role === 'admin' },
 ]
 
 /** The fixed links of a dynamic section. They show after its loaded children, and alone while loading or on an error. */
