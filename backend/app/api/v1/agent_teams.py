@@ -345,6 +345,7 @@ from app.services.github_app_auth_service import (
 )
 from app.services.github_workspace_readiness import WorkspaceReadinessLimitExceeded, read_workspace_readiness
 from app.services.operations_health_service import operations_health_service
+from app.services.other_factory_label_service import has_other_ready_label
 from app.services.github_workspace_service import (
     _RELEASABLE_STATUSES,
     GithubWorkspaceCredentialRevokeError,
@@ -640,6 +641,7 @@ def _scope_response(
         review_causes=effective_review_causes(scope),
         design_review=GithubDesignReviewSettings.model_validate(scope.design_review or {}),
         size_exclusion_globs=scope.size_exclusion_globs or [],
+        other_ready_labels=scope.other_ready_labels or [],
         delivery_policy_revision=scope.delivery_policy_revision,
         github_auth_mode=scope.github_auth_mode,
         github_auth_configured=_scope_auth_configured(scope),
@@ -869,6 +871,7 @@ _SCOPE_CONFIGURATION_FIELDS = (
     "merge_check_wait_minutes", "effort_extension_cap_minutes", "effort_extension_cap_percent",
     "preset_id", "repo_owner", "repo_name", "repo_path", "dispatch_label", "design_label", "design_review",
     "merge_policy", "review_hold_label", "test_suites", "review_causes", "size_exclusion_globs", "max_approval_rounds",
+    "other_ready_labels",
     "max_concurrent_dispatched", "max_verification_retries",
     "max_auto_merges_per_day", "max_item_effort_minutes", "max_plan_estimate_minutes", "initial_paths_required", "base_ref",
     "builds_out_of_tree", "build_dir_template",
@@ -980,6 +983,10 @@ def _apply_scope_create(
         scope.design_review = request.design_review.model_dump(mode="json") if request.design_review else None
     if "size_exclusion_globs" in request.model_fields_set:
         scope.size_exclusion_globs = request.size_exclusion_globs
+    if "other_ready_labels" in request.model_fields_set:
+        scope.other_ready_labels = request.other_ready_labels
+    if has_other_ready_label(scope, [scope.dispatch_label or ""]):  # also when only the own label changes
+        raise HTTPException(status_code=422, detail="own_ready_label_is_not_of_another_factory")
     if "review_hold_label" in request.model_fields_set:
         scope.review_hold_label = (
             _clean_label(request.review_hold_label, "Review hold label")

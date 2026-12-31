@@ -47,6 +47,7 @@ from app.services.github_work_item_disposition_service import disposition_condit
 from app.services.github_work_item_projection import _load_work_item_authority, _work_item_response, work_item_path_comparison
 from app.services.github_workspace_readiness import work_item_workspace_wait_reason
 from app.services.initial_path_wait import InitialPathReason, initial_path_reason
+from app.services.other_factory_label_service import OTHER_FACTORY_LABEL, OTHER_FACTORY_NOTE
 from app.services.providers import get_providers
 from app.services.work_dependencies import WorkDependencies, load_dependencies
 from app.services.work_item_states import ATTENTION_STATUSES, DONE_STATUSES, FINISHED_STATUSES
@@ -483,6 +484,8 @@ def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=Non
     elif status == "pending":
         if dependencies is not None and dependencies.state == "held":
             return wire.WaitingActor(actor="unknown", reason_code="dependency_hold", summary=dependencies.text)
+        if item.pending_reason == OTHER_FACTORY_LABEL:
+            return wire.WaitingActor(actor="human", reason_code=OTHER_FACTORY_LABEL, summary=OTHER_FACTORY_NOTE)
         if workspace_wait_counts is not None and legacy.workspace_wait_reason == "no_free_workspace":
             disabled, leased = workspace_wait_counts
             return wire.WaitingActor(

@@ -45,7 +45,12 @@ STAGES = ["monitor_dispatched", "monitor_continuation", "verification", "monitor
 @pytest_asyncio.fixture
 async def team(store, gated_github, monkeypatch):  # noqa: F811
     """A team with a Leader, one builder and one workspace, and rounds of the scheduler for it."""
-    github, stages = gated_github, []
+    yield await make_team(store, gated_github, monkeypatch)
+    await gated_github.client._http.aclose()
+
+
+async def make_team(store, github, monkeypatch):  # noqa: F811
+    stages = []
     monkeypatch.setattr(github_workspace_service, "revoke_push_token", AsyncMock(return_value=True))
     for name in ("monitor_dispatched", "monitor_continuation", "monitor_recovery", "remind_held_leases"):
         monkeypatch.setattr(
@@ -121,9 +126,8 @@ async def team(store, gated_github, monkeypatch):  # noqa: F811
                  "campaign_design_review_service.reconcile_scope"):
         monkeypatch.setattr(f"app.services.{path}", AsyncMock())
     github.changes = {number: {"labels": [{"name": READY}, {"name": AREA}]} for number in range(1, 200)}
-    yield SimpleNamespace(add=add, change=change, reserve=reserve, seen=seen, poll=poll, dispatch=dispatch, ids=ids,
-                          store=store, github=github, blocker=github.blocker, stages=stages)
-    await github.client._http.aclose()
+    return SimpleNamespace(add=add, change=change, reserve=reserve, seen=seen, poll=poll, dispatch=dispatch, ids=ids,
+                           store=store, github=github, blocker=github.blocker, stages=stages)
 
 
 def reason(row):
@@ -303,7 +307,8 @@ async def test_started_item_whose_issue_was_not_read_is_left_alone(team, when):
 
 @pytest.mark.parametrize("values", [
     {"repo_name": "Other"}, {"dispatch_label": "other"}, {"base_ref": "origin/other"},
-], ids=["repository", "label", "base"])
+    {"other_ready_labels": ["other-ready"]},
+], ids=["repository", "label", "base", "other-labels"])
 @pytest.mark.parametrize("during", ["/graphql", "/git/ref/"], ids=["before-admission", "evaluation"])
 async def test_changed_scope_starts_nothing_in_this_round(team, during, values):
     await team.add(1)
@@ -315,7 +320,7 @@ async def test_changed_scope_starts_nothing_in_this_round(team, during, values):
     assert set(states(rows).values()) == {"pending"} and "verification" in team.stages  # and nothing is escalated
     if during == "/graphql":
         assert {row.dependency_checked_at for row in rows.values()} == {None}
-        assert (2 in rows) == ("base_ref" in values)
+        assert (2 in rows) == values.keys().isdisjoint({"repo_name", "dispatch_label"})
 
 
 @pytest.mark.parametrize("why", ["dispatch_paused", "leader_unavailable"])

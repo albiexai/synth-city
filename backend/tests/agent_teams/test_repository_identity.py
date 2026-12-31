@@ -3,6 +3,7 @@
 Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated, disposable database to run the same tests on PostgreSQL.
 """
 import os
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -28,9 +29,17 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
 @pytest_asyncio.fixture
 async def store(tmp_path, monkeypatch):
+    async with open_store(tmp_path / "names.db") as maker:
+        monkeypatch.setattr(operations_health_service, "_session", maker)
+        yield maker
+
+
+@asynccontextmanager
+async def open_store(file):
+    """One database of one controller."""
     url, schema = os.environ.get("SYNTH_CITY_TEST_POSTGRES_URL", ""), f"names_{uuid4().hex}"
     options = {"connect_args": {"server_settings": {"search_path": schema}}} if url else {}
-    engine = create_async_engine(url or f"sqlite+aiosqlite:///{tmp_path}/names.db", **options)
+    engine = create_async_engine(url or f"sqlite+aiosqlite:///{file}", **options)
     if not url:
         event.listen(engine.sync_engine, "connect", lambda connection, _: configure_sqlite_connection(connection))
     try:
@@ -38,9 +47,7 @@ async def store(tmp_path, monkeypatch):
             if url:
                 await conn.execute(text(f"CREATE SCHEMA {schema}"))
             await conn.run_sync(Base.metadata.create_all)
-        maker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
-        monkeypatch.setattr(operations_health_service, "_session", maker)
-        yield maker
+        yield async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
     finally:
         if url:
             async with engine.begin() as conn:

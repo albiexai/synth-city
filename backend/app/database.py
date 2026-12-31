@@ -1303,6 +1303,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN design_review JSON"))
     if scope_columns and "size_exclusion_globs" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN size_exclusion_globs JSON DEFAULT '[]'"))
+    if scope_columns and "other_ready_labels" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN other_ready_labels JSON DEFAULT '[]'"))
     if scope_columns and "delivery_policy_revision" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN delivery_policy_revision INTEGER DEFAULT 1 NOT NULL"))
     if scope_columns and "max_concurrent_dispatched" not in scope_columns:
@@ -1836,6 +1838,9 @@ async def init_db() -> None:
                 ))
                 await conn.execute(text(
                     "ALTER TABLE conversation_messages ADD COLUMN IF NOT EXISTS thread_id VARCHAR"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE team_github_scopes ADD COLUMN IF NOT EXISTS other_ready_labels JSON DEFAULT '[]'"
                 ))
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS recovery_escalated_at TIMESTAMP"

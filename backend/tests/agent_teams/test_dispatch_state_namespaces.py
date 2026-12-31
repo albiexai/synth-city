@@ -41,6 +41,7 @@ PENDING_REASONS = frozenset(
         "no_eligible_owner",
         "difficulty_above_tier",
         "issue_unreadable",
+        "other_factory_label",
         "workspace_not_released",
     }
 )
