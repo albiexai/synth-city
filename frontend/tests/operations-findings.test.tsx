@@ -42,6 +42,15 @@ describe('Operations findings', () => { // invariant
     expect(within(card).getByText(/seen 1 time ·/)).toBeInTheDocument()
   })
 
+  it('names the levels of the host in words', async () => {
+    await open({
+      health: 'degraded', reasons: ['host_critical', 'host_warning'], open_findings: 2,
+      findings: [finding({ kind: 'host_critical' }), finding({ id: 2, kind: 'host_warning' })],
+    })
+    expect(screen.getByText('The computer of the factory has a critical problem')).toBeInTheDocument()
+    expect(screen.getByText('The computer of the factory has a problem')).toBeInTheDocument()
+  })
+
   it('shows nothing while no finding is open, and when the findings cannot be read', async () => {
     await open({ health: 'ok', reasons: [], open_findings: 0, findings: [finding({ status: 'resolved' })] })
     expect(screen.queryByRole('region', { name: /Needs a look: operations/ })).not.toBeInTheDocument()
