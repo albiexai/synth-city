@@ -2,7 +2,8 @@
 
 Detectors open a finding when a condition lasts long enough, keep it while it lasts, and resolve it when it
 clears. Each open finding appears through the API and in ``/health`` (as ``health: degraded`` with reason codes).
-A finding with a team is also sent once to its Supervisor. The finding and its notice share one transaction.
+A finding with a team is also sent once to its Supervisor. A level of the host is sent once to the Supervisor of each
+team. The finding and its notices share one transaction.
 
 Detection never breaks the work it watches: every public method catches its own failure, logs it and returns.
 Keep prompts, tokens and raw errors out of findings. Workspace findings include the path and the redacted first
@@ -11,6 +12,7 @@ diagnostic line. Never include file contents.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from collections import Counter, deque
 from collections.abc import Collection, Mapping, Set
@@ -33,6 +35,7 @@ from app.models.database import (
     GithubRequiredCheckWatch,
     GithubWorkItem,
     GithubWorkspace,
+    HostLevel,
     MailMessage,
     MailTeamMember,
     OperationsFinding,
@@ -41,6 +44,7 @@ from app.models.database import (
 )
 from app.services.agent_status_service import agent_status_service
 from app.services.github_rate_limit_service import github_rate_limit_service
+from app.services.host_monitoring_storage import _utc_for_storage
 
 if TYPE_CHECKING:
     from app.services.dependency_rules import BaseTarget
@@ -59,6 +63,8 @@ ASSIGNED_MEMBER_CANNOT_WAKE = "assigned_member_cannot_wake"
 DEPENDENCY_BASE_MISMATCH = "dependency_base_mismatch"
 DEPENDENCY_LINKS_UNREADABLE = "dependency_links_unreadable"
 DISPATCH_ROUND_OVERDUE = "dispatch_round_overdue"
+HOST_CRITICAL = "host_critical"
+HOST_WARNING = "host_warning"
 INSTALLATION_CHECK_FAILED = "installation_check_failed"
 INSTALLATION_CHECKS_UNKNOWN = "installation_checks_unknown"
 READY_LIST_UNREADABLE = "ready_list_unreadable"
@@ -68,7 +74,7 @@ SUPERVISOR_NOTICE_UNCOVERED = "supervisor_notice_uncovered"
 TWO_SUPERVISORS = "two_supervisors"
 WORKSPACE_PROVISION_FAILED = "workspace_provision_failed"
 KINDS = (ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, CAMPAIGN_FINISH_POLL_FAILED, DEPENDENCY_BASE_MISMATCH,
-         DEPENDENCY_LINKS_UNREADABLE, DISPATCH_ROUND_OVERDUE, INSTALLATION_CHECK_FAILED, ITEM_SKIPPED,
+         DEPENDENCY_LINKS_UNREADABLE, DISPATCH_ROUND_OVERDUE, HOST_CRITICAL, HOST_WARNING, INSTALLATION_CHECK_FAILED, ITEM_SKIPPED,
          PLAN_UNACKNOWLEDGED, POLL_ROLLED_BACK, READY_LIST_UNREADABLE, RECOVERY_MERGE_PARENT_MISMATCH, REPOSITORY_RENAMED, SUPERVISOR_NOTICE_UNCOVERED,
          TEAM_SUMMARY_OVERLOAD, TWO_SUPERVISORS, VERIFYING_AFTER_MERGE, WORKSPACE_PROVISION_FAILED)
 
@@ -84,6 +90,8 @@ BASE_RETRY_SECONDS = 600            # from then on, the time between two tries
 PLAN_ACK_MINUTES = 10               # an approved plan with no acknowledgement after this long is a stall (#2776)
 SWEEP_LIMIT = 8                     # PR reads per poll for the merged check
 NOTICE_SUBJECT = "Operations finding"
+_HOST_ENDED = "The level has ended."
+_HOST_KINDS = {"warning": HOST_WARNING, "critical": HOST_CRITICAL}  # by HostLevel.level
 _NAME_TAKEN = "another repository has also had that name"
 _SUMMARY_WINDOW = 300
 _SUMMARY_FAILURE_THRESHOLD = 10
@@ -245,6 +253,7 @@ class OperationsHealthService:
         self._summary_clock = monotonic
         self._summary_sweep_after = 0.0
         self._summary_sweep = asyncio.Lock()
+        self._host_unsent: dict[str, tuple[str, str, str]] = {}  # subject -> kind, level and time of a start to store
         self._sweep_cursor: dict[int, int] = {}           # scope id -> last work item id the merged sweep read
         # Every write uses a session of its own, never the caller's: detection cannot discard the poll's pending
         # writes, and it cannot hold SQLite's single write lock against them. Tests replace this factory.
@@ -361,7 +370,13 @@ class OperationsHealthService:
     async def _add_operator_notice(
         self, db: AsyncSession, finding: OperationsFinding, scope_id: int | None, now: datetime,
     ) -> None:
-        """Add (never commit) the Supervisor's notice: a system row, no member receipts, one per finding."""
+        """Add (never commit) the Supervisor's notice: a system row, no member receipts, one per finding.
+
+        A level of the host has one for each team.
+        """
+        if finding.kind in _HOST_KINDS.values():
+            await self._add_host_notices(db, finding, now)
+            return
         preset_id = await self._preset_id(db, finding, scope_id)
         if preset_id is None:
             return
@@ -371,24 +386,41 @@ class OperationsHealthService:
         if preset.supervisor_actor_id is None:
             await record_uncovered_notice(db, preset.id, "operations_finding")
             return
-        db.add(MailMessage(
+        db.add(self._notice(finding, preset.id, preset.supervisor_actor_id, f"operations-finding:{finding.id}"))
+        finding.notified_at = now
+
+    async def _add_host_notices(self, db: AsyncSession, finding: OperationsFinding, now: datetime) -> None:
+        """One for each team with a Supervisor. A team without one has the finding on the Overview."""
+        teams = {f"host-level:{finding.subject}:team:{preset_id}": (preset_id, actor_id)
+                 for preset_id, actor_id in await db.execute(
+                     select(AgentTeamPreset.id, AgentTeamPreset.supervisor_actor_id)
+                     .where(AgentTeamPreset.supervisor_actor_id.is_not(None)).order_by(AgentTeamPreset.id))}
+        # A finding that opens again for the same start of a level is not told again.
+        sent = set(await db.scalars(select(MailMessage.delivery_key).where(MailMessage.delivery_key.in_(teams))))
+        for key, (preset_id, actor_id) in teams.items():
+            if key not in sent:
+                db.add(self._notice(finding, preset_id, actor_id, key))
+                finding.notified_at = now
+
+    def _notice(self, finding: OperationsFinding, preset_id: int, actor_id: int, delivery_key: str) -> MailMessage:
+        lasts = "" if finding.detail.endswith(_HOST_ENDED) else (
+            "The finding stays open and shows in /health until the condition clears. ")
+        return MailMessage(
             kind="message",
             sender_type="system",
             audience_type="team_preset",
-            audience_id=str(preset.id),
+            audience_id=str(preset_id),
             subject=NOTICE_SUBJECT,
             body_markdown=(
-                f"{finding.detail} Reason code: {finding.kind}. The finding stays open and shows in /health "
-                "until the condition clears. This notice grants no authority."
+                f"{finding.detail} Reason code: {finding.kind}. {lasts}This notice grants no authority."
             ),
             payload={
                 "notice": "operations_finding", "finding_id": finding.id, "kind": finding.kind,
                 "subject": finding.subject, "detail": finding.detail,
-                "supervisor_actor_id": preset.supervisor_actor_id,
+                "supervisor_actor_id": actor_id,
             },
-            delivery_key=f"operations-finding:{finding.id}",
-        ))
-        finding.notified_at = now
+            delivery_key=delivery_key,
+        )
 
     @staticmethod
     async def _preset_id(db: AsyncSession, finding: OperationsFinding, scope_id: int | None) -> int | None:
@@ -859,6 +891,35 @@ class OperationsHealthService:
                     await self._open(db, kind=kind, subject=subject, detail=failure)
         except Exception:  # noqa: BLE001  (diagnostics must leave the poller running)
             self._failed("campaign finish poll finding")
+
+    async def record_host_levels(self, levels: Collection[HostLevel]) -> None:
+        """Keep one finding for each level of the host, and tell the Supervisor of each team once when it starts.
+
+        ``levels`` is the complete list of present levels: a level that is not in it has ended. A start that could
+        not be stored is kept in memory, also after its end, until a later call can store it.
+        """
+        present = set()
+        for level in levels:
+            if (kind := _HOST_KINDS.get(level.level)) is None:
+                continue
+            # Members can read the subject and the detail. So neither names the source, the condition or a value.
+            started = _utc_for_storage(level.started_at)
+            identity = (level.factory_id, level.source_key, level.reason, level.level, started.isoformat())
+            subject = f"host:{hashlib.sha256(repr(tuple(map(str, identity))).encode()).hexdigest()[:16]}"
+            present.add(subject)
+            self._host_unsent[subject] = (kind, level.level, f"{started:%Y-%m-%d %H:%M} UTC")
+        try:
+            async with self._session() as db:
+                for subject, (kind, name, started_at) in tuple(self._host_unsent.items()):
+                    detail = f"The computer of the factory has a problem at the level {name} since {started_at}. "
+                    detail += "An admin must look at it." if subject in present else _HOST_ENDED
+                    await self._open(db, kind=kind, subject=subject, detail=detail)
+                    self._host_unsent.pop(subject, None)
+                await self._resolve(db, [finding for kind in _HOST_KINDS.values()
+                                         for finding in await self._open_findings(db, kind)
+                                         if finding.subject not in present])
+        except Exception:
+            self._failed("levels of the host")
 
     def note_team_summary_failure(self, preset_id: int, endpoint: str, kind: str, phase: str | None = None) -> None:
         """Record one failed observation or busy refusal without doing database work on the summary path."""
