@@ -23,6 +23,10 @@ BATCH_SECONDS = 0.001
 INPUT_IDLE_SECONDS = 0.050
 
 _ASCII_TEXT = re.compile(rb"[ -~]+")
+_RAW_KEY = re.compile(rb"[\x00-\x1f\x7f]")
+_ESC_STRING_INTRODUCERS = frozenset(b"]PX^_")
+_ESC_INTRODUCERS = frozenset(b"[O") | _ESC_STRING_INTRODUCERS | frozenset(range(0x20, 0x30))
+_LEGACY_MOUSE_PREFIX = b"\x1b[M"
 _CSI_FINAL = re.compile(rb"[@-~]")
 _ESC_FINAL = re.compile(rb"[0-~]")
 _STRING_END = re.compile(rb"\x1b\\")
@@ -36,6 +40,7 @@ class InputDecoder:
     def __init__(self) -> None:
         self._pending = b""
         self._discard: re.Pattern[bytes] | None = None
+        self._rejected_mouse_submit = False
 
     @property
     def pending(self) -> bool:
@@ -45,6 +50,7 @@ class InputDecoder:
         lone_escape = self._discard is None and self._pending == b"\x1b"
         self._pending = b""
         self._discard = None
+        self._rejected_mouse_submit = False
         return [("key", "Escape")] if lone_escape else []
 
     def _carry_discard(self, data: bytes, terminator: re.Pattern[bytes]) -> None:
@@ -60,7 +66,7 @@ class InputDecoder:
 
         introducer = data[after_escape]
         body = after_escape + 1
-        if data.startswith(b"\x1b[M", start):
+        if data.startswith(_LEGACY_MOUSE_PREFIX, start):
             # The legacy mouse report has three opaque bytes after its introducer.
             if start + 6 <= len(data):
                 return start + 6
@@ -70,7 +76,7 @@ class InputDecoder:
             terminator = _CSI_FINAL
         elif introducer == ord("]"):
             terminator = _OSC_END
-        elif introducer in b"PX^_":
+        elif introducer in _ESC_STRING_INTRODUCERS:
             terminator = _STRING_END
         elif 0x20 <= introducer <= 0x2F:
             terminator = _ESC_FINAL
@@ -88,9 +94,33 @@ class InputDecoder:
         return None
 
     def feed(self, data: bytes) -> list[InputItem]:
+        if not data:
+            return []
+        independent_enter = data == b"\r"
+        if independent_enter and self._rejected_mouse_submit:
+            self.flush()
+            return [("key", "Enter")]
+        self._rejected_mouse_submit = False
+
+        pending_mouse = self._pending.startswith(_LEGACY_MOUSE_PREFIX)
+        if pending_mouse and data.endswith(b"\r"):
+            start = 1 if data.startswith(b"\x1b") else 0
+            literal = data[start:-1]
+            if literal and not _RAW_KEY.search(literal):
+                # The opaque report consumes part of this possible submission. Withhold
+                # the entire submission while still accounting for the remaining mouse bytes.
+                data = self._pending + data
+                self._pending = b""
+                self._escape_end(data, 0)
+                return []
+
+        separate_escape = self._pending == b"\x1b"
         data = self._pending + data
+        submit = data.endswith(b"\r") and not independent_enter
         self._pending = b""
         position = 0
+        items: list[InputItem] = []
+        ambiguous = False
         if self._discard is not None:
             match = self._discard.search(data)
             if not match:
@@ -98,8 +128,35 @@ class InputDecoder:
                 return []
             position = match.end()
             self._discard = None
-
-        items: list[InputItem] = []
+        else:
+            if separate_escape and independent_enter:
+                return [("key", "Escape"), ("key", "Enter")]
+            escaped = data.startswith(b"\x1b")
+            start = 1 if escaped else 0
+            end = -1 if submit else len(data)
+            literal = data[start:end]
+            if (escaped or submit) and literal and not _RAW_KEY.search(literal):
+                ambiguous = escaped and literal[0] in _ESC_INTRODUCERS
+                whole_or_split_text = submit or separate_escape or len(literal) > 1 or literal[0] >= 0x80
+                if not ambiguous and whole_or_split_text:
+                    try:
+                        text = literal.decode("utf-8")
+                    except UnicodeDecodeError as error:
+                        # A plain stream can still finish a character in its next read. A submit
+                        # frame cannot wait for the missing part after its Enter.
+                        if submit or error.reason != "unexpected end of data":
+                            return []
+                        items.append(("key", "Escape"))
+                        position = start
+                    else:
+                        if not text.isprintable():
+                            return []
+                        if escaped:
+                            items.append(("key", "Escape"))
+                        items.append(("text", text))
+                        if submit:
+                            items.append(("key", "Enter"))
+                        return items
         while position < len(data):
             byte = data[position]
             if byte == 0x1B:
@@ -132,6 +189,18 @@ class InputDecoder:
                     if character.isprintable():
                         items.append(("text", character))
                 position += length or 1
+        if ambiguous:
+            if submit:
+                if self._pending.startswith(_LEGACY_MOUSE_PREFIX):
+                    # A standalone Enter can end this rejected text frame. A report that
+                    # was already pending still treats carriage returns as opaque payload.
+                    self._rejected_mouse_submit = not pending_mouse
+                elif data[1] not in _ESC_STRING_INTRODUCERS:
+                    self._pending = b""
+                    self._discard = None
+            # A control introducer is also a possible start of typed text. Keep recognized
+            # keys, but never send a shortened text or its same-frame Enter.
+            return [item for item in items if item[0] == "key" and item[1] != "Enter"]
         return list(coalesce_text(items))
 
 
