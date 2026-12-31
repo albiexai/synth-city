@@ -151,6 +151,35 @@ func TestHostSaysWhatIsMissing(t *testing.T) {
 	}
 }
 
+// A clock that was set back gives older points later times. The sample that the controller marks as latest counts.
+func TestHostTakesTheMarkedLatestSampleAfterAClockWasSetBack(t *testing.T) {
+	disk := func(folder string) wire { return wire{"main": false, "folders": []any{[]any{"added", folder}}} }
+	row := func(source, kind, at string, values any) wire {
+		return wire{"source_key": source, "kind": kind, "observed_at": at, "values": values}
+	}
+	marked := func(r wire, values any) wire {
+		r["latest"] = wire{"observed_at": "2026-12-31T11:59:30", "values": values}
+		return r
+	}
+	earlier := []any{row("memory", "memory", "2026-12-31T13:00:00", wire{}), row("b", "disk", "2026-12-31T13:00:00", disk("/old"))}
+	latest := []any{marked(row("memory", "memory", "2026-12-31T11:30:00", wire{}), nil),
+		marked(row("b", "disk", "2026-12-31T11:30:00", disk("/old")), disk("/new"))}
+	for name, readings := range map[string][]any{
+		"the earlier point comes first": append(slices.Clone(earlier), latest...),
+		"the earlier point comes last":  append(slices.Clone(latest), earlier...),
+	} {
+		h := adminHost()
+		h.report["readings"] = readings
+		got, err := h.client(t, true).Host(t.Context())
+		if err != nil || !got.MemoryAt.IsZero() {
+			t.Errorf("%s: the memory cannot be read, got a sample of %v, %v", name, got.MemoryAt, err)
+		}
+		if len(got.Disks) != 3 || !slices.Equal(got.Disks[2].Folders, []string{"/new"}) {
+			t.Errorf("%s: disks %+v", name, got.Disks)
+		}
+	}
+}
+
 func TestHostRejectsAReportWithoutHolds(t *testing.T) {
 	h := adminHost()
 	delete(h.report, "current_holds")

@@ -166,10 +166,14 @@ func (r hostWire) host() (Host, []int64) {
 	// A hold can be on a disk without a current reading. Its newest stored sample names it.
 	stored := map[string]HostDisk{}
 	var memorySeen time.Time
+	// The controller marks the sample that it stored last. It counts also against a later time: a clock can be set back.
+	marked := map[string]bool{}
 	for _, row := range r.Readings {
 		sample := row.hostSample
 		if row.Latest != nil {
-			sample = *row.Latest
+			sample, marked[row.Source] = *row.Latest, true
+		} else if marked[row.Source] {
+			continue
 		}
 		var values *struct {
 			Main    bool        `json:"main"`
@@ -181,7 +185,7 @@ func (r hostWire) host() (Host, []int64) {
 		switch row.Kind {
 		case "memory":
 			// The newest sample counts, also when it has no values: the memory then cannot be read.
-			if at := controllerUTC(sample.At); !at.Before(memorySeen) {
+			if at := controllerUTC(sample.At); row.Latest != nil || !at.Before(memorySeen) {
 				memorySeen, h.MemoryAt = at, time.Time{}
 				if values != nil {
 					h.MemoryAt = at
@@ -199,10 +203,8 @@ func (r hostWire) host() (Host, []int64) {
 	for _, key := range slices.Sorted(maps.Keys(stored)) {
 		h.Disks = append(h.Disks, stored[key])
 	}
-	levels := map[[2]string]bool{}
 	for _, l := range r.Levels {
 		p := HostProblem{Source: l.Source, Reason: Plain(l.Reason), Critical: l.Level == "critical"}
-		levels[[2]string{l.Source, l.Reason}] = p.Critical
 		h.Levels = append(h.Levels, p)
 	}
 	for _, held := range r.Holds.Held {
