@@ -350,6 +350,21 @@ async def test_a_link_that_is_removed_during_the_storage_is_not_told(office, mon
     assert len(await office.told(2)) == 1
 
 
+async def test_a_message_that_arrives_between_two_groups_is_not_counted(office, monkeypatch):
+    monkeypatch.setattr(limits, "MISSED_GROUP", 1)
+    lost = [office.chats.write("D1", NOW + HOUR + number * MINUTE) for number in range(3)]
+
+    async def arrives():  # Slack's repeat, after the ids without a row were read
+        async with office.desk.sessions() as db:
+            await intake.receive(db, event(lost[1], NOW + HOUR + MINUTE), now=office.desk.now)
+
+    office.after_group(1, arrives)
+    async with office.connected():
+        await office.searches()
+
+    assert any(body.startswith("Synth City: 2 messages from you") for body in await office.told())
+
+
 async def test_a_message_from_before_the_link_is_not_named(office):
     chats = office.chats
     async with office.desk.sessions.begin() as db:  # the code that made the link, with Slack's time
