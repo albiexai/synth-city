@@ -71,6 +71,41 @@ test('@active Supervisor launch shows the selected team and harness model choice
   await expect(dialog.getByRole('alert')).toContainText('A team you chose has another Supervisor')
 })
 
+test('@active an external Supervisor is shown, and its team cannot be chosen for a launch', async ({ page }) => {
+  await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
+    user_id: 1, github_login: 'fixture-director', display_name: 'Fixture Director', role: 'member',
+    is_bootstrap: false, credential: 'session', directed_preset_ids: [5, 6],
+  } }))
+  await page.route('**/api/v1/agent-teams/presets', (route) => route.fulfill({ json: { presets: [
+    { id: 5, name: 'Release team' }, { id: 6, name: 'Docs team' },
+  ] } }))
+  await page.route('**/api/v1/agent-teams/presets/*/github-scopes', (route) => route.fulfill({ json: { scopes: [] } }))
+  await page.route('**/api/v1/supervisor-sessions/launch-options?*', (route) => route.fulfill({ json: {
+    default_model: null, default_effort: null, permission_modes: ['unattended'], team_models: [],
+  } }))
+  await page.route('**/api/v1/supervisor-sessions/teams', (route) => route.fulfill({ json: {
+    checked_at: '2026-12-16T08:10:00Z', teams: [{
+      preset_id: 5, team_name: 'Release team', supervisor_name: 'Night watch of the release campaign', is_default: false,
+      external: true, status: 'late', checked_at: '2026-12-16T08:00:00Z', next_check_at: '2026-12-16T08:05:00Z', taken: true,
+    }],
+  } }))
+
+  await page.goto('/supervisor')
+  await expect(page.getByRole('heading', { name: 'You have no managed Supervisor' })).toBeVisible()
+  const section = page.getByRole('region', { name: 'External and default Supervisors' })
+  await expect(section.getByText('check-in overdue by 5 min')).toBeVisible()
+  await expect(section.getByRole('link', { name: 'Release team' })).toHaveAttribute('href', '/teams/5')
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 844 })
+    const wider = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+    expect(wider, `sideways scroll at ${width}px`).toBeLessThanOrEqual(0)
+  }
+  await page.getByRole('button', { name: 'Launch' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Launch your Supervisor' })
+  await expect(dialog.getByRole('option', { name: 'Release team (taken: Night watch of the release campaign)' })).toHaveJSProperty('disabled', true)
+  await expect(dialog.getByRole('combobox', { name: /^Team/ })).toHaveValue('6')
+})
+
 test('@active a stopped Supervisor can launch with another compatible model', async ({ page }) => {
   const previous: SupervisorSession = {
     id: 21, actor_id: 3, owner_user_id: 1, preset_id: 5, scope_id: 16, provider: 'codex-cli', model: 'fixture-incompatible',

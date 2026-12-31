@@ -17,6 +17,14 @@ The [Supervisor report runner (not enabled)](https://github.com/albiexai/synth-c
 
 A Supervisor works within its recorded delegation. If an action is not delegated, ask the Director first.
 
+## Where you see a Supervisor
+
+The team page shows the state of the team's Supervisor in its header. A Director changes the assignment there.
+
+The Supervisor page shows your managed Supervisor, with its terminal and chat. It also lists, for every team, an external Supervisor and a default Supervisor: its name, the team, its last check-in and the same state as the team page. An external Supervisor runs outside the factory, so that page has no terminal, no chat, and no start or stop for it.
+
+The launch form on the Supervisor page shows a team that has another Supervisor as taken. You cannot choose it.
+
 ## The charter of a Supervisor that the factory starts
 
 The factory gives each Supervisor that it starts a charter: how it talks to its owner by chat, which actions need the owner's confirmation, and what its permission mode cannot do. The charter is an option of the launch command, so other processes on the factory's computer can read it. It holds no secret. An external Supervisor does not get it.

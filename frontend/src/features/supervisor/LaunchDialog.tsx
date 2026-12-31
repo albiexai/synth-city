@@ -26,8 +26,11 @@ function defaultModelLabel(options: SupervisorLaunchOptions | null, failed: bool
  * Launch your Supervisor: one team, one of its repositories, a harness and a model. `onSubmit` answers null when the
  * launch went through, or the fixed text of the refusal, which shows here.
  */
-export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose }: {
-  teams: { id: number; name: string }[]
+export function LaunchDialog({ teams, unread, initial, loading, busy, onSubmit, onClose }: {
+  /** `takenBy`: another Supervisor has the team, so the factory would refuse a launch for it. */
+  teams: { id: number; name: string; takenBy?: string }[]
+  /** Why it is not known now which teams are taken. While it is set, no team can be chosen. */
+  unread?: string | null
   initial?: Pick<SupervisorLaunchRequest, 'preset_id' | 'scope_id' | 'provider' | 'model' | 'permission_mode'>
   /** The teams read has not answered yet. */
   loading: boolean
@@ -36,9 +39,11 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
   onClose: () => void
 }) {
   const [chosenTeam, setChosenTeam] = useState<number | null>(initial?.preset_id ?? null)
-  // The teams can arrive after the dialog opens or change while it is open. The team in use is the chosen one while it
-  // is still listed, and the first listed one otherwise.
-  const presetId = teams.find((team) => team.id === chosenTeam)?.id ?? teams[0]?.id ?? null
+  // The first free team, and then its first repository, are the defaults. A choice is kept: no later read moves it to
+  // another team or repository. When it is not available any more, the person chooses again.
+  const free = teams.filter((team) => team.takenBy === undefined)
+  if (chosenTeam === null && !unread && free.length > 0) setChosenTeam(free[0].id)
+  const presetId = unread ? null : free.find((team) => team.id === chosenTeam)?.id ?? null
   const [scopeId, setScopeId] = useState<number | null>(initial?.scope_id ?? null)
   const [provider, setProvider] = useState<SupervisorProvider>(() => initial && PROVIDERS.includes(initial.provider) ? initial.provider : 'claude-code')
   const [selectedModel, setSelectedModel] = useState<{ endpoint: string | null; value: string; prefilled?: boolean } | null>(() =>
@@ -52,7 +57,8 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
   const [refusal, setRefusal] = useState<ErrorText | null>(null)
   const scopes = useObservation<TeamGithubScopeListResponse>(presetId === null ? null : `agent-teams/presets/${presetId}/github-scopes`, false)
   const repositories = scopes.data?.scopes.filter((scope) => scope.preset_id === presetId) ?? []
-  const chosenScope = repositories.find((scope) => scope.id === scopeId) ?? repositories[0]
+  if (scopeId === null && repositories.length > 0) setScopeId(repositories[0].id)
+  const chosenScope = repositories.find((scope) => scope.id === scopeId)
   const modelEndpoint = presetId === null ? null : buildEndpoint('supervisor-sessions/launch-options', { preset_id: presetId, provider })
   const launchOptions = useObservation<SupervisorLaunchOptions>(modelEndpoint, false)
   const options = launchOptions.error ? null : launchOptions.data
@@ -69,6 +75,13 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
   const retiredMode = modes.length > 0 && mode === undefined ? chosenMode : undefined
   const ready = presetId !== null && chosenScope !== undefined && unavailablePreviousModel === null && retiredMode === undefined
 
+  // Why there is no form: there is no team to launch for.
+  const noTeam = teams.length === 0
+    ? loading ? 'Reading your teams…' : 'You are not a Director of any team yet, so there is nothing to launch for.'
+    : unread ? unread : free.length === 0
+      ? `Each team that you direct has another Supervisor: ${teams.map((team) => `${team.name} (taken: ${team.takenBy})`).join(', ')}. A Director changes that on the team page.`
+      : null
+
   async function submit() {
     if (!ready) return
     setRefusal(null)
@@ -83,16 +96,17 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
           <DialogTitle>Launch your Supervisor</DialogTitle>
           <DialogDescription>It runs on this factory with the harness and model you choose.</DialogDescription>
         </DialogHeader>
-        {teams.length === 0 ? <p role="status" className="text-sm text-muted-foreground">{loading ? 'Reading your teams…' : 'You are not a Director of any team yet, so there is nothing to launch for.'}</p> : (
+        {noTeam ? <p role="status" className="text-sm text-muted-foreground">{noTeam}</p> : (
           <div className="space-y-3 text-sm font-medium">
             <label className="block">Team
               <select className={FIELD} value={presetId ?? ''} onChange={(event) => { setChosenTeam(Number(event.target.value)); setScopeId(null); setSelectedModel(null) }}>
-                {teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
+                {presetId === null && <option value="" disabled>Choose a team</option>}
+                {teams.map((team) => <option key={team.id} value={team.id} disabled={team.takenBy !== undefined}>{team.takenBy === undefined ? team.name : `${team.name} (taken: ${team.takenBy})`}</option>)}
               </select>
             </label>
             <label className="block">Repository
               <select className={FIELD} value={chosenScope?.id ?? ''} disabled={repositories.length === 0} onChange={(event) => setScopeId(Number(event.target.value))}>
-                {repositories.length === 0 && <option value="">{scopes.data ? 'This team has no repository' : 'Reading the repositories…'}</option>}
+                {!chosenScope && <option value="" disabled>{presetId === null ? 'Choose a team first' : repositories.length > 0 ? 'Choose a repository' : scopes.data ? 'This team has no repository' : 'Reading the repositories…'}</option>}
                 {repositories.map((scope) => <option key={scope.id} value={scope.id}>{`${scope.repo_owner}/${scope.repo_name}`}</option>)}
               </select>
             </label>
@@ -104,7 +118,7 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
             <div>
               <label className="block">Model
                 <select className={FIELD} value={unavailablePreviousModel ?? model} aria-describedby="supervisor-model-help" onChange={(event) => setSelectedModel({ endpoint: modelEndpoint, value: event.target.value })}>
-                  <option value="">{defaultModelLabel(options, Boolean(launchOptions.error))}</option>
+                  <option value="">{presetId === null ? 'Harness default' : defaultModelLabel(options, Boolean(launchOptions.error))}</option>
                   {unavailablePreviousModel && !listedSelection && (
                     <option value={unavailablePreviousModel} disabled>{`${unavailablePreviousModel} (previous model, ${options || launchOptions.error ? 'unavailable' : 'checking availability…'})`}</option>
                   )}
@@ -130,7 +144,7 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
                 </RadioGroup>
               ) : (
                 <p role="status" className="mt-1 text-xs font-normal text-muted-foreground">
-                  {!options && !launchOptions.error ? 'Reading the choices…' : 'The choices could not be read.'}
+                  {presetId === null ? 'Choose a team first.' : !options && !launchOptions.error ? 'Reading the choices…' : 'The choices could not be read.'}
                   {` A launch uses ${mode ? `“${modeLabel(mode)}”` : "the factory's default"}.`}
                 </p>
               )}
