@@ -32,6 +32,8 @@ const HOUR = 3600_000
 export const GIB = 1024 ** 3
 export const amount = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: value >= 10 ? 0 : 1 })
 export const clockTime = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+/** A folder without a known path is told by its role. */
+const folderText = ([role, path]: Folder) => path ?? role.replace(/_/g, ' ')
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 const when = (value: string) => parseServerTime(value).getTime()
 
@@ -40,10 +42,10 @@ export function readHostReport(signal: AbortSignal) {
 }
 
 function names(key: string, main: boolean, folders: Folder[]) {
-  if (key.startsWith('windows:')) return { name: 'Windows drive', phrase: 'the Windows drive' }
+  if (key.startsWith('windows:') || folders.some(([role]) => role === 'windows_drive')) return { name: 'Windows drive', phrase: 'the Windows drive' }
   if (main) return { name: 'Main disk', phrase: 'the main disk' }
   if (folders.length && folders.every(([role]) => role === 'system')) return { name: 'Temporary files', phrase: 'the disk for temporary files' }
-  const first = folders[0]?.[1] ?? folders[0]?.[0] ?? key
+  const first = folders.length ? folderText(folders[0]) : key
   return { name: first, phrase: `the disk of ${first}` }
 }
 
@@ -81,7 +83,7 @@ function diskViews(report: HostReport, old: boolean): Disk[] {
     const since = levels.find(level => report.current_holds.held.some(([source, reason]) => source === row.key && reason === level.reason))?.started_at
     const chip: Disk['chip'] = old ? { tone: 'unknown', text: 'Out of date' }
       : levels.some(level => level.level === 'critical') ? { tone: 'critical', text: 'Critical' }
-      : !row.values ? { tone: 'unknown', text: 'Cannot be read' }
+      : !row.values ? { tone: 'unknown', text: 'Unknown' }
       : levels.length ? { tone: 'warning', text: 'Warning' }
       : { tone: 'ok', text: 'OK' }
     const total = row.values?.total_bytes ?? 0
@@ -89,7 +91,7 @@ function diskViews(report: HostReport, old: boolean): Disk[] {
     const known = [...history].reverse().find(reading => reading.values)
     return {
       key: row.key, ...names(row.key, row.main, row.folders), space: row.values, chip, series,
-      folders: row.folders.map(([role, path]) => path ?? role).join(', '),
+      folders: row.folders.map(folderText).join(', '),
       trend: day ? `Used space: ${day.text} in ${day.hours} h` : '',
       day: day && day.hours >= 24 ? day.text : null,
       lastHour: change(series, total, HOUR)?.text ?? null,
