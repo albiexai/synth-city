@@ -139,6 +139,8 @@ async def end_stopped_item(
 
     async def verify_review_end():
         if request.outcome != "ended":
+            if item.escalation_reason == "review_rounds_exhausted":
+                raise ValueError("review_round_end_required")
             return
         from app.services.github_review_round_service import REVIEW_LIMIT, _read_decision_head, _state
 

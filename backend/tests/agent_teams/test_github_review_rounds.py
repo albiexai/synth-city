@@ -201,7 +201,8 @@ async def test_stale_second_decision_does_not_extend_the_round_budget(db, monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("withdrawn_only", [False, True])
-async def test_standalone_and_submitted_revision_verdict_share_one_round(db, monkeypatch, tmp_path, withdrawn_only):
+@pytest.mark.parametrize("legacy_disposition", ["deferred", "superseded", "scheduler"])
+async def test_standalone_and_submitted_revision_verdict_share_one_round(db, monkeypatch, tmp_path, withdrawn_only, legacy_disposition):
     from app.services.github_head_acceptance_service import record_head_review
     from tests.agent_teams.test_scope_amendments import _make_healthy_attempt, _make_submitted_attempt, record_changes
 
@@ -238,6 +239,25 @@ async def test_standalone_and_submitted_revision_verdict_share_one_round(db, mon
             reviewer_member_id=attempt.reviewer.id, verdict="changes_required", summary="Second distinct live head",
             evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-126",
         )
+    from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
+    from app.services.github_watcher_service import defer_milestone_exit
+
+    with pytest.raises(ValueError, match="review_round_end_required"):
+        if legacy_disposition == "scheduler":
+            await defer_milestone_exit(db, attempt.scope, attempt.item, "V2")
+        else:
+            request = EndStoppedItemRequest(
+                operation_id="legacy-end", expected_dispatch_generation=public_generation(attempt.item.id, attempt.item.dispatch_nonce),
+                expected_scope_revision=attempt.item.active_scope_revision, outcome=legacy_disposition, reason="Legacy disposition",
+                target_milestone="V2" if legacy_disposition == "deferred" else None,
+                superseding_pr_number=6 if legacy_disposition == "superseded" else None,
+            )
+            await end_stopped_item(db, attempt.item, attempt.scope, request, actor=ACTOR)
+    await db.refresh(attempt.item)
+    await db.refresh(attempt.workspace)
+    assert attempt.item.pr_number == 5 and attempt.item.dispatch_status == "escalated"
+    assert attempt.item.review_round_state["stop_head"] == (HEAD_C if withdrawn_only else next_head)
+    assert await db.scalar(select(FactoryAuditEvent.id).where(FactoryAuditEvent.event_kind == "stopped_work_item_ended")) is None
     assert round_evidence(attempt.item)["round_count"] == 2
     assert attempt.item.escalation_reason == REVIEW_LIMIT
     assert attempt.workspace.leased_item_id == attempt.item.id
