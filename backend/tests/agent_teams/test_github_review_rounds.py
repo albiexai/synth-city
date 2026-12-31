@@ -869,6 +869,7 @@ async def test_a_head_that_moves_after_the_read_does_not_stop_the_plain_end(monk
         assert ended.after_values["head_sha"] == HEAD_B  # the head that was read
         await case.tick()
         assert case.item.dispatch_status == "cancelled" and case.client.merge_calls == 0
+        assert await gate_note(db, case.scope, case.item, HEAD_C) is not None  # no acceptance of the new head
 
 
 
