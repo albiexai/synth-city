@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Host limits: admins can set and test a secret HTTPS sign of life that runs every five minutes while the controller's enabled periodic loops complete. ([#3460](https://github.com/albiexai/synth-city/issues/3460))
+
 ## [4.7.0] - 2026-12-31
 
 You can now talk to your Supervisor from Slack, and control it from your phone. GitHub's "blocked by" links decide when an issue may start. Every person signs in, and the first sign-in needs no GitHub account and no key: the factory's own computer shows a link.

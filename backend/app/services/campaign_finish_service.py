@@ -20,6 +20,7 @@ from app.services import campaign_pace_service as pace
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
+from app.services.host_sign_of_life import progress as loop_progress
 from app.services.agent_activity_service import observe_team
 from app.services.agent_mail_service import agent_mail_service
 from app.services.operations_health_service import operations_health_service
@@ -384,6 +385,7 @@ async def poller():
             else:
                 failure = f"Campaign finish poll failed to advance {failed} campaign(s)." if failed else None
             await operations_health_service.record_campaign_finish_poll(failure)
+            loop_progress.completed("campaign-finish")
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
 
     task = asyncio.create_task(run())

@@ -26,6 +26,7 @@ from app.services.agent_mail_service import agent_mail_service
 from app.services.dependency_gate import DependencyGate, GateRound
 from app.services.dependency_rules import BaseTarget
 from app.services.github_approval_service import github_approval_service
+from app.services.host_sign_of_life import progress as loop_progress
 from app.services.github_client import GithubClient, github_client
 from app.services.github_coordination_service import github_coordination_service
 from app.services.github_dispatch_service import github_dispatch_service, _what_is_polled
@@ -210,6 +211,11 @@ class GithubDispatchScheduler:
             work.cancel()  # when this job itself is stopped
             _poll_stage.set(late_in or context[_poll_stage])
 
+    def rounds_current(self) -> bool:
+        now, limit = self._clock(), OVERDUE_INTERVALS * self.interval_seconds
+        # A repository that is not scheduled has no round to complete.
+        return all(last.ended and now - last.clock <= limit for last in self._rounds.values())
+
     async def check_rounds(self) -> None:
         """Report each repository whose rounds do not end. A round that hangs cannot do this itself."""
         now, limit = self._clock(), OVERDUE_INTERVALS * self.interval_seconds
@@ -223,6 +229,7 @@ class GithubDispatchScheduler:
                 overdue[repository] = f"No dispatch round of {repository} has ended {since} at {at}."
         async with asyncio.timeout(RECORD_LIMIT_SECONDS):
             await operations_health_service.record_overdue_rounds(overdue, unknown)
+        loop_progress.completed("dispatch-watch")
 
     async def run_repo_once(
         self,

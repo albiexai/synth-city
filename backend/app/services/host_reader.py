@@ -18,6 +18,7 @@ from sqlalchemy import select
 from app.database import AsyncSessionLocal
 from app.models.database import GithubWorkspace
 from app.services import host_reader_process, host_settings
+from app.services.host_sign_of_life import progress as loop_progress
 from app.services.host_disks import Disk, FolderDisk
 from app.services.host_reader_process import DiskReading, Space
 
@@ -103,6 +104,7 @@ class HostReader:
                         *self._command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.DEVNULL, start_new_session=True, limit=2**20)
                 await self._read()
+                loop_progress.completed("host-reader")
                 try:
                     # The rest of the interval. A round that took longer leaves out the starts that it missed.
                     await asyncio.wait_for(
@@ -122,6 +124,7 @@ class HostReader:
                     self._process.kill()
                 await self._process.wait()
                 self._process = None
+            loop_progress.completed("host-reader")
             await asyncio.sleep(RETRY_SECONDS)
 
     @asynccontextmanager
