@@ -9,6 +9,7 @@
 //	go run . -dry -state DIR -send 3 -own         # the "message yourself" chat
 //	go run . -dry -state DIR -send 3 -twice       # one more, sent twice with one id
 //	go run . -dry -state DIR -send 3 -kill before-send # also: after-send, in-handler
+//	go run . -dry -state DIR -send 3 -lose-answer 1
 //
 // Run it again with the same -state folder after a kill. It sends each
 // unfinished message again with the same id.
@@ -55,6 +56,8 @@ type incoming struct {
 	ID, Chat, Alt, Kind, Text string
 	Sent                      time.Time
 	FromMe, Group, Forwarded  bool
+	Shape                     shape
+	QuotedID                  string // for the filter only, never recorded
 }
 
 // record is one line of the result file. Do not add a field for text or accounts.
@@ -69,6 +72,8 @@ type record struct {
 	Detail    string     `json:"detail,omitempty"`
 	Forwarded bool       `json:"forwarded,omitempty"`
 	Repeat    bool       `json:"repeat,omitempty"`
+	Shape     *shape     `json:"shape,omitempty"`
+	Receiver  string     `json:"receiver,omitempty"` // stored, refused_repeat or answer_lost
 }
 
 type library interface {
@@ -97,6 +102,7 @@ type spike struct {
 	done, seen map[string]bool
 	last       int
 	torn       bool // the result file does not end with a line end
+	receiver   *receiver
 }
 
 // resolve follows links in the part of a path that exists.
@@ -176,6 +182,9 @@ func open(dir string, own bool) (*spike, error) {
 			close(s.found)
 		}
 	}
+	if s.receiver, err = openReceiver(filepath.Join(dir, receiverFile)); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -251,11 +260,14 @@ func (s *spike) refuse(m incoming) (string, error) {
 func (s *spike) message(m incoming) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The shape is recorded for each message, also a dropped one. It names no chat.
+	form := m.Shape
+	_, form.QuotedOurs = s.ours[m.QuotedID]
 	if m.Kind == "history" || m.Kind == "protocol" {
-		return s.write(record{Event: m.Kind + "_message"}) == nil
+		return s.write(record{Event: m.Kind + "_message", Shape: &form}) == nil
 	}
 	if _, ok := s.ours[m.ID]; ok {
-		return s.write(record{Event: "own_reply_dropped", ID: m.ID}) == nil
+		return s.write(record{Event: "own_reply_dropped", ID: m.ID, Shape: &form}) == nil
 	}
 	reason, err := s.refuse(m)
 	if err != nil {
@@ -263,23 +275,35 @@ func (s *spike) message(m incoming) bool {
 		return false
 	}
 	if reason != "" {
-		return s.write(record{Event: "dropped", Detail: reason}) == nil
+		return s.write(record{Event: "dropped", Detail: reason, Shape: &form}) == nil
 	}
-	form := m.Chat[strings.LastIndexByte(m.Chat, '@')+1:]
+	servers := m.Chat[strings.LastIndexByte(m.Chat, '@')+1:]
 	if m.Alt != "" {
-		form += "+" + m.Alt[strings.LastIndexByte(m.Alt, '@')+1:]
+		servers += "+" + m.Alt[strings.LastIndexByte(m.Alt, '@')+1:]
 	}
-	r := record{Event: "input", ID: m.ID, Kind: m.Kind, Form: form, Sent: &m.Sent,
-		Forwarded: m.Forwarded, Repeat: s.seen[m.ID]}
+	r := record{Event: "input", ID: m.ID, Kind: m.Kind, Form: servers, Sent: &m.Sent,
+		Forwarded: m.Forwarded, Repeat: s.seen[m.ID], Shape: &form}
 	if match := numbered.FindStringSubmatch(m.Text); match != nil {
 		r.N, _ = strconv.Atoi(match[1])
+	}
+	repeat, err := s.receiver.take(m.ID, m.Kind)
+	switch {
+	case errors.Is(err, errAnswerLost):
+		r.Receiver = "answer_lost"
+	case err != nil:
+		log.Print("not stored: ", scrub(err.Error()))
+		return false
+	case repeat:
+		r.Receiver = "refused_repeat"
+	default:
+		r.Receiver = "stored"
 	}
 	if err := s.write(r); err != nil {
 		return false
 	}
 	s.seen[m.ID] = true
 	s.reach("in-handler")
-	return true
+	return r.Receiver != "answer_lost" // without an answer, WhatsApp gets no receipt
 }
 
 func (s *spike) send(ctx context.Context, to, id string, n int) {
@@ -397,7 +421,7 @@ type fake struct {
 
 func (f *fake) Connect(context.Context) error {
 	if !f.spike.own {
-		f.spike.message(incoming{ID: "dry-hello", Chat: fakeOwner, Kind: "text", Text: "spike-0"})
+		f.deliver(incoming{ID: "dry-hello", Chat: fakeOwner, Kind: "text", Text: "spike-0"})
 	}
 	return nil
 }
@@ -413,9 +437,16 @@ func (f *fake) Send(_ context.Context, to, id, text string) (time.Time, error) {
 	if f.spike.own {
 		f.spike.message(incoming{ID: id, Chat: to, Kind: "text", Text: text, FromMe: true})
 	}
-	f.spike.message(reply)
+	f.deliver(reply)
 	f.spike.message(incoming{ID: "group-" + id, Chat: "1@g.us", Group: true, Kind: "text"})
 	return now, nil
+}
+
+// deliver hands a message over again when it got no receipt, as WhatsApp should.
+func (f *fake) deliver(m incoming) {
+	if !f.spike.message(m) {
+		f.spike.message(m)
+	}
 }
 
 func run(ctx context.Context, args []string) error {
@@ -434,6 +465,7 @@ func run(ctx context.Context, args []string) error {
 	kill := flags.String("kill", "", "SIGKILL this program at: before-send, after-send or in-handler")
 	buffer := flags.Bool("event-buffer", false, "EXPERIMENT, test accounts and numbered messages only: the session file holds message text until the handler succeeds")
 	unlink := flags.Bool("unlink", false, "log out and delete the session")
+	lose := flags.Int("lose-answer", 0, "the receiver loses its answer for this many new messages")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -465,6 +497,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	defer s.file.Close()
+	defer s.receiver.file.Close()
 	kind := "dry=" + strconv.FormatBool(*dry)
 	if s.kind != "" && s.kind != kind {
 		return errors.New("this state folder belongs to the other kind of run, dry or real")
@@ -479,7 +512,7 @@ func run(ctx context.Context, args []string) error {
 		// Without -own, the owner's own number would run as a test number.
 		return errors.New("this state folder was used with the other -own setting")
 	}
-	s.killAt = *kill
+	s.killAt, s.receiver.lose = *kill, *lose
 	// This record marks the folder as dry or real. It is saved before the real
 	// library opens. Without it, nothing connects.
 	mark := fmt.Sprintf("%s own=%v kill=%s event_buffer=%v", kind, *own, *kill, *buffer)

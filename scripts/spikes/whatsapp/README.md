@@ -16,6 +16,20 @@ The commands without `-dry` connect to WhatsApp. Run them only for the trial.
 ## Dry run, without a phone
 
     go run . -dry -state /tmp/spike-dry -send 3 -every 0
+    go run . -dry -state /tmp/spike-dry -send 3 -every 0 -lose-answer 1
+
+## Message shapes and the receiver (#3554)
+
+`results.jsonl` records the `shape` of each message, also a dropped one: the kinds, the stated type and size, the marks, and `quoted_ours`. It holds no text, name, key or account.
+
+The receiver stands where the factory will stand. It stores and syncs the id and kind of each accepted message in `received.jsonl`, and refuses a repeat.
+
+| Step | Command or action |
+|---|---|
+| Kinds | From the phone send a photo, a screenshot, an HD photo, a picture as a document, three pictures with one caption, a GIF and a view-once photo. |
+| Replies | Reply to a message of the program, then to a message of your own. Read `quoted_ours`. |
+| Changes | Edit a caption. Delete a picture. |
+| Lost answer | `go run . -lose-answer 1` Send a numbered message. See if it arrives again and is `refused_repeat`. |
 
 ## Part A: a separate test number
 

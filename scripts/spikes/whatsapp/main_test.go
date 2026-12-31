@@ -8,6 +8,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 )
 
 const other = "15550009999@s.whatsapp.net"
@@ -499,5 +503,40 @@ func TestUnlinkRemovesTheChatOnlyAfterLogout(t *testing.T) {
 	}
 	if err := do("-unlink", "-state", dir); err == nil || lib.connected != 0 {
 		t.Errorf("a session without a device was connected: it starts a new link: %v", err)
+	}
+}
+
+func TestStateFolderHoldsNoTextNameOrKey(t *testing.T) {
+	s, _ := start(t, t.TempDir(), true)
+	s.ours["mine"] = 1
+	quote := &waE2E.ContextInfo{StanzaID: new("mine"), QuotedMessage: &waE2E.Message{Conversation: new("MARKER")}}
+	s.message(convert(&events.Message{Info: types.MessageInfo{ID: "A",
+		MessageSource: types.MessageSource{Chat: types.NewJID("15550002222", types.DefaultUserServer), IsFromMe: true}},
+		Message: &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{FileName: new("MARKER.txt"),
+			Caption: new("MARKER"), MediaKey: []byte("MARKER"), ContextInfo: quote}}}))
+	files, err := os.ReadDir(s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(filepath.Join(s.dir, file.Name()))
+		if err != nil || strings.Contains(string(data), "MARKER") {
+			t.Errorf("%s: %s %v", file.Name(), data, err)
+		}
+	}
+	if got := results(t, s); !strings.Contains(got, `"quoted_ours":true`) || !strings.Contains(got, `"media":"document"`) {
+		t.Errorf("results:\n%s", got)
+	}
+}
+
+func TestDryRunLosesAnAnswer(t *testing.T) {
+	dir := t.TempDir()
+	if err := run(context.Background(), []string{"-dry", "-state", dir, "-send", "2", "-every", "0", "-lose-answer", "1"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, resultFile))
+	if err != nil || strings.Count(string(data), `"receiver":"answer_lost"`) != 1 ||
+		strings.Count(string(data), `"receiver":"refused_repeat"`) != 1 {
+		t.Errorf("%v\n%s", err, data)
 	}
 }
