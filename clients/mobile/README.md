@@ -179,6 +179,8 @@ Rotate a live terminal to landscape for full-screen output. Tap the terminal to 
 
 On your own Supervisor’s terminal, tap **Type**. This needs **Allow control** at sign-in. Use the keys, or write text and tap **Send text**. Send does not press **Enter**. If another writer takes the pane, or the connection stops, the app returns to watch and drops the unsent text. Leaving the app ends typing. The app does not save typed text, and it asks the keyboard not to learn it.
 
+The Supervisor’s terminal takes the size of its pane from the controller, so typed text stays on the input line. The app scales the pane to the window’s width; increase the text size and pan for a wide pane. A factory that sends no size gives an 80×24 grid. The app never resizes the pane.
+
 With **Allow control**, the team page also offers **Stop Supervisor** and **Restart Supervisor** to its owner. Restart can resume the last conversation or start fresh. If no clear answer comes, the app does not send the request again. It reads the session list and shows what it finds.
 
 **Teams** shows each team’s description, autonomy, dispatch pause state and configured member count from the roster. Select a team to see its Supervisor. The app reads the selected team’s cached summary, never the protected Supervisor endpoint, and refresh does not force the controller to recompute it. Check-in and due times are relative; long-press for the absolute local time, also available to TalkBack. Status comes from the controller, not the phone’s clock. A missing observation is distinct from an explicitly unbound Supervisor. A failed refresh keeps the last observation with a retry banner; it does not mean the Supervisor missed a check-in.
