@@ -420,8 +420,10 @@ class _Pane:
             pass
         raise PaneGone(PANE_GONE_REASON)
 
-    async def command(self, command: str) -> bytes:
+    async def command(self, command: str, last_check: Callable[[], Awaitable[None]] | None = None) -> bytes:
         await self.verify_process()
+        if last_check is not None:
+            await last_check()
         pane = self.bound
         identity = f"#{{&&:#{{==:#{{pane_id}},{pane.pane_id}}},#{{==:#{{pane_pid}},{pane.pane_pid}}}}}"
         condition = f"#{{&&:{identity},#{{==:#{{pane_dead}},0}}}}"
@@ -461,9 +463,9 @@ class _Pane:
         on = shlex.join(("pipe-pane", "-O", "-t", target, f"exec /bin/cat > {shlex.quote(str(path))}"))
         await self.command(f"{off} ; {on}")
 
-    async def resize(self, size: tuple[int, int]) -> None:
+    async def resize(self, size: tuple[int, int], last_check: Callable[[], Awaitable[None]]) -> None:
         cols, rows = map(str, size)
-        await self.command(shlex.join(("resize-window", "-t", self.bound.pane_id, "-x", cols, "-y", rows)))
+        await self.command(shlex.join(("resize-window", "-t", self.bound.pane_id, "-x", cols, "-y", rows)), last_check)
 
     async def stop_pipe(self) -> None:
         await self.command(shlex.join(("pipe-pane", "-t", self.bound.pane_id)))
@@ -734,15 +736,19 @@ class PaneHub:
                 if not end_old_viewers and not all(viewer.knows_sizes for viewer in self._subscribers.values()):
                     return False
                 await self._distribute_waiting()  # drawn for the size that viewers still have
-                # The last step before the change: the right to type can end during each step above.
-                if reservation.supervisor_session_id != self._pane.bound.session_id or not await authorize():
-                    raise writer.WriterLost()
-                async with self._session_factory() as db:
-                    if not await writer.hold(db, reservation.id, holder_ref=reservation.holder_ref, now=datetime.utcnow()):
+
+                async def last_check() -> None:
+                    """Directly before tmux gets the command: the right to type can end during each step before."""
+                    if reservation.supervisor_session_id != self._pane.bound.session_id or not await authorize():
                         raise writer.WriterLost()
-                self.last_input_at = self._resized_at = self._clock()  # as after a key, chat waits
+                    async with self._session_factory() as db:
+                        if not await writer.hold(db, reservation.id, holder_ref=reservation.holder_ref,
+                                                 now=datetime.utcnow()):
+                            raise writer.WriterLost()
+                    self.last_input_at = self._resized_at = self._clock()  # as after a key, chat waits
+
                 with suppress(PaneGone):  # a lost pane also refuses the next command
-                    await self._pane.resize(size)
+                    await self._pane.resize(size, last_check)
                 await self._refresh(self._subscribers)
             except PaneGone:
                 await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)

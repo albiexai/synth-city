@@ -1070,18 +1070,20 @@ async def test_output_of_the_old_size_comes_before_the_new_size(harness, reserva
 
 
 @pytest.mark.parametrize("lost", ["hold", "authorize"])
-@pytest.mark.parametrize("step", ["numbers", "_distribute"])
+@pytest.mark.parametrize("step", ["numbers", "_distribute", "verify_process"])
 async def test_resize_needs_the_typing_right_and_the_access_right_before_the_change(
         harness, reservation, monkeypatch, step, lost):
-    """Another person can take over while the size is read, or while waiting output is sent."""
+    """Another person can take over in each step before tmux gets the command. The check of the process is the last one."""
     viewers = await old_and_new(harness)
     harness.clock.now = 5
-    owner = pane_hub._Pane if step == "numbers" else pane_hub.PaneHub
-    real = getattr(owner, step)
+    owner = pane_hub.PaneHub if step == "_distribute" else pane_hub._Pane
+    real, done = getattr(owner, step), []
 
     async def lose(self, *args):
         result = await real(self, *args)
-        getattr(harness, lost).return_value = False
+        done.append(step)
+        if step != "verify_process" or len(done) == 2:  # the first one belongs to the read of the size
+            getattr(harness, lost).return_value = False
         return result
 
     async with harness.hub._lock:  # the pump cannot read it first
