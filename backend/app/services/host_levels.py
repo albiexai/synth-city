@@ -33,7 +33,7 @@ GIB = 1024**3
 LIMITS = (("critical", 5 * GIB, 3), ("warning", 20 * GIB, 10))  # level, bytes, percent; the worst first
 BETTER_SECONDS = 300  # a level ends, or steps down, after this long with better readings only
 FIRST_READ_SECONDS = 20.0  # the longest time that the start of the controller waits for the restore and the host
-PENDING_ROUNDS = 10  # rounds that can wait for a slow write; then the oldest is dropped
+PENDING_ROUNDS = 2880  # rounds that can wait for a write: the 48 hours of readings, one round each minute
 RESTORE_LIMIT_SECONDS = 300.0  # then the restore of the stored levels is given up
 _RANK = {None: 0, "warning": 1, "critical": 2}
 
@@ -93,7 +93,8 @@ class HostLevels:
         self._rounds: deque[tuple[list[dict], dict]] = deque(maxlen=PENDING_ROUNDS)
         self._round: float | None = None
         self._restoring = self._given_up = False  # `running` restores; `restoring` lasts until then
-        self._first, self._new = asyncio.Event(), asyncio.Event()
+        self._early: list[tuple] = []  # the rounds of the restore time, to apply again after it
+        self._first, self._new, self._settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     def levels(self) -> dict[tuple[str, str], Level]:
         return {key: replace(level) for key, level in self._levels.items()}
@@ -106,11 +107,17 @@ class HostLevels:
     def observe(self, readings: tuple[DiskReading, ...]) -> None:
         """Take one round of the reader, empty when it failed. An unknown reading starts no level and ends none."""
         now, clock = _now(), monotonic()
+        if self._restoring:
+            self._early.append((readings, now, clock))
+        if readings:
+            self._first.set()
+        self._apply(readings, now, clock)
+
+    def _apply(self, readings: tuple[DiskReading, ...], now: datetime, clock: float) -> None:
         if not readings or (self._round is not None and clock - self._round > STALE_SECONDS):
             for level in self._levels.values():
                 level.better_since = None
         self._round = clock
-        self._first.set()
         if not readings:
             return
         found = {row.disk.device: levels_of(row.space) for row in readings if row.space}
@@ -185,10 +192,13 @@ class HostLevels:
             await db.commit()
         if self._given_up:
             return
-        # Rounds that came in the meantime get the same stored levels.
-        for levels in (self._levels, *(levels for _, levels in self._rounds)):
-            for row in rows:
-                self._merge(levels, row, holds.get((row.source_key, row.reason)))
+        # The stored levels, then the rounds that came in the meantime: as if the restore had come first.
+        self._levels = {(row.source_key, row.reason): Level(
+            row.level, row.started_at, row.start_id, holds.get((row.source_key, row.reason))) for row in rows}
+        self._round = None
+        self._rounds.clear()
+        for early in self._early:
+            self._apply(*early)
         self._end_restoring()
 
     def _end_restoring(self, problem: str | None = None) -> None:
@@ -199,17 +209,9 @@ class HostLevels:
         if problem:
             self._given_up = True
             logger.warning("Host levels: the kept holds are not restored: %s", problem)
+        self._early.clear()
+        self._settled.set()
         self._new.set()  # the waiting rounds can be stored now
-
-    @staticmethod
-    def _merge(levels: dict, row: HostLevel, kept: datetime | None) -> None:
-        key = row.source_key, row.reason
-        level = levels.get(key)
-        # A kept hold that is worse than the first readings ends only after the usual better minutes.
-        if level is None or (kept and _RANK[row.level] > _RANK[level.level]):
-            levels[key] = Level(row.level, row.started_at, row.start_id, kept)
-        elif level.level == row.level:  # the same start
-            level.started_at, level.start_id = row.started_at, row.start_id
 
     async def store(self) -> None:
         """Keep the waiting rounds in their order: readings, levels and holds. Tell about the levels of each.
@@ -251,12 +253,12 @@ class HostLevels:
     @asynccontextmanager
     async def running(self, reader):
         """Restore and read the host once, before new work can start. Both together wait 20 seconds at most."""
-        self._first, self._new, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        self._restoring, self._given_up = True, False
+        self._first, self._new, self._settled, ended = (asyncio.Event() for _ in range(4))
+        self._restoring, self._given_up, self._early = True, False, []
         limit = asyncio.get_running_loop().call_later(RESTORE_LIMIT_SECONDS, self._end_restoring, "no answer")
         reader.on_readings = self.observe
         # Never cancelled: a cancelled database call can hang later ones.
-        restore = asyncio.create_task(self._restore_at_start(_now()))
+        restore = self._restore = asyncio.create_task(self._restore_at_start(_now()))
         writer = asyncio.create_task(self._write(ended), name="host-levels")
         try:
             async with reader.running(first_after=0):
@@ -265,11 +267,13 @@ class HostLevels:
                 first.cancel()
                 yield
         finally:
+            reader.on_readings = None
+            await self._settled.wait()  # the end of the restore, or its time limit
             limit.cancel()
             ended.set()
             self._new.set()
-            await asyncio.wait({restore, writer})  # wait() cancels no task, so a write in progress ends
-            reader.on_readings = None
+            await asyncio.wait({writer})  # wait() cancels no task, so a write in progress ends
+            await self.store()  # the rounds that still wait
 
     async def _restore_at_start(self, started: datetime) -> None:
         try:
