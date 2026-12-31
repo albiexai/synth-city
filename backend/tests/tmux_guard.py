@@ -118,8 +118,10 @@ class TmuxGuard:
             first_argument = len(prefix)
             # Of tmux's own options only -D, alone: a private server in the foreground (#3570).
             foreground = words[first_argument:] == ["-D"]
+            # And -C, only to attach: a client in control mode (#3562). The socket stays the private one.
+            control = words[first_argument:first_argument + 2] == ["-C", "attach-session"]
             if (tuple(words[:first_argument]) == prefix and command == prefix[0]
-                    and len(words) > first_argument and (foreground or not words[first_argument].startswith("-"))
+                    and len(words) > first_argument and (foreground or control or not words[first_argument].startswith("-"))
                     and _env_value(environment, "TMUX_TMPDIR") == socket_dir
                     and _env_value(environment, "TMUX") is None
                     and _env_value(environment, "TMUX_PANE") is None):

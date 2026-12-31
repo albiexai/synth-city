@@ -114,10 +114,10 @@ def test_seeded_input_outputs_printable_characters_or_allowlisted_keys():
 def test_batch_coalesces_adjacent_text_and_keeps_keys_in_order():
     batch = InputBatch()
     assert batch.feed(b"a", now=0) == ([], None)
-    assert batch.feed(b"b\x1b[A", now=0.004) == ([], None)
-    assert batch.feed(b"c", now=0.007) == ([], None)
-    assert batch.next_flush_at == 0.008
-    assert batch.flush(now=0.008) == [("text", "ab"), ("key", "Up"), ("text", "c")]
+    assert batch.feed(b"b\x1b[A", now=0.0004) == ([], None)
+    assert batch.feed(b"c", now=0.0007) == ([], None)
+    assert batch.next_flush_at == 0.001
+    assert batch.flush(now=0.001) == [("text", "ab"), ("key", "Up"), ("text", "c")]
     assert batch.next_flush_at is None
 
 
@@ -132,7 +132,7 @@ def test_idle_escape_flushes_after_input_deadline():
 def test_rate_limit_is_per_writer_and_renews_a_second_after_input():
     first, second = InputBatch(), InputBatch()
     assert first.feed(b"a" * 65_536, now=0) == ([], None)
-    assert first.feed(b"b", now=0.001) == ([], {"type": "input_limited"})
+    assert first.feed(b"b", now=0.0005) == ([], {"type": "input_limited"})
     assert second.feed(b"b", now=0.001) == ([], None)
     assert first.flush(now=0.008) == [("text", "a" * 65_536)]
     assert first.feed(b"c", now=0.999) == ([], {"type": "input_limited"})

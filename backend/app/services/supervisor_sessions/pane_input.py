@@ -19,7 +19,7 @@ CONTROL_KEYS = {code: f"C-{chr(code + 96)}" for code in range(1, 27)}
 ALLOWED_KEYS = frozenset({"Escape", *SINGLE.values(), *SEQUENCES.values(), *CONTROL_KEYS.values()})
 MAX_INPUT_BYTES_PER_SECOND = 65_536
 MAX_PENDING_BYTES = 4_096
-BATCH_SECONDS = 0.008
+BATCH_SECONDS = 0.001
 INPUT_IDLE_SECONDS = 0.050
 
 _ASCII_TEXT = re.compile(rb"[ -~]+")

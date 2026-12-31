@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app import database
@@ -378,3 +378,83 @@ async def test_the_session_ending_releases_its_writer(env, ending):
             FactoryAuditEvent.event_kind == "supervisor_writer.release"))).all()
     assert released == ["session_ended"]
 
+
+# #3562: a terminal's typing is checked by a read and saved every 5 s. Conditions of issue comment 8243718437.
+async def typed(db, acquired, *, at, ref=None):
+    return await writer.hold(db, acquired.reservation.id, holder_ref=ref or acquired.reservation.holder_ref,
+                             now=T0 + timedelta(seconds=at), typing=True)
+
+
+async def beat(env):
+    async with env.sessions() as db:
+        saved = await db.scalars(select(Reservation.heartbeat_at).order_by(Reservation.id))
+        return [(at - T0).total_seconds() for at in saved]
+
+
+@pytest.mark.parametrize("case", ["released", "another_holder", "expired"])
+async def test_the_typing_check_refuses_what_the_saved_check_refuses(env, case):
+    one = await take(env, "one")
+    if case == "released":
+        async with env.sessions() as db:
+            await writer.release(db, one.reservation.id, holder_ref="one", reason="detach", now=T0, actor=ACTOR)
+    at = writer.WRITER_TIMEOUT_SECONDS + 1 if case == "expired" else 1
+    async with env.sessions() as db:
+        assert await typed(db, one, at=at, ref="two" if case == "another_holder" else None) is False
+        assert not db.in_transaction()
+    assert await beat(env) == [0]
+
+
+@pytest.mark.parametrize("change", ["release", "takeover"])
+async def test_the_typing_check_reads_what_another_session_committed(env, change):
+    one = await take(env, "one")
+    async with env.sessions() as db:
+        assert await typed(db, one, at=1) is True
+        await db.scalar(select(Reservation.id))  # this session has read, and its transaction is still open
+        async with env.sessions() as other:
+            if change == "release":
+                await writer.release(other, one.reservation.id, holder_ref="one", reason="detach", now=T0, actor=ACTOR)
+            else:
+                await writer.acquire(other, session_id=1, holder_kind="emergency", holder_ref="key", user_id=1,
+                                     now=T0, actor=ACTOR)
+        assert await typed(db, one, at=2) is False
+        assert not db.in_transaction()
+
+
+@pytest.mark.parametrize("at,steps", [
+    (4.9, ["SELECT", "commit"]),
+    (5, ["SELECT", "commit", "UPDATE", "commit"]),  # the read's transaction ends before the UPDATE (#3616)
+    (-30, ["SELECT", "commit", "UPDATE", "commit"]),  # a heartbeat later than now: the clock was set back
+])
+async def test_the_typing_check_saves_a_due_heartbeat_after_its_read(env, at, steps):
+    one = await take(env, "one")
+    engine, seen = env.sessions.kw["bind"].sync_engine, []
+
+    def statement(connection, cursor, sql, *rest):
+        seen.append(sql.split()[0])
+
+    def commit(connection):
+        seen.append("commit")
+
+    event.listen(engine, "before_cursor_execute", statement)
+    event.listen(engine, "commit", commit)
+    async with env.sessions() as db:
+        await db.scalar(select(Reservation.id))  # an open transaction of this session ends before the check reads
+        assert await typed(db, one, at=at) is True
+        assert not db.in_transaction()
+    assert seen == ["SELECT", "commit", *steps]
+    assert await beat(env) == [at if "UPDATE" in steps else 0]
+
+
+@pytest.mark.parametrize("kind", ["emergency", "paste", "chat"])
+async def test_only_a_terminal_is_checked_without_saving(env, kind):
+    held = await take(env, "one", kind=kind)
+    async with env.sessions() as db:
+        assert await typed(db, held, at=1) is True
+    assert await beat(env) == [1]
+
+
+async def test_a_check_that_is_not_typing_saves_each_time(env):
+    one = await take(env, "one")  # as the renewal, a paste over this terminal, and every other caller
+    async with env.sessions() as db:
+        assert await writer.hold(db, one.reservation.id, holder_ref="one", now=T0 + timedelta(seconds=1)) is True
+    assert await beat(env) == [1]

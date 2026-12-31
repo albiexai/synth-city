@@ -16,6 +16,7 @@ from app.services import factory_audit_service as audit
 
 WRITER_HEARTBEAT_SECONDS = 15
 WRITER_TIMEOUT_SECONDS = 60
+TYPING_SAVE_SECONDS = 5
 WRITER_LOST = {"type": "writer_lost"}
 # One chat message holds the pane for a few seconds. The owner's input waits for it instead of being refused.
 CHAT_WAIT_SECONDS = 12
@@ -152,13 +153,27 @@ async def other_terminal_is_typing(db: AsyncSession, *, session_id: int, holder_
     )) is not None
 
 
-async def hold(db: AsyncSession, reservation_id: int, *, holder_ref: str, now: datetime) -> bool:
-    """Renew the reservation in one statement. False when it was released, expired or taken over."""
+async def hold(
+    db: AsyncSession, reservation_id: int, *, holder_ref: str, now: datetime, typing: bool = False,
+) -> bool:
+    """Renew the reservation in one statement. False when it was released, expired or taken over.
+
+    ``typing`` is for the input of a terminal (#3562). A current read checks the same conditions, and a terminal's
+    heartbeat is saved only when it is ``TYPING_SAVE_SECONDS`` old. Every other holder and every other use save it.
+    """
+    live = (Reservation.id == reservation_id, Reservation.holder_ref == holder_ref,
+            Reservation.released_at.is_(None), Reservation.heartbeat_at >= _expired_before(now))
+    if typing:
+        await db.commit()  # the read has a transaction of its own: it cannot see an earlier snapshot
+        row = (await db.execute(select(Reservation.holder_kind, Reservation.heartbeat_at).where(*live))).one_or_none()
+        await db.commit()  # and it ends here: after a read in one transaction an UPDATE can fail on SQLite (#3616)
+        if row is None:
+            return False
+        age = now - row.heartbeat_at  # below zero after the clock was set back
+        if row.holder_kind == "terminal" and timedelta() <= age < timedelta(seconds=TYPING_SAVE_SECONDS):
+            return True
     result = await db.execute(
-        update(Reservation).where(
-            Reservation.id == reservation_id, Reservation.holder_ref == holder_ref,
-            Reservation.released_at.is_(None), Reservation.heartbeat_at >= _expired_before(now),
-        ).values(heartbeat_at=now).execution_options(synchronize_session=False)
+        update(Reservation).where(*live).values(heartbeat_at=now).execution_options(synchronize_session=False)
     )
     await db.commit()
     return result.rowcount == 1
