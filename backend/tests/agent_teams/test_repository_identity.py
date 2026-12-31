@@ -20,6 +20,7 @@ from app.models.database import (
 from app.services import factory_audit_service as audit
 from app.services.delivery_records import delivery_records
 from app.services.github_client import GithubClient, GithubClientResponseError
+from app.services.instance_identity import install_factory_instance
 from app.services.operations_health_service import operations_health_service
 from app.services.repository_identity import Aliases, aliases, has_unresolved_record, refresh_names
 from tests.agent_teams.test_delivery_records import SCHEDULER, _delete_teams, _fact, _item, _merge, _supersede
@@ -47,6 +48,7 @@ async def open_store(file):
             if url:
                 await conn.execute(text(f"CREATE SCHEMA {schema}"))
             await conn.run_sync(Base.metadata.create_all)
+            await install_factory_instance(conn)  # as each start of a controller does
         yield async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
     finally:
         if url:

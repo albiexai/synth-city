@@ -83,7 +83,8 @@ def _valid_overrides(values: object) -> dict | None:
     return values.copy()
 
 
-async def load(db: AsyncSession) -> None:
+async def load(db: AsyncSession) -> bool:
+    """Publish the stored policy. False: it cannot be used, and the configured defaults apply."""
     global _overrides, _stored_policy_in_use
     row = await db.get(HostPolicyOverride, await read_factory_instance_id(db))
     values = _valid_overrides(row.values if row else {})
@@ -91,6 +92,7 @@ async def load(db: AsyncSession) -> None:
     _overrides = values or {}
     if not _stored_policy_in_use:
         logger.warning("Stored host settings are invalid; using configured defaults until repaired")
+    return _stored_policy_in_use
 
 
 async def _check_folders(paths: list[str]) -> None:

@@ -118,7 +118,7 @@ def running(*names):
 def pair(tmp_path, monkeypatch):
     monkeypatch.setattr(command, "PAUSE_SECONDS", 0.05)
     monkeypatch.setattr(command, "RETRY_SECONDS", 0.05)
-    monkeypatch.setattr(command, "GRACE_SECONDS", 0.3)
+    monkeypatch.setattr(command, "GRACE_SECONDS", 5)  # longer than real: a slow machine answers late (#3712)
     for name, token in TOKENS.items():
         (tmp_path / name).write_text(token + "\n")
         (tmp_path / name).chmod(0o600)
@@ -179,6 +179,19 @@ def test_the_last_question_without_an_answer_is_told(pair, run):
     north.answer["GET"] = lambda h: h.reply(200, {"messages": []}) if len(north.seen) == 1 else north.silent(h)
     code, _, err = run("wait", "--timeout", "1", only="north")
     assert code == 1 and "factory north: no answer" in err
+
+
+def test_an_answer_after_the_time_limit_is_still_waited_for(pair, run):
+    north = pair[0]
+
+    def late_once(handler):
+        if len(north.seen) == 1:
+            time.sleep(3)  # 2 seconds after the time limit
+        handler.reply(200, {"messages": []})
+
+    north.answer["GET"] = late_once
+    code, out, _ = run("wait", "--timeout", "1", only="north")
+    assert code == 1 and "no message" in out
 
 
 def test_messages_from_both_at_once_are_each_printed_once(pair, run):

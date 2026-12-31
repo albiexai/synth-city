@@ -39,7 +39,9 @@ from app.services.github_coordination_service import hold_code
 from app.services.github_dispatch_difficulty import difficulty_from_labels, tier_allows_difficulty
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
-from app.services.github_dispatch_service import ESCALATION_REASONS, _eligible_owner_condition, reserved_work_condition
+from app.services.github_dispatch_service import (
+    ESCALATION_REASONS, RESTORING_HOST_HOLDS_NOTE, _eligible_owner_condition, reserved_work_condition,
+)
 from app.services.github_plan_refusal_service import current_plan_refusal_id
 from app.services.github_stopped_attempt_actor import StoppedAttemptStep, stopped_attempt_policy, stopped_attempt_step
 from app.services.github_watcher_service import _blocked_admission_numbers, matches_milestone_route, milestone_routes
@@ -74,6 +76,10 @@ REASON_SUMMARIES = {
     "job_not_scheduled": "Repository intake is not scheduled.",
     "intake_eligible": "Configured intake is available; work eligibility still applies.",
     "work_queued": "Waiting for dispatch.",
+    # #3451: new work that the host holds. Members read these, so they name no folder and no number.
+    "queued_low_disk": "A disk of the host is low on space, filling fast, or read-only. New work waits.",
+    "queued_low_memory": "The host is low on memory. New work waits.",
+    "queued_host_unread": "The factory reads the host after a start. New work waits until then.",
     "pr_draft": "The pull request is a draft. The owner must mark it ready.",
     "pr_readiness_unavailable": "Pull request readiness could not be verified.",
     "independent_review_hold": "The pull request is held for independent review.",
@@ -457,6 +463,13 @@ _MISSING_EVIDENCE = frozenset({"no_head_recorded", "checks_not_observed", "no_re
                                "checks_observation_stale", "checks_incomplete", "checks_unreadable", "checks_not_reported"})
 
 
+def _queued_code(item) -> str:
+    """Why a pending item waits, from the reason that the dispatcher stored."""
+    if item.pending_reason == "queued_low_disk":  # until the holds are restored, no disk is known to be low
+        return "queued_host_unread" if item.status_note == RESTORING_HOST_HOLDS_NOTE else "queued_low_disk"
+    return "queued_low_memory" if item.pending_reason == "queued_low_memory" else "work_queued"
+
+
 def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None, auto_merge=False,
             workspace_wait_counts: tuple[int, int] | None = None, verifying_facts=None, now=None,
             dependencies: wire.DependencyInfo | None = None):
@@ -493,7 +506,7 @@ def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=Non
                 reason_code="queued_no_workspace",
                 summary=f"No dispatch workspace is available. The pool has {disabled} disabled and {leased} leased.",
             )
-        actor, code = "unknown", "work_queued"
+        actor, code = "unknown", _queued_code(item)
     elif status in ("verifying", "ready_for_review"):
         actor, code = _verification_wait(item, legacy, auto_merge=auto_merge)
         if status == "verifying" and verifying_facts is not None and code in _REPLACED_BY_FACTS:

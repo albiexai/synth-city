@@ -68,6 +68,11 @@ describe('Work publication observations', () => { // invariant
     expect(await screen.findByText(/Unable to refresh progress/)).toBeTruthy()
     expect(screen.queryByText(/Required checks finished;/)).toBeNull()
   })
+  it('links a branch name with the characters of the factory', async () => {
+    render(<WorkPublicationPanel item={{ ...item, dispatch_head_ref: 'deck/3f9a1c/slot-2/issue-10-g1' }} />)
+    const link = await screen.findByRole('link', { name: 'Open assigned branch on GitHub' })
+    expect(link.getAttribute('href')).toBe('https://github.com/owner/repo/tree/deck/3f9a1c/slot-2/issue-10-g1')
+  })
   it('shows a compact exact commit gap, source time and truthful unavailable file counts', async () => {
     render(<WorkPublicationPanel item={item} ownerName="B2" />)
     expect(await screen.findByText('2 unpublished commits')).toBeTruthy()
