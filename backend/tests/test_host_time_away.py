@@ -671,3 +671,36 @@ async def test_postgresql_reads_the_plain_columns(away_db, host, monkeypatch, ca
     await damage(session, "{}")
     await TimeAway(session, host).check()
     assert "host_time_away_note_unreadable" in caplog.text
+
+
+async def test_a_team_keeps_only_the_inbox_reads_of_its_own_members(away_db, host):
+    session, _ = away_db
+    teams = [await add_team(session, 6), await add_team(session, 6)]
+    slots = [slot for team in teams for slot in (team.leader, team.builder)]
+    for slot in slots:
+        await answer(session, slot, host.now.wall)
+    async with session.begin() as db:  # an agent outside every team
+        db.add(MailTeamMember(identity_key="repo:r", repo_id="r", repo_path="/r", repo_name="r", display_name="A",
+                              last_inbox_checked_at=host.now.wall))
+    await run(session, host)
+    host.restart(HOUR)
+    controller = await run(session, host)
+
+    async with session() as db:
+        own = {slot: str(member) for member, slot in await db.execute(
+            select(MailTeamMember.id, MailTeamMember.team_slot_id))}
+    assert [set(row.seen["inbox"]) for row in await rows(session, HostGapTeam, HostGapTeam.preset_id)] == [
+        {own[team.leader], own[team.builder]} for team in teams]
+
+    async with session.begin() as db:  # connected again, but no inbox was read since the restart
+        for slot in slots:
+            member = await db.scalar(select(MailTeamMember).where(MailTeamMember.team_slot_id == slot))
+            db.add(MailAgentSession(
+                member_id=member.id, provider="claude-code", source="mcp", session_key=uuid4().hex, pid=os.getpid(),
+                team_preset_id=member.team_preset_id, team_slot_id=slot, last_seen_at=datetime.utcnow()))
+    await controller.check()
+    assert await started(session) == [None, None]
+    async with session.begin() as db:  # one new read each is all that was missing
+        await db.execute(update(MailTeamMember).values(last_inbox_checked_at=datetime.utcnow()))
+    await controller.check()
+    assert None not in await started(session)

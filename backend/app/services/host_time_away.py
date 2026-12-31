@@ -184,9 +184,10 @@ class TimeAway:
         self._unstored = []
 
     @staticmethod
-    async def _answers_until_now(db) -> tuple[dict, list]:
-        inbox = {str(member): str(read) for member, read in await db.execute(
-            select(MailTeamMember.id, MailTeamMember.last_inbox_checked_at))}
+    async def _answers_until_now(db) -> tuple[list, list]:
+        inbox = (await db.execute(select(
+            AgentTeamSlot.preset_id, MailTeamMember.id, MailTeamMember.last_inbox_checked_at,
+        ).join(AgentTeamSlot, AgentTeamSlot.id == MailTeamMember.team_slot_id))).all()
         sessions = (await db.execute(select(AgentTeamSlot.preset_id, MailAgentSession.id, MailAgentSession.last_seen_at)
                     .join(AgentTeamSlot, AgentTeamSlot.id == MailAgentSession.team_slot_id)
                     .where(MailAgentSession.source == "mcp", MailAgentSession.closed_at.is_(None)))).all()
@@ -201,9 +202,10 @@ class TimeAway:
         *_, inbox, sessions = self._found
         for team in (await db.scalars(select(AgentTeamPreset).order_by(AgentTeamPreset.id))).all():
             if gap.reason == "computer":  # sleep and a stop of the controller end no agent
+                reads = {str(member): str(read) for preset, member, read in inbox if preset == team.id}
                 signs = {str(session): str(sign) for preset, session, sign in sessions if preset == team.id}
                 db.add(HostGapTeam(gap_id=row.id, preset_id=team.id, elapsed=self._earlier + gap.after.boot,
-                                   seen={"inbox": inbox, "sessions": signs}))
+                                   seen={"inbox": reads, "sessions": signs}))
             if gap.told:
                 self._tell(db, "host_time_away", row, team)
         await db.flush()  # _follow_teams must see this restart: an answer from before it does not count
