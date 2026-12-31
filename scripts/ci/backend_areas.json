@@ -180,6 +180,7 @@
     "tests/agent_teams/test_maintenance_operations.py": "resolves a path in scripts, the repository root",
     "tests/agent_teams/test_muse_activity.py": "resolves a path in scripts, the repository root",
     "tests/agent_teams/test_operator_waits.py": "imports tests.agent_teams.test_factory_delivery_policy, which leaves backend/",
+    "tests/agent_teams/test_other_factory_labels.py": "imports tests.agent_teams.test_dependency_poll, which leaves backend/",
     "tests/agent_teams/test_poll_requests.py": "imports tests.agent_teams.test_dependency_poll, which leaves backend/",
     "tests/agent_teams/test_ready_list.py": "resolves a path in scripts",
     "tests/agent_teams/test_repository_rename.py": "imports tests.agent_teams.test_dependency_poll, which leaves backend/",
