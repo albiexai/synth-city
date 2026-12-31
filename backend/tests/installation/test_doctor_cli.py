@@ -7,15 +7,18 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError
 
 from app.config import settings
 from app.cli import doctor
+from app.models.database import FactoryInstance, HostPolicyOverride
+from app.services import host_settings
 from app.services.installation import checks, layout
-from app.services.installation.checks import permissions
+from app.services.installation.checks import permissions, resources
 from app.services.installation.engine import CheckResult
 from tests.installation.test_checks_machine import fake_tmux
 
@@ -136,6 +139,40 @@ def test_doctor_opens_its_database_read_only(tmp_path, monkeypatch, existing):
 
     assert doctor.main([], registry=[fixture_check("pass", run=check)]) == 0
     assert database.exists() is existing
+
+
+@pytest.mark.parametrize("stored, state, threshold", [
+    ({"memory_min_mb": 99_999_999}, "warn", "99999999"),
+    (None, "pass", "3000"),
+    ({"memory_min_mb": -1}, "unknown", None),
+    ("no table", "unknown", None),
+], ids=["stored_limit", "nothing_stored", "invalid_values", "no_table"])
+def test_doctor_uses_the_stored_memory_limit(tmp_path, monkeypatch, capsys, stored, state, threshold):
+    database = tmp_path / "state.sqlite3"
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.begin() as connection:
+        FactoryInstance.__table__.create(connection)
+        if stored != "no table":
+            factory_id = uuid4()
+            HostPolicyOverride.__table__.create(connection)
+            connection.execute(FactoryInstance.__table__.insert().values(id=1, instance_id=factory_id))
+            if stored is not None:
+                connection.execute(HostPolicyOverride.__table__.insert().values(factory_id=factory_id, values=stored))
+    engine.dispose()
+    monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{database}")
+    monkeypatch.setattr(settings, "github_min_available_memory_mb", 3000)
+    monkeypatch.setattr(settings, "host_monitoring", type(settings.host_monitoring)())
+    monkeypatch.setattr(host_settings, "_overrides", {})
+    monkeypatch.setattr(host_settings, "_stored_policy_in_use", True)
+    monkeypatch.setattr(resources, "_memory_mib", lambda: 8765)
+    [memory] = [row for row in resources.CHECKS if row.id == "resources.memory"]
+
+    assert doctor.main(["--json"], registry=[memory, fixture_check("pass")]) == 0
+
+    rows = {row["id"]: row for row in json.loads(capsys.readouterr().out)["results"]}
+    assert rows["fixture"]["state"] == "pass"  # the other checks still run
+    assert rows["resources.memory"]["state"] == state
+    assert rows["resources.memory"]["evidence"].get("threshold_MiB") == threshold
 
 
 def test_doctor_launcher_loads_backend_dotenv_from_tmp(tmp_path):

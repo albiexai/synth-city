@@ -33,6 +33,9 @@ async def _memory(ctx: CheckContext) -> Reading:
     available = await asyncio.to_thread(_memory_mib)
     if available is None or available < 0:
         return Reading("unknown", "Available memory could not be read")
+    if ctx.host_policy_unknown:  # #3686: a stored limit can be higher than the configured one
+        return Reading("unknown", "The memory limit is not known: the stored host settings could not be read or used",
+                       {"available_MiB": str(available)})
     policy = host_settings.current(ctx.settings)
     limit = policy.memory_min_mb
     evidence = {"available_MiB": str(available), "threshold_MiB": str(limit),

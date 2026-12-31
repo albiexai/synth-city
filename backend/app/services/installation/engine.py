@@ -50,6 +50,7 @@ class CheckContext:
     now: datetime
     session_factory: Callable[[], AsyncContextManager[AsyncSession]] | None
     dotenv_readable: bool
+    host_policy_unknown: bool = False  # True: the stored host settings are not in use, so their limits are not known
     _scope_reads: dict[tuple[int, str], object] = field(default_factory=dict, init=False, repr=False, compare=False)
     _scope_read_locks: dict[tuple[int, str], asyncio.Lock] = field(
         default_factory=dict, init=False, repr=False, compare=False,

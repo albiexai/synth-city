@@ -49,6 +49,7 @@ async def _run_doctor(registry: Sequence[Check] | None, scope: int | None) -> tu
     # Keep registry imports inside the invocation so a registration failure
     # can be reported with the same unknown exit code as missing checks.
     from app.config import settings
+    from app.services import host_settings
     from app.services.installation import checks
     from app.services.installation.engine import CheckContext, _run_checks
     from app.services.installation.layout import load_layout
@@ -72,8 +73,15 @@ async def _run_doctor(registry: Sequence[Check] | None, scope: int | None) -> tu
 
     acknowledgements = None
     try:
+        # #3686: an admin can store host settings. This process does not start the database, so it reads them here.
+        try:
+            async with asyncio.timeout(10), read_only_session() as session:
+                host_policy_unknown = not await host_settings.load(session)
+        except Exception:
+            host_policy_unknown = True
         rows = await _run_checks(
-            CheckContext(layout, settings, datetime.now(UTC), read_only_session, dotenv_readable),
+            CheckContext(layout, settings, datetime.now(UTC), read_only_session, dotenv_readable,
+                         host_policy_unknown=host_policy_unknown),
             available,
         )
         if scope is not None:
