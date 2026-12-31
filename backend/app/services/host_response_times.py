@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.database import AsyncSessionLocal
 from app.models.database import HostMailCountWatermark, HostReading, MailAgentSession
+from app.services.host_sign_of_life import progress as loop_progress
 from app.services.host_monitoring_storage import prune_host_readings
 from app.services.instance_identity import read_factory_instance_id
 from mcp_shim.mail_call_counts import ACK_HEADER, REPORT_HEADER, MailCallReport, parse_report
@@ -93,6 +94,7 @@ class ResponseTimes:
             due = loop.time() + TICK_SECONDS
             await asyncio.sleep(TICK_SECONDS)
             self._delay = max(self._delay, loop.time() - due)
+            loop_progress.completed("response-delay")
 
     async def _end_each_minute(self, ended: asyncio.Event, ready: asyncio.Event, waiting: deque) -> None:
         """Each minute ends at its own time, however long a write takes."""
@@ -108,6 +110,7 @@ class ResponseTimes:
                 logger.warning("response_times_minute_dropped")
             waiting.append((self.take(), datetime.now(timezone.utc)))
             ready.set()
+            loop_progress.completed("response-minute")
             while due <= loop.time():  # a blocked loop gives one row, not one for each minute it missed
                 due += INTERVAL_SECONDS
 
@@ -121,6 +124,7 @@ class ResponseTimes:
                     await self.store(*waiting.popleft())
                 except Exception:
                     logger.exception("response_times_not_stored")
+                loop_progress.completed("response-writer")
 
     @asynccontextmanager
     async def running(self):

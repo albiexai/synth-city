@@ -27,6 +27,7 @@ from app.models.database import (
     MailAgentSession, MailMessage, MailTeamMember, TeamGithubScope,
 )
 from app.services import end_times
+from app.services.host_sign_of_life import progress as loop_progress
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import _LIVE_ATTEMPT_STATUSES
 from app.services.host_monitoring_storage import CLOCKS_KIND
@@ -440,11 +441,13 @@ class TimeAway:
                 return
             except TimeoutError:
                 await self.check()
+                loop_progress.completed("time-away")
 
     @asynccontextmanager
     async def running(self):
         end_times.reader = self
         await self.check()  # before anything that uses the gap starts
+        loop_progress.completed("time-away")
         ended = asyncio.Event()
         task = asyncio.create_task(self._run(ended), name="host-time-away")
         try:

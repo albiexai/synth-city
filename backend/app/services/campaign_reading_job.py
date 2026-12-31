@@ -29,6 +29,7 @@ from app.config import settings
 from app.database import AsyncSessionLocal
 from app.models.database import AgentTeamPreset, Campaign, FactoryContextKey, GithubWorkItem, TeamGithubScope
 from app.services import campaign_record_service as campaigns
+from app.services.host_sign_of_life import progress as loop_progress
 from app.services.campaign_reading_service import (
     RawReading, ReadingTarget, current_targets, fetch_selected, load_readings, select_issues, store_result,
 )
@@ -325,6 +326,7 @@ class CampaignReadingJob:
                     await self.poll_once(client=github_client, sessions=AsyncSessionLocal)
                 except Exception as error:  # noqa: BLE001  (the next round must still run)
                     logger.warning("Campaign reading round unavailable: %s", type(error).__name__)
+                loop_progress.completed("campaign-reading")
 
         task = asyncio.create_task(run())
         try:

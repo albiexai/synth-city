@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,7 +12,7 @@ from app.api.v1.deps import require_operator, require_route_authority
 from app.database import get_db
 from app.models.database import HostGap, HostGapTeam, HostHold, HostHoldException, HostLevel
 from app.models.schemas import GithubRateLimitStatus
-from app.services import factory_audit_service as audit, host_settings
+from app.services import factory_audit_service as audit, host_settings, host_sign_of_life
 from app.services.host_levels import ExceptionRefused, host_levels
 from app.services.host_monitoring_storage import (REPORT_GAP_TEAMS, REPORT_GAPS, REPORT_ROWS, REPORT_SERIES,
                                                   REPORT_STEP_SECONDS, report_readings, take_folders)
@@ -91,16 +91,40 @@ async def get_host_settings(response: Response, db: AsyncSession = Depends(get_d
     return _host_settings_response(response)
 
 
-@router.patch("/host/settings", dependencies=[Depends(require_route_authority)])
-async def update_host_settings(patch: dict, response: Response, db: AsyncSession = Depends(get_db),
+@router.patch("/host/settings", dependencies=[Depends(require_route_authority)],
+              openapi_extra={"requestBody": {"required": True, "content": {"application/json": {
+                  "schema": {"type": "object"}}}}})
+async def update_host_settings(request: Request, response: Response, db: AsyncSession = Depends(get_db),
                                if_match: str | None = Header(None)):
+    # Framework validation errors can echo the body, which now carries a write-only secret.
+    try:
+        patch = await request.json()
+        if not isinstance(patch, dict):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(422, detail="invalid host settings", headers={"Cache-Control": "no-store"}) from None
     try:
         await host_settings.change(db, patch, expected_revision=if_match)
         return _host_settings_response(response)
     except host_settings.PolicyChanged as error:
         raise HTTPException(409, detail=str(error), headers={"Cache-Control": "no-store"}) from error
     except host_settings.InvalidPolicy as error:
-        raise HTTPException(422, detail=str(error), headers={"Cache-Control": "no-store"}) from error
+        raise HTTPException(422, detail=str(error), headers={"Cache-Control": "no-store"}) from None
+    except Exception as error:
+        # Even a limits-only change writes the entire stored policy, including the secret.
+        # Maintain the retryable busy-database result without logging a driver exception.
+        from app.services.sqlite_busy_retry import is_sqlite_busy
+        if is_sqlite_busy(error):
+            raise HTTPException(503, detail="database_busy", headers={"Retry-After": "1", "Cache-Control": "no-store"}) from None
+        # A driver failure can contain the supplied value even with hidden SQL parameters.
+        raise HTTPException(503, detail="Host settings could not be saved.",
+                            headers={"Cache-Control": "no-store"}) from None
+
+
+@router.post("/host/sign-of-life/test", dependencies=[Depends(require_route_authority)])
+async def test_sign_of_life(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": await host_sign_of_life.call(host_settings.sign_of_life_url())}
 
 
 class HostExceptionRequest(BaseModel):

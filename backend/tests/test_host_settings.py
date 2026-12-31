@@ -397,3 +397,65 @@ async def test_the_report_and_the_refusals_of_an_exception(user_store, held_host
             assert [(await caller.delete(address)).status_code for _ in range(2)] == [204, 404]
             holds = (await caller.get(HOST)).json()["current_holds"]
             assert holds == {"restoring": False, "held": [["8:1", "free_space"], ["8:2", "free_space"]], "excepted": []}
+
+
+async def test_sign_of_life_admin_secret_storage_audit_and_fixed_test(user_store, monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+    from app.services import host_settings, host_sign_of_life
+
+    secret = "https://monitor.example/synthetic-secret"
+    test = HOST + "/sign-of-life/test"
+    call = AsyncMock(return_value=True)
+    monkeypatch.setattr(host_sign_of_life, "call", call)
+    with gated_app(user_store) as app:
+        async with user_store() as db, admin(app, db) as operator, member(app, db) as person, anonymous(app) as nobody:
+            assert (await person.post(test)).status_code == 403
+            assert (await nobody.post(test)).status_code == 401
+            before = (await operator.get(POLICY)).json()
+            assert before["sign_of_life_configured"] is False
+            denied = await operator.patch(POLICY, json={"sign_of_life_url": "http://monitor.example/synthetic-secret"})
+            assert denied.status_code == 422 and "synthetic-secret" not in denied.text
+            malformed = await operator.patch(POLICY, json=[secret])
+            assert malformed.status_code == 422 and secret not in malformed.text
+            saved = await operator.patch(POLICY, json={"sign_of_life_url": secret},
+                                         headers={"If-Match": before["policy_revision"]})
+            assert saved.status_code == 200 and saved.json()["sign_of_life_configured"] is True
+            assert saved.json()["policy_revision"] != before["policy_revision"]
+            assert "sign_of_life_url" not in saved.json() and secret not in saved.text
+            assert secret not in (await operator.get(POLICY)).text
+            sent = await operator.post(test)
+            assert sent.json() == {"ok": True} and sent.headers["Cache-Control"] == "no-store"
+            call.assert_awaited_once_with(secret)
+            call.return_value = False
+            assert (await operator.post(test)).json() == {"ok": False}
+            monkeypatch.setattr(host_settings, "_overrides", {})
+            await host_settings.load(db)
+            assert host_settings.sign_of_life_url() == secret
+            stale = await operator.patch(POLICY, json={"sign_of_life_url": None},
+                                         headers={"If-Match": before["policy_revision"]})
+            assert stale.status_code == 409
+            cleared = await operator.patch(POLICY, json={"sign_of_life_url": None})
+            assert not cleared.json()["sign_of_life_configured"]
+    async with user_store() as db:
+        facts = list(await db.scalars(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "host_setting_changed")))
+    assert len(facts) == 2
+    assert secret not in str([(row.before_values, row.after_values) for row in facts])
+    assert secret not in caplog.text
+
+
+async def test_sign_of_life_secret_driver_failure_returns_fixed_error(user_store, monkeypatch, caplog):
+    from app.services import host_settings
+
+    secret = "https://monitor.example/synthetic-secret"
+
+    async def refused(*args, **kwargs):
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(host_settings, "change", refused)
+    with gated_app(user_store) as app:
+        async with user_store() as db, admin(app, db) as operator:
+            for patch in ({"sign_of_life_url": secret}, {"free_warning_gib": 25}):
+                answer = await operator.patch(POLICY, json=patch)
+                assert answer.status_code == 503
+                assert answer.json() == {"detail": "Host settings could not be saved."}
+    assert secret not in caplog.text

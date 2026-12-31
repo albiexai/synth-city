@@ -15,6 +15,7 @@ from app import database
 from app.models.database import (
     AgentTeamPreset, FactoryUser, MailAgentSession, MailExternalActor, SupervisorSession, UserSession,
 )
+from app.services.host_sign_of_life import progress as loop_progress
 from app.services.agent_bridge import terminal_access
 from app.services.bridge_terminal_tokens import (
     ActorTicketPrincipal, MailTicketPrincipal, TerminalGrant, TerminalPrincipal, TicketPrincipal,
@@ -259,6 +260,7 @@ async def revocation_sweep():
                 await recheck()
             except Exception as exc:
                 logger.warning("Terminal authority sweep failed (%s)", type(exc).__name__)
+            loop_progress.completed("revocation")
 
     task = asyncio.create_task(sweep())
     try:
