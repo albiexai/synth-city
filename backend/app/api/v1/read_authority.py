@@ -198,6 +198,8 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/factory/maintainer",
         "/factory/supervisor",
         "/harness-scope",
+        "/health/host",
+        "/health/host/settings",
         "/health/memory-diagnostics",
         "/hooks",
         "/hooks/{event}",

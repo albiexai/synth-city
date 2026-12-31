@@ -1,11 +1,11 @@
 """Growth from the existing disk readings, with synthetic fixtures only (#3446)."""
-from datetime import timedelta
+from datetime import timedelta, timezone
 from uuid import uuid4
 
 import pytest
 
 from app.models.database import HostReading
-from app.services import host_levels
+from app.services import host_levels, host_settings
 from tests.test_host_levels import GIB, clock, disk, recorded_levels, unknown, watch  # noqa: F401
 from tests.test_host_monitoring_storage import NOW, monitoring_db  # noqa: F401
 
@@ -151,7 +151,7 @@ async def test_growth_restore_is_factory_local_and_replays_early_rounds(clock, m
     clock.seconds = 60
     restored.observe((disk(free=30 * GIB),))
     assert growth(restored) is None
-    await restored.restore(NOW)
+    await restored.restore(NOW.replace(tzinfo=timezone.utc))
     assert growth(restored) == "warning" and not restored.holds().held
     for _ in range(5):
         clock.seconds += 60
@@ -200,3 +200,31 @@ async def test_growth_history_rejects_live_and_stored_clock_reversal(watch, cloc
     await restored.restore(NOW)
     restored.observe((disk(free=30 * GIB),))
     assert growth(restored) is None and not restored.holds().held
+
+
+@pytest.mark.parametrize(("overrides", "before", "after"), [
+    ({"growth_gib_per_day": 5}, 900, 890),
+    ({"growth_warning_hours": 13}, 130, 120),
+])
+async def test_growth_uses_configured_warning_limits(watch, monkeypatch, overrides, before, after):
+    monkeypatch.setattr(host_settings, "_overrides", overrides)
+    hour(watch, free=before * GIB)
+    watch.read(disk(free=after * GIB))
+    assert growth(watch) == "warning" and not watch.holds().held
+
+
+async def test_growth_uses_configured_critical_limit_and_hold_switch(watch, monkeypatch):
+    overrides = {"growth_critical_hours": 2, "hold_growth": False}
+    monkeypatch.setattr(host_settings, "_overrides", overrides)
+    hour(watch, free=100 * GIB)
+    for _ in range(6):
+        watch.read(disk(free=60 * GIB))  # 1.5 hours of free space
+    overrides["growth_critical_hours"] = 2.5  # changed limit needs its own continuous proof
+    for _ in range(10):
+        watch.read(disk(free=60 * GIB))
+        assert growth(watch) == "warning"
+    watch.read(disk(free=60 * GIB))
+    assert growth(watch) == "critical" and not watch.holds().held
+    overrides["hold_growth"] = True
+    watch.read(disk(free=60 * GIB))
+    assert watch.holds().held == {GROWTH}

@@ -1,8 +1,9 @@
 """Application configuration using pydantic-settings."""
 import os
+from pathlib import Path
 from typing import Any
 
-from pydantic import Field, PrivateAttr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.agent_config_settings import AgentConfigSettings, load_agent_config_settings
@@ -23,6 +24,48 @@ ALLOWABLE_PERMISSION_MODES = ("unattended", "ask", "full_access")
 def listed_permission_modes(value: str) -> list[str]:
     """The entries of `supervisor_permission_modes` in order. The first one is the default."""
     return list(dict.fromkeys(entry.strip() for entry in value.split(",")))
+
+
+class HostPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True, allow_inf_nan=False)
+
+    free_warning_gib: float = Field(20, gt=0)
+    free_critical_gib: float = Field(5, gt=0)
+    free_warning_percent: float = Field(10, gt=0, le=100)
+    free_critical_percent: float = Field(3, gt=0, le=100)
+    growth_gib_per_day: float = Field(50, gt=0)
+    growth_warning_hours: float = Field(12, gt=0)
+    growth_critical_hours: float = Field(1, gt=0)
+    memory_min_mb: int | None = Field(None, gt=0)  # None inherits the legacy setting
+    swap_warning_percent: float = Field(80, gt=0, le=100)
+    response_warning_seconds: float = Field(1, gt=0)
+    response_critical_seconds: float = Field(5, gt=0)
+    mail_warning_percent: float = Field(1, gt=0, le=100)
+    mail_critical_percent: float = Field(5, gt=0, le=100)
+    hold_free_space: bool = True
+    hold_free_files: bool = True
+    hold_read_only: bool = True
+    hold_growth: bool = True
+    hold_windows: bool = True
+    hold_memory: bool = True
+    hold_swap: bool = False
+    hold_response: bool = False
+    hold_mail_timeouts: bool = False
+    added_folders: list[str] = Field(default_factory=list, max_length=10)
+
+    @model_validator(mode="after")
+    def valid_limits_and_folders(self):
+        if not (self.free_critical_gib < self.free_warning_gib
+                and self.free_critical_percent < self.free_warning_percent
+                and self.growth_critical_hours < self.growth_warning_hours
+                and self.response_warning_seconds < self.response_critical_seconds
+                and self.mail_warning_percent < self.mail_critical_percent):
+            raise ValueError("warning and critical limits are out of order")
+        paths = [Path(path) for path in self.added_folders]
+        if len(set(paths)) != len(paths) or any(not path.is_absolute() or ".." in path.parts
+                                               or "\0" in str(path) or len(str(path)) > 4096 for path in paths):
+            raise ValueError("cannot be read")
+        return self
 
 
 class Settings(BaseSettings):
@@ -100,6 +143,7 @@ class Settings(BaseSettings):
     wake_followup_delay_seconds: int = Field(default=120, ge=30, le=3600)
     github_nudge_grace_seconds: int = 180
     github_min_available_memory_mb: int = 3000
+    host_monitoring: HostPolicy = Field(default_factory=HostPolicy, repr=False)
     github_stale_lease_backstop_seconds: int = 21600
     github_brief_delivery_max_nudges: int = 2
     github_continuation_proposal_expiry_seconds: int = 3600

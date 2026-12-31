@@ -16,9 +16,9 @@ CRITICAL_SECONDS = 600
 
 
 class GrowthLimits(NamedTuple):
-    daily_gib: float = 50
-    warning_hours: float = 12
-    critical_hours: float = 1
+    daily_gib: float
+    warning_hours: float
+    critical_hours: float
 
 
 class Sample(NamedTuple):
@@ -67,7 +67,7 @@ class GrowthHistory:
                           for _, device, values in round_rows if isinstance(values, dict)})
 
     def observe(self, readings: tuple[DiskReading, ...], now: datetime, clock: float,
-                held: set[str], limits: GrowthLimits = GrowthLimits()) -> dict[str, str | None]:
+                held: set[str], limits: GrowthLimits) -> dict[str, str | None]:
         """Known levels by disk; a missing entry means insufficient continuous evidence."""
         if self._limits != limits:
             self._critical_since.clear()  # a newly configured limit needs its own continuous proof

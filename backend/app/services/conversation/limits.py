@@ -15,6 +15,18 @@ IMAGE_LOOK_INTERVAL = timedelta(seconds=15)  # for a wake that was lost
 CLOCK_AHEAD_ACCEPTED = timedelta(minutes=2)  # beyond it, the received time is used
 CONNECTED_BEFORE = timedelta(seconds=10)  # The connection is this much older than a message, or it is not delivered.
 
+# Messages that did not arrive (#3558)
+MISSED_LOOK_INTERVAL = timedelta(seconds=30)  # at the connection
+MISSED_LOOK_BACK = timedelta(hours=24)  # before the new connection
+MISSED_SEARCH_AFTER = timedelta(minutes=10)  # Slack's last repeat comes about 6 minutes after a message
+MISSED_HISTORY_PAGES = 5  # of each chat
+MISSED_THREADS = 20  # of each chat
+MISSED_TRIES = 5  # for each chat
+MISSED_LONGEST_WAIT = timedelta(hours=1)  # When Slack asks for more, the search ends.
+MISSED_READ_PAUSE = timedelta(seconds=1.5)
+MISSED_GROUP = 3  # messages that one transaction stores: about 50 ms on SQLite in a trial
+MISSED_GROUP_PAUSE = timedelta(seconds=0.1)  # so that other writers get their turn
+
 # Delivery to the terminal
 KEYSTROKE_PAUSE = timedelta(seconds=60)
 DELIVERY_WORK = timedelta(seconds=8)  # longer than the timeout of one tmux command

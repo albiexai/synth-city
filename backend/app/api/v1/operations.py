@@ -2,13 +2,20 @@
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.deps import require_operator
+from app.api.v1.deps import require_operator, require_route_authority
 from app.database import get_db
+from app.models.database import HostGap, HostGapTeam, HostHold, HostHoldException, HostLevel, HostReading
 from app.models.schemas import GithubRateLimitStatus
+from app.services import host_settings
+from app.services.host_levels import host_levels
+from app.services.host_monitoring_storage import CLOCKS_KIND
+from app.services.host_reader import host_reader
+from app.services.instance_identity import read_factory_instance_id
 from app.services.memory_diagnostics import read_diagnostic_samples
 from app.services.operations_health_service import operations_health_service
 
@@ -60,3 +67,50 @@ async def list_operations_findings(
     rows = await operations_health_service.findings(db, limit=limit)
     return OperationsFindingsResponse(
         **health, findings=[OperationsFindingResponse.model_validate(row) for row in rows])
+
+
+@router.get("/host/settings")
+async def get_host_settings(response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    # The protected read also checks that the database is available.
+    await read_factory_instance_id(db)
+    return host_settings.describe()
+
+
+@router.patch("/host/settings", dependencies=[Depends(require_route_authority)])
+async def update_host_settings(patch: dict, response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        await host_settings.change(db, patch)
+        return host_settings.describe()
+    except host_settings.InvalidPolicy as error:
+        raise HTTPException(422, detail=str(error)) from error
+
+
+@router.get("/host")
+async def get_host_report(response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    factory_id = await read_factory_instance_id(db)
+    readings = await db.execute(select(HostReading.source_key, HostReading.kind, HostReading.observed_at,
+                                       HostReading.values).where(HostReading.factory_id == factory_id,
+                                                                 HostReading.kind != CLOCKS_KIND)
+                                .order_by(HostReading.observed_at))
+    report = {"readings": [dict(row) | ({"error": "cannot be read"} if row["kind"] == "disk" and row["values"] is None else {})
+                           for row in readings.mappings()]}
+    for name, model in (("levels", HostLevel), ("holds", HostHold), ("exceptions", HostHoldException), ("gaps", HostGap)):
+        report[name] = list(await db.scalars(select(model).where(model.factory_id == factory_id)))
+    teams = await db.execute(select(HostGapTeam.gap_id, HostGapTeam.preset_id, HostGapTeam.started_at,
+                                    HostGapTeam.reminder).join(HostGap).where(HostGap.factory_id == factory_id))
+    report["gap_teams"] = list(teams.mappings())
+    # The in-memory levels and holds are authoritative if a recent persistence attempt failed.
+    report["current_levels"] = [{"source_key": key[0], "reason": key[1], "level": level.level,
+                                 "started_at": level.started_at} for key, level in host_levels.levels().items()]
+    current_readings = host_reader.readings()
+    report["current_readings"] = None if current_readings is None else [
+        {"source_key": row.disk.device, "main": row.disk.main,
+         "folders": [[folder.role, folder.path] for folder in row.disk.folders],
+         "values": row.space._asdict() if row.space else None,
+         "error": None if row.space else "cannot be read"} for row in current_readings]
+    current_holds = host_levels.holds()
+    report["current_holds"] = {"restoring": current_holds.restoring, "held": sorted(current_holds.held)}
+    return report

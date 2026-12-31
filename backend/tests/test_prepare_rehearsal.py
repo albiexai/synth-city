@@ -93,6 +93,7 @@ ALIVE = {
 }
 # What the checks and the credentials of the application need. The rest of a row is made up.
 VALUES = {
+    "host_monitoring_policy": {"values": {"added_folders": [OLD_PATH], "hold_memory": False}},
     "agent_team_presets": {"supervisor_actor_id": 1, "supervisor_binding_source": "team", "supervisor_binding_version": 1},
     "factory_context_keys": {"key_kind": "team", "context_key": "k", "retired_at": None},
     "factory_users": {"role": "admin", "removed_at": None, "is_bootstrap": 1},
@@ -250,7 +251,7 @@ def test_repositories_and_paths_point_to_the_rehearsal_and_other_values_stay(pre
         campaign_design_findings github_required_check_watches github_required_check_recipients
         github_revision_reviews host_monitoring_exceptions host_monitoring_gap_teams host_monitoring_gaps
         host_monitoring_holds host_monitoring_levels host_monitoring_mail_count_watermarks
-        host_monitoring_readings""".split())
+        host_monitoring_readings host_monitoring_policy""".split())
     for table in script.TABLES:
         for old, new in zip(prepared.before[table].values(), after[table].values()):
             assert {k: v for k, v in old.items() if (table, k) not in named} == {

@@ -50,7 +50,7 @@ from app.services.github_app_auth_service import (
     github_app_auth_service,
 )
 from app.services import decision_wait_service as decision_waits
-from app.services import required_ci_attention
+from app.services import host_settings, required_ci_attention
 from app.services.github_approval_service import (
     GithubApprovalError,
     continuation_policy_matches,
@@ -1817,9 +1817,10 @@ class GithubDispatchService:
                 await self._update_current_item(db, item, pending_identity, pending_reason=None, status_note=None)
                 await db.commit()
             available_memory_mb = self._available_memory_mb()
+            policy = host_settings.current()
             if (
-                available_memory_mb is not None
-                and available_memory_mb < settings.github_min_available_memory_mb
+                policy.hold_memory and available_memory_mb is not None
+                and available_memory_mb < policy.memory_min_mb
             ):
                 await self._update_current_item(db, item, pending_identity, pending_reason="queued_low_memory")
                 await db.commit()

@@ -79,7 +79,7 @@ def until(condition, seconds=15):
 def test_a_disk_that_hangs_blocks_only_its_own_reading(disks, step):
     bad = disks.disk("bad")
     (disks.base / "link").symlink_to(bad / "one")
-    disks.folders.append(Folder("added", disks.base / "link"))  # on the good disk, but it leads to the bad one
+    disks.folders.append(Folder("system", disks.base / "link"))  # on the good disk, but it leads to the bad one
     disks.folder(bad / "one"), disks.folder(bad / "two"), disks.folder(disks.base / "good")
     disks.step, disks.hangs["bad"] = step, threading.Event()
     before = threading.active_count()
@@ -101,7 +101,7 @@ def test_a_hanging_disk_does_not_stop_the_disks_mounted_below_it(disks):
     healthy = disks.disk("healthy")
     disks.folder(disks.base / "data", "data"), disks.folder(healthy), disks.folder(healthy / "sub")
     (healthy / "link").symlink_to(healthy / "sub")
-    disks.folders += [Folder("added", healthy / "link"), Folder("added", healthy / ".." / "healthy")]
+    disks.folders += [Folder("system", healthy / "link"), Folder("added", healthy / ".." / "healthy")]
     assert disks.read()["data"][0] is None
     disks.hangs["data"] = threading.Event()
 
@@ -140,7 +140,7 @@ def test_a_support_step_that_hangs_is_not_started_again(disks, monkeypatch, modu
 def test_only_proven_values_are_given(disks, monkeypatch):
     twice, moved, door = disks.disk("twice"), disks.disk("moved"), disks.disk("door")
     (door / "link").symlink_to(disks.base / "behind")
-    disks.folder(disks.base / "behind"), disks.folders.append(Folder("added", door / "link"))
+    disks.folder(disks.base / "behind"), disks.folders.append(Folder("system", door / "link"))
     disks.folders.pop(0)
     disks.folder(twice), disks.folder(disks.base / "data", "data"), disks.folder(moved)
     disks.mounts[1] = disks.mounts[1]._replace(device="8:1")  # the main disk, mounted again and read-only
@@ -178,7 +178,7 @@ mounts = [Mount(1, 1, "8:1", "/", "/", "ext4"), Mount(2, 1, "0:9", "/", base + "
 host_disks.read_mounts = lambda process: mounts
 host_disks.agent_views = lambda user: [mounts]
 host_disks.agent_account = lambda *_: "agent"
-host_disks.watched_folders = lambda found, workspaces, **_: [Folder("added", Path(path)) for path in workspaces]
+host_disks.watched_folders = lambda found, workspaces, added=(), **_: [Folder("added", Path(path)) for path in [*workspaces, *added]]
 child.load_layout, child.READ_SECONDS, real = lambda: None, 1.0, os.statvfs
 def statvfs(path):
     if path.name == "hangs":
@@ -437,3 +437,16 @@ def test_the_process_ends_when_the_controller_is_killed(tmp_path):
         controller.kill()
     # The reader has the same output pipe, so this returns when both have ended.
     assert controller.communicate(timeout=10) == (b"", None)
+
+
+@pytest.mark.asyncio
+async def test_added_folders_reach_reader(controller, tmp_path, monkeypatch):
+    from app.services import host_settings
+
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    monkeypatch.setattr(host_settings, "_overrides", {"added_folders": [str(extra)]})
+    reader = controller()
+    async with reader.running():
+        await values(reader)
+        assert any(folder.path == extra for row in reader.readings() for folder in row.disk.folders)
