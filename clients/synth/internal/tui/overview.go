@@ -60,6 +60,12 @@ type overviewPanel struct {
 	selected int  // index in overviewRows
 	scroll   int  // first visible line, when follow is false
 	follow   bool // keep the selected count in view
+
+	host       *factory.Host // the last good host report, for an admin
+	hostSent   time.Time     // when the read of that report was sent
+	hostTried  time.Time     // when the last read was sent
+	hostErr    error
+	hostCancel context.CancelFunc // set while a host read is in flight
 }
 
 type (
@@ -88,6 +94,10 @@ func (m *model) openOverview(now time.Time) tea.Cmd {
 func (m *model) closeOverview() {
 	if p := m.overview; p != nil && p.cancel != nil {
 		p.cancel()
+	}
+	if p := m.overview; p != nil && p.hostCancel != nil {
+		p.hostCancel()
+		p.hostCancel, p.hostTried = nil, time.Time{} // no answer came: read again on return
 	}
 	m.overview = nil
 }
@@ -135,10 +145,10 @@ func (m *model) receiveOverview(msg overviewResult, now time.Time) tea.Cmd {
 
 func (m *model) overviewPace() time.Duration { return max(30*time.Second, m.interval) }
 
-func (m *model) receiveOverviewCampaigns(msg overviewCampaignsResult, now time.Time) {
+func (m *model) receiveOverviewCampaigns(msg overviewCampaignsResult, now time.Time) tea.Cmd {
 	p := m.overview
 	if p == nil || p != msg.panel {
-		return
+		return nil
 	}
 	p.cancel()
 	p.cancel = nil
@@ -169,6 +179,7 @@ func (m *model) receiveOverviewCampaigns(msg overviewCampaignsResult, now time.T
 	default:
 		p.listStale, p.campErr = len(p.campaigns) > 0, msg.err
 	}
+	return m.readHost(now)
 }
 
 func (m *model) overviewKey(key string, now time.Time) tea.Cmd {
@@ -177,6 +188,7 @@ func (m *model) overviewKey(key string, now time.Time) tea.Cmd {
 	case "esc", "H":
 		m.closeOverview()
 	case "r":
+		p.hostTried = time.Time{}
 		return m.readOverview()
 	case "up", "k":
 		p.selected, p.follow = max(0, p.selected-1), true
@@ -261,6 +273,12 @@ func overviewLines(o *overviewPanel, now time.Time, p ink, w int) (lines []strin
 	}
 	if o.err != nil {
 		add(danger, "Refresh failed. Showing the last overview.")
+	}
+	if host := hostLines(o, now); len(host) > 0 {
+		add(sectionStyle, "Host")
+		for _, line := range host {
+			lines = append(lines, wrapText(p, "  ", line.text, w, line.style)...)
+		}
 	}
 	count := func(name string, i int) {
 		n := o.counts.Counts[name]
