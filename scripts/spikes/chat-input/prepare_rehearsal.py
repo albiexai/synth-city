@@ -93,6 +93,7 @@ RULES = (
     # The actor stays, so that its owner can start a Supervisor again. No digest looks like this.
     Rule("mail_external_actors", {"token_hash": "'ended:' || id", "browser_session_id": "NULL"}),
     Rule("factory_maintainers", _once("ended_at")),
+    Rule("maintainer_messages"),
     Rule("mail_agent_sessions", _once("closed_at") | {"wake_enabled": "0", "mailbox_status": "'offline'"}
          | _empty("capability_token_hash cwd tmux_target pane_id pid bound_pane_pid bound_pane_proc_start")),
     Rule("conversation_links", {"removed_at": ":now", "removed_reason": "'rehearsal'"}, "removed_at IS NULL"),
@@ -220,7 +221,7 @@ github_repository_names:9196134a github_required_check_recipients:cce689af githu
 github_revision_reviews:e9345029 github_team_progress:f2e382df github_work_items:76775b79
 github_work_progress_snapshots:1bcd65e8 github_workspaces:46e6b8e7 installation_acknowledgements:599c74e9
 mail_agent_sessions:84bf99f2 mail_external_actors:4007a76e mail_messages:e09c6006 mail_pane_lifecycles:8fae72c2
-mail_receipts:0052b2c8 mail_team_members:87cf42c4 mail_wake_attempts:655a71ce managed_supervisor_runs:1d38442c
+maintainer_messages:4acf0280 mail_receipts:0052b2c8 mail_team_members:87cf42c4 mail_wake_attempts:655a71ce managed_supervisor_runs:1d38442c
 marketplaces:832724d7 mcp_server_cache:18e4cf3b operations_findings:9a75c335 projects:d308ad0a session_cache:24689f36
 signin_attempts:de2eb1e3 slot_change_coverage:7fe4ca1f supervisor_report_grants:bd236dad
 supervisor_run_events:55f24e65 supervisor_sessions:211a25c3 supervisor_writer_reservations:d5eaabd1

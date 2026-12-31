@@ -267,6 +267,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/agent-mail/authentication-status",
         "/agent-mail/messages",
         "/external/agent-mail/actors/me",
+        "/external/agent-mail/maintainer-messages",
         "/external/agent-mail/members",
         "/external/agent-mail/requests/{message_id}/status",
         "/external/agent-mail/requests/{message_id}/wait",

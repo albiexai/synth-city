@@ -41,6 +41,7 @@ _SETTINGS = Authority("settings")
 _MAIL_SESSION = Authority("agent", reason="Agent Mail session and the route's existing session authority checks.")
 _EXTERNAL_ACTOR_REASON = "External actor credential with route-specific authority checks."
 _EXTERNAL_ACTOR = Authority("agent", reason=_EXTERNAL_ACTOR_REASON, inline=True)
+_MAINTAINER = Authority("agent", reason="The maintainer's token, checked by maintainer_caller.", inline=True)
 
 # The entries are relative to the configured v1 mount. Keys exported below
 # match FastAPI's path_format, which omits converters such as :path.
@@ -469,6 +470,11 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ),
     ("POST", "/external/agent-mail/requests/{message_id}/ack"): _EXTERNAL_ACTOR,
     ("POST", "/external/agent-mail/requests/{message_id}/actor-ack"): _EXTERNAL_ACTOR,
+    ("POST", "/external/agent-mail/maintainer-messages"): _EXTERNAL_ACTOR,
+    ("POST", "/external/agent-mail/maintainer-messages/{message_id}/read"): _EXTERNAL_ACTOR,
+    ("GET", "/maintainer/messages"): _MAINTAINER,
+    ("POST", "/maintainer/messages"): _MAINTAINER,
+    ("POST", "/maintainer/messages/{message_id}/read"): _MAINTAINER,
 
     # cc bridge
     ("GET", "/cc-bridge/token"): Authority("admin", (("pane", "target"),), inline=True),
@@ -545,6 +551,7 @@ _AUTHORITY_GET_PATHS = frozenset({
     "/cc-bridge/token",
     "/agent-teams/{preset_id}/campaign/start",
     "/agent-teams/campaigns/{campaign_id}/finish",
+    "/maintainer/messages",
 })
 
 

@@ -1146,6 +1146,26 @@ Index(
 )
 
 
+class MaintainerMessage(Base):
+    """A message between a maintainer and the Supervisor of a team (v4.8). v4.7 does not know this table."""
+
+    __tablename__ = "maintainer_messages"
+    __table_args__ = (
+        UniqueConstraint("maintainer_id", "preset_id", "direction", "idempotency_key"),
+        Index("ix_maintainer_messages_recent", "preset_id", "direction", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # The database deletes them with the team, also when v4.7 deletes it.
+    preset_id: Mapped[int] = mapped_column(ForeignKey("agent_team_presets.id", ondelete="CASCADE"), nullable=False)
+    maintainer_id: Mapped[int] = mapped_column(ForeignKey("factory_maintainers.id"), nullable=False)
+    direction: Mapped[str] = mapped_column(String, nullable=False)  # to_supervisor, to_maintainer
+    text: Mapped[str] = mapped_column(Text, nullable=False)  # as it was sent, without the factory's first line
+    idempotency_key: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
 class FactoryInstance(Base):
     """Persist the UUID used to recognize this factory across controller restarts."""
 

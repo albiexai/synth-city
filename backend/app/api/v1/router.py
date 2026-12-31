@@ -30,6 +30,7 @@ from .installation import router as installation_router
 from .factory import router as factory_router
 from .factory_maintainer import router as factory_maintainer_router
 from .factory_supervisor import router as factory_supervisor_router
+from .maintainer_messages import router as maintainer_messages_router
 from . import supervisor_sessions
 from .github_coordination import router as github_coordination_router
 from .github_work_progress import router as github_work_progress_router
@@ -115,6 +116,7 @@ router.include_router(installation_router, dependencies=ROUTE_GUARD)
 router.include_router(factory_router, prefix="/factory", tags=["Factory"], dependencies=ROUTE_GUARD)
 router.include_router(factory_supervisor_router, prefix="/factory", tags=["Factory"], dependencies=ROUTE_GUARD)
 router.include_router(factory_maintainer_router, prefix="/factory", tags=["Factory"], dependencies=ROUTE_GUARD)
+router.include_router(maintainer_messages_router, tags=["Maintainer Messages"], dependencies=ROUTE_GUARD)
 router.include_router(
     supervisor_sessions.router, prefix="/supervisor-sessions", tags=["Supervisor Sessions"],
     dependencies=ROUTE_GUARD,

@@ -1,4 +1,4 @@
-"""The factory's maintainer: one at a time, by an admin only, with a token that opens no route yet (#3228)."""
+"""The factory's maintainer: one at a time, by an admin only, with a token that opens only its message routes (#3228, #3229)."""
 import asyncio
 import re
 from datetime import datetime, timedelta, timezone
@@ -16,7 +16,7 @@ from app.api.v1.route_authority import iter_route_contexts
 from app.config import settings
 from app.models.database import FactoryAuditEvent, FactoryMaintainer, FactoryUser
 from app.services import factory_maintainer
-from app.services.maintainer_caller import MAINTAINER_TOKEN_HEADER
+from app.services.maintainer_caller import MAINTAINER_ROUTES, MAINTAINER_TOKEN_HEADER
 from app.services.team_directors_service import UserPolicyError
 from app.services.user_sessions import USER_SESSION_HEADER
 from tests import auth_clients as callers
@@ -66,15 +66,18 @@ def _websocket_close(app, path, headers):
     return closed.value.code, closed.value.reason
 
 
-async def test_the_token_opens_no_route_of_the_running_app(session_maker, tmp_path):  # noqa: F811
-    """The allow list is empty until #3229. Public and open routes refuse the token too."""
-    answers, sockets = {}, {}
+async def test_the_token_opens_no_other_route_of_the_running_app(session_maker, tmp_path):  # noqa: F811
+    """Public and open routes refuse the token too."""
+    answers, sockets, opened = {}, {}, set()
     with callers.gated_app(session_maker) as app:
         headers = {MAINTAINER_TOKEN_HEADER: (await _registered(app, session_maker))["token"]}
         async with callers.anonymous(app) as nobody:
             for route in iter_route_contexts(app.routes):
                 path = re.sub(r"{[^}]+}", "0", getattr(route, "path_format", None) or "")
                 for method in getattr(route, "methods", None) or ():
+                    if path.startswith(f"{API}/maintainer/messages"):
+                        opened.add((method, route.path_format))
+                        continue
                     body = {} if method in {"GET", "HEAD"} else {"json": {}}
                     answer = await nobody.request(method, path, params={"target": "0"}, headers=headers, **body)
                     answers[method, path] = (answer.status_code, None) if method == "HEAD" else refusal(answer)
@@ -83,6 +86,7 @@ async def test_the_token_opens_no_route_of_the_running_app(session_maker, tmp_pa
         async with session_maker() as db, callers.admin(app, db) as admin:
             assert refusal(await admin.get(MAINTAINER, headers=headers)) == REFUSED
     assert len(answers) > 350 and len(sockets) == 3
+    assert opened == MAINTAINER_ROUTES and len(opened) == 3
     assert {key: answer for key, answer in answers.items()
             if answer != (REFUSED if key[0] != "HEAD" else (403, None))} == {}
     assert set(sockets.values()) == {(1008, REFUSED[1])}

@@ -21,7 +21,7 @@ CONTENT_TYPES: dict[str, tuple[FileKind, str]] = {
 _PDF = re.compile(rb"%PDF-[12]\.[0-9]")
 # A terminal can obey a control character. The tags and the marks for the direction of writing are invisible, so the
 # owner would pass on something that they cannot see. Allowed: tab, line feed, form feed and carriage return.
-_UNSAFE = re.compile("[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
+UNSAFE_CHARACTERS = re.compile("[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
 _BYTE_ORDER_MARK = "\ufeff"
 _WEB_PAGE = ("<!doctype html", "<html")
 _COMMENT = "<!--"
@@ -109,7 +109,7 @@ class _TextCheck:
             text, broken = self._decoder.decode(piece, last), False
         except UnicodeDecodeError as error:
             text, broken = error.object[:error.start].decode(), True
-        unsafe = _UNSAFE.search(text)
+        unsafe = UNSAFE_CHARACTERS.search(text)
         self._look_for_web_page(text[:unsafe.start()] if unsafe else text)
         # Outside of the ``except``: that error holds the bytes of the file.
         if unsafe:
